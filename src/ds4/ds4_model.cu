@@ -1159,6 +1159,44 @@ struct Model::Impl {
     // at a chunk there, never mid-chunk (halt_now), unless a Stop follows
     std::function<bool()> yield_to;
     std::atomic<bool> yielding{false};
+    // DS4_LAYER_YIELD=N (Model::set_between): the chunk waits after every N-th layer while the main thread runs the
+    // other conversations' round - one GPU, the flow, no Engram prefetch; a chunk on borrowed slots holds their experts
+    // on the CPU lane for the round (hold_lent)
+    std::function<bool()> between_wants;
+    std::function<void()> between_run;
+    const int layer_yield = [] {
+        const char* v = ds4_env("DS4_LAYER_YIELD");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    // (DS4_LAYER_YIELD_MS: the prompt reads at least this long between two rounds - without it each round asks for
+    //  the next pause at once and the read only gets the layers a round takes, whatever DS4_LAYER_YIELD says)
+    const double layer_yield_ms = [] {
+        const char* v = ds4_env("DS4_LAYER_YIELD_MS");
+        return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+    }();
+    double ly_last = 0;                  // when the last round ended (now_ms), or the run began
+    bool ly_run = false;                 // this run pauses between layers
+    std::atomic<bool> ly_req{false};     // the main thread asks for a pause
+    bool ly_parked = false;              // the device waits (under ly_mu)
+    std::mutex ly_mu;
+    std::condition_variable ly_cv;
+    bool ly_between = false;             // the main thread runs a round between layers (cache_tick waits)
+    bool ly_said = false;                // (the note that it is not used, once)
+    // (the run's Engram reader in flight, on the device's thread: a pause waits for it first - it reads the bound
+    //  conversation's tokens, which the round's bind() parks)
+    std::future<void>* ly_eg = nullptr;
+    bool layer_pause(cudaStream_t s, int il, std::string& err) {   // (the device's thread, after layer il of a chunk)
+        if (!ly_run || (il + 1) % layer_yield != 0 || !ly_req.load(std::memory_order_acquire)) return true;
+        CK(cudaStreamSynchronize(s));
+        if (ly_eg != nullptr && ly_eg->valid()) ly_eg->wait();
+        std::unique_lock<std::mutex> lk(ly_mu);
+        ly_parked = true;
+        ly_cv.notify_all();
+        ly_cv.wait(lk, [&] { return !ly_req.load(std::memory_order_acquire); });
+        ly_parked = false;
+        ly_cv.notify_all();   // (the main thread asks for the next pause only once this one is left)
+        return true;
+    }
     // a run a yield may end: no device starts chunk k before chunk k - (the stages + kYieldSlack) is through every
     // layer - the stages all still busy, and the chunks a yield waits for no more than that (a device's host otherwise
     // runs chunks ahead of its GPU, and its stage ahead of the next: a yield's cut came 5 chunks past the done ones)
@@ -12692,6 +12730,9 @@ struct Model::Impl {
         tick_jobs.clear();
     }
     void cache_tick(int T) {
+        // (DS4_LAYER_YIELD: a round between a chunk's layers moves nothing - the chunk's next layers were laid out for
+        //  the tables as they are; the swaps wait for the next tick after the run)
+        if (ly_between) return;
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -18951,7 +18992,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3);
             kick(s);
-            return true;
+            return layer_pause(s, L0.il, err);
         }
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
         // in shares between them (the device works while the copies run)
@@ -19595,6 +19636,11 @@ struct Model::Impl {
                 cudaEventRecord(chunk_done[(size_t) late_k], s) == cudaSuccess)
                 chunk_rec[(size_t) late_k].store(1, std::memory_order_release);
         };
+        struct LyEg {   // (DS4_LAYER_YIELD: a pause waits for this reader; every way out unsets it)
+            std::future<void>*& p;
+            ~LyEg() { p = nullptr; }
+        } ly_eg_end{ly_eg};
+        if (ly_run) ly_eg = &eg_next;
         for (int k = 0; k < nk; ++k) {
             if (run_yields) {
                 const int back = k - ((int) groups.size() + kYieldSlack);
@@ -20467,15 +20513,32 @@ struct Model::Impl {
     bool held_out(const Layer& l, int e) const {
         return lend_held.load(std::memory_order_relaxed) && !l.lend_mark.empty() && l.lend_mark[(size_t) e] != 0;
     }
+    // the room lent now is one whose experts can go to the CPU lane while it stays lent (only a GGUF's layers lend
+    // their slots so: lend_hold, and DS4_LAYER_YIELD's round)
+    bool lend_holdable() const {
+        if (!lent) return false;
+        for (const Layer& l : L)
+            if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
+        return true;
+    }
     // after a part of a prompt read in parts that has more to come (the devices done with it): the room it borrowed
     // kept for the next part (see Held) - the experts under the buffers on the CPU lane meanwhile, from where a GGUF's
     // in-place experts are read (the file's mapping, mx_mat; only a GGUF's layers lend their slots).  false: nothing
     // kept (not lent, or a layer that is not a GGUF's) - the caller hands the room back; a sync or table write that
     // failed leaves lend_broken (sticky) as borrow_end's do
     bool lend_hold(int64_t at, int next_k, int per) {
-        if (!lent || lend_held.load(std::memory_order_relaxed)) return false;
-        for (const Layer& l : L)
-            if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
+        if (!hold_lent("between a prompt's parts")) return false;
+        held_seq = sq_bound;
+        held_at = at;
+        held_k = next_k;
+        held_per = per;
+        st.lend_kept += (int64_t) held_list.size();
+        return true;
+    }
+    // the hold itself (lend_hold's; DS4_LAYER_YIELD's round between a chunk's layers: lend_unhold after it, the run
+    // goes on in the room) - `when` for its messages
+    bool hold_lent(const char* when) {
+        if (lend_held.load(std::memory_order_relaxed) || !lend_holdable()) return false;
         for (size_t di = 0; di < devs.size(); ++di) {   // (the run's work done: nothing writes the buffers now)
             cudaError_t e = cudaSetDevice(devs[di].id);
             if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
@@ -20483,8 +20546,8 @@ struct Model::Impl {
                 e = cudaStreamSynchronize(chunks[di]->cs);
             if (e != cudaSuccess) {
                 lend_broken = true;
-                std::fprintf(stderr, "ds4: the prompt path's room between a prompt's parts: CUDA%d's streams: %s - "
-                                     "no further request runs\n", devs[di].id, cudaGetErrorString(e));
+                std::fprintf(stderr, "ds4: the prompt path's room %s: CUDA%d's streams: %s - no further request runs\n",
+                             when, devs[di].id, cudaGetErrorString(e));
                 return false;
             }
         }
@@ -20497,23 +20560,19 @@ struct Model::Impl {
                 const int sl = l.slot[(size_t) e];
                 if (sl < l.pv_n) continue;   // (in VRAM before the buffers, or the CPU lane's already)
                 held_list.push_back({l.il, e, sl});
+                const bool fresh = l.lend_mark[(size_t) e] == 0;   // (marked: its entries 0 since an earlier hold)
                 l.lend_mark[(size_t) e] = 1;
                 l.slot[(size_t) e] = -1;
                 l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
                 --l.n_vram;
-                ok = tab_entry(l, e) && ok;
+                if (fresh) ok = tab_entry(l, e) && ok;
             }
         }
         lend_held.store(true, std::memory_order_relaxed);
-        held_seq = sq_bound;
-        held_at = at;
-        held_k = next_k;
-        held_per = per;
-        st.lend_kept += (int64_t) held_list.size();
         if (!ok) {
             lend_broken = true;
-            std::fprintf(stderr, "ds4: the prompt path's room between a prompt's parts: a table write failed - the "
-                                 "device's state unknown; no further request runs\n");
+            std::fprintf(stderr, "ds4: the prompt path's room %s: a table write failed - the device's state unknown; no "
+                                 "further request runs\n", when);
         }
         return true;
     }
@@ -21442,6 +21501,19 @@ struct Model::Impl {
         }
         bool halting = false, stopping = false;
         run_yields = yield_to != nullptr && !lm && !logits_all;
+        ly_run = false;
+        if (layer_yield > 0 && between_run && between_wants && !lm && !logits_all) {
+            const char* why = devs.size() != 1 ? "one GPU only" : !chunks[0]->flow ? "the flow only (DS4_FLOW_COPY_DMA)"
+                            : lent && !lend_holdable() ? "a chunk on borrowed expert slots the CPU lane cannot take for "
+                                                         "a round (an EXL3 pack's)"
+                            : eg_pf != nullptr ? "with the Engram prefetch running" : nullptr;
+            if (why != nullptr && !ly_said) {
+                std::fprintf(stderr, "ds4: DS4_LAYER_YIELD=%d not used for this run: %s\n", layer_yield, why);
+                ly_said = true;
+            }
+            ly_run = why == nullptr;
+            ly_last = now_ms();
+        }
         eg_abort.store(false);
         if (prefetch) prefetch->start();
         // (DS4_FLOW_HELPER_CHECK: the load's first N runs)
@@ -21499,6 +21571,43 @@ struct Model::Impl {
                 if (halt_k == INT_MAX) halt_k = halt_seen + 1;
                 halt.store(true, std::memory_order_release);
                 if (eg_pf != nullptr) eg_pf->wake();
+            }
+            if (ly_run && !all && !halting && !lend_broken && now_ms() - ly_last >= layer_yield_ms && between_wants()) {   // (DS4_LAYER_YIELD: the others' round between layers)
+                ly_req.store(true, std::memory_order_release);
+                bool parked = false;
+                {
+                    std::unique_lock<std::mutex> lk(ly_mu);
+                    while (!ly_parked) {
+                        ly_cv.wait_for(lk, std::chrono::milliseconds(2));
+                        if (ly_parked) break;
+                        bool idle = true;
+                        for (auto& w : workers) idle = idle && w->idle();
+                        if (idle) break;   // (the run ended before a layer it pauses after)
+                    }
+                    parked = ly_parked;
+                }
+                if (parked) {
+                    main_at.store("a run of chunks: paused between layers, the other answers' round",
+                                  std::memory_order_relaxed);
+                    const int nl = n_logits;   // (a round's windows set their own: the run's last chunk reads it)
+                    // (DS4_BORROW: the slots under the chunk's buffers handed back for the round - their experts on the
+                    //  CPU lane, as between a prompt's parts, the buffers where they are; their books back after it)
+                    const bool held = hold_lent("for a round between layers");
+                    ly_between = true;
+                    if (!lent || (held && !lend_broken)) between_run();
+                    ly_between = false;
+                    if (held) lend_unhold();
+                    n_logits = nl;
+                    ly_last = now_ms();
+                    main_at.store("a run of chunks: waiting for the devices", std::memory_order_relaxed);
+                }
+                {   // (released, and waited for: asked again at once, a device still waking would not move on)
+                    std::unique_lock<std::mutex> lk(ly_mu);
+                    ly_req.store(false, std::memory_order_release);
+                    ly_cv.notify_all();
+                    ly_cv.wait(lk, [&] { return !ly_parked; });
+                }
+                if (parked) continue;
             }
             if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
                 const int nd = lm_layers.load(std::memory_order_acquire);
@@ -22023,6 +22132,11 @@ struct Model::Impl {
     bool forward_par(int64_t p0, int T, std::string& err) {
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
+        if (ly_between) {   // (DS4_LAYER_YIELD, one GPU: its thread waits between a chunk's layers - this thread runs it)
+            if (run_dev(0, p0, T, wplan, err)) return true;
+            if (err.empty()) err = "a device's thread failed";
+            return false;
+        }
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
@@ -23970,6 +24084,10 @@ int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }
+void Model::set_between(std::function<bool()> wants, std::function<void()> run) {
+    p_->between_wants = std::move(wants);
+    p_->between_run = std::move(run);
+}
 int Model::fed() const { return p_->fed_n; }
 bool Model::cancelled() const { return p_->halted; }
 bool Model::broken() { return p_->broken(); }

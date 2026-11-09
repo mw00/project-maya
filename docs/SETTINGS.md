@@ -685,6 +685,18 @@ context shares the memory beside the model among the N conversations.
   turns, 4-12K-token first prompts, tool results of 150-2,000 tokens with one in ten of 5-20K: a turn's first token
   5.23 s on the mean and 13.5 s at p95, against 6.14 and 29.1 s whole; a turn done and the wall the same (20.0 s,
   190.5 s). Pieces of one chunk were slower (7.13 s, the wall 212 s): each piece fills the pipeline again.
+- **Between a chunk's layers** (`MAYA_DS4_LAYER_YIELD=N`, opt-in, one GPU): a piece is a whole chunk, so on one GPU
+  a prompt of up to a chunk still holds the running answers for its whole read (one RX 7900 XTX, a 4K prompt beside an
+  answer: 6.9 s without a token). With `MAYA_DS4_LAYER_YIELD=1` the read waits after every layer (`N`: every N-th) once
+  an answer is due, and the answers write their token there; `MAYA_DS4_LAYER_YIELD_MS=<ms>` lets the read run at least
+  that long between two such rounds (without it the read gets only the layers a round takes: four times slower). At
+  `_MS=100` the longest gap of an answer beside a 4K read was 0.5 s, the read 7-17% longer. The read's logits are the
+  same bit for bit. Where the prompt path borrows the experts' slots (`DS4_BORROW`, on by default on one GPU) the
+  experts under the chunk's buffers are on the CPU lane for a round, as between a prompt's pieces, so the answer beside
+  the read follows where its experts sit (see [an expert's bits wherever it sits](#deepseek-an-experts-bits-wherever-it-sits));
+  without borrowing it is the same bit for bit too. With one request running it never pauses. Not with several GPUs,
+  off the flow, with `DS4_ENGRAM_PREFETCH`, or on borrowed slots the CPU lane cannot take (an EXL3 pack's): the engine
+  says once that it is not used.
 - **Several GPUs:** the layer split and the tensor-parallel groups take the batched step as they take one token; each
   step's new compressed rows go to the other groups' GPUs in one hand-off.
 - **What it gains:** real questions through the server, against the same questions one after another (each alone,
@@ -732,6 +744,8 @@ within the run-to-run spread.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_MULTI_ATTN` | on (1) | with `--parallel` above 1, a step's attention for all its requests' rows in one launch a step instead of one a request (the same bits); `0`: one a request, as before |
+| `MAYA_DS4_LAYER_YIELD` | off (0) | one GPU: `N`, a prompt's read waits after every N-th layer of a chunk while the running answers write a token, as [above](#several-requests-at-once) (the read's logits the same bits; with borrowed slots the answers' last bits follow the CPU lane) |
+| `MAYA_DS4_LAYER_YIELD_MS` | 0 | with `MAYA_DS4_LAYER_YIELD`: the read runs at least this many ms between two rounds (100: an answer's longest gap beside a 4K read 0.5 s, the read 7-17% longer) |
 
 #### Pieces, restore points and the parts check
 
