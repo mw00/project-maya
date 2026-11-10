@@ -4885,6 +4885,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     if (F->cpu_row_ms > 0.0)
         std::fprintf(stderr, "glm fast: CUDA%d CPU lane: a prompt row %.4f ms beyond an expert's 2 x %.4f (the prompt's "
                              "CPU share plans with it; MAYA_GLM_PREFILL_CPU_ROW_MS overrides)\n", dev_, r_ms, c_ms);
+    F->cpu_link_gbs = ps_ms > 0.0 ? (double) blob / (ps_ms * 1e6) : 0.0;
     // the split: k of f to the host minimises max(PCIe (f - k) p, lane overhead + k c) (lane_plan)
     unsigned long long plan = 0;
     std::string tab;
