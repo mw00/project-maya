@@ -1501,10 +1501,10 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // a split's parts pipeline chunks, so on a P100 split auto stops at kSplitAutoChunk: 8192 cut a 4K prompt into ONE
     // chunk that no part overlaps with another, and its buffers took 2.3 GB of the pool (4x P100: 4K prompt 162-205
     // tok/s, 1024 254); other cards keep 8192.  On a P100 split it is sized here for kSplitSlowChunk, and prefill_link
-    // takes it to kSplitAutoChunk unless the host link timed slow (STRATA_GLM_PREFILL_SPLIT_AUTO=<tokens>: that chunk
+    // takes it to kSplitAutoChunk unless the host link timed slow (MAYA_GLM_PREFILL_SPLIT_AUTO=<tokens>: that chunk
     // on any card, no link test)
     static const int split_env = [] {
-        const char* v = getenv("STRATA_GLM_PREFILL_SPLIT_AUTO");
+        const char* v = getenv("MAYA_GLM_PREFILL_SPLIT_AUTO");
         return v != nullptr && std::atoi(v) >= kMinPrefillChunk ? std::atoi(v) / 256 * 256 : 0;
     }();
     const bool pascal_split = pascal_prompt_tuning();
