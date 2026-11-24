@@ -2775,6 +2775,10 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc) {
         die(err);
     }
     dp1_mark(T.s);
+    // (peer stores: GPU 1's down kernel writes the rows of its picks straight into GPU 0's y_in - no copy back; IK2_PF_PEER=1, which
+    //  checks and enables the peer link; IK2_TWO_DIRECT=0: the copy back)
+    static const bool direct_on = !(getenv("IK2_TWO_DIRECT") && !std::atoi(getenv("IK2_TWO_DIRECT")));
+    const bool direct = direct_on && pf1_peer();
     int* rtop = T.route_d;
     float* rw = (float*) (T.route_d + c.K);
     k::route_token(T.rlog, T.bias[l], c.E, c.K, c.route_scale, T.tab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l], rtop, rw,
@@ -2784,12 +2788,12 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc) {
         k::experts_gate_up_swiglu_mma(T.blob, c.K, Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su, c.gate_cap,
                                       c.up_cap, T.h16, T.s);
         dp1_mark(T.s);
-        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, direct ? T.y_in : T.y32, T.s);
     } else {
         k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap,
                                   c.up_cap, T.h16, T.s);
         dp1_mark(T.s);
-        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, direct ? T.y_in : T.y32, T.s);
     }
     dp1_mark(T.s);
     CU(cudaEventRecord(T.ev_y, T.s));
@@ -2804,7 +2808,9 @@ void two_take(const Model& M, Work& W) {
     TwoGpu& T = g_two;
     std::string err;
     CU(cudaStreamWaitEvent(g_s, T.ev_y, 0));
-    if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
+    static const bool direct_on = !(getenv("IK2_TWO_DIRECT") && !std::atoi(getenv("IK2_TWO_DIRECT")));
+    if (direct_on && pf1_peer()) {   // (GPU 1's kernel stored its rows into y_in already)
+    } else if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!T.link.copy(1, T.s, T.y32, 0, g_s, T.y_in, (size_t) c.K * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s);
