@@ -3176,7 +3176,7 @@ struct DProf {
     std::vector<cudaEvent_t> e0, e1;      // GPU 0's / GPU 1's, made as they are needed
     std::vector<int> tag;                 // GPU 0's mark kinds, in order
     size_t n0 = 0, n1 = 0;
-    double t_prev = 0, wall = 0, ms[8] = {}, g1k[3] = {}, enq = 0, t_enq0 = 0;
+    double t_prev = 0, wall = 0, ms[12] = {}, g1k[3] = {}, enq = 0, t_enq0 = 0;
     int tokens = 0, pending = 0, wall_n = 0;
 } g_dp;
 // mark kinds: 0 token start, 1 visit start, 2 attention done, 3 router done, 4 route done, 5 GPU 0's experts done, 6 visit done, 7 head done
@@ -3212,7 +3212,7 @@ void dp_begin() {   // (the token before is done: its events are read, then this
             CU(cudaEventElapsedTime(&ms, g_dp.e0[i - 1], g_dp.e0[i]));
             // (the time up to mark i belongs to the phase it ends: 2 attention, 3 router, 4 route, 5 experts, 6 take, 7 head)
             const int tg = g_dp.tag[i];
-            if (tg >= 2 && tg <= 7) g_dp.ms[tg] += ms;
+            if (tg >= 2 && tg <= 10) g_dp.ms[tg] += ms;
             if (tg == 1 && g_dp.tag[i - 1] == 6) g_dp.ms[1] += ms;   // (between visits: the launches' gap)
         }
         for (size_t i = 0; i + 3 < g_dp.n1; i += 4) {   // (a visit: copies done, route, gate/up, down)
@@ -3227,9 +3227,10 @@ void dp_begin() {   // (the token before is done: its events are read, then this
         if (++g_dp.tokens == 100) {
             const double n = g_dp.tokens;
             std::fprintf(stderr, "NOTE decode profile (100 tokens, ms a token): wall %.2f | GPU 0 attention %.2f, MoE input+router %.2f, route %.2f, "
-                         "its experts %.2f, take (waits for GPU 1) %.2f, head %.2f, between visits %.2f | GPU 1 kernels: route %.2f, gate/up %.2f, down %.2f | HOST enqueue %.2f\n",
+                         "its experts %.2f, take (waits for GPU 1) %.2f, head %.2f, between visits %.2f | GPU 1 kernels: route %.2f, gate/up %.2f, down %.2f | HOST enqueue %.2f"
+                         " | offload: fetch plan+copy %.2f, lane GPU compute %.2f, lane wait %.2f\n",
                          g_dp.wall / std::max(1, g_dp.wall_n), g_dp.ms[2] / n, g_dp.ms[3] / n, g_dp.ms[4] / n, g_dp.ms[5] / n, g_dp.ms[6] / n, g_dp.ms[7] / n,
-                         g_dp.ms[1] / n, g_dp.g1k[0] / n, g_dp.g1k[1] / n, g_dp.g1k[2] / n, g_dp.enq / n);
+                         g_dp.ms[1] / n, g_dp.g1k[0] / n, g_dp.g1k[1] / n, g_dp.g1k[2] / n, g_dp.enq / n, g_dp.ms[8] / n, g_dp.ms[9] / n, g_dp.ms[10] / n);
             g_dp.tokens = 0, g_dp.wall = 0, g_dp.wall_n = 0, g_dp.g1k[0] = g_dp.g1k[1] = g_dp.g1k[2] = 0, g_dp.enq = 0;
             for (double& x : g_dp.ms) x = 0;
         }
@@ -3508,16 +3509,21 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
                                  g_offs.ls, g_offs.cls, g_s);
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                dp_mark(8);
                 k::off_gate_up_x(W.blob, g_offs.cls, c.K, Ly.ty[0], Ly.eb[0], W.xq, C, c.F, W.sg, W.su, c.gate_cap,
                                  c.up_cap, g_offs.hx, g_s);
                 k::off_down_x(W.blob, g_offs.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, c.F, W.y32, g_s);
+                dp_mark(9);
                 k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
+                dp_mark(10);
                 combine_write(W, Ly, c.K, C, abl::cur());
+                dp_mark(6);
                 continue;
             }
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
                               g_offs.heat, g_s);
             k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            dp_mark(8);
         }
         dp_mark(4);
         if (exp_tc) {
