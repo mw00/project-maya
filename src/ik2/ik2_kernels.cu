@@ -8847,12 +8847,14 @@ template <class KV>
 void attn_decode_mma_impl(const uint16_t* q16, const float* r, const float* sink, const KV* kc, const KV* vc, int kv_cap,
                           int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale, float v_inv,
                           const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
-                          const float* gate, uint16_t* out16, cudaStream_t s, int blk0, int nblk, int phase) {
-    if (H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) {
-        std::fprintf(stderr, "ik2::k::attn_decode_mma: %d heads on %d, %d splits, a cache of %d\n", H, Hkv, n_split,
-                     kv_cap);
+                          const float* gate, uint16_t* out16, cudaStream_t s, int blk0, int nblk, int phase, int n_kv) {
+    if (H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16) || (n_kv > Hkv) || (n_kv >= 0 && arch_class() == 70)) {
+        std::fprintf(stderr, "ik2::k::attn_decode_mma: %d heads on %d, %d splits, a cache of %d, %d groups\n", H, Hkv, n_split,
+                     kv_cap, n_kv);
         std::abort();
     }
+    // (n_kv: only the first n_kv K / V heads' groups and their heads - the cache's rows keep Hkv's stride: the other groups run elsewhere)
+    const int n_grp = n_kv < 0 ? Hkv : n_kv, n_heads = n_grp * (H / Hkv);
     float* o_part = scratch;
     float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * H * kFaD);
     const bool rel4 = d_rel % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0;
@@ -8873,7 +8875,7 @@ void attn_decode_mma_impl(const uint16_t* q16, const float* r, const float* sink
                 ml_part, blk0);
 #endif
         else
-            attn_decode_mma_kernel<KV><<<dim3((unsigned) Hkv, (unsigned) nblk), kWaNW * 32, 0, s>>>(
+            attn_decode_mma_kernel<KV><<<dim3((unsigned) n_grp, (unsigned) nblk), kWaNW * 32, 0, s>>>(
                 q16, kc, vc, kv_cap, H, Hkv, pos, qpos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part,
                 ml_part, blk0);
         check("attn_decode_mma");
@@ -8889,17 +8891,53 @@ void attn_decode_mma_impl(const uint16_t* q16, const float* r, const float* sink
             o_part, ml_part, n_split, H, sink, v_inv * (sizeof(KV) == 1 ? 256.0f : 1.0f), pos, qpos, window, gate, out,
             out16);   // (FP8: its V as FP16 times 2^-8)
     else
-    attn_decode_mma_combine_kernel<<<(unsigned) H, kFaD, (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
+    attn_decode_mma_combine_kernel<<<(unsigned) n_heads, kFaD, (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
         o_part, ml_part, n_split, H, sink, v_inv * (s8 ? 256.0f : 1.0f), pos, qpos, window,
         gate, out, out16);   // (S8: its V as FP16 times 2^-8)
     check("attn_decode_mma (combine)");
 }
+// ---- IK2_KV_SPLIT=1 (two GPUs, decode): a full-attention visit's attention split by K / V head between the cards, each reading half of
+// the cache.  GPU 0 pushes GPU 1's half of the cache's new rows and the token's q, r, sink, gate and position into GPU 1's
+// buffers (stores over the peer link, from GPU 0's stream), in one launch.
+__global__ void kvs_push_kernel(const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc, int KVh, int g0,
+                                uint16_t* __restrict__ k1, uint16_t* __restrict__ v1, int row0, int rows,
+                                const uint16_t* __restrict__ q, uint16_t* __restrict__ q1, int nq,
+                                const float* __restrict__ r, float* __restrict__ r1, int nr, const float* __restrict__ sink,
+                                float* __restrict__ sink1, int nsk, const float* __restrict__ gate, float* __restrict__ gate1,
+                                int ng, const int* __restrict__ pos, int* __restrict__ pos1) {
+    if (blockIdx.x == 0) {
+        for (int i = threadIdx.x; i < nq; i += blockDim.x) q1[i] = q[i];
+        for (int i = threadIdx.x; i < nr; i += blockDim.x) r1[i] = r[i];
+        for (int i = threadIdx.x; i < nsk; i += blockDim.x) sink1[i] = sink[i];
+        for (int i = threadIdx.x; i < ng; i += blockDim.x) gate1[i] = gate[i];
+        if (threadIdx.x == 0) pos1[0] = pos[0];
+    }
+    const int nG = KVh - g0, nvec = nG * (kFaD / 8);   // (a row's groups' halves, 8 a vector)
+    const size_t total = (size_t) rows * nvec;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const size_t rr = (size_t) row0 + i / nvec;
+        const int c = (int) (i % nvec);
+        const uint4* sk = (const uint4*) (kc + rr * KVh * kFaD + (size_t) g0 * kFaD) + c;
+        const uint4* sv = (const uint4*) (vc + rr * KVh * kFaD + (size_t) g0 * kFaD) + c;
+        ((uint4*) (k1 + rr * nG * kFaD))[c] = *sk;
+        ((uint4*) (v1 + rr * nG * kFaD))[c] = *sv;
+    }
+}
+void kvs_push(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t* k1, uint16_t* v1, int row0, int rows,
+              const uint16_t* q, uint16_t* q1, int nq, const float* r, float* r1, int nr, const float* sink, float* sink1,
+              int nsk, const float* gate, float* gate1, int ng, const int* pos, int* pos1, int n_sm, cudaStream_t s) {
+    const size_t total = (size_t) std::max(rows, 0) * (KVh - g0) * (kFaD / 8);
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>((total + 255) / 256, (size_t) n_sm * 8));
+    kvs_push_kernel<<<blocks, 256, 0, s>>>(kc, vc, KVh, g0, k1, v1, row0, rows, q, q1, nq, r, r1, nr, sink, sink1, nsk, gate,
+                                            gate1, ng, pos, pos1);
+    check("kvs_push");
+}
 void attn_decode_mma_f16(const uint16_t* q16, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
                          int kv_cap, int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale,
                          const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
-                         const float* gate, uint16_t* out16, cudaStream_t s, int blk0, int nblk, int phase) {
+                         const float* gate, uint16_t* out16, cudaStream_t s, int blk0, int nblk, int phase, int n_kv) {
     attn_decode_mma_impl(q16, r, sink, kc, vc, kv_cap, H, Hkv, pos, qpos, n_split, qk_scale, 1.0f, proj, d_rel, extent,
-                         window, scratch, out, gate, out16, s, blk0, nblk, phase);
+                         window, scratch, out, gate, out16, s, blk0, nblk, phase, n_kv);
 }
 void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink, const uint8_t* kc, const uint8_t* vc,
                          int kv_cap, int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale,
@@ -8907,7 +8945,7 @@ void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink,
                          float* out, const float* gate, uint16_t* out16, cudaStream_t s, int blk0, int nblk,
                          int phase) {
     attn_decode_mma_impl(q16, r, sink, kc, vc, kv_cap, H, Hkv, pos, qpos, n_split, qk_scale, v_inv_scale, proj, d_rel,
-                         extent, window, scratch, out, gate, out16, s, blk0, nblk, phase);
+                         extent, window, scratch, out, gate, out16, s, blk0, nblk, phase, -1);
 }
 // attn_decode_mma for the T tokens of a window in two launches: every token's blocks the one-token launch's (its
 // partials in its own part of scratch), so each token's output is attn_decode_mma's to the bit.  false: not here
