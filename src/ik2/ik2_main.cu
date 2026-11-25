@@ -3176,7 +3176,7 @@ struct DProf {
     std::vector<cudaEvent_t> e0, e1;      // GPU 0's / GPU 1's, made as they are needed
     std::vector<int> tag;                 // GPU 0's mark kinds, in order
     size_t n0 = 0, n1 = 0;
-    double t_prev = 0, wall = 0, ms[12] = {}, g1k[3] = {}, enq = 0, t_enq0 = 0;
+    double t_prev = 0, wall = 0, ms[16] = {}, g1k[3] = {}, enq = 0, t_enq0 = 0;
     int tokens = 0, pending = 0, wall_n = 0;
 } g_dp;
 // mark kinds: 0 token start, 1 visit start, 2 attention done, 3 router done, 4 route done, 5 GPU 0's experts done, 6 visit done, 7 head done
@@ -3212,7 +3212,7 @@ void dp_begin() {   // (the token before is done: its events are read, then this
             CU(cudaEventElapsedTime(&ms, g_dp.e0[i - 1], g_dp.e0[i]));
             // (the time up to mark i belongs to the phase it ends: 2 attention, 3 router, 4 route, 5 experts, 6 take, 7 head)
             const int tg = g_dp.tag[i];
-            if (tg >= 2 && tg <= 10) g_dp.ms[tg] += ms;
+            if ((tg >= 2 && tg <= 12) || tg == 14 || tg == 15) g_dp.ms[tg] += ms;
             if (tg == 1 && g_dp.tag[i - 1] == 6) g_dp.ms[1] += ms;   // (between visits: the launches' gap)
         }
         for (size_t i = 0; i + 3 < g_dp.n1; i += 4) {   // (a visit: copies done, route, gate/up, down)
@@ -3228,9 +3228,10 @@ void dp_begin() {   // (the token before is done: its events are read, then this
             const double n = g_dp.tokens;
             std::fprintf(stderr, "NOTE decode profile (100 tokens, ms a token): wall %.2f | GPU 0 attention %.2f, MoE input+router %.2f, route %.2f, "
                          "its experts %.2f, take (waits for GPU 1) %.2f, head %.2f, between visits %.2f | GPU 1 kernels: route %.2f, gate/up %.2f, down %.2f | HOST enqueue %.2f"
-                         " | offload: fetch plan+copy %.2f, lane GPU compute %.2f, lane wait %.2f\n",
-                         g_dp.wall / std::max(1, g_dp.wall_n), g_dp.ms[2] / n, g_dp.ms[3] / n, g_dp.ms[4] / n, g_dp.ms[5] / n, g_dp.ms[6] / n, g_dp.ms[7] / n,
-                         g_dp.ms[1] / n, g_dp.g1k[0] / n, g_dp.g1k[1] / n, g_dp.g1k[2] / n, g_dp.enq / n, g_dp.ms[8] / n, g_dp.ms[9] / n, g_dp.ms[10] / n);
+                         " | offload: fetch plan+copy %.2f, lane GPU compute %.2f, lane wait %.2f"
+                         " | attention phase: norm+residual %.2f (24 plain visits) + %.2f (24 with message gates), projections %.2f, prep+attention %.2f, o-proj %.2f\n",
+                         g_dp.wall / std::max(1, g_dp.wall_n), (g_dp.ms[2] + g_dp.ms[11] + g_dp.ms[12] + g_dp.ms[14] + g_dp.ms[15]) / n, g_dp.ms[3] / n, g_dp.ms[4] / n, g_dp.ms[5] / n, g_dp.ms[6] / n, g_dp.ms[7] / n,
+                         g_dp.ms[1] / n, g_dp.g1k[0] / n, g_dp.g1k[1] / n, g_dp.g1k[2] / n, g_dp.enq / n, g_dp.ms[8] / n, g_dp.ms[9] / n, g_dp.ms[10] / n, g_dp.ms[11] / n, g_dp.ms[15] / n, g_dp.ms[12] / n, g_dp.ms[14] / n, g_dp.ms[2] / n);
             g_dp.tokens = 0, g_dp.wall = 0, g_dp.wall_n = 0, g_dp.g1k[0] = g_dp.g1k[1] = g_dp.g1k[2] = 0, g_dp.enq = 0;
             for (double& x : g_dp.ms) x = 0;
         }
@@ -3355,6 +3356,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms(W.h, nw[j], 1, C, c.eps, x3[j], g_s);
             }
         }
+        dp_mark(msg ? 15 : 11);   // (a looped core's later pass has its message gates first: tag 15)
         // the projections, straight over the blocks
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
         // (k's and v's short convs ride their products' launches - mv1c - and the sinks the clips' launch below)
@@ -3386,6 +3388,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
             mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
         }
+        dp_mark(12);
         // the clips, the token's K and V into the cache at its position, the attention
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -3456,6 +3459,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
         if (!mma) k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
+        dp_mark(14);
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
