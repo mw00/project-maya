@@ -3184,6 +3184,76 @@ void kvs_attention(const Config& c, int l, int vis, const Layer& Ly, Work& W, in
     CU(cudaStreamWaitEvent(g_s, K.ev_out, 0));
 }
 
+// ---- IK2_HEAD_SPLIT=1 (two GPUs, one token, greedy): the output head's rows [s, n_rows) on GPU 1 (a copy of its planar Q8 rows), the lower rows on
+// GPU 0; each card's best logit, the larger wins (a tie to the lower index, as one argmax would): the same token, the head's 0.86 ms about halved
+struct HeadSplit {
+    bool on = false;
+    int s = 0, nv1 = 0;             // rows on GPU 0; GPU 1's rows that are words
+    int8_t* q8 = nullptr;           // on GPU 1: rows [s, n_rows)
+    uint16_t* q8d = nullptr;
+    float *x1 = nullptr, *lg1 = nullptr;
+    int *am1 = nullptr, *mail = nullptr;   // am1 on GPU 1, mail on GPU 0
+    cudaEvent_t ev_in = nullptr, ev_out = nullptr;
+    int n_sm = 68;
+} g_hs;
+void hs_init(Model& M) {
+    if (!(getenv("IK2_HEAD_SPLIT") && std::atoi(getenv("IK2_HEAD_SPLIT")))) return;
+    auto no = [&](const char* why) { std::fprintf(stderr, "NOTE maya-ik2: IK2_HEAD_SPLIT=1 is off: %s\n", why); };
+    const Config& c = M.c;
+    if (!g_two.on) return no("the two-GPU split is not on");
+    if (g_graph || dual()) return no("it needs no CUDA graph");
+    if (!M.out_w.q8) return no("the output head is not planar Q8_0");
+    if (!pf1_peer()) return no("no peer copies between the cards (IK2_PF_PEER=1 checks and enables them)");
+    const int s = ((c.n_rows / 2) + 31) & ~31, n1 = c.n_rows - s;
+    if (n1 <= 0 || c.n_vocab <= s) return no("the head has too few rows");
+    const size_t qb = (size_t) n1 * M.out_w.K, db = (size_t) n1 * (M.out_w.K >> 5) * 2;
+    size_t fr = 0, tot = 0;
+    {
+        DevScope on(g_two.dev);
+        CU(cudaMemGetInfo(&fr, &tot));
+    }
+    if (qb + db + ((size_t) 256 << 20) > fr) return no("GPU 1 has no room for half of the head");
+    g_hs.s = s, g_hs.nv1 = c.n_vocab - s;
+    {
+        DevScope on(g_two.dev);
+        g_hs.q8 = dalloc<int8_t>(qb);
+        g_hs.q8d = dalloc<uint16_t>(db / 2);
+        CU(cudaMemcpyPeer(g_hs.q8, g_two.dev, M.out_w.q8 + (size_t) s * M.out_w.K, 0, qb));
+        CU(cudaMemcpyPeer(g_hs.q8d, g_two.dev, M.out_w.q8d + (size_t) s * (M.out_w.K >> 5), 0, db));
+        g_hs.x1 = dalloc<float>(c.C);
+        g_hs.lg1 = dalloc<float>(n1);
+        g_hs.am1 = dalloc<int>(4);
+        CU(cudaEventCreateWithFlags(&g_hs.ev_out, cudaEventDisableTiming));
+    }
+    {
+        DevScope on(0);
+        g_hs.mail = dalloc<int>(4);
+        CU(cudaEventCreateWithFlags(&g_hs.ev_in, cudaEventDisableTiming));
+    }
+    g_hs.on = true;
+    std::fprintf(stderr, "NOTE maya-ik2: IK2_HEAD_SPLIT=1: the output head's rows %d .. %d on GPU 1 (%.0f MiB), the greedy token's argmax merged\n", s, c.n_rows - 1,
+                 (qb + db) / 1048576.0);
+}
+// the head's product and argmax for one token (W.xq ready on g_s), the token in W.argmax_d[0] on g_s
+void hs_head(const Model& M, Work& W) {
+    const Config& c = M.c;
+    HeadSplit& H = g_hs;
+    k::hs_push(W.xq, H.x1, c.C, g_s);
+    CU(cudaEventRecord(H.ev_in, g_s));
+    {
+        DevScope on(g_two.dev);
+        CU(cudaStreamWaitEvent(g_two.s, H.ev_in, 0));
+        k::mv_q8p(H.q8, H.q8d, c.n_rows - H.s, M.out_w.K, H.x1, H.lg1, g_two.s);
+        k::argmax_sum(H.lg1, nullptr, nullptr, H.nv1, H.am1, g_two.s);
+        k::hs_finish(H.lg1, H.am1, H.s, H.mail, g_two.s);
+        CU(cudaEventRecord(H.ev_out, g_two.s));
+    }
+    k::mv_q8p(M.out_w.q8, M.out_w.q8d, H.s, M.out_w.K, W.xq, W.logits, g_s);
+    k::argmax_sum(W.logits, nullptr, nullptr, H.s, W.argmax_d, g_s);
+    CU(cudaStreamWaitEvent(g_s, H.ev_out, 0));
+    k::hs_merge(W.logits, W.argmax_d, H.mail, g_s);
+}
+
 // a window of T tokens at positions pos0 .. pos0 + T - 1 on one visit (the block path, FP16 cache, tokens' kernels): the same split.  q16 rows
 // q_ld apart, r r_ld, gate gate_ld; W.sink [T][H]; the outputs W.o and W.x16 [T][H][D] - GPU 1 stores its heads' rows in place.
 bool kvs_attention_win(const Config& c, int l, int vis, const Layer& Ly, Work& W, int pos0, int T, uint16_t* q16, int q_ld,
@@ -3661,11 +3731,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
-        mv1(M.out_w, W.xq, W.logits);
+        const bool hsplit = g_hs.on && out_mode == OutMode::kArgmax;
+        if (hsplit) hs_head(M, W);
+        else mv1(M.out_w, W.xq, W.logits);
         dp_mark(7);
         if (g_dp.on) g_dp.enq += (now() - g_dp.t_enq0) * 1e3;   // (the host's time to enqueue the whole token)
         if (out_mode == OutMode::kArgmax) {
-            k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
+            if (!hsplit) k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
         } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
             k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
@@ -9085,6 +9157,7 @@ int main(int argc, char** argv) {
         if (g_two.want && two_setup(M, EC, off_value))
             g_graph = g_graph && !g_two.mail && g_two.link.all_peer && getenv("IK2_TWO_GRAPH") && std::atoi(getenv("IK2_TWO_GRAPH"));
         if (g_two.on) kvs_init(M);
+        if (g_two.on) hs_init(M);
         int n_tier = 0;
         for (int i = 0; i < c.n_layer * c.E; ++i) n_tier += EC.loc[i] >= 0;
         size_t st_b = 0;

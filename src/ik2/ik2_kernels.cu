@@ -8925,6 +8925,36 @@ __global__ void kvs_push_kernel(const uint16_t* __restrict__ kc, const uint16_t*
         ((uint4*) (v1 + rr * nG * kFaD))[c] = *sv;
     }
 }
+// ---- IK2_HEAD_SPLIT=1 (two GPUs, one token's greedy head): the output head's rows split between the cards.  GPU 0 stores the hidden row into
+// GPU 1's buffer, each card takes the argmax of its rows' logits, GPU 1 stores its best (index, value) into GPU 0's mailbox, GPU 0 merges.
+__global__ void hs_push_kernel(const float* __restrict__ x, float* __restrict__ x1, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x1[i] = x[i];
+}
+__global__ void hs_finish_kernel(const float* __restrict__ lg1, const int* __restrict__ am1, int base, int* __restrict__ mail) {
+    if (threadIdx.x) return;
+    const int i = am1[0];
+    mail[0] = base + i;
+    mail[1] = __float_as_int(lg1[i]);
+}
+// the lower rows' best (argmax_d[0], its logit in lg0) against the upper rows' (mail): the upper wins only on a strictly larger logit, so ties go
+// to the lower index as argmax's own rule does
+__global__ void hs_merge_kernel(const float* __restrict__ lg0, int* __restrict__ argmax_d, const int* __restrict__ mail) {
+    if (threadIdx.x) return;
+    const float v0 = lg0[argmax_d[0]], v1 = __int_as_float(mail[1]);
+    if (v1 > v0) argmax_d[0] = mail[0];
+}
+void hs_push(const float* x, float* x1, int n, cudaStream_t s) {
+    hs_push_kernel<<<(n + 255) / 256, 256, 0, s>>>(x, x1, n);
+    check("hs_push");
+}
+void hs_finish(const float* lg1, const int* am1, int base, int* mail, cudaStream_t s) {
+    hs_finish_kernel<<<1, 32, 0, s>>>(lg1, am1, base, mail);
+    check("hs_finish");
+}
+void hs_merge(const float* lg0, int* argmax_d, const int* mail, cudaStream_t s) {
+    hs_merge_kernel<<<1, 32, 0, s>>>(lg0, argmax_d, mail);
+    check("hs_merge");
+}
 void kvs_push(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t* k1, uint16_t* v1, int row0, int rows,
               const uint16_t* q, uint16_t* q1, int nq, const float* r, float* r1, int nr, const float* sink, float* sink1,
               int nsk, const float* gate, float* gate1, int ng, const int* pos, int* pos1, int n_sm, cudaStream_t s) {
