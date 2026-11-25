@@ -485,7 +485,13 @@ bool attn_decode_mma_toks_f16(const uint16_t* q16, int q_ld, const float* r, int
                               const uint16_t* kc, const uint16_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T,
                               int n_split, float qk_scale, const float* proj, int d_rel, int extent, int window,
                               float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
-                              cudaStream_t s);
+                              cudaStream_t s, int tok_sink = -1, int tok_out = -1, int n_kv = -1);   // (tok_sink / tok_out: values a token's sink / out, -1: H / H * D - IK2_KV_SPLIT_WIN's half of the heads)
+/// IK2_KV_SPLIT_WIN=1: kvs_push for a window of T tokens (q rows q_ld apart, r r_ld, sink sk_ld = H, gate g_ld: the upper nsk heads' values
+/// into GPU 1's compact rows of nq / nr / nsk / ng values, and the T positions)
+void kvs_push_win(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t* k1, uint16_t* v1, int row0, int rows, int T,
+                  const uint16_t* q, int q_ld, uint16_t* q1, int nq, const float* r, int r_ld, float* r1, int nr,
+                  const float* sink, int sk_ld, float* sink1, int nsk, const float* gate, int g_ld, float* gate1, int ng,
+                  const int* pos, int* pos1, int n_sm, cudaStream_t s);
 bool attn_decode_mma_toks_fp8(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
                               const uint8_t* kc, const uint8_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T,
                               int n_split, float qk_scale, float v_inv_scale, const float* proj, int d_rel, int extent,

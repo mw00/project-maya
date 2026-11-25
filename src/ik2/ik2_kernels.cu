@@ -1848,7 +1848,8 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
 __global__ void attn_decode_mma_combine_kernel(const float* __restrict__ o_part_0, const float2* __restrict__ ml_part_0,
                                                int n_split, int H, const float* __restrict__ sink_0, float v_inv,
                                                const int* pos_d, int qpos, int window, const float* __restrict__ gate_0,
-                                               float* out_0, uint16_t* out16_0, size_t tok_part = 0, int tok_gate = 0) {
+                                               float* out_0, uint16_t* out16_0, size_t tok_part = 0, int tok_gate = 0, int tok_sink = -1,
+                                               int tok_out = -1) {
     extern __shared__ float cm_sm[];
     float* red = cm_sm;         // [kFaD] the block's reductions
     float* cw = cm_sm + kFaD;   // [n_split * kWaNW] the warps' weights
@@ -1856,10 +1857,11 @@ __global__ void attn_decode_mma_combine_kernel(const float* __restrict__ o_part_
     const int tz = blockIdx.z;
     const float* __restrict__ o_part = o_part_0 + (size_t) tz * tok_part;
     const float2* __restrict__ ml_part = (const float2*) ((const float*) ml_part_0 + (size_t) tz * tok_part);
-    const float* __restrict__ sink = sink_0 + (size_t) tz * H;
+    const float* __restrict__ sink = sink_0 + (size_t) tz * (tok_sink < 0 ? H : tok_sink);   // (tok_sink, tok_out: a window's half of the heads, the full rows' stride)
     const float* __restrict__ gate = gate_0 ? gate_0 + (size_t) tz * tok_gate : nullptr;
-    float* out = out_0 + (size_t) tz * H * kFaD;
-    uint16_t* out16 = out16_0 ? out16_0 + (size_t) tz * H * kFaD : nullptr;
+    const size_t t_out = tok_out < 0 ? (size_t) H * kFaD : (size_t) tok_out;
+    float* out = out_0 + (size_t) tz * t_out;
+    uint16_t* out16 = out16_0 ? out16_0 + (size_t) tz * t_out : nullptr;
     if (pos_d) qpos = pos_d[tz];
     int k_lo, n_steps;
     const int n_act = wa_active(qpos, window, n_split * kWaNW, k_lo, n_steps);
@@ -8932,6 +8934,45 @@ void kvs_push(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t*
                                             gate1, ng, pos, pos1);
     check("kvs_push");
 }
+// kvs_push for a window of T tokens: the new rows as kvs_push's, and the upper heads' share of every token's q (rows q_ld apart), r (r_ld),
+// sink (sk_ld) and gate (g_ld) into GPU 1's compact rows (nq, nr, nsk, ng values a token), and the T positions
+__global__ void kvs_push_win_kernel(const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc, int KVh, int g0,
+                                    uint16_t* __restrict__ k1, uint16_t* __restrict__ v1, int row0, int rows, int T,
+                                    const uint16_t* __restrict__ q, int q_ld, uint16_t* __restrict__ q1, int nq,
+                                    const float* __restrict__ r, int r_ld, float* __restrict__ r1, int nr,
+                                    const float* __restrict__ sink, int sk_ld, float* __restrict__ sink1, int nsk,
+                                    const float* __restrict__ gate, int g_ld, float* __restrict__ gate1, int ng,
+                                    const int* __restrict__ pos, int* __restrict__ pos1) {
+    if (blockIdx.x == 0) {
+        for (int t = 0; t < T; ++t) {
+            for (int i = threadIdx.x; i < nq; i += blockDim.x) q1[(size_t) t * nq + i] = q[(size_t) t * q_ld + (size_t) (sk_ld - nsk) * kFaD + i];
+            for (int i = threadIdx.x; i < nr; i += blockDim.x) r1[(size_t) t * nr + i] = r[(size_t) t * r_ld + i + (size_t) (nr == 0 ? 0 : (sk_ld - nsk) * (nr / nsk))];
+            for (int i = threadIdx.x; i < nsk; i += blockDim.x) sink1[(size_t) t * nsk + i] = sink[(size_t) t * sk_ld + (sk_ld - nsk) + i];
+            for (int i = threadIdx.x; i < ng; i += blockDim.x) gate1[(size_t) t * ng + i] = gate[(size_t) t * g_ld + (size_t) (sk_ld - nsk) * kFaD + i];
+        }
+        for (int t = threadIdx.x; t < T; t += blockDim.x) pos1[t] = pos[t];
+    }
+    const int nG = KVh - g0, nvec = nG * (kFaD / 8);
+    const size_t total = (size_t) rows * nvec;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const size_t rr = (size_t) row0 + i / nvec;
+        const int c = (int) (i % nvec);
+        const uint4* sk = (const uint4*) (kc + rr * KVh * kFaD + (size_t) g0 * kFaD) + c;
+        const uint4* sv = (const uint4*) (vc + rr * KVh * kFaD + (size_t) g0 * kFaD) + c;
+        ((uint4*) (k1 + rr * nG * kFaD))[c] = *sk;
+        ((uint4*) (v1 + rr * nG * kFaD))[c] = *sv;
+    }
+}
+void kvs_push_win(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t* k1, uint16_t* v1, int row0, int rows, int T,
+                  const uint16_t* q, int q_ld, uint16_t* q1, int nq, const float* r, int r_ld, float* r1, int nr,
+                  const float* sink, int sk_ld, float* sink1, int nsk, const float* gate, int g_ld, float* gate1, int ng,
+                  const int* pos, int* pos1, int n_sm, cudaStream_t s) {
+    const size_t total = (size_t) std::max(rows, 0) * (KVh - g0) * (kFaD / 8);
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>((total + 255) / 256, (size_t) n_sm * 8));
+    kvs_push_win_kernel<<<blocks, 256, 0, s>>>(kc, vc, KVh, g0, k1, v1, row0, rows, T, q, q_ld, q1, nq, r, r_ld, r1, nr, sink, sk_ld,
+                                                sink1, nsk, gate, g_ld, gate1, ng, pos, pos1);
+    check("kvs_push_win");
+}
 void attn_decode_mma_f16(const uint16_t* q16, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
                          int kv_cap, int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale,
                          const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
@@ -8955,8 +8996,9 @@ static bool attn_decode_mma_toks_impl(const uint16_t* q16, int q_ld, const float
                                       const KV* kc, const KV* vc, int kv_cap, int H, int Hkv, const int* pos, int T,
                                       int n_split, float qk_scale, float v_inv, const float* proj, int d_rel, int extent,
                                       int window, float* scratch, float* out, const float* gate, int gate_ld,
-                                      uint16_t* out16, cudaStream_t s) {
+                                      uint16_t* out16, cudaStream_t s, int tok_sink = -1, int tok_out = -1, int n_kv = -1) {
     if (arch_class() == 70 || T < 1) return false;
+    const int nG = n_kv > 0 ? n_kv : Hkv;   // (n_kv: only the first K / V heads' groups, of the full cache - IK2_KV_SPLIT_WIN's GPU 0)
     if (H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) {
         std::fprintf(stderr, "ik2::k::attn_decode_mma_toks: %d heads on %d, %d splits, a cache of %d\n", H, Hkv, n_split,
                      kv_cap);
@@ -8985,7 +9027,7 @@ static bool attn_decode_mma_toks_impl(const uint16_t* q16, int q_ld, const float
     const int NC = T * (H / Hkv);
     const bool share = share_on && window >= (1 << 30) && kv_cap == 0 && T >= 2 && T <= 8 && NC <= 24;
     if (share) {
-        const dim3 grid((unsigned) Hkv, (unsigned) n_split);
+        const dim3 grid((unsigned) nG, (unsigned) n_split);
 #define IK2_WIN_LAUNCH(NT)                                                                                            \
     attn_decode_mma_win_kernel<KV, NT><<<grid, kWaNW * 32, 0, s>>>(q16, q_ld, kc, vc, kv_cap, H, Hkv, pos, T, qk_scale, \
                                                                    r, r_ld, proj, d_rel, rel4, extent, n_split, o_part, \
@@ -8996,13 +9038,13 @@ static bool attn_decode_mma_toks_impl(const uint16_t* q16, int q_ld, const float
 #undef IK2_WIN_LAUNCH
         check("attn_decode_mma_toks (shared)");
     }
-    attn_decode_mma_kernel<KV><<<dim3((unsigned) Hkv, (unsigned) n_split, (unsigned) T), kWaNW * 32, 0, s>>>(
+    attn_decode_mma_kernel<KV><<<dim3((unsigned) nG, (unsigned) n_split, (unsigned) T), kWaNW * 32, 0, s>>>(
         q16, kc, vc, kv_cap, H, Hkv, pos, 0, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part, ml_part, 0,
         q_ld, r_ld, part, share ? T : 0);
     check("attn_decode_mma_toks");
-    attn_decode_mma_combine_kernel<<<dim3((unsigned) H, 1, (unsigned) T), kFaD,
+    attn_decode_mma_combine_kernel<<<dim3((unsigned) (nG * (H / Hkv)), 1, (unsigned) T), kFaD,
                                      (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
-        o_part, ml_part, n_split, H, sink, v_inv, pos, 0, window, gate, out, out16, part, gate_ld);
+        o_part, ml_part, n_split, H, sink, v_inv, pos, 0, window, gate, out, out16, part, gate_ld, tok_sink, tok_out);
     check("attn_decode_mma_toks (combine)");
     return true;
 }
@@ -9010,9 +9052,9 @@ bool attn_decode_mma_toks_f16(const uint16_t* q16, int q_ld, const float* r, int
                               const uint16_t* kc, const uint16_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T,
                               int n_split, float qk_scale, const float* proj, int d_rel, int extent, int window,
                               float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
-                              cudaStream_t s) {
+                              cudaStream_t s, int tok_sink, int tok_out, int n_kv) {
     return attn_decode_mma_toks_impl(q16, q_ld, r, r_ld, sink, kc, vc, kv_cap, H, Hkv, pos, T, n_split, qk_scale, 1.0f,
-                                     proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+                                     proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s, tok_sink, tok_out, n_kv);
 }
 bool attn_decode_mma_toks_fp8(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
                               const uint8_t* kc, const uint8_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T,

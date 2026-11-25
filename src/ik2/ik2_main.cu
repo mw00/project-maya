@@ -3083,6 +3083,12 @@ struct KvSplit {
     uint16_t* q1 = nullptr;
     float *r1 = nullptr, *sink1 = nullptr, *gate1 = nullptr, *scr1 = nullptr;
     int* pos1 = nullptr;
+    // IK2_KV_SPLIT_WIN=1: a verify window's attention (up to kWin tokens) split the same way - GPU 1's compact rows of the upper heads' q, r,
+    // sink and gate per token (its half's strides) and its partials
+    static constexpr int kWin = 8;   // (= kBlockMax)
+    bool win = false;
+    uint16_t* qw = nullptr;
+    float *rw = nullptr, *skw = nullptr, *gw = nullptr, *scrw = nullptr;
     cudaEvent_t ev_in = nullptr, ev_out = nullptr;
     int n_sm = 68;
 } g_kvs;
@@ -3128,7 +3134,16 @@ void kvs_init(Model& M) {
         g_kvs.r1 = dalloc<float>((size_t) h2 * c.d_rel);
         g_kvs.sink1 = dalloc<float>(h2);
         g_kvs.gate1 = dalloc<float>((size_t) h2 * c.D);
-        g_kvs.pos1 = dalloc<int>(4);
+        g_kvs.pos1 = dalloc<int>(KvSplit::kWin);
+        if (getenv("IK2_KV_SPLIT_WIN") && std::atoi(getenv("IK2_KV_SPLIT_WIN"))) {
+            const int W8 = KvSplit::kWin;
+            g_kvs.qw = dalloc<uint16_t>((size_t) W8 * h2 * c.D);
+            g_kvs.rw = dalloc<float>((size_t) W8 * h2 * c.d_rel);
+            g_kvs.skw = dalloc<float>((size_t) W8 * h2);
+            g_kvs.gw = dalloc<float>((size_t) W8 * h2 * c.D);
+            g_kvs.scrw = dalloc<float>((size_t) W8 * k::attn_decode_mma_scratch(h2, 64));
+            g_kvs.win = true;
+        }
         g_kvs.scr1 = dalloc<float>(k::attn_decode_mma_scratch(h2, 64));
         CU(cudaEventCreateWithFlags(&g_kvs.ev_out, cudaEventDisableTiming));
     }
@@ -3138,8 +3153,8 @@ void kvs_init(Model& M) {
         CU(cudaDeviceGetAttribute(&g_kvs.n_sm, cudaDevAttrMultiProcessorCount, 0));
     }
     g_kvs.on = true;
-    std::fprintf(stderr, "NOTE maya-ik2: IK2_KV_SPLIT=1: the full-attention visits' K / V heads split between the cards for a token's attention (%.2f GiB of cache on GPU 1)\n",
-                 need / 1073741824.0);
+    std::fprintf(stderr, "NOTE maya-ik2: IK2_KV_SPLIT=1: the full-attention visits' K / V heads split between the cards for a token's attention (%.2f GiB of cache on GPU 1)%s\n",
+                 need / 1073741824.0, g_kvs.win ? "; IK2_KV_SPLIT_WIN=1: a verify window's attention too" : "");
 }
 // one visit's attention for a token on both cards (see KvSplit); on g_s, which waits for GPU 1's half at the end
 void kvs_attention(const Config& c, int l, int vis, const Layer& Ly, Work& W, int qpos, uint16_t* q16, const float* r_p,
@@ -3167,6 +3182,92 @@ void kvs_attention(const Config& c, int l, int vis, const Layer& Ly, Work& W, in
         CU(cudaEventRecord(K.ev_out, g_two.s));
     }
     CU(cudaStreamWaitEvent(g_s, K.ev_out, 0));
+}
+
+// a window of T tokens at positions pos0 .. pos0 + T - 1 on one visit (the block path, FP16 cache, tokens' kernels): the same split.  q16 rows
+// q_ld apart, r r_ld, gate gate_ld; W.sink [T][H]; the outputs W.o and W.x16 [T][H][D] - GPU 1 stores its heads' rows in place.
+bool kvs_attention_win(const Config& c, int l, int vis, const Layer& Ly, Work& W, int pos0, int T, uint16_t* q16, int q_ld,
+                       const float* r_p, int r_ld, const float* gate_p, int gate_ld, int ns, float qk_scale, int extent, int window) {
+    KvSplit& K = g_kvs;
+    KvSplit::Vis& V = K.v[vis];
+    const int h2 = c.H / 2, g0 = c.KV / 2;
+    if ((size_t) T * k::attn_decode_mma_scratch(c.H, ns) > W.lg_cap) return false;   // (the full-width path's own limit)
+    // IK2_KV_SPLIT_WIN_CHECK=1 (debug): the full-width attention first into reference buffers, compared with the split's outputs below
+    static const bool check = getenv("IK2_KV_SPLIT_WIN_CHECK") && std::atoi(getenv("IK2_KV_SPLIT_WIN_CHECK"));
+    static float* ref_o = nullptr;
+    static uint16_t* ref_16 = nullptr;
+    static float* ref2_o = nullptr;   // (a second reference run: is the reference itself stable?)
+    const size_t HDn = (size_t) c.H * c.D;
+    if (check) {
+        if (!ref_o) {
+            ref_o = dalloc<float>((size_t) KvSplit::kWin * HDn);
+            ref_16 = dalloc<uint16_t>((size_t) KvSplit::kWin * HDn);
+            ref2_o = dalloc<float>((size_t) KvSplit::kWin * HDn);
+        }
+        if (!k::attn_decode_mma_toks_f16(q16, q_ld, r_p, r_ld, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, T, ns, qk_scale, Ly.rel_proj,
+                                         c.d_rel, extent, window, W.lg, ref_o, gate_p, gate_ld, ref_16, g_s))
+            die("IK2_KV_SPLIT_WIN_CHECK: the reference attention was not launched");
+        if (!k::attn_decode_mma_toks_f16(q16, q_ld, r_p, r_ld, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, T, ns, qk_scale, Ly.rel_proj,
+                                         c.d_rel, extent, window, W.lg, ref2_o, gate_p, gate_ld, ref_16, g_s))
+            die("IK2_KV_SPLIT_WIN_CHECK: the second reference attention was not launched");
+    }
+    const int from = std::min(V.synced, pos0), rows = pos0 + T - from;
+    k::kvs_push_win(Ly.kc, Ly.vc, c.KV, g0, V.k, V.v, from, rows, T, q16, q_ld, K.qw, h2 * c.D, r_p, r_ld, K.rw, h2 * c.d_rel, W.sink, c.H,
+                    K.skw, h2, gate_p, gate_ld, K.gw, h2 * c.D, W.pos, K.pos1, K.n_sm, g_s);
+    V.synced = pos0 + T;
+    static int n_calls = 0;
+    if (getenv("IK2_DPROF") && ++n_calls <= 3)
+        std::fprintf(stderr, "NOTE kvs_attention_win: visit %d (layer %d), %d tokens from position %d: %d rows pushed\n", vis, l, T, pos0, rows);
+    CU(cudaEventRecord(K.ev_in, g_s));
+    // GPU 0's half: the first g0 K / V heads' groups of the full cache and rows (the strides are the full path's)
+    if (!k::attn_decode_mma_toks_f16(q16, q_ld, r_p, r_ld, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, T, ns, qk_scale, Ly.rel_proj, c.d_rel,
+                                     extent, window, W.lg, W.o, gate_p, gate_ld, q16, g_s, -1, -1, g0))
+        die("the block path (IK2_KV_SPLIT_WIN): GPU 0's half of the window's attention was not launched");
+    {
+        DevScope on(g_two.dev);
+        CU(cudaStreamWaitEvent(g_two.s, K.ev_in, 0));
+        if (!k::attn_decode_mma_toks_f16(K.qw, h2 * c.D, K.rw, h2 * c.d_rel, K.skw, V.k, V.v, 0, h2, g0, K.pos1, T, ns, qk_scale,
+                                         K.rel1[l], c.d_rel, extent, window, K.scrw, W.o + (size_t) h2 * c.D, K.gw, h2 * c.D,
+                                         W.x16 + (size_t) h2 * c.D, g_two.s, h2, c.H * c.D))
+            die("the block path (IK2_KV_SPLIT_WIN): GPU 1's half of the window's attention was not launched");
+        CU(cudaEventRecord(K.ev_out, g_two.s));
+    }
+    CU(cudaStreamWaitEvent(g_s, K.ev_out, 0));
+    if (check) {
+        CU(cudaStreamSynchronize(g_s));
+        std::vector<float> a(T * HDn), b(T * HDn);
+        std::vector<uint16_t> a16(T * HDn), b16(T * HDn);
+        CU(cudaMemcpy(a.data(), W.o, T * HDn * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(b.data(), ref_o, T * HDn * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(a16.data(), W.x16, T * HDn * 2, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(b16.data(), ref_16, T * HDn * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> b2(T * HDn);
+        CU(cudaMemcpy(b2.data(), ref2_o, T * HDn * 4, cudaMemcpyDeviceToHost));
+        size_t r12 = 0, s2 = 0, s_lo = 0, s_hi = 0;
+        for (size_t i = 0; i < T * HDn; ++i) {
+            r12 += std::memcmp(&b[i], &b2[i], 4) != 0;
+            s2 += std::memcmp(&a[i], &b2[i], 4) != 0;
+            if (std::memcmp(&a[i], &b[i], 4)) ((i % HDn) < HDn / 2 ? s_lo : s_hi)++;
+        }
+        static int n_ref = 0;
+        if (++n_ref <= 12)
+            std::fprintf(stderr, "NOTE kvs_win_check2: visit %d: reference vs reference again %zu differ; split vs reference %zu (lower heads %zu, upper %zu); split vs 2nd reference %zu\n",
+                         vis, r12, s_lo + s_hi, s_lo, s_hi, s2);
+        size_t bad = 0, bad16 = 0, first = (size_t) -1;
+        for (size_t i = 0; i < T * HDn; ++i) {
+            if (std::memcmp(&a[i], &b[i], 4)) { if (first == (size_t) -1) first = i; ++bad; }
+            bad16 += a16[i] != b16[i];
+        }
+        static int n_bad = 0, n_all = 0;
+        ++n_all;
+        if (bad || bad16) {
+            if (++n_bad <= 12)
+                std::fprintf(stderr, "NOTE kvs_win_check: visit %d layer %d T=%d pos0=%d: %zu of %zu floats and %zu halves differ; first at token %zu head %zu dim %zu (%.9g vs ref %.9g)\n",
+                             vis, l, T, pos0, bad, (size_t) T * HDn, bad16, first / HDn, (first % HDn) / c.D, first % c.D, a[first], b[first]);
+        }
+        if (n_all % 2000 == 0) std::fprintf(stderr, "NOTE kvs_win_check: %d windows checked, %d differ\n", n_all, n_bad);
+    }
+    return true;
 }
 
 // ---- IK2_DPROF=1: where a decoded token's time goes (the two-GPU split's token path, no CUDA graph): GPU events at the phase
@@ -4557,6 +4658,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                     k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T,
                                             c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
                                             c.alpha, c.n_floor, Ly.kv_cap, W.x16, g_s, Ly.sink16, W.xq, C, W.sink);
+                    if (g_kvs.win && !Ly.sliding && g_kvs.v[vis].k && T >= 2 && T <= KvSplit::kWin)
+                        toks = kvs_attention_win(c, l, vis, Ly, W, g_blk.pos_h[0], T, W.x16, HD, r_p, r_ld, gate_p, gate_ld, ns,
+                                                 qk_scale, extent, window);
+                    if (!toks)
                     toks = k::attn_decode_mma_toks_f16(W.x16, HD, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos,
                                                        T, ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o,
                                                        gate_p, gate_ld, W.x16, g_s);
