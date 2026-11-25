@@ -1,0 +1,7 @@
+# Development tools of this repository, for editors and coding agents. Maya's packaging is setup.py's: this file only
+# pins the tools, and nothing of it ships. There is no [project] table on purpose (setuptools reads that one too), so
+# uv takes no Python minimum from here and locks for 3.13 or newer, which only these tools need.
+[dependency-groups]
+dev = [
+    "basedpyright>=1.40.2",
+]
