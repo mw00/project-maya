@@ -1,6 +1,7 @@
 // tests/ik2_off_bench.cu - the lane's GPU kernels (ik2_off.cu: off_gate_up_x, off_down_x) alone at Mini's sizes: K slots of NVFP4 experts, the
 // time of each launch and the bytes it reads a second.  nvcc-free: cmake --build build-test --target ik2_off_bench
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -108,6 +109,130 @@ __global__ void __launch_bounds__(256) gu_variant(const uint8_t* const* blob, co
     if (t == 0 && r < F) h[(size_t) slot * F + r] = d;
 }
 
+// ---- tiled forms: a stage's bytes of 64 row streams loaded as vectors into registers one stage ahead, stored to shared memory, and the chains
+// read their words from there - the same arithmetic in the same order as ik2_off.cu's kernels (chain c of a row: sub-blocks c, c + 4, ..; then
+// (c0 + c1) + (c2 + c3), the 16-way tree)
+constexpr int kStageBlk = 4;                    // a stage: 4 blocks of 36 bytes = 144 bytes of a row
+constexpr int kStageB = kStageBlk * 36;
+__device__ __forceinline__ void stage_compute(const uint8_t* sm_stream, int blk0, int nblk, int c, const float* xs, float* acc) {
+    for (int b = 0; b < kStageBlk; ++b) {
+        if (blk0 + b >= nblk) break;
+        const uint32_t* sw = (const uint32_t*) (sm_stream + b * 36);
+        const uint32_t sc = sw[0], q0 = sw[1 + 2 * c], q1 = sw[2 + 2 * c];
+        float w[16];
+        decode16(q0, q1, x::ue4m3((uint8_t) (sc >> (8 * c))), w);
+        const float* xp = xs + 16 * (4 * (blk0 + b) + c);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) acc[j] = x::fma(xp[j], w[j], acc[j]);
+    }
+}
+__global__ void __launch_bounds__(256) gu_tiled(const uint8_t* const* blob, const int* cls, size_t eb0, const float* __restrict__ xin, int C, int F,
+                                                const float* __restrict__ sg, const float* __restrict__ su, float gcap, float ucap, float* __restrict__ h) {
+    const int slot = blockIdx.y;
+    const uint8_t* base = blob[slot];
+    if (cls[slot] || !base) return;
+    extern __shared__ __align__(16) uint8_t smem[];
+    float* xs = (float*) smem;                                   // [C]
+    uint8_t* sm = smem + (size_t) C * 4;                         // [64 streams][kStageB]
+    for (int i = threadIdx.x; i < C; i += blockDim.x) xs[i] = xin[i];
+    const int rib = threadIdx.x >> 3, t = threadIdx.x & 7, g = t >> 2, c = t & 3, sidx = rib * 2 + g;
+    const size_t rb = x::row_bytes(x::kNVFP4, C);
+    const int nblk = C / 64, nst = (nblk + kStageBlk - 1) / kStageBlk;
+    constexpr int kVec = kStageB / 16;                           // 9 vectors a stream a stage
+    uint4 pf[3];
+    auto load_stage = [&](int st) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int v = threadIdx.x + i * 256;
+            pf[i] = make_uint4(0, 0, 0, 0);
+            if (v < 64 * kVec) {
+                const int stream = v / kVec, vec = v % kVec, rl = blockIdx.x * 32 + (stream >> 1);
+                const int off = st * kStageB + vec * 16;
+                if (rl < F && off < (int) rb) pf[i] = *(const uint4*) (base + ((stream & 1) ? eb0 : 0) + (size_t) rl * rb + off);
+            }
+        }
+    };
+    auto store_stage = [&]() {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int v = threadIdx.x + i * 256;
+            if (v < 64 * kVec) *(uint4*) (sm + (v / kVec) * kStageB + (v % kVec) * 16) = pf[i];
+        }
+    };
+    float acc[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) acc[j] = 0.0f;
+    load_stage(0);
+    store_stage();
+    __syncthreads();
+    for (int st = 0; st < nst; ++st) {
+        if (st + 1 < nst) load_stage(st + 1);
+        stage_compute(sm + sidx * kStageB, st * kStageBlk, nblk, c, xs, acc);
+        __syncthreads();
+        if (st + 1 < nst) store_stage();
+        __syncthreads();
+    }
+    for (int j = 0; j < 16; ++j) acc[j] = x::add(acc[j], __shfl_xor_sync(0xffffffffu, acc[j], 1));
+    for (int j = 0; j < 16; ++j) acc[j] = x::add(acc[j], __shfl_xor_sync(0xffffffffu, acc[j], 2));
+    const float d = x::tree16(acc);
+    const float du = __shfl_down_sync(0xffffffffu, d, 4);
+    const int r = blockIdx.x * 32 + rib;
+    if (t == 0 && r < F) h[(size_t) slot * F + r] = x::swiglu(x::mul(d, sg[slot]), x::mul(du, su[slot]), gcap, ucap);
+}
+// down: 64 rows, 4 chains a row, 8-byte vectors (a row starts at a multiple of 8, not 16)
+__global__ void __launch_bounds__(256) dn_tiled(const uint8_t* const* blob, const int* cls, size_t off_down, const float* __restrict__ hin, int C, int F,
+                                                float* __restrict__ y) {
+    const int slot = blockIdx.y;
+    const uint8_t* base = blob[slot];
+    if (cls[slot] || !base) return;
+    extern __shared__ __align__(16) uint8_t smem[];
+    float* xs = (float*) smem;                                   // [F]
+    uint8_t* sm = smem + (((size_t) F * 4 + 15) & ~(size_t) 15);
+    for (int i = threadIdx.x; i < F; i += blockDim.x) xs[i] = hin[(size_t) slot * F + i];
+    const int rib = threadIdx.x >> 2, c = threadIdx.x & 3;
+    const size_t rb = x::row_bytes(x::kNVFP4, F);
+    const int nblk = F / 64, nst = (nblk + kStageBlk - 1) / kStageBlk;
+    constexpr int kVec = kStageB / 8;                            // 18 vectors a stream a stage
+    uint2 pf[5];
+    auto load_stage = [&](int st) {
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            const int v = threadIdx.x + i * 256;
+            pf[i] = make_uint2(0, 0);
+            if (v < 64 * kVec) {
+                const int stream = v / kVec, vec = v % kVec, rl = blockIdx.x * 64 + stream;
+                const int off = st * kStageB + vec * 8;
+                if (rl < C && off < (int) rb) pf[i] = *(const uint2*) (base + off_down + (size_t) rl * rb + off);
+            }
+        }
+    };
+    auto store_stage = [&]() {
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            const int v = threadIdx.x + i * 256;
+            if (v < 64 * kVec) *(uint2*) (sm + (v / kVec) * kStageB + (v % kVec) * 8) = pf[i];
+        }
+    };
+    float acc[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) acc[j] = 0.0f;
+    load_stage(0);
+    store_stage();
+    __syncthreads();
+    for (int st = 0; st < nst; ++st) {
+        if (st + 1 < nst) load_stage(st + 1);
+        stage_compute(sm + rib * kStageB, st * kStageBlk, nblk, c, xs, acc);
+        __syncthreads();
+        if (st + 1 < nst) store_stage();
+        __syncthreads();
+    }
+    for (int j = 0; j < 16; ++j) acc[j] = x::add(acc[j], __shfl_xor_sync(0xffffffffu, acc[j], 1));
+    for (int j = 0; j < 16; ++j) acc[j] = x::add(acc[j], __shfl_xor_sync(0xffffffffu, acc[j], 2));
+    const float d = x::tree16(acc);
+    const int r = blockIdx.x * 64 + rib;
+    if (c == 0 && r < C) y[(size_t) slot * C + r] = d;
+}
+
 int main(int argc, char** argv) {
     const int C = 2304, F = 1152, K = argc > 1 ? std::atoi(argv[1]) : 8, ty = x::kNVFP4;
     const size_t gb = x::row_bytes(ty, C) * F, db = x::row_bytes(ty, F) * C, eb = 2 * gb + db;
@@ -151,6 +276,29 @@ int main(int argc, char** argv) {
             else gu_variant<kUnroll4><<<g, 256, C * 4>>>(dblob, dcls, gb, dx, C, F, dh);
         };
         std::printf("  variant %-40s %.1f us\n", vn[v], time(launch));
+    }
+    // the tiled forms against the production kernels, bit for bit, and their time
+    {
+        std::vector<float> h0((size_t) K * F), y0((size_t) K * C), h1((size_t) K * F), y1((size_t) K * C);
+        float *dh2, *dy2;
+        CK(cudaMalloc(&dh2, (size_t) K * F * 4)); CK(cudaMalloc(&dy2, (size_t) K * C * 4));
+        k::off_gate_up_x(dblob, dcls, K, ty, gb, dx, C, F, dsg, dsu, 4.0f, 25.0f, dh, nullptr);
+        k::off_down_x(dblob, dcls, K, ty, 2 * gb, dh, C, F, dy, nullptr);
+        const size_t sm_gu = (size_t) C * 4 + 64 * kStageB, sm_dn = (((size_t) F * 4 + 15) & ~(size_t) 15) + 64 * kStageB;
+        CK(cudaFuncSetAttribute(gu_tiled, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_gu));
+        CK(cudaFuncSetAttribute(dn_tiled, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_dn));
+        gu_tiled<<<dim3((F + 31) / 32, K), 256, sm_gu>>>(dblob, dcls, gb, dx, C, F, dsg, dsu, 4.0f, 25.0f, dh2);
+        dn_tiled<<<dim3((C + 63) / 64, K), 256, sm_dn>>>(dblob, dcls, 2 * gb, dh2, C, F, dy2);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h0.data(), dh, h0.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(h1.data(), dh2, h1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(y0.data(), dy, y0.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(y1.data(), dy2, y1.size() * 4, cudaMemcpyDeviceToHost));
+        size_t bh = 0, by = 0;
+        for (size_t i = 0; i < h0.size(); ++i) bh += std::memcmp(&h0[i], &h1[i], 4) != 0;
+        for (size_t i = 0; i < y0.size(); ++i) by += std::memcmp(&y0[i], &y1[i], 4) != 0;
+        const float tg = time([&] { gu_tiled<<<dim3((F + 31) / 32, K), 256, sm_gu>>>(dblob, dcls, gb, dx, C, F, dsg, dsu, 4.0f, 25.0f, dh2); });
+        const float td = time([&] { dn_tiled<<<dim3((C + 63) / 64, K), 256, sm_dn>>>(dblob, dcls, 2 * gb, dh2, C, F, dy2); });
+        std::printf("  TILED: gate/up %.1f us, down %.1f us, together %.1f us; against the production kernels: %zu of %zu h and %zu of %zu y differ in bits\n", tg, td, tg + td, bh,
+                    h0.size(), by, y0.size());
     }
     const double b1 = (double) K * 2 * gb, b2 = (double) K * db;
     std::printf("K=%d NVFP4 C=%d F=%d: gate/up %.1f us (%.0f GB/s), down %.1f us (%.0f GB/s), together %.1f us a visit (%.0f MB; floor at 585 GB/s %.0f us)\n", K, C, F, t1,
