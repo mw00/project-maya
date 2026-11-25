@@ -209,6 +209,8 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         }
         __syncwarp();
     }
+    if (lane == 0 && cnt->mheat)
+        for (int m = 0; m < nm; ++m) atomicAdd(cnt->mheat + key0 + top[miss[m]], 1u);
     // the split: n_cpu of the nm misses on the lane, the rest fetched - the one whose slower side ends first
     const LaneCost cs = *cost;
     int n_cpu = 0;

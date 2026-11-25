@@ -2064,6 +2064,8 @@ struct OffState {
     k::OffFetch* flw = nullptr;
     k::OffCount* cnt = nullptr;         // (device)
     uint32_t* heat = nullptr;           // [n_layer * E] (device): picks since load
+    size_t mheat_n = 0;
+    uint32_t* mheat = nullptr;          // [n_layer * E] (device, IK2_MISSPROF): misses in this DPROF window
     int blocks = 0;                     // off_fetch_copy's grid
     uint64_t tick = ~0ull;              // the cache's tick the tables were made at (a prompt moves experts)
     // the lane-parity mode (IK2_LANE): the CPU lane's mailboxes (mapped host memory) and the split's figures
@@ -3371,6 +3373,34 @@ void dp1_mark(cudaStream_t st) {   // (GPU 1 current)
     }
     CU(cudaEventRecord(g_dp.e1[g_dp.n1++], st));
 }
+// IK2_MISSPROF=1 (with IK2_DPROF): per 100 tokens, the misses by expert - how many, how many experts, and how much of the
+// window's misses sit on the experts that missed most in the window before (what a tier refreshed from recent use could hold)
+void missprof_note() {
+    if (!g_offs.mheat) return;
+    static std::vector<uint32_t> prev_top;   // keys of the 300 / 600 most-missed experts of the last window, best first
+    static std::vector<uint32_t> prev_all;   // counts of the last window
+    const size_t N = g_offs.mheat_n;
+    std::vector<uint32_t> m(N);
+    CU(cudaMemcpy(m.data(), g_offs.mheat, N * 4, cudaMemcpyDeviceToHost));
+    if (prev_all.size() != N) prev_all.assign(N, 0);
+    for (size_t i = 0; i < N; ++i) { const uint32_t t = m[i]; m[i] -= prev_all[i]; prev_all[i] = t; }   // (the counter only grows: tier_refresh reads it too)
+    uint64_t tot = 0, rep = 0, dist = 0;
+    for (uint32_t v : m) tot += v, dist += v > 0, rep += v > 1 ? v : 0;
+    std::vector<uint32_t> ord(N);
+    for (size_t i = 0; i < N; ++i) ord[i] = (uint32_t) i;
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return m[a] > m[b]; });
+    auto cover = [&](size_t top) { uint64_t s = 0; for (size_t i = 0; i < top && i < N; ++i) s += m[ord[i]]; return tot ? 100.0 * s / tot : 0.0; };
+    auto prevcover = [&](size_t top) {
+        uint64_t s = 0;
+        for (size_t i = 0; i < top && i < prev_top.size(); ++i) s += m[prev_top[i]];
+        return tot ? 100.0 * s / tot : 0.0;
+    };
+    std::fprintf(stderr, "NOTE miss profile (100 tokens): %.1f misses a token, %llu distinct experts of %zu, %.1f%% of misses on an expert missing >= 2 times | "
+                 "top 50/150/300/600 of THIS window hold %.1f/%.1f/%.1f/%.1f%% | the same from the window BEFORE: %.1f/%.1f/%.1f/%.1f%%\n",
+                 tot / 100.0, (unsigned long long) dist, N, tot ? 100.0 * rep / tot : 0.0, cover(50), cover(150), cover(300), cover(600),
+                 prevcover(50), prevcover(150), prevcover(300), prevcover(600));
+    prev_top.assign(ord.begin(), ord.begin() + std::min<size_t>(600, N));
+}
 void dp_begin() {   // (the token before is done: its events are read, then this token's first mark)
     static const bool want = getenv("IK2_DPROF") && std::atoi(getenv("IK2_DPROF")) && !g_graph;
     g_dp.on = want;
@@ -3403,6 +3433,7 @@ void dp_begin() {   // (the token before is done: its events are read, then this
                          " | attention phase: norm+residual %.2f (24 plain visits) + %.2f (24 with message gates), projections %.2f, prep+attention %.2f, o-proj %.2f\n",
                          g_dp.wall / std::max(1, g_dp.wall_n), (g_dp.ms[2] + g_dp.ms[11] + g_dp.ms[12] + g_dp.ms[14] + g_dp.ms[15]) / n, g_dp.ms[3] / n, g_dp.ms[4] / n, g_dp.ms[5] / n, g_dp.ms[6] / n, g_dp.ms[7] / n,
                          g_dp.ms[1] / n, g_dp.g1k[0] / n, g_dp.g1k[1] / n, g_dp.g1k[2] / n, g_dp.enq / n, g_dp.ms[8] / n, g_dp.ms[9] / n, g_dp.ms[10] / n, g_dp.ms[11] / n, g_dp.ms[15] / n, g_dp.ms[12] / n, g_dp.ms[14] / n, g_dp.ms[2] / n);
+            missprof_note();
             g_dp.tokens = 0, g_dp.wall = 0, g_dp.wall_n = 0, g_dp.g1k[0] = g_dp.g1k[1] = g_dp.g1k[2] = 0, g_dp.enq = 0;
             for (double& x : g_dp.ms) x = 0;
         }
@@ -3805,6 +3836,104 @@ void off_tables(Model& M) {
                            cudaMemcpyHostToDevice, g_s));
     CU(cudaStreamSynchronize(g_s));   // (tab is the source until then)
     g_offs.tick = EC.tick;
+}
+
+// IK2_TIER_REFRESH=1 (one card, the offload lane; every expert pinned in RAM, as IK2_PIN_ALL=1, for an evicted one's fetches): the tier is the profile's picks, fixed at load; a long context or another
+// subject makes other experts miss.  Every IK2_TIER_REFRESH_EVERY (100) tokens the experts that missed most since the last
+// round (the lane plan's counter) replace the tier's least picked of the same slot size, at most IK2_TIER_REFRESH_N (64)
+// a round, only where the miss count beats the victim's picks.  The victims leave the tables first (a token's start: the
+// stream's order), the copies run on their own stream, the new experts enter the tables once landed - an expert is the same
+// bytes wherever it sits, so the answers are those of the layout without it.  The counters are read at a token's start.
+struct TierRefresh {
+    bool on = false;
+    int every = 100, per = 64, tokens = 0;
+    std::vector<uint32_t> m_prev, h_prev;
+    struct Sw { int cand, pool, slot; };
+    std::vector<Sw> sw;
+    bool pending = false;
+    cudaStream_t st = nullptr;
+    cudaEvent_t from = nullptr, ready = nullptr;
+    uint64_t n_swapped = 0, n_rounds = 0;
+} g_tr;
+
+void tier_refresh_init() {
+    if (!(getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH")))) return;
+    if (getenv("IK2_TIER_REFRESH_EVERY")) g_tr.every = std::max(1, std::atoi(getenv("IK2_TIER_REFRESH_EVERY")));
+    if (getenv("IK2_TIER_REFRESH_N")) g_tr.per = std::max(1, std::atoi(getenv("IK2_TIER_REFRESH_N")));
+    CU(cudaStreamCreateWithFlags(&g_tr.st, cudaStreamNonBlocking));
+    CU(cudaEventCreateWithFlags(&g_tr.from, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&g_tr.ready, cudaEventDisableTiming));
+    g_tr.on = true;
+}
+
+void tier_refresh(Model& M) {
+    if (!g_tr.on || !g_offs.mheat || g_two.on) return;
+    ExpertCache& EC = g_dev[0].EC;
+    const Config& c = M.c;
+    const bool log = getenv("IK2_TIER_REFRESH_LOG") != nullptr;
+    if (g_tr.pending) {
+        if (cudaEventQuery(g_tr.ready) != cudaSuccess) return;
+        for (const auto& w : g_tr.sw) {
+            EC.pools[w.pool].owner[w.slot] = w.cand;
+            EC.loc[w.cand] = w.slot;
+        }
+        g_tr.pending = false;
+        g_offs.tick = ~0ull;
+        off_tables(M);
+        return;
+    }
+    if (++g_tr.tokens < g_tr.every) return;
+    g_tr.tokens = 0;
+    const size_t N = g_offs.mheat_n;
+    std::vector<uint32_t> m(N), h(N);
+    CU(cudaMemcpyAsync(m.data(), g_offs.mheat, N * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaMemcpyAsync(h.data(), g_offs.heat, N * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaStreamSynchronize(g_s));
+    if (g_tr.m_prev.size() != N) g_tr.m_prev.assign(N, 0), g_tr.h_prev.assign(N, 0);
+    std::vector<uint32_t> dm(N), dh(N);
+    for (size_t i = 0; i < N; ++i) {
+        dm[i] = m[i] - g_tr.m_prev[i], dh[i] = h[i] - g_tr.h_prev[i];
+        g_tr.m_prev[i] = m[i], g_tr.h_prev[i] = h[i];
+    }
+    std::vector<int> cand;
+    for (size_t i = 0; i < N; ++i)
+        if (dm[i] >= 2 && EC.loc[i] < 0 && EC.layer_pool[i / c.E] >= 0) cand.push_back((int) i);
+    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return dm[a] > dm[b]; });
+    std::vector<std::vector<int>> vic(EC.pools.size());   // a pool's slots, the least picked first
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const auto& P = EC.pools[p];
+        for (int s = 0; s < P.n_active; ++s)
+            if (P.owner[s] >= 0) vic[p].push_back(s);
+        std::stable_sort(vic[p].begin(), vic[p].end(), [&](int a, int b) { return dh[P.owner[a]] < dh[P.owner[b]]; });
+    }
+    std::vector<size_t> vp(EC.pools.size(), 0);
+    g_tr.sw.clear();
+    for (int key : cand) {
+        if ((int) g_tr.sw.size() >= g_tr.per) break;
+        const int p = EC.layer_pool[key / c.E];
+        if (vp[p] >= vic[p].size()) continue;
+        const int s = vic[p][vp[p]];
+        if (dm[key] <= dh[EC.pools[p].owner[s]]) continue;
+        ++vp[p];
+        g_tr.sw.push_back({key, p, s});
+    }
+    ++g_tr.n_rounds;
+    if (log) std::fprintf(stderr, "NOTE tier refresh: round %llu: %zu candidates, %zu swaps\n", (unsigned long long) g_tr.n_rounds, cand.size(), g_tr.sw.size());
+    if (g_tr.sw.empty()) return;
+    for (const auto& w : g_tr.sw) EC.loc[EC.pools[w.pool].owner[w.slot]] = -1;   // (the victims out of the tables first)
+    g_offs.tick = ~0ull;
+    off_tables(M);   // (on g_s, then synced: no kernel still reads them)
+    CU(cudaEventRecord(g_tr.from, g_s));
+    CU(cudaStreamWaitEvent(g_tr.st, g_tr.from, 0));
+    for (const auto& w : g_tr.sw) {
+        auto& P = EC.pools[w.pool];
+        const uint64_t bu = EC.bytes_up;
+        EC.copy_in(M.L[w.cand / c.E], w.cand % c.E, P.data + (size_t) w.slot * P.slot_bytes, g_tr.st);
+        EC.bytes_up = bu;
+    }
+    CU(cudaEventRecord(g_tr.ready, g_tr.st));
+    g_tr.pending = true;
+    g_tr.n_swapped += g_tr.sw.size();
 }
 
 // Two GPUs, at load (GPU 0's offload tier planned, the rest of the experts pinned): GPU 1 takes the most picked a byte
@@ -4345,6 +4474,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     const Config& c = M.c;
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
+    tier_refresh(M);
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
         bool moved = false;
@@ -8243,6 +8373,7 @@ int main(int argc, char** argv) {
     bool res_stage = false;   // (the resident path's experts read a layer at a time, not from the files' mapping)
 #ifndef _WIN32
     if (!host_mmap && g_off_want && !(getenv("IK2_PIN_ALL") && std::atoi(getenv("IK2_PIN_ALL"))) &&
+        !(getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH"))) &&   // (an evicted expert is fetched from RAM: all pinned)
         !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN"))) &&
         !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc")) {
         int dv = 0, same = 0;
@@ -8254,6 +8385,7 @@ int main(int argc, char** argv) {
     // (Windows: the GPU does not read a registered range at its own address - each run of experts registered has a
     //  device address of its own, so the fetch finds an expert through a table of them, g_offs.tab)
     if (!host_mmap && g_off_want && !(getenv("IK2_PIN_ALL") && std::atoi(getenv("IK2_PIN_ALL"))) &&
+        !(getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH"))) &&   // (an evicted expert is fetched from RAM: all pinned)
         !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN"))) &&
         !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc"))
         pin_later = g_offs.tab = true;
@@ -8687,6 +8819,13 @@ int main(int argc, char** argv) {
         CU(cudaMemsetAsync(g_offs.cnt, 0, sizeof(k::OffCount), g_s));
         CU(cudaMemsetAsync(g_offs.heat, 0, (size_t) c.n_layer * c.E * 4, g_s));
         CU(cudaStreamSynchronize(g_s));
+        if ((getenv("IK2_MISSPROF") && std::atoi(getenv("IK2_MISSPROF"))) || (getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH")))) {   // (the miss counts a window, read by DPROF's note)
+            tier_refresh_init();
+            g_offs.mheat_n = (size_t) c.n_layer * c.E;
+            g_offs.mheat = dalloc<uint32_t>(g_offs.mheat_n);
+            CU(cudaMemset(g_offs.mheat, 0, (size_t) c.n_layer * c.E * 4));
+            CU(cudaMemcpy((char*) g_offs.cnt + offsetof(k::OffCount, mheat), &g_offs.mheat, sizeof(void*), cudaMemcpyHostToDevice));
+        }
         int sms = 0;
         CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         g_offs.blocks = std::max(8, 2 * sms);

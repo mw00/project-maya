@@ -41,6 +41,7 @@ struct OffCount {
     uint32_t seq;
     uint32_t pad;
     unsigned long long picks, tier, stage, fetched, bytes, cpu;
+    uint32_t* mheat;   // (IK2_MISSPROF: [n_layer * E], the misses - CPU lane or fetch - an expert had; null: not counted)
 };
 
 // ---- the lane-parity mode (IK2_LANE): every expert in ik2_exact.h's arithmetic, so the CPU lane can take misses too
