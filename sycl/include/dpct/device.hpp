@@ -37,32 +37,12 @@
 
 namespace dpct {
 namespace detail {
-static void get_version(const sycl::device &dev, int &major, int &minor) {
-  // Version string has the following format:
-  // a. OpenCL<space><major.minor><space><vendor-specific-information>
-  // b. <major.minor>
-  std::string ver;
-  ver = dev.get_info<sycl::info::device::version>();
-  std::string::size_type i = 0;
-  while (i < ver.size()) {
-    if (isdigit(ver[i]))
-      break;
-    i++;
-  }
-  if (i < ver.size())
-    major = std::stoi(&(ver[i]));
-  else
-    major = 0;
-  while (i < ver.size()) {
-    if (ver[i] == '.')
-      break;
-    i++;
-  }
-  i++;
-  if (i < ver.size())
-    minor = std::stoi(&(ver[i]));
-  else
-    minor = 0;
+static void get_version(const sycl::device &, int &major, int &minor) {
+  // The port is compiled for one compute capability (tools/fixups.py, pass 2), and every device reports that one
+  // here: maya's launchers choose their kernels by it and must choose the ones that were compiled. The device's
+  // own version string is its driver's ('20.1.0' on an Arc Pro B60), not a compute capability.
+  major = 6;
+  minor = 1;
 }
 } // namespace detail
 
@@ -845,8 +825,10 @@ public:
 
   /// Returns the instance of device manager singleton.
   static dev_mgr &instance() {
-    static dev_mgr d_m;
-    return d_m;
+    // The port's one device manager lives until the process ends (tools/fixups.py, pass 2d): a static object
+    // whose destructor frees device memory runs after every manager made inside main is gone.
+    static dev_mgr *d_m = new dev_mgr;
+    return *d_m;
   }
   dev_mgr(const dev_mgr &) = delete;
   dev_mgr &operator=(const dev_mgr &) = delete;

@@ -6,6 +6,7 @@
 // decodes to the same values on every block of the artifact.  So this compares "GPU canonical decode" against
 // "CPU decode already proven equal to ggml", and a fault in either the canonicaliser or the kernel shows up
 // here.  A parity test whose two sides were written together would show neither.
+#define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "maya/sycl_queue.hpp"
@@ -37,10 +38,8 @@ const uint16_t kScales[] = {0x3C00, 0x3800, 0x3400, 0x3000, 0x2C00, 0x2800, 0x20
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
     maya::gpuport::require_gpu(argv[0]);
-    dpct::device_ext &dev_ct1 = dpct::get_current_device();
-    sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     long long n_blocks = 200000;
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
@@ -84,40 +83,42 @@ int main(int argc, char **argv) {
 
     uint8_t* d_codes = nullptr;
     float *d_scales = nullptr, *d_out = nullptr;
-    check(DPCT_CHECK_ERROR(
-              d_codes = (uint8_t *)sycl::malloc_device(codes.size(), q_ct1)),
+    check(DPCT_CHECK_ERROR(d_codes = (uint8_t *)sycl::malloc_device(
+                               codes.size(), dpct::get_in_order_queue())),
           "cudaMalloc codes");
-    check(DPCT_CHECK_ERROR(
-              d_scales = sycl::malloc_device<float>(scales.size(), q_ct1)),
+    check(DPCT_CHECK_ERROR(d_scales = sycl::malloc_device<float>(
+                               scales.size(), dpct::get_in_order_queue())),
           "cudaMalloc scales");
-    check(
-        DPCT_CHECK_ERROR(d_out = sycl::malloc_device<float>(cpu.size(), q_ct1)),
-        "cudaMalloc out");
+    check(DPCT_CHECK_ERROR(d_out = sycl::malloc_device<float>(
+                               cpu.size(), dpct::get_in_order_queue())),
+          "cudaMalloc out");
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
+    in the original code the source host memory is pageable memory. If the
+    memory is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
-    check(DPCT_CHECK_ERROR(q_ct1.memcpy(d_codes, codes.data(), codes.size()).wait()),
+    check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
+              d_codes, codes.data(), codes.size()).wait()),
           "copy codes");
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
+    in the original code the source host memory is pageable memory. If the
+    memory is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
-    check(DPCT_CHECK_ERROR(q_ct1.memcpy(d_scales, scales.data(),
-                                        scales.size() * sizeof(float)).wait()),
+    check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
+              d_scales, scales.data(), scales.size() * sizeof(float)).wait()),
           "copy scales");
 
     maya::kernels::dequant_s2(d_codes, d_scales, d_out, n_blocks);
 
     std::vector<float> gpu(cpu.size());
-    check(
-        DPCT_CHECK_ERROR(
-            q_ct1.memcpy(gpu.data(), d_out, gpu.size() * sizeof(float)).wait()),
-        "copy back");
+    check(DPCT_CHECK_ERROR(
+              (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
+                  .memcpy(gpu.data(), d_out, gpu.size() * sizeof(float))
+                  .wait()),
+          "copy back");
 
     long long bad = 0, first_bad = -1;
     for (size_t i = 0; i < cpu.size(); ++i) {
@@ -163,8 +164,8 @@ int main(int argc, char **argv) {
     std::printf("  bit-exact against the scalar dequantizer that dequant_xcheck proved equal to ggml\n");
     if (selftest) std::printf("dequant_s2_parity OK\n");
 
-    sycl::free(d_codes, q_ct1);
-    sycl::free(d_scales, q_ct1);
-    sycl::free(d_out, q_ct1);
+    sycl::free((void *) d_codes, dpct::get_in_order_queue());
+    sycl::free((void *) d_scales, dpct::get_in_order_queue());
+    sycl::free((void *) d_out, dpct::get_in_order_queue());
     return 0;
 }

@@ -9,6 +9,7 @@
 // FMA, which changes the result in the last bits, and nvcc does.  So this asserts a RELATIVE error, measures
 // what it actually is, and prints the number - the phase spec allows 1e-3 for FP16 paths, and if the measured
 // error were near that the tolerance would be hiding something rather than bounding rounding.
+#define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "maya/sycl_queue.hpp"
@@ -51,10 +52,8 @@ const uint16_t kScales[] = {
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
     maya::gpuport::require_gpu(argv[0]);
-    dpct::device_ext &dev_ct1 = dpct::get_current_device();
-    sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     long long n_in = 2560;          // the real n_embd, so the row length is the engine's
     long long n_out = 640;          // the real expert intermediate width
     double tol = 1e-5;
@@ -119,17 +118,17 @@ int main(int argc, char **argv) {
     uint16_t* d_x = nullptr;
     uint8_t* d_codes = nullptr;
     float *d_scales = nullptr, *d_y = nullptr;
-    check(
-        DPCT_CHECK_ERROR(d_x = sycl::malloc_device<uint16_t>(x.size(), q_ct1)),
-        "cudaMalloc x");
-    check(DPCT_CHECK_ERROR(
-              d_codes = (uint8_t *)sycl::malloc_device(codes.size(), q_ct1)),
+    check(DPCT_CHECK_ERROR(d_x = sycl::malloc_device<uint16_t>(
+                               x.size(), dpct::get_in_order_queue())),
+          "cudaMalloc x");
+    check(DPCT_CHECK_ERROR(d_codes = (uint8_t *)sycl::malloc_device(
+                               codes.size(), dpct::get_in_order_queue())),
           "cudaMalloc codes");
-    check(DPCT_CHECK_ERROR(
-              d_scales = sycl::malloc_device<float>(scales.size(), q_ct1)),
+    check(DPCT_CHECK_ERROR(d_scales = sycl::malloc_device<float>(
+                               scales.size(), dpct::get_in_order_queue())),
           "cudaMalloc scales");
-    check(DPCT_CHECK_ERROR(
-              d_y = sycl::malloc_device<float>((size_t)n_out, q_ct1)),
+    check(DPCT_CHECK_ERROR(d_y = sycl::malloc_device<float>(
+                               (size_t)n_out, dpct::get_in_order_queue())),
           "cudaMalloc y");
     /*
     DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
@@ -137,8 +136,8 @@ int main(int argc, char **argv) {
     is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
-    check(DPCT_CHECK_ERROR(
-              q_ct1.memcpy(d_x, x.data(), x.size() * sizeof(uint16_t)).wait()),
+    check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
+              d_x, x.data(), x.size() * sizeof(uint16_t)).wait()),
           "copy x");
     /*
     DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
@@ -146,7 +145,8 @@ int main(int argc, char **argv) {
     is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
-    check(DPCT_CHECK_ERROR(q_ct1.memcpy(d_codes, codes.data(), codes.size()).wait()),
+    check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
+              d_codes, codes.data(), codes.size()).wait()),
           "copy codes");
     /*
     DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
@@ -154,15 +154,17 @@ int main(int argc, char **argv) {
     is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
-    check(DPCT_CHECK_ERROR(q_ct1.memcpy(d_scales, scales.data(),
-                                        scales.size() * sizeof(float)).wait()),
+    check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
+              d_scales, scales.data(), scales.size() * sizeof(float)).wait()),
           "copy scales");
 
     maya::kernels::s2_gemv(d_x, d_codes, d_scales, d_y, n_in, n_out);
 
     std::vector<float> got((size_t) n_out);
     check(DPCT_CHECK_ERROR(
-              q_ct1.memcpy(got.data(), d_y, got.size() * sizeof(float)).wait()),
+              (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
+                  .memcpy(got.data(), d_y, got.size() * sizeof(float))
+                  .wait()),
           "copy back");
 
     long long bad = 0, first_bad = -1;
@@ -201,9 +203,9 @@ int main(int argc, char **argv) {
     std::printf("  agrees with the scalar decode that dequant_xcheck proved equal to ggml\n");
     if (selftest) std::printf("s2_gemv_parity OK\n");
 
-    sycl::free(d_x, q_ct1);
-    sycl::free(d_codes, q_ct1);
-    sycl::free(d_scales, q_ct1);
-    sycl::free(d_y, q_ct1);
+    sycl::free((void *) d_x, dpct::get_in_order_queue());
+    sycl::free((void *) d_codes, dpct::get_in_order_queue());
+    sycl::free((void *) d_scales, dpct::get_in_order_queue());
+    sycl::free((void *) d_y, dpct::get_in_order_queue());
     return 0;
 }
