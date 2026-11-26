@@ -2626,6 +2626,9 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
 bool g_off = false;        // set at load
 bool g_off_want = false;   // the layout chosen (the fit, IK2_OFF)
 struct OffState {
+    bool all_resident = false;            // permanent placement covers every expert
+    bool noplan = false;                  // eager one-token decode may omit the empty fetch plan
+    unsigned long long resident_picks = 0;
     std::vector<const uint8_t*> host;   // [n_layer] the layer's pinned experts as the device sees them
     // (Windows, only the experts the tier does not hold pinned: host[l] is the layer's row of htab_d - each expert's
     //  device address, its run's - and the fetch's stride 0 says so; null for the tier's experts)
@@ -6234,6 +6237,7 @@ static struct HipLprof {
 
 // one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
 void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
+    const bool skip_fetch = g_off && g_offs.noplan && g_offs.all_resident && !g_graph && !g_lane;
 #ifdef MAYA_USE_HIP
     g_hip_lprof.setup(M.c.n_visit);
     const bool lprof = g_hip_lprof.on && out_mode != OutMode::kNone && !g_graph;
@@ -6780,15 +6784,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 xp_done = true;
             } else {
 #endif
+            if (!skip_fetch) {
 #ifdef MAYA_USE_HIP
-            if (!hip_skip_plan)
+                if (!hip_skip_plan)
 #endif
-            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
-                              g_offs.heat, g_s);
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st,
+                                  g_offs.fl, g_offs.cnt, g_offs.heat, g_s);
 #ifdef MAYA_USE_HIP
-            if (!g_offs_all_gpu)
+                if (!g_offs_all_gpu)
 #endif
-            IK2_KERNEL(off_fetch_copy)(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                IK2_KERNEL(off_fetch_copy)(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            }
 #ifdef MAYA_USE_SYCL
             }
 #endif
@@ -6952,6 +6958,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
             combine_write(W, Ly, c.K, C, abl::cur(), peer_rows);
     }
+    if (skip_fetch) g_offs.resident_picks += (unsigned long long) c.n_visit * c.K;
     if (out_mode == OutMode::kNone) return;
     {   // the head
 #ifdef MAYA_USE_HIP
@@ -7082,6 +7089,7 @@ void off_tables(Model& M) {
     const Config& c = M.c;
     static std::vector<const uint8_t*> tab;
     tab.resize((size_t) c.n_layer * c.E);
+    g_offs.all_resident = true;
 #ifndef MAYA_GPU_PORTABLE
     static const bool skip_local = getenv("IK2_SKIP_LOCAL_PEER") && std::atoi(getenv("IK2_SKIP_LOCAL_PEER"));
     const bool check_local = skip_local && g_two.on && g_n_peer == 1 && !g_two.mail;
@@ -7096,6 +7104,7 @@ void off_tables(Model& M) {
             const size_t key = (size_t) l * c.E + e;
             const int s = EC.loc[key];
             const uint8_t* p = s >= 0 && s < P.n_active ? P.at(s) : nullptr;
+            g_offs.all_resident &= p || (g_two.on && g_held[key]);
 #ifndef MAYA_GPU_PORTABLE
             if (check_local && (!p || g_held[key])) g_decode_local_layers[l] = 0;
 #endif
@@ -17471,6 +17480,14 @@ int main(int argc, char** argv) {
 #endif
         wl_init(M);   // (after the decode mode: by itself in the bus-fetch mode)
         hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
+#ifndef MAYA_GPU_PORTABLE
+        if (const char* flag = getenv("IK2_OFF_NOPLAN"); flag && std::atoi(flag)) {
+            g_offs.noplan = g_two.on && g_n_peer == 1 && !g_graph && !g_lane && !g_pfetch &&
+                           !g_mpart.on && !g_ahead.on && !g_hot.on;
+            std::printf("decode: IK2_OFF_NOPLAN=1: resident fetch-plan bypass %s\n",
+                        g_offs.noplan && g_offs.all_resident ? "active" : "ineligible at startup");
+        }
+#endif
 #ifdef MAYA_USE_HIP
         if (g_two.on && g_n_peer == 1 && g_offs_all_gpu && (g_lend.on || g_wl.on)) {
             const double t_pre = now();
@@ -18262,6 +18279,8 @@ int main(int argc, char** argv) {
             k::OffCount oc{};
             CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
             CU(cudaStreamSynchronize(g_s));
+            oc.picks += g_offs.resident_picks;
+            oc.tier += g_offs.resident_picks;
             auto fold = [&](const k::OffCount* d, int dev) {
                 if (!d) return;
                 k::OffCount a{};
@@ -19724,6 +19743,8 @@ int main(int argc, char** argv) {
         k::OffCount oc{};
         CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
         CU(cudaStreamSynchronize(g_s));
+        oc.picks += g_offs.resident_picks;
+        oc.tier += g_offs.resident_picks;
         const double p = oc.picks ? 100.0 / (double) oc.picks : 0.0;
         std::printf("offload: %llu picks, %.1f%% in the VRAM tier, %.1f%% in staging, %.1f%% fetched (%.2f GiB, %.1f MiB "
                     "a token), %.1f%% on the CPU lane\n", oc.picks, oc.tier * p, oc.stage * p, oc.fetched * p,
