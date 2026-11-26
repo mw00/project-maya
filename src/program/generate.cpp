@@ -3462,6 +3462,53 @@ static int glm_pack_generate(const Options& o) {
             gen_sweep();
             return;
         }
+        // alone and DFlash is the drafter (--dflash leaves the NextN block unloaded): the dflash decode stint
+        // for a request running alone - the same stint rules as the MTP spec paths above, so a second request
+        // still takes the pipelined multi-issue decode.
+        if (only != nullptr && !only->inflight && multi_spec && !step_no_spec && model.dflash_ready()) {
+            Gen& g = *only;
+            bind_ctx(g.ctx);
+            if (g.pending >= 0) {   // its last token through the token path: the next one's logits on the tail
+                if (!model.forward({g.pending}, lg, err)) {
+                    multi_fail(err);
+                    return;
+                }
+                g.pending = -1;
+            }
+            g.ready = false;
+            model.force_next(g.force);
+            g.force = -1;
+            int32_t last = -1, forced_unused = -1;
+            bool interrupted = false;
+            int64_t n_spec = 0;
+            const bool ok = model.decode_dflash(g.sp, g.max_new - g.produced, -1, -1.0f, [&](int tok) {
+                forced_unused = -1;
+                last = tok;
+                if (!gen_token(g, tok)) return false;
+                if (g.force >= 0) {
+                    model.force_next(g.force);
+                    forced_unused = g.force;
+                    g.force = -1;
+                }
+                if (input_pending()) {
+                    interrupted = true;
+                    return false;
+                }
+                return true;
+            }, n_spec, err);
+            if (forced_unused >= 0) {   // handed over, never taken: it stays the request's
+                g.force = forced_unused;
+                model.force_next(-1);
+            }
+            if (!ok) {
+                multi_fail(err);
+                return;
+            }
+            if (interrupted) g.pending = last;
+            else gen_finish(g);
+            gen_sweep();
+            return;
+        }
         // a request admitted alone that the speculative path does not take: its first token, from its prompt's logits
         if (!resolve_ready()) {
             multi_fail(err);
