@@ -184,12 +184,7 @@ Device& upload(const Fixture& f, size_t& out_bytes) {
     }
     size_t off = 0;
     auto up = [&](const std::vector<float> &v) {
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         try {
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               arena->at(off), v.data(), v.size() * sizeof(float)).wait()),
@@ -229,21 +224,11 @@ void run_kernels(const Fixture& f, std::vector<float>& mixed, std::vector<float>
     float* d_residual = arena.at(off); off += hc_dim * sizeof(float);
     float* d_block = arena.at(off); off += f.n_embd * sizeof(float);
     float* d_post_out = arena.at(off); off += hc_dim * sizeof(float);
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_residual, f.R.data(), hc_dim * sizeof(float)).wait()),
           "residual");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_block, block_out.data(), f.n_embd * sizeof(float)).wait()),
           "block");
@@ -256,18 +241,10 @@ void run_kernels(const Fixture& f, std::vector<float>& mixed, std::vector<float>
     maya::kernels::glm_hc_workspace_init(s, d_inv, ws);
     maya::kernels::glm_hc_pre(R, w_fn, w_scale, w_base, f.norm_eps, f.hc_eps, s, ws, d_mixed, d_pre, d_post,
                                 d_comb, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "glm_hc_pre launch");
     maya::kernels::glm_hc_post(d_block, d_residual, d_post, d_comb, s, d_post_out, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "glm_hc_post launch");
     check(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
           "kernel run");
@@ -418,12 +395,7 @@ void test_fast_fixture() {
         try {
     const size_t bytes = values.size() * sizeof(values[0]);
         float* ptr = take(bytes);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         check(DPCT_CHECK_ERROR(
                   (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(ptr, values.data(), bytes).wait()),
               "fast HC upload");

@@ -52,11 +52,7 @@ __dpct_inline__ void bf16_gemv_warp_kernel(const uint16_t *__restrict__ x,
 #pragma unroll
     for (long long i = lane; i < n_in; i += 32)
         acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
-    /*
-DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
-*/
+    /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc +=
         dpct::experimental::shift_sub_group_left(
@@ -88,21 +84,14 @@ __dpct_inline__ void bf16_gemv_split_kernel(const uint16_t *__restrict__ x,
 #pragma unroll
     for (int off = tpr >> 1; off > 0; off >>= 1) {
         if (t < off) scratch[t] += scratch[t + off];
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
     }
     if (t == 0) y[o] = scratch[0];
 }
 
 inline void finish(void *stream, const char *what) try {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
 
     if (stream != nullptr) return;
@@ -212,22 +201,14 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
         std::exit(1);
     }
     const unsigned grid = (unsigned) n_out;
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
         ((sycl::queue *)(maya::gpuport::q_of(stream)))
             ->submit([&](sycl::handler &cgh) {
-                /*
-                DPCT1083: The size of local memory in the migrated code may
-                be different from the original code. Check that the allocated
-                memory size in the migrated code is correct.
-                */
+                /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
                 sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                     sycl::range((size_t)threads_per_row * sizeof(float)), cgh);
 

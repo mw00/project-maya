@@ -93,26 +93,13 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
                     combine(parts, weights, shared, output, n_embd, int(k));
                 });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+    /* DPCT1001: The statement could not be removed. */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (error !=
-        0) throw std::runtime_error("SYCL error (its message is on stderr above)");
+        0) throw std::runtime_error(maya::gpuport::error_name(error));
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
@@ -132,25 +119,12 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                     combine(parts, weights, shared, output, n_embd, int(k));
                 });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+    /* DPCT1001: The statement could not be removed. */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (error !=
-        0) throw std::runtime_error("SYCL error (its message is on stderr above)");
+        0) throw std::runtime_error(maya::gpuport::error_name(error));
 }
 }

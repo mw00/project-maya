@@ -10,6 +10,23 @@ def statement_macro(s):
     return s
 
 
+def hc_rows(s):
+    # hc_rows' batched launch captures kMaxMvNt HcArgs blocks by value, 2304 bytes; an Intel GPU allows 2048 for a
+    # kernel's arguments, so that kernel cannot be compiled for it. The rows go one launch a row, maya's own other
+    # way, which every width but 4096 takes already: the batch and its launch leave the twin.
+    batch = re.compile(r"\n    if \(one\) \{\n        HcBatch b;\n.*?launch_check\(\"hc3_rows\"\);\n"
+                       r"        return;\n    \}\n", re.S)
+    s, times = batch.subn("\n", s)
+    old = ("    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && "
+           "cap >= n * (a[0].n_embd / HC2_EB);\n")
+    if times == 1 and s.count(old) == 1:
+        s = s.replace(old, "    const bool one = false;\n")
+    elif not (times == 0 and s.count("    const bool one = false;\n") == 1 and old not in s):
+        raise SystemExit(f"fixups: glm_fast.dp.cpp: hc_rows' batched launch is not where this rule looks "
+                         f"(the rule is stale)")
+    return s
+
+
 def apply(edit, sub, replaced, calls):
     # In the CUDA source MLA2(H, L, V) is one launch statement, and MLA2_HPB writes `if (...) MLA2(...); else`. The
     # tool rewrote the launch in the macro body into a braced block of SYCL submissions, so the expansion is a block
@@ -24,3 +41,4 @@ def apply(edit, sub, replaced, calls):
                   "&per3, HC_THREADS, sizeof(float) * (5 * HC2_EB + HC_MIX + 37));"))
     edit(replaced("&per3r, HC_THREADS,\n                    0 + dpct_placeholder /* total share local memory size */) !=",
                   "&per3r, HC_THREADS, sizeof(float) * (5 * HC2_EB + HC_MIX + 37)) !="))
+    edit(hc_rows)

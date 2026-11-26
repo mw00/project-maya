@@ -127,11 +127,7 @@ static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(I
 __dpct_inline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         x += dpct::experimental::permute_sub_group_by_xor(
             0xffffffff, sycl::ext::oneapi::this_work_item::get_sub_group(), x,
             offset);
@@ -142,11 +138,7 @@ __dpct_inline__ float warp_sum(float x) {
 __dpct_inline__ float warp_max(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         x = sycl::fmax(x,
                        dpct::experimental::permute_sub_group_by_xor(
                            0xffffffff,
@@ -206,12 +198,7 @@ q5_q8_dot_impl(const int *__restrict__ vl, const int *__restrict__ vh,
     return dm5f.x() * sumf_d - dm5f.y() * sumf_m;
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-q5_q8_dot exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function q5_q8_dot exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ float q5_q8_dot(const Q5KBlock *__restrict__ bq5,
                                 const Q81Block *__restrict__ bq8, int iqs) {
     int vl[2];
@@ -288,11 +275,7 @@ __dpct_inline__ void native_q5_k_mmvq_kernel(const Q5KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -367,11 +350,7 @@ __dpct_inline__ void native_q2_0_mmvq_kernel(const Q20Block *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -469,11 +448,7 @@ __dpct_inline__ void native_q3_k_mmvq_kernel(const Q3KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -570,11 +545,7 @@ native_iq4_xs_mmvq_kernel(const IQ4XSBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -683,11 +654,7 @@ __dpct_inline__ void native_q4_k_mmvq_kernel(const Q4KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -770,11 +737,7 @@ __dpct_inline__ void native_q6_k_mmvq_kernel(const Q6KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -907,11 +870,7 @@ __dpct_inline__ void native_small_mmvq_kernel(const Weight *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -1161,12 +1120,7 @@ struct SmallTraits {
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
 
 template <typename F, int NCOLS, int NW, int ROWS>
-/*
-DPCT1110: The total declared local variable size in device function
-native_mmvq_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function native_mmvq_multi_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
                          const Q81Block *__restrict__ x, float *__restrict__ y,
@@ -1187,21 +1141,12 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                /*
-                DPCT1084: The function call "Q5KTraits::load" has multiple
-                migration results in different template instantiations that
-                could not be unified. You may need to adjust the code.
-                */
+                /* DPCT1084: The function call "Q5KTraits::load" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
                 const typename F::W wv =
                     F::load(w + block, kqs); // once per (row, block)
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)                         // then per column
-                    /*
-                    DPCT1084: The function call "Q5KTraits::apply" has
-                    multiple migration results in different template
-                    instantiations that could not be unified. You may need to
-                    adjust the code.
-                    */
+                    /* DPCT1084: The function call "Q5KTraits::apply" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
                     tmp[j][i] +=
                         F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
             }
@@ -1218,11 +1163,7 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
                 partial[item_ct1.get_local_id(1) - 1][j][i]
                        [item_ct1.get_local_id(2)] = tmp[j][i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -1247,11 +1188,7 @@ void launch_multi_n(const void *weights, const void *x_q8_1, float *y, int n_in,
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1276,11 +1213,7 @@ void launch_multi_n(const void *weights, const void *x_q8_1, float *y, int n_in,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1299,11 +1232,7 @@ void launch_multi_n(const void *weights, const void *x_q8_1, float *y, int n_in,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
@@ -1352,27 +1281,14 @@ void validate_stream(void* stream) {
     if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
 }
 void launch_check() {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const auto error = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (error != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
+        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+        /* DPCT1001: The statement could not be removed. */
         throw std::runtime_error(std::string("native MMVQ launch: ") +
-                                 "SYCL error (its message is on stderr above)");
+                                 maya::gpuport::error_name(error));
     }
 }
 
@@ -1396,11 +1312,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             iq4nl_values.init(*s);
 
@@ -1424,11 +1336,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
             });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         iq4nl_values.init(*s);
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -1525,11 +1433,7 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1546,11 +1450,7 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
@@ -1600,11 +1500,7 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 64 < WARPS * WARP / 2) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1620,11 +1516,7 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -1672,11 +1564,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1692,11 +1580,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -1744,11 +1628,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < 4 * WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             iq4nl_values.init(*s);
 
@@ -1772,11 +1652,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
             });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         iq4nl_values.init(*s);
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -1833,11 +1709,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1854,11 +1726,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
@@ -1907,11 +1775,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -1927,11 +1791,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 

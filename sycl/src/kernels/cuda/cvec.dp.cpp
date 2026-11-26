@@ -43,21 +43,11 @@ bool upload_here(std::string &err) try {
             0 ||
         DPCT_CHECK_ERROR(t.on = sycl::malloc_device<int>(
                              1, dpct::get_in_order_queue())) != 0 ||
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
             t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float)).wait()) !=
             0 ||
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
             t.s, g_s_host.data(), g_s_host.size() * sizeof(float)).wait()) != 0 ||
         DPCT_CHECK_ERROR(dpct::get_in_order_queue()
@@ -81,12 +71,7 @@ __dpct_inline__ float sigmoidf_(float x) {
 }
 
 // one block per (stream, token): the pending write, then h . v over the stream, then the update
-/*
-DPCT1110: The total declared local variable size in device function
-cvec_kernel exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function cvec_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 cvec_kernel(float *__restrict__ R, const float *__restrict__ dir,
             const float *__restrict__ s_l, const int *__restrict__ on, int mode,
@@ -120,52 +105,30 @@ cvec_kernel(float *__restrict__ R, const float *__restrict__ dir,
             float[THREADS / 32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
 #pragma unroll
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         for (int o = 16; o > 0; o >>= 1) dot +=
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 dot, o);
         if ((item_ct1.get_local_id(2) & 31) == 0)
             part[item_ct1.get_local_id(2) >> 5] = dot;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (item_ct1.get_local_id(2) < 32) {
             float p = item_ct1.get_local_id(2) < THREADS / 32
                           ? part[item_ct1.get_local_id(2)]
                           : 0.0f;
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             for (int o = 16; o > 0; o >>= 1) p +=
                 dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), p, o);
             if (item_ct1.get_local_id(2) == 0) part[0] = p;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         dot = part[0] * s;   // s (h . v)
     }
@@ -193,10 +156,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     prev = dpct::get_current_device_id();
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
-        /*
-        DPCT1093: The "d" device may be not the one intended for use. Adjust
-        the selected device if needed.
-        */
+        /* DPCT1093: The "d" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(d);
         dpct::get_current_device().queues_wait_and_throw();
         sycl::free((void *) g_dev[d].dir, dpct::get_in_order_queue());
@@ -204,10 +164,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
         sycl::free((void *) g_dev[d].on, dpct::get_in_order_queue());
         g_dev[d] = DevTables{};
     }
-    /*
-    DPCT1093: The "prev" device may be not the one intended for use. Adjust
-    the selected device if needed.
-    */
+    /* DPCT1093: The "prev" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(prev);
     g_dir_host = dir;
     g_s_host = s;
@@ -236,20 +193,14 @@ void cvec_set_enabled(bool on) {
     const int v = on ? 1 : 0;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
-        /*
-        DPCT1093: The "d" device may be not the one intended for use. Adjust
-        the selected device if needed.
-        */
+        /* DPCT1093: The "d" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(d);
         dpct::get_current_device()
             .queues_wait_and_throw(); // nothing in flight may still read the
                                       // flag
         dpct::get_in_order_queue().memcpy(g_dev[d].on, &v, sizeof(int)).wait();
     }
-    /*
-    DPCT1093: The "prev" device may be not the one intended for use. Adjust
-    the selected device if needed.
-    */
+    /* DPCT1093: The "prev" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(prev);
     g_on_host = on;
 }
@@ -286,11 +237,7 @@ void cvec_apply(float *R, int64_t layer, int64_t T, int64_t r_ld,
                         });
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaPeekAtLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaPeekAtLastError function call was replaced with 0. You need to rewrite this code. */
     if (0 != 0) throw std::runtime_error("cvec_apply: launch failed");
 }
 catch (sycl::exception const &exc) {

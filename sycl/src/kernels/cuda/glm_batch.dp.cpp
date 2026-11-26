@@ -38,6 +38,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "maya/sycl_queue.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "dsa_topk.dp.hpp"
 #include "glm_lat8.dp.hpp"
@@ -66,11 +67,7 @@ __dpct_inline__ float warp_sum(float v) {
     return v;
 #else
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     for (int o = 16; o > 0; o >>= 1) v +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), v,
@@ -88,11 +85,7 @@ __dpct_inline__ float warp_max(float v) {
     return v;
 #else
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     for (int o = 16; o > 0; o >>= 1) v = sycl::fmax(
         v, dpct::experimental::permute_sub_group_by_xor(
                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
@@ -107,18 +100,10 @@ __dpct_inline__ float block_sum(float v, float *sh) {
               w = item_ct1.get_local_id(2) >> 5,
               nw = item_ct1.get_local_range(2) >> 5;
     v = warp_sum(v);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (lane == 0) sh[w] = v;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float t = 0.0f;
 #pragma unroll
@@ -143,27 +128,14 @@ __dpct_inline__ float dsigmoid(float x) {
 
 std::atomic<int> g_errors{0};
 void check(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
+        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
         std::fprintf(stderr, "glm_batch %s: %s\n", what,
-                     "SYCL error (its message is on stderr above)");
-        /*
-        DPCT1001: The statement could not be removed.
-        */
+                     maya::gpuport::error_name(e));
+        /* DPCT1001: The statement could not be removed. */
         g_errors.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -239,11 +211,7 @@ __dpct_inline__ void hc_update_kernel(const float *__restrict__ block_out,
         if (item_ct1.get_local_id(2) < 16) sc[item_ct1.get_local_id(2)] =
             comb[t * 16 + item_ct1.get_local_id(2)];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float acc = 0.0f;
     for (int e = item_ct1.get_local_id(2); e < E;
@@ -272,12 +240,7 @@ __dpct_inline__ void hc_update_kernel(const float *__restrict__ block_out,
     if (item_ct1.get_local_id(2) == 0) ss[t] = acc;
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-hc_finish_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function hc_finish_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void hc_finish_kernel(const HcFinishArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int hc = 4;
@@ -295,11 +258,7 @@ __dpct_inline__ void hc_finish_kernel(const HcFinishArgs a) {
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
     if (tid < 24) smix[tid] = a.mix[(size_t) t * 24 + tid];
     if (tid == 24) smix[24] = a.ss[t];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float inv = sycl::rsqrt(smix[24] / (float)hc_dim + a.norm_eps);
     if (warp == 0) {
@@ -311,98 +270,58 @@ __dpct_inline__ void hc_finish_kernel(const HcFinishArgs a) {
         }
         const int l = lane & 15, d = l >> 2, s = l & 3;
         float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float mx = sycl::fmax(
             c, dpct::experimental::permute_sub_group_by_xor(
                    0xffffffffu,
                    sycl::ext::oneapi::this_work_item::get_sub_group(), c, 4));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         mx = sycl::fmax(
             mx, dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), mx, 8));
         const float ex = sycl::native::exp(c - mx);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float den =
             ex + dpct::experimental::permute_sub_group_by_xor(
                      0xffffffffu,
                      sycl::ext::oneapi::this_work_item::get_sub_group(), ex, 4);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         den += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             den, 8);
         c = ex / den + a.hc_eps;
         {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
             c = c / (a.hc_eps + sm);
         }
         for (int it = 1; it < a.iters; ++it) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         4);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 8);
             c = c / (a.hc_eps + sm);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm = c + dpct::experimental::permute_sub_group_by_xor(
                          0xffffffffu,
                          sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                          1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
@@ -410,11 +329,7 @@ __dpct_inline__ void hc_finish_kernel(const HcFinishArgs a) {
         }
         if (lane < 16) a.comb[t * 16 + d * hc + s] = c;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float* Rt = a.R + (size_t) t * hc * E;
     float mixed[16];   // E <= 16 * blockDim.x
@@ -458,12 +373,7 @@ struct WPtr3 {
 // 3090, ~7x its traffic; now ~1 ms).  The same taps in the same order: bitwise the same outputs.
 constexpr int kConvRun = 16;
 template <int HIST>
-/*
-DPCT1110: The total declared local variable size in device function
-kda_conv_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function kda_conv_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void kda_conv_kernel(Ptr3 proj, Ptr3 w,
                                      const float *__restrict__ conv_state,
                                      WPtr3 out, int T, int DI) {
@@ -518,12 +428,7 @@ __dpct_inline__ void kda_conv_state_kernel(Ptr3 proj,
     }
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-kda_rec_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function kda_rec_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void kda_rec_kernel(
     const float *__restrict__ q, const float *__restrict__ k,
     const float *__restrict__ v, const float *__restrict__ g1_raw,
@@ -579,15 +484,8 @@ __dpct_inline__ void kda_rec_kernel(
             sk[t] = kv * sycl::rsqrt(ssk + 1e-6f);
             sdec[t] = sycl::native::exp(lb * dsigmoid(-(gr + dtb) * a_h));
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         float A = 0.0f;
 #pragma unroll
@@ -598,26 +496,12 @@ __dpct_inline__ void kda_rec_kernel(
             A += s * sk[i];
         }
         sacc[half][j] = A;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (half == 0) sdel[j] = b * (vj - (sacc[0][j] + sacc[1][j]));
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         const float dl = sdel[j];
         float O = 0.0f;
@@ -628,26 +512,12 @@ __dpct_inline__ void kda_rec_kernel(
             reg[ii] = s2;
             O += s2 * sq[i];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         sacc[half][j] = O;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         const float o = (sacc[0][j] + sacc[1][j]) * sycl::rsqrt((float)HD);
         float ss = half == 0 ? o * o : 0.0f;
@@ -683,12 +553,7 @@ auto &sred = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
 }
 
 template <int KJ>
-/*
-DPCT1110: The total declared local variable size in device function
-kda_rec_split_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function kda_rec_split_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 kda_rec_split_kernel(const float *__restrict__ qn, const float *__restrict__ kn,
                      float *v, const float *__restrict__ dec,
@@ -742,15 +607,8 @@ kda_rec_split_kernel(const float *__restrict__ qn, const float *__restrict__ kn,
         const float b =
             1.0f /
             (1.0f + sycl::native::exp(-beta_raw[(size_t)tok * n_head + h]));
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         float A = 0.0f;
 #pragma unroll
@@ -761,15 +619,8 @@ kda_rec_split_kernel(const float *__restrict__ qn, const float *__restrict__ kn,
             A += s * sk[i];
         }
         sA[gi][jj] = A;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         float At = 0.0f;
 #pragma unroll
@@ -784,15 +635,8 @@ kda_rec_split_kernel(const float *__restrict__ qn, const float *__restrict__ kn,
             O += s2 * sq[i];
         }
         sO[gi][jj] = O;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (gi == 0) {   // the raw output over v: only this column's threads read v[base + j], before the barriers
             float Ot = 0.0f;
@@ -831,11 +675,7 @@ __dpct_inline__ void lat_put(uint16_t *lat, int row, float y, bool q8,
     if (q8) {
         uint8_t* rec = (uint8_t*) lat8_rec(lat, kv_lora, row);
         float amax = sycl::fabs(y);
-        /*
-DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
-*/
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = sycl::fmax(
             amax,
@@ -997,12 +837,7 @@ __dpct_inline__ void dsa_score_kernel(const float *__restrict__ iq,
 // (which split each 128-long dot across a warp and shuffled it down once a head and pool: ~0.9 TFLOPS on a 3090,
 // 111 ms for 4096 tokens at position 10240; this one ~15x faster).
 constexpr int TS_T = 4, TS_P = 64, TS_K = 32;
-/*
-DPCT1110: The total declared local variable size in device function
-dsa_score_tiled_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dsa_score_tiled_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 dsa_score_tiled_kernel(const float *__restrict__ iq,
                        const float *__restrict__ pooled,
@@ -1058,10 +893,7 @@ dsa_score_tiled_kernel(const float *__restrict__ iq,
             Bs[kk + 2][pp] = v.z();
             Bs[kk + 3][pp] = v.w();
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll 8
         for (int kk = 0; kk < TS_K; ++kk) {
@@ -1077,10 +909,7 @@ dsa_score_tiled_kernel(const float *__restrict__ iq,
                 for (int j = 0; j < 4; ++j) acc[i][j] =
                     sycl::fma((float)(a[i]), (float)(bb[j]), acc[i][j]);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
     }
     // epilogue: this thread's 8 heads (quarter ty & 3 of token ty >> 2) -> relu * w, summed; then the 4 quarters
@@ -1119,11 +948,7 @@ dsa_select_kernel(const float *__restrict__ score, int score_ld, int p0,
     for (int i = item_ct1.get_local_id(2); i < n_sel;
          i += item_ct1.get_local_range(2)) cells[i] = -1;
     if (item_ct1.get_local_id(2) == 0) n_sel_out[t] = n_sel;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (n_vis <= top_pools_max) {
 #pragma unroll
@@ -1131,18 +956,11 @@ dsa_select_kernel(const float *__restrict__ score, int score_ld, int p0,
              i += item_ct1.get_local_range(2)) cells[i] = i;
     } else {
         // the top pools in rank order, O(n_vis) - src/kernels/cuda/dsa_topk.cuh
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         maya::kernels::dsa::select_top_pools(score + (size_t)t * score_ld,
                                              n_vis, top, kpool, cells);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0 && tail) {
         for (int m = 0; m < kpool - 1; ++m) {
@@ -1158,20 +976,11 @@ dsa_select_kernel(const float *__restrict__ score, int score_ld, int p0,
 // same values): 34 KB, under the 48 KB every card gives without an opt-in - F32 rows (66 KB) were over Turing's
 // 64 KB, and every launch failed there (issue #8).
 constexpr int MB_HG = 16, MB_CH = 32;
-/*
-DPCT1083: The size of local memory in the migrated code may be different
-from the original code. Check that the allocated memory size in the migrated
-code is correct.
-*/
+/* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
 constexpr size_t kF32Smem = (size_t)MB_CH * 512 * sizeof(uint16_t) +
                             (size_t)MB_HG * MB_CH * sizeof(float);
 static_assert(kF32Smem <= 48 * 1024, "the F32 prompt attention must fit the default 48 KB of shared memory");
-/*
-DPCT1110: The total declared local variable size in device function
-mla_attn_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_attn_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
                                      const uint16_t *__restrict__ lat,
                                      const int *__restrict__ cells_all,
@@ -1217,28 +1026,12 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
         s_l[tid] = 0.0f;
     }
     for (int s0 = 0; s0 < ns; s0 += MB_CH) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1113: Consider replacing
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-        sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a
-        multidimensional kernel.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a multidimensional kernel. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         if (tid < MB_CH) s_cell[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1113: Consider replacing
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-        sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a
-        multidimensional kernel.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a multidimensional kernel. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         for (int i = tid; i < MB_CH * KV / 4;
              i += item_ct1.get_local_range(2)) {
@@ -1249,16 +1042,8 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
                 : q8     ? lat8_h4(lat8_rec(lat, KV, cell), KV, c4)
                          : ((const sycl::uint2 *)(lat + (size_t)KV * cell))[c4];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1113: Consider replacing
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-        sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a
-        multidimensional kernel.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a multidimensional kernel. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         for (int s = 0; s < MB_CH; ++s) {
             float a0 = 0.0f, a1 = 0.0f;
@@ -1276,16 +1061,8 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
                 sP[(2 * warp + 1) * MB_CH + s] = ok ? a1 * scale : -INFINITY;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1113: Consider replacing
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-        sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a
-        multidimensional kernel.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a multidimensional kernel. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
@@ -1308,16 +1085,8 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
                 s_m[h] = m_new;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1113: Consider replacing
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-        sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a
-        multidimensional kernel.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a multidimensional kernel. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
         for (int hh = 0; hh < MB_HG; ++hh) {
@@ -1335,12 +1104,7 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
             }
         }
     }
-    /*
-    DPCT1113: Consider replacing
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-    sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a
-    multidimensional kernel.
-    */
+    /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "mla_attn_kernel" is called in a multidimensional kernel. */
     item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
     for (int hh = 0; hh < MB_HG; ++hh) {
@@ -1362,12 +1126,7 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
 constexpr int TC_HG = 16, TC_CH = 32;
 constexpr size_t kTcSmem = (size_t) TC_HG * 512 * 4 + (size_t) TC_HG * 512 * 2 + (size_t) TC_CH * 512 * 2 +
                            (size_t) 4 * TC_HG * TC_CH * 4 + (size_t) TC_HG * TC_CH * 2;
-/*
-DPCT1110: The total declared local variable size in device function
-mla_attn_tc_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_attn_tc_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
                                         const uint16_t *__restrict__ lat,
                                         const int *__restrict__ cells_all,
@@ -1432,10 +1191,7 @@ __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
     };
     issue(0);
     for (int s0 = 0; s0 < ns; s0 += TC_CH) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(
             sycl::access::fence_space::
                 local_space); // the previous chunk's product has read sL and sP
@@ -1446,18 +1202,11 @@ __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
             ((sycl::uint4 *)(sL + s * KV))[c8] = pre[k];
         }
         if (s0 + TC_CH < ns) issue(s0 + TC_CH);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         {
             const int n0 = (warp & 1) * 16, kq = (warp >> 1) * (KV / 4);
-            /*
-            DPCT1135: Please check if joint_matrix implementations support
-            the combination of data type and matrix shape type in the target
-            hardware.
-            */
+            /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
             dpct::experimental::matrix::joint_matrix<
                 dpct::experimental::matrix::accumulator, 16, 16, 16, float>
                 acc;
@@ -1466,20 +1215,12 @@ __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
                 0.0f);
 #pragma unroll
             for (int k = 0; k < KV / 4; k += 16) {
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::row_major>
                     a;
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::col_major>
@@ -1511,10 +1252,7 @@ __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
                 TC_CH,
                 sycl::ext::oneapi::experimental::matrix::layout::row_major);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
@@ -1540,25 +1278,15 @@ __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
                 s_m[h] = m_new;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
         for (int i = tid; i < TC_HG * KV; i += item_ct1.get_local_range(2))
             sO[i] *= s_sc[i / KV];
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         {
-            /*
-            DPCT1135: Please check if joint_matrix implementations support
-            the combination of data type and matrix shape type in the target
-            hardware.
-            */
+            /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
             dpct::experimental::matrix::joint_matrix<
                 dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                 dpct::experimental::matrix::row_major>
@@ -1578,19 +1306,11 @@ __dpct_inline__ void mla_attn_tc_kernel(const float *__restrict__ q_abs,
 #pragma unroll
             for (int j = 0; j < KV / 16 / 8; ++j) {
                 const int c0 = (warp * (KV / 16 / 8) + j) * 16;
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::accumulator, 16, 16, 16, float>
                     acc;
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::row_major>
@@ -1686,12 +1406,7 @@ constexpr int T2_CPT = T2_H * T2_C / 256, T2_TPH = T2_C / T2_CPT;               
 constexpr int T2_CT = 32 * T2_RT / 8;                                           // PV: output tiles a warp
 constexpr size_t kT2Smem = (size_t) (T2_H + T2_C) * T2_LD * 2 + (size_t) T2_KP * T2_H * T2_C * 4 +
                            (size_t) T2_H * T2_CP * 2 + (size_t) 2 * T2_H * 4;
-/*
-DPCT1110: The total declared local variable size in device function
-mla_attn_tc2_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_attn_tc2_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                                          const uint16_t *__restrict__ lat,
                                          const int *__restrict__ cells_all,
@@ -1733,10 +1448,7 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
     const int st_c = wp & 1, st_r = (wp >> 1) % T2_RT, kp = wp / (2 * T2_RT);
     const int hh = tid / T2_TPH, c0 = (tid % T2_TPH) * T2_CPT;
     const int pr = wp % T2_RT, pc0 = (wp / T2_RT) * T2_CT;
-    /*
-    DPCT1135: Please check if joint_matrix implementations support the
-    combination of data type and matrix shape type in the target hardware.
-    */
+    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
     dpct::experimental::matrix::joint_matrix<
         dpct::experimental::matrix::accumulator, 16, 16, 16, float>
         oacc[T2_CT];
@@ -1747,18 +1459,10 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
             0.0f);
     for (int pass = 0; pass < 2; ++pass) {
         for (int i0 = 0; i0 < ns; i0 += T2_C) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
             item_ct1.barrier(sycl::access::fence_space::local_space);
             if (tid < T2_C) s_cell[tid] = i0 + tid < ns ? cl[i0 + tid] : -1;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
             item_ct1.barrier(sycl::access::fence_space::local_space);
             for (int i = tid; i < T2_C * (KV / 8); i += 256) {
                 const int rr = i / (KV / 8), c8 = i % (KV / 8), cell = s_cell[rr];
@@ -1768,18 +1472,10 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                          : ((const sycl::uint4 *)(lat + (size_t)KV * cell))[c8];
                 *(sycl::uint4 *)(srow + rr * T2_LD + c8 * 8) = v;
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
             item_ct1.barrier(sycl::access::fence_space::local_space);
             {
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::accumulator, 16, 16, 16, float>
                     sacc;
@@ -1788,20 +1484,12 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                     sacc.get(), 0.0f);
 #pragma unroll
                 for (int kk = 0; kk < T2_KW; kk += 16) {
-                    /*
-                    DPCT1135: Please check if joint_matrix implementations
-                    support the combination of data type and matrix shape type
-                    in the target hardware.
-                    */
+                    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                     dpct::experimental::matrix::joint_matrix<
                         dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                         dpct::experimental::matrix::row_major>
                         fa;
-                    /*
-                    DPCT1135: Please check if joint_matrix implementations
-                    support the combination of data type and matrix shape type
-                    in the target hardware.
-                    */
+                    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                     dpct::experimental::matrix::joint_matrix<
                         dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                         dpct::experimental::matrix::col_major>
@@ -1837,11 +1525,7 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                     T2_C,
                     sycl::ext::oneapi::experimental::matrix::layout::row_major);
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
             item_ct1.barrier(sycl::access::fence_space::local_space);
             float sv[T2_CPT];
 #pragma unroll
@@ -1857,12 +1541,7 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
 #pragma unroll
                 for (int jj = 0; jj < T2_CPT; ++jj) mt = sycl::fmax(mt, sv[jj]);
 #pragma unroll
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 for (int o = T2_TPH / 2; o > 0; o >>= 1) mt = sycl::fmax(
                     mt, dpct::experimental::permute_sub_group_by_xor(
                             0xffffffffu,
@@ -1876,12 +1555,7 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                         sv[jj] > -INFINITY ? sycl::native::exp(sv[jj] - mn)
                                            : 0.0f;
 #pragma unroll
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 for (int o = T2_TPH / 2; o > 0; o >>= 1) ps +=
                     dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
@@ -1905,19 +1579,11 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                                                 ? sycl::native::exp(sv[jj] - m)
                                                 : 0.0f)
                             .convert<sycl::half, sycl::rounding_mode::rte>()[0];
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
+                /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
                 item_ct1.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
                 for (int kk = 0; kk < T2_C; kk += 16) {
-                    /*
-                    DPCT1135: Please check if joint_matrix implementations
-                    support the combination of data type and matrix shape type
-                    in the target hardware.
-                    */
+                    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                     dpct::experimental::matrix::joint_matrix<
                         dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                         dpct::experimental::matrix::row_major>
@@ -1932,11 +1598,7 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                         T2_CP);
 #pragma unroll
                     for (int i = 0; i < T2_CT; ++i) {
-                        /*
-                        DPCT1135: Please check if joint_matrix
-                        implementations support the combination of data type and
-                        matrix shape type in the target hardware.
-                        */
+                        /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                         dpct::experimental::matrix::joint_matrix<
                             dpct::experimental::matrix::b, 16, 16, 16,
                             sycl::half, dpct::experimental::matrix::row_major>
@@ -1966,15 +1628,8 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
     // the end, in two halves of the 512 dims (T2_H x 256 floats over the cell tile)
     float* so = (float*) srow;
     for (int half = 0; half < 2; ++half) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll
         for (int i = 0; i < T2_CT; ++i) {
@@ -1990,15 +1645,8 @@ __dpct_inline__ void mla_attn_tc2_kernel(const float *__restrict__ q_abs,
                     KV / 2,
                     sycl::ext::oneapi::experimental::matrix::layout::row_major);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         for (int i = tid; i < T2_H * KV / 2; i += 256) {
             const int hl = i / (KV / 2), d = i % (KV / 2);
@@ -2026,9 +1674,7 @@ __dpct_inline__ void v7_mma884rr(float *c, uint32_t a0, uint32_t a1,
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP < 700
     (void) c, (void) a0, (void) a1, (void) b0, (void) b1;   // Pascal: never launched (major == 7 only)
 #else
-    /*
-    DPCT1053: Migration of device assembly code is not supported.
-    */
+    /* DPCT1053: Migration of device assembly code is not supported. */
     asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
                  "{%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -2042,12 +1688,7 @@ constexpr size_t kV7Smem = kT2Smem + (size_t) T2_H * 4;   // tc2's, and the head
 // unnormalised and its heads' max and sum go to part[split][head][KV + 2] for mla_dec_combine_kernel (n_sel_max is the
 // token's cell count, n_sel_arr unused); else the prompt's block (token, 32 heads) over all its cells
 template <bool SPLIT>
-/*
-DPCT1110: The total declared local variable size in device function
-mla_attn_v70_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_attn_v70_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_attn_v70_kernel(
     const float *__restrict__ q_abs, const uint16_t *__restrict__ lat,
     const int *__restrict__ cells_all, const int *__restrict__ n_sel_arr,
@@ -2115,10 +1756,7 @@ __dpct_inline__ void mla_attn_v70_kernel(
     };
     if (ns > cb0) fetch(cb0);
     for (int i0 = cb0; i0 < ns; i0 += T2_C) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(
             sycl::access::fence_space::local_space); // (the last tile's P.V has
                                                      // read srow and sp16)
@@ -2128,18 +1766,11 @@ __dpct_inline__ void mla_attn_v70_kernel(
             *(sycl::uint4 *)(srow + rr * T2_LD + c8 * 8) = pre[r];
         }
         if (tid < T2_C) s_cell[tid] = i0 + tid < ns ? cl[i0 + tid] : -1;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         if (i0 + T2_C < ns) fetch(i0 + T2_C);   // in flight while this tile computes
         {
-            /*
-            DPCT1135: Please check if joint_matrix implementations support
-            the combination of data type and matrix shape type in the target
-            hardware.
-            */
+            /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
             dpct::experimental::matrix::joint_matrix<
                 dpct::experimental::matrix::accumulator, 16, 16, 16, float>
                 sacc;
@@ -2148,20 +1779,12 @@ __dpct_inline__ void mla_attn_v70_kernel(
                 0.0f);
 #pragma unroll
             for (int kk = 0; kk < T2_KW; kk += 16) {
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::row_major>
                     fa;
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::col_major>
@@ -2195,10 +1818,7 @@ __dpct_inline__ void mla_attn_v70_kernel(
                 T2_C,
                 sycl::ext::oneapi::experimental::matrix::layout::row_major);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         {
             float sv[T2_CPT];
@@ -2211,11 +1831,7 @@ __dpct_inline__ void mla_attn_v70_kernel(
                 mt = sycl::fmax(mt, sv[jj]);
             }
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             for (int x = T2_TPH / 2; x > 0; x >>= 1) mt = sycl::fmax(
                 mt,
                 dpct::experimental::permute_sub_group_by_xor(
@@ -2233,11 +1849,7 @@ __dpct_inline__ void mla_attn_v70_kernel(
                         .convert<sycl::half, sycl::rounding_mode::rte>()[0];
             }
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             for (int x = T2_TPH / 2; x > 0; x >>= 1) ps +=
                 dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
@@ -2252,10 +1864,7 @@ __dpct_inline__ void mla_attn_v70_kernel(
                 sc[hh] = corr;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         // O = O * corr + P V: A = P's row (16 pr +) 8 rb + j + 4 hi, cells 4 st ..; B (.row) = the latent row 4 st + j,
         // dims cbase + 16 g + 8 cb + 4 hi ..
@@ -2348,11 +1957,7 @@ __dpct_inline__ void mla_dec_combine_kernel(const float *__restrict__ part,
         for (int b = tid; b < n_split; b += 32)
             M = sycl::fmax(M, ph[b * st + KV]);
 #pragma unroll
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         for (int o = 16; o > 0; o >>= 1) M = sycl::fmax(
             M, dpct::experimental::permute_sub_group_by_xor(
                    0xffffffffu,
@@ -2365,11 +1970,7 @@ __dpct_inline__ void mla_dec_combine_kernel(const float *__restrict__ part,
             Lsum += w * ph[b * st + KV + 1];
         }
 #pragma unroll
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         for (int o = 16; o > 0; o >>= 1) Lsum +=
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
@@ -2392,12 +1993,7 @@ __dpct_inline__ void mla_dec_combine_kernel(const float *__restrict__ part,
 // mla_attn picks it only where the shared-memory kernel does not fit, or with MAYA_GLM_PREFILL_ATTN=tcreg.
 constexpr size_t kTcRegSmem = (size_t) TC_HG * 512 * 2 + (size_t) TC_CH * 512 * 2 +
                               (size_t) 4 * TC_HG * TC_CH * 4 + (size_t) TC_HG * TC_CH * 2;
-/*
-DPCT1110: The total declared local variable size in device function
-mla_attn_tc_reg_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_attn_tc_reg_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_attn_tc_reg_kernel(
     const float *__restrict__ q_abs, const uint16_t *__restrict__ lat,
     const int *__restrict__ cells_all, const int *__restrict__ n_sel_arr,
@@ -2438,10 +2034,7 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
                     .convert<sycl::half, sycl::rounding_mode::automatic>()[0];
     // the context O: four 16-wide column tiles a warp, held in registers for the whole cell walk
     constexpr int TC_OT = KV / 16 / 8;
-    /*
-    DPCT1135: Please check if joint_matrix implementations support the
-    combination of data type and matrix shape type in the target hardware.
-    */
+    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
     dpct::experimental::matrix::joint_matrix<
         dpct::experimental::matrix::accumulator, 16, 16, 16, float>
         accO[TC_OT];
@@ -2471,15 +2064,8 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
     };
     issue(0);
     for (int s0 = 0; s0 < ns; s0 += TC_CH) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier(); // the previous chunk's product has read sL and sP
         if (tid < TC_CH) s_cell[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
 #pragma unroll
@@ -2488,23 +2074,12 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
             ((sycl::uint4 *)(sL + s * KV))[c8] = pre[k];
         }
         if (s0 + TC_CH < ns) issue(s0 + TC_CH);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         {
             const int n0 = (warp & 1) * 16, kq = (warp >> 1) * (KV / 4);
-            /*
-            DPCT1135: Please check if joint_matrix implementations support
-            the combination of data type and matrix shape type in the target
-            hardware.
-            */
+            /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
             dpct::experimental::matrix::joint_matrix<
                 dpct::experimental::matrix::accumulator, 16, 16, 16, float>
                 acc;
@@ -2513,20 +2088,12 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
                 0.0f);
 #pragma unroll
             for (int k = 0; k < KV / 4; k += 16) {
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::row_major>
                     a;
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::col_major>
@@ -2558,15 +2125,8 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
                 TC_CH,
                 sycl::ext::oneapi::experimental::matrix::layout::row_major);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
@@ -2592,15 +2152,8 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
                 s_m[h] = m_new;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         // rescale the register context by this chunk's factor: lane l holds rows (l>>2) and (l>>2)+8
         {
@@ -2614,11 +2167,7 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
             }
         }
         {
-            /*
-            DPCT1135: Please check if joint_matrix implementations support
-            the combination of data type and matrix shape type in the target
-            hardware.
-            */
+            /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
             dpct::experimental::matrix::joint_matrix<
                 dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                 dpct::experimental::matrix::row_major>
@@ -2638,11 +2187,7 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
 #pragma unroll
             for (int j = 0; j < TC_OT; ++j) {
                 const int c0 = (warp * TC_OT + j) * 16;
-                /*
-                DPCT1135: Please check if joint_matrix implementations
-                support the combination of data type and matrix shape type in
-                the target hardware.
-                */
+                /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                 dpct::experimental::matrix::joint_matrix<
                     dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                     dpct::experimental::matrix::row_major>
@@ -2682,11 +2227,7 @@ __dpct_inline__ void mla_attn_tc_reg_kernel(
                                                                          c0),
             KV, sycl::ext::oneapi::experimental::matrix::layout::row_major);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier(); // every warp's tiles must be in ctx before the row
                         // normalization reads them
     for (int i = tid; i < TC_HG * KV; i += item_ct1.get_local_range(2)) {
@@ -2812,21 +2353,12 @@ __dpct_inline__ void mt_mma(float *d, uint32_t a0, uint32_t a1, uint32_t a2,
 #endif
 }
 
-/*
-DPCT1083: The size of local memory in the migrated code may be different
-from the original code. Check that the allocated memory size in the migrated
-code is correct.
-*/
+/* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
 constexpr size_t kMtSmem =
     ((size_t)(MT_H + MT_C) * MT_LD + (size_t)MT_H * (MT_C + 8)) *
         sizeof(sycl::half) +
     (size_t)MT_H * MT_C * sizeof(float);
-/*
-DPCT1110: The total declared local variable size in device function
-mla_attn_mma_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_attn_mma_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
                                          const uint16_t *__restrict__ lat,
                                          const int *__restrict__ cells_all,
@@ -2870,12 +2402,7 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
         mx = warp_max(mx);
         int ex = 0;
         if (mx > 0.f) {
-            /*
-            DPCT1017: The sycl::frexp call is used instead of the frexpf
-            call. These two calls do not provide exactly the same functionality.
-            Check the potential precision and/or performance issues for the
-            generated code.
-            */
+            /* DPCT1017: The sycl::frexp call is used instead of the frexpf call. These two calls do not provide exactly the same functionality. Check the potential precision and/or performance issues for the generated code. */
             sycl::frexp(mx, sycl::address_space_cast<
                                 sycl::access::address_space::generic_space,
                                 sycl::access::decorated::yes>(
@@ -2905,16 +2432,10 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
             for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.0f;
     const int g = lane >> 2, q2 = (lane & 3) * 2;
     for (int s0 = 0; s0 < ns; s0 += MT_C) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         if (tid < MT_C) s_cell[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         for (int i = tid; i < MT_C * MT_KV / 8;
              i += item_ct1.get_local_range(2)) {
@@ -2927,10 +2448,7 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
                                                 (size_t)MT_KV * cell))[c8];
             *(sycl::uint4 *)(sL + r * MT_LD + 8 * c8) = v;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         // S = Q . L^T: warp w -> m-tile w / 4 (16 heads), n-tile w % 4 (8 cells); 32 k-steps of 16
         {
@@ -2950,10 +2468,7 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
             sS[(r0 + 8) * MT_C + c0] = sacc[2] * fb;
             sS[(r0 + 8) * MT_C + c0 + 1] = sacc[3] * fb;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         // the online softmax: 8 threads a head row, 4 cells each
         {
@@ -2965,11 +2480,7 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
                 mx = sycl::fmax(mx, v[j]);
             }
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             for (int o = 4; o > 0; o >>= 1) mx = sycl::fmax(
                 mx,
                 dpct::experimental::permute_sub_group_by_xor(
@@ -2988,11 +2499,7 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
                                  sycl::rounding_mode::automatic>()[0];
             }
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             for (int o = 4; o > 0; o >>= 1) sum +=
                 dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
@@ -3007,10 +2514,7 @@ __dpct_inline__ void mla_attn_mma_kernel(const float *__restrict__ q_abs,
                 s_m[r] = m_new;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
         // O = O * scale(row) + P . L: warp w's 8 n-tiles of both m-tiles, 2 k-steps of 16 cells
 #pragma unroll
@@ -3375,12 +2879,7 @@ int mla_wmma2_arch() {
 // NV values a thread: 16 (n_embd <= 4096, glm5-next) or 32 (up to kMaxEmbd 8192); the same sums for n_embd <= 4096
 // h[t] = rms(mean_s R[t][s]) * w (the final hidden state the draft block reads; head_prep's arithmetic)
 template <int NV>
-/*
-DPCT1110: The total declared local variable size in device function
-head_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function head_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void head_rows_kernel(const float *__restrict__ R,
                                       const float *__restrict__ w, float eps,
                                       int E, float *__restrict__ h) {
@@ -3414,12 +2913,7 @@ auto &sred = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
 }
 // out16[t] = [rms(emb[t]) * enorm, rms(h[t]) * hnorm] (FP16, 2E per row)
 template <int NV>
-/*
-DPCT1110: The total declared local variable size in device function
-mtp_in_rows_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mtp_in_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 mtp_in_rows_kernel(const float *__restrict__ emb, const float *__restrict__ h,
                    const float *__restrict__ enorm,
@@ -3459,12 +2953,7 @@ auto &sred = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
 }
 // x[t] = rms(in[t]) * w, F32 and FP16
 template <int NV>
-/*
-DPCT1110: The total declared local variable size in device function
-rms_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function rms_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void rms_rows_kernel(const float *__restrict__ in,
                                      const float *__restrict__ w, float eps,
                                      int E, float *__restrict__ x,
@@ -3515,19 +3004,11 @@ inline void topk_argmax(float *sel, int E, int k, int *out, float *s_bv,
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             const float ov = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 bv, o);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             const int oi = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 bi, o);
@@ -3540,15 +3021,8 @@ inline void topk_argmax(float *sel, int E, int k, int *out, float *s_bv,
             s_bv[warp] = bv;
             s_bi[warp] = bi;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (tid == 0) {
             float v = s_bv[0];
@@ -3562,15 +3036,8 @@ inline void topk_argmax(float *sel, int E, int k, int *out, float *s_bv,
             out[r] = i >= 0 && i < E && sycl::isfinite(v) ? i : -1;
             if (out[r] >= 0) sel[i] = -INFINITY;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -3659,15 +3126,8 @@ __dpct_inline__ void expert_count_kernel(const int *__restrict__ ids, int n,
                 : 0,
             sycl::ext::oneapi::plus<>());
         if (lane == 0) s_wc[warp] = sycl::popcount(ballot);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         int off = base;
 #pragma unroll
@@ -3677,15 +3137,8 @@ __dpct_inline__ void expert_count_kernel(const int *__restrict__ ids, int n,
 #pragma unroll
         for (int w2 = 0; w2 < 8; ++w2) tot += s_wc[w2];
         base += tot;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     if (tid == 0) counts[e] = base;
@@ -3781,11 +3234,7 @@ __dpct_inline__ void moe_combine_add_kernel(const float *__restrict__ out,
         }
         s_n = n;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int n = s_n;
     if (n == 0) return;
@@ -4166,11 +3615,7 @@ void kda_rec_split(float *q, float *k, float *v, float *g1_raw,
 
 void dsa_prep(const DsaPrepArgs &a, dpct::queue_ptr s) {
     if (a.T <= 0) return;
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -4192,11 +3637,7 @@ void dsa_pool(const float *ik_cache, const float *ig_cache, const float *ape,
               float *pooled, int idx_key, int kpool, int pool0, int n,
               dpct::queue_ptr s, int ring) {
     if (n <= 0) return;
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -4221,12 +3662,7 @@ constexpr int TC_LDA = 128 + 8, TC_LDC = 64 + 4;
 constexpr size_t dsa_tc_smem() {
     return std::max((size_t) (128 + 64) * TC_LDA * 2, (size_t) 128 * TC_LDC * 4);
 }
-/*
-DPCT1110: The total declared local variable size in device function
-dsa_score_tc_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dsa_score_tc_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dsa_score_tc_kernel(const float *__restrict__ iq,
                                          const float *__restrict__ pooled,
                                          const float *__restrict__ iw, int p0,
@@ -4271,10 +3707,7 @@ __dpct_inline__ void dsa_score_tc_kernel(const float *__restrict__ iq,
                    .convert<sycl::half, sycl::rounding_mode::rte>();
     }
     item_ct1.barrier(sycl::access::fence_space::local_space);
-    /*
-    DPCT1135: Please check if joint_matrix implementations support the
-    combination of data type and matrix shape type in the target hardware.
-    */
+    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
     dpct::experimental::matrix::joint_matrix<
         dpct::experimental::matrix::accumulator, 16, 16, 16, float>
         acc[4];
@@ -4285,10 +3718,7 @@ __dpct_inline__ void dsa_score_tc_kernel(const float *__restrict__ iq,
             0.0f);
 #pragma unroll
     for (int k = 0; k < K; k += 16) {
-        /*
-        DPCT1135: Please check if joint_matrix implementations support the
-        combination of data type and matrix shape type in the target hardware.
-        */
+        /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
         dpct::experimental::matrix::joint_matrix<
             dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
             dpct::experimental::matrix::row_major>
@@ -4302,11 +3732,7 @@ __dpct_inline__ void dsa_score_tc_kernel(const float *__restrict__ iq,
             TC_LDA);
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
-            /*
-            DPCT1135: Please check if joint_matrix implementations support
-            the combination of data type and matrix shape type in the target
-            hardware.
-            */
+            /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
             dpct::experimental::matrix::joint_matrix<
                 dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                 dpct::experimental::matrix::col_major>
@@ -4373,15 +3799,9 @@ void dsa_score(const float *iq, const float *pooled, const float *iw,
         if (tc_dev[dev] == 0) {
             int major = 0;
             major = dpct::get_device(dev).get_major_version();
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             tc_dev[dev] = major >= 7 && 0 == 0 ? 1 : -1;
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
         }
         if (tc_dev[dev] > 0) {
             {
@@ -4438,11 +3858,7 @@ void dsa_score(const float *iq, const float *pooled, const float *iw,
         check("dsa_score_tiled");
         return;
     }
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t smem =
         ((size_t)idx_heads * key_dim + idx_heads) * sizeof(float);
     {
@@ -4479,11 +3895,7 @@ void dsa_select(const float *score, int score_ld, int p0, int kpool,
                 int top_pools_max, int tail, int T, int n_sel_max, int *cells,
                 int *n_sel, dpct::queue_ptr s) {
     if (T <= 0) return;
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -4524,18 +3936,11 @@ bool mla_decode_v70(const float *q_abs, const uint16_t *lat, const int *cells,
         minor = dpct::get_device(dev).get_minor_version();
         sms[dev] = dpct::get_device(dev).get_max_compute_units();
         ok[dev] = major == 7 && minor < 5 &&
-                          /*
-                          DPCT1027: The call to cudaFuncSetAttribute was
-                          replaced with 0 because SYCL currently does not
-                          support corresponding setting.
-                          */
+                          /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
                           0 == 0
                       ? 1
                       : -1;
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
+        /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
         if (ok[dev] == 1)
             std::fprintf(stderr,
                          "glm_batch: CUDA%d decode attention: the split "
@@ -4633,15 +4038,9 @@ void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells,
         minor = dpct::get_device(dev).get_minor_version();
         const bool reg_layout = major * 10 + minor >= 75;   // the register kernel's fragment layout
         const auto fits = [](const void* k, size_t bytes) {
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool ok = 0 == 0;
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             return ok;
         };
         tc_ok[dev] = -1;
@@ -4669,15 +4068,9 @@ void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells,
         // failed the launch and their layers read stale attention)
         static int tc2_ok[16] = {};
         if (tc2_ok[dev] == 0) {
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             tc2_ok[dev] = 0 == 0 ? 1 : -1;
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
         }
         // the one-pass kernel (mla_attn_v70_kernel) by default on Volta (sm_70 / sm_72); MAYA_GLM_PREFILL_ATTN=tc2:
         // the two-pass one.  Maya-S24, one V100: dsa_attn of a 27K prompt 6.87 -> 4.09 s, prompts 2K / 8K / 27K +4 / +9 /
@@ -4690,18 +4083,11 @@ void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells,
             minor = dpct::get_device(dev).get_minor_version();
             v70_ok[dev] =
                 want_v70 && major == 7 && minor < 5 &&
-                        /*
-                        DPCT1027: The call to cudaFuncSetAttribute was
-                        replaced with 0 because SYCL currently does not support
-                        corresponding setting.
-                        */
+                        /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
                         0 == 0
                     ? 1
                     : -1;
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             if (v70_ok[dev] == 1)
                 std::fprintf(stderr, "glm_batch: CUDA%d prompt attention: the one-pass kernel (mma.m8n8k4)\n", dev);
         }
@@ -4896,10 +4282,7 @@ void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells,
                 std::fprintf(stderr, "glm_batch attention check: %d tokens, rel L2 %.3e, worst head %.3e\n", T,
                              std::sqrt(num / std::max(1e-30, den)), worst);
             }
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
         }
         return;
     }

@@ -79,12 +79,7 @@ __dpct_inline__ float vec_dot_q3_K_q8_1(const void *__restrict__ vbq,
 }
 
 // Q4_K / Q5_K: VDR 2 - 16 calls per 256-block (iqs 0, 2, .. 30), each reading 2 q8_1 blocks
-/*
-DPCT1110: The total declared local variable size in device function
-vec_dot_q4_K_q8_1 exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function vec_dot_q4_K_q8_1 exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ float vec_dot_q4_K_q8_1(const void *__restrict__ vbq,
                                         const block_q8_1 *__restrict__ bq8_1,
                                         const int &kbx, const int &iqs) {

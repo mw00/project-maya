@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import contextlib, pathlib, shutil, subprocess, sys, tempfile, unittest
+import contextlib, os, pathlib, runpy, shutil, subprocess, sys, tempfile, unittest
 from typing import Any, Iterator
 
 TOOLS = pathlib.Path(__file__).resolve().parent
@@ -41,6 +41,19 @@ class LiveCodeSpans(unittest.TestCase):
         self.assertIn("int live;", code)
         self.assertNotIn("hip_only", code)
         self.assertNotIn("commented_out", code)
+
+    def test_takes_the_platforms_own_blocks_as_live_and_both_sides_of_a_device_only_one(self):
+        s = ("#ifdef __linux__   // sysfs is Linux's\nint linux_only;\n#else\nint other_os;\n#endif\n"
+             "#if defined(__x86_64__) || defined(_M_X64)\nint x64;\n#endif\n"
+             "#ifdef _WIN32\nint windows_only;\n#endif\n"
+             "#if defined(__SYCL_DEVICE_ONLY__)\nint device_pass;\n#else\nint host_pass;\n#endif\n"
+             "#ifndef __SYCL_DEVICE_ONLY__\nint host_pass_too;\n#endif\n"
+             "#ifdef MAYA_USE_HIP   // a comment after a dead name\nint hip_too;\n#endif\n")
+        code = "".join(s[a:b] for a, b in helpers["live_code_spans"](s))
+        for name in ("linux_only;", "x64;", "device_pass;", "host_pass;", "host_pass_too;"):
+            self.assertIn(name, code)
+        for name in ("other_os;", "windows_only;", "hip_too;"):
+            self.assertNotIn(name, code)
 
 
 class StripSyclExternal(unittest.TestCase):
@@ -90,6 +103,13 @@ class Replaced(unittest.TestCase):
     def test_stops_when_neither_the_text_nor_what_it_becomes_is_there(self):
         with self.assertRaises(SystemExit):
             helpers["replaced"]("old thing", "new thing")("nothing of the kind")
+
+    def test_stops_when_what_it_writes_is_empty_or_part_of_what_it_reads(self):
+        """Such a rule blanks the very text it means to replace, and leaves the twin as it was."""
+        for old, new in (("sm + dpct_placeholder) == 0;", "sm"), ("dpct_placeholder /* x */", "")):
+            with self.subTest(new=new), self.assertRaises(SystemExit) as stopped:
+                helpers["replaced"](old, new)
+            self.assertIn("can never apply", str(stopped.exception.code))
 
 
 class QOf(unittest.TestCase):
@@ -434,6 +454,25 @@ class VolatileAccesses(unittest.TestCase):
                 "}\n")
         self.assertEqual(self.fixed(body), self.HEAD + body)
 
+    def test_passes_over_the_brackets_inside_a_message(self):
+        # glm_model: two log messages hold a bracket each, and counting them left the matcher one bracket deep for the
+        # rest of the file, so the next function's body never closed
+        fixed = self.fixed(
+            "bool load(int i, std::string &where) {\n"
+            "    where += (i ? \", [\" : \"[\") + std::to_string(i) +\n"
+            "              \") on CUDA\" + std::to_string(i);\n"
+            "    const char close = ')';\n"
+            "    return true;\n"
+            "}\n"
+            "__dpct_inline__ void wait_answer(const unsigned int *flag) { while (*(volatile const unsigned int*) flag) {} }\n"
+            + self.LAUNCH % "wait_answer(flag)")
+        self.assertIn("while (maya::gpuport::dev_load((const unsigned int *)flag)) {}", fixed)
+        self.assertIn('where += (i ? ", [" : "[") + std::to_string(i) +', fixed)
+
+    def test_a_call_rule_reads_arguments_past_what_a_literal_holds(self):
+        rule = helpers["calls"]({"f": lambda a: "<" + str(len(a)) + ">"})
+        self.assertEqual(rule('x = f(a, ",(", g(\'[\', "\\\""), \');\');'), "x = <4>;")
+
     def test_stops_at_a_type_whose_memory_nobody_named(self):
         self.stopped("__dpct_inline__ void wait_answer(const Answer *a) { if (((volatile const Answer*) a)->seq) return; }\n"
                      + self.LAUNCH % "wait_answer(a)",
@@ -454,8 +493,828 @@ class VolatileAccesses(unittest.TestCase):
         self.stopped("void neither(unsigned int *p) { if (*(volatile const unsigned int*) p) return; }\n",
                      "cannot tell device code from host code")
 
+    HOST_RESET = "void reset(const unsigned int *h_flag) { if (h_flag) *(volatile unsigned int*) h_flag = 0u; }\n"
 
-class GrowthGuard(unittest.TestCase):
+    def host_reset_with(self, source: str) -> subprocess.CompletedProcess[str]:
+        with scratch_sycl(self.HEAD + self.HOST_RESET, twin_path=self.PATH, cuda=source) as root:
+            return run_fixups(root, self.PATH)
+
+    def test_takes_a_function_mayas_source_never_marks_for_host_code(self):
+        with scratch_sycl(self.HEAD + self.HOST_RESET, twin_path=self.PATH,
+                          cuda="#include <cuda_runtime.h>\n" + self.HOST_RESET) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((root / self.PATH).read_text(), self.HEAD + self.HOST_RESET)
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+    def test_still_stops_when_the_source_marks_the_function_device_code(self):
+        for source in (self.HOST_RESET.replace("void reset(", "__device__ void reset("),
+                       "#define HD __device__\n" + self.HOST_RESET.replace("void reset(", "HD void reset(")):
+            r = self.host_reset_with(source)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("in a function pass 21 cannot tell device code from host code", r.stderr)
+
+    def test_every_named_function_of_a_host_file_is_host_code(self):
+        body = "int before;\n" + self.HOST_RESET
+        with scratch_sycl(self.HEAD + body, twin_path="src/core/x.cpp") as root:
+            (root.parent / "src/core").mkdir(parents=True)
+            (root.parent / "src/core/x.cpp").write_text("int before;\n" + self.HOST_RESET)
+            r = run_fixups(root, "src/core/x.cpp")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((root / "src/core/x.cpp").read_text(), self.HEAD + body)
+
+
+class TensorParallelThroughHostMemory(unittest.TestCase):
+    """glm_tp: two GPUs' partial sums meet in pinned host memory. Pass 9 gives the publisher's payload the uncached
+    store; pass 9c bounds the puller's spin, which the source timed by a device clock, by spin_max; pass 21 keeps the
+    flags in host-mapped memory although their type says device memory."""
+    HEAD = "#include <dpct/dpct.hpp>\n"
+    PATH = "src/core/glm_tp.dp.cpp"
+    TWIN = (
+        "__dpct_inline__ void tp_publish_kernel(const sycl::float4 *__restrict__ src,\n"
+        "                                       sycl::float4 *dst, int n4,\n"
+        "                                       unsigned *flag, unsigned v) {\n"
+        "    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();\n"
+        "    for (int i = item_ct1.get_local_id(2); i < n4;\n"
+        "         i += item_ct1.get_local_range(2)) dst[i] = src[i];\n"
+        "    item_ct1.barrier(sycl::access::fence_space::local_space);\n"
+        "    if (item_ct1.get_local_id(2) == 0) {\n"
+        "        *(volatile unsigned*) flag = v;\n"
+        "    }\n"
+        "}\n"
+        "__dpct_inline__ void tp_pull_kernel(const unsigned *fin, unsigned v,\n"
+        "                                    float *__restrict__ dst, const float *src,\n"
+        "                                    int n) {\n"
+        "    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();\n"
+        "    if (item_ct1.get_local_id(2) == 0) {\n"
+        "        /*\n"
+        "        DPCT1008: clock64 function is not defined in SYCL. This is a\n"
+        "        hardware-specific feature.\n"
+        "        */\n"
+        "        const long long t0 = maya::gpuport::dev_clock64();\n"
+        "        while ((int) (*(const volatile unsigned*) fin - v) < 0)\n"
+        "            if (maya::gpuport::dev_clock64() - t0 > (1ll << 37)) break;\n"
+        "    }\n"
+        "    item_ct1.barrier(sycl::access::fence_space::local_space);\n"
+        "    const volatile float* s = src;\n"
+        "    for (int i = 0; i < n; ++i) dst[i] = s[i];\n"
+        "}\n"
+        "void Glm5Model::tp_all_reduce(float *buf, dpct::queue_ptr s) {\n"
+        "    GlmTpGroup* G = tpg_;\n"
+        "    {\n"
+        "        s->submit([&](sycl::handler &cgh) {\n"
+        "            const unsigned int *G_fin_ct0 = G->fin;\n"
+        "            const float *G_sum_ct3 = G->sum;\n"
+        "            cgh.parallel_for<dpct_kernel_name<class tp_pull_kernel_db8d42>>(\n"
+        "                sycl::nd_range<3>(sycl::range(1, 1, 4) * sycl::range(1, 1, 256),\n"
+        "                                  sycl::range(1, 1, 256)),\n"
+        "                [=](sycl::nd_item<3> item_ct1) {\n"
+        "                    tp_pull_kernel(G_fin_ct0, v, buf, G_sum_ct3, E);\n"
+        "                });\n"
+        "        });\n"
+        "    }\n"
+        "}\n")
+
+    def fixed(self, twin: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        with scratch_sycl(self.HEAD + twin, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            return first, (root / self.PATH).read_text()
+
+    def test_publishes_the_payload_and_flags_as_mapped_memory_and_bounds_the_spin(self):
+        first, fixed = self.fixed(self.TWIN)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("i += item_ct1.get_local_range(2)) maya::gpuport::sys_store_mapped(dst + i, src[i]);", fixed)
+        self.assertIn("        maya::gpuport::sys_store_mapped((unsigned *)flag, v);\n", fixed)
+        self.assertIn("                                    int n, uint32_t spin_max) {\n", fixed)
+        self.assertIn("        for (uint32_t spin = 0; spin < spin_max && ((int) (maya::gpuport::sys_load_mapped("
+                      "(const unsigned *)fin) - v) < 0); ++spin) {}\n", fixed)
+        self.assertIn("    for (int i = 0; i < n; ++i) dst[i] = maya::gpuport::sys_load_mapped((const float *)&s[i]);\n", fixed)
+        self.assertIn("void Glm5Model::tp_all_reduce(float *buf, dpct::queue_ptr s) {\n"
+                      "    const uint32_t spin_max = maya::gpuport::spin_max(*maya::gpuport::q_of(s));\n"
+                      "    GlmTpGroup* G = tpg_;\n", fixed)
+        self.assertIn("                    tp_pull_kernel(G_fin_ct0, v, buf, G_sum_ct3, E, spin_max);\n", fixed)
+        self.assertNotIn("dev_clock64", fixed)
+        self.assertNotIn("DPCT1008", fixed)
+
+    def test_is_the_same_again(self):
+        with scratch_sycl(self.HEAD + self.TWIN, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            once = (root / self.PATH).read_text()
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+            self.assertEqual((root / self.PATH).read_text(), once)
+
+    def test_stops_where_the_launching_function_has_no_queue_to_bound_the_spin_by(self):
+        twin = self.TWIN.replace("tp_all_reduce(float *buf, dpct::queue_ptr s) {", "tp_all_reduce(float *buf) {")
+        with scratch_sycl(self.HEAD + twin, twin_path=self.PATH) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("'tp_pull_kernel' spins on spin_max, and 'tp_all_reduce', which launches it, has no "
+                         "dpct::queue_ptr parameter to bound it by", r.stderr)
+
+
+class EngineHostCode(unittest.TestCase):
+    """What the engine's host code meets on its way from the tool's output to a twin that compiles (the first compile
+    check of sycl/src/core, sycl/src/prefill and sycl/src/program)."""
+    HEAD = "#include <dpct/dpct.hpp>\n"
+    PATH = "src/core/x.dp.cpp"
+
+    def fixed(self, body: str, twin_path: str = PATH) -> tuple[subprocess.CompletedProcess[str], str]:
+        with scratch_sycl(self.HEAD + body, twin_path=twin_path) as root:
+            first = run_fixups(root, twin_path)
+            return first, (root / twin_path).read_text()
+
+    def assert_made(self, body: str, *expected: str, twin_path: str = PATH) -> str:
+        r, fixed = self.fixed(body, twin_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for text in expected:
+            self.assertIn(text, fixed)
+        return fixed
+
+    def test_a_stream_cast_takes_its_members_and_a_wait_its_stream(self):
+        fixed = self.assert_made(
+            "void f(dpct::queue_ptr main_cs, dpct::queue_ptr copy, Model& m, char* a, char* b, int n) {\n"
+            "    const dpct::queue_ptr cs = (dpct::queue_ptr) m.cs;\n"
+            "    if (DPCT_CHECK_ERROR((cudaStream_t)main_cs->wait()) != 0) return;\n"
+            "    if (DPCT_CHECK_ERROR((cudaStream_t)0->wait()) != 0) return;\n"
+            "    dpct::get_current_device().destroy_queue((cudaStream_t)cs);\n"
+            "    DPCT_CHECK_ERROR((dpct::queue_ptr)copy->memcpy(a, b, n));\n"
+            "    DPCT_CHECK_ERROR(m->q->memcpy(a, b, n));\n"
+            "}\n",
+            "    const dpct::queue_ptr cs = maya::gpuport::q_of(m.cs);\n",
+            "    if (DPCT_CHECK_ERROR(maya::gpuport::q_of(main_cs)->wait()) != 0) return;\n",
+            "    if (DPCT_CHECK_ERROR(maya::gpuport::q_of(0)->wait()) != 0) return;\n",
+            "    maya::gpuport::destroy_queue(cs);\n",
+            "    DPCT_CHECK_ERROR(maya::gpuport::q_of(copy)->memcpy(a, b, n));\n",
+            "    DPCT_CHECK_ERROR(m->q->memcpy(a, b, n));\n")
+        self.assertNotIn("cudaStream_t", fixed)
+
+    def test_a_copy_whose_stream_was_a_choice_gets_the_whole_choice(self):
+        self.assert_made(
+            "void g(Experts* gs, dpct::queue_ptr adapt_stream, Cache& xcache, char* b, int nbytes) {\n"
+            "    if (nbytes > 0) {\n"
+            "    } else if (DPCT_CHECK_ERROR(\n"
+            "                   gs ? gs->adapt_stream\n"
+            "                      : adapt_stream->memcpy(\n"
+            "                            gs ? gs->cache.device_slot(slot)\n"
+            "                               : xcache.device_slot(slot),\n"
+            "                            b, (size_t)nbytes)) != 0) return;\n"
+            "}\n",
+            "maya::gpuport::q_of(gs ? gs->adapt_stream : adapt_stream)->memcpy(\n")
+
+    def test_the_device_sync_and_the_attributes_without_a_counterpart(self):
+        self.assert_made(
+            "void h(float* tab, std::vector<float>& host, int n, int d) {\n"
+            "    int e = 0;\n"
+            "    if (e == 0) e = DPCT_CHECK_ERROR(nullptr->wait());\n"
+            "    int khz = 0, bits = 0;\n"
+            "    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, d) != 0)\n"
+            "        khz = 0;\n"
+            "    if (cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, d) !=\n"
+            "        0) bits = 0;\n"
+            "    use(tab, host, n, khz, bits);\n"
+            "}\n",
+            "    if (e == 0) e = DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw());\n"
+            "    int khz = 0, bits = 0;\n    use(tab, host, n, khz, bits);\n")
+
+    def test_an_upload_nobody_reads_the_status_of_goes(self):
+        fixed = self.assert_made(
+            "bool build(dpct::queue_ptr cs) {\n"
+            "    delete (graph);\n"
+            "    // an explicit upload: the first launch's implicit one blocked behind a device-side spin\n"
+            "    /*\n"
+            "    DPCT1007: Migration of cudaGraphUpload is not supported.\n"
+            "    */\n"
+            "    cudaGraphUpload(exec, cs);\n"
+            "    cs->wait();\n"
+            "    return true;\n"
+            "}\n",
+            "    // an explicit upload: the first launch's implicit one blocked behind a device-side spin\n    cs->wait();\n")
+        self.assertNotIn("cudaGraphUpload", fixed)
+
+    def test_a_host_lambda_is_called_before_the_launch_not_in_the_kernel(self):
+        fixed = self.assert_made(
+            "bool Glm5Model::step(dpct::queue_ptr cs) {\n"
+            "    const std::string L = \"1\";\n"
+            "    const auto W = [&](const char* suffix) { return w_.at(\"blk.\" + L + \".\" + suffix); };\n"
+            "    const float* before = W(\"x\");\n"
+            "    {\n"
+            "        cs->submit([&](sycl::handler &cgh) {\n"
+            "            const float *A_ct0 = A + 1;\n"
+            "            cgh.parallel_for<dpct_kernel_name<class rms_norm_kernel_418d16>>(\n"
+            "                sycl::nd_range<3>(sycl::range(1, 1, 256), sycl::range(1, 1, 256)),\n"
+            "                [=](sycl::nd_item<3> item_ct1) {\n"
+            "                    rms_norm_kernel(A_ct0, W(\"attn_norm.weight\"), A_ct0, W(\"attn_norm.weight\"));\n"
+            "                });\n"
+            "        });\n"
+            "    }\n"
+            "    return before != nullptr;\n"
+            "}\n",
+            "    const float* before = W(\"x\");\n",
+            "            const float *A_ct0 = A + 1;\n"
+            "            const auto W_ct0 = W(\"attn_norm.weight\");\n"
+            "            const auto W_ct1 = W(\"attn_norm.weight\");\n"
+            "            cgh.parallel_for<dpct_kernel_name<class rms_norm_kernel_418d16>>(\n",
+            "                    rms_norm_kernel(A_ct0, W_ct0, A_ct0, W_ct1);\n")
+        self.assertEqual(fixed.count('W("attn_norm.weight")'), 2)
+
+    def test_a_host_task_is_the_callbacks_body(self):
+        self.assert_made(
+            "void publish(Verifier* v, int n) {\n"
+            "    FlagSet& fs = v->flag_sets_[0];\n"
+            "    v->copy_->submit([&](sycl::handler &cgh) {\n"
+            "        cgh.host_task([=]() {\n"
+            "            [](void *p) {\n"
+            "                FlagSet *s = (FlagSet *)p; raise_flag(s->flag, s->value);\n"
+            "            }(&fs);\n"
+            "        });\n"
+            "    });\n"
+            "}\n",
+            "        cgh.host_task([=]() {\n"
+            "            const void *p = (&fs);\n"
+            "                FlagSet *s = (FlagSet *)p; raise_flag(s->flag, s->value);\n"
+            "        });\n")
+
+    ARENA = (
+        "// ---- The lendable arena (the on-demand vision encoder).  CUDA's virtual memory API.\n"
+        "// to the driver, and a new piece mapped at the same address later makes the range whole again.  HIP builds keep\n"
+        "// the one allocation (lendable() is false; the engine then lends only memory that is already free).\n"
+        "#if !defined(MAYA_USE_HIP)\n"
+        "namespace {\n"
+        "struct Vmm {\n"
+        "    int (*reserve)(dpct::device_ptr *, size_t, size_t, dpct::device_ptr, unsigned long long) = nullptr;\n"
+        "};\n"
+        "}  // namespace\n"
+        "bool LendableArena::open(uint64_t bytes, std::string& err) { return vmm().ok; }\n"
+        "#else\n"
+        "bool LendableArena::open(uint64_t, std::string& err) { err = \"a HIP build\"; return false; }\n"
+        "bool LendableArena::map_piece(Piece&, std::string& err) { err = \"a HIP build\"; return false; }\n"
+        "#endif\n"
+        "bool ExpertCache::lend_tail() { return arena_.lendable_bytes(0) > 0; }\n")
+
+    def test_a_block_takes_the_branch_the_other_backend_wrote(self):
+        with scratch_sycl(self.HEAD + self.ARENA, twin_path="src/core/expert_cache.cpp") as root:
+            first = run_fixups(root, "src/core/expert_cache.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            fixed = (root / "src/core/expert_cache.cpp").read_text()
+            again = run_fixups(root, "src/core/expert_cache.cpp")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+        self.assertEqual(fixed, self.HEAD + (
+            "// ---- The lendable arena (the on-demand vision encoder).  CUDA's virtual memory API.\n"
+            "// to the driver, and a new piece mapped at the same address later makes the range whole again.  HIP builds keep\n"
+            "// the one allocation (lendable() is false; the engine then lends only memory that is already free).\n"
+            "bool LendableArena::open(uint64_t, std::string& err) { err = \"a build without CUDA's virtual memory API\"; "
+            "return false; }\n"
+            "bool LendableArena::map_piece(Piece&, std::string& err) { err = \"a build without CUDA's virtual memory API\"; "
+            "return false; }\n"
+            "bool ExpertCache::lend_tail() { return arena_.lendable_bytes(0) > 0; }\n"))
+
+    def test_stops_when_the_block_no_longer_opens_as_it_did(self):
+        with scratch_sycl(self.HEAD + self.ARENA.replace("namespace {\nstruct Vmm {", "struct Vmm {"),
+                          twin_path="src/core/expert_cache.cpp") as root:
+            r = run_fixups(root, "src/core/expert_cache.cpp")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("no longer opens with 'namespace {\\nstruct Vmm {'", r.stderr)
+
+    SPIN = (
+        "bool remote_experts(int device, std::string& err) {\n"
+        "    // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up\n"
+        "    // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible\n"
+        "    // before the device's context exists, so first thing; MAYA_REMOTE_SPIN=0 keeps the driver's default.\n"
+        "#if !defined(MAYA_USE_HIP)\n"
+        "    const char* spin = std::getenv(\"MAYA_REMOTE_SPIN\");\n"
+        "    /*\n"
+        "    DPCT1007: Migration of cudaInitDevice is not supported.\n"
+        "    */\n"
+        "    if (!(spin && spin[0] == '0'))\n"
+        "        cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);\n"
+        "#endif\n"
+        "    // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.\n"
+        "    DeviceScope scope(device);\n"
+        "    return true;\n"
+        "}\n")
+
+    def test_a_block_that_is_only_a_cuda_call_goes_and_the_comments_say_so(self):
+        r, fixed = self.fixed(self.SPIN, twin_path="src/core/remote_experts.cpp")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(fixed, self.HEAD + (
+            "bool remote_experts(int device, std::string& err) {\n"
+            "    // The layer waits for this GPU on the CPU pool's critical path: a CUDA build spins instead of sleeping here\n"
+            "    // (cudaInitDevice, before the device's context exists), whose wake-up costs more than a small expert batch\n"
+            "    // takes.  The SYCL port has no such call, as a HIP build has not: the runtime's scheduling policy stays.\n"
+            "    DeviceScope scope(device);\n"
+            "    return true;\n"
+            "}\n"))
+
+    def test_error_text_names_a_success_by_its_name(self):
+        self.assert_made(
+            "void report(int ue) {\n"
+            "    std::fprintf(stderr, \"upload %s\\n\", dpct::get_error_string_dummy(ue));\n"
+            "    std::fprintf(stderr, \"sync %s\\n\", get_error_string_dummy(ue));\n"
+            "}\n",
+            "    std::fprintf(stderr, \"upload %s\\n\", maya::gpuport::error_name(ue));\n",
+            "    std::fprintf(stderr, \"sync %s\\n\", maya::gpuport::error_name(ue));\n",
+            '#include "maya/sycl_queue.hpp"\n')
+
+    def test_a_cublas_call_the_tool_left_goes_to_its_librarys_wrapper(self):
+        T, N = "oneapi::mkl::transpose::trans", "oneapi::mkl::transpose::nontrans"
+        F = "dpct::library_data_t::real_float"
+        self.assert_made(
+            "void f(dpct::blas_descriptor* h, int n, int k, const float* a, float* c, float al, float be) {\n"
+            "    const int s1 =\n"
+            "        cublasSgemm(h, " + T + ", " + N + ", n, n, k, &al, a, k, a, k, &be, c, n);\n"
+            "    const int s2 = cublasGemmEx(h, " + T + ", " + N + ", n, n, k, &al, a, " + F + ", k, a, " + F +
+            ", k, &be, c, " + F + ", n, dpct::compute_type::f32, 99);\n"
+            "    const int s3 = cublasSgemmStridedBatched(h, " + T + ", " + N + ", n, n, k, &al, a, k,\n"
+            "                              (long long) n * k, a, k, (long long) n * k, &be, c, n,\n"
+            "                              (long long) n * n, 4);\n"
+            "}\n",
+            "    const int s1 =\n        DPCT_CHECK_ERROR(dpct::blas::gemm(h, " + T + ", " + N + ", n, n, k, &al, a, " + F +
+            ", k, a, " + F + ", k, &be, c, " + F + ", n, " + F + "));\n",
+            "    const int s2 = DPCT_CHECK_ERROR(dpct::blas::gemm(h, " + T + ", " + N + ", n, n, k, &al, a, " + F +
+            ", k, a, " + F + ", k, &be, c, " + F + ", n, dpct::compute_type::f32));\n",
+            "    const int s3 = DPCT_CHECK_ERROR(dpct::blas::gemm_batch(h, " + T + ", " + N + ", n, n, k, &al, a, " + F +
+            ", k, (long long) n * k, a, " + F + ", k, (long long) n * k, &be, c, " + F +
+            ", n, (long long) n * n, 4, " + F + "));\n")
+
+    def test_an_events_flag_and_a_cards_pci_address_are_answered(self):
+        fixed = self.assert_made(
+            "void g(char* bus, int dev, dpct::event_ptr& e) {\n"
+            "    create_event(e, cudaEventDisableTiming);\n"
+            "    if (cudaDeviceGetPCIBusId(bus, (int)sizeof bus, dev) != 0) return;\n"
+            "}\n",
+            "    create_event(e, 0);\n",
+            "    if (maya::gpuport::pci_bus_id(bus, (int)sizeof bus, dev) != 0) return;\n",
+            '#include "maya/sycl_queue.hpp"\n')
+        self.assertNotIn("cuda", fixed)
+
+    def test_a_host_registration_the_tool_made_a_success_is_a_refusal(self):
+        note = ("/* DPCT1027: The call to cudaHostRegister was replaced with 0 because SYCL currently does not support "
+                "registering of existing host memory for use by device. Use USM to allocate memory for use by host "
+                "and device. */\n")
+        self.assert_made(
+            "void h(void* tier, size_t bytes, void* pf, void*& dp) {\n"
+            "    if (tier != nullptr &&\n"
+            "        " + note +
+            "        0 == 0) {\n"
+            "        R.registered = true;\n"
+            "    }\n"
+            "    " + note +
+            "    if (0 == 0 && DPCT_CHECK_ERROR(dp = (void *)pf) == 0) {\n"
+            "        pf_registered_ = true;\n"
+            "    }\n"
+            "}\n",
+            "and device. */\n        (dpct::err0)1 == 0) {\n",
+            "and device. */\n    if ((dpct::err0)1 == 0 && DPCT_CHECK_ERROR(dp = (void *)pf) == 0) {\n")
+
+    def test_an_allocation_in_the_cast_form_and_a_stray_error_call(self):
+        self.assert_made(
+            "float* p = nullptr;\n"
+            "    if (cudaHostAlloc((void**) &p, n * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {\n"
+            "        cudaGetLastError();\n"
+            "        p = new float[n];\n"
+            "    }\n",
+            "    if (DPCT_CHECK_ERROR(p = sycl::malloc_host(n * sizeof(float), dpct::get_in_order_queue())) != 0) {\n"
+            "        (void)0;\n")
+
+    def test_whether_a_device_reads_registered_memory_is_the_ports_answer(self):
+        self.assert_made(
+            "void* numa_pinned(size_t bytes, int dev) {\n"
+            "    int ok_attr = 0;\n"
+            "    if (cudaDeviceGetAttribute(\n"
+            "            &ok_attr, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != 0 ||\n"
+            "        !ok_attr) {\n"
+            "        return nullptr;\n"
+            "    }\n"
+            "    return allocate(bytes);\n"
+            "}\n",
+            "    if (!maya::gpuport::can_register_host_memory()) {\n",
+            '#include "maya/sycl_queue.hpp"\n')
+
+    def test_the_occupancy_of_a_kernel_with_only_dynamic_shared_memory(self):
+        call = ("                dpct::experimental::calculate_max_active_wg_per_xecore(&per, kThreads,\n"
+                "                    sm +\n"
+                "                        dpct_placeholder /* total share local memory size */) ==\n"
+                "                    0;\n")
+        first, again, fixed = self.with_fragment("void f(int per, int sm) {\n" + call + call + "}\n",
+                                                 "src/kernels/cuda/glmd_dec.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertEqual(fixed.count("kThreads,\n                    sm) ==\n                    0;"), 2)
+        self.assertNotIn("dpct_placeholder", fixed)
+
+    def test_a_kernel_question_the_vendored_runtime_cannot_answer(self):
+        first, again, fixed = self.with_fragment(
+            "void f(int dev, size_t need) {\n"
+            "    int optin = dpct::get_device(dev).get_local_mem_size();\n"
+            "    dpct::kernel_function_info fa{};\n"
+            "    ok = ok && fa.maxDynamicSharedSizeBytes >= (int) need && fa.sharedSizeBytes + need <= (size_t) optin;\n"
+            "}\n", "src/kernels/cuda/glmd_batch.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertIn("(int) optin >= (int) need && fa.shared_size_bytes + need <= (size_t) optin;", fixed)
+        self.assertNotIn("SharedSizeBytes", fixed)
+
+    def test_a_kernel_template_launched_by_its_pointer_is_named_per_instantiation(self):
+        first, again, fixed = self.with_fragment(
+            "template <bool KF16> void idx_score_kernel_wrapper(const IdxScore a) {\n"
+            "    cgh.parallel_for<dpct_kernel_name<class idx_score_kernel_>>(nr,\n"
+            "            [=](sycl::nd_item<3> item_ct1) { idx_score_kernel<KF16>(a); });\n"
+            "}\n", "src/kernels/cuda/glmd_mixer.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertEqual(fixed.count("cgh.parallel_for<dpct_kernel_name<class idx_score_kernel_, "
+                                     "std::integral_constant<bool, KF16>>>("), 1)
+
+    def test_a_header_the_tool_cut_out_of_its_guards(self):
+        """glmd_rope.dp.hpp: the tool's host and device copies of two functions, their guards left in tatters."""
+        tool = ("GLMD_ROPE_HD inline void rope_cs(int pos, float inv_freq, float& c, float& s) {\n"
+                "    const float angle = (float) pos * inv_freq;\n"
+                "#if defined(DPCT_COMPATIBILITY_TEMP) || defined(__HIP_DEVICE_COMPILE__)\n"
+                "    sincosf(angle, &s, &c);\n"
+                "#else\n"
+                "    c = std::cos(angle);\n"
+                "    s = std::sin(angle);\n"
+                "#endif\n"
+                "}\n"
+                "inline GLMD_ROPE_HD inline void rope_cs_host_ct1(int pos, float inv_freq,\n"
+                "                                                 float &c, float &s) {\n"
+                "    const float angle = (float)pos * inv_freq;\n"
+                "#if !defined(DPCT_COMPATIBILITY_TEMP) || defined(__HIP_DEVICE_COMPILE__)\n"
+                "    sincosf(angle, &s, &c);\n"
+                "#else\n"
+                "    c = sycl::cos((float)angle);\n"
+                "    s = sycl::sin((float)angle);\n"
+                "#endif\n"
+                "}\n"
+                "GLMD_ROPE_HD inline void rope_pair(float& x0, float& x1, float c, float s) {\n"
+                "\n"
+                "    const float y0 = __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s));\n"
+                "    const float y1 = __fadd_rn(__fmul_rn(x0, s), __fmul_rn(x1, c));\n"
+                "#elif defined(__HIP_DEVICE_COMPILE__)\n"
+                "    float y0, y1;\n"
+                "#else\n"
+                "    const float y0 = x0 * c - x1 * s;\n"
+                "    const float y1 = x0 * s + x1 * c;\n"
+                "\n"
+                "    x0 = y0;\n"
+                "    x1 = y1;\n"
+                "}\n"
+                "inline GLMD_ROPE_HD inline void rope_pair_host_ct0(float &x0, float &x1,\n"
+                "                                                   float c, float s) {\n"
+                "\n"
+                "    const float y0 = x0 * c - x1 * s;\n"
+                "    const float y1 = x0 * s + x1 * c;\n"
+                "\n"
+                "    x0 = y0;\n"
+                "    x1 = y1;\n"
+                "}\n")
+        header = "src/kernels/cuda/glmd_rope.dp.hpp"
+        with scratch_sycl(self.HEAD + tool, twin_path=header) as root:
+            into = root / "tools/fixups.d" / (header + ".py")
+            into.parent.mkdir(parents=True)
+            shutil.copy(TOOLS / "fixups.d" / (header + ".py"), into)
+            first, again = run_fixups(root, header), run_fixups(root, header)
+            self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+            fixed = (root / header).read_text()
+        self.assertEqual(fixed.count("s = sycl::sin(angle);\n    c = sycl::cos(angle);\n"), 1)
+        self.assertEqual(fixed.count("maya::gpuport::fsub_rn(maya::gpuport::fmul_rn(x0, c), maya::gpuport::fmul_rn(x1, s));"), 1)
+        self.assertEqual(fixed.count("inline GLMD_ROPE_HD inline void rope_cs_host_ct1(int pos, float inv_freq, "
+                                     "float& c, float& s) {\n    rope_cs(pos, inv_freq, c, s);\n}\n"), 1)
+        self.assertEqual(fixed.count("inline GLMD_ROPE_HD inline void rope_pair_host_ct0(float& x0, float& x1, "
+                                     "float c, float s) {\n    rope_pair(x0, x1, c, s);\n}\n"), 1)
+        self.assertIn('#include "maya/sycl_math.hpp"\n', fixed)
+        for gone in ("sincosf(", "#elif", "#else", "__fmul_rn", "(float)pos"):
+            self.assertNotIn(gone, fixed)
+
+    def with_fragment(self, body: str, twin_path: str) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str], str]:
+        """The fixups on a twin with the fragment this port has for it (tools/fixups.d/<the twin>.py): the first run,
+        the second one, and the text."""
+        fragment = twin_path[:-len(".cpp")] + ".py"
+        with scratch_sycl(self.HEAD + body, twin_path=twin_path) as root:
+            into = root / "tools" / "fixups.d" / fragment
+            into.parent.mkdir(parents=True)
+            shutil.copy(TOOLS / "fixups.d" / fragment, into)
+            first, again = run_fixups(root, twin_path), run_fixups(root, twin_path)
+            return first, again, (root / twin_path).read_text()
+
+    EXL3 = ("void u(float* v, const unsigned short* f) {\n"
+            "    for (int i = 0; i < 4; ++i) {\n"
+            "        const float2 d = __half22float2(u2h(f[i]));\n"
+            "                v[2 * i] = d.x;\n"
+            "                v[2 * i + 1] = d.y;\n"
+            "    }\n}\n"
+            "bool gate_up(SetArgs sa, const float* x, int ldx, const int* row_idx, unsigned short* h16, int ldh, void* s) {\n"
+            "    if (DPCT_CHECK_ERROR(dpct::get_default_queue().parallel_for(\n"
+            "                        sycl::nd_range<3>(n, kThreads), kThreads,\n"
+            "                        &n, kThreads,\n"
+            "                0 + dpct_placeholder /* total share local memory size */) != 0)) return false;\n"
+            "    if (wmma_now() && sa.lay.k2[0] == sa.lay.k2[1] && "
+            "dispatch<RunWmmaGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {\n"
+            "        return true;\n    }\n"
+            "    if (wmma_now() && sa.lay.k2[0] == sa.lay.k2[1] && "
+            "dispatch<RunWmmaGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {\n"
+            "        return true;\n    }\n"
+            "    if (wmma_now() && dispatch<RunWmmaDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {\n"
+            "        return true;\n    }\n"
+            "    if (wmma_now() && dispatch<RunWmmaDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {\n"
+            "        return true;\n    }\n"
+            "    if (sa.lay.k2[0] != sa.lay.k2[1] || "
+            "!dispatch<RunHipGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {\n"
+            "        return false;\n    }\n"
+            "    if (sa.lay.k2[0] != sa.lay.k2[1] || "
+            "!dispatch<RunHipGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {\n"
+            "        return false;\n    }\n"
+            "    if (!dispatch<RunHipDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {\n"
+            "        return false;\n    }\n"
+            "    if (!dispatch<RunHipDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {\n"
+            "        return false;\n    }\n"
+            "    return false;\n}\n")
+    GATE_UP = ("    if (wmma_now() && sa.lay.k2[0] == sa.lay.k2[1] && "
+               "dispatch<RunWmmaGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {\n"
+               "        return true;\n    }\n")
+    WIN_WAIT = ("void win_experts(const WinArgs& a, dpct::queue_ptr s) {\n"
+                "    if (a.wait_ptr != nullptr) {\n"
+                "        s->parallel_for<dpct_kernel_name<class win_wait_kernel_f95d06>>(\n"
+                "            sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)),\n"
+                "            exp_props, [=](sycl::nd_item<3> item_ct1) {\n"
+                "                win_wait_kernel(a.wait_ptr, a.wait_val);\n"
+                "            });\n"
+                "    }\n}\n")
+    NAMED = ("    const auto wait_ptr = a.wait_ptr;\n    const auto wait_val = a.wait_val;\n"
+             "    if (a.wait_ptr != nullptr) {\n")
+
+    def test_the_dispatches_to_kernels_this_device_cannot_hold_answer_false_and_instantiate_nothing(self):
+        first, again, fixed = self.with_fragment(self.EXL3 + self.WIN_WAIT, "src/kernels/cuda/exl3.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertNotIn("dispatch<Run", fixed)
+        for name in ("RunWmmaGateUp", "RunWmmaDown", "RunHipGateUp", "RunHipDown"):
+            self.assertEqual(fixed.count(f"maya::gpuport::compiled_out<{name}>()"), 2)
+        self.assertIn('#include "maya/sycl_compiled_out.hpp"\n', fixed)
+
+    def test_the_helper_takes_a_kernel_that_is_a_class_template(self):
+        # The unit tests read text; this one compiles the header against the shape the real kernels have, since a
+        # helper whose parameter was a type cost two builds of the whole port.
+        compiler = shutil.which("c++")
+        if compiler is None:
+            self.skipTest("no C++ compiler named c++ on this machine")
+        with tempfile.TemporaryDirectory() as d:
+            source = pathlib.Path(d) / "uses.cpp"
+            source.write_text('#include "maya/sycl_compiled_out.hpp"\n'
+                              "template <int K2, int CB> struct RunWmmaGateUp {};\n"
+                              "static_assert(!maya::gpuport::compiled_out<RunWmmaGateUp>());\n")
+            built = subprocess.run([compiler, "-std=c++17", "-fsyntax-only", f"-I{TOOLS.parent / 'include'}",
+                                    str(source)], capture_output=True, text=True)
+        self.assertEqual((built.returncode, built.stderr), (0, ""))
+
+    def test_a_number_of_dispatches_other_than_two_in_a_family_stops_the_rules(self):
+        hip = self.EXL3.replace("    return false;\n}\n",
+                                self.GATE_UP.replace("RunWmmaGateUp", "RunHipGateUp") + "    return false;\n}\n")
+        first, _, _ = self.with_fragment(hip + self.WIN_WAIT, "src/kernels/cuda/exl3.dp.cpp")
+        self.assertEqual(first.returncode, 1)
+        self.assertIn("exl3.dp.cpp: the tool's dispatches to RunHipGateUp are not two: 3 (the rule is stale)",
+                      first.stderr)
+
+    def test_the_window_wait_kernel_takes_the_two_members_it_reads(self):
+        first, again, fixed = self.with_fragment(self.EXL3 + self.WIN_WAIT, "src/kernels/cuda/exl3.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertEqual(fixed.count(self.NAMED), 1)
+        self.assertEqual(fixed.count("win_wait_kernel(wait_ptr, wait_val);"), 1)
+        self.assertNotIn("win_wait_kernel(a.", fixed)
+
+    HC_ROWS = ("void hc_rows(const HcArgs *a, int n, dpct::queue_ptr s) {\n"
+               "    if (n <= 0) return;\n"
+               "    int cap = 0;\n"
+               "    const int mode = hc_mode(a[0], &cap);\n"
+               "    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && "
+               "cap >= n * (a[0].n_embd / HC2_EB);\n"
+               "    if (one) {\n"
+               "        HcBatch b;\n"
+               "        for (int i = 0; i < n; ++i) b.a[i] = a[i];\n"
+               "        s->parallel_for<dpct_kernel_name<class hc3_rows_kernel_1b079b>>(\n"
+               "            sycl::nd_range<3>(sycl::range(1, n, a[0].n_embd / HC2_EB) * sycl::range(1, 1, HC_THREADS),\n"
+               "                              sycl::range(1, 1, HC_THREADS)),\n"
+               "            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {\n"
+               "                hc3_rows_kernel(b);\n"
+               "            });\n"
+               "        launch_check(\"hc3_rows\");\n"
+               "        return;\n"
+               "    }\n"
+               "    for (int i = 0; i < n; ++i) hc(a[i], s);\n}\n")
+
+    def hc_rows_rule(self) -> Any:
+        return runpy.run_path(str(TOOLS / "fixups.d/src/kernels/cuda/glm_fast.dp.py"))["hc_rows"]
+
+    def test_the_batched_hyper_connection_launch_the_device_cannot_hold_leaves_the_twin(self):
+        rule = self.hc_rows_rule()
+        fixed = rule(self.HC_ROWS)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed, self.HC_ROWS.replace(
+            "    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && "
+            "cap >= n * (a[0].n_embd / HC2_EB);\n", "    const bool one = false;\n").replace(
+            "    if (one) {\n        HcBatch b;\n        for (int i = 0; i < n; ++i) b.a[i] = a[i];\n"
+            "        s->parallel_for<dpct_kernel_name<class hc3_rows_kernel_1b079b>>(\n"
+            "            sycl::nd_range<3>(sycl::range(1, n, a[0].n_embd / HC2_EB) * sycl::range(1, 1, HC_THREADS),\n"
+            "                              sycl::range(1, 1, HC_THREADS)),\n"
+            "            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {\n"
+            "                hc3_rows_kernel(b);\n"
+            "            });\n"
+            "        launch_check(\"hc3_rows\");\n"
+            "        return;\n"
+            "    }\n", ""))
+
+    def test_a_batched_launch_that_moved_stops_its_rule(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.hc_rows_rule()(self.HC_ROWS.replace("        HcBatch b;\n", ""))
+        self.assertIn("glm_fast.dp.cpp: hc_rows' batched launch is not where this rule looks (the rule is stale)",
+                      str(stopped.exception))
+
+    def test_a_kernel_name_qualified_by_its_namespace_takes_every_level_into_the_name(self):
+        for given, made in (("tc::gemm_kernel_2298b6", "tc_gemm_kernel_2298b6"),
+                            ("maya::core::axpy_kernel_2e3c44", "maya_core_axpy_kernel_2e3c44")):
+            r, fixed = self.fixed(
+                "void maya::core::Glm5Model::pool_ensure(float* a, const float* v, int n) {\n"
+                "    cs->submit([&](sycl::handler &cgh) {\n"
+                "        cgh.parallel_for<dpct_kernel_name<class " + given + ">>(\n"
+                "            sycl::nd_range<3>(sycl::range(1, 1, 256), sycl::range(1, 1, 256)),\n"
+                "            [=](sycl::nd_item<3> item_ct1) { maya::core::axpy_kernel(a, 1.0f, v, n); });\n"
+                "    });\n"
+                "}\n", "src/core/glm_model.dp.cpp")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("dpct_kernel_name<class " + made + ">>(", fixed)
+
+    def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
+        F = "dpct::library_data_t::real_float"
+        first, again, fixed = self.with_fragment(
+            "void warm(PrefillState* S) {\n"
+            "    void *wa = nullptr, *wb = nullptr, *wc = nullptr;\n"
+            "    const float one = 1.0f, zero = 0.0f;\n"
+            "    const int w1 =\n"
+            "        DPCT_CHECK_ERROR(oneapi::mkl::blas::column_major::gemm(\n"
+            "                    (S->blas)->get_queue(), oneapi::mkl::transpose::nontrans,\n"
+            "                    oneapi::mkl::transpose::nontrans, 16, 16, 16, one, wa, 16,\n"
+            "                    wb, 16, zero, wc, 16));\n"
+            "}\n", "src/core/glm_prefill.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertIn(
+            "    const int w1 =\n"
+            "        DPCT_CHECK_ERROR(dpct::blas::gemm(\n"
+            "                S->blas, oneapi::mkl::transpose::nontrans,\n"
+            "                oneapi::mkl::transpose::nontrans, 16, 16, 16, &one, wa,\n"
+            "                " + F + ", 16, wb,\n"
+            "                " + F + ", 16, &zero, wc,\n"
+            "                " + F + ", 16, " + F + "));\n", fixed)
+
+    WAKE = (
+        "namespace maya::core {\n"
+        "// Keeps the GPU out of its idle P-state for ns nanoseconds.  A consumer card at P8 drops its PCIe link (Gen1 on an\n"
+        "// RTX 4070 Ti SUPER / 5070 Ti), and copies alone do not wake it, so a link timed at idle reads 3-8x slower than it\n"
+        "// runs during decode (Tesla cards keep the link up, so this never showed there).\n"
+        "__dpct_inline__ static void glm_link_wake(unsigned long long ns) {\n"
+        "#if defined(MAYA_USE_HIP)\n"
+        "    const long long t0 = wall_clock64();\n"
+        "#else\n"
+        "    unsigned long long t0, t;\n"
+        "    /*\n"
+        "    DPCT1053: Migration of device assembly code is not supported.\n"
+        "    */\n"
+        "    asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t0));\n"
+        "    do {\n"
+        "        asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t));\n"
+        "    } while (t - t0 < ns);\n"
+        "#endif\n"
+        "}\n"
+        "\n"
+        "static void* numa_pinned(size_t bytes) {\n"
+        "    int dev = 0, ok = 0;\n"
+        "    dev = dpct::get_current_device_id();\n"
+        "    if (cudaDeviceGetAttribute(\n"
+        "            &ok, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != 0 ||\n"
+        "        !ok) {\n"
+        "        return nullptr;\n"
+        "    }\n"
+        "    return mmap(nullptr, bytes, 0, 0, -1, 0);\n"
+        "}\n"
+        "\n"
+        "void Glm5Model::link_timing() {\n"
+        "    // the link is timed with the GPU awake (see glm_link_wake): 400 ms for the clocks and the link to ramp up, then\n"
+        "    // 1.1 s of the kernel left for both measurements below\n"
+        "    dpct::queue_ptr wake = &dpct::get_in_order_queue();\n"
+        "    /*\n"
+        "    DPCT1025: The SYCL queue is created ignoring the flag and priority\n"
+        "    options.\n"
+        "    */\n"
+        "    if (DPCT_CHECK_ERROR(\n"
+        "            wake = dpct::get_current_device().create_queue(true)) == 0) {\n"
+        "        wake->submit([&](sycl::handler &cgh) {\n"
+        "            auto ct0 = 1500ull * 1000000ull;\n"
+        "            cgh.parallel_for<dpct_kernel_name<class glm_link_wake_82b52a>>(\n"
+        "                sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),\n"
+        "                exp_props, [=](sycl::nd_item<3> item_ct1) { glm_link_wake(ct0); });\n"
+        "        });\n"
+        "        std::this_thread::sleep_for(std::chrono::milliseconds(400));\n"
+        "    }\n"
+        "    for (int rep = 0; rep < 24; ++rep) copy(rep);\n"
+        "    if (wake != &dpct::get_in_order_queue()) {\n"
+        "        wake->wait();\n"
+        "        dpct::get_current_device().destroy_queue(wake);\n"
+        "    }\n"
+        "}\n"
+        "}  // namespace maya::core\n")
+
+    def test_the_link_is_timed_with_the_gpu_busy_on_compute_not_on_a_device_spin(self):
+        first, again, fixed = self.with_fragment(self.WAKE, "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for text in ("    std::jthread wake_thread;\n",
+                     "        wake_thread = std::jthread([wake] {\n"
+                     "            maya::gpuport::busy_for(*wake, std::chrono::nanoseconds(1500ull * 1000000ull));\n",
+                     "    if (wake_thread.joinable()) wake_thread.join();\n"
+                     "    if (wake != &dpct::get_in_order_queue()) {\n        wake->wait();\n"):
+            self.assertIn(text, fixed)
+        for gone in ("asm volatile", "glm_link_wake", "globaltimer", "cuda", "exp_props"):
+            self.assertNotIn(gone, fixed)
+
+    def test_a_numa_arena_nobody_can_register_for_the_device_is_not_made(self):
+        first, _, fixed = self.with_fragment(self.WAKE, "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("    int dev = 0;\n    dev = dpct::get_current_device_id();\n"
+                      "    if (!maya::gpuport::can_register_host_memory()) {\n", fixed)
+        self.assertIn('#include "maya/sycl_queue.hpp"\n', fixed)
+
+    PINNED = (
+        "namespace maya::core {\n"
+        "namespace {\n"
+        "\n"
+        "// A 2 MB-aligned reservation.  Large pages first.\n"
+        "void* reserve(uint64_t bytes, PageBacking& got, std::string& note) {\n"
+        "    void* p = mmap(nullptr, bytes, 0, 0, -1, 0);\n"
+        "    return p;\n"
+        "}\n"
+        "\n"
+        "void release(void* p, uint64_t bytes) {\n"
+        "    if (!p) return;\n"
+        "    munmap(p, bytes);\n"
+        "}\n"
+        "\n"
+        "}  // namespace\n"
+        "\n"
+        "PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,\n"
+        "                         uint64_t max_pinned_bytes) try\n"
+        "    : capacity(bytes) {\n"
+        "    if (bytes == 0) return;\n"
+        "    base = reserve(bytes, backing, note);\n"
+        "    const dpct::err0 e =\n"
+        "        /* DPCT1027: The call to cudaHostRegister was replaced with 0 because SYCL currently does not support registering of existing host memory for use by device. Use USM to allocate memory for use by host and device. */\n"
+        "        0;\n"
+        "    note = \"cudaHostRegister PORTABLE ok; \" + note;\n"
+        "    registered_bytes = bytes;\n"
+        "}\n"
+        "catch (sycl::exception const &exc) {\n"
+        "  std::exit(1);\n"
+        "}\n"
+        "\n"
+        "PinnedArena::~PinnedArena() {\n"
+        "    if (base) {\n"
+        "        release(base, capacity);\n"
+        "        base = nullptr;\n"
+        "    }\n"
+        "}\n"
+        "}  // namespace maya::core\n")
+
+    def test_the_expert_arena_is_the_runtimes_host_memory(self):
+        first, again, fixed = self.with_fragment(self.PINNED, "src/core/pinned.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertIn(
+            "    : capacity(bytes) {\n"
+            "    if (bytes == 0) return;\n"
+            "    base = maya::gpuport::host_arena(bytes, note);\n"
+            "    if (base == nullptr) return;\n"
+            "    backing = PageBacking::PinnedByCuda;\n"
+            "    registered_bytes = bytes;              // every copy goes straight from it, and no slice is needed\n"
+            "    (void) bounds;\n"
+            "    (void) max_pinned_bytes;\n"
+            "}\n"
+            "catch (sycl::exception const &exc) {\n", fixed)
+        self.assertIn("        maya::gpuport::host_arena_release(base, capacity);\n", fixed)
+        self.assertIn('#include "maya/sycl_queue.hpp"\n', fixed)
+        for gone in ("reserve(", "munmap", "cudaHostRegister", "DPCT1027"):
+            self.assertNotIn(gone, fixed)
+
+    def test_stops_when_the_arenas_constructor_no_longer_opens_as_it_did(self):
+        first, _, _ = self.with_fragment(self.PINNED.replace(": capacity(bytes) {", ": capacity(bytes), base(nullptr) {"),
+                                         "src/core/pinned.dp.cpp")
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertIn("PinnedArena's constructor no longer opens as it did", first.stderr)
+
+    def test_stops_when_the_wake_up_no_longer_opens_as_it_did(self):
+        first, _, _ = self.with_fragment(self.WAKE.replace("create_queue(true)", "create_queue(false)"),
+                                         "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertIn("the link's wake-up no longer opens as it did", first.stderr)
+
+
     def test_refuses_a_rule_that_doubles_a_twin_and_leaves_it_as_it_was(self):
         twin = "int x = 1;\n" * 10000
         with scratch_sycl(twin) as root:

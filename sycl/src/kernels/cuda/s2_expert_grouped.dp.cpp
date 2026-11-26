@@ -107,15 +107,8 @@ row_dot_s2_q8(const uint8_t *__restrict__ codes,
 
 __dpct_inline__ float warp_sum(float v) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    /*
-    DPCT1121: Make sure that the "v" which is used in the SYCL group
-    function/algorithm is initialized.
-    */
+    /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
+    /* DPCT1121: Make sure that the "v" which is used in the SYCL group function/algorithm is initialized. */
     for (int off = 16; off > 0; off >>= 1) v +=
         dpct::experimental::shift_sub_group_left(
             0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(), v,
@@ -270,29 +263,17 @@ __dpct_inline__ float row_dot_cpu_order(const uint8_t *codes,
     // _mm_add_ps(low128, high128), then two _mm_hadd_ps. The pair order is 4, 1, 2;
     // a standard shuffle tree in the order 4, 2, 1 is a different floating-point expression.
     constexpr unsigned mask = 0xffffffffu;
-    /*
-    DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     acc = maya::gpuport::fadd_rn(acc, dpct::experimental::shift_sub_group_left(
                              mask,
                              sycl::ext::oneapi::this_work_item::get_sub_group(),
                              acc, 4, 8));
-    /*
-    DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     acc = maya::gpuport::fadd_rn(acc, dpct::experimental::shift_sub_group_left(
                              mask,
                              sycl::ext::oneapi::this_work_item::get_sub_group(),
                              acc, 1, 8));
-    /*
-    DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     acc = maya::gpuport::fadd_rn(acc, dpct::experimental::shift_sub_group_left(
                              mask,
                              sycl::ext::oneapi::this_work_item::get_sub_group(),
@@ -373,11 +354,7 @@ __dpct_inline__ void cpu_order_quantize_kernel(const float *x, uint8_t *blocks,
 constexpr int THREADS = 256;
 
 void check(const char* who, void* stream) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
 
     // Deliberately NOT synchronising for a non-null stream: this is called once per layer from a captured
@@ -816,12 +793,7 @@ __dpct_inline__ float chunk_dot(sycl::uint2 cb, const int *xw, float dw,
 // Gate/up: a block = GU_ROWS rows of ONE group.  The group's activations (each entry's token row of x_q8_0 and
 // its fp32 scales) are staged once into shared memory as aligned words; each warp then walks its rows, loading
 // each lane's code chunks once and dotting them with every entry.
-/*
-DPCT1110: The total declared local variable size in device function
-gu_grouped_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function gu_grouped_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void gu_grouped_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -1189,12 +1161,7 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t *blob_base,
     }
     check("cpu_order/gate_up", stream);
     if (gate_up_trace != nullptr &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         DPCT_CHECK_ERROR(cs->memcpy(
             gate_up_trace, gu, (size_t)n_hits * 2 * FF * sizeof(float))) != 0) {
         std::fprintf(stderr, "cpu_order/gate_up_trace copy failed\n");

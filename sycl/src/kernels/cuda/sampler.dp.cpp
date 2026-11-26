@@ -125,15 +125,8 @@ sampler_greedy_kernel(const float *__restrict__ logits, int n_vocab,
 #pragma unroll
         for (int w = item_ct1.get_local_id(2); w < bits_words;
              w += item_ct1.get_local_range(2)) penal_bits[w] = 0u;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll
         for (int i = item_ct1.get_local_id(2); i < hlen;
@@ -142,15 +135,8 @@ sampler_greedy_kernel(const float *__restrict__ logits, int n_vocab,
                 dpct::atomic_fetch_or<
                     sycl::access::address_space::generic_space>(
                     &penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     auto hit_count = [&](int v, uint8_t *dpct_local) -> int {
@@ -170,19 +156,11 @@ sampler_greedy_kernel(const float *__restrict__ logits, int n_vocab,
         if (s > bv) { bv = s; best = v; }
     }
     for (int off = 16; off > 0; off >>= 1) {
-        /*
-        DPCT1108: '__shfl_down_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         const float ov = dpct::experimental::shift_sub_group_left(
             0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(), bv,
             off);
-        /*
-        DPCT1108: '__shfl_down_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         const int oi = dpct::experimental::shift_sub_group_left(
             0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             best, off);
@@ -195,11 +173,7 @@ sampler_greedy_kernel(const float *__restrict__ logits, int n_vocab,
     const int warp = (int)(item_ct1.get_local_id(2) >> 5),
               lane = (int)(item_ct1.get_local_id(2) & 31);
     if (lane == 0) { sv[warp] = bv; si[warp] = best; }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (warp == 0) {
         const int nw = (int)((item_ct1.get_local_range(2) + 31) >> 5);
@@ -207,19 +181,11 @@ sampler_greedy_kernel(const float *__restrict__ logits, int n_vocab,
             lane < nw ? sv[lane] : sycl::bit_cast<float, int>(0xff800000);
         int wi = lane < nw ? si[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1) {
-            /*
-            DPCT1108: '__shfl_down_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             const float ov = dpct::experimental::shift_sub_group_left(
                 0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 wv, off);
-            /*
-            DPCT1108: '__shfl_down_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             const int oi = dpct::experimental::shift_sub_group_left(
                 0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 wi, off);
@@ -252,12 +218,7 @@ constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3
 // block fits the 64K-register file - unbounded, sm_75 (Turing) compiled the draft mode to 68 and its launch failed
 // ("too many resources requested for launch") wherever the NextN block sat on a Turing card
 template <int MODE>
-/*
-DPCT1110: The total declared local variable size in device function
-sampler_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function sampler_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                const int *__restrict__ history, int history_len,
@@ -293,15 +254,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
 #pragma unroll
         for (int w = item_ct1.get_local_id(2); w < bits_words;
              w += item_ct1.get_local_range(2)) penal_bits[w] = 0u;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll
         for (int i = item_ct1.get_local_id(2); i < hlen;
@@ -310,15 +264,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                 dpct::atomic_fetch_or<
                     sycl::access::address_space::generic_space>(
                     &penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     auto hit_count = [&](int v, uint8_t *dpct_local) -> int {
@@ -396,22 +343,14 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
     for (int b = item_ct1.get_local_id(2); b < kBins;
          b += item_ct1.get_local_range(2)) coarse[b] = 0u;
     if (item_ct1.get_local_id(2) == 0) sh_ncoarse = 0u;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 #pragma unroll
     for (int v = item_ct1.get_local_id(2); v < n_vocab;
          v += item_ct1.get_local_range(2))
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
             &coarse[ordered(score(v, dpct_local)) >> 21], 1u);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     {   // the bin holding the k-th largest: suffix counts over the bins (2 bins a thread, a block scan)
         const int nt = (int)item_ct1.get_local_range(2),
@@ -423,36 +362,18 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
 #pragma unroll
         for (int j = 0; j < per && b_hi - j >= 0; ++j) mine += coarse[b_hi - j];
         scan[item_ct1.get_local_id(2)] = mine;
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         for (int off = 1; off < nt; off <<= 1) {
             const unsigned int add = (int)item_ct1.get_local_id(2) >= off
                                          ? scan[item_ct1.get_local_id(2) - off]
                                          : 0u;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
             scan[item_ct1.get_local_id(2)] += add;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
         }
         unsigned int above = scan[item_ct1.get_local_id(2)] -
@@ -464,11 +385,7 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                 if (above >= (unsigned int) k) { sh_bin = b_hi - j; sh_tie_base = above; break; }
             }
         }
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     const int bin = sh_bin;
@@ -484,15 +401,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                 if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         const int nc = (int)sycl::min(sh_ncoarse, (unsigned int)kCap);
         for (int i = item_ct1.get_local_id(2); i < nc;
@@ -509,15 +419,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                 sel_logit[r] = score(ii, dpct_local);
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     } else {
         if (item_ct1.get_local_id(2) == 0) {
@@ -531,15 +434,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
 #pragma unroll
             for (int b = item_ct1.get_local_id(2); b < 256;
                  b += item_ct1.get_local_range(2)) hist[b] = 0u;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
             const unsigned int prefix = sh_prefix;
             for (int v = item_ct1.get_local_id(2); v < n_vocab;
@@ -549,15 +445,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                     sycl::access::address_space::generic_space>(
                     &hist[(u >> shift) & 255u], 1u);
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
             if (item_ct1.get_local_id(2) ==
                 0) { // the digit that holds the remaining-th largest, from the
@@ -573,15 +462,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                 sh_prefix = prefix | ((unsigned int) d << shift);
             }
             mask |= 255u << shift;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
         }
         const unsigned int T = sh_prefix;      // the k-th largest ordered score
@@ -596,15 +478,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                 if (at < (unsigned int) KMAX) { cand_u[at] = u; cand_i[at] = v; }
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (item_ct1.get_local_id(2) == 0) sh_tie_base = sh_ncand;
         // the ties in index order: each thread counts its own contiguous range, an exclusive scan orders the ranges
@@ -618,43 +493,20 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
             for (int v = lo; v < hi; ++v) mine +=
                 ordered(score(v, dpct_local)) == T;
             scan[item_ct1.get_local_id(2)] = mine;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
             for (int off = 1; off < nt; off <<= 1) {   // Hillis-Steele inclusive scan
                 const unsigned int add =
                     (int)item_ct1.get_local_id(2) >= off
                         ? scan[item_ct1.get_local_id(2) - off]
                         : 0u;
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
+                /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+                /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
                 item_ct1.barrier();
                 scan[item_ct1.get_local_id(2)] += add;
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
+                /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+                /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
                 item_ct1.barrier();
             }
             unsigned int rank =
@@ -667,15 +519,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
                     ++rank;
                 }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         // rank sort: candidate i's place is the number of candidates with a larger composite key
         if ((int)item_ct1.get_local_id(2) < k) {
@@ -689,15 +534,8 @@ sampler_kernel(const float *__restrict__ logits, int n_vocab, int n_tokens,
             sel_ids[r] = ii;
             sel_logit[r] = score(ii, dpct_local);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 
@@ -838,11 +676,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                      p.penalty_last_n, (const void*) history, history_len);
         std::exit(1);
     }
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const unsigned shmem =
         (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
             ? (unsigned)((n_vocab + 31) / 32) *
@@ -851,11 +685,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (p.greedy || p.temperature <= 0.0f) {
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -887,11 +717,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     } else {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(
@@ -918,11 +744,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                     });
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
 
     if (stream == nullptr) dpct::get_current_device().queues_wait_and_throw();
@@ -939,11 +761,7 @@ void spec_check(const char* who, int n_tokens, int n_vocab, const SamplerParams&
     (void) n_tokens;
 }
 void spec_launched(const char* who, void* stream) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
 
     if (stream == nullptr) dpct::get_current_device().queues_wait_and_throw();
@@ -954,11 +772,7 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
                   void* stream) {
     if (n_tokens <= 0) return;
     spec_check("sample_draft", n_tokens, n_vocab, p);
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -994,19 +808,11 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
     if (n_tokens <= 0) return;
     const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
     spec_check("sample_verify", n_tokens, n_vocab, p, pen);
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const unsigned shmem =
         pen ? (unsigned)((n_vocab + 31) / 32) * sizeof(unsigned)
             : 0; // the penalty bitmap
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};

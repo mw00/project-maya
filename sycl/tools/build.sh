@@ -42,7 +42,7 @@ else
       *.cu) tail="/${base%.cu}.dp.cpp" ;;
       *)    tail="/$base" ;;
     esac
-    hits=$(grep -E "^build [^:]+: [^ ]+ [^ ]*${tail//./\\.}( \\|\$)" "$build/build.ninja" | cut -d: -f1 | sed 's/^build //')
+    hits=$(grep -E "^build [^:]+: [^ ]+ [^ ]*${tail//./\\.}( [|]|$)" "$build/build.ninja" | cut -d: -f1 | sed 's/^build //' || true)   # a miss is answered below, not an exit
     if [ -z "$hits" ]; then
       echo "build.sh: $f is not compiled in $build. Compiled files named alike:" >&2
       grep -oE "/[^ ]*/${base%.*}\.[a-z.]+(cpp|h|hpp)" "$build/build.ninja" | sort -u | sed 's/^/    /' >&2

@@ -128,12 +128,7 @@ glm_dsa_select_kernel(const float *__restrict__ score, int n_pools, int kpool,
     }
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-glm_mla_attention_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function glm_mla_attention_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void glm_mla_attention_kernel(
     const float *__restrict__ q_abs, const float *__restrict__ latents,
     const int *__restrict__ cells, const float *__restrict__ wv_b, int kv_lora,
@@ -284,11 +279,7 @@ void glm_mla_attention(const float* q_abs, const float* latents, const int* cell
                        int kv_lora, int n_head, int v_head, int qk_nope, int T, int n_sel, float* out,
                        void* stream) {
     if (kv_lora <= 0 || n_head <= 0 || v_head <= 0 || T <= 0 || n_sel <= 0) return;
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t smem = ((size_t)n_sel + kv_lora) * sizeof(float);
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{

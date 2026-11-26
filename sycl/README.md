@@ -9,11 +9,16 @@ on this port.
 ## Layout
 
 - `CMakeLists.txt` - the port's own project (`cmake -S sycl`). A separate project on purpose: the source lists of the
-  CUDA build's `maya_core` and `maya_kernels` are read from `../CMakeLists.txt`, and every source in them is resolved
-  to the migrated copy under this directory. A `.cu` without its twin stops the configure.
+  CUDA build's libraries (`maya_core`, `maya_kernels`, `maya_engine`, `maya_prefill`, `maya_spec`) are read from
+  `../CMakeLists.txt`, and the files maya's build adds to them afterwards are read from the files that add them
+  (`tools/sources.py`). Every source in them is resolved to the migrated copy under this directory. A `.cu` without its
+  twin stops the configure, naming all of them and the command that makes them. Every source of the port's targets,
+  twin or not, is written to `<build>/sycl-units.txt`: the list of the one tool run that makes the twins.
 - `include/dpct/` - Intel's SYCLomatic 2025.3 helper headers, vendored (Apache 2.0 with LLVM exceptions,
   `LICENSE.TXT`). `tools/fixups.py` changes three places in them: the capability the helpers assume (`dpct.hpp`),
-  and in `device.hpp` the capability a device reports at run time and the lifetime of the one device manager.
+  and in `device.hpp` the capability a device reports at run time and the lifetime of the one device manager. The
+  tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
+  links `maya_sycl_engine` does so with `-qmkl=sequential`.
 - `include/maya/` - the port's own headers, and the project headers the tool had to change. First on the include
   path, so a header here shadows its `../include/maya` namesake.
   - `sycl_queue.hpp` - the device layer: `q_of()` (a CUDA stream pointer, null meaning the default in-order queue),
@@ -27,14 +32,24 @@ on this port.
     uncached loads and stores of host-mapped memory (the CPU-expert handshake's doorbells), the atomic loads and stores
     of device memory that other work-items change or watch, and the bound on every device spin
     (`MAYA_SPIN_MAX=<reads>`, else a per-device default; `-DMAYA_SYCL_SPIN_MAX=<reads>` fixes one).
+  - `sycl_compiled_out.hpp` - `compiled_out<Kernel>()`: the constant false a twin answers where its CUDA source
+    dispatches to kernels that cannot be compiled for an Intel GPU (exl3's multi-token prompt kernels; see "What the
+    port assumes about the device").
 - `third_party/ggml/ggml-common.h` is never written here. The twins that read ggml's IQ tables name the header's
   own SYCL declaration mode (pass 17 of `tools/fixups.py`), and the CPU reference kernels read its plain one, as in
   maya's build.
 - `src/` - the migrated twins, mirroring the tree: `src/X.cu` becomes `src/X.dp.cpp`, a host `src/X.cpp` keeps its
-  name, and the kernel-local headers a twin includes come along as `src/kernels/cuda/X.dp.hpp`. `tools/migrate.sh`
-  writes them; nobody edits them by hand.
-- `tools/migrate.sh` - migrates repo-relative CUDA files (dpct, inside the dev image), then runs `fixups.py` on what
-  it wrote.
+  name, and the kernel-local headers a twin includes come along as `src/kernels/cuda/X.dp.hpp`. A host file has a twin
+  where the tool changed it, or where it reaches a migrated header lying beside it; any other stays in maya's tree,
+  compiled as it is. `tools/migrate.sh` writes the twins; nobody edits them by hand.
+- `tools/migrate.sh` - runs dpct in the dev image and takes its output over into the tree, then runs `fixups.py` on
+  what it wrote. Its header is its documentation, the sections "Regenerating a twin" below included.
+- `tools/sources.py` - reads the files maya's build adds to its libraries after their `add_library()` calls
+  (`target_sources()` in `cmake/glm_dsa.cmake` and one registration file per feature in `cmake/glm_dsa.d/`: the
+  glm-dsa family, 46 files), as a GPU backend evaluates their conditions. Reading the `add_library()` calls alone left
+  those out of the port, and `maya` did not link. It stops on a condition it does not know and on a file under `cmake/`
+  that is neither read nor named with the reason it is not. `tools/sources_test.py` is its test
+  (`ctest -R sycl_sources_selftest`).
 - `tools/dpct-prelude.h` - what the tool parses the CUDA sources with: the rounded intrinsics are already the helpers
   of `sycl_math.hpp`, so the tool cannot expand them into plain operators.
 - `tools/fixups.py` - the port's edits on top of dpct's output, numbered, each with its reason. Idempotent.
@@ -43,13 +58,22 @@ on this port.
   `fixups.d/src/kernels/cuda/glm_fast.dp.py`. It runs before the numbered passes, which cover the migrated headers
   too. A rule that finds neither its text nor what it turns it into stops the tool: it has gone stale.
 - `tools/fixups_test.py` - the tool's own tests, on the host (`ctest -R sycl_fixups_selftest`).
+- `tools/migrate_test.py` - the migration script's repair mode, on a throwaway tree: no dev image needed
+  (`ctest -R sycl_migrate_selftest`).
 - `tools/build.sh` - builds named objects or all of them (`all`), and prints a digest per object that failed.
-- `tools/coverage.py` - which CUDA source has a twin, and which target compiles it; `--migrate-list` names the
-  files the whole port is made from.
+- `tools/coverage.py` - which CUDA source of the kernel library has a twin, and whether the sycl build compiles it.
+  It reads the build's `compile_commands.json`, so configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`.
 - `tools/get-cuda-headers.sh` - the CUDA 12 headers dpct needs to parse (NVIDIA's pip wheels; dpct stops at CUDA 12.9).
 - `tools/Dockerfile` - the dev image with dpct (`docker build -t maya-sycl-dev:latest sycl/tools`).
 - `probe/sycl_probe.cpp` - each GPU's name, memory and free memory, the PCIe copy rates, the device read bandwidth, the
   card-to-card copy.
+- `native/` - what is written for this backend by hand: what a CUDA or HIP build takes from a library this port does
+  not have. `mmq_absent.cpp` answers the part of the MMQ interface (`include/maya/prefill/moe_mmq.hpp`,
+  `moe_mmq_strata.hpp`) that `src/prefill/prefill.cpp`'s own block for a build without the MMQ sources leaves open:
+  every query no, so the GLM prompt path takes its branch for that ("the prompt runs token by token"). The prompt
+  gets a fast path again once llama.cpp's MMQ prompt kernels are ported: ggml-cuda's `mmq.cuh` for the packs' types,
+  about 6500 lines with their headers, which a CUDA or HIP build compiles into `maya_mmq` from a patched copy of
+  ggml's sources.
 
 ## Build and test
 
@@ -58,9 +82,13 @@ source /opt/intel/oneapi/setvars.sh
 cmake -S sycl -B build-sycl -G Ninja -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
       -DMAYA_GGML_DIR=/path/to/llama.cpp
 bash sycl/tools/build.sh -j 12 all
-ctest --test-dir build-sycl -R sycl_fixups_selftest --output-on-failure
+ctest --test-dir build-sycl -R 'sycl_(fixups|migrate|sources)_selftest' --output-on-failure
 ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_parity --output-on-failure
+cmake --build build-sycl --target maya                  # the engine, and its program
 ```
+
+- `MAYA_SYCL_ENGINE` (ON) builds the engine besides the parity programs: `maya_sycl_engine` (the CUDA build's
+  `maya_engine`), `maya_sycl_prefill`, `maya_sycl_spec` and the `maya` program. `MAYA_SYCL_PARITY` (ON) builds those.
 
 - `MAYA_GGML_DIR` is a llama.cpp checkout: the parity programs compare through ggml's own dequantizers and its CPU
   kernels. Empty fetches the commit `third_party/ggml/VERSION.txt` pins.
@@ -91,22 +119,51 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
 ## Regenerating a twin
 
 ```
-bash sycl/tools/migrate.sh src/kernels/cuda/<name>.cu      # one source, several, or all of them
+bash sycl/tools/migrate.sh src/kernels/cuda/<name>.cu                 # one source, or several
+MAYA_SYCL_KEEP_OUT=/tmp/maya-dpct bash sycl/tools/migrate.sh $(cat build-sycl/sycl-units.txt)   # every unit, in one run
+MAYA_SYCL_OUT_DIR=/tmp/maya-dpct bash sycl/tools/migrate.sh $(cat build-sycl/sycl-units.txt)    # the rules alone, on that run's output
 python3 sycl/tools/fixups.py                               # once more over everything: it must change nothing
 python3 sycl/tools/coverage.py
-
-bash sycl/tools/migrate.sh $(python3 sycl/tools/coverage.py --migrate-list)   # every twin, from the tool
 ```
 
+- `build-sycl/sycl-units.txt` is the configure's: every source of the port's targets, by maya's name (166 on
+  2026-11-26), a host unit whether it has a twin or not. A host unit the tool changed has a twin (`X.cpp.dp.cpp`
+  in its output, `sycl/src/X.cpp` in the tree); one it had nothing to change is compiled from maya's tree, and a twin
+  an earlier run left of it is removed. The exception is a unit that reaches a migrated header lying under its
+  own directory (`src/core/glm_req_knobs.cpp` includes `src/core/glm_layer_graphs.hpp`, CUDA runtime throughout):
+  from maya's tree that quoted include finds the original, so maya's file is the unit's twin, beside the shadow.
+- **One run makes every twin, and a repair works on that run's output.** The tool's text for a header is not a
+  function of the header: it depends on the units of the run. Over the 19 CUDA units of the glm-dsa family, and
+  again over those and their 27 host units, `glmd_rope.cuh` came out with the names of its two host copies swapped
+  (`rope_cs_host_ct0` and `rope_pair_host_ct1` became `rope_cs_host_ct1` and `rope_pair_host_ct0`) and with a
+  different remnant of a guard, and the units call those names. So twins are never mixed from two runs, and a kept
+  output is not reused for a unit it did not cover: the script records a run's units in the kept output (`.units`)
+  and stops on one that is not in them.
 - `MAYA_SYCL_KEEP_OUT=<dir>` keeps the tool's raw output tree, as it was before `fixups.py` touched it.
+- `MAYA_SYCL_OUT_DIR=<a tree MAYA_SYCL_KEEP_OUT saved>` takes that tree over instead of running the tool: for a
+  repair of `tools/fixups.py` or of its fragments, where the tool's output is the same again for the same sources and
+  the same units. The tool's output of an earlier run is no proof for sources changed since.
 - `MAYA_SYCL_GGML_INC=<dir>` names the directory holding `ggml.h`, for a file that includes it; by default the
   checkout a root build fetched is used, and without any the script stops.
 - `fixups.py <twin path under sycl/>...` works on those twins only. A path it does not know is an error, not a skip.
+- What the script prints about what it took over, one line per kind, each naming its files:
+  - `sycl/src/...` - a twin written, from the tool's text.
+  - `unchanged, compiled as it is: <unit>` - a host unit the tool had nothing to change. `no longer changed, twin
+    removed:` is the same for a unit an earlier run had left a twin of; `unchanged, beside its migrated header: <unit>
+    (<header>)` for one that has a twin for the sake of a header next to it.
+  - `migrated headers: ...` - the headers whose text differs from maya's: written under `sycl/` as shadows, in the
+    tool's text (a kernel-local `X.cuh` as `sycl/src/kernels/cuda/X.dp.hpp`).
+  - `unchanged, a link to maya's file: ...` - the headers the tool did not change: a symlink to maya's file, so a
+    change there is the port's too. A same-directory include is looked up in the including file's directory first,
+    so from the port's tree it always lands in the port's tree: a header the tool changed is never also read as
+    the original beside its shadow (`glm_tier_plan.hpp`, included both ways: 14 redefinitions).
+  - `no longer differing from the original, now a link: ...`, `never shadowed, removed: ...` (`ggml-common.h`),
+    `seen from no CUDA unit this run, shadow kept as it is: ...`, `link removed, maya's file is gone: ...`.
 - `sycl/src` is nothing but what these two make of the CUDA sources. When the tool or a rule changes, delete it and
-  make it again with the last command: a twin kept from an older run is how a half-migrated header and two stale rules
-  survived in this tree until a clean regeneration on 2026-11-25, while every check on the tree as it stood passed.
-  The tool's raw output is the same from run to run, compared for the whole tree, so the second `fixups.py` run
-  changing nothing is the whole check.
+  make it again with the second command: a twin kept from an older run is how a half-migrated header and two stale
+  rules survived in this tree until a clean regeneration on 2026-11-25, while every check on the tree as it stood
+  passed. The tool's raw output is the same from run to run for the same sources and the same units, compared for
+  the whole tree, so the second `fixups.py` run changing nothing is the whole check.
 
 ## What the port assumes about the device
 
@@ -114,6 +171,29 @@ bash sycl/tools/migrate.sh $(python3 sycl/tools/coverage.py --migrate-list)   # 
 compute capability 700 or 800 is compiled out, and the plain alternative each of them ships is what remains. That is
 the tensor-core code written in inline PTX (`mma.sync`, `ldmatrix`), the `cp.async` pipelines and the `wmma` variants.
 Their port to Intel's matrix units is work still to do.
+
+A kernel's arguments may take 2048 bytes on an Intel GPU; CUDA allows 4 KB, and maya passes structs of that size by
+value. The offline compiler refuses such a kernel (`Total size of kernel arguments exceeds limit`), and a JIT build
+is no way around it: the runtime's compiler refuses the kernel again at its first launch, as a 2304-byte struct handed
+to both compilers showed (2026-11-26), so in a JIT build such a kernel is a failure waiting on the path that
+launches it. Three places in the engine's units had one. exl3's multi-token expert kernels take `SetArgs` by value:
+the two families written for tensor cores (`RunWmmaGateUp`, `RunWmmaDown`: inline PTX that the capability never
+selects as it is) and the two portable families the source falls to without them (`RunHipGateUp`, `RunHipDown`:
+4040 and 4048 bytes). Their fragment (`tools/fixups.d/src/kernels/cuda/exl3.dp.py`) turns all eight dispatches into
+`maya::gpuport::compiled_out<...>()` (`include/maya/sycl_compiled_out.hpp`), which answers false and instantiates
+nothing, and maya's own alternative takes the work; their port, with the argument block passed through memory, is
+work still to do. The window path's wait kernel captured a 4144-byte block to read two members of it: the fragment
+names the two beside the launch, so that is all the kernel takes. And `glmf::hc_rows`' batched launch captured
+sixteen `HcArgs` by value (2304 bytes; `glm_fast.dp.py`): the rows go one launch a row, maya's own other way, which
+every width but 4096 takes already, so GLM-5.3-Flash (6144 wide) loses nothing.
+
+Two more things the tool's replacements hide or undo. It wrote 0 for four `cudaPeekAtLastError()` checks of a launch
+(`src/core/layer.cpp`, `glm_prefill_dsa.dp.cpp`, `native_head.cpp`, `kernels/cuda/cvec.dp.cpp`) and left one in a host
+header as text: a failed launch throws from the launch in SYCL, so the failure ends the call with the runtime's message
+instead of maya's own, and nothing passes silently. And SYCL has no call to register existing host memory for the
+device: the tool wrote 0 for the two `cudaHostRegister` calls of the GLM fast path's NUMA-placed RAM tier, where pass
+4l puts a failure, so maya's own fallback takes the tier: the runtime's pinned host memory (`sycl::malloc_host`, which
+every `cudaHostAlloc` of the twins became).
 
 The same 6.1 is what a device answers at run time (pass 2c). maya's launchers ask the device for its compute
 capability in 21 places and pick their kernel by the answer; they have to pick the ones that were compiled. Left to
@@ -154,6 +234,20 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
 - At exit: the device manager (2d) and the tool's static memory objects (10) outlive what frees through them.
 - Errors and exits: `cudaGetErrorString` (6), a `check()` left empty (7), a program without a GPU (8),
   `sycl::free` takes `void*` (14).
+- The engine's units, taken in after the kernel library:
+  - Streams and device calls: `cudaStreamSynchronize((cudaStream_t) s)` (4a), a call whose stream was a choice (4b),
+    `cudaDeviceSynchronize()` as `nullptr->wait()` (4c), a device attribute with no SYCL counterpart (4d), an
+    instantiated graph's upload (4e), `cudaLaunchHostFunc`'s callback (4g), a stream maya holds as `void*` (4h), the
+    flag of `cudaEventCreateWithFlags` (4j), `cudaDeviceGetPCIBusId` (4k), `cudaHostRegister` (4l), `cudaHostAlloc`
+    of the cast form (4m), a `cudaGetLastError()` left as a statement (4n), a two-line `cudaDeviceGetAttribute` (4o).
+  - cuBLAS calls left under their CUDA name (4i): through the tool's BLAS wrappers and oneMKL.
+  - A kernel body that calls a host lambda of its function (4f), and the bound on a device spin (9c).
+  - Text the tool left out of place: a block maya writes for CUDA and for HIP apart, where HIP's branch is the
+    port's too (1c); the profiling define it opens a migrated file with (2b); a definition left with its CUDA
+    specifiers (3b); a `SYCL_EXTERNAL` the compiler refuses (3c).
+- A header is not a function of its source either ("Regenerating a twin"): where the tool's text for one is broken,
+  the twin's file under `tools/fixups.d/` puts it right (`glmd_rope.dp.hpp.py`: the `#elif` and `#else` the tool
+  leaves dangling in a device copy, and CUDA's `sincosf`).
 
 ## ggml's tables
 
@@ -184,5 +278,13 @@ the tables are plain `const` arrays that device code can index.
   `gdn`, `s2_gemv_q8`, `sampler`, `rope`, `quantize_act`, `router_top10`, `s_gemv`, `elementwise`, `bf16_gemv`,
   `s_gemv_q8k`, `qsa`, `kv_q8`, `kv_stream`, `kv_hybrid`, `kv_q4`, `cvec`. `ple_parity` builds and skips until its
   Qwen artifact is on the machine.
-- Not yet: the engine's own sources beyond the four units of `src/core` (the GLM engine, the prefill path,
-  `generate.cpp`, `ds4`), the tensor-core paths, and any tuning for the card.
+- The engine: the other 109 units of maya's build that the port's targets compile, in one run of the tool
+  (2026-11-26; `build-sycl/sycl-units.txt` lists all 166): `maya_sycl_engine`, `maya_sycl_prefill`, `maya_sycl_spec` and
+  the `maya` program build, as SPIR-V for JIT and compiled ahead of time for the Arc Pro B60 (`MAYA_SYCL_AOT=bmg-g21`).
+  The `maya` target's link is the long step: 904 s with 14 jobs (2026-11-26), every kernel of the program, about 1900,
+  handed to `ocloc` one after another; a unit's compile runs the same for its own kernels (46 s for exl3's) and the
+  compiler cache keeps that object. The engine's three parity programs (`glm_dsa_parity`, `glm_kv_stream_parity`,
+  `glm_layer_parity`) pass on the second card with the JIT build (2026-11-26); its other GPU tests are next.
+- Not yet: a fast path for the prompt (`native/mmq_absent.cpp`: the prompt runs token by token until llama.cpp's MMQ
+  prompt kernels are ported), exl3's multi-token expert kernels (a 4 KB argument block by value), `ds4` (the DeepSeek
+  engine), the tensor-core paths, and any tuning for the card.

@@ -78,16 +78,8 @@ void run(bool q8, int N, int P1, int P2, int n_slots, uint32_t seed) {
     uint8_t* slots = dalloc<uint8_t>((size_t) n_slots * kPage * row);
     uint8_t* host_h = nullptr;
     uint8_t* host = nullptr;
-    /*
-    DPCT1048: The original value cudaHostAllocMapped is not meaningful in the
-    migrated code and was removed or replaced with 0. You may need to check the
-    migrated code.
-    */
-    /*
-    DPCT1048: The original value cudaHostAllocPortable is not meaningful in
-    the migrated code and was removed or replaced with 0. You may need to check
-    the migrated code.
-    */
+    /* DPCT1048: The original value cudaHostAllocMapped is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
+    /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
     ck(DPCT_CHECK_ERROR(host_h = (uint8_t *)sycl::malloc_host(
                             cache_bytes, dpct::get_in_order_queue())),
        "host copy");
@@ -122,12 +114,7 @@ void run(bool q8, int N, int P1, int P2, int n_slots, uint32_t seed) {
     float* pooled = dalloc<float>((size_t) (n_blocks + 1) * kKey);
     {
         std::vector<float> one((size_t) std::max(kLora, kQLora), 1.0f);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(ones, one.data(),
                                                               one.size() * 4).wait()),
            "ones");
@@ -139,22 +126,12 @@ void run(bool q8, int N, int P1, int P2, int n_slots, uint32_t seed) {
     {
         std::vector<uint16_t> w((size_t) kHead * kLora * kNope);
         for (auto& x : w) x = bf16(nd(rng) * 0.05f);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(wk_b, w.data(), w.size() * 2).wait()),
            "wk_b");
         for (auto& x : w) x = bf16(nd(rng) * 0.05f);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(wv_b, w.data(), w.size() * 2).wait()),
            "wv_b");
@@ -169,12 +146,7 @@ void run(bool q8, int N, int P1, int P2, int n_slots, uint32_t seed) {
         try {
     std::vector<float> h(n);
         for (auto& x : h) x = nd(rng) * scale;
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         ck(DPCT_CHECK_ERROR(s->memcpy(d, h.data(), n * 4)), "upload");
         ck(DPCT_CHECK_ERROR(s->wait()), "upload sync");
     }
@@ -264,12 +236,7 @@ void run(bool q8, int N, int P1, int P2, int n_slots, uint32_t seed) {
             for (int j = 0; j < kPage; ++j) c[(size_t) i * kPage + j] = pools[(size_t) i] * kPage + j;
         for (int j = 0; j < kPage - 1; ++j)
             if (n_vis * kPage + j <= p) c[(size_t) top * kPage + j] = n_vis * kPage + j;
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         ck(DPCT_CHECK_ERROR(s->memcpy(cells, c.data(), c.size() * 4)), "cells");
         upload_rand(q, (size_t) kHead * kNope, 1.0f);
         gf::mla(q, wk_b, wv_b, (const uint16_t*) full, cells, n_sel, kHead, kNope, kLora, kVHead, out_a, s, q8);

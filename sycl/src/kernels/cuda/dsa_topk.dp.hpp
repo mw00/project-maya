@@ -25,57 +25,32 @@ __dpct_inline__ unsigned score_key(float f) {
 // cells[r * kpool + m] = p * kpool + m for the top `top` pools p of sc[0, n_vis) in rank order; 1 <= top <= 1024,
 // top <= n_vis, blockDim.x == 1024.  Every thread of the block must call it.  (static: each kernel file that includes
 // this gets its own copy - an external symbol would be defined twice at link time)
-/*
-DPCT1110: The total declared local variable size in device function
-select_top_pools exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function select_top_pools exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
                                     int top, int kpool,
                                     int *__restrict__ cells) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int NT = 1024;
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_hist =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<unsigned[256]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_prefix =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<unsigned>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &s_mask =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<unsigned>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_need = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_gt = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[NT]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &s_eq = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[NT]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_win = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         unsigned long long[NT]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -85,24 +60,13 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
         s_mask = 0u;
         s_need = top;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // 1. the cut-off key, a byte at a time from the top
     for (int shift = 24; shift >= 0; shift -= 8) {
         if (tid < 256) s_hist[tid] = 0u;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         const unsigned prefix = s_prefix, mask = s_mask;
         for (int i = tid; i < n_vis; i += NT) {
@@ -111,15 +75,8 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
                 sycl::access::address_space::generic_space>(
                 &s_hist[(k >> shift) & 255u], 1u);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (tid == 0) {
             int need = s_need;
@@ -134,15 +91,8 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
                 need -= c;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     const unsigned cut = s_prefix;
@@ -159,11 +109,7 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
     }
     s_gt[tid] = gt;
     s_eq[tid] = eq;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int off = 1; off < NT; off <<= 1) {   // inclusive scans of both counts
         int a = 0, b = 0;
@@ -171,27 +117,13 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
             a = s_gt[tid - off];
             b = s_eq[tid - off];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         s_gt[tid] += a;
         s_eq[tid] += b;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     const int n_gt = s_gt[NT - 1];   // == top - need_eq
@@ -211,11 +143,7 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
     while (n2 < top) n2 <<= 1;
 #pragma unroll
     for (int i = top + tid; i < n2; i += NT) s_win[i] = 0ull;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 #pragma unroll
     for (int size = 2; size <= n2; size <<= 1)
@@ -230,16 +158,8 @@ inline static void select_top_pools(const float *__restrict__ sc, int n_vis,
                     }
                 }
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
         }
     for (int r = tid; r < top; r += NT) {

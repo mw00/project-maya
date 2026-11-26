@@ -2,6 +2,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "maya/sycl_queue.hpp"
 #include "maya/core/pinned.hpp"
 #include "maya/platform/memory.hpp"
 
@@ -33,84 +34,6 @@
 
 namespace maya::core {
 
-namespace {
-
-// A 2 MB-aligned reservation.  Large pages first, then the largest alignment the OS will give us for free.
-void* reserve(uint64_t bytes, PageBacking& got, std::string& note) {
-#ifdef _WIN32
-    // MEM_LARGE_PAGES needs SeLockMemoryPrivilege.  Having it assigned to the account is not enough: the
-    // PROCESS must enable it in its own token (AdjustTokenPrivileges) before VirtualAlloc, or the call fails.
-    // An account without the assignment, or a failure to enable, leaves the process as it was: VirtualAlloc
-    // then refuses and the 4 KB fallback below runs - that is the EXPECTED outcome on a desktop.
-    {
-        HANDLE tok = nullptr;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
-            TOKEN_PRIVILEGES tp{};
-            tp.PrivilegeCount = 1;
-            if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
-                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-                if (!AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) && GetLastError() != ERROR_NOT_ALL_ASSIGNED)
-                    (void) 0;   // nothing actionable: the large-page attempt below reports the outcome
-            }
-            CloseHandle(tok);
-        }
-    }
-    // MEM_LARGE_PAGES needs SeLockMemoryPrivilege; a normal account does not have it and VirtualAlloc then
-    // fails with ERROR_PRIVILEGE_NOT_HELD.  That is the EXPECTED outcome on a desktop, not an error.
-    SIZE_T large = GetLargePageMinimum();
-    // A/B switch: MAYA_NO_LARGEPAGES=1 skips the large-page attempt, same run, same boot.
-    if (large > 0 && std::getenv("MAYA_NO_LARGEPAGES") == nullptr) {
-        // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
-        // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
-        // Round up: the slack is under 2 MB and the tail stays unused.
-        const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
-        void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                               PAGE_READWRITE);
-        if (p) {
-            got = PageBacking::LargePages;
-            note = "large pages (" + std::to_string((unsigned long long) large) + " B)";
-            return p;
-        }
-        // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
-        // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
-        note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
-               std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
-               std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
-    } else if (std::getenv("MAYA_NO_LARGEPAGES") != nullptr) {
-        note = "large pages skipped (MAYA_NO_LARGEPAGES); using 4 KB pages";
-    } else {
-        note = "this system has no large-page minimum; using 4 KB pages";
-    }
-    void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    got = PageBacking::NormalPages;
-    return p;
-#else
-    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
-    if (p != MAP_FAILED) {
-        got = PageBacking::LargePages;
-        note = "hugetlb 2 MB pages";
-        return p;
-    }
-    note = "MAP_HUGETLB unavailable (no hugetlb pool configured?); using 4 KB pages";
-    p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    got = PageBacking::NormalPages;
-    return p == MAP_FAILED ? nullptr : p;
-#endif
-}
-
-void release(void* p, uint64_t bytes) {
-    if (!p) return;
-#ifdef _WIN32
-    (void) bytes;
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
-    munmap(p, bytes);
-#endif
-}
-
-}  // namespace
-
 uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
     uint64_t h = seed;
     for (uint64_t i = 0; i < n; ++i) {
@@ -121,11 +44,7 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
 }
 
 namespace {
-/*
-DPCT1010: SYCL uses exceptions to report errors and does not use the error
-codes. The cudaGetLastError function call was replaced with 0. You need to
-rewrite this code.
-*/
+/* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
 bool clear_error() {(void)0; return true; }
 }  // namespace
 
@@ -147,114 +66,12 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
                          uint64_t max_pinned_bytes) try
     : capacity(bytes) {
     if (bytes == 0) return;
-    base = reserve(bytes, backing, note);
-
-    // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
-    // that has already been faulted in page by page is far more expensive to register and may fail outright.
-    if (base) {
-        const bool capped = max_pinned_bytes > 0 && max_pinned_bytes < bytes && bounds.size() >= 2;
-        const dpct::err0 e =
-            capped ? 0 :
-                   /*
-                   DPCT1027: The call to cudaHostRegister was replaced with
-                   0 because SYCL currently does not support registering of
-                   existing host memory for use by device. Use USM to allocate
-                   memory for use by host and device.
-                   */
-                0;
-        if (!capped && e == 0) {
-            note = "cudaHostRegister PORTABLE ok; " + note;
-            registered_bytes = bytes;
-        } else if (bounds.size() >= 2 && (capped || clear_error())) {
-            // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
-            // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
-            slice_bytes = 1;   // sliced; the uniform constructor records the size
-            for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-                const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
-                if (capped && (off > max_pinned_bytes || n > max_pinned_bytes - off)) break;
-                /*
-                DPCT1027: The call to cudaHostRegister was replaced with 0
-                because SYCL currently does not support registering of existing
-                host memory for use by device. Use USM to allocate memory for
-                use by host and device.
-                */
-                if (0 != 0) {
-                    /*
-                    DPCT1010: SYCL uses exceptions to report errors and
-                    does not use the error codes. The cudaGetLastError function
-                    call was replaced with 0. You need to rewrite this code.
-                    */
-                    (void)0;
-                    break;
-                }
-                slice_starts.push_back(off);
-                registered_bytes = off + n;
-                ++registered_slices;
-            }
-            note =
-                (capped ? "cudaHostRegister limited to " +
-                              std::to_string(max_pinned_bytes >> 30) +
-                              " GiB for CUDA1; "
-                        :
-                        /*
-                        DPCT1009: SYCL reports errors using exceptions and
-                        does not use error codes. Please replace the
-                        "get_error_string_dummy(...)" with a real error-handling
-                        function.
-                        */
-                     "cudaHostRegister of the whole arena FAILED (" +
-                         std::string("SYCL error (its message is on stderr above)") + "); ") +
-                std::to_string(registered_slices) + " slices pinned (" +
-                std::to_string(registered_bytes >> 30) + " GiB); " + note;
-            if (registered_bytes < bytes) {
-                const char* env = std::getenv("MAYA_ARENA_LOCK");
-                if (env == nullptr || std::string(env) != "0") {
-                    const maya::platform::LockResult lr =
-                        maya::platform::lock_resident((uint8_t*) base + registered_bytes, bytes - registered_bytes);
-                    locked_bytes = lr.locked_bytes;
-                    note = lr.note + "; " + note;
-                }
-            }
-        } else {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            note = std::string("cudaHostRegister FAILED (") +
-                   "SYCL error (its message is on stderr above)" +
-                   ") - the arena is NOT pinned, so copies will be slow; " +
-                   note;
-            // **CONSUME THE ERROR, OR IT LIES ABOUT SOMETHING ELSE LATER.**
-            //
-            // `cudaGetLastError()` returns the last error and CLEARS it; until something reads it, the error
-            // state is sticky.  This failure is caught and handled right here - the arena is simply not pinned -
-            // but leaving it set meant the next `cudaGetLastError()` in the engine, which is `gr_read`'s launch
-            // check, reported "out of memory" for kernels that allocate nothing.  That cost a round: the arena
-            // was written off as not fitting the machine when in fact the only thing wrong was a stale error
-            // from this line.
-            //
-            // It is the same trap `gr.cu` warns about for ASYNC faults, in the other direction: a synchronous
-            // failure is sticky too, and it lies about where it happened just as convincingly.
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            (void)0;
-            // Plan v0.3 P0.1: keep it RESIDENT instead. Unpinned, Windows trims the arena under memory pressure
-            // and the CPU pool's rate then depends on the OS; locking it through the working set needs no
-            // special privilege. MAYA_ARENA_LOCK=0 is the A/B arm.
-            const char* env = std::getenv("MAYA_ARENA_LOCK");
-            if (env == nullptr || std::string(env) != "0") {
-                const maya::platform::LockResult lr = maya::platform::lock_resident(base, bytes);
-                locked_bytes = lr.locked_bytes;
-                note = lr.note + "; " + note;
-            } else {
-                note = "arena lock disabled (MAYA_ARENA_LOCK=0); " + note;
-            }
-        }
-    }
+    base = maya::gpuport::host_arena(bytes, note);
+    if (base == nullptr) return;
+    backing = PageBacking::PinnedByCuda;
+    registered_bytes = bytes;              // every copy goes straight from it, and no slice is needed
+    (void) bounds;
+    (void) max_pinned_bytes;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -266,22 +83,12 @@ PinnedArena::~PinnedArena() {
     if (base) {
         if (locked_bytes) maya::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
-            /*
-            DPCT1027: The call to cudaHostUnregister was replaced with 0
-            because SYCL currently does not support registering of existing host
-            memory for use by device. Use USM to allocate memory for use by host
-            and device.
-            */
+            /* DPCT1027: The call to cudaHostUnregister was replaced with 0 because SYCL currently does not support registering of existing host memory for use by device. Use USM to allocate memory for use by host and device. */
             for (uint64_t off : slice_starts) 0;
         } else {
-            /*
-            DPCT1026: The call to cudaHostUnregister was removed because
-            SYCL currently does not support registering of existing host memory
-            for use by device. Use USM to allocate memory for use by host and
-            device.
-            */
+            /* DPCT1026: The call to cudaHostUnregister was removed because SYCL currently does not support registering of existing host memory for use by device. Use USM to allocate memory for use by host and device. */
         }
-        release(base, capacity);
+        maya::gpuport::host_arena_release(base, capacity);
         base = nullptr;
     }
 }
@@ -410,12 +217,7 @@ StreamStats stream_bandwidth(const uint8_t *src, uint64_t bytes, uint64_t chunk,
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
     for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         s->memcpy(dst, src + off, (size_t)chunk);
     }
     s->wait();
@@ -423,12 +225,7 @@ StreamStats stream_bandwidth(const uint8_t *src, uint64_t bytes, uint64_t chunk,
     const auto t0 = std::chrono::steady_clock::now();
     for (int it = 0; it < iters; ++it) {
         for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-            /*
-            DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             s->memcpy(dst, src + off, (size_t)chunk);
         }
     }

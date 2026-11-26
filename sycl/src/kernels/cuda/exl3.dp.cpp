@@ -22,6 +22,8 @@
 #include <dpct/dpct.hpp>
 #include "maya/sycl_math.hpp"
 #include "maya/sycl_doorbell.hpp"
+#include "maya/sycl_queue.hpp"
+#include "maya/sycl_compiled_out.hpp"
 #include "maya/kernels/exl3.hpp"
 
 #if !defined(MAYA_USE_HIP)
@@ -88,27 +90,14 @@ struct Q81 {   // the engine's q8_1 block (ggml block_q8_1): d, sum, 32 int8
 std::atomic<int> g_launch_errors{0};
 thread_local const int* g_skip = nullptr;   // set_skip: the calling thread's flag (nullptr: none)
 void launch_check(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
+        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
         std::fprintf(stderr, "exl3 %s: %s\n", what,
-                     "SYCL error (its message is on stderr above)");
-        /*
-        DPCT1001: The statement could not be removed.
-        */
+                     maya::gpuport::error_name(e));
+        /* DPCT1001: The statement could not be removed. */
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -355,11 +344,7 @@ template <int M> __dpct_inline__ float xor_lane(float v) {
     }
     return __builtin_bit_cast(float, r);
 #else
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     return dpct::experimental::permute_sub_group_by_xor(
         0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), v, M);
 #endif
@@ -542,12 +527,7 @@ __dpct_inline__ void load_tiles(const uint32_t *__restrict__ tile0,
             //  exec mask around each load and no select after it)
             w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
 #else
-            /*
-            DPCT1098: The '*' expression is used instead of the __ldg call.
-            These two expressions do not provide the exact same functionality.
-            Check the generated code for potential precision and/or performance
-            issues.
-            */
+            /* DPCT1098: The '*' expression is used instead of the __ldg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
             w[s][r] = (W % 32 == 0 || i < W)
                           ? *(tile0 + (size_t)s * sstride + i)
                           : 0u;
@@ -604,11 +584,7 @@ __dpct_inline__ void slice_frags(const uint32_t (&w)[Words<K2>::R],
 #endif
     if constexpr (K2 == 8) {
         uint32_t s[8];
-        /*
-        DPCT1108: '__shfl_sync' was migrated with the experimental feature
-        masked sub_group function which may not be supported by all compilers or
-        runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         states4(dpct::experimental::select_from_sub_group(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), w[0],
@@ -687,12 +663,7 @@ struct BlockSmem {
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
 template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
-/*
-DPCT1110: The total declared local variable size in device function
-block_gemv exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function block_gemv exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 inline void block_gemv(const uint32_t *__restrict__ tr, int ld, int tc0, int k0,
                        int k1, const Input &x, const uint16_t *__restrict__ suh,
                        int nc, BlockSmem<K2, Tokens> &sm) {
@@ -719,15 +690,8 @@ inline void block_gemv(const uint32_t *__restrict__ tr, int ld, int tc0, int k0,
     for (int q = 0; q < nq; ++q) {
         sycl::half *xq = sm.xb + (q & 1) * (Tokens * kCols);
         if (rot) chunk_store(xv, xs4, lane, xq + warp * kCols);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (q + 1 < nq) {
             if (rot) chunk_load(x, suh, k0 + (q + 1) * kCols, lane, xv, xs4);
@@ -816,11 +780,7 @@ inline void block_gemv(const uint32_t *__restrict__ tr, int ld, int tc0, int k0,
             }
         }
 #endif
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 }
 
@@ -916,33 +876,17 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
 #if defined(EXL3_SEP_DEV)
     return;   // (mv_reduce_kernel adds them up)
 #endif
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) last =
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
             &J.cnt[g], 1u) == (unsigned)(J.S - 1);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (!last) return;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
     if (item_ct1.get_local_id(2) < kCols)
         for (int c = 0; c < nc; ++c) {
@@ -954,11 +898,7 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                                 item_ct1.get_local_id(2)]);
             sm.out[c * kCols + item_ct1.get_local_id(2)] = s;
         }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (warp < nc)
         epilogue(sm.out + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
@@ -1069,34 +1009,18 @@ __dpct_inline__ bool pair_last(unsigned *cnt, int &last) {
     (void) last;
     return false;   // (moe_swiglu_kernel / win_swiglu_kernel: mv_reduce_kernel's note)
 #endif
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) last =
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
             cnt, 1u) == 1u;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (!last) return false;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
     if (item_ct1.get_local_id(2) == 0) *cnt = 0u;
     return true;
@@ -1219,33 +1143,17 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<BlockSmem<K2>>(
 #if defined(EXL3_SEP_DEV)
     return;   // (moe_combine_kernel)
 #endif
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) last =
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
             &a.cnt[g], 1u) == (unsigned)(a.k - 1);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (!last) return;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
     if (item_ct1.get_local_id(2) < kCols) {
         const int r = g * kCols + item_ct1.get_local_id(2);
@@ -1330,15 +1238,8 @@ auto &sm =
 #endif
             block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[r]) + g * kCols,
                       dst + (size_t) a.grp_ent[mm + warp] * a.n_ff + g * kCols);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     if (!pair_last(a.cnt_gu + grp * (a.n_ff / kCols) + g, last)) return;
@@ -1385,15 +1286,8 @@ auto &sm =
 #endif
             block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[2]) + g * kCols,
                       a.part + (size_t) a.grp_ent[mm + warp] * a.n_embd + g * kCols);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -1648,33 +1542,17 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<MixSmem>(
 #if defined(EXL3_SEP_DEV)
     return;   // (moe_combine_kernel)
 #endif
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) last =
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
             &a.cnt[g], 1u) == (unsigned)(a.k - 1);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (!last) return;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
     if (item_ct1.get_local_id(2) < kCols) {
         const int r = g * kCols + item_ct1.get_local_id(2);
@@ -1715,15 +1593,8 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<MixSmem>(
         if (warp < nc)
             block_out(mix_out(k2, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][r]) + g * kCols,
                       dst + (size_t) a.grp_ent[mm + warp] * a.n_ff + g * kCols);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     if (!pair_last(a.cnt_gu + grp * (a.n_ff / kCols) + g, last)) return;
@@ -1756,15 +1627,8 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<MixSmem>(
         if (warp < nc)
             block_out(mix_out(k2, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][2]) + g * kCols,
                       a.part + (size_t) a.grp_ent[mm + warp] * a.n_embd + g * kCols);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -1774,31 +1638,18 @@ __dpct_inline__ void win_wait_kernel(const unsigned *p, unsigned v) {
         0) return;
     while (maya::gpuport::dev_load((const unsigned *)p) != v) {
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 700
-        /*
-        DPCT1008: __nanosleep function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: __nanosleep function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         __nanosleep(200);
 #endif
     }
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
 }
 
 // ---------------------------------------------------------------- reconstruction
 // grid (n / 128, k / 128): the 128 x 128 block of W = diag(suh) H W' H diag(svh), written transposed (dst[c][r])
 template <int K2, int cb>
-/*
-DPCT1110: The total declared local variable size in device function
-recon_rows_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function recon_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void recon_rows_kernel(const uint32_t *__restrict__ tr, int ld,
                                        const uint16_t *__restrict__ suh,
                                        const uint16_t *__restrict__ svh, int k,
@@ -2112,12 +1963,7 @@ struct GArgs {
 
 // one matrix: y = beta y + H(H(x * suh) W') * svh.  grid (row blocks, n / 128, experts)
 template <int K2, int cb>
-/*
-DPCT1110: The total declared local variable size in device function
-gemm_kernel exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function gemm_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void gemm_kernel(const GArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int W = 4 * K2;
@@ -2144,26 +1990,12 @@ __dpct_inline__ void gemm_kernel(const GArgs a) {
               warp = item_ct1.get_local_id(2) >> 5;
     float acc[MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         load_a(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
@@ -2186,18 +2018,10 @@ __dpct_inline__ void gemm_kernel(const GArgs a) {
             }
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     store_acc(acc, T);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int rr = warp; rr < nrows; rr += kWarps) {
         float v[4];
@@ -2215,12 +2039,7 @@ __dpct_inline__ void gemm_kernel(const GArgs a) {
 
 // gate and up (matrices 0 and 1) over the same rows, the clamped swiglu, FP16 h.  grid (row blocks, n / 128, experts)
 template <int K2, int cb>
-/*
-DPCT1110: The total declared local variable size in device function
-gate_up_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function gate_up_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void gate_up_kernel(const GArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int W = 4 * K2;
@@ -2244,28 +2063,14 @@ __dpct_inline__ void gate_up_kernel(const GArgs a) {
               warp = item_ct1.get_local_id(2) >> 5;
     float acc[2][MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll
         for (int m = 0; m < 2; ++m)
             load_a(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, (const uint16_t*) (blob + a.suh[m]), A[m]);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
@@ -2291,19 +2096,11 @@ __dpct_inline__ void gate_up_kernel(const GArgs a) {
             }
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     store_acc(acc[0], T[0]);
     store_acc(acc[1], T[1]);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const uint16_t* svg = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[0]) + g * 128;
     const uint16_t* svu = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[1]) + g * 128;
@@ -2352,10 +2149,7 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<BlockSmem<K2>>(
               warp = item_ct1.get_local_id(2) >> 5;
     const int start = a.bounds[e], end = a.bounds[e + 1];
     const int row = start - a.row0 + (int)item_ct1.get_group(2) * kTok;
-    /*
-    DPCT1064: Migrated min call is used in a macro/template definition and
-    may not be valid for all macro/template uses. Adjust the code.
-    */
+    /* DPCT1064: Migrated min call is used in a macro/template definition and may not be valid for all macro/template uses. Adjust the code. */
     const int nc =
         sycl::min(kTok, (int)(end - start - (int)item_ct1.get_group(2) * kTok));
     if (nc <= 0) return;
@@ -2368,11 +2162,7 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<BlockSmem<K2>>(
         if (warp < nc)
             block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.lay.svh[0]) + g * kCols,
                       gate + warp * kCols);
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         block_gemv<K2, cb>((const uint32_t*) (blob + a.lay.trellis[1]), a.n_ff / 16,
                           g * 8, 0, a.n_embd, in, (const uint16_t*) (blob + a.lay.suh[1]), nc, sm);
@@ -2584,10 +2374,7 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<MixSmem>(
               warp = item_ct1.get_local_id(2) >> 5;
     const int start = a.bounds[e], end = a.bounds[e + 1];
     const int row = start - a.row0 + (int)item_ct1.get_group(2) * kTok;
-    /*
-    DPCT1064: Migrated min call is used in a macro/template definition and
-    may not be valid for all macro/template uses. Adjust the code.
-    */
+    /* DPCT1064: Migrated min call is used in a macro/template definition and may not be valid for all macro/template uses. Adjust the code. */
     const int nc =
         sycl::min(kTok, (int)(end - start - (int)item_ct1.get_group(2) * kTok));
     if (nc <= 0) return;
@@ -2603,11 +2390,7 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<MixSmem>(
         if (warp < nc)
             block_out(mix_out(kg, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][0]) + g * kCols,
                       gate + warp * kCols);
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         mix_gemv<cb>(ku, (const uint32_t*) (blob + mx.tr[c][1]), a.n_ff / 16, g * 8, 0, a.n_embd, in,
                      (const uint16_t*) (blob + mx.suh[c][1]), nc, sm);
@@ -3006,12 +2789,7 @@ inline void block_gemm_w(const uint32_t *__restrict__ tr, int ld, int tc0,
 // a block's rows [row, row + nc) of one expert (gemm(r, in): part r's NR-row product, its out): gate / up into h
 // through the clamped swiglu, or down into y - hip_set_kernel's arithmetic around the product
 template <int NR, bool gate_up, bool GateReg = false, class Gemm>
-/*
-DPCT1110: The total declared local variable size in device function
-set_rows_w exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function set_rows_w exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void set_rows_w(const SetArgs &a, Gemm &&gemm,
                                 const uint16_t *svh0, const uint16_t *svh1,
                                 const uint16_t *svh2, const float *x, int ldx,
@@ -3030,11 +2808,7 @@ __dpct_inline__ void set_rows_w(const SetArgs &a, Gemm &&gemm,
 #pragma unroll
         for (int j = 0; j < NR / kWarps; ++j)
             if (warp + kWarps * j < nc) block_out_r(o + (warp + kWarps * j) * kCols, svh0 + g * kCols, gr[j]);
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         o = gemm(1, in);
 #pragma unroll
@@ -3061,11 +2835,7 @@ __dpct_inline__ void set_rows_w(const SetArgs &a, Gemm &&gemm,
 #pragma unroll
         for (int rr = warp; rr < nc; rr += kWarps)
             block_out(o + rr * kCols, svh0 + g * kCols, gate + rr * kCols);
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         o = gemm(1, in);
         for (int rr = warp; rr < nc; rr += kWarps) {
@@ -3104,11 +2874,7 @@ __dpct_inline__ void wmma_set_body(const SetArgs &a, const float *x, int ldx,
     __shared__ __align__(16) Rdna4Smem<NR> sm;
 #else
     // (wmma: 256-bit aligned operands; the shaped kernels: out over xb)
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     typename std::conditional<Shaped, WmmaSmem11<K2, NR>,
@@ -3118,21 +2884,14 @@ auto &sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     // the shaped kernels' 32-row blocks: the gate in registers (-13 to -15 % kernel time from 128 rows a set); their
     // 16-row blocks keep it in LDS (in registers 1-8 rows a set lost up to 2 %)
     constexpr bool kGateReg = Shaped && NR >= 32;
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &gate = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         float[(Shaped && (kGateReg || !gate_up)) ? 1 : NR * kCols]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int e = item_ct1.get_group(0), g = item_ct1.get_group(1);
     const int start = a.bounds[e], end = a.bounds[e + 1];
     const int row = start - a.row0 + (int)item_ct1.get_group(2) * NR;
-    /*
-    DPCT1064: Migrated min call is used in a macro/template definition and
-    may not be valid for all macro/template uses. Adjust the code.
-    */
+    /* DPCT1064: Migrated min call is used in a macro/template definition and may not be valid for all macro/template uses. Adjust the code. */
     const int nc =
         sycl::min(NR, (int)(end - start - (int)item_ct1.get_group(2) * NR));
     if (nc <= 0) return;
@@ -3390,10 +3149,7 @@ template <int K2, int cb> struct RunMv {
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-        s->/*
-DPCT1050: The template argument of the dpct_kernel_name could not be
-deduced. You need to update this code.
-*/
+        s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
                 dpct_kernel_name<class mv_kernel_75aba6, dpct_kernel_scalar<K2>,
                                  dpct_kernel_scalar<cb>>>(
@@ -3780,18 +3536,11 @@ bool use_legacy() {
 // per device and bitrate
 template <int K2, int cb> struct OccMv {
     static void run(int &n) try {
-        /*
-        DPCT1111: Please verify the input arguments of
-        "dpct::experimental::calculate_max_active_wg_per_xecore" base on the
-        target function "mv_kernel<K2, cb>".
-        */
+        /* DPCT1111: Please verify the input arguments of "dpct::experimental::calculate_max_active_wg_per_xecore" base on the target function "mv_kernel<K2, cb>". */
         if (dpct::experimental::calculate_max_active_wg_per_xecore(
                 &n, kThreads, sizeof(BlockSmem<K2>) + sizeof(int)) !=
             0) {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             n = 2;
         }
     }
@@ -4284,6 +4033,8 @@ bool win_experts(const WinArgs &a, dpct::queue_ptr s) {
                !dispatch<RunWinDown>(a.lay.k2[2], a.lay.cb, w, groups, s)) {
         return false;
     }
+    const auto wait_ptr = a.wait_ptr;
+    const auto wait_val = a.wait_val;
     if (a.wait_ptr != nullptr) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -4291,7 +4042,7 @@ bool win_experts(const WinArgs &a, dpct::queue_ptr s) {
         s->parallel_for<dpct_kernel_name<class win_wait_kernel_f95d06>>(
             sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
-                win_wait_kernel(a.wait_ptr, a.wait_val);
+                win_wait_kernel(wait_ptr, wait_val);
             });
     }
     {
@@ -4434,10 +4185,7 @@ template <int K2, int cb> struct RunWmmaGateUp {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+                s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
                     parallel_for<dpct_kernel_name<
                         class wmma_set_kernel_372610, dpct_kernel_scalar<K2>,
                         dpct_kernel_scalar<cb>, dpct_kernel_scalar<true>,
@@ -4485,10 +4233,7 @@ template <int K2, int cb> struct RunWmmaDown {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+                s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
                     parallel_for<dpct_kernel_name<
                         class wmma_set_kernel_ff19d1, dpct_kernel_scalar<K2>,
                         dpct_kernel_scalar<cb>, dpct_kernel_scalar<false>,
@@ -4584,11 +4329,11 @@ void set_gate_up(const SetArgs &sa, const float *x, int ldx, const int *row_idx,
     if (!mma_now()) {   // (before sm_80: the portable kernels - on sm_7x the wmma ones)
         if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
         if (wmma_now() && sa.lay.k2[0] == sa.lay.k2[1] &&
-            dispatch<RunWmmaGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {
+            maya::gpuport::compiled_out<RunWmmaGateUp>()) {
             launch_check("set_gate_up (Volta tensor cores)");
             return;
         }
-        if (sa.lay.k2[0] != sa.lay.k2[1] || !dispatch<RunHipGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {
+        if (sa.lay.k2[0] != sa.lay.k2[1] || !maya::gpuport::compiled_out<RunHipGateUp>()) {
             std::fprintf(stderr, "exl3 set_gate_up: unsupported layout\n");
             g_launch_errors.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -4629,11 +4374,11 @@ void set_gate_up(const SetArgs &sa, const float *x, int ldx, const int *row_idx,
 #else
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (wmma_now() && sa.lay.k2[0] == sa.lay.k2[1] &&
-        dispatch<RunWmmaGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {
+        maya::gpuport::compiled_out<RunWmmaGateUp>()) {
         launch_check("HIP set_gate_up (matrix cores)");
         return;
     }
-    if (sa.lay.k2[0] != sa.lay.k2[1] || !dispatch<RunHipGateUp>(sa.lay.k2[0], sa.lay.cb, sa, x, ldx, row_idx, h16, ldh, s)) {
+    if (sa.lay.k2[0] != sa.lay.k2[1] || !maya::gpuport::compiled_out<RunHipGateUp>()) {
         std::fprintf(stderr, "exl3 HIP set_gate_up: unsupported layout\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -4694,11 +4439,11 @@ void set_down(const SetArgs &sa, const uint16_t *h16, int ldh, float *y,
 #if !defined(MAYA_USE_HIP)
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mma_now()) {   // (before sm_80: the portable kernels - on sm_7x the wmma ones)
-        if (wmma_now() && dispatch<RunWmmaDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {
+        if (wmma_now() && maya::gpuport::compiled_out<RunWmmaDown>()) {
             launch_check("set_down (Volta tensor cores)");
             return;
         }
-        if (!dispatch<RunHipDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s))
+        if (!maya::gpuport::compiled_out<RunHipDown>())
             g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         else
             launch_check("set_down (portable)");
@@ -4726,11 +4471,11 @@ void set_down(const SetArgs &sa, const uint16_t *h16, int ldh, float *y,
     launch_check("set_down");
 #else
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
-    if (wmma_now() && dispatch<RunWmmaDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {
+    if (wmma_now() && maya::gpuport::compiled_out<RunWmmaDown>()) {
         launch_check("HIP set_down (matrix cores)");
         return;
     }
-    if (!dispatch<RunHipDown>(sa.lay.k2[2], sa.lay.cb, sa, h16, ldh, y, ldy, s)) {
+    if (!maya::gpuport::compiled_out<RunHipDown>()) {
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }

@@ -13,6 +13,20 @@ namespace maya::gpuport {
 inline sycl::queue* q_of(const void* stream) {
     return stream ? (sycl::queue*) stream : &dpct::get_in_order_queue();
 }
+// cudaStreamDestroy of a stream maya holds as void* (glm_model's stream_hop_). The tool library's destroy_queue()
+// takes the pointer by reference, to clear it, so it cannot take q_of()'s result. A null stream is CUDA's default
+// stream, which is nobody's to destroy.
+inline void destroy_queue(const void* stream) {
+    if (stream) {
+        sycl::queue* q = q_of(stream);
+        dpct::get_current_device().destroy_queue(q);
+    }
+}
+// What cudaGetErrorString(e) said, for a status of this port: the success by its name, as CUDA's text had it, and an
+// error by where its message is (the runtime prints it). A status that maya prints on the success path says so.
+inline const char* error_name(int e) {
+    return e == 0 ? "no error" : "SYCL error (its message is on stderr above)";
+}
 }  // namespace maya::gpuport
 
 // ---- a program that finds no GPU -----------------------------------------------------------------------------
@@ -77,6 +91,84 @@ inline void big_fill_zero(sycl::queue& q, void* p, size_t bytes, size_t chunk = 
         }
         q.wait();
         off += n;
+    }
+}
+}  // namespace maya::gpuport
+
+// ---- CUDA calls the tool could not migrate (its DPCT1007), each answered the way this backend has them ----------
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+namespace maya::gpuport {
+// cudaDeviceGetPCIBusId: the card's PCI address ("0000:03:00.0"), which is what sysfs names a device by (maya reads
+// the NUMA node a GPU hangs off from /sys/bus/pci/devices/<address>/). `dev` is maya's GPU number, the tool library's
+// device id. 0 as CUDA's success was, 1 when there is no address or it does not fit.
+inline int pci_bus_id(char* buf, int len, int dev) {
+    try {
+        const std::string a = dpct::get_device(dev).get_info<sycl::ext::intel::info::device::pci_address>();
+        if (len <= 0 || (int) a.size() >= len) return 1;
+        std::memcpy(buf, a.c_str(), a.size() + 1);
+        return 0;
+    } catch (const std::exception&) {
+        return 1;
+    }
+}
+// cudaDevAttrCanUseHostPointerForRegisteredMem: whether memory a program mapped itself can be made device-accessible by
+// registering it, as cudaHostRegister does. Level Zero has no such registration: what the device may read is what the
+// runtime allocated (sycl::malloc_host), and an Arc Pro B60 on the xe driver page-faults on other host memory and
+// times the job out. The answer is no on every Intel device, and maya's NUMA-bound arenas give way to the runtime's
+// host memory.
+inline bool can_register_host_memory() {
+    return false;
+}
+// The expert arena (maya::core::PinnedArena, the RAM tier): host memory the device copies the experts from and may
+// read through the mapping the engine takes of it. maya maps it, places it on its NUMA nodes and registers it for the
+// device (cudaHostRegister); Level Zero has no registration, and memory the program mapped is pageable to the device:
+// the runtime stages copies from it (6.0 GB/s on an Arc Pro B60 over this machine's PCIe, against 6.9 from the
+// runtime's own memory), and a kernel handed it page-faults. So the arena is the runtime's host memory, one block
+// (40 GiB in 3.9 s, 2 MiB aligned, on that card). Where its pages lie is the driver's choice, not the program's.
+inline void* host_arena(size_t bytes, std::string& note) {
+    try {
+        void* p = sycl::malloc_host(bytes, dpct::get_in_order_queue());
+        note = p ? "the SYCL runtime's host memory: page-locked for the device; "
+                 : "the SYCL runtime refused the host memory for the arena; ";
+        return p;
+    } catch (const std::exception& e) {
+        note = std::string("the SYCL runtime refused the host memory for the arena (") + e.what() + "); ";
+        return nullptr;
+    }
+}
+inline void host_arena_release(void* p, size_t bytes) {
+    if (p) sycl::free(p, dpct::get_in_order_queue());
+}
+// Keeps the device busy with compute for about ns, for a measurement that must not find the card in an idle state.
+// maya times its PCIe link with the GPU awake, after a one-thread kernel spun 1.5 s on the GPU's clock (its
+// glm_link_wake: a consumer card at idle drops its link's speed, copies alone do not wake it, and a link timed at
+// idle reads 3-8x slower than it runs). There is no device clock to spin on here (dev_clock64 reads zeros), and a
+// kernel that spins that long is what makes the xe driver reset the GT, so the work is kernels of a few milliseconds
+// on `q`, each waited for before the next goes in. A caller that measures meanwhile calls this from a thread of its
+// own. It returns when what it submitted is done; a failure is said on stderr and ends the wake.
+inline void busy_for(sycl::queue& q, std::chrono::nanoseconds ns) {
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        float* sink = sycl::malloc_device<float>(1, q);
+        if (sink == nullptr) throw std::runtime_error("no device memory for the wake-up");
+        while (std::chrono::steady_clock::now() - t0 < ns) {
+            q.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(1u << 21), sycl::range<1>(256)),
+                                 [=](sycl::nd_item<1> it) {
+                    float x = (float) it.get_global_linear_id() * 1e-9f;
+                    for (int r = 0; r < 2048; ++r) x = fmaf(x, 0.999f, 1e-7f);   // the global one: SYCL declares it there
+                    if (x == 12345.678f) sink[0] = x;
+                 });
+            });
+            q.wait();
+        }
+        sycl::free(sink, q);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya: the GPU wake-up before a timing stopped: %s\n", e.what());
     }
 }
 }  // namespace maya::gpuport

@@ -2,6 +2,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "maya/sycl_queue.hpp"
 #include "maya/core/device.hpp"
 
 #include <cstdio>
@@ -12,21 +13,12 @@ namespace maya::core {
 namespace {
 
 void check(dpct::err0 e, const char *what) {
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
+        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+        /* DPCT1001: The statement could not be removed. */
         throw CudaError(
-            std::string(what) + ": " + "SYCL error (its message is on stderr above)", (int)e);
+            std::string(what) + ": " + maya::gpuport::error_name(e), (int)e);
     }
 }
 
@@ -111,51 +103,32 @@ DeviceInfo device_info(int ordinal) {
     }
     DeviceInfo d;
     d.ordinal = ordinal;
-    /*
-    DPCT1093: The "ordinal" device may be not the one intended for use.
-    Adjust the selected device if needed.
-    */
+    /* DPCT1093: The "ordinal" device may be not the one intended for use. Adjust the selected device if needed. */
     check(DPCT_CHECK_ERROR(dpct::select_device(ordinal)), "cudaSetDevice");
 
     dpct::device_info p{};
     check(DPCT_CHECK_ERROR(dpct::get_device(ordinal).get_device_info(p)),
           "cudaGetDeviceProperties");
     d.name = p.get_name();
-    /*
-    DPCT1005: The SYCL device version is different from CUDA Compute
-    Compatibility. You may need to rewrite this code.
-    */
+    /* DPCT1005: The SYCL device version is different from CUDA Compute Compatibility. You may need to rewrite this code. */
     d.cc_major = p.get_major_version();
-    /*
-    DPCT1005: The SYCL device version is different from CUDA Compute
-    Compatibility. You may need to rewrite this code.
-    */
+    /* DPCT1005: The SYCL device version is different from CUDA Compute Compatibility. You may need to rewrite this code. */
     d.cc_minor = p.get_minor_version();
     d.multi_processor_count = p.get_max_compute_units();
 
     size_t free_b = 0, total_b = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
+    /* DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for device information which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     check(DPCT_CHECK_ERROR(
               dpct::get_current_device().get_memory_info(free_b, total_b)),
           "cudaMemGetInfo");
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 
-    /*
-    DPCT1043: The version-related API is different in SYCL. An initial code
-    was generated, but you need to adjust it.
-    */
+    /* DPCT1043: The version-related API is different in SYCL. An initial code was generated, but you need to adjust it. */
     check(DPCT_CHECK_ERROR(d.driver_version = dpct::get_major_version(
                                dpct::get_current_device())),
           "cudaDriverGetVersion");
-    /*
-    DPCT1043: The version-related API is different in SYCL. An initial code
-    was generated, but you need to adjust it.
-    */
+    /* DPCT1043: The version-related API is different in SYCL. An initial code was generated, but you need to adjust it. */
     check(DPCT_CHECK_ERROR(d.runtime_version = dpct::get_major_version(
                                dpct::get_current_device())),
           "cudaRuntimeGetVersion");
@@ -186,10 +159,7 @@ DeviceInfo device_info(int ordinal) {
 DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     : capacity_(bytes), ordinal_(ordinal), poison_(poison) {
     if (bytes == 0) throw CudaError("DeviceArena of 0 bytes", -1);
-    /*
-    DPCT1093: The "ordinal" device may be not the one intended for use.
-    Adjust the selected device if needed.
-    */
+    /* DPCT1093: The "ordinal" device may be not the one intended for use. Adjust the selected device if needed. */
     check(DPCT_CHECK_ERROR(dpct::select_device(ordinal)), "cudaSetDevice");
     // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
     // happens once, here, before anything depends on it.
@@ -225,11 +195,7 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
                         });
                 });
             }
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
             check(0, "poison_kernel");
         }
         check(DPCT_CHECK_ERROR(

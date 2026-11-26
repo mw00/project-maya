@@ -233,12 +233,7 @@ void test_case(int T, int kpool, int idx_heads, int key_dim, int kv_lora, int n_
             (size_t) n_sel * T + (size_t) v_head * n_head * T);
     size_t off = 0;
     auto put = [&](const std::vector<float> &v) {
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         try {
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               a.d + off, v.data(), v.size() * sizeof(float)).wait()),
@@ -268,11 +263,7 @@ void test_case(int T, int kpool, int idx_heads, int key_dim, int kv_lora, int n_
 
     // ---- pool
     maya::kernels::glm_dsa_pool(d_ik, d_ig, d_ape, key_dim, kpool, n_pools, d_pooled, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "pool launch");
     std::vector<float> k_pooled((size_t) key_dim * n_pools);
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
@@ -291,11 +282,7 @@ void test_case(int T, int kpool, int idx_heads, int key_dim, int kv_lora, int n_
 
     // ---- score
     maya::kernels::glm_dsa_score(d_iq, d_pooled, d_weights, key_dim, idx_heads, T, n_pools, d_score, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "score launch");
     std::vector<float> k_score((size_t) n_pools * T);
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
@@ -317,22 +304,13 @@ void test_case(int T, int kpool, int idx_heads, int key_dim, int kv_lora, int n_
     check(DPCT_CHECK_ERROR(d_ident = sycl::malloc_device<int>(
                                T, dpct::get_in_order_queue())),
           "ident");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_ident, ident.data(), T * sizeof(int)).wait()),
           "ident H2D");
     maya::kernels::glm_dsa_select(d_score, n_pools, kpool, top_pools, SELECT_TAIL, T, n_sel, d_ident,
                                     d_cells, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "select launch");
     std::vector<int> k_cells((size_t) n_sel * T);
     check(DPCT_CHECK_ERROR(
@@ -355,11 +333,7 @@ void test_case(int T, int kpool, int idx_heads, int key_dim, int kv_lora, int n_
     sycl::free((void *) d_ident, dpct::get_in_order_queue());
     maya::kernels::glm_mla_attention(d_qabs, d_lat, d_cells, d_wvb, kv_lora, n_head, v_head, qk_nope, T, n_sel,
                                        d_out, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "attention launch");
     std::vector<float> k_out((size_t) v_head * n_head * T);
     check(DPCT_CHECK_ERROR(

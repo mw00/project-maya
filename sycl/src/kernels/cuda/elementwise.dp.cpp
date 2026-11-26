@@ -139,11 +139,7 @@ __dpct_inline__ void rms_norm_weighted_kernel(float *__restrict__ x,
     float acc = 0.0f;
 #pragma unroll
     for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
-    /*
-DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
-*/
+    /* DPCT1108: '__shfl_down_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc +=
         dpct::experimental::shift_sub_group_left(
@@ -154,11 +150,7 @@ runtimes. You may need to adjust the code.
     // same number but a needless 32-way divergence in the last bit.
     float inv = 0.0f;
     if (lane == 0) inv = sycl::rsqrt(acc / (float)cols + eps);
-    /*
-    DPCT1108: '__shfl_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     inv = dpct::experimental::select_from_sub_group(
         0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(), inv,
         0);
@@ -179,11 +171,7 @@ catch (sycl::exception const &exc) {
 }
 
 bool check_launch(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
 
     return true;
@@ -353,11 +341,7 @@ void silu_inplace(float* x, int64_t n, void* stream) {
 /// call was flushing the whole pipeline enough to make it appear.  A 10-22 us driver call per iteration is a
 /// very expensive substitute for one fence instruction.
 __dpct_inline__ void doorbell_ring_kernel(uint32_t *seq) {
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
     maya::gpuport::sys_store(seq, maya::gpuport::sys_load(seq) + 1u);
 #if defined(__HIPCC__)  // Strata #697: publish the signal itself out of AMD's GPU cache.
@@ -371,18 +355,10 @@ __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP < 700
     for (uint32_t spin = 0; spin < spin_max && maya::gpuport::sys_load(flag) != want; ++spin) {}
 #else
-    /*
-    DPCT1008: __nanosleep function is not defined in SYCL. This is a
-    hardware-specific feature. Consult with your hardware vendor to find a
-    replacement.
-    */
+    /* DPCT1008: __nanosleep function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
     while (*flag != want) __nanosleep(100);
 #endif
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
 }
 
@@ -403,11 +379,7 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
     check_launch("doorbell_wait");
 }
 
-/*
-DPCT1052: SYCL does not support the member access for a volatile qualified
-vector type. The volatile qualifier was removed. You may need to rewrite the
-code.
-*/
+/* DPCT1052: SYCL does not support the member access for a volatile qualified vector type. The volatile qualifier was removed. You may need to rewrite the code. */
 __dpct_inline__ void copy_from_mapped_kernel(sycl::float4 *__restrict__ dst,
                                              const sycl::float4 *src,
                                              int64_t n4) {
@@ -424,11 +396,7 @@ __dpct_inline__ void copy_from_mapped_kernel(sycl::float4 *__restrict__ dst,
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
-/*
-DPCT1052: SYCL does not support the member access for a volatile qualified
-vector type. The volatile qualifier was removed. You may need to rewrite the
-code.
-*/
+/* DPCT1052: SYCL does not support the member access for a volatile qualified vector type. The volatile qualifier was removed. You may need to rewrite the code. */
 __dpct_inline__ void copy_rows_from_mapped_kernel(
     sycl::float4 *__restrict__ dst, const sycl::float4 *src, int64_t row4,
     const int32_t *__restrict__ hit_rows, const int32_t *__restrict__ count) {
@@ -451,11 +419,7 @@ __dpct_inline__ void copy_rows_from_mapped_kernel(
              i += item_ct1.get_local_range(2))
             d[i] = sycl::float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
-        /*
-        DPCT1052: SYCL does not support the member access for a volatile
-        qualified vector type. The volatile qualifier was removed. You may need
-        to rewrite the code.
-        */
+        /* DPCT1052: SYCL does not support the member access for a volatile qualified vector type. The volatile qualifier was removed. You may need to rewrite the code. */
         const sycl::float4 *sr = src + (int64_t)row * row4;
 #pragma unroll
         for (int64_t i = item_ct1.get_local_id(2); i < row4;
@@ -533,24 +497,12 @@ __dpct_inline__ void doorbell_publish_kernel(const float *__restrict__ x,
         maya::gpuport::sys_store_mapped(ids_out + item_ct1.get_local_id(2), ids[item_ct1.get_local_id(2)]);
         maya::gpuport::sys_store_mapped(w_out + item_ct1.get_local_id(2), w[item_ct1.get_local_id(2)]);
     }
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) {
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::system);
         maya::gpuport::sys_store(seq, maya::gpuport::sys_load(seq) + 1u);
@@ -563,11 +515,7 @@ __dpct_inline__ void doorbell_publish_kernel(const float *__restrict__ x,
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};

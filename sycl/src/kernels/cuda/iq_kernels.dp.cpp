@@ -24,17 +24,9 @@ namespace maya::kernels {
 namespace {
 
 void check(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
@@ -436,12 +428,7 @@ __dpct_inline__ float vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
 // Q5_K: 256 values, 8 sub-blocks of 32 with 6-bit scales and mins; one call covers 2 x 4 values of two sub-blocks
 // (VDR 2).  CYBER-FROST-3.8's routed gate/up experts are Q5_K.  vecdotq.cuh's vec_dot_q5_K_q8_1 and its _impl_vmmq at
 // the pinned commit (the branch-free scale unpacking).
-/*
-DPCT1110: The total declared local variable size in device function
-vec_dot_q5_K_q8_1 exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function vec_dot_q5_K_q8_1 exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ float vec_dot_q5_K_q8_1(const void *__restrict__ vbq,
                                         const block_q8_1 *__restrict__ bq8_1,
                                         const int &kbx, const int &iqs) {
@@ -525,11 +512,7 @@ template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
 
 __dpct_inline__ float warp_sum(float v) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     for (int o = 16; o > 0; o >>= 1) v +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), v,
@@ -545,11 +528,7 @@ __dpct_inline__ float row_dot(const uint8_t *row, const block_q8_1 *x, int nb,
     float s = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        /*
-        DPCT1084: The function call "Fmt::dot" has multiple migration
-        results in different template instantiations that could not be unified.
-        You may need to adjust the code.
-        */
+        /* DPCT1084: The function call "Fmt::dot" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
         s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
     }
     return warp_sum(s);
@@ -571,11 +550,7 @@ __dpct_inline__ void row_dot_multi(const uint8_t *row, const block_q8_1 *x,
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const block_q8_1* base = x + (size_t) kbx * (F::qk / 32);
 #pragma unroll
-        /*
-        DPCT1084: The function call "Fmt::dot" has multiple migration
-        results in different template instantiations that could not be unified.
-        You may need to adjust the code.
-        */
+        /* DPCT1084: The function call "Fmt::dot" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
         for (int c = 0; c < NC; ++c) s[c] +=
             F::dot(row, base + (size_t)c * (size_t)xb, kbx, iqs);
     }
@@ -626,11 +601,7 @@ inline void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X,
                         const dpct::dim3 &grid, const dpct::dim3 &block,
                         dpct::queue_ptr s) {
     if (ncols >= 8)
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         
 
@@ -651,11 +622,7 @@ inline void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X,
                     });
         });
     } else if (ncols >= 4)
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         
 
@@ -676,11 +643,7 @@ inline void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X,
                     });
         });
     } else if (ncols >= 2)
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         
 
@@ -701,11 +664,7 @@ inline void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X,
                     });
         });
     } else
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed
-    the limit. To get the device limit, query
-    info::device::max_work_group_size. Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         
 
@@ -897,21 +856,13 @@ __dpct_inline__ void quantize_q8_1_kernel(const float *__restrict__ x,
     float amax = sycl::fabs(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         amax = sycl::fmax(
             amax,
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 amax, o));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         sum += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             sum, o);
@@ -2405,13 +2356,7 @@ constexpr size_t gemm_iq_f16_grouped_smem(int wk, int xk = WG_XK) {
 // Optional ids gather input rows.  With a weight table (wsrc 1 = gate/up, 2 = down) expert e's matrix is the
 // table's device pointer; otherwise experts are contiguous with expert_bytes stride.
 template <int WK, int DEC, int TY = 0, int XK = WG_XK, int MT = WG_MT>
-/*
-DPCT1110: The total declared local variable size in device function
-gemm_iq_f16_grouped_kernel exceeds 128 bytes and may cause high register
-pressure. Consult with your hardware vendor to find the total register size
-available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function gemm_iq_f16_grouped_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void gemm_iq_f16_grouped_kernel(
     int ty, const uint8_t *__restrict__ W, size_t expert_bytes,
     size_t row_bytes, int K, const sycl::half *__restrict__ X, int ldx,
@@ -2462,25 +2407,14 @@ __dpct_inline__ void gemm_iq_f16_grouped_kernel(
             for (int i = tid; i < 256; i += WG_THREADS)
                 grid32[i] = iq3xxs_grid[i];
         } else if (tid < 16) grid8[tid] = kvalues_iq4nl[tid];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     } else if constexpr (DEC == 2) {
         if (tid < 16) grid8[tid] = kvalues_iq4nl[tid];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
-    /*
-    DPCT1135: Please check if joint_matrix implementations support the
-    combination of data type and matrix shape type in the target hardware.
-    */
+    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
     dpct::experimental::matrix::joint_matrix<
         dpct::experimental::matrix::accumulator, 16, 16, 16, float>
         acc[MT][2][2];
@@ -2606,16 +2540,8 @@ __dpct_inline__ void gemm_iq_f16_grouped_kernel(
             if (t >= nmt) break;
 #pragma unroll 1
             for (int xh = 0; xh < WK / XK; ++xh, ++it) {
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
+                /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+                /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
                 item_ct1.barrier(); // the previous X tile is consumed (and W is
                                     // written)
 #pragma unroll
@@ -2623,34 +2549,18 @@ __dpct_inline__ void gemm_iq_f16_grouped_kernel(
                     const int i = tid + q * WG_THREADS, r = i / (XK / 8), c = (i % (XK / 8)) * 8;
                     *reinterpret_cast<sycl::uint4 *>(sx + r * LDX + c) = xr[q];
                 }
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
+                /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+                /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
                 item_ct1.barrier();
                 if (it + 1 < total) load_x(it + 1);
 #pragma unroll
                 for (int kk = 0; kk < XK; kk += 16) {
-                    /*
-                    DPCT1135: Please check if joint_matrix implementations
-                    support the combination of data type and matrix shape type
-                    in the target hardware.
-                    */
+                    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                     dpct::experimental::matrix::joint_matrix<
                         dpct::experimental::matrix::a, 16, 16, 16, sycl::half,
                         dpct::experimental::matrix::row_major>
                         a[2];
-                    /*
-                    DPCT1135: Please check if joint_matrix implementations
-                    support the combination of data type and matrix shape type
-                    in the target hardware.
-                    */
+                    /* DPCT1135: Please check if joint_matrix implementations support the combination of data type and matrix shape type in the target hardware. */
                     dpct::experimental::matrix::joint_matrix<
                         dpct::experimental::matrix::b, 16, 16, 16, sycl::half,
                         dpct::experimental::matrix::col_major>
@@ -2693,15 +2603,8 @@ __dpct_inline__ void gemm_iq_f16_grouped_kernel(
                 }
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier(); // W is consumed before the next chunk
     }
     float* so = reinterpret_cast<float*>(wg_smem);               // [BM][BN + 4] per m-tile
@@ -2723,15 +2626,8 @@ __dpct_inline__ void gemm_iq_f16_grouped_kernel(
                         so + (wm * 32 + fa * 16) * LDO + wn * 32 + fb * 16),
                     LDO,
                     sycl::ext::oneapi::experimental::matrix::layout::row_major);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         for (int i = tid; i < rows * (WG_BN / 4); i += WG_THREADS) {
             const int r = i / (WG_BN / 4), c = (i % (WG_BN / 4)) * 4;
@@ -2739,15 +2635,8 @@ __dpct_inline__ void gemm_iq_f16_grouped_kernel(
                 Y + (size_t)(c0 + t * WG_BM + r) * ldy + n0 + c) =
                 *reinterpret_cast<const sycl::float4 *>(so + r * LDO + c);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 #endif
@@ -2769,66 +2658,29 @@ unsigned gemm_iq_f16_grouped_caps(int dev) try {
         if (DPCT_CHECK_ERROR(
                 major = dpct::get_device(dev).get_major_version()) == 0 &&
             major >= 7) {
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool gu = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool g18 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool g21 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool g22 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool g23 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool d1 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool d2 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool d21 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool d2s = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool d18 = 0 == 0;
-            /*
-            DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-            because SYCL currently does not support corresponding setting.
-            */
+            /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
             const bool d22 = 0 == 0;
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
             if (!gu || !g18 || !g21 || !g22 || !g23 || !d1 || !d2 || !d21 ||
                 !d2s || !d18 || !d22)(void) 0;
             caps |= ((gu && g18 && g21 && g22 && g23) ? 2u : 0u) | (d1 ? 4u : 0u) | (d2 ? 8u : 0u) |
@@ -3050,10 +2902,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(gemm_iq_f16_grouped_smem(256)), cgh);
 
-            /*
-            DPCT1050: The template argument of the dpct_kernel_name could
-            not be deduced. You need to update this code.
-            */
+            /* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             cgh.parallel_for<
                 dpct_kernel_name<class gemm_iq_f16_grouped_kernel_809ea5,
                                  dpct_kernel_scalar<256>, dpct_kernel_scalar<0>,
@@ -3099,10 +2948,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(gemm_iq_f16_grouped_smem(256)), cgh);
 
-            /*
-            DPCT1050: The template argument of the dpct_kernel_name could
-            not be deduced. You need to update this code.
-            */
+            /* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             cgh.parallel_for<
                 dpct_kernel_name<class gemm_iq_f16_grouped_kernel_e53fc3,
                                  dpct_kernel_scalar<256>, dpct_kernel_scalar<0>,
@@ -3148,10 +2994,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(gemm_iq_f16_grouped_smem(256)), cgh);
 
-            /*
-            DPCT1050: The template argument of the dpct_kernel_name could
-            not be deduced. You need to update this code.
-            */
+            /* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             cgh.parallel_for<
                 dpct_kernel_name<class gemm_iq_f16_grouped_kernel_48f04a,
                                  dpct_kernel_scalar<256>, dpct_kernel_scalar<0>,
@@ -3197,10 +3040,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(gemm_iq_f16_grouped_smem(256)), cgh);
 
-            /*
-            DPCT1050: The template argument of the dpct_kernel_name could
-            not be deduced. You need to update this code.
-            */
+            /* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             cgh.parallel_for<
                 dpct_kernel_name<class gemm_iq_f16_grouped_kernel_32324c,
                                  dpct_kernel_scalar<256>, dpct_kernel_scalar<0>,
@@ -3246,10 +3086,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(gemm_iq_f16_grouped_smem(256)), cgh);
 
-            /*
-            DPCT1050: The template argument of the dpct_kernel_name could
-            not be deduced. You need to update this code.
-            */
+            /* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             cgh.parallel_for<
                 dpct_kernel_name<class gemm_iq_f16_grouped_kernel_3b4c60,
                                  dpct_kernel_scalar<256>, dpct_kernel_scalar<0>>>(
@@ -3385,10 +3222,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(gemm_iq_f16_grouped_smem(128)), cgh);
 
-            /*
-            DPCT1050: The template argument of the dpct_kernel_name could
-            not be deduced. You need to update this code.
-            */
+            /* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             cgh.parallel_for<
                 dpct_kernel_name<class gemm_iq_f16_grouped_kernel_7f25cb,
                                  dpct_kernel_scalar<128>, dpct_kernel_scalar<2>>>(
@@ -3404,11 +3238,7 @@ bool gemm_iq_f16_grouped(int ty, const void *W, size_t expert_bytes, int n_out,
                 });
         });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     return 0 == 0;
 }
 catch (sycl::exception const &exc) {

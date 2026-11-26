@@ -118,12 +118,7 @@ void test_case(int n_tokens, int n_expert, int k, float w_scale, bool norm_w, bo
     check(DPCT_CHECK_ERROR(d_logits = sycl::malloc_device<float>(
                                logits.size(), dpct::get_in_order_queue())),
           "logits");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_logits, logits.data(), logits.size() * sizeof(float)).wait()),
           "logits H2D");
@@ -131,12 +126,7 @@ void test_case(int n_tokens, int n_expert, int k, float w_scale, bool norm_w, bo
         check(DPCT_CHECK_ERROR(d_bias = sycl::malloc_device<float>(
                                    bias.size(), dpct::get_in_order_queue())),
               "bias");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   d_bias, bias.data(), bias.size() * sizeof(float)).wait()),
               "bias H2D");
@@ -151,11 +141,7 @@ void test_case(int n_tokens, int n_expert, int k, float w_scale, bool norm_w, bo
 
     maya::kernels::router_sigmoid(d_logits, with_bias ? d_bias : nullptr, n_tokens, n_expert, k, w_scale,
                                     norm_w, d_ids, d_weights, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "router_sigmoid launch");
     std::vector<int> ids;
     std::vector<float> weights;

@@ -201,18 +201,10 @@ bool WeightTable::load(const std::string &pack_dir, void *arena_base,
     // one of the 90 widened tensors - a heap corruption that would have been blamed on whatever ran next.
     void* stage_in = nullptr;
     void* stage_out = nullptr;
-    /*
-    DPCT1048: The original value cudaHostAllocDefault is not meaningful in the
-    migrated code and was removed or replaced with 0. You may need to check the
-    migrated code.
-    */
+    /* DPCT1048: The original value cudaHostAllocDefault is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
     if (DPCT_CHECK_ERROR(stage_in = (void *)sycl::malloc_host(
                              CHUNK, dpct::get_in_order_queue())) != 0 ||
-        /*
-        DPCT1048: The original value cudaHostAllocDefault is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
+        /* DPCT1048: The original value cudaHostAllocDefault is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
         DPCT_CHECK_ERROR(stage_out = (void *)sycl::malloc_host(
                              CHUNK * 2, dpct::get_in_order_queue())) != 0) {
         err = "cudaHostAlloc for the staging buffers failed";
@@ -430,12 +422,7 @@ bool WeightTable::load(const std::string &pack_dir, void *arena_base,
                 }
 
                 const double u0 = now_ms();
-                /*
-                DPCT1114: cudaMemcpy is migrated to asynchronization
-                memcpy, assuming in the original code the source host memory is
-                pageable memory. If the memory is not pageable, call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
+                /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
                 if (DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
                         dst_base + r.dst_off + out_at, host_src, out_bytes).wait()) !=
                     0) {

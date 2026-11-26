@@ -64,12 +64,7 @@ int main() try {
 
     uint8_t* dw = nullptr;
     float* dq = nullptr;
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
     if (DPCT_CHECK_ERROR(dw = (uint8_t *)sycl::malloc_device(
                              raw.size(), dpct::get_in_order_queue())) ||
         DPCT_CHECK_ERROR(
@@ -101,12 +96,7 @@ int main() try {
                                      dpct::get_in_order_queue());
     dy = (float *)sycl::malloc_device((size_t)2 * kRows * 4,
                                       dpct::get_in_order_queue());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
     (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dx, x.data(), x.size() * 4).wait();
     maya::kernels::quantize_q8_1_rows(dx, 2, kCols, xq, s);
     maya::kernels::native_mmvq(19, dw, xq, dy, kCols, kRows, 2, s);

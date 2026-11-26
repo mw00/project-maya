@@ -10,6 +10,7 @@
 #include <dpct/dpct.hpp>
 #include "maya/sycl_math.hpp"
 #include "maya/sycl_doorbell.hpp"
+#include "maya/sycl_queue.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/exl3.hpp"
@@ -68,11 +69,7 @@ namespace {
 // ---------------------------------------------------------------- small helpers
 __dpct_inline__ float warp_sum_shfl(float v) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     for (int o = 16; o > 0; o >>= 1) v +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), v,
@@ -81,11 +78,7 @@ __dpct_inline__ float warp_sum_shfl(float v) {
 }
 __dpct_inline__ float warp_max_shfl(float v) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     for (int o = 16; o > 0; o >>= 1) v = sycl::fmax(
         v, dpct::experimental::permute_sub_group_by_xor(
                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
@@ -172,18 +165,10 @@ __dpct_inline__ float block_sum(float v, float *sh) {
               w = item_ct1.get_local_id(2) >> 5,
               nw = item_ct1.get_local_range(2) >> 5;
     v = warp_sum(v);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (lane == 0) sh[w] = v;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float t = 0.0f;
 #pragma unroll
@@ -196,18 +181,10 @@ __dpct_inline__ float block_max(float v, float *sh) {
               w = item_ct1.get_local_id(2) >> 5,
               nw = item_ct1.get_local_range(2) >> 5;
     v = warp_max(v);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (lane == 0) sh[w] = v;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float t = -INFINITY;
 #pragma unroll
@@ -271,12 +248,7 @@ __dpct_inline__ sycl::int2 get_int_from_table_16(const int &q4,
 }
 
 // --- K quants (bq8_1 = the q8_1 blocks of this weight block's 256 values)
-/*
-DPCT1110: The total declared local variable size in device function dot_q4_K
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dot_q4_K exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ float dot_q4_K(const void *vbq, const block_q8_1 *bq8_1,
                                const int &kbx, const int &iqs) {
     const block_q4_K* bq4 = (const block_q4_K*) vbq + kbx;
@@ -321,12 +293,7 @@ __dpct_inline__ float dot_q4_K(const void *vbq, const block_q8_1 *bq8_1,
     return dm4f.x() * sumf_d - dm4f.y() * sumf_m;
 }
 
-/*
-DPCT1110: The total declared local variable size in device function dot_q5_K
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dot_q5_K exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ float dot_q5_K(const void *vbq, const block_q8_1 *bq8_1,
                                const int &kbx, const int &iqs) {
     const block_q5_K* bq5 = (const block_q5_K*) vbq + kbx;
@@ -787,11 +754,7 @@ __dpct_inline__ float row_dot(const uint8_t *row, const block_q8_1 *x, int n_in,
     float s = 0.0f;
     for (int k = lane; k < nb * Fm::ipb; k += 32) {
         const int kbx = k / Fm::ipb, iqs = Fm::step * (k % Fm::ipb);
-        /*
-        DPCT1084: The function call "F::dot" has multiple migration results
-        in different template instantiations that could not be unified. You may
-        need to adjust the code.
-        */
+        /* DPCT1084: The function call "F::dot" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
         s += Fm::dot(row, x + kbx * (Fm::qk / 32), kbx, iqs);
     }
     return warp_sum(s);
@@ -1602,12 +1565,7 @@ __dpct_inline__ float dwk<11>(const uint8_t *row, int kbx, int iqs,
 }
 // (SG: sm_60's sign table st - sm60_sign_on<T> types only)
 template <int T, int NR, bool SG = false>
-/*
-DPCT1110: The total declared local variable size in device function rows_dot
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function rows_dot exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void rows_dot(const uint8_t *const *rows, const block_q8_1 *x,
                               int n_in, int lane, const uint32_t *tab, float *s,
                               const uint32_t *st = nullptr) {
@@ -1862,11 +1820,7 @@ __dpct_inline__ void row_dot_nt(const uint8_t *row, const block_q8_1 *x,
     for (int k = lane; k < nb * Fm::ipb; k += 32) {
         const int kbx = k / Fm::ipb, iqs = Fm::step * (k % Fm::ipb);
 #pragma unroll
-        /*
-        DPCT1084: The function call "F::dot" has multiple migration results
-        in different template instantiations that could not be unified. You may
-        need to adjust the code.
-        */
+        /* DPCT1084: The function call "F::dot" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
         for (int t = 0; t < NT; ++t) acc[t] +=
             Fm::dot(row, x + (size_t)t * xs + kbx * (Fm::qk / 32), kbx, iqs);
     }
@@ -1988,12 +1942,7 @@ __dpct_inline__ void mv_kernel_t_nt(const MAYA_GRID_CONSTANT MvBatch b) {
 // column's bit for bit (the order differs) - the same value to float rounding.
 constexpr int MMA_W = 8;   // warps a block
 
-/*
-DPCT1110: The total declared local variable size in device function
-mvc_mma_q8_0 exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mvc_mma_q8_0 exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mvc_mma_q8_0(const MAYA_GRID_CONSTANT MvBatch b) {
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 800 &&      \
     !defined(MAYA_USE_HIP)
@@ -2099,11 +2048,7 @@ __dpct_inline__ void mvc_mma_q8_0(const MAYA_GRID_CONSTANT MvBatch b) {
         red[warp][g + 8][8 * t + 2 * tig] = acc[t][2];
         red[warp][g + 8][8 * t + 2 * tig + 1] = acc[t][3];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int i = item_ct1.get_local_id(2); i < 16 * kMaxMvCols;
          i += item_ct1.get_local_range(2)) {
@@ -2123,12 +2068,7 @@ __dpct_inline__ void mvc_mma_q8_0(const MAYA_GRID_CONSTANT MvBatch b) {
 // m16n8k32, then its scale and min in float (the min against the block's int8 sum, as the dp4a kernel).  A lane's eight k slots are eight
 // consecutive values - one 8-byte load of the packed pair of sub-blocks, the activations in the same order.  The
 // dp4a kernel re-reads every column's activations for each pair of rows (8 columns: ~half the memory's speed)
-/*
-DPCT1110: The total declared local variable size in device function
-mvc_mma_q4_K exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mvc_mma_q4_K exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mvc_mma_q4_K(const MAYA_GRID_CONSTANT MvBatch b) {
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 800 &&      \
     !defined(MAYA_USE_HIP)
@@ -2234,29 +2174,15 @@ __dpct_inline__ void mvc_mma_q4_K(const MAYA_GRID_CONSTANT MvBatch b) {
                 // over the group's four lanes, then each lane takes its two columns' from their groups
                 int sq =
                     dpct::dp4a(b1, 0x01010101, dpct::dp4a(b0, 0x01010101, 0));
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 sq += dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), sq, 1);
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 sq += dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), sq, 2);
-                /*
-                DPCT1108: '__shfl_sync' was migrated with the experimental
-                feature masked sub_group function which may not be supported by
-                all compilers or runtimes. You may need to adjust the code.
-                */
+                /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 const float
                     s0 = (float)dpct::experimental::select_from_sub_group(
                         0xffffffffu,
@@ -2282,11 +2208,7 @@ __dpct_inline__ void mvc_mma_q4_K(const MAYA_GRID_CONSTANT MvBatch b) {
         red[warp][g + 8][8 * t + 2 * tig] = acc[t][2];
         red[warp][g + 8][8 * t + 2 * tig + 1] = acc[t][3];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int i = item_ct1.get_local_id(2); i < 16 * kMaxMvCols;
          i += item_ct1.get_local_range(2)) {
@@ -2311,12 +2233,7 @@ constexpr int MVC_R = 4;   // rows a warp - 2 for Q8_0 / Q4_K from 8 columns (fo
 constexpr int mvc_rows(int type, int nc) { return nc >= 8 && type != 14 ? 2 : MVC_R; }
 
 template <int T, int NC, int R = mvc_rows(T, NC)>
-/*
-DPCT1110: The total declared local variable size in device function
-mvc_kernel_t exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mvc_kernel_t exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mvc_kernel_t(const MAYA_GRID_CONSTANT MvBatch b) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (b.skip != nullptr && *b.skip) return;
@@ -2439,10 +2356,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+        s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
                 dpct_kernel_name<class mvc_kernel_t_f653b0,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<2>>>(
@@ -2458,10 +2372,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+        s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
                 dpct_kernel_name<class mvc_kernel_t_113f36,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<4>>>(
@@ -2477,10 +2388,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+        s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
                 dpct_kernel_name<class mvc_kernel_t_af94cb,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<8>>>(
@@ -2496,10 +2404,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+        s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
                 dpct_kernel_name<class mvc_kernel_t_1f277e,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<16>>>(
@@ -2580,31 +2485,15 @@ __dpct_inline__ void q6_words(const uint8_t *s, int lane, uint32_t &w0,
 __dpct_inline__ void q6_fields(DecW<14> &D, uint32_t w0, uint32_t w1, int sh,
                                int lane) {
     const int f = 8 * sh;
-    /*
-    DPCT1108: '__shfl_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     const uint32_t nx = dpct::experimental::select_from_sub_group(
         0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
         lane == 0 ? w1 : w0, (lane + 1) & 31);
-    /*
-    DPCT1017: The dpct::funnelshift_r call is used instead of the
-    __funnelshift_r call. These two calls do not provide exactly the same
-    functionality. Check the potential precision and/or performance issues for
-    the generated code.
-    */
+    /* DPCT1017: The dpct::funnelshift_r call is used instead of the __funnelshift_r call. These two calls do not provide exactly the same functionality. Check the potential precision and/or performance issues for the generated code. */
     const int vl = (int)dpct::funnelshift_r(w0, nx, f); // ql int lane
     const int qi = 8 * (lane / 16) + lane % 8;          // qh int qi
-    /*
-    DPCT1108: '__shfl_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    /*
-    DPCT1121: Make sure that the "w1" which is used in the SYCL group
-    function/algorithm is initialized.
-    */
+    /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
+    /* DPCT1121: Make sure that the "w1" which is used in the SYCL group function/algorithm is initialized. */
     const uint32_t h0 = dpct::experimental::select_from_sub_group(
                        0xffffffffu,
                        sycl::ext::oneapi::this_work_item::get_sub_group(), w1,
@@ -2613,24 +2502,12 @@ __dpct_inline__ void q6_fields(DecW<14> &D, uint32_t w0, uint32_t w1, int sh,
                        0xffffffffu,
                        sycl::ext::oneapi::this_work_item::get_sub_group(), w1,
                        qi + 1);
-    /*
-    DPCT1017: The dpct::funnelshift_r call is used instead of the
-    __funnelshift_r call. These two calls do not provide exactly the same
-    functionality. Check the potential precision and/or performance issues for
-    the generated code.
-    */
+    /* DPCT1017: The dpct::funnelshift_r call is used instead of the __funnelshift_r call. These two calls do not provide exactly the same functionality. Check the potential precision and/or performance issues for the generated code. */
     const int vh =
         (int)dpct::funnelshift_r(h0, h1, f) >> (2 * ((lane % 16) / 8));
     const int sb = 8 * (lane / 16) + (lane % 16) / 4 + sh;   // scales[so] and [so + 4] (bytes 192 +)
-    /*
-    DPCT1108: '__shfl_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    /*
-    DPCT1121: Make sure that the "w1" which is used in the SYCL group
-    function/algorithm is initialized.
-    */
+    /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
+    /* DPCT1121: Make sure that the "w1" which is used in the SYCL group function/algorithm is initialized. */
     const uint32_t s0 = dpct::experimental::select_from_sub_group(
                        0xffffffffu,
                        sycl::ext::oneapi::this_work_item::get_sub_group(), w1,
@@ -2641,15 +2518,8 @@ __dpct_inline__ void q6_fields(DecW<14> &D, uint32_t w0, uint32_t w1, int sh,
                        17 + (sb >> 2));
     D.sc[0] = (int) (int8_t) (s0 >> (8 * (sb & 3)));
     D.sc[1] = (int) (int8_t) (s1 >> (8 * (sb & 3)));
-    /*
-    DPCT1108: '__shfl_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    /*
-    DPCT1121: Make sure that the "w1" which is used in the SYCL group
-    function/algorithm is initialized.
-    */
+    /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
+    /* DPCT1121: Make sure that the "w1" which is used in the SYCL group function/algorithm is initialized. */
     const uint32_t dw = dpct::experimental::select_from_sub_group(
         0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), w1,
         20); // d (bytes 208-209)
@@ -2670,12 +2540,7 @@ __dpct_inline__ void q6_fields(DecW<14> &D, uint32_t w0, uint32_t w1, int sh,
 }
 // R rows a warp (MV_ROWS warps a block); dynamic shared memory: the largest job's n_in / 32 q8_1 blocks
 template <int R>
-/*
-DPCT1110: The total declared local variable size in device function
-mv_q6_p100_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mv_q6_p100_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mv_q6_p100_kernel(const MAYA_GRID_CONSTANT MvBatch b,
                                        uint8_t *dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -2692,11 +2557,7 @@ __dpct_inline__ void mv_q6_p100_kernel(const MAYA_GRID_CONSTANT MvBatch b,
         for (int i = item_ct1.get_local_id(2); i < nw;
              i += item_ct1.get_local_range(2))
             mvq6_xs[i] = ((const int *)J.xq)[i];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     const block_q8_1* xq = (const block_q8_1*) mvq6_xs;
@@ -2777,12 +2638,7 @@ int p100_mv_mode() {
 // ... BF16 weights against float activations (the routers, the indexer's projections): the same staging, in floats
 constexpr int MVC_FTILE = 512;   // floats of every column per tile
 
-/*
-DPCT1110: The total declared local variable size in device function
-mvc_kernel_bf16 exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mvc_kernel_bf16 exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mvc_kernel_bf16(const MAYA_GRID_CONSTANT MvBatch b,
                                      uint8_t *dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -2807,15 +2663,8 @@ __dpct_inline__ void mvc_kernel_bf16(const MAYA_GRID_CONSTANT MvBatch b,
     int k = lane;   // this lane's next group of 8 values (row_dot_bf16's order)
     for (int t0 = 0; t0 < J.n_in; t0 += MVC_FTILE) {
         const int tn = sycl::min(MVC_FTILE, J.n_in - t0);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         for (int i = item_ct1.get_local_id(2); i < ncol * (tn / 4);
              i += item_ct1.get_local_range(2)) {
@@ -2823,15 +2672,8 @@ __dpct_inline__ void mvc_kernel_bf16(const MAYA_GRID_CONSTANT MvBatch b,
             ((sycl::float4 *)(sx + c * MVC_FTILE))[r] =
                 ((const sycl::float4 *)(J.xf + c * J.xf_cstride + t0))[r];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (!live) continue;
         const int k_end = (t0 + tn) / 8;
@@ -3065,12 +2907,7 @@ constexpr int HC_CHUNK = 512;
 constexpr int HC_THREADS = 256;
 constexpr int HC_MIX = 24;      // (2 + hc) * hc for hc = 4
 
-/*
-DPCT1110: The total declared local variable size in device function
-hc_kernel exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function hc_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int hc = 4;
@@ -3107,11 +2944,7 @@ __dpct_inline__ void hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
         sR[i] = r;
         ss += r * r;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int m = warp; m < HC_MIX; m += HC_THREADS / 32) {
         const uint16_t* wr = a.w_fn + (size_t) m * hc_dim + (size_t) b * HC_CHUNK;
@@ -3124,26 +2957,14 @@ __dpct_inline__ void hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     ss = block_sum(ss, sred);
     if (tid < HC_MIX) a.part[(size_t) b * 25 + tid] = spart[tid];
     if (tid == 0) a.part[(size_t) b * 25 + 24] = ss;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (tid == 0) s_last =
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
             a.counter, 1u) == item_ct1.get_group_range(2) - 1;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (!s_last) return;
 
@@ -3160,21 +2981,13 @@ __dpct_inline__ void hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     if (tid == 0) *a.counter = 0;
     if (tid < 25) {
         float acc = 0.0f;
-        /*
-DPCT1098: The '*' expression is used instead of the __ldcg call. These two
-expressions do not provide the exact same functionality. Check the generated
-code for potential precision and/or performance issues.
-*/
+        /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
 #pragma unroll
         for (int bb = 0; bb < (int)item_ct1.get_group_range(2); ++bb) acc +=
             a.part[(size_t)bb * 25 + tid];
         smix[tid] = acc;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float inv = sycl::rsqrt(smix[24] / (float)hc_dim + a.norm_eps);
     if (warp == 0) {
@@ -3189,99 +3002,59 @@ code for potential precision and/or performance issues.
         const int l = lane & 15, d = l >> 2, s = l & 3;
         float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
         // softmax over dst (d) per column s: lanes sharing s differ in bits 2..3
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float mx = sycl::fmax(
             c, dpct::experimental::permute_sub_group_by_xor(
                    0xffffffffu,
                    sycl::ext::oneapi::this_work_item::get_sub_group(), c, 4));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         mx = sycl::fmax(
             mx, dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), mx, 8));
         const float ex = sycl::native::exp(c - mx);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float den =
             ex + dpct::experimental::permute_sub_group_by_xor(
                      0xffffffffu,
                      sycl::ext::oneapi::this_work_item::get_sub_group(), ex, 4);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         den += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             den, 8);
         c = ex / den + a.hc_eps;
         // dst-normalise: sum over s (bits 0..1); src-normalise: sum over d (bits 2..3)
         {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
             c = c / (a.hc_eps + sm);
         }
         for (int it = 1; it < a.iters; ++it) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         4);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 8);
             c = c / (a.hc_eps + sm);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm = c + dpct::experimental::permute_sub_group_by_xor(
                          0xffffffffu,
                          sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                          1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
@@ -3289,22 +3062,14 @@ code for potential precision and/or performance issues.
         }
         if (lane < 16) a.comb[d * hc + s] = c;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float* Rn = a.block_out != nullptr ? a.R_new : a.R_old;
     float ss2 = 0.0f;
     for (int e = tid; e < n_embd; e += HC_THREADS) {
         float acc = 0.0f;
 #pragma unroll
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldcg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
+        /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
         for (int s = 0; s < hc; ++s) acc += s_pre[s] * Rn[s * n_embd + e];
         s_mixed[e] = acc;
         ss2 += acc * acc;
@@ -3323,19 +3088,11 @@ code for potential precision and/or performance issues.
 // at launch) instead of one block doing the whole tail.  Same arithmetic as hc_kernel.
 constexpr int HC2_EB = 128;
 __dpct_inline__ void grid_barrier(unsigned long long *ctr, unsigned int nb) {
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) {
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::device);
         const unsigned long long v =
@@ -3344,28 +3101,15 @@ __dpct_inline__ void grid_barrier(unsigned long long *ctr, unsigned int nb) {
         const unsigned long long target = (v / nb + 1) * nb;
         while (maya::gpuport::dev_load((const unsigned long long *)ctr) < target) {
         }
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::device);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-hc2_kernel exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function hc2_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int hc = 4;
@@ -3411,11 +3155,7 @@ __dpct_inline__ void hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
         sR[d][j] = r;
         ss += r * r;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int m = warp; m < HC_MIX; m += HC_THREADS / 32) {
         const uint16_t* wr = a.w_fn + (size_t) m * hc_dim + e0;
@@ -3435,21 +3175,13 @@ __dpct_inline__ void hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     // ---- phase 2 (every block, redundantly): the gates and the Sinkhorn from the partial sums
     if (tid < 25) {
         float acc = 0.0f;
-        /*
-DPCT1098: The '*' expression is used instead of the __ldcg call. These two
-expressions do not provide the exact same functionality. Check the generated
-code for potential precision and/or performance issues.
-*/
+        /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
 #pragma unroll
         for (int bb = 0; bb < (int)nb; ++bb) acc +=
             a.part[(size_t)bb * 25 + tid];
         smix[tid] = acc;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float inv = sycl::rsqrt(smix[24] / (float)hc_dim + a.norm_eps);
     if (warp == 0) {
@@ -3463,98 +3195,58 @@ code for potential precision and/or performance issues.
         }
         const int l = lane & 15, d = l >> 2, s = l & 3;
         float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float mx = sycl::fmax(
             c, dpct::experimental::permute_sub_group_by_xor(
                    0xffffffffu,
                    sycl::ext::oneapi::this_work_item::get_sub_group(), c, 4));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         mx = sycl::fmax(
             mx, dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), mx, 8));
         const float ex = sycl::native::exp(c - mx);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float den =
             ex + dpct::experimental::permute_sub_group_by_xor(
                      0xffffffffu,
                      sycl::ext::oneapi::this_work_item::get_sub_group(), ex, 4);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         den += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             den, 8);
         c = ex / den + a.hc_eps;
         {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
             c = c / (a.hc_eps + sm);
         }
         for (int it = 1; it < a.iters; ++it) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         4);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 8);
             c = c / (a.hc_eps + sm);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm = c + dpct::experimental::permute_sub_group_by_xor(
                          0xffffffffu,
                          sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                          1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
@@ -3562,11 +3254,7 @@ code for potential precision and/or performance issues.
         }
         if (b == 0 && lane < 16) a.comb[d * hc + s] = c;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // ---- phase 3: mixed for this block's 128 values, the norm's sum of squares across the grid, x and q8_1
     float ss2 = 0.0f;
@@ -3582,11 +3270,7 @@ code for potential precision and/or performance issues.
     if (tid == 0) part2[b] = ss2;
     grid_barrier(ctr, nb);
     float tot = 0.0f;
-    /*
-DPCT1098: The '*' expression is used instead of the __ldcg call. These two
-expressions do not provide the exact same functionality. Check the generated
-code for potential precision and/or performance issues.
-*/
+    /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
 #pragma unroll
     for (int bb = 0; bb < (int)nb; ++bb) tot += part2[bb];
     const float inv2 = sycl::rsqrt(tot / (float)n_embd + a.norm_eps);
@@ -3603,12 +3287,7 @@ code for potential precision and/or performance issues.
 // warps (lane = block) instead of one thread walking 32 of them, and the second barrier's total likewise.
 // 32 blocks of 128 embedding values; n_embd == 4096 only.
 // (block b of nb; the kernel's body, one row's or - hc3_rows_kernel - each row's own blocks: grid y is the row)
-/*
-DPCT1110: The total declared local variable size in device function
-hc3_block exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function hc3_block exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
                                const int b) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -3617,43 +3296,23 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
     const int tid = item_ct1.get_local_id(2), lane = tid & 31, warp = tid >> 5;
     const int e0 = b * HC2_EB;
     unsigned long long* ctr = (unsigned long long*) a.counter;
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sR =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4][HC2_EB]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sred =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &smix =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[HC_MIX + 1]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_pre =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &s_mixed =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[HC2_EB]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -3684,11 +3343,7 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
         sR[d][j] = r;
         ss += r * r;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float* part = a.part;   // [m][block]: 25 rows of nb partials (the 25th: the sum of squares)
 #pragma unroll
@@ -3712,20 +3367,12 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
     grid_barrier(ctr, nb);
     // the 25 totals: warp w reduces rows w, w + 8, w + 16 (and warp 0 row 24), one partial per lane
     for (int m = warp; m < HC_MIX + 1; m += 8) {
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldcg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
+        /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
         const float v = lane < (int)nb ? part[(size_t)m * nb + lane] : 0.0f;
         const float t = warp_sum(v);
         if (lane == 0) smix[m] = t;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float inv = sycl::rsqrt(smix[24] / (float)(hc * n_embd) + a.norm_eps);
     if (warp == 0) {
@@ -3739,98 +3386,58 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
         }
         const int l = lane & 15, d = l >> 2, s = l & 3;
         float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float mx = sycl::fmax(
             c, dpct::experimental::permute_sub_group_by_xor(
                    0xffffffffu,
                    sycl::ext::oneapi::this_work_item::get_sub_group(), c, 4));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         mx = sycl::fmax(
             mx, dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), mx, 8));
         const float ex = sycl::native::exp(c - mx);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         float den =
             ex + dpct::experimental::permute_sub_group_by_xor(
                      0xffffffffu,
                      sycl::ext::oneapi::this_work_item::get_sub_group(), ex, 4);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         den += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             den, 8);
         c = ex / den + a.hc_eps;
         {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
             c = c / (a.hc_eps + sm);
         }
         for (int it = 1; it < a.iters; ++it) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             float sm =
                 c + dpct::experimental::permute_sub_group_by_xor(
                         0xffffffffu,
                         sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                         4);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 8);
             c = c / (a.hc_eps + sm);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm = c + dpct::experimental::permute_sub_group_by_xor(
                          0xffffffffu,
                          sycl::ext::oneapi::this_work_item::get_sub_group(), c,
                          1);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             sm += dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 sm, 2);
@@ -3838,11 +3445,7 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
         }
         if (b == 0 && lane < 16) a.comb[d * hc + s] = c;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float ss2 = 0.0f;
     if (tid < HC2_EB) {
@@ -3856,11 +3459,7 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
     float* part2 = a.part + (size_t) (HC_MIX + 1) * nb;
     if (tid == 0) part2[b] = ss2;
     grid_barrier(ctr, nb);
-    /*
-    DPCT1098: The '*' expression is used instead of the __ldcg call. These
-    two expressions do not provide the exact same functionality. Check the
-    generated code for potential precision and/or performance issues.
-    */
+    /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
     const float tot = warp_sum(lane < (int)nb ? part2[lane] : 0.0f);
     const float inv2 = sycl::rsqrt(tot / (float)n_embd + a.norm_eps);
     if (tid < HC2_EB) {
@@ -3949,19 +3548,11 @@ __dpct_inline__ void kda_prep_block(const KdaPrepArgs &a, int h, int role) {
     const int tid = item_ct1.get_local_id(2), lane = tid & 31, warp = tid >> 5;
     const int hd = a.head_dim;
     const int d_inner = a.n_head * hd;
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sred =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[128]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     if (role < 3) {
@@ -3992,11 +3583,7 @@ __dpct_inline__ void kda_prep_block(const KdaPrepArgs &a, int h, int role) {
     const float* in = is_g1 ? a.fa : a.ga;
     const uint16_t* W = is_g1 ? a.f_b : a.g_b;
     sv[tid] = in[tid];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int rbase = quarter * (hd / 4) + warp * (hd / 16);
     for (int r = rbase; r < rbase + hd / 16; ++r) {
@@ -4032,12 +3619,7 @@ kda_prep_layers_kernel(const MAYA_GRID_CONSTANT KdaPrepBatch b) {
 }
 
 // one block (head h) of kda_rec; out == nullptr: the state only (a commit's replay)
-/*
-DPCT1110: The total declared local variable size in device function
-kda_rec_block exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function kda_rec_block exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 kda_rec_block(const float *__restrict__ q, const float *__restrict__ k,
               const float *__restrict__ v, const float *__restrict__ g1,
@@ -4048,11 +3630,7 @@ kda_rec_block(const float *__restrict__ q, const float *__restrict__ k,
     constexpr int HD = 128;
     const int t = item_ct1.get_local_id(2), j = t & (HD - 1), half = t >> 7,
               lane = t & 31;
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sq = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[HD]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[HD]>(
@@ -4063,19 +3641,11 @@ kda_rec_block(const float *__restrict__ q, const float *__restrict__ k,
     auto &sdel =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[HD]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sacc =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][HD]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
-    used to allocate group-local memory at the none kernel functor scope of a
-    work-group data parallel kernel. You may need to adjust the code.
-    */
+    /* DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is used to allocate group-local memory at the none kernel functor scope of a work-group data parallel kernel. You may need to adjust the code. */
     auto &sred =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -4085,11 +3655,7 @@ kda_rec_block(const float *__restrict__ q, const float *__restrict__ k,
         sdec[t] = sycl::native::exp(g1[h * HD + t]);
     }
     const float b = 1.0f / (1.0f + sycl::native::exp(-beta_raw[h]));
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float* Sh = state + (size_t) h * HD * HD;
     float reg[64];
@@ -4102,18 +3668,10 @@ kda_rec_block(const float *__restrict__ q, const float *__restrict__ k,
         A += s * sk[i];
     }
     sacc[half][j] = A;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (half == 0) sdel[j] = b * (v[h * HD + j] - (sacc[0][j] + sacc[1][j]));
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float dl = sdel[j];
     float O = 0.0f;
@@ -4124,19 +3682,11 @@ kda_rec_block(const float *__restrict__ q, const float *__restrict__ k,
         Sh[i * HD + j] = s2;
         O += s2 * sq[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (out == nullptr) return;   // (uniform: the whole block)
     sacc[half][j] = O;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float o = (sacc[0][j] + sacc[1][j]) * sycl::rsqrt((float)HD);
     // out gate over the head (threads 0..127 own j; the upper half mirrors and does not write)
@@ -4200,11 +3750,7 @@ __dpct_inline__ void lat8_store_warp(float y, uint8_t *rec, int kv_lora, int c,
                                      int lane) {
     float amax = sycl::fabs(y);
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
     for (int o = 16; o > 0; o >>= 1) amax = sycl::fmax(
         amax, dpct::experimental::permute_sub_group_by_xor(
                   0xffffffffu,
@@ -4234,12 +3780,7 @@ __dpct_inline__ void lat_put(uint16_t *lat, int64_t row, float y, bool q8,
         lat[(size_t) kv_lora * row + c] = lat_h(y);
 }
 // ---------------------------------------------------------------- DSA
-/*
-DPCT1110: The total declared local variable size in device function
-dsa_prep_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dsa_prep_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dsa_prep_kernel(const MAYA_GRID_CONSTANT DsaPrepArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &sred = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
@@ -4293,17 +3834,9 @@ auto &sred = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
         a.ig_cache[(size_t) K * (a.p % a.ring) + tid] = a.ig_raw[tid];
     }
     if ((a.p + 1) % a.kpool != 0) return;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel,
                        sycl::memory_scope::work_group);
     const int pi = (a.p + 1) / a.kpool - 1;
@@ -4365,11 +3898,7 @@ dsa_score_block(const float *__restrict__ iq, const float *__restrict__ pooled,
 #pragma unroll
     for (int i = item_ct1.get_local_id(2); i < idx_heads;
          i += item_ct1.get_local_range(2)) s_iw[i] = iw[i];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int lane = item_ct1.get_local_id(2) & 31;
     const int p = item_ct1.get_group(2) * (item_ct1.get_local_range(2) >> 5) +
@@ -4396,12 +3925,7 @@ dsa_score_block(const float *__restrict__ iq, const float *__restrict__ pooled,
 // the butterfly across the VALU's lanes (L: warp_sum_lanes) or through the shuffles.
 constexpr int kDsaH = 32, kDsaK = 128;
 template <bool QR, bool L, int P>
-/*
-DPCT1110: The total declared local variable size in device function
-dsa_score2_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dsa_score2_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dsa_score2_kernel(const float *__restrict__ iq,
                                        const float *__restrict__ pooled,
                                        const float *__restrict__ iw,
@@ -4495,24 +4019,13 @@ __dpct_inline__ void dsa_select_block(const float *__restrict__ score,
 #pragma unroll
     for (int i = item_ct1.get_local_id(2); i < n_sel;
          i += item_ct1.get_local_range(2)) cells[i] = -1;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // the top pools in rank order (score descending, ties by the lower index), O(n_vis) - src/kernels/cuda/dsa_topk.cuh
-    /*
-    DPCT1118: SYCL group functions and algorithms must be encountered in
-    converged control flow. You may need to adjust the code.
-    */
+    /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
     if (n_vis > 0) maya::kernels::dsa::select_top_pools(
         score, n_vis, sycl::min(top_pools, n_vis), kpool, cells);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) {
         for (int m = 0; m < kpool - 1; ++m) {
@@ -4524,12 +4037,7 @@ __dpct_inline__ void dsa_select_block(const float *__restrict__ score,
 
 // One block per head: q_abs = wk_b_h . q_h (kv_lora rows of qk_nope), scores over the selected latents,
 // softmax, ctx, out = wv_b_h . ctx (v_head rows of kv_lora), q8_1 of out.
-/*
-DPCT1110: The total declared local variable size in device function
-mla_kernel exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 mla_kernel(const float *__restrict__ q, const uint16_t *__restrict__ wk_b,
            const uint16_t *__restrict__ wv_b, const uint16_t *__restrict__ lat,
@@ -4552,11 +4060,7 @@ mla_kernel(const float *__restrict__ q, const uint16_t *__restrict__ wk_b,
 #pragma unroll
     for (int i = tid; i < qk_nope; i += item_ct1.get_local_range(2))
         s_q[i] = q[(size_t)qk_nope * h + i];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const uint16_t* wk = wk_b + (size_t) qk_nope * kv_lora * h;
     for (int c = warp; c < kv_lora; c += nw) {
@@ -4567,11 +4071,7 @@ mla_kernel(const float *__restrict__ q, const uint16_t *__restrict__ wk_b,
         acc = warp_sum(acc);
         if (lane == 0) s_qa[c] = acc;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const float scale = sycl::rsqrt((float)qk_nope);
     for (int s = warp; s < n_sel; s += nw) {
@@ -4586,11 +4086,7 @@ mla_kernel(const float *__restrict__ q, const uint16_t *__restrict__ wk_b,
         }
         if (lane == 0) s_p[s] = dot;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float mx = -INFINITY;
 #pragma unroll
@@ -4614,11 +4110,7 @@ mla_kernel(const float *__restrict__ q, const uint16_t *__restrict__ wk_b,
         }
         s_ctx[c] = acc;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const uint16_t* wv = wv_b + (size_t) kv_lora * v_head * h;
     for (int vv = warp; vv < v_head; vv += nw) {
@@ -4629,11 +4121,7 @@ mla_kernel(const float *__restrict__ q, const uint16_t *__restrict__ wk_b,
         acc = warp_sum(acc);
         if (lane == 0) s_out[vv] = acc;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 #pragma unroll
     for (int vv = tid; vv < v_head;
@@ -4663,11 +4151,7 @@ auto &s_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
         const float s = row_dot_bf16(W + (size_t) row * K, x, K, lane);
         if (lane == 0) s_o[warp * 4 + j] = s;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (warp == 0) {
         const float v = s_o[lane];
@@ -4679,13 +4163,7 @@ auto &s_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
 // ... the same for ncol columns at once (a verify window's tokens): column c reads in + c * in_s and writes out + c *
 // out_s / q8 + c * q8_s blocks; each row's BF16 weights are loaded once for every column, and each (row, column) sum is
 // row_dot_bf16's arithmetic, bit for bit
-/*
-DPCT1110: The total declared local variable size in device function
-headwise_gemv_cols_kernel exceeds 128 bytes and may cause high register
-pressure. Consult with your hardware vendor to find the total register size
-available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function headwise_gemv_cols_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void headwise_gemv_cols_kernel(
     const uint16_t *__restrict__ W, const float *__restrict__ in, int64_t in_s,
     int R, int K, int ncol, float *__restrict__ out, int64_t out_s,
@@ -4731,11 +4209,7 @@ auto &s_o =
                 if (lane == 0) s_o[c][warp * 4 + j] = v;
             }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (warp == 0)
         for (int c = 0; c < ncol; ++c) {
@@ -4812,12 +4286,7 @@ __dpct_inline__ void mla_attn_kernel(const float *__restrict__ q_abs,
 // The latents stay FP16 in shared memory, as in the cache (34 KB at kv_lora 512; F32 rows were over Turing's 64 KB).
 constexpr int MLA_CHUNK = 32;
 constexpr int MLA_HPB = 16;
-/*
-DPCT1110: The total declared local variable size in device function
-mla_split_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_split_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_split_kernel(const float *__restrict__ q_abs,
                                       const uint16_t *__restrict__ lat,
                                       const int *__restrict__ cells, int n_sel,
@@ -4877,11 +4346,7 @@ __dpct_inline__ void mla_split_kernel(const float *__restrict__ q_abs,
             pm[(size_t) hh * (kv_lora + 2) + kv_lora + 1] = l;
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // exp-weighted context per head over this chunk
     for (int i = tid; i < nh * kv_lora; i += item_ct1.get_local_range(2)) {
@@ -4929,12 +4394,7 @@ __dpct_inline__ void mla_combine_kernel(const float *__restrict__ part,
 // staged 16 bytes a lane (V, FP16 latents) instead of a division and a 2-byte load an element; and the merge
 // (mla_combine2_kernel) takes each chunk's exp factor once a block instead of once a column, 128 columns a block.
 template <int HPB, bool L, bool V>
-/*
-DPCT1110: The total declared local variable size in device function
-mla_split2_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_split2_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void mla_split2_kernel(const float *__restrict__ q_abs,
                                        const uint16_t *__restrict__ lat,
                                        const int *__restrict__ cells, int n_sel,
@@ -5005,11 +4465,7 @@ __dpct_inline__ void mla_split2_kernel(const float *__restrict__ q_abs,
             pm[(size_t) hh * (kv_lora + 2) + kv_lora + 1] = l;
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int i = tid; i < nh * kv_lora; i += item_ct1.get_local_range(2)) {
         const int hh = i / kv_lora, c = i - hh * kv_lora;
@@ -5107,12 +4563,7 @@ struct MlaToks {
 };
 // a block: 16 heads of one token over its cells [blockIdx.x * cblk, + cblk), MLA_CHUNK at a time with a running max
 // and sum per head (the context rows rescaled when the max grows), so a block's partial covers cblk cells
-/*
-DPCT1110: The total declared local variable size in device function
-mla_split_mma_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function mla_split_mma_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 mla_split_mma_kernel(const float *__restrict__ q_abs, int64_t q_stride,
                      const uint16_t *__restrict__ lat,
@@ -5163,15 +4614,8 @@ mla_split_mma_kernel(const float *__restrict__ q_abs, int64_t q_stride,
     float ctx[8][2][4] = {};   // this warp's 128 context columns of the 16 heads
     for (int sc = c_begin; sc < c_end; sc += MLA_CHUNK) {
         if (tid < MLA_CHUNK) s_cell[tid] = sc + tid < c_end ? cells[sc + tid] : -1;
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (!q8) {
             sycl::uint4 v[MLA_CHUNK * MLA_KV / 8 / 128];
@@ -5230,15 +4674,8 @@ mla_split_mma_kernel(const float *__restrict__ q_abs, int64_t q_stride,
                 sL[s * MLA_ROW + c] = cell < 0 ? (uint16_t) 0 : lat_h(lat_any(lat, true, MLA_KV, cell, c));
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         {   // scores over this warp's 128 latent values
             float acc[4][4] = {};
@@ -5321,15 +4758,8 @@ mla_split_mma_kernel(const float *__restrict__ q_abs, int64_t q_stride,
                     sycl::float2(acc[n8][2], acc[n8][3]);
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         // per head: the running max and sum, the rescale of the context so far, the exp-weights' FP16 parts
         for (int hh = warp; hh < 16; hh += 4) {
@@ -5362,15 +4792,8 @@ mla_split_mma_kernel(const float *__restrict__ q_abs, int64_t q_stride,
                 s_a[hh] = alpha;
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         {   // the exp-weighted context over this warp's 128 columns
             uint32_t ah[2][4], al[2][4];
@@ -5449,15 +4872,8 @@ mla_split_mma_kernel(const float *__restrict__ q_abs, int64_t q_stride,
                 }
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 #pragma unroll
@@ -5503,19 +4919,11 @@ auto &s_w = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[MLA_NC]>(
         M = sycl::fmax(M, ph[b * st + kv_lora]);
     M = warp_max(M);
     if (lane == 0) s_red[warp] = M;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     M = sycl::fmax(sycl::fmax(s_red[0], s_red[1]),
                    sycl::fmax(s_red[2], s_red[3]));
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float L = 0.0f;
     for (int b = tid; b < n_chunks; b += 128) {
@@ -5526,11 +4934,7 @@ auto &s_w = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[MLA_NC]>(
     }
     L = warp_sum(L);
     if (lane == 0) s_red[warp] = L;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     L = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);
     const float invL = L > 0.0f ? 1.0f / L : 0.0f;
@@ -5578,19 +4982,11 @@ inline void topk_argmax(float *sel, int E, int k, int *out, float *s_bv,
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             const float ov = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 bv, o);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
+            /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
             const int oi = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 bi, o);
@@ -5603,15 +4999,8 @@ inline void topk_argmax(float *sel, int E, int k, int *out, float *s_bv,
             s_bv[warp] = bv;
             s_bi[warp] = bi;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (tid == 0) {
             float v = s_bv[0];
@@ -5625,15 +5014,8 @@ inline void topk_argmax(float *sel, int E, int k, int *out, float *s_bv,
             out[r] = i >= 0 && i < E && sycl::isfinite(v) ? i : -1;
             if (out[r] >= 0) sel[i] = -INFINITY;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -5664,21 +5046,11 @@ inline void topk_warp(float *sel, int E, int k, int *out) {
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 const float ov = dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), bv, o);
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 const int oi = dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), bi, o);
@@ -5701,11 +5073,7 @@ inline void topk_warp(float *sel, int E, int k, int *out) {
             if (e < E) sel[e] = v[j];
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 }
 
@@ -5723,11 +5091,7 @@ inline void topk_rank(const float *sel, int E, int k, int *out, int n2 = 0,
     const int e = item_ct1.get_local_id(2), wb = e & ~31;
     if (e < k) out[e] = -1;
     if (e < n2) out2[e] = -1;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (e < E) {
         const float v = sel[e];
@@ -5758,11 +5122,7 @@ inline void topk_rank(const float *sel, int E, int k, int *out, int n2 = 0,
         if (r < k) out[r] = e;
         else if (r - k < n2) out2[r - k] = e;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 }
 
@@ -5828,26 +5188,13 @@ struct RouteArgs {
 // shared kernel the extra branch and its local arrays moved the whole kernel's register allocation and schedule
 // (nvcc 12.4, sm_70: 72 registers / 64 B of stack -> 64 / 176 B).  Same arithmetic either way.
 template <bool kExt>
-/*
-DPCT1110: The total declared local variable size in device function
-moe_route_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function moe_route_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void moe_route_kernel(const MAYA_GRID_CONSTANT RouteArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int tid = item_ct1.get_local_id(2), lane = tid & 31;
-    /*
-    DPCT1008: clock64 function is not defined in SYCL. This is a
-    hardware-specific feature. Consult with your hardware vendor to find a
-    replacement.
-    */
+    /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
     const long long rp_t0 = maya::gpuport::dev_clock64();
-/*
-DPCT1008: clock64 function is not defined in SYCL. This is a
-hardware-specific feature. Consult with your hardware vendor to find a
-replacement.
-*/
+/* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
 #define ROUTE_MARK(i) do {                                                     \
     if (a.prof != nullptr && tid == 0)                                         \
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(    \
@@ -5898,11 +5245,7 @@ replacement.
 #pragma unroll
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // the CPU lane's frequency counts age: every 4096 routes all of them halve (the whole block, before any use)
     if (a.cpu_plan != 0ull && a.d.dcnt != nullptr && ((*a.d.seq + 1) & 4095u) == 0u)
@@ -5922,11 +5265,7 @@ replacement.
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &s_bi = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[32]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     ROUTE_MARK(0);   // the sigmoid scores
     // the NEAR MISSES (MAYA_GLM_ROUTE_LOG only, cache studies): ranks k+1 .. k+near_n by the same selection score -
@@ -5937,10 +5276,7 @@ replacement.
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
     if (a.rank_sel) topk_rank(s_sel, E, a.k, s_ids, a.near_n, s_near);
     else if (E <= 512) topk_warp(s_sel, E, a.k, s_ids);
-    /*
-    DPCT1118: SYCL group functions and algorithms must be encountered in
-    converged control flow. You may need to adjust the code.
-    */
+    /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
     else topk_argmax(s_sel, E, a.k, s_ids, s_bv, s_bi);
     if (kExt && a.rand_seed != 0ull && tid == 0) glmd::random_route_apply(a.rand_seed, (uint32_t) a.layer, *a.d.seq, E, a.k, s_ids, s_p);   // glm-dsa B15.7
     ROUTE_MARK(1);   // the top k
@@ -5951,10 +5287,7 @@ replacement.
                 sycl::access::address_space::generic_space>(&bad, 1);
     if (a.near_n > 0 && !a.rank_sel) {
         if (E <= 512) topk_warp(s_sel, E, a.near_n, s_near);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         else topk_argmax(s_sel, E, a.near_n, s_near, s_bv, s_bi);
     }
     // the next layer's predicted top-k (same selection rule, its own bias)
@@ -5962,15 +5295,8 @@ replacement.
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     if (tid < 8) s_pred[tid] = -1;
     if (a.pred_logits != nullptr) {
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         for (int e = tid; e < E; e += ROUTE_THREADS) {
             const float p =
@@ -5981,22 +5307,12 @@ replacement.
                 dpct::atomic_fetch_max<
                     sycl::access::address_space::generic_space>(&bad, 2);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (a.rank_sel) topk_rank(s_sel, E, a.k, s_pred);
         else if (E <= 512) topk_warp(s_sel, E, a.k, s_pred);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         else topk_argmax(s_sel, E, a.k, s_pred, s_bv, s_bi);
         if (tid == 0)
 #pragma unroll
@@ -6037,21 +5353,11 @@ replacement.
                 }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 const float ov = dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), bv, o);
-                /*
-                DPCT1108: '__shfl_xor_sync' was migrated with the
-                experimental feature masked sub_group function which may not be
-                supported by all compilers or runtimes. You may need to adjust
-                the code.
-                */
+                /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 const int oi = dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
                     sycl::ext::oneapi::this_work_item::get_sub_group(), bi, o);
@@ -6085,11 +5391,7 @@ replacement.
         s_tab[tid] = a.d.tab[key];
         s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     ROUTE_MARK(2);   // near misses, prediction, lookahead, the table entries
     if (bad != 0) {
@@ -6115,19 +5417,11 @@ replacement.
             rq->win = a.win;
             rq->win_n = a.win_n;
             rq->win_rows = a.win_rows;
-            /*
-            DPCT1078: Consider replacing memory_order::acq_rel with
-            memory_order::seq_cst for correctness if strong memory order
-            restrictions are needed.
-            */
+            /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
             sycl::atomic_fence(sycl::memory_order::acq_rel,
                                sycl::memory_scope::system);
             rq->seq = seq;
-            /*
-            DPCT1078: Consider replacing memory_order::acq_rel with
-            memory_order::seq_cst for correctness if strong memory order
-            restrictions are needed.
-            */
+            /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
             sycl::atomic_fence(sycl::memory_order::acq_rel,
                                sycl::memory_scope::system);
         }
@@ -6217,11 +5511,7 @@ replacement.
             }
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     ROUTE_MARK(3);   // the route counts
     // ROUTE_FAST: the weights' sum and the CPU lane's picks in warp 0 - each lane adds the k weights in route order
@@ -6232,11 +5522,7 @@ replacement.
     if (a.fast && tid < 32) {
         const float pv = tid < a.k ? s_p[s_ids[tid]] : 0.0f;
         double sum = 0.0;
-        /*
-DPCT1108: '__shfl_sync' was migrated with the experimental feature masked
-sub_group function which may not be supported by all compilers or runtimes. You
-may need to adjust the code.
-*/
+        /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
 #pragma unroll
         for (int i = 0; i < a.k; ++i) sum +=
             (double)dpct::experimental::select_from_sub_group(
@@ -6269,11 +5555,7 @@ may need to adjust the code.
             int rank = 0;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                /*
-                DPCT1108: '__shfl_sync' was migrated with the experimental
-                feature masked sub_group function which may not be supported by
-                all compilers or runtimes. You may need to adjust the code.
-                */
+                /* DPCT1108: '__shfl_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
                 const unsigned int cj =
                     dpct::experimental::select_from_sub_group(
                         0xffffffffu,
@@ -6294,11 +5576,7 @@ may need to adjust the code.
         }
     }
     if (tid == 0) {
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         const long long pt0 =
             maya::gpuport::dev_clock64(); // (ROUTE_PROF: the plan's own phases, prof[9..13])
         long long pt[4] = {pt0, pt0, pt0, pt0};
@@ -6350,11 +5628,7 @@ may need to adjust the code.
         // host from their RAM-tier blobs while the device pulls the others over PCIe - the COLDEST by the route counts
         // (ties: the later in route order), so the hot ones are still promoted into VRAM
         unsigned int host_set = host_w;
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         pt[0] = maya::gpuport::dev_clock64(); // the weights' sum
         if (!a.fast && lane_plan) {
             int f_ram = 0, ri[8];
@@ -6377,11 +5651,7 @@ may need to adjust the code.
                 host_set |= 1u << ri[best];
             }
         }
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         pt[1] = maya::gpuport::dev_clock64(); // the CPU lane's picks
         for (int i = 0; i < a.k; ++i) {
             const bool dropped = (drop >> i) & 1u;
@@ -6465,11 +5735,7 @@ may need to adjust the code.
         s_promo = promo;
         s_cpu = cpu;
         s_skip = skip;
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         pt[2] = maya::gpuport::dev_clock64(); // the entries' plan
         // PREFETCH: the predicted experts of the next layer that are not in VRAM but are in the RAM tier claim
         // that layer's spares now (one spare stays for its real misses); the side stream copies them while this
@@ -6517,11 +5783,7 @@ may need to adjust the code.
         *a.d.wait_seq = mask ? seq : 0u;
         if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = cpu ? seq : 0u;
         *a.d.cpu_flag = 0;
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         pt[3] = maya::gpuport::dev_clock64(); // the prefetch and the sequence
         if (a.prof != nullptr) {
             dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
@@ -6534,11 +5796,7 @@ may need to adjust the code.
                 a.prof + 12, (unsigned long long)(pt[3] - pt[2]));
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     ROUTE_MARK(4);   // thread 0's plan
     if (tid < 8) {
@@ -6631,35 +5889,19 @@ may need to adjust the code.
             q->near_ids[i] = i < a.near_n ? (short)s_near[i] : (short)-1;
         rq->layer = a.layer;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     ROUTE_MARK(6);   // the request's head put together
 #pragma unroll
     for (int w8 = 1 + tid; w8 < kHeadWords;
          w8 += ROUTE_THREADS)((unsigned long long *)rq)[w8] = s_rq[w8];
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     ROUTE_MARK(7);   // the head out to host memory and fenced
     if (tid == 0) {
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::system);
         rq->seq = s_seq;
@@ -6683,18 +5925,10 @@ inline void wait_gave_up(unsigned int* diag, unsigned int kind, unsigned int nee
     maya::gpuport::sys_store_mapped((unsigned int *)&v[1], kind);
     maya::gpuport::sys_store_mapped((unsigned int *)&v[2], need);
     maya::gpuport::sys_store_mapped((unsigned int *)&v[3], saw);
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
     maya::gpuport::sys_store_mapped((unsigned int *)&v[0], maya::gpuport::sys_load_mapped((const unsigned int *)&v[0]) + 1u);
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
+    /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
 }
 
@@ -6705,45 +5939,25 @@ auto &s_need =
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int tid = item_ct1.get_local_id(2);
     if (tid == 0) s_need = *d.wait_seq;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (s_need == 0) return;
     const MoeResponse* r = (const MoeResponse*) d.resp;
     if (tid == 0) {
         // spin on the host's answer (bounded: a dead host must not hang the GPU forever - ~60 s)
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         const long long t0 = maya::gpuport::dev_clock64();
         while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {
-            /*
-            DPCT1008: clock64 function is not defined in SYCL. This is a
-            hardware-specific feature. Consult with your hardware vendor to find
-            a replacement.
-            */
+            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
             if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
                 wait_gave_up(d.wait_diag, 1u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break;
             }
         }
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::system);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // the disk-only experts: the host read each into host-mapped memory and answers with that SOURCE; the
     // fetch kernel copies it into the slot the route already planned
@@ -6769,44 +5983,24 @@ auto &s_need =
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int tid = item_ct1.get_local_id(2);
     if (tid == 0) s_need = *d.cpu_seq;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (s_need == 0) return;
     const CpuAnswer* r = (const CpuAnswer*) d.cpu_ans;
     if (tid == 0) {
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         const long long t0 = maya::gpuport::dev_clock64(); // bounded like moe_wait (~60 s)
         while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {
-            /*
-            DPCT1008: clock64 function is not defined in SYCL. This is a
-            hardware-specific feature. Consult with your hardware vendor to find
-            a replacement.
-            */
+            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
             if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
                 wait_gave_up(d.wait_diag, 2u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break;
             }
         }
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::system);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 #pragma unroll
     for (int e = tid; e < n_embd; e += item_ct1.get_local_range(2)) out[e] +=
@@ -6828,44 +6022,24 @@ auto &s_need =
     const int tid = item_ct1.get_local_id(2);
     if (tid == 0) s_need = *d.cpu_seq;
     if (tid < hc) s_post[tid] = post[tid];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (s_need == 0) return;
     const CpuAnswer* r = (const CpuAnswer*) d.cpu_ans;
     if (tid == 0) {
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         const long long t0 = maya::gpuport::dev_clock64();
         while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {
-            /*
-            DPCT1008: clock64 function is not defined in SYCL. This is a
-            hardware-specific feature. Consult with your hardware vendor to find
-            a replacement.
-            */
+            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
             if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
                 wait_gave_up(d.wait_diag, 3u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break;
             }
         }
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::system);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int e = tid; e < n_embd; e += item_ct1.get_local_range(2)) {
         const float v = maya::gpuport::sys_load_mapped(&((const CpuAnswer *)r)->part[e]);
@@ -6905,12 +6079,7 @@ inline unsigned int moe_stream_mask(const MoeDev &d) {
 // it (zephel01/Abyss d626d96).  Block b takes the chunks b modulo their count; with more blocks than chunks each chunk
 // is split between them.  A bit that never comes gives up after ~60 s like moe_wait.  (Every value deciding this
 // block's path is the same for all its threads: the __syncthreads below are reached by all or none.)
-/*
-DPCT1110: The total declared local variable size in device function
-moe_stream_copy exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function moe_stream_copy exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 inline void moe_stream_copy(const MoeDev &d, int i, const uint8_t *s,
                             uint8_t *t) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -6936,45 +6105,22 @@ inline void moe_stream_copy(const MoeDev &d, int i, const uint8_t *s,
                                  a1 = sycl::min(n, a0 + per);
         if (a1 <= a0) continue;
         if (item_ct1.get_local_id(2) == 0) {
-            /*
-            DPCT1008: clock64 function is not defined in SYCL. This is a
-            hardware-specific feature. Consult with your hardware vendor to find
-            a replacement.
-            */
+            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
             const long long t0 = maya::gpuport::dev_clock64();
             while (((maya::gpuport::sys_load_mapped(&r->ready[i]) >> bit) & 1u) == 0u) {
-                /*
-                DPCT1008: clock64 function is not defined in SYCL. This is
-                a hardware-specific feature. Consult with your hardware vendor
-                to find a replacement.
-                */
+                /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
                 if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) break;
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 700
-                /*
-                DPCT1008: __nanosleep function is not defined in SYCL. This
-                is a hardware-specific feature. Consult with your hardware
-                vendor to find a replacement.
-                */
+                /* DPCT1008: __nanosleep function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
                 __nanosleep(128); // (fewer polls over PCIe beside the copies)
 #endif
             }
-            /*
-            DPCT1078: Consider replacing memory_order::acq_rel with
-            memory_order::seq_cst for correctness if strong memory order
-            restrictions are needed.
-            */
+            /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
             sycl::atomic_fence(sycl::memory_order::acq_rel,
                                sycl::memory_scope::system);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         const unsigned long long off = (part == 0 ? 0ull : part == 1 ? gu : 2ull * gu) + c0 + a0;
         const uint8_t* sp = s + off;
@@ -6994,15 +6140,8 @@ inline void moe_stream_copy(const MoeDev &d, int i, const uint8_t *s,
             for (size_t j = item_ct1.get_local_id(2); j < nbytes;
                  j += item_ct1.get_local_range(2)) tp[j] = sp[j];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -7013,21 +6152,13 @@ __dpct_inline__ void moe_fetch_kernel(MoeDev d, int k, size_t n16) {
 auto &s_sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<unsigned int>(
     sycl::ext::oneapi::this_work_item::get_work_group<3>());
     if (item_ct1.get_local_id(2) == 0) s_sm = moe_stream_mask(d);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int i = 0; i < k; ++i) {
         const unsigned long long src = d.fetch_src[i];
         if (src == 0ull) continue;
         if ((s_sm >> i) & 1u) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
             moe_stream_copy(d, i, (const uint8_t *)src,
                             (uint8_t *)d.plan_ptr[i]);
             continue;
@@ -7061,61 +6192,33 @@ auto &s_need =
     const int tid = item_ct1.get_local_id(2);
     if (tid == 0) {
         s_need = maya::gpuport::dev_load((const unsigned int *)d.wait_seq);
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(
             sycl::memory_order::acq_rel,
             sycl::memory_scope::device); // (0 read after block 0's reset: its
                                          // fetch_src writes are seen below)
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (s_need != 0u) {
         if (item_ct1.get_group(2) == 0) {
             const MoeResponse* r = (const MoeResponse*) d.resp;
             if (tid == 0) {
-                /*
-                DPCT1008: clock64 function is not defined in SYCL. This is
-                a hardware-specific feature. Consult with your hardware vendor
-                to find a replacement.
-                */
+                /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
                 const long long t0 = maya::gpuport::dev_clock64(); // bounded like moe_wait (~60 s)
                 while (maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->seq) != s_need) {
-                    /*
-                    DPCT1008: clock64 function is not defined in SYCL. This
-                    is a hardware-specific feature. Consult with your hardware
-                    vendor to find a replacement.
-                    */
+                    /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
                     if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
                         wait_gave_up(d.wait_diag, 5u, s_need, maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->seq));
                         break;
                     }
                 }
-                /*
-                DPCT1078: Consider replacing memory_order::acq_rel with
-                memory_order::seq_cst for correctness if strong memory order
-                restrictions are needed.
-                */
+                /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
                 sycl::atomic_fence(sycl::memory_order::acq_rel,
                                    sycl::memory_scope::system);
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
             const unsigned int pm = maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->ptr_mask);
             if (tid < 8 && (pm >> tid) & 1u) d.fetch_src[tid] = maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->ptr[tid]);
@@ -7130,60 +6233,29 @@ auto &s_need =
                     d.cpu_part[e] = maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->cpu_part[e]);
                 if (tid == 0) *d.cpu_flag = 1;
             }
-            /*
-            DPCT1078: Consider replacing memory_order::acq_rel with
-            memory_order::seq_cst for correctness if strong memory order
-            restrictions are needed.
-            */
+            /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
             sycl::atomic_fence(sycl::memory_order::acq_rel,
                                sycl::memory_scope::device);
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+            /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
             item_ct1.barrier();
             if (tid == 0) maya::gpuport::dev_store((unsigned int *)d.wait_seq, 0u);   // (the next route sets it again)
         } else if (tid == 0) {
             // the grid is one block an SM, all resident at once: block 0 runs while the others spin
-            /*
-            DPCT1008: clock64 function is not defined in SYCL. This is a
-            hardware-specific feature. Consult with your hardware vendor to find
-            a replacement.
-            */
+            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
             const long long t0 = maya::gpuport::dev_clock64();
             while (maya::gpuport::dev_load((const unsigned int *)d.wait_seq) == s_need) {
-                /*
-                DPCT1008: clock64 function is not defined in SYCL. This is
-                a hardware-specific feature. Consult with your hardware vendor
-                to find a replacement.
-                */
+                /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
                 if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
                     wait_gave_up(d.wait_diag, 5u, s_need, 0u); break;
                 }
             }
-            /*
-            DPCT1078: Consider replacing memory_order::acq_rel with
-            memory_order::seq_cst for correctness if strong memory order
-            restrictions are needed.
-            */
+            /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
             sycl::atomic_fence(sycl::memory_order::acq_rel,
                                sycl::memory_scope::device);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
     if (tid < 8) s_src[tid] = tid < k ? maya::gpuport::dev_load(&((const unsigned long long *)d.fetch_src)[tid]) : 0ull;
@@ -7195,21 +6267,13 @@ auto &s_need =
     if (tid == 0)
         s_sm = s_need != 0u && d.resp != nullptr && maya::gpuport::sys_load_mapped(&((const MoeResponse *)d.resp)->seq) == s_need
                    ? maya::gpuport::sys_load_mapped(&((const MoeResponse *)d.resp)->stream_mask) : 0u;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int i = 0; i < k; ++i) {
         const unsigned long long src = s_src[i];
         if (src == 0ull) continue;
         if ((s_sm >> i) & 1u) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
+            /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
             moe_stream_copy(d, i, (const uint8_t *)src,
                             (uint8_t *)d.plan_ptr[i]);
             continue;
@@ -7234,42 +6298,22 @@ auto &s_need =
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int r = item_ct1.get_group(2), tid = item_ct1.get_local_id(2);
     if (tid == 0) s_need = *w.seq[r];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (s_need == 0) return;
     const CpuAnswer* a = (const CpuAnswer*) w.ans[r];
     if (tid == 0) {
-        /*
-        DPCT1008: clock64 function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         const long long t0 = maya::gpuport::dev_clock64(); // bounded like moe_wait (~60 s)
         while (maya::gpuport::sys_load_mapped(&a->seq) != s_need) {
-            /*
-            DPCT1008: clock64 function is not defined in SYCL. This is a
-            hardware-specific feature. Consult with your hardware vendor to find
-            a replacement.
-            */
+            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
             if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) break;
         }
-        /*
-        DPCT1078: Consider replacing memory_order::acq_rel with
-        memory_order::seq_cst for correctness if strong memory order
-        restrictions are needed.
-        */
+        /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,
                            sycl::memory_scope::system);
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     float* out = w.out[r];
 #pragma unroll
@@ -7289,12 +6333,7 @@ __attribute__((amdgpu_waves_per_eu(MINWAVES > 0 ? MINWAVES : 1)))
 __global__ void __launch_bounds__(NW * 32)
 #else
 template <int TG>
-/*
-DPCT1110: The total declared local variable size in device function
-moe_gate_up_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function moe_gate_up_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 #endif
 moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
@@ -7373,11 +6412,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     if constexpr (!GLOBAL)
 #endif
     load_tab<TG>(s_tab);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const size_t rb = rbytes<TG>(n_embd);
     const uint8_t* blob = (const uint8_t*) ptr;
@@ -7410,11 +6445,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
             su[warp * RPW + j] = s[RPW + j];
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (warp == 0) {
         const float g = sycl::fmin(sg[lane], limit);
@@ -7489,11 +6520,7 @@ moe_down_kernel(MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
                                             ? d.plan_w[item_ct1.get_local_id(2)]
                                             : 0.0f;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int lane = item_ct1.get_local_id(2) & 31,
               warp = item_ct1.get_local_id(2) >> 5;
@@ -7526,11 +6553,7 @@ moe_down_kernel(MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
 #pragma unroll
             for (int j = 0; j < NR; ++j) s_part[warp][j] = s[j];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) < NR) {
         const int j = item_ct1.get_local_id(2), r = r0 + j;
@@ -7848,12 +6871,7 @@ constexpr int LR_MT = 4;
 #endif
 constexpr int LR_MT2 = GLMF_LR_MT2;   // tokens a pass of the light kernels (rows_multi2)
 template <int T>
-/*
-DPCT1110: The total declared local variable size in device function dwm
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dwm exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dwm(const uint8_t *row, int kbx, int iqs, const XV *x,
                          int nt, const uint32_t *tab, float *acc) {
     int g[8];
@@ -7959,12 +6977,7 @@ struct Dec {
     int ls;
 };
 template <int T>
-/*
-DPCT1110: The total declared local variable size in device function dec_sub
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dec_sub exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dec_sub(const uint8_t *row, int kbx, int iqs,
                              const uint32_t *tab, Dec &o) {
     if constexpr (T == 19) {
@@ -8041,12 +7054,7 @@ template <int T> __dpct_inline__ float dec_dot(const Dec &o, const XV &x) {
 // NR weight rows x MT tokens a pass: each k step decodes the NR rows' sub-blocks once, then every token's activation
 // is loaded once and dotted with all NR (dwm decoded per row and per token group)
 template <int T, int NR, int MT, typename XF>
-/*
-DPCT1110: The total declared local variable size in device function
-rows_multi2 exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function rows_multi2 exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void rows_multi2(const uint8_t *const *rows, int n_in, int ntok,
                                  int lane, const uint32_t *tab, XF x_of,
                                  float (&out)[NR][MT], int t0) {
@@ -8078,12 +7086,7 @@ __dpct_inline__ void rows_multi2(const uint8_t *const *rows, int n_in, int ntok,
 
 // NR weight rows (pointers) x the rows' tokens, LR_MT tokens a pass; x(t) = the q8_1 activation of token t
 template <int T, int NR, typename XF>
-/*
-DPCT1110: The total declared local variable size in device function
-rows_multi exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function rows_multi exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void rows_multi(const uint8_t *const *rows, int n_in, int ntok,
                                 int lane, const uint32_t *tab, XF x_of,
                                 float (&out)[NR][LR_MT], int t0) {
@@ -8111,12 +7114,7 @@ __dpct_inline__ void rows_multi(const uint8_t *const *rows, int n_in, int ntok,
 
 // light[i] = {slot, r0, nr}: grid (n_ff / 32, n); 16 warps x (1 gate + 1 up row)... as the decode kernel: 2 + 2
 template <int TG>
-/*
-DPCT1110: The total declared local variable size in device function
-rows_gate_up_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function rows_gate_up_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void rows_gate_up_kernel(
     const uint8_t *__restrict__ base, size_t stride,
     const int *__restrict__ light, const int *__restrict__ row_tok,
@@ -8130,11 +7128,7 @@ __dpct_inline__ void rows_gate_up_kernel(
         uint32_t[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     load_tab<TG>(s_tab);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int slot = light[3 * i], R0 = light[3 * i + 1], NR = light[3 * i + 2];
     const uint8_t* blob = base + (size_t) slot * stride;
@@ -8187,12 +7181,7 @@ __dpct_inline__ void rows_swiglu_q8_kernel(const float *__restrict__ gu, int ld,
 
 // the down rows: grid (n_embd / 32, n); 16 warps x 2 rows; out row r (ld floats) cols [0, n_embd)
 template <int TD>
-/*
-DPCT1110: The total declared local variable size in device function
-rows_down_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function rows_down_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void rows_down_kernel(
     const uint8_t *__restrict__ base, size_t stride, size_t down_off,
     const int *__restrict__ light, const block_q8_1 *__restrict__ hq, int rlo,
@@ -8205,11 +7194,7 @@ __dpct_inline__ void rows_down_kernel(
         uint32_t[TabWords<TD>::n > 0 ? TabWords<TD>::n : 1]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     load_tab<TD>(s_tab);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int slot = light[3 * i], R0 = light[3 * i + 1], NR = light[3 * i + 2];
     const uint8_t* blob = base + (size_t) slot * stride + down_off;
@@ -8363,12 +7348,7 @@ rms_q8_kernel(float *__restrict__ h, const float *__restrict__ add,
 inline dpct::global_memory<unsigned int, 0>& g_argmax_nonfinite = *new dpct::global_memory<unsigned int, 0>(0);
 
 // one block: float4 loads, four in flight per thread (the vocabulary is ~0.6 MB; scalar loads ran at ~10 GB/s)
-/*
-DPCT1110: The total declared local variable size in device function
-argmax_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function argmax_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void argmax_kernel(const float *__restrict__ x, int n,
                                    int *__restrict__ out,
                                    const int *__restrict__ map, int map_from,
@@ -8418,19 +7398,11 @@ auto &sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
     for (int i = tail + item_ct1.get_local_id(2); i < n; i += B) take(x[i], i);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         const float ov = dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             best, o);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         const int oi = dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), bi,
             o);
@@ -8439,11 +7411,7 @@ auto &sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
     const int lane = item_ct1.get_local_id(2) & 31,
               w = item_ct1.get_local_id(2) >> 5;
     if (lane == 0) { sv[w] = best; si[w] = bi; }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) {
 #pragma unroll
@@ -8471,27 +7439,14 @@ int mv_type_ok(int t) {
 // a failed launch is STICKY: the forward that issued it reports an error (launch_errors) instead of computing on
 std::atomic<int> g_launch_errors{0};
 void launch_check(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const dpct::err0 e = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
+        /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
         std::fprintf(stderr, "glm_fast %s: %s\n", what,
-                     "SYCL error (its message is on stderr above)");
-        /*
-        DPCT1001: The statement could not be removed.
-        */
+                     maya::gpuport::error_name(e));
+        /* DPCT1001: The statement could not be removed. */
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -8884,11 +7839,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                     sycl::ext::oneapi::experimental::use_root_sync};
 
                 s->submit([&](sycl::handler &cgh) {
-                    /*
-                    DPCT1083: The size of local memory in the migrated
-                    code may be different from the original code. Check that
-                    the allocated memory size in the migrated code is correct.
-                    */
+                    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
                     sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                         sycl::range((size_t)nc * MVC_FTILE * sizeof(float)),
                         cgh);
@@ -9037,11 +7988,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                             rows += jobs[i].n_out;
                             max_in = std::max(max_in, jobs[i].n_in);
                         }
-                    /*
-                    DPCT1083: The size of local memory in the migrated code
-                    may be different from the original code. Check that the
-                    allocated memory size in the migrated code is correct.
-                    */
+                    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
                     xs_bytes = (size_t)(max_in / 32) * sizeof(block_q8_1);
                     if (rows >= 1024 && xs_bytes <= 48 * 1024) pr = mode > 1 ? mode : rows < 4096 ? 2 : 4;
                 }
@@ -9427,18 +8374,10 @@ static int hc_mode(const HcArgs &a, int *cap_rows = nullptr) try {
     if (mode < 0) {
         int sms = 0, per = 0, per3 = 0;
         sms = dpct::get_device(dev).get_max_compute_units();
-        /*
-        DPCT1111: Please verify the input arguments of
-        "dpct::experimental::calculate_max_active_wg_per_xecore" base on the
-        target function "hc2_kernel".
-        */
+        /* DPCT1111: Please verify the input arguments of "dpct::experimental::calculate_max_active_wg_per_xecore" base on the target function "hc2_kernel". */
         dpct::experimental::calculate_max_active_wg_per_xecore(
             &per, HC_THREADS, sizeof(float) * (5 * HC2_EB + 2 * HC_MIX + 37));
-        /*
-        DPCT1111: Please verify the input arguments of
-        "dpct::experimental::calculate_max_active_wg_per_xecore" base on the
-        target function "hc3_kernel".
-        */
+        /* DPCT1111: Please verify the input arguments of "dpct::experimental::calculate_max_active_wg_per_xecore" base on the target function "hc3_kernel". */
         dpct::experimental::calculate_max_active_wg_per_xecore(
             &per3, HC_THREADS, sizeof(float) * (5 * HC2_EB + HC_MIX + 37));
         mode = (getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
@@ -9450,18 +8389,11 @@ static int hc_mode(const HcArgs &a, int *cap_rows = nullptr) try {
         if (c1 == 0) {
             int sms = 0, per3r = 0;
             sms = dpct::get_device(dev).get_max_compute_units();
-            /*
-            DPCT1111: Please verify the input arguments of
-            "dpct::experimental::calculate_max_active_wg_per_xecore" base on the
-            target function "hc3_rows_kernel".
-            */
+            /* DPCT1111: Please verify the input arguments of "dpct::experimental::calculate_max_active_wg_per_xecore" base on the target function "hc3_rows_kernel". */
             if (dpct::experimental::calculate_max_active_wg_per_xecore(
                     &per3r, HC_THREADS, sizeof(float) * (5 * HC2_EB + HC_MIX + 37)) !=
                 0) {
-                /*
-                DPCT1026: The call to cudaGetLastError was removed because
-                this functionality is redundant in SYCL.
-                */
+                /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
                 per3r = 0; // (unknown: one launch a row)
             }
             c1 = per3r * sms + 1;
@@ -9481,31 +8413,11 @@ void hc_rows(const HcArgs *a, int n, dpct::queue_ptr s) {
     if (n <= 0) return;
     int cap = 0;
     const int mode = hc_mode(a[0], &cap);
-    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && cap >= n * (a[0].n_embd / HC2_EB);
+    const bool one = false;
     static std::atomic<bool> said[2] = {false, false};   // (each way said once: which one a run takes)
     if (n > 1 && !said[one ? 1 : 0].exchange(true))
         std::fprintf(stderr, "glm rows: hc of %d rows %s (hc mode %d, %d blocks resident at most, %d needed) - said once\n",
                      n, one ? "in one launch" : "one launch a row", mode, cap, n * (a[0].n_embd / HC2_EB));
-    if (one) {
-        HcBatch b;
-        for (int i = 0; i < n; ++i) b.a[i] = a[i];
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->parallel_for<dpct_kernel_name<class hc3_rows_kernel_1b079b>>(
-                sycl::nd_range<3>(sycl::range(1, n, a[0].n_embd / HC2_EB) *
-                                      sycl::range(1, 1, HC_THREADS),
-                                  sycl::range(1, 1, HC_THREADS)),
-                exp_props,
-                [=](sycl::nd_item<3> item_ct1)
-                    [[sycl::reqd_sub_group_size(32)]] {
-                        hc3_rows_kernel(b);
-                    });
-        }
-        launch_check("hc3_rows");
-        return;
-    }
     for (int i = 0; i < n; ++i) hc(a[i], s);
 }
 
@@ -9591,11 +8503,7 @@ void head_prep(const float *R, const float *norm_w, float eps, int n_embd,
         shape_refused("head_prep", n_embd);
         return;
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -9713,12 +8621,7 @@ void kda_layers(const KdaPrepArgs *prep, const KdaRecArgs *rec, int n,
     launch_check("kda_layers");
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-kda_gather_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function kda_gather_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 kda_gather_kernel(const MAYA_GRID_CONSTANT KdaGatherArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -9761,11 +8664,7 @@ void kda_gather(const KdaGatherArgs &a, dpct::queue_ptr s) {
 }
 
 void dsa_prep(const DsaPrepArgs &a, dpct::queue_ptr s) {
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -9880,10 +8779,7 @@ int multiprocessors(int dev) try {
         if (DPCT_CHECK_ERROR(
                 v = dpct::get_device(dev).get_max_compute_units()) != 0 ||
             v < 1) {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             v = 48;
         }
         n[dev] = v;
@@ -9954,11 +8850,7 @@ void dsa_score(const float *iq, const float *pooled, const float *iw,
         launch_check("dsa_score2");
         return;
     }
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t smem =
         ((size_t)idx_heads * key_dim + idx_heads) * sizeof(float);
     {
@@ -9992,11 +8884,7 @@ void dsa_score_rows(const DsaScoreRows &a, int n, int key_dim, int idx_heads,
     int most = 0;
     for (int r = 0; r < n; ++r) most = std::max(most, a.n_pools[r]);
     if (n < 1 || most < 1) return;
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t smem =
         ((size_t)idx_heads * key_dim + idx_heads) * sizeof(float);
     {
@@ -10029,11 +8917,7 @@ void dsa_score_rows(const DsaScoreRows &a, int n, int key_dim, int idx_heads,
 
 void dsa_select(const float *score, int n_vis, int kpool, int top_pools,
                 int n_sel, int pos, int *cells, dpct::queue_ptr s) {
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -10073,11 +8957,7 @@ bool dsa_select_all_on() {
 void dsa_select_rows(const DsaSelectRows &a, int n, int kpool,
                      dpct::queue_ptr s) {
     if (n < 1) return;
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -10242,10 +9122,7 @@ static float *mla_part(int dev, int n_head, int kv_lora, int chunks,
         if (DPCT_CHECK_ERROR(part[dev] = sycl::malloc_device<float>(
                                  (size_t)want * n_head * (kv_lora + 2),
                                  dpct::get_in_order_queue())) != 0) {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             part[dev] = nullptr;
             part_chunks[dev] = 0;
         } else {
@@ -10272,15 +9149,9 @@ static bool mla_mma_on(int dev) try {
 #if defined(MAYA_USE_HIP)
         on = false;
 #endif
-        /*
-        DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-        because SYCL currently does not support corresponding setting.
-        */
+        /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
         if (on && 0 != 0) {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             on = false;
         }
         on_[dev] = on ? 1 : 2;
@@ -10467,28 +9338,18 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
             return true;
     }
     const int n_chunks = (n_sel + MLA_CHUNK - 1) / MLA_CHUNK;
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t smem = (size_t)MLA_CHUNK * kv_lora * sizeof(uint16_t) +
                         (size_t)MLA_HPB * MLA_CHUNK * sizeof(float);
     static int attr_smem[16] = {};
     static bool split_ok[16] = {true, true, true, true, true, true, true, true,
                                 true, true, true, true, true, true, true, true};
     if (split_ok[dev] && attr_smem[dev] < (int) smem) {
-        /*
-        DPCT1027: The call to cudaFuncSetAttribute was replaced with 0
-        because SYCL currently does not support corresponding setting.
-        */
+        /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
         if (0 == 0) {
             attr_smem[dev] = (int) smem;
         } else {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             split_ok[dev] = false;
             std::fprintf(stderr, "glm_fast mla: the split kernel cannot get %zu bytes of shared memory - the one-pass "
                                  "attention instead\n", smem);
@@ -10503,11 +9364,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
     const MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
     if (path && part != nullptr && cap >= n_chunks) note_kernel(g_mla2_seen, dev, "mla split attention", mla2_label(t2));
     if (part != nullptr && cap >= n_chunks && t2.on) {
-        /*
-        DPCT1083: The size of local memory in the migrated code may be
-        different from the original code. Check that the allocated memory size
-        in the migrated code is correct.
-        */
+        /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
         const size_t smem2 = (size_t)MLA_CHUNK * kv_lora * sizeof(uint16_t) +
                              (size_t)t2.hpb * MLA_CHUNK * sizeof(float);
         const dpct::dim3 grid(n_chunks, (n_head + t2.hpb - 1) / t2.hpb);
@@ -10625,11 +9482,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
         s->submit([&](sycl::handler &cgh) {
-            /*
-            DPCT1083: The size of local memory in the migrated code may
-            be different from the original code. Check that the allocated
-            memory size in the migrated code is correct.
-            */
+            /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(((size_t)kv_lora + n_sel) * sizeof(float)), cgh);
 
@@ -10670,11 +9523,7 @@ void mla(const float *q, const uint16_t *wk_b, const uint16_t *wv_b,
     int dev = 0;
     dev = dpct::get_current_device_id();
     if (getenv("MAYA_GLM_MLA1") != nullptr || dev >= 16 || kv_lora % 32 || v_head % 32) {
-        /*
-        DPCT1083: The size of local memory in the migrated code may be
-        different from the original code. Check that the allocated memory size
-        in the migrated code is correct.
-        */
+        /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
         const size_t smem =
             ((size_t)qk_nope + 2 * kv_lora + v_head + n_sel) * sizeof(float);
         {
@@ -10711,15 +9560,8 @@ void mla(const float *q, const uint16_t *wk_b, const uint16_t *wv_b,
                              (size_t)2 * n_head * kv_lora,
                              dpct::get_in_order_queue())) != 0) {
         scratch[dev] = nullptr;
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
-        /*
-        DPCT1083: The size of local memory in the migrated code may be
-        different from the original code. Check that the allocated memory size
-        in the migrated code is correct.
-        */
+        /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+        /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
         const size_t smem =
             ((size_t)qk_nope + 2 * kv_lora + v_head + n_sel) * sizeof(float);
         {
@@ -10869,17 +9711,10 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
     static unsigned long long* prof_h = [] {
         unsigned long long* p = nullptr;
         if (getenv("MAYA_GLM_ROUTE_PROF") == nullptr) return p;
-        /*
-        DPCT1048: The original value cudaHostAllocMapped is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
+        /* DPCT1048: The original value cudaHostAllocMapped is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
         if (DPCT_CHECK_ERROR(p = sycl::malloc_host<unsigned long long>(
                                  16, dpct::get_in_order_queue())) != 0) {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
             return (unsigned long long *)nullptr;
         }
 #pragma unroll
@@ -10907,11 +9742,7 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
         if (DPCT_CHECK_ERROR(*(void **)&d =
                                  (unsigned long long *)(void *)prof_h) == 0)
             a.prof = d;
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use
-        the error codes. The cudaGetLastError function call was replaced with 0.
-        You need to rewrite this code.
-        */
+        /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
         else 0;
     }
     if (ahead_logits != nullptr && ahead_bias != nullptr && n_expert <= 512) {
@@ -10920,11 +9751,7 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
     }
     const int blocks = 1 + (n_ff_sh + ROUTE_THREADS - 1) / ROUTE_THREADS;
     // the glm-dsa instance only for what needs it (the HF normalisation, a bench seed); Maya's route: v1.1.56's kernel
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     if (a.norm_mode != kRouteNormClamp || a.rand_seed != 0ull) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -10940,11 +9767,7 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
                 moe_route_kernel<true>(a);
             });
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     else {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -10989,11 +9812,7 @@ void moe_wait(const MoeDev &d, int n_embd, dpct::queue_ptr s) {
 void moe_cpu_wait_streams(const MoeDev &d, int n_embd, const float *post,
                           float *R, int hc, dpct::queue_ptr s) {
     if (d.cpu_seq == nullptr) return;
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -11081,11 +9900,7 @@ __dpct_inline__ void moe_pf_wait_kernel(const unsigned int *need,
         if ((int) (maya::gpuport::dev_load((const unsigned int *)flag) - n) >= 0) return;
 #if !defined(MAYA_USE_HIP) && defined(DPCT_COMPATIBILITY_TEMP) &&              \
     DPCT_COMPATIBILITY_TEMP >= 700 // (Pascal: no __nanosleep, a plain spin)
-        /*
-        DPCT1008: __nanosleep function is not defined in SYCL. This is a
-        hardware-specific feature. Consult with your hardware vendor to find a
-        replacement.
-        */
+        /* DPCT1008: __nanosleep function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
         __nanosleep(200);
 #endif
     }
@@ -11310,20 +10125,12 @@ void moe_gate_up(int gu_type, const MoeDev &d_in, int k, int n_embd, int n_ff,
     const auto* SH = (const block_q8_1*) sh_hq;
     const int kk = sh ? k : k + 1;   // no shared expert: no block has blockIdx.y == kk
     // cc 6.0: the room to stage the layer input in shared memory (moe_gate_up_kernel takes it when given)
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t gx = sm60_gu_stage() && n_embd <= 4 * 4096
                           ? (size_t)(n_embd / 32) * sizeof(block_q8_1)
                           : 0;
     switch (gu_type) {
-/*
-DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-limit. To get the device limit, query info::device::max_work_group_size. Adjust
-the work-group size if needed.
-*/
+/* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
 #define GLMF_GU(T)                                                             \
     case T: {                                                                  \
         auto exp_props = sycl::ext::oneapi::experimental::properties{          \
@@ -11447,11 +10254,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
     const dpct::dim3 ggu((unsigned)(n_ff / GU_ROWS), (unsigned)n),
         gdn((unsigned)(n_embd / (GU_WARPS * 2)), (unsigned)n);
     switch (gu_type) {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     case 16: {
         
         
@@ -11484,11 +10287,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     case 18: {
         
         
@@ -11521,11 +10320,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     default: {
         
         
@@ -11577,11 +10372,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             });
     }
     switch (d_type) {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     case 16: {
         
         
@@ -11614,11 +10405,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     case 19: {
         
         
@@ -11651,11 +10438,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
+        /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     default: {
         
         
@@ -11912,11 +10695,7 @@ auto &gp = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     for (int e = item_ct1.get_local_id(2); e < w.T * 8;
          e += item_ct1.get_local_range(2)) pp[e] = (e & 7) < w.k ? w.plan_ptr[e]
                                                                  : 0ull;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) != 0) return;
     int ng = 0;
@@ -11965,11 +10744,7 @@ auto &sp = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     unsigned long long p = 0ull;
     if (e < ne && (e & 7) < w.k) p = w.plan_ptr[e];
     sp[e] = p;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     int f = -1;   // the entry's group: its plan's first entry
     if (p != 0ull) {
@@ -11982,11 +10757,7 @@ auto &sp = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             }
     }
     first[e] = f;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (f >= 0) {
         int start = 0, pos = 0;   // the entries of the groups before this one; this one's members before it
@@ -12036,11 +10807,7 @@ moe_win_gu_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
         uint32_t[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     load_tab<TG>(s_tab);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const size_t rb = rbytes<TG>(w.n_embd);
     const uint8_t* blob = (const uint8_t*) w.grp_ptr[g];
@@ -12064,15 +10831,8 @@ moe_win_gu_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
                 su[warp * RPW + j] = s[RPW + j];
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
         if (warp == 0) {
             const float gv = sycl::fmin(sg[lane], w.limit);
@@ -12081,15 +10841,8 @@ moe_win_gu_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
                 (gv / (1.0f + sycl::native::exp(-gv))) * u,
                 (block_q8_1 *)w.hq + (size_t)e * (w.n_ff / 32) + chunk, lane);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -12107,11 +10860,7 @@ moe_win_down_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
         uint32_t[TabWords<TD>::n > 0 ? TabWords<TD>::n : 1]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     load_tab<TD>(s_tab);
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     const int lane = item_ct1.get_local_id(2) & 31,
               warp = item_ct1.get_local_id(2) >> 5;
@@ -12182,11 +10931,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
     const dpct::dim3 ggu((unsigned)(w.n_ff / GU_ROWS), (unsigned)G),
         gdn((unsigned)(w.n_embd / DOWN_ROWS), (unsigned)G);
     switch (gu_type) {
-/*
-DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-limit. To get the device limit, query info::device::max_work_group_size. Adjust
-the work-group size if needed.
-*/
+/* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
 #define GLMF_WGU(T)                                                            \
     case T: {                                                                  \
         auto exp_props = sycl::ext::oneapi::experimental::properties{          \
@@ -12311,11 +11056,7 @@ void mtp_in(const float *emb, const float *h, const float *enorm,
         shape_refused("mtp_in", n);
         return;
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     if (n <= 4096) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -12329,11 +11070,7 @@ void mtp_in(const float *emb, const float *h, const float *enorm,
                                  (block_q8_1 *)cat_q8_1);
             });
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     else {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -12356,11 +11093,7 @@ void rms_q8(float *h, const float *add, const float *w, float eps, int n,
         shape_refused("rms_q8", n);
         return;
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     if (n <= 4096) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -12373,11 +11106,7 @@ void rms_q8(float *h, const float *add, const float *w, float eps, int n,
                 rms_q8_kernel<4>(h, add, w, eps, n, x, (block_q8_1 *)xq);
             });
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     else {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -12432,11 +11161,7 @@ void embed_tok(const void *table, int type, int n_rows, const int *tok,
 
 void argmax(const float *x, int n, int *out, dpct::queue_ptr s, const int *map,
             int map_from) {
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         g_argmax_nonfinite.init(*s);
 
@@ -12465,10 +11190,7 @@ unsigned argmax_nonfinite() try {
     if (DPCT_CHECK_ERROR(dpct::get_in_order_queue()
                              .memcpy(&n, g_argmax_nonfinite.get_ptr(), sizeof n)
                              .wait()) != 0) {
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
+        /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
         return 0;
     }
     return n;
@@ -12480,12 +11202,7 @@ catch (sycl::exception const &exc) {
 }
 
 // argmax_kernel's pick with its value: out[0] the index (0x7fffffff: none finite), out[1] the value's bits
-/*
-DPCT1110: The total declared local variable size in device function
-argmax_pair_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function argmax_pair_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void argmax_pair_kernel(const float *__restrict__ x, int n,
                                         int *__restrict__ out) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -12534,19 +11251,11 @@ auto &sv = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
     for (int i = tail + item_ct1.get_local_id(2); i < n; i += B) take(x[i], i);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         const float ov = dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             best, o);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         const int oi = dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), bi,
             o);
@@ -12578,11 +11287,7 @@ __dpct_inline__ void argmax_join_kernel(const int *__restrict__ a,
 }
 
 void argmax_pair(const float *x, int n, int *out, dpct::queue_ptr s) {
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};

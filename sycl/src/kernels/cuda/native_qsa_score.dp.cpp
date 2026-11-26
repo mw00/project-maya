@@ -65,9 +65,7 @@ __dpct_inline__ void load_b(TileB &b, const float *p) {
 }
 __dpct_inline__ void mma(TileC &c, const TileA &a, const TileB &b) {
     // Deliberately no cvt.rn.tf32: pinned mma.cuh passes raw F32 bits directly.
-    /*
-    DPCT1053: Migration of device assembly code is not supported.
-    */
+    /* DPCT1053: Migration of device assembly code is not supported. */
     asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, "
         "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
@@ -75,12 +73,7 @@ __dpct_inline__ void mma(TileC &c, const TileA &a, const TileB &b) {
           "r"(b.x[1]));
 }
 #endif
-/*
-DPCT1110: The total declared local variable size in device function
-score_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function score_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
                                   const float *__restrict__ query,
                                   const float *__restrict__ bias,
@@ -144,11 +137,7 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
             for(int ia=0;ia<2;++ia)mma(c[ia],a[ia][k],b);
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
 #pragma unroll
     for(int ia=0;ia<2;++ia){
@@ -159,11 +148,7 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
             shared[h*COMBINE+i]=c[ia].x[l];
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // In the reference: +0 then warp0 partial then warp1 partial, followed
     // by materialized ReLU, CONT(head0), ADD(head1), ADD(head2), ADD(head3).
@@ -270,25 +255,12 @@ void native_qsa_score(const float* pooled,const float* query,const float* bias,
                     });
     }
 #endif
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+    /* DPCT1001: The statement could not be removed. */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (error !=
-        0) throw std::runtime_error("SYCL error (its message is on stderr above)");
+        0) throw std::runtime_error(maya::gpuport::error_name(error));
 }
 } // namespace maya::kernels

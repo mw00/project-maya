@@ -18,7 +18,7 @@ project(maya_sycl VERSION ${CMAKE_MATCH_1} LANGUAGES CXX)
 # wrapper objects under /tmp in it; they are gone once the link is over, so every later build found all 29 SYCL programs
 # out of date and relinked them (2 minutes) although nothing had changed. A link depends on what build.ninja lists.
 set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
-set(MAYA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
+get_filename_component(MAYA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/.. ABSOLUTE)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -60,13 +60,14 @@ target_link_options(maya_sycl_build INTERFACE ${_sycl_link})
 # --- source resolution: the migrated copy when there is one, the original otherwise -------------------------------
 function(maya_sycl_resolve out)
   set(r "")
+  set(_missing "")
   foreach(f IN LISTS ARGN)
     if(f MATCHES "\\.cu$")
       string(REGEX REPLACE "\\.cu$" ".dp.cpp" m "${f}")
       if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${m})
         list(APPEND r ${CMAKE_CURRENT_SOURCE_DIR}/${m})
       else()
-        message(FATAL_ERROR "no migrated copy of ${f} (expected sycl/${m}: sycl/tools/migrate.sh ${f})")
+        list(APPEND _missing ${f})
       endif()
     elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
       list(APPEND r ${CMAKE_CURRENT_SOURCE_DIR}/${f})
@@ -76,6 +77,11 @@ function(maya_sycl_resolve out)
       message(FATAL_ERROR "no such source: ${f}")
     endif()
   endforeach()
+  if(_missing)
+    string(REPLACE ";" " " _list "${_missing}")
+    message(FATAL_ERROR "no migrated copy of these (each under sycl/src as a .dp.cpp twin): ${_list}\n"
+                           "in ${MAYA_ROOT}: sycl/tools/migrate.sh ${_list}")
+  endif()
   set(${out} ${r} PARENT_SCOPE)
 endfunction()
 
@@ -84,7 +90,14 @@ target_include_directories(maya_sycl_includes INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}/include            # migrated headers + dpct/ helpers, first
   ${MAYA_ROOT}/include
   ${MAYA_ROOT}/third_party/ggml
-  ${MAYA_ROOT}/src/kernels/cuda)                 # a kernel-local .cuh the tool left as it was
+  ${MAYA_ROOT}/src/kernels/cuda                 # a kernel-local .cuh the tool left as it was
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda_compat   # CUDA's profiler API and NVTX as no-ops, for the twins that name them
+  # A twin sits in sycl/src/<dir>, not where its source is, so the headers beside that source are looked for there
+  # too. The twin's own directory comes first, for every includer: a header the tool migrated has one identity
+  # whichever way it is reached (sycl/src/core/glm_tier_plan.hpp, taken by the twin and by a header under
+  # sycl/include alike), and the original answers only where the tool left one as it was.
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/program
+  ${MAYA_ROOT}/src/core ${MAYA_ROOT}/src/prefill ${MAYA_ROOT}/src/program)
 
 # --- the source lists of the CUDA build, read from maya's own CMakeLists.txt ------------------------------------------------
 # A source added there is asked for by name here, and maya_sycl_resolve stops on one that has no twin yet.
@@ -113,15 +126,102 @@ function(maya_root_call out opening)
   set(${out} ${_src} PARENT_SCOPE)
 endfunction()
 
-# --- maya_core: the device and its memory ----------------------------------------------------------------------
+# --- the files maya's build adds to those libraries afterwards ------------------------------------------------
+# add_library() is not the end of it: cmake/glm_dsa.cmake and one registration file per feature
+# (cmake/glm_dsa.d/*.cmake) add to maya_engine with target_sources(), behind conditions (46 files: the whole glm-dsa
+# family, which reading the add_library() calls alone left out of this project). tools/sources.py reads them as this
+# build evaluates them: a GPU backend, none of the root build's tests. It stops on a condition it does not know,
+# on a file under cmake/ that is neither read here nor named here with the reason it is not, and on a target the
+# registration files add to that is neither one of those libraries nor named here with the reason its additions are
+# not read here (maya_mmq was overlooked: llama.cpp's MMQ prompt kernels, which this port does not have).
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+execute_process(
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/sources.py ${MAYA_ROOT}
+          --read cmake/glm_dsa.cmake --read cmake/glm_dsa.d
+          --skip "cmake/hip_backend.cmake=the HIP build's own file" --skip "cmake/metal_backend.cmake=the Metal build's own file"
+          --skip "cmake/maya_old_names.cmake=renames the programs older releases compiled: no sources"
+          --other-target "maya_mmq=llama.cpp's MMQ prompt kernels: not ported, native/mmq_absent.cpp answers the interface"
+          --other-target "glmd_fast_cpu_test=a CPU test program of the family: this project registers its own tests"
+          --other-target "maya_kernels_cpu=its sources are this project's own list below: maya's CPU files, compiled as they are"
+          --target maya_core --target maya_kernels --target maya_engine --target maya_prefill --target maya_spec
+  RESULT_VARIABLE _sources_rc OUTPUT_VARIABLE _sources_out ERROR_VARIABLE _sources_err)
+if(NOT _sources_rc EQUAL 0)
+  message(FATAL_ERROR "tools/sources.py could not read the files maya's build adds to its libraries:\n  ${_sources_err}")
+endif()
+string(REPLACE "\n" ";" _sources_lines "${_sources_out}")
+foreach(_line IN LISTS _sources_lines)
+  if(_line STREQUAL "")
+    continue()
+  endif()
+  string(FIND "${_line}" "\t" _tab)
+  math(EXPR _at "${_tab} + 1")
+  string(SUBSTRING "${_line}" 0 ${_tab} _target)
+  string(SUBSTRING "${_line}" ${_at} -1 _file)
+  list(APPEND _maya_sycl_added_${_target} "${_file}")
+endforeach()
+
+# --- every source of the port's targets, by maya's name -----------------------------------------------------
+# The list the one tool run goes through that makes the twins (sycl/README.md, "Regenerating a twin"). It is
+# written before any source is resolved, and it names a host unit whether it has a twin or not: the run does not
+# depend on what the tree holds. <program> [arguments...]: what maya registers for maya_kernels (root
+# CMakeLists.txt), in the order of its list.
+set(_parity
+    "dequant_s2_parity --selftest"
+    "s2_gemv_parity --selftest"
+    "iq1_s_parity"
+    "shared_expert_parity --selftest"
+    "gr_parity --selftest"
+    "glm_hc_parity --selftest"
+    "router_sigmoid_parity --selftest"
+    "glm_kda_parity --selftest"
+    "glm_ffn_parity --selftest"
+    "glm_dsa_parity --selftest"
+    "glm_kv_stream_parity --selftest"
+    "glm_layer_parity --selftest"
+    "gdn_parity --selftest"
+    "s2_gemv_q8_parity --selftest"
+    "sampler_parity --selftest"
+    "rope_parity --selftest"
+    "quantize_act_parity --selftest"
+    "router_top10_parity --selftest"
+    "s_gemv_parity --selftest"
+    "elementwise_parity --selftest"
+    "bf16_gemv_parity --selftest"
+    "s_gemv_q8k_parity --selftest"
+    "qsa_parity --selftest"
+    "kv_q8_parity"
+    "kv_stream_parity"
+    "kv_hybrid_parity"
+    "kv_q4_parity"
+    "cvec_parity")
 maya_root_call(_maya_core_src "add_library(maya_core STATIC")
-maya_sycl_resolve(_core ${_maya_core_src})
+maya_root_call(_maya_kernels_src "add_library(maya_kernels STATIC")
+maya_root_call(_maya_engine_src "add_library(maya_engine STATIC")
+maya_root_call(_maya_prefill_src "add_library(maya_prefill STATIC")
+maya_root_call(_maya_spec_src "add_library(maya_spec STATIC")
+set(_units ${_maya_core_src} ${_maya_sycl_added_maya_core} ${_maya_kernels_src} ${_maya_sycl_added_maya_kernels}
+           ${_maya_engine_src} ${_maya_sycl_added_maya_engine} ${_maya_prefill_src} ${_maya_sycl_added_maya_prefill}
+           ${_maya_spec_src} ${_maya_sycl_added_maya_spec} src/program/generate.cpp)
+foreach(_e IN LISTS _parity)
+  separate_arguments(_parts NATIVE_COMMAND "${_e}")
+  list(POP_FRONT _parts _p)
+  list(APPEND _units src/kernels/${_p}.cpp)
+endforeach()
+list(APPEND _units src/kernels/ple_parity.cpp)
+list(REMOVE_DUPLICATES _units)
+list(SORT _units)
+list(LENGTH _units _n)
+list(JOIN _units "\n" _units_text)
+file(WRITE ${CMAKE_BINARY_DIR}/sycl-units.txt "${_units_text}\n")
+message(STATUS "${_n} sources of maya's build are the port's units: ${CMAKE_BINARY_DIR}/sycl-units.txt")
+
+# --- maya_core: the device and its memory ----------------------------------------------------------------------
+maya_sycl_resolve(_core ${_maya_core_src} ${_maya_sycl_added_maya_core})
 add_library(maya_sycl_core STATIC ${_core})
 target_link_libraries(maya_sycl_core PUBLIC maya_sycl_includes maya_sycl_build)
 
 # --- the GPU kernels (the CUDA build's maya_kernels) -----------------------------------------------------------
-maya_root_call(_maya_kernels_src "add_library(maya_kernels STATIC")
-maya_sycl_resolve(_kernels ${_maya_kernels_src})
+maya_sycl_resolve(_kernels ${_maya_kernels_src} ${_maya_sycl_added_maya_kernels})
 add_library(maya_sycl_kernels STATIC ${_kernels})
 target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_core)
 
@@ -129,15 +229,14 @@ target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_core)
 add_executable(sycl_probe probe/sycl_probe.cpp)
 target_link_libraries(sycl_probe PRIVATE maya_sycl_includes maya_sycl_build)
 
-# --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 option(MAYA_SYCL_PARITY "Build the kernel parity tests" ON)
-if(MAYA_SYCL_PARITY)
-  enable_testing()
-  enable_language(C)
+option(MAYA_SYCL_ENGINE "Build the GLM engine and the maya program" ON)
+enable_testing()
 
-  # the migration tool's own tests, on the host: sycl/tools/fixups_test.py
-  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  add_test(NAME sycl_fixups_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/fixups_test.py)
+# --- the CPU kernels (the root build's maya_kernels_cpu on x86-64) ----------------------------------------------------
+# The engine's CPU tier runs them, and the parity tests compare through them.
+if(MAYA_SYCL_PARITY OR MAYA_SYCL_ENGINE)
+  enable_language(C)
 
   # --- the CPU reference kernels: the root build's maya_kernels_cpu on x86-64 --------------------------------
   # maya's sources as they are. Only the instruction-set flags differ from file to file (the engine picks the kernels
@@ -195,38 +294,51 @@ if(MAYA_SYCL_PARITY)
   add_library(maya_sycl_cpu_includes INTERFACE)
   target_include_directories(maya_sycl_cpu_includes INTERFACE ${MAYA_ROOT}/include ${MAYA_ROOT}/third_party/ggml)
   target_link_libraries(maya_sycl_kernels_cpu PUBLIC maya_sycl_cpu_includes Threads::Threads ggml-cpu ggml-base)
+endif()
+
+# --- the engine (the CUDA build's maya_engine, maya_prefill and maya) -----------------------------------------------
+if(MAYA_SYCL_ENGINE)
+  maya_sycl_resolve(_engine ${_maya_engine_src} ${_maya_sycl_added_maya_engine})
+  add_library(maya_sycl_engine STATIC ${_engine})
+  target_link_libraries(maya_sycl_engine PUBLIC maya_sycl_kernels maya_sycl_kernels_cpu)
+
+  # The prompt path's matrix products went through cuBLAS. They go through oneMKL now, by the tool's BLAS wrappers
+  # (include/dpct/blas*.hpp), so everything that compiles or links this library does so with MKL (its header is
+  # reached from the engine's own units as well: glm_prefill_dsa.hpp).
+  target_compile_options(maya_sycl_engine PUBLIC -qmkl=sequential)
+  target_link_options(maya_sycl_engine PUBLIC -qmkl=sequential)
+
+  maya_sycl_resolve(_prefill ${_maya_prefill_src} ${_maya_sycl_added_maya_prefill})
+  add_library(maya_sycl_prefill STATIC ${_prefill})
+  target_link_libraries(maya_sycl_prefill PUBLIC maya_sycl_engine)
+
+  # --- maya_mmq: llama.cpp's MMQ prompt kernels, which this port does not have ----------------------------------
+  # A CUDA or HIP build compiles them (ggml-cuda's mmq.cuh for the packs' types, from a patched copy of ggml's
+  # sources) into maya_mmq; maya_engine and maya_prefill link it.  None of that is ported: native/mmq_absent.cpp, the
+  # port's own, answers the interface with "not built", and the engine takes the branch it has for a build without
+  # them (glm prefill: "this build has no MMQ kernels - the prompt runs token by token").
+  add_library(maya_sycl_mmq STATIC native/mmq_absent.cpp)
+  target_link_libraries(maya_sycl_mmq PUBLIC maya_sycl_includes ggml-base)
+  target_link_libraries(maya_sycl_engine PUBLIC maya_sycl_mmq)
+
+  maya_sycl_resolve(_spec ${_maya_spec_src} ${_maya_sycl_added_maya_spec})
+  add_library(maya_sycl_spec STATIC ${_spec})
+  target_include_directories(maya_sycl_spec PUBLIC ${MAYA_ROOT}/include)
+
+  maya_sycl_resolve(_program src/program/generate.cpp)
+  add_executable(maya ${_program})
+  target_link_libraries(maya PRIVATE maya_sycl_engine maya_sycl_prefill maya_sycl_spec)
+endif()
+
+# --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
+if(MAYA_SYCL_PARITY)
+  # the migration tool's own tests, on the host: sycl/tools/fixups_test.py and migrate_test.py, and the reader of
+  # maya's registration files
+  add_test(NAME sycl_fixups_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/fixups_test.py)
+  add_test(NAME sycl_migrate_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/migrate_test.py)
+  add_test(NAME sycl_sources_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/sources_test.py)
 
   # --- the parity programs --------------------------------------------------------------------------------
-  # <program> [arguments...]: what maya registers for maya_kernels (root CMakeLists.txt), in the order of its list.
-  set(_parity
-      "dequant_s2_parity --selftest"
-      "s2_gemv_parity --selftest"
-      "iq1_s_parity"
-      "shared_expert_parity --selftest"
-      "gr_parity --selftest"
-      "glm_hc_parity --selftest"
-      "router_sigmoid_parity --selftest"
-      "glm_kda_parity --selftest"
-      "glm_ffn_parity --selftest"
-      "glm_dsa_parity --selftest"
-      "glm_kv_stream_parity --selftest"
-      "glm_layer_parity --selftest"
-      "gdn_parity --selftest"
-      "s2_gemv_q8_parity --selftest"
-      "sampler_parity --selftest"
-      "rope_parity --selftest"
-      "quantize_act_parity --selftest"
-      "router_top10_parity --selftest"
-      "s_gemv_parity --selftest"
-      "elementwise_parity --selftest"
-      "bf16_gemv_parity --selftest"
-      "s_gemv_q8k_parity --selftest"
-      "qsa_parity --selftest"
-      "kv_q8_parity"
-      "kv_stream_parity"
-      "kv_hybrid_parity"
-      "kv_q4_parity"
-      "cvec_parity")
   foreach(e IN LISTS _parity)
     separate_arguments(_parts NATIVE_COMMAND "${e}")
     list(POP_FRONT _parts _p)

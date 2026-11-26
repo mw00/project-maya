@@ -2,7 +2,6 @@
 """Coverage of the SYCL port: is every translation unit of maya's maya_kernels compiled by the sycl project?
 
     sycl/tools/coverage.py [--root <maya checkout>] [--build <sycl build directory>] [--log <file>]
-    sycl/tools/coverage.py --migrate-list
 
 The sources are read from the root CMakeLists.txt (its add_library(maya_kernels ...) call), the way sycl/CMakeLists.txt
 reads them at configure time. A .cu is covered when its twin exists (sycl/src/<path>.dp.cpp) and the sycl build compiles
@@ -12,9 +11,8 @@ A twin whose leading comment carries a line "sycl-port-stub: <reason>" is listed
 
 The parity programs follow (src/kernels/*_parity.cpp): whether each is built, from its migrated copy or as it is.
 
---migrate-list names the files the whole port is made from, one per line, with no build directory needed: every
-src/ source of the root build's maya_core and maya_kernels, and the parity programs sycl/CMakeLists.txt builds. It is
-what tools/migrate.sh takes to regenerate every twin.
+The files to give tools/migrate.sh for the whole port are the configure's: <build>/sycl-units.txt (sycl/README.md,
+"Regenerating a twin").
 
 The exit status is 0 when every source is covered, 1 otherwise.
 """
@@ -42,22 +40,16 @@ def kernel_sources(root):
     return [token for token in call_arguments(text, "add_library(maya_kernels STATIC") if token.startswith("src/")]
 
 
-def migration_list(root):
-    root_cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
-    files = [token for library in ("maya_core", "maya_kernels")
-             for token in call_arguments(root_cmake, f"add_library({library} STATIC") if token.startswith("src/")]
-    sycl_cmake = (root / "sycl" / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
-    programs = [entry.split()[0] for entry in call_arguments(sycl_cmake, "set(_parity")]
-    programs += re.findall(r"add_executable\((\w+_parity)\s", sycl_cmake)
-    return list(dict.fromkeys(files + [f"src/kernels/{name}.cpp" for name in programs]))
-
-
 def units_compiled_by(build, target):
     db = build / "compile_commands.json"
     if not db.exists():
         sys.exit(f"coverage.py: no {db} (configure the sycl build with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)")
-    return {os.path.realpath(entry["file"]) for entry in json.loads(db.read_text())
-            if f"/CMakeFiles/{target}.dir/" in entry.get("output", "")}
+    files = {os.path.realpath(entry["file"]) for entry in json.loads(db.read_text())
+             if f"/CMakeFiles/{target}.dir/" in entry.get("output", "")}
+    if not files:
+        sys.exit(f"coverage.py: {db} lists nothing of {target}: configure the sycl build again with "
+                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+    return files
 
 
 def where_the_build_takes_it_from(root, src):
@@ -110,13 +102,8 @@ def main():
                         help="the maya checkout (default: the one this file is in)")
     parser.add_argument("--build", default=None, help="the sycl build directory (default: <root>/build-sycl)")
     parser.add_argument("--log", default=None, help="also write the report to this file")
-    parser.add_argument("--migrate-list", action="store_true",
-                        help="print the files to give tools/migrate.sh for the whole port, one per line, and exit")
     args = parser.parse_args()
     root = pathlib.Path(args.root).resolve()
-    if args.migrate_list:
-        print("\n".join(migration_list(root)))
-        return 0
     build = pathlib.Path(args.build or root / "build-sycl").resolve()
     with open(args.log, "w", encoding="utf-8") if args.log else open(os.devnull, "w") as log:
         outputs = [sys.stdout] + ([log] if args.log else [])

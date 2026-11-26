@@ -229,12 +229,7 @@ void test_case(int n_head, int head_dim, int T, float lower_bound, uint32_t seed
             (size_t) n_head * T + dk * dk * n_head + seq + seq + head_dim + seq + seq);
     size_t off = 0;
     auto put = [&](const std::vector<float> &v) {
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
         try {
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               a.d + off, v.data(), v.size() * sizeof(float)).wait()),
@@ -273,11 +268,7 @@ void test_case(int n_head, int head_dim, int T, float lower_bound, uint32_t seed
 
     // ---- conv (reads the history; the slide moves it forward for the next call)
     maya::kernels::glm_kda_conv(d_x, d_w, d_conv_state, (int) di, f.d_conv, T, d_conv_out, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "conv launch");
     std::vector<float> r_conv, r_state;
     ref_conv(f, r_conv, r_state, false);
@@ -300,11 +291,7 @@ void test_case(int n_head, int head_dim, int T, float lower_bound, uint32_t seed
 
     // ---- gate
     maya::kernels::glm_kda_gate(d_g, d_a, f.lower_bound, head_dim, n_head, T, d_g1, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "gate launch");
     std::vector<float> k_g1(seq);
     check(DPCT_CHECK_ERROR(
@@ -322,11 +309,7 @@ void test_case(int n_head, int head_dim, int T, float lower_bound, uint32_t seed
     // ---- recurrence (the gate kernel's own output feeds it, like the engine's graph)
     maya::kernels::glm_kda_recurrence(d_q, d_k, d_v, d_g1, d_beta, d_rec_state, n_head, head_dim, T, d_rec,
                                         nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "recurrence launch");
     std::vector<float> k_rec(seq);
     check(DPCT_CHECK_ERROR(
@@ -362,11 +345,7 @@ void test_case(int n_head, int head_dim, int T, float lower_bound, uint32_t seed
 
     // ---- out gate
     maya::kernels::glm_kda_out_gate(d_rec, d_nw, d_g2, head_dim, n_head, T, f.norm_eps, d_gated, nullptr);
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     check(0, "out_gate launch");
     std::vector<float> k_gated(seq);
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())

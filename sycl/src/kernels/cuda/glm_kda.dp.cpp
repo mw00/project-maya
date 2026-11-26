@@ -100,13 +100,7 @@ __dpct_inline__ void glm_kda_gate_kernel(const float *__restrict__ g,
     g1[idx] = lower_bound * dsigmoid(-v * ssm_a[h]);
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-glm_kda_recurrence_kernel exceeds 128 bytes and may cause high register
-pressure. Consult with your hardware vendor to find the total register size
-available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function glm_kda_recurrence_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void glm_kda_recurrence_kernel(
     const float *__restrict__ q, const float *__restrict__ k,
     const float *__restrict__ v, const float *__restrict__ g1,
@@ -138,15 +132,8 @@ __dpct_inline__ void glm_kda_recurrence_kernel(
 #pragma unroll
             for (int j = 0; j < dk; ++j) S[(size_t)i * dk + j] *= decay;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 
         // u[j] = sum_i S[i][j] * k[i]   (= (S^T k)[j])
@@ -156,29 +143,15 @@ __dpct_inline__ void glm_kda_recurrence_kernel(
             for (int i = 0; i < dk; ++i) acc += S[(size_t)i * dk + j] * kt[i];
             s_u[j] = acc;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 
         // delta[j] = beta * (v[j] - u[j])
 #pragma unroll
         for (int j = tid; j < dk; j += nt) s_delta[j] = b * (vt[j] - s_u[j]);
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 
         // S[i][j] += k[i] * delta[j]
@@ -186,15 +159,8 @@ __dpct_inline__ void glm_kda_recurrence_kernel(
             const int i = idx / dk, j = idx % dk;
             S[(size_t) i * dk + j] += kt[i] * s_delta[j];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
 
         // o[j] = (1/sqrt(dk)) * sum_i S[i][j] * q[i]   (= (1/sqrt(dv)) * (S^T q)[j])
@@ -204,15 +170,8 @@ __dpct_inline__ void glm_kda_recurrence_kernel(
             for (int i = 0; i < dk; ++i) acc += S[(size_t)i * dk + j] * qt[i];
             out[((size_t) t * n_head + h) * dk + j] = acc * scale;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
         item_ct1.barrier();
     }
 }
@@ -312,11 +271,7 @@ void glm_kda_recurrence(const float* q, const float* k, const float* v, const fl
                      KD_THREADS);
         std::exit(1);
     }
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
+    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
     const size_t smem = (size_t)2 * head_dim * sizeof(float);
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{

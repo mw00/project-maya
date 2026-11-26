@@ -50,21 +50,13 @@ auto &acc =
 #pragma unroll
     for (int span = THREADS / 2; span > 0; span >>= 1) {
         if (tid < span) acc[tid] += acc[tid + span];
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
+        /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
         item_ct1.barrier(sycl::access::fence_space::local_space);
     }
     if (tid == 0) inv_rms[0] = sycl::rsqrt(acc[0] / (float)hc_dim + norm_eps);
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-glm_hc_pre_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function glm_hc_pre_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void
 glm_hc_pre_kernel(const float *__restrict__ R, const float *__restrict__ w_fn,
                   const float *__restrict__ w_scale,
@@ -126,22 +118,14 @@ glm_hc_pre_kernel(const float *__restrict__ R, const float *__restrict__ w_fn,
             for (int k = lane; k < hc_dim; k += 32) acc += R[k] * inv * wrow[k];
         }
 #pragma unroll
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         for (int o = 16; o > 0; o >>= 1) acc +=
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 acc, o);
         if (lane == 0) s_mix[m] = acc;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (item_ct1.get_local_id(2) == 0) {
         // the three gates.  pre carries the +hc_eps FLOOR (ggml_scale_bias(pre, 1, eps)); post does not.
@@ -214,11 +198,7 @@ glm_hc_pre_kernel(const float *__restrict__ R, const float *__restrict__ w_fn,
         norm_dst();
     }
     }   // thread 0: the gates and the sinkhorn
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     // mixed[e] = sum_s pre[s] * R_s - the whole block (was a 4096-iteration single-thread loop)
     for (int e = item_ct1.get_local_id(2); e < n_embd; e += THREADS) {

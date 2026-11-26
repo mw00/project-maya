@@ -39,11 +39,7 @@ constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
 inline float warp_sum(float x) {
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
+        /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
         x += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), x,
             offset);
@@ -90,21 +86,13 @@ append(const float *__restrict__ raw, const int32_t *__restrict__ pos_dev,
     square_sum = warp_sum(square_sum);
     const int lane = d % 32;
     if (lane == 0) partials[d / 32] = square_sum;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
     square_sum = warp_sum(square_sum);
     const float scale = sycl::rsqrt(square_sum / D + epsilon);
     if (d < D) values[d] = scale * mean * gamma[d];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (d >= D) return;
     const int b = pos / R;
@@ -147,11 +135,7 @@ __dpct_inline__ float norm_scale(float mean, float *partials, int d) {
     square_sum = warp_sum(square_sum);
     const int lane = d % 32;
     if (lane == 0) partials[d / 32] = square_sum;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     sycl::ext::oneapi::this_work_item::get_nd_item<3>().barrier();
     square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
     square_sum = warp_sum(square_sum);
@@ -186,12 +170,7 @@ __dpct_inline__ void append_first(const float *__restrict__ raw,
     const float square_sum = norm_scale(mean, partials, d);
     const float scale = sycl::rsqrt(square_sum / D + epsilon);
     if (d < D) values[d] = scale * mean * gamma[d];
-    /*
-    DPCT1113: Consider replacing
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) with
-    sycl::nd_item::barrier() if function "append_first" is called in a
-    multidimensional kernel.
-    */
+    /* DPCT1113: Consider replacing sycl::nd_item::barrier(sycl::access::fence_space::local_space) with sycl::nd_item::barrier() if function "append_first" is called in a multidimensional kernel. */
     item_ct1.barrier(sycl::access::fence_space::local_space);
     if (d >= D) return;
     const float y = pooled_value(values, d, 0, theta_scale, mtab, true);
@@ -308,26 +287,13 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                         });
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+    /* DPCT1001: The statement could not be removed. */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (error !=
-        0) throw std::runtime_error("SYCL error (its message is on stderr above)");
+        0) throw std::runtime_error(maya::gpuport::error_name(error));
 }
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
@@ -383,25 +349,12 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                 append_tail(raw, n, p0, b.tail);
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
+    /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+    /* DPCT1001: The statement could not be removed. */
+    /* DPCT1000: Error handling if-stmt was detected but could not be rewritten. */
     if (error !=
-        0) throw std::runtime_error("SYCL error (its message is on stderr above)");
+        0) throw std::runtime_error(maya::gpuport::error_name(error));
 }
 } // namespace maya::kernels

@@ -37,6 +37,9 @@ def replaced(old: str, new: str) -> Callable[[str], str]:
     left to miss quietly. What the rule writes may hold what it reads (`q_of(nullptr)->f(nullptr)` holds
     `f(nullptr)`): that is put out of the way first, or every run would wrap it once more."""
     keep = "\0"                                             # no source file holds a NUL
+    if not new or new in old:
+        raise SystemExit(f"fixups: replaced({old[:70]!r}, {new[:70]!r}): what it writes is empty or part of what it "
+                         "reads, so the rule can never apply: take more of the text into both sides, or delete with sub()")
 
     def rule(s):
         if old not in s and new not in s:
@@ -72,8 +75,32 @@ def code_spans(s):
     spans.append((start, n))
     return [(a, b) for a, b in spans if a < b]
 
+def opens_literal(code: str, i: int) -> bool:
+    """Whether a string or character literal opens at i. A ' after a word character, a dot or a closing bracket is
+    none: 1'000, as code_spans reads it."""
+    return code[i] == '"' or (code[i] == "'" and (i == 0 or not re.match(r"[\w.)]", code[i - 1])))
+
+def literal_end(code: str, i: int) -> int:
+    """The index of the quote that closes the literal opening at i; of a literal nothing closes, the text's end."""
+    j = i + 1
+    while j < len(code):
+        if code[j] == "\\":
+            j += 2
+        elif code[j] == code[i]:
+            return j
+        else:
+            j += 1
+    return len(code) - 1
+
 CAPABILITY = 610          # what sycl/tools/fixups.py pass 2 makes the vendored dpct.hpp say
-DEFINED = {"SYCL_LANGUAGE_VERSION", "NDEBUG", "__SYCL_DEVICE_ONLY__"}
+# Defined in the port's build, as far as the sources test it: SYCL, a release build, and the platform's own names
+# (what icpx -dM -E -x c++ /dev/null lists on the port's target, Linux x86-64).  Without __linux__ here every
+# Linux-only block of maya's host code was dead to the rules (26 conditionals: sysfs, mmap, the CPU pinning), and a
+# CUDA call inside one stayed as it was (glm_fast_path's cudaDeviceGetPCIBusId).
+DEFINED = {"SYCL_LANGUAGE_VERSION", "NDEBUG", "__linux__", "__unix__", "__x86_64__", "__amd64__", "__gnu_linux__"}
+# Defined in the device pass alone (not in the host pass): a block under it is compiled in one pass or the other,
+# whichever way the condition goes, so both of its branches are live for the rules.
+EITHER = {"__SYCL_DEVICE_ONLY__"}
 
 def condition_value(cond):
     """The truth of an #if condition under the port's configuration: capability 610, no HIP, SYCL. None when the
@@ -82,6 +109,8 @@ def condition_value(cond):
     e = re.sub(r"//.*", "", cond)
     e = re.sub(r"/\*.*?\*/", "", e, flags=re.S)
     e = re.sub(r"__has_builtin\s*\(\s*\w+\s*\)", "0", e)                  # none of AMD's or NVIDIA's builtins
+    if re.search(r"(?<![\w.])(?:" + "|".join(EITHER) + r")(?![\w])", e):     # spelled bare or in defined()
+        return None
     e = re.sub(r"defined\s*\(?\s*(\w+)\s*\)?", lambda m: str(int(m.group(1) in DEFINED or m.group(1) == "DPCT_COMPATIBILITY_TEMP")), e)
     e = re.sub(r"(?<![\w.])(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", e)
     e = re.sub(r"\b([A-Za-z_]\w*)\b", lambda m: str(CAPABILITY if m.group(1) == "DPCT_COMPATIBILITY_TEMP" else 0), e)
@@ -109,9 +138,14 @@ def dead_line_spans(s):
         if m:
             kind, rest = m.groups()
             if kind in ("if", "ifdef", "ifndef"):
-                v = condition_value(rest) if kind == "if" else rest.strip() in DEFINED or rest.strip() == "DPCT_COMPATIBILITY_TEMP"
+                if kind == "if":
+                    v = condition_value(rest)
+                else:                                   # the name alone: a comment after it is not part of it
+                    found = re.match(r"\s*(\w+)?", rest)          # it matches any text; the name may be absent
+                    name = (found.group(1) if found else None) or ""
+                    v = None if name in EITHER else name in DEFINED or name == "DPCT_COMPATIBILITY_TEMP"
                 if kind == "ifndef":
-                    v = not v
+                    v = None if v is None else not v
                 stack.append([v, v is True])       # [is this branch live, did an earlier branch fire]
             elif kind == "elif" and stack:
                 stack[-1] = [False if stack[-1][1] else condition_value(rest), stack[-1][1]]
@@ -178,6 +212,8 @@ def call_arguments(s, open_paren):
         elif c == "," and depth == 1:
             args.append(s[begin:k].strip())
             begin = k + 1
+        elif opens_literal(s, k):                       # a comma or a bracket inside a literal is text
+            k = literal_end(s, k)
         k += 1
 
 def calls(table):
@@ -214,6 +250,15 @@ for rel in sorted(only):
     if not (root / rel).is_file():
         raise SystemExit(f"fixups: {rel} is not a file under sycl/ (name twins as sycl/ sees them, like src/kernels/cuda/glm_fast.dp.cpp)")
 
+# 0. The tool's notes, each on one line. It wraps a note by a column that its serial number's width moves, so one
+#    source came out differently wrapped from a run with more notes in it than another, and a rule quoting a note's
+#    text matched in one run and not in the next (verify.cpp's). The serial numbers are gone before this (migrate.sh).
+NOTE = re.compile(r"/\*\s*(DPCT\d{4}):(?:\d+:)?\s*(.*?)\s*\*/", re.S)
+def unwrapped_notes(s):
+    return NOTE.sub(lambda m: "/* " + m.group(1) + ": " + re.sub(r"\s+", " ", m.group(2)).strip() + " */", s)
+for rel in all_sources():
+    edit(rel, unwrapped_notes)
+
 # 1. What one twin needs on its own is its own file: tools/fixups.d/<the twin's path under sycl/, .cpp -> .py>, e.g.
 #    fixups.d/src/kernels/cuda/glm_fast.dp.py for sycl/src/kernels/cuda/glm_fast.dp.cpp. It defines
 #    apply(edit, sub, replaced, calls): edit is bound to that twin, the others are the helpers defined above. It runs
@@ -232,6 +277,107 @@ for path in sorted(fragments.rglob("*.py")) if fragments.exists() else []:
     if "apply" not in namespace:
         raise SystemExit(f"fixups: {path.relative_to(root)} defines no apply(edit, sub, replaced, calls)")
     namespace["apply"](lambda fn, rel=rel: edit(rel, fn), sub, replaced, calls)
+
+# 1c. A block maya's source writes for CUDA and for HIP apart, where HIP's branch is the port's too: a feature of
+#     NVIDIA's driver that Level Zero has none of. By twin: the line before the guard, what the block's first line
+#     inside holds, and what is written in place of what named the CUDA way (a message of the branch, the comments
+#     around the block). A block with a second branch takes it and the first goes; one with none, a call the tool
+#     could not migrate and nothing else of use, goes altogether. The tool stops on a guard that follows and opens
+#     with anything else, on an elif, and on a block to be dropped that has a second branch. The last entry is a
+#     line only the taken or dropped block leaves behind: while it is there the twin is left as it is.
+SECOND_BRANCH = {"src/core/expert_cache.cpp": (
+    "// the one allocation (lendable() is false; the engine then lends only memory that is already free).\n",
+    "namespace {\nstruct Vmm {",
+    (("\"a HIP build\"", "\"a build without CUDA's virtual memory API\""),),
+    "a build without CUDA's virtual memory API")}
+DROPPED_BLOCKS = {"src/core/remote_experts.cpp": (
+    "// before the device's context exists, so first thing; MAYA_REMOTE_SPIN=0 keeps the driver's default.\n",
+    '    const char* spin = std::getenv("MAYA_REMOTE_SPIN");',
+    (("    // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up\n"
+      "    // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible\n"
+      "    // before the device's context exists, so first thing; MAYA_REMOTE_SPIN=0 keeps the driver's default.\n",
+      "    // The layer waits for this GPU on the CPU pool's critical path: a CUDA build spins instead of sleeping here\n"
+      "    // (cudaInitDevice, before the device's context exists), whose wake-up costs more than a small expert batch\n"
+      "    // takes.  The SYCL port has no such call, as a HIP build has not: the runtime's scheduling policy stays.\n"),
+     ("    // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.\n", "")),
+    "The SYCL port has no such call, as a HIP build has not")}
+
+DIRECTIVE = re.compile(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b")
+
+
+def block_after(s: str, rel: str, before: str, first: str) -> tuple[int, int, int, int] | None:
+    """[guard line, second branch, the #endif line, after it] of the conditional block whose guard is the line after
+    the one that ends with `before`; its first line inside holds `first`. None where no guard follows: the block is
+    already taken."""
+    if before not in s:
+        raise SystemExit(f"fixups: {rel}: the line ending {before!r} is not there, so the block after it is not found "
+                         "(tools/fixups.py pass 1c)")
+    at = s.index(before) + len(before)
+    if not s[at:].lstrip().startswith("#if"):
+        return None
+    guard = at
+    first_line = s.index("\n", at) + 1
+    if not s[first_line:].startswith(first):
+        raise SystemExit(f"fixups: {rel}: the block after {before!r} no longer opens with {first!r} (tools/fixups.py "
+                         "pass 1c)")
+    depth, at, second, endif = 0, guard, -1, -1
+    while endif < 0:
+        end = s.index("\n", at)
+        d = DIRECTIVE.match(s, at, end)
+        if d:
+            if d.group(1) in ("if", "ifdef", "ifndef"):
+                depth += 1
+            elif depth == 1 and d.group(1) == "elif":
+                raise SystemExit(f"fixups: {rel}: the block after {before!r} has an elif, which pass 1c does not read")
+            elif depth == 1 and d.group(1) == "else":
+                second = end + 1
+            elif d.group(1) == "endif":
+                depth -= 1
+                endif = at if depth == 0 else endif
+        at = end + 1
+    return guard, second, endif, s.index("\n", endif) + 1
+
+
+def second_branch(s: str, rel: str) -> str:
+    if rel not in SECOND_BRANCH or SECOND_BRANCH[rel][3] in s:
+        return s
+    before, first, reworded, _ = SECOND_BRANCH[rel]
+    block = block_after(s, rel, before, first)
+    if block is None:
+        return s
+    guard, second, endif, after = block
+    if second < 0:
+        raise SystemExit(f"fixups: {rel}: the block after {before!r} has no second branch to take (tools/fixups.py pass 1c)")
+    s = s[:guard] + s[second:endif] + s[after:]
+    for old, new in reworded:
+        if old not in s:
+            raise SystemExit(f"fixups: {rel}: the text {old!r} is not there to reword (tools/fixups.py pass 1c)")
+        s = s.replace(old, new)
+    return s
+
+
+def dropped_block(s: str, rel: str) -> str:
+    if rel not in DROPPED_BLOCKS or DROPPED_BLOCKS[rel][3] in s:
+        return s
+    before, first, reworded, _ = DROPPED_BLOCKS[rel]
+    block = block_after(s, rel, before, first)
+    if block is None:
+        return s
+    guard, second, endif, after = block
+    if second >= 0:
+        raise SystemExit(f"fixups: {rel}: the block after {before!r} has a second branch, which dropping it would lose "
+                         "(tools/fixups.py pass 1c)")
+    s = s[:guard] + s[after:]
+    for old, new in reworded:
+        if old not in s:
+            raise SystemExit(f"fixups: {rel}: the comment {old.strip().splitlines()[0]!r} is not there to reword (tools/fixups.py pass 1c)")
+        s = s.replace(old, new)
+    return s
+
+
+for rel in all_sources():
+    edit(rel, lambda s, rel=rel: second_branch(s, rel))
+    edit(rel, lambda s, rel=rel: dropped_block(s, rel))
 
 # 2. The port is a pre-Volta device as far as the kernels are concerned. The CUDA sources branch on the compute
 #    capability in 35 places; dpct bakes in 900, which switches every sm_80+ path on: the tensor-core kernels written
@@ -398,17 +544,127 @@ def strip_sycl_external(s):
 for rel in all_sources():
     edit(rel, strip_sycl_external)
 
+# 4a. (Before pass 4: it gives it the operand.) `cudaStreamSynchronize((cudaStream_t) s)` came out as
+#     `(cudaStream_t)s->wait()`, a cast of the wait's result. The cast is written as the tool's own, which pass 4
+#     takes through q_of(); so is every other cast or type the tool left as cudaStream_t (glm_model destroying a
+#     stream, the engine's declarations).
+def stream_casts(s):
+    s = over_code(s, lambda code: re.sub(r"\(cudaStream_t\)\s*(\w+)\s*->", r"(dpct::queue_ptr)\1->", code))
+    return over_code(s, lambda code: re.sub(r"\bcudaStream_t\b", "dpct::queue_ptr", code))
+for rel in all_sources():
+    edit(rel, stream_casts)
+
 # 4. Every queue pointer the tool casts out of a stream goes through maya::gpuport::q_of() (sycl/include/maya/
 #    sycl_queue.hpp): maya's launchers take a CUDA stream and null means the default stream, which dpct's cast
 #    would dereference (a null sycl::queue*). The same rule mends the casts that bind to the wrong operand
 #    ((dpct::queue_ptr)stream->memcpy(...) is a cast of the member call's result). A static_cast in the CUDA source
-#    comes out as static_cast<dpct::queue_ptr>(...): the null gets through there the same way.
+#    comes out as static_cast<dpct::queue_ptr>(...): the null gets through there the same way. The stream may be a
+#    member's (prefill: (cudaStream_t) m.cs); a member that is called is not part of it, so there the cast binds to
+#    what precedes the call, as in the memcpy above.
 def q_of(s):
     return over_code(s, lambda code: re.sub(
-        r"static_cast<\s*dpct::queue_ptr\s*>\s*\(\s*(\w+)\s*\)|\(dpct::queue_ptr\)\s*(\w+)",
+        r"static_cast<\s*dpct::queue_ptr\s*>\s*\(\s*(\w+(?:\s*(?:->|\.)\s*\w+\b(?!\s*\())*)\s*\)|\(dpct::queue_ptr\)\s*(\w+(?:\s*(?:->|\.)\s*\w+\b(?!\s*\())*)",
         r"maya::gpuport::q_of(\1\2)", code))
 for rel in all_sources():
     edit(rel, q_of)
+
+# 4b. A call whose stream was a choice (`gs ? gs->adapt_stream : adapt_stream`): dpct bound the call's -> to the
+#     second operand alone (generate.cpp's copy into an expert slot). The choice is the stream again, through q_of().
+def chosen_streams(s):
+    return over_code(s, lambda code: re.sub(
+        r"(\w+) \? ([^?\n:]+?)\s*:\s*([\w.>\-]+?)\s*->(memcpy|memset|fill|submit|parallel_for|wait)\(",
+        r"maya::gpuport::q_of(\1 ? \2 : \3)->\4(", code))
+for rel in all_sources():
+    edit(rel, chosen_streams)
+
+# 4c. cudaDeviceSynchronize() came out as `nullptr->wait()` (glm_model, after a copy the sampler must not race):
+#     what the call waited for is every queue of the device, which the tool library's device waits for too.
+for rel in all_sources():
+    edit(rel, sub(r"\bnullptr->wait\(\)", "dpct::get_current_device().queues_wait_and_throw()"))
+
+# 4d. A device attribute with no SYCL counterpart, which the tool left as it was (glm_model: the memory clock and
+#     the bus width, for a print of the memory's bandwidth). The query goes; the value is the zero it started from.
+def dropped_attributes(s):
+    return re.sub(r"[ \t]*if \(cudaDeviceGetAttribute\(&(\w+), [^)\n]*\) !=\s*0\)\s*\1 = 0;\n", "", s)
+for rel in all_sources():
+    edit(rel, dropped_attributes)
+
+# 4e. An instantiated graph's upload (cudaGraphUpload), where nobody reads its status: an executable graph on this
+#     backend is ready when it is instantiated and has no upload step. The call goes with the tool's note on it. A
+#     status that is read is a twin's own rule (verify.cpp prints it).
+def no_graph_upload(s):
+    return re.sub(r"[ \t]*/\*\s*DPCT1007: Migration of cudaGraphUpload is not supported\.\s*\*/[ \t]*\n[ \t]*cudaGraphUpload\([^;]*\);[ \t]*\n", "", s)
+for rel in all_sources():
+    edit(rel, no_graph_upload)
+
+# 4f stands below, with the function matchers it uses, ahead of pass 21.
+
+# 4g. cudaLaunchHostFunc's callback: dpct wrote the function as a lambda called at once inside the host task, which
+#     is no call a lambda makes of itself. Its argument is bound where it was the parameter, and the body is the task.
+#     The task's lambda captures by value, so what the argument is the address of is const inside it.
+def host_task_body(s):
+    return over_code(s, lambda code: re.sub(r"(\s*)\[\]\(void \*(\w+)\) \{\n(.*?)\n\s*\}\(([^;\n]*)\);",
+                                            lambda m: f"{m.group(1)}const void *{m.group(2)} = ({m.group(4)});\n{m.group(3)}", code, flags=re.S))
+for rel in all_sources():
+    edit(rel, host_task_body)
+
+# 4h. A stream maya holds as void* (glm_model's stream_hop_), destroyed through q_of(): whose result is a copy, and the
+#     tool library's destroy_queue() takes the pointer by reference, to clear it. The port's destroy_queue() is that
+#     call for a handle.
+def destroyed_streams(s):
+    return re.sub(r"dpct::get_current_device\(\)\.destroy_queue\(maya::gpuport::q_of\(([^()]*)\)\)",
+                  r"maya::gpuport::destroy_queue(\1)", s)
+for rel in all_sources():
+    edit(rel, destroyed_streams)
+
+# 4i. cuBLAS calls the tool left under their CUDA name (its DPCT1027: it could not tell an operand's host memory from
+#     device memory), with the arguments already in its spellings. They go to the tool library's own wrappers, which
+#     keep cuBLAS's order, its pointers to the scalars and its buffers as void*, and report a failure by throwing: the
+#     tool's status macro makes the integer of that (0, or its error code) which maya's code compares. cublasSgemm's
+#     type is the one float; cublasGemmEx's algorithm has no counterpart here.
+F32 = "dpct::library_data_t::real_float"
+CUBLAS = {
+    "cublasSgemm": lambda a: f"DPCT_CHECK_ERROR(dpct::blas::gemm({', '.join(a[:7] + [a[7], F32, a[8], a[9], F32, a[10], a[11], a[12], F32, a[13], F32])}))",
+    "cublasGemmEx": lambda a: f"DPCT_CHECK_ERROR(dpct::blas::gemm({', '.join(a[:18])}))",
+    "cublasSgemmStridedBatched": lambda a: f"DPCT_CHECK_ERROR(dpct::blas::gemm_batch({', '.join(a[:7] + [a[7], F32, a[8], a[9], a[10], F32, a[11], a[12], a[13], a[14], F32, a[15], a[16], a[17], F32])}))",
+}
+for rel in all_sources():
+    edit(rel, calls(CUBLAS))
+
+# 4j. The flag of cudaEventCreateWithFlags, where maya's own helper takes it as an argument (the prefill's create_event
+#     and ev): the tool rewrote the creation, and an event in SYCL is the same object timed or not (its time is the
+#     queue's profiling info), so the flag maya passes has nothing left to say.
+for rel in all_sources():
+    edit(rel, sub(r"\bcudaEventDisableTiming\b", "0"))
+
+# 4k. cudaDeviceGetPCIBusId, which the tool does not migrate (its DPCT1007): maya reads a GPU's NUMA node from sysfs
+#     by that address. The port's pci_bus_id() is the call, from the device's own PCI address.
+for rel in all_sources():
+    edit(rel, calls({"cudaDeviceGetPCIBusId": lambda a: f"maya::gpuport::pci_bus_id({', '.join(a)})"}))
+
+# 4l. cudaHostRegister, which the tool replaced with 0 (its DPCT1027): a success. This backend registers nothing
+#     (maya::gpuport::can_register_host_memory), so the status is a failure, and the branch each site wrote for a
+#     driver that refuses runs: the helper link's shared-memory tier and prompt exchange say they could not.
+for rel in all_sources():
+    edit(rel, sub(r"(/\* DPCT1027: The call to cudaHostRegister was replaced with 0[^\n]*\*/\s*(?:if \()?)0\b", r"\1(dpct::err0)1"))
+
+# 4m. cudaHostAlloc of the cast form ((void**) &p, ...), which the tool leaves under its CUDA name (glm_prefill_dsa's
+#     rope_host): the runtime's host memory, as the tool writes every other one (its DPCT1048: the portable flag
+#     means nothing here).
+for rel in all_sources():
+    edit(rel, sub(r"cudaHostAlloc\(\(void\*\*\)\s*&(\w+),\s*([^;]*?),\s*cudaHostAlloc\w+\)\s*!=\s*cudaSuccess",
+                  r"DPCT_CHECK_ERROR(\1 = sycl::malloc_host(\2, dpct::get_in_order_queue())) != 0"))
+
+# 4n. A cudaGetLastError() the tool left as a statement of its own, after a call it could not migrate: nothing to
+#     clear on this backend.
+for rel in all_sources():
+    edit(rel, sub(r"\bcudaGetLastError\(\);", "(void)0;"))
+
+# 4o. cudaDeviceGetAttribute, asked over two lines whether the device may read registered memory (glm_tier_numa's
+#     numa_pinned): the tool left the call and answered cudaSuccess with 0. The port's answer is the header's.
+for rel in all_sources():
+    edit(rel, sub(r"cudaDeviceGetAttribute\(\s*&\w+,\s*cudaDevAttrCanUseHostPointerForRegisteredMem,\s*\w+\)\s*!=\s*0\s*\|\|\s*!\w+",
+                  "!maya::gpuport::can_register_host_memory()"))
 
 # 5. cudaMemcpy / cudaMemset are synchronous. dpct emits `q.memcpy(...)` with no wait where the host buffer is
 #    pageable ("call wait() if needed"), so a caller that reuses such a buffer would race the copy. Every copy,
@@ -441,9 +697,10 @@ for p in sorted((root / "src" / "kernels").glob("*_parity.cpp")):
                                        r"(dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())\1.\2("))
 
 # 6. DPCT1009: cudaGetErrorString(e) came out as dpct::get_error_string_dummy(e), a placeholder that prints nothing
-#    useful. The namespace prefix goes with it: a literal after `dpct::` is not an expression.
+#    useful. What it says is maya::gpuport::error_name(e) (sycl/include/maya/sycl_queue.hpp): 0 is "no error", as
+#    CUDA's text had it, and anything else points at the runtime's message on stderr.
 for rel in all_sources():
-    edit(rel, sub(r"\b(?:dpct::)?get_error_string_dummy\(\w+\)", '"SYCL error (its message is on stderr above)"'))
+    edit(rel, sub(r"\b(?:dpct::)?get_error_string_dummy\((\w+)\)", r"maya::gpuport::error_name(\1)"))
 
 # 7. DPCT1009: dpct emptied `check(cudaError_t e, ...)`, whose body compared against cudaSuccess and printed
 #    cudaGetErrorString(e). Nothing was checked any more, so a failed copy or allocation went unnoticed and a parity
@@ -480,6 +737,15 @@ for rel in all_sources():
 SPIN = "    for (uint32_t spin = 0; spin < spin_max && maya::gpuport::sys_load(flag) %s; ++spin) {}"
 WAIT_KERNELS = (("doorbell_wait_kernel", "doorbell_wait"), ("wait_flag_ge_or_kernel", "wait_flag_ge_or"),
                 ("wait_flag_ge_kernel", "wait_flag_ge"))
+# A publisher's payload, by kernel: a plain store into host-mapped memory reaches the host only when the kernel ends,
+# and the flag that follows it does at once.
+PUBLISHED = {"doorbell_publish_kernel": (
+                 ("x_out[i] = x[i];", "maya::gpuport::sys_store_mapped(x_out + i, x[i]);"),
+                 ("ids_out[item_ct1.get_local_id(2)] = ids[item_ct1.get_local_id(2)];",
+                  "maya::gpuport::sys_store_mapped(ids_out + item_ct1.get_local_id(2), ids[item_ct1.get_local_id(2)]);"),
+                 ("w_out[item_ct1.get_local_id(2)] = w[item_ct1.get_local_id(2)];",
+                  "maya::gpuport::sys_store_mapped(w_out + item_ct1.get_local_id(2), w[item_ct1.get_local_id(2)]);")),
+             "tp_publish_kernel": (("dst[i] = src[i];", "maya::gpuport::sys_store_mapped(dst + i, src[i]);"),)}
 def function_span(s, signature):
     a = s.find(signature)
     if a < 0:
@@ -499,17 +765,14 @@ def doorbell(s):
     for cond in ("!= want", "< value"):
         s = s.replace("    while (*flag %s) {}   // Pascal (sm_6x) has no __nanosleep: a plain spin" % cond, SPIN % cond)
         s = s.replace("    while (*flag %s) /* spin (no __nanosleep on SYCL) */;" % cond, SPIN % cond)
-    span = function_span(s, "void doorbell_publish_kernel(")
-    if span:
-        a, b = span
-        body = s[a:b]
-        for old, new in (("x_out[i] = x[i];", "maya::gpuport::sys_store_mapped(x_out + i, x[i]);"),
-                         ("ids_out[item_ct1.get_local_id(2)] = ids[item_ct1.get_local_id(2)];",
-                          "maya::gpuport::sys_store_mapped(ids_out + item_ct1.get_local_id(2), ids[item_ct1.get_local_id(2)]);"),
-                         ("w_out[item_ct1.get_local_id(2)] = w[item_ct1.get_local_id(2)];",
-                          "maya::gpuport::sys_store_mapped(w_out + item_ct1.get_local_id(2), w[item_ct1.get_local_id(2)]);")):
-            body = body.replace(old, new)
-        s = s[:a] + body + s[b:]
+    for kernel, stores in PUBLISHED.items():
+        span = function_span(s, "void " + kernel + "(")
+        if span:
+            a, b = span
+            body = s[a:b]
+            for old, new in stores:
+                body = body.replace(old, new)
+            s = s[:a] + body + s[b:]
     # each waiting kernel takes the bound as a `uint32_t spin_max` argument and its launcher passes spin_max(queue)
     for kernel, launcher in WAIT_KERNELS:
         m = re.search(r"(__dpct_inline__ void " + kernel + r"\([^)]*?)\)(\s*\{)", s)
@@ -525,7 +788,7 @@ def doorbell(s):
                 at += guard.end()
             s = s[:at] + "    const uint32_t spin_max = maya::gpuport::spin_max(*maya::gpuport::q_of(stream));\n" + s[at:]
     return s
-for rel in ("src/kernels/cuda/elementwise.dp.cpp", "src/kernels/cuda/verify_kernels.dp.cpp"):
+for rel in ("src/kernels/cuda/elementwise.dp.cpp", "src/kernels/cuda/verify_kernels.dp.cpp", "src/core/glm_tp.dp.cpp"):
     edit(rel, doorbell)
 
 # 10. dpct's static global_memory / constant_memory objects are destroyed after the default queue at exit and
@@ -574,7 +837,8 @@ for rel in all_sources():
 #     (pass 21), because a header brought in early is a header a later pass cannot add to.
 HEADERS = (("maya/sycl_math.hpp", r"maya::gpuport::(?:fadd_rn|fsub_rn|fmul_rn|fdiv_rn|fmaf_rn|dev_clock64)\("),
            ("maya/sycl_doorbell.hpp", r"maya::gpuport::(?:sys_load(?:_mapped)?|sys_store(?:_mapped)?|dev_load|dev_store|spin_max)\("),
-           ("maya/sycl_queue.hpp", r"maya::gpuport::(?:q_of|require_gpu)\("))
+           ("maya/sycl_queue.hpp", r"maya::gpuport::(?:q_of|require_gpu|error_name|destroy_queue|pci_bus_id|busy_for|host_arena[a-z_]*|can_register_host_memory)\("),
+           ("maya/sycl_compiled_out.hpp", r"maya::gpuport::compiled_out(?:<[^>]+>)?\("))
 def bring_headers(s):
     # The block right after the tool's own include holds the helpers' in the table's order, whatever order they were
     # added in: a rule added later met a tree where the others stood already, and two adjacent #include lines came out
@@ -685,9 +949,11 @@ for rel in all_sources():
 
 # 18. The kernel-name tag the tool writes for a kernel that sits in a named namespace is a qualified elaborated type,
 #     `dpct_kernel_name<class tc::gemm_kernel_2298b6, ...>`: that declares nothing, and names a class the namespace
-#     does not have. The tag only has to be unique, so the namespace becomes part of the name.
+#     does not have. The tag only has to be unique, so the namespace becomes part of the name - every level of it
+#     (maya::core::axpy_kernel: glm_model's pool_ensure launches the unnamed namespace's kernel from outside it).
 for rel in all_sources():
-    edit(rel, sub(r"dpct_kernel_name<class (\w+)::(\w+)", r"dpct_kernel_name<class \1_\2"))
+    edit(rel, sub(r"dpct_kernel_name<class ((?:\w+::)+)(\w+)",
+                  lambda m: "dpct_kernel_name<class " + m.group(1).replace("::", "_") + m.group(2)))
 
 # 19. DPCT1111: where the source asked CUDA's occupancy calculator, the tool asks its own and leaves the kernel's
 #     shared memory size for a person to fill in (`0 + dpct_placeholder`). Zero is that function's own default: the
@@ -764,11 +1030,17 @@ DEVICE_TYPES = ("unsigned", "unsigned int", "int", "float", "unsigned long long"
 MAPPED_TYPES = ("MoeResponse", "CpuAnswer")
 MAPPED_POINTERS = {"doorbell_wait_kernel": ("flag", "seq"), "wait_flag_ge_or_kernel": ("flag", "skip"),
                    "wait_flag_ge_kernel": ("flag",), "copy_i32_from_mapped_kernel": ("src",),
-                   "copy_i32_unless_kernel": ("src",), "skip_gate_kernel": ("host_from",), "wait_gave_up": ("v",)}
+                   "copy_i32_unless_kernel": ("src",), "skip_gate_kernel": ("host_from",), "wait_gave_up": ("v",),
+                   "tp_pull_kernel": ("s",)}
+# The same for an access the source makes through a cast, by the name the cast is applied to. A cast says its type,
+# not its memory: glm_tp's two kernels raise and poll a flag in host-mapped memory through `unsigned *`, a type the
+# tables above take for device memory.
+MAPPED_CASTS = {("tp_publish_kernel", "flag"), ("tp_pull_kernel", "fin")}
 DROPPED_VECTOR_READ = re.compile(r"const_cast<const sycl::float4 \*>\(")
 _NAME = re.compile(r"[A-Za-z_]\w*")
 _SPACE = re.compile(r"\s+|\\\n")
 Edit = tuple[int, int, str | None]           # [start, end, replacement): None says the memory is not told of
+Cast = tuple[int, int, str | None, str, str]   # [start, end, replacement by the cast's type, the name cast, the one for host-mapped memory)
 
 
 def skip_space(code: str, i: int) -> int:
@@ -787,7 +1059,8 @@ def skip_space_back(code: str, i: int) -> int:
 
 
 def after_bracket(code: str, i: int) -> int:
-    """i is at an opening bracket: the index after the one that closes it."""
+    """i is at an opening bracket: the index after the one that closes it. A string or character literal is passed
+    over: `", ["` and `\")"` in the engine's messages are text, and counting them left a file one bracket deep."""
     depth = 0
     while True:
         c = code[i]
@@ -797,6 +1070,8 @@ def after_bracket(code: str, i: int) -> int:
             depth -= 1
             if depth == 0:
                 return i + 1
+        elif opens_literal(code, i):
+            i = literal_end(code, i)
         i += 1
 
 
@@ -834,10 +1109,14 @@ def value_end(code: str, i: int) -> int:
 def statement_end(code: str, i: int) -> int:
     """The semicolon that closes the statement running on from i."""
     depth = 0
-    while code[i] != ";" or depth:
-        depth += (code[i] in "([{") - (code[i] in ")]}")
+    while True:
+        if opens_literal(code, i):
+            i = literal_end(code, i)
+        elif code[i] == ";" and not depth:
+            return i
+        else:
+            depth += (code[i] in "([{") - (code[i] in ")]}")
         i += 1
-    return i
 
 
 def in_spans(spans: list[tuple[int, int]], i: int) -> bool:
@@ -961,9 +1240,9 @@ def which_code(s: str) -> tuple[set[str], set[str]]:
         device |= more
 
 
-def where_it_runs(s: str, pos: int, device: set[str], launchers: set[str]) -> bool | None:
+def where_it_runs(s: str, pos: int, device: set[str], launchers: set[str], host: set[str] | frozenset[str] = frozenset()) -> bool | None:
     """True of device code, False of a host function that launches kernels (its `volatile` is the host's own and
-    stays), None where pass 21 cannot tell."""
+    stays) or that maya's source shows to be one, None where pass 21 cannot tell."""
     found = enclosing_function(s, pos)
     if found is None:
         return None
@@ -971,15 +1250,56 @@ def where_it_runs(s: str, pos: int, device: set[str], launchers: set[str]) -> bo
         return any(a < pos < b for a, b in launch_spans(s))
     if found[0] in device:
         return True
-    return False if found[0] in launchers else None
+    return False if found[0] in launchers or found[0] in host else None
+
+_device_macros: list[set[str]] = []
 
 
-def cast_accesses(code: str) -> list[Edit]:
-    """[start, end, replacement) of the reads and writes a stretch of live code makes through a volatile cast:
-    `*(volatile T *) p`, `((volatile T *) p)->m` and `((volatile T *) p)[i]`. A cast that is only a cast (a pointer
-    handed on) is not an access. One inside another's right-hand side is left for the next round. The replacement is
-    None for a type whose memory pass 21 is not told of."""
-    edits: list[Edit] = []
+def device_macros() -> set[str]:
+    """The macros of maya's sources and headers that stand for a device marker (MAYA_HD is __host__ __device__)."""
+    if not _device_macros:
+        out = set()
+        for base in ("include", "src"):
+            for p in (root.parent / base).rglob("*"):
+                if p.is_file() and p.suffix in (".h", ".hpp", ".cuh", ".cu", ".cpp"):
+                    for m in re.finditer(r"^\s*#\s*define\s+(\w+)[^\n]*\b__(?:device|global)__", p.read_text(errors="replace"), re.M):
+                        out.add(m.group(1))
+        _device_macros.append(out)
+    return _device_macros[0]
+
+
+def host_by_source(s: str, rel: str, device: set[str], launchers: set[str]) -> set[str]:
+    """The functions that are neither marked, launched nor called as device code, and are host code by what maya's
+    source says: a host file's functions all are (nothing else can be written in a .cpp), and in a .cu those the
+    source defines nowhere with a device marker, or with a macro that stands for one. The engine's is most of its
+    code: the host side that drives the kernels reads and writes the same flags through `volatile`, and there the
+    qualifier is the host's own. A name with no source to vouch for is left out, and the pass stops on it."""
+    source = root.parent / (rel[:-len(".dp.cpp")] + ".cu" if rel.endswith(".dp.cpp") else rel)
+    if not source.is_file():
+        return set()
+    text = "".join(s[a:b] for a, b in live_code_spans(s))
+    unsure = {n for n, _, _ in function_bodies(text)} - device - launchers
+    if not rel.endswith(".dp.cpp"):
+        return unsure
+    text = source.read_text(errors="replace")
+    code = "\n".join(text[a:b] for a, b in code_spans(text))     # a comment quotes another source's markers
+    marks = ("__device__", "__global__") + tuple(sorted(device_macros()))
+    host = set()
+    for name in unsure:
+        if all(not any(re.search(r"(?<![\w])" + re.escape(k) + r"(?![\w])", code[max(code.rfind(c, 0, m.end() - 1) for c in ";}{") + 1:m.end() - 1])
+                   for k in marks)
+               for m in re.finditer(r"(?<![\w])" + re.escape(name) + r"\s*\(", code)):
+            host.add(name)
+    return host
+
+
+def cast_accesses(code: str) -> list[Cast]:
+    """[start, end, replacement, the name the cast is applied to, the replacement for host-mapped memory) of the reads
+    and writes a stretch of live code makes through a volatile cast: `*(volatile T *) p`, `((volatile T *) p)->m`
+    and `((volatile T *) p)[i]`. A cast that is only a cast (a pointer handed on) is not an access. One inside
+    another's right-hand side is left for the next round. The replacement is None for a type whose memory pass 21 is
+    not told of; the mapped one is written whatever the type."""
+    edits: list[Cast] = []
     at = 0
     for m in VOLATILE_CAST.finditer(code):
         if m.start() < at or "volatile" not in m.group(1):
@@ -1012,10 +1332,13 @@ def cast_accesses(code: str) -> list[Edit]:
         read = f"({readable}){rest}" if take else readable
         if code[n:n + 1] == "=" and code[n:n + 2] != "==" and code[skip_space_back(code, n) - 1] not in "+-*/%&|^<>":
             e = statement_end(code, n)
-            edits.append((start, e + 1, None if kind is None else f"maya::gpuport::{kind[1]}({take}{address}, {code[n + 1:e].strip()});"))
+            value = f"({take}{address}, {code[n + 1:e].strip()});"
+            edits.append((start, e + 1, None if kind is None else f"maya::gpuport::{kind[1]}{value}",
+                          operand, f"maya::gpuport::sys_store_mapped{value}"))
             at = e + 1
         else:
-            edits.append((start, end, None if kind is None else f"maya::gpuport::{kind[0]}({take}{read})"))
+            edits.append((start, end, None if kind is None else f"maya::gpuport::{kind[0]}({take}{read})",
+                          operand, f"maya::gpuport::sys_load_mapped({take}{read})"))
             at = end
     return edits
 
@@ -1069,7 +1392,7 @@ def already_an_access(s: str, i: int) -> bool:
     return bool(re.search(r"_(?:load|store)(?:_mapped)?\($", s[:k]))
 
 
-def pointer_edits(s: str, rel: str, device: set[str], launchers: set[str]) -> list[tuple[int, int, str]]:
+def pointer_edits(s: str, rel: str, device: set[str], launchers: set[str], host: set[str]) -> list[tuple[int, int, str]]:
     """[start, end, replacement) in s of the reads and writes through the pointers into host-mapped memory that its
     live code declares: a pointer the source declares `volatile` (in a function of MAPPED_POINTERS), or a pointer to
     one of MAPPED_TYPES in device code. A pointer handed on (`f(p)`, `p + i`) is not an access."""
@@ -1097,13 +1420,13 @@ def pointer_edits(s: str, rel: str, device: set[str], launchers: set[str]) -> li
             if s[k] != "{":
                 raise SystemExit(f"fixups: {rel}: {name!r} is a parameter pass 21 sees no function body for")
             function, body = name_before(s, list_paren_before(s, m.start())), k + 1
-            where = True if function in device else False if function in launchers else None
+            where = True if function in device else False if function in launchers or function in host else None
         else:                               # a local: its function's body is around it
             found = enclosing_function(s, m.start())
             if found is None:
                 continue                   # a declaration with no body around it: nothing reads the pointer here
             function, body = found[0], found[1]
-            where = where_it_runs(s, m.start(), device, launchers)
+            where = where_it_runs(s, m.start(), device, launchers, host)
         if type_name in MAPPED_TYPES:
             if where is False:
                 continue                   # the host's own pointer: its reads are the host's
@@ -1129,19 +1452,37 @@ def pointer_edits(s: str, rel: str, device: set[str], launchers: set[str]) -> li
     return sorted(edits)
 
 
+def said_mapped(s: str, pos: int, name: str) -> bool:
+    """Whether MAPPED_CASTS says the cast at pos, which is applied to name, looks into host-mapped memory."""
+    found = enclosing_function(s, pos)
+    return found is not None and (found[0], name) in MAPPED_CASTS
+
+
 def volatile_access(s: str, rel: str) -> str:
     """s with every `volatile` access its device code makes an access to memory. Those nested in another's right-hand
     side are made in the next round, on the text the outer one wrote. A host function's `volatile` is the host's own."""
-    device, launchers = which_code(s)
+    try:
+        device, launchers = which_code(s)
+        host = host_by_source(s, rel, device, launchers)
+    except IndexError:
+        raise SystemExit(f"fixups: {rel}: a bracket the tool's matcher cannot pair, so it cannot tell a function from "
+                         "the next (tools/fixups.py pass 21)") from None
     for _ in range(1, 101):
         edits: list[tuple[int, int, str | None]] = []
         for a, b in live_code_spans(s):
             try:
-                found = cast_accesses(s[a:b]) + dropped_reads(s[a:b], rel)
+                found = cast_accesses(s[a:b]) + [(x, y, t, "", "") for x, y, t in dropped_reads(s[a:b], rel)]
             except IndexError:
                 raise SystemExit(f"fixups: {rel} has a volatile access of a shape pass 21 does not read")
-            for x, y, t in found:
-                where = where_it_runs(s, a + x, device, launchers)
+            for x, y, t, name, mapped in found:
+                try:
+                    where = where_it_runs(s, a + x, device, launchers, host)
+                    into_mapped = bool(name) and said_mapped(s, a + x, name)
+                except IndexError:
+                    raise SystemExit(f"fixups: {rel}: a bracket the tool's matcher cannot pair, so it cannot tell a function "
+                                     "from the next (tools/fixups.py pass 21)") from None
+                if into_mapped and where:
+                    t = mapped
                 if t is None and where:
                     raise SystemExit(f"fixups: {rel}: a volatile access at offset {a + x} of a type outside DEVICE_TYPES "
                                      "and MAPPED_TYPES: say which memory it is in (tools/fixups.py pass 21)")
@@ -1151,7 +1492,7 @@ def volatile_access(s: str, rel: str) -> str:
                     raise SystemExit(f"fixups: {rel}: a volatile access at offset {a + x} in a function pass 21 cannot "
                                      "tell device code from host code: neither marked, launched nor called as device "
                                      "code, nor a launcher (tools/fixups.py pass 21)")
-        edits += [e for e in pointer_edits(s, rel, device, launchers) if not any(x <= e[0] < y for x, y, _ in edits)]
+        edits += [e for e in pointer_edits(s, rel, device, launchers, host) if not any(x <= e[0] < y for x, y, _ in edits)]
         if not edits:
             break
         out, at = [], 0
@@ -1163,6 +1504,103 @@ def volatile_access(s: str, rel: str) -> str:
     else:
         raise SystemExit("fixups: the volatile accesses reproduce themselves (100 rounds in)")
     return s
+
+
+# 4f. A kernel body that calls one of its function's host lambdas (glm_model's step: W("...") looks a tensor up by
+#     name) takes the lambda's `this` into the kernel, which SYCL refuses. dpct hoisted the plain arguments into
+#     locals before the launch; a call like this is made there too, once, and the kernel gets its result.
+KERNEL_LAMBDA = re.compile(r"\[=\]\s*\(\s*sycl::nd_item<3>\s+\w+\s*\)\s*\{")
+def hoisted_lookups(s):
+    names = sorted(set(re.findall(r"\bauto\s+(\w+)\s*=\s*\[", "".join(s[a:b] for a, b in live_code_spans(s)))), key=len, reverse=True)
+    if not names:
+        return s
+    call = re.compile(r"(?<![\w.>])(" + "|".join(names) + r")\s*\(")
+    hoists: dict[int, list[str]] = {}
+    edits: list[tuple[int, int, str]] = []
+    for a, b in live_code_spans(s):
+        for m in KERNEL_LAMBDA.finditer(s, a, b):
+            launch = s.rfind("parallel_for", a, m.start())
+            i, j = m.end(), after_bracket(s, m.end() - 1) - 1
+            for c in call.finditer(s, i, j):
+                args, end = call_arguments(s, c.end() - 1)
+                if end > j or launch < 0:
+                    raise SystemExit(f"fixups: a kernel lambda calls a host lambda of its function from outside the "
+                                     "kernel's body or its launch (tools/fixups.py pass 4f)")
+                local = f"{c.group(1)}_ct{len(edits)}"
+                at = s.rfind("\n", 0, launch) + 1
+                line = s[at:s.index("\n", at)]
+                hoists.setdefault(at, []).append(f"{line[:len(line) - len(line.lstrip())]}const auto {local} = {s[c.start():end]};\n")
+                edits.append((c.start(), end, local))
+    for x, y, text in sorted(edits + [(at, at, "".join(t)) for at, t in hoists.items()], reverse=True):
+        s = s[:x] + text + s[y:]
+    return s
+for rel in all_sources():
+    edit(rel, hoisted_lookups)
+
+
+# 9c. It stands here for the function matchers pass 21 defines, and runs before that pass, which then converts the
+#     read its loop condition makes. A device spin that gives up once the device clock has run a limit has no clock
+#     on this port (dev_clock64 reads zeros, pass 13): the limit never comes, and a spin that never ends is what
+#     resets the card (pass 9). glm_tp's tp_pull_kernel waits that way for the host's flag. The spin is bounded by
+#     spin_max instead, as pass 9's are: the function takes the bound as its last parameter, and the host function it
+#     is launched in works it out for its queue, once. A launch in a function without a queue parameter stops the tool.
+CLOCK_SPIN = re.compile(
+    r"(?:[ \t]*/\*\s*DPCT1008:(?:[^*]|\*(?!/))*\*/\s*)?"             # the tool's note on the clock it could not migrate
+    r"[ \t]*const long long \w+ = maya::gpuport::dev_clock64\(\);[ \t]*\n"
+    r"([ \t]*)while \(([^\n]*)\)[ \t]*\n[ \t]*if \(maya::gpuport::dev_clock64\(\) - \w+ > [^\n]*\) break;")
+SPUN = "for (uint32_t spin = 0; spin < spin_max && ("
+SPIN_BOUND = "\n    const uint32_t spin_max = maya::gpuport::spin_max(*maya::gpuport::q_of(%s));"
+
+
+def named_function(s: str, pos: int) -> tuple[str, int, int] | None:
+    """The innermost named function whose body holds pos, past the lambdas in between. None at file scope."""
+    while True:
+        found = enclosing_function(s, pos)
+        if found is None or found[0]:
+            return found
+        pos = found[1] - 1
+
+
+def clock_spins(s: str, rel: str) -> str:
+    if "maya::gpuport::dev_clock64()" not in s:
+        return s
+    s = CLOCK_SPIN.sub(lambda m: f"{m.group(1)}{SPUN}{m.group(2)}); ++spin) {{}}", s)
+    spun = {found[0] for m in re.finditer(re.escape(SPUN), s) if (found := named_function(s, m.start()))}
+    if not spun:
+        return s
+    live, insertions, bounded = live_code_spans(s), [], set()
+    for name in spun:
+        for m in re.finditer(r"(?<![\w])" + re.escape(name) + r"\s*\(", s):
+            if not in_spans(live, m.start()):
+                continue
+            args, end = call_arguments(s, m.end() - 1)
+            after = re.search(r"[;{}]", s[end:])
+            if after is not None and after.group() == "{":   # the definition: the bound is its last parameter
+                if "spin_max" not in args:
+                    insertions.append((end - 1, "uint32_t spin_max" if args == [""] else ", uint32_t spin_max"))
+                continue
+            if args[-1:] != ["spin_max"]:
+                insertions.append((end - 1, ", spin_max"))
+            around = named_function(s, m.start())
+            if around is not None and around[1] in bounded:
+                continue
+            queue = None
+            if around is not None:
+                parameter = open_paren_before(s, around[1])
+                queue = re.search(r"dpct::queue_ptr\s*(\w+)\s*(?=[,)])", s[parameter:after_bracket(s, parameter)])
+            if queue is None or around is None:
+                raise SystemExit(f"fixups: {rel}: '{name}' spins on spin_max, and "
+                                 f"{'the file scope' if around is None else repr(around[0])}, which launches it, has no "
+                                 "dpct::queue_ptr parameter to bound it by (tools/fixups.py pass 9c)")
+            bounded.add(around[1])
+            insertions.append((around[1], SPIN_BOUND % queue.group(1)))
+    for at, text in sorted(insertions, reverse=True):
+        s = s[:at] + text + s[at:]
+    return s
+
+
+for rel in all_sources():
+    edit(rel, lambda s, rel=rel: clock_spins(s, rel))
 
 
 for rel in all_sources():

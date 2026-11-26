@@ -119,11 +119,7 @@ __dpct_inline__ void mv_kernel_nw2(const MAYA_GRID_CONSTANT MvBatch b) {
     }
     s = warp_sum(s);
     if (lane == 0) s_p[warp] = s;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (part == 0 && lane == 0 && row < J.n_out) J.y[row] = mv_out(J.alpha, s_p[warp] + s_p[warp + 1], J.bias ? J.bias[row] : 0.0f);
 }
@@ -285,12 +281,7 @@ template<> struct DecW<13> {   // dot_q5_K split in two (DecW<12> with the fifth
 
 // rows row0 .. row0 + nr - 1 of a quantized job: s[r] = lane's partial of row r (row_dot's order)
 template <int T, int NR>
-/*
-DPCT1110: The total declared local variable size in device function
-dsa_rows_q exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dsa_rows_q exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dsa_rows_q(const MvJob &J, int row0, int nr, int lane,
                                 float (&s)[NR]) {
     using Fm = F<T>;
@@ -314,12 +305,7 @@ __dpct_inline__ void dsa_rows_q(const MvJob &J, int row0, int nr, int lane,
 
 // rows of a BF16 / F32 job against its f32 activation (row_dot_bf16's / row_dot_f32's sums)
 template <int NR>
-/*
-DPCT1110: The total declared local variable size in device function
-dsa_rows_f exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
+/* DPCT1110: The total declared local variable size in device function dsa_rows_f exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 __dpct_inline__ void dsa_rows_f(const MvJob &J, int row0, int nr, int lane,
                                 float (&s)[NR]) {
     if (J.type == kTypeBF16) {
