@@ -2050,6 +2050,7 @@ struct OffState {
     // (Windows, only the experts the tier does not hold pinned: host[l] is the layer's row of htab_d - each expert's
     //  device address, its run's - and the fetch's stride 0 says so; null for the tier's experts)
     bool tab = false;
+    bool all_covered = false;           // every expert is in the tier or on GPU 1 (off_tables): no pick can miss
     std::vector<const uint8_t*> htab_h;  // [n_layer * E]
     const uint8_t** htab_d = nullptr;
     std::vector<int> pool;              // [n_layer] its staging pool (the cache's pool of its slot size)
@@ -2088,6 +2089,7 @@ bool g_lane = false;   // IK2_LANE: the offload path's lane-parity mode (set at 
 // tier holds (the decode mode's estimate, whatever the order; -1: not worked out)
 std::vector<int> g_tier_rank;
 double g_tier_h_picks = -1;
+bool off_noplan();     // (IK2_OFF_NOPLAN: defined with off_tables)
 // Drafting on the offload path (a long context on a card that then keeps a tier of the experts): the verify window
 // takes the token path's mode A arithmetic - the resident kernels over the tier's or staging's bytes - so it runs
 // where mode A decodes (not lane parity, whose sums are ik2_exact.h's), with the whole cache in VRAM, on one GPU.
@@ -3732,9 +3734,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 dp_mark(6);
                 continue;
             }
-            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
-                              g_offs.heat, g_s);
-            k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            if (!off_noplan()) {
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
+                                  g_offs.heat, g_s);
+                k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            }
             dp_mark(8);
         }
         dp_mark(4);
@@ -3826,6 +3830,7 @@ void off_tables(Model& M) {
     const Config& c = M.c;
     static std::vector<const uint8_t*> tab;
     tab.resize((size_t) c.n_layer * c.E);
+    bool missing = false;
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
@@ -3835,13 +3840,26 @@ void off_tables(Model& M) {
                                                                                       : nullptr;
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
                 tab[(size_t) l * c.E + e] = g_lend.ptr[(size_t) l * c.E + e];
+            missing |= !tab[(size_t) l * c.E + e];
         }
     }
+    g_offs.all_covered = !missing;
     for (int l = 0; l < c.n_layer; ++l)   // (on the compute stream: after whatever still reads them)
         CU(cudaMemcpyAsync(M.L[l].tab_blob, tab.data() + (size_t) l * c.E, (size_t) c.E * sizeof(void*),
                            cudaMemcpyHostToDevice, g_s));
     CU(cudaStreamSynchronize(g_s));   // (tab is the source until then)
     g_offs.tick = EC.tick;
+}
+
+// IK2_OFF_NOPLAN=1 (two GPUs, the non-lane offload path): every expert sits in GPU 0's tier or on GPU 1, so no pick can miss - the fetch plan
+// and its copy launches (a visit's ~40 us of GPU 0's stream, a window's more) find nothing to do and are left out.  The picks counted for the
+// log line are then the tokens' (every pick found).
+bool off_noplan() {
+    static const bool want = getenv("IK2_OFF_NOPLAN") && std::atoi(getenv("IK2_OFF_NOPLAN"));
+    static bool said = false;
+    const bool on = want && g_two.on && g_offs.all_covered && !g_lane;
+    if (on && !said) said = true, std::fprintf(stderr, "NOTE maya-ik2: IK2_OFF_NOPLAN=1: every expert is on a card - the fetch plan is skipped\n");
+    return on;
 }
 
 // IK2_TIER_REFRESH=1 (one card, the offload lane; every expert pinned in RAM, as IK2_PIN_ALL=1, for an evicted one's fetches): the tier is the profile's picks, fixed at load; a long context or another
@@ -4961,7 +4979,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
         k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob, g_blk.n,
                        g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
-        if (g_off) {   // (the offload path: the groups the tier does not hold copied into the window's staging)
+        if (g_off && !off_noplan()) {   // (the offload path: the groups the tier does not hold copied into the window's staging)
             const int n_fl = (S + k::kOffMaxK - 1) / k::kOffMaxK;
             k::off_fetch_plan_win(g_blk.blob, g_blk.n, g_blk.row, k::kGroupMax, rtop, S, l * c.E, g_offs.host[l],
                                   g_offs.tab ? 0 : Ly.slot_bytes, g_offs.wstage[g_offs.pool[l]], g_offs.flw, n_fl,
@@ -9892,7 +9910,9 @@ int main(int argc, char** argv) {
         };
         // a request's expert picks found in VRAM and all of them, as counters (DONE's last two fields: the differences)
         auto pick_counts = [&](int decoded, unsigned long long& h, unsigned long long& n) {
-            if (g_off) {
+            if (g_off && off_noplan()) {
+                h = n = (unsigned long long) decoded * c.n_visit * c.K;   // (no plan: every pick found, as the resident path counts)
+            } else if (g_off) {
                 k::OffCount oc{};
                 CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
                 CU(cudaStreamSynchronize(g_s));
