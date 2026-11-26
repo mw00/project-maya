@@ -8943,6 +8943,16 @@ __global__ void hs_merge_kernel(const float* __restrict__ lg0, int* __restrict__
     const float v0 = lg0[argmax_d[0]], v1 = __int_as_float(mail[1]);
     if (v1 > v0) argmax_d[0] = mail[0];
 }
+__global__ void two_push2_kernel(const uint32_t* __restrict__ a, uint32_t* __restrict__ a1, int na, const uint32_t* __restrict__ b,
+                                 uint32_t* __restrict__ b1, int nb) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < na + nb; i += gridDim.x * blockDim.x)
+        if (i < na) a1[i] = a[i];
+        else b1[i - na] = b[i - na];
+}
+void two_push2(const void* a, void* a1, int na, const void* b, void* b1, int nb, cudaStream_t s) {
+    two_push2_kernel<<<(na + nb + 255) / 256, 256, 0, s>>>((const uint32_t*) a, (uint32_t*) a1, na, (const uint32_t*) b, (uint32_t*) b1, nb);
+    check("two_push2");
+}
 void hs_push(const float* x, float* x1, int n, cudaStream_t s) {
     hs_push_kernel<<<(n + 255) / 256, 256, 0, s>>>(x, x1, n);
     check("hs_push");

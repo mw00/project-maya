@@ -470,6 +470,8 @@ void attn_decode_mma_f16(const uint16_t* q16, const float* r, const float* sink,
                          const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
                          const float* gate, uint16_t* out16, cudaStream_t s, int blk0 = 0, int nblk = -1,
                          int phase = 0, int n_kv = -1);   // (n_kv: only the first n_kv K / V heads' groups, IK2_KV_SPLIT)
+/// two GPUs: a [na] and b [nb] 32-bit words stored into the other GPU's a1 / b1 by one kernel (peer stores; IK2_TWO_PUSH=1)
+void two_push2(const void* a, void* a1, int na, const void* b, void* b1, int nb, cudaStream_t s);
 void kvs_push(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t* k1, uint16_t* v1, int row0, int rows,
               const uint16_t* q, uint16_t* q1, int nq, const float* r, float* r1, int nr, const float* sink, float* sink1,
               int nsk, const float* gate, float* gate1, int ng, const int* pos, int* pos1, int n_sm, cudaStream_t s);

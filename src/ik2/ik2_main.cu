@@ -2766,10 +2766,16 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc) {
     TwoGpu& T = g_two;
     const int C = c.C;
     std::string err;
+    // (IK2_TWO_PUSH=1: x and the logits stored into GPU 1's buffers by one kernel on GPU 0's stream - two copy-engine copies less a visit)
+    static const bool push = getenv("IK2_TWO_PUSH") && std::atoi(getenv("IK2_TWO_PUSH")) && pf1_peer();
+    static bool push_note = false;
+    if (push && !push_note) push_note = true, std::fprintf(stderr, "NOTE maya-ik2: IK2_TWO_PUSH=1: x and the router's logits stored into GPU 1 by a kernel\n");
+    if (push) k::two_push2(W.xq, T.xq, C, W.rlog, T.rlog, c.E, g_s);
     CU(cudaEventRecord(T.ev_x, g_s));
     CU(cudaSetDevice(T.dev));
     CU(cudaStreamWaitEvent(T.s, T.ev_x, 0));
-    if (T.link.all_peer) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
+    if (push) {
+    } else if (T.link.all_peer) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
         CU(cudaMemcpyAsync(T.xq, W.xq, (size_t) C * 4, cudaMemcpyDeviceToDevice, T.s));
         CU(cudaMemcpyAsync(T.rlog, W.rlog, (size_t) c.E * 4, cudaMemcpyDeviceToDevice, T.s));
     } else if (!T.link.copy(0, g_s, W.xq, 1, T.s, T.xq, (size_t) C * 4, T.s, err) ||
@@ -4611,16 +4617,16 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
 // k::kHeldElsewhere.  Every member's row is the window kernels' - the token path's to the bit - wherever its expert
 // sits: drafting on two GPUs gives plain decoding's answers there.
 static_assert(kTwoWin == kBlockMax, "the two-GPU window's buffers");
-static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc) {
+static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc, float* yout) {
     if (tc) {
         k::f16_limbs_rows(G.wx, T, c.C, G.wlimbs, G.s);
         k::experts_block_gu(G.wblob, G.wn, G.wtok, G.wrow, S, T, Ly.eb[0], c.C, c.F, G.wlimbs, G.sg, G.su, c.gate_cap,
                             c.up_cap, G.h16, G.s);
-        k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
+        k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, yout, G.s);
     } else {
         k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
                                       G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
-        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
+        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, yout, G.s);
     }
 }
 void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
@@ -4629,10 +4635,13 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
     TwoGpu& G = g_two;
     const int C = c.C, S = T * c.K;
     std::string err;
+    static const bool push = getenv("IK2_TWO_PUSH") && std::atoi(getenv("IK2_TWO_PUSH")) && pf1_peer();
+    if (push) k::two_push2(W.xq, G.wx, T * C, W.route_d, G.wroute, 2 * S, g_s);   // (IK2_TWO_PUSH=1: the window's x and picks stored into GPU 1 by a kernel)
     CU(cudaEventRecord(G.ev_x, g_s));
     CU(cudaSetDevice(G.dev));
     CU(cudaStreamWaitEvent(G.s, G.ev_x, 0));
-    if (G.link.all_peer) {
+    if (push) {
+    } else if (G.link.all_peer) {
         CU(cudaMemcpyAsync(G.wx, W.xq, (size_t) T * C * 4, cudaMemcpyDeviceToDevice, G.s));
         CU(cudaMemcpyAsync(G.wroute, W.route_d, (size_t) 2 * S * 4, cudaMemcpyDeviceToDevice, G.s));
     } else if (!G.link.copy(0, g_s, W.xq, 1, G.s, G.wx, (size_t) T * C * 4, G.s, err) ||
@@ -4641,7 +4650,7 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
     }
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
                    G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
-    two_run_win_experts(Ly, c, G, T, S, tc);
+    two_run_win_experts(Ly, c, G, T, S, tc, push ? G.y_in : G.y32);   // (push: GPU 1's down kernel stores the rows straight into y_in)
     CU(cudaEventRecord(G.ev_y, G.s));
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(G.s);   // (Windows + AMD start queued work only at a host wait)
@@ -4654,7 +4663,9 @@ void two_take_win(const Model& M, Work& W, int T) {
     const int S = T * c.K;
     std::string err;
     CU(cudaStreamWaitEvent(g_s, G.ev_y, 0));
-    if (G.link.all_peer) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
+    static const bool push = getenv("IK2_TWO_PUSH") && std::atoi(getenv("IK2_TWO_PUSH")) && pf1_peer();
+    if (push) {   // (GPU 1's down kernel stored the window's rows into y_in)
+    } else if (G.link.all_peer) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!G.link.copy(1, G.s, G.y32, 0, g_s, G.y_in, (size_t) S * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     k::two_take_rows_g(g_blk.blob, g_blk.n, g_blk.row, G.y_in, S, c.C, W.y32, g_s);
@@ -4681,7 +4692,7 @@ void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc) {
                  (unsigned*) (d1 + G.ml.freed), n, G.s);
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
                    G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
-    two_run_win_experts(Ly, c, G, T, S, tc);
+    two_run_win_experts(Ly, c, G, T, S, tc, G.y32);
     k::mail_publish_g(G.wblob, G.wn, G.wrow, G.y32, S, C, (float*) (d1 + G.ml.rows),
                       (unsigned*) (d1 + G.ml.rows_word), n, G.s);
 #if defined(_WIN32)
