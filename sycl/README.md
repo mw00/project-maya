@@ -42,6 +42,8 @@ on this port.
   name, and the kernel-local headers a twin includes come along as `src/kernels/cuda/X.dp.hpp`. A host file has a twin
   where the tool changed it, or where it reaches a migrated header lying beside it; any other stays in maya's tree,
   compiled as it is. `tools/migrate.sh` writes the twins; nobody edits them by hand.
+- `tests/` - the twins of maya's GPU test programs under `tests/`, made the same way (`tests/X.cu` becomes
+  `tests/X.dp.cpp`): the GLM engine's, which the build registers under the label `sycl_glm`.
 - `tools/migrate.sh` - runs dpct in the dev image and takes its output over into the tree, then runs `fixups.py` on
   what it wrote. Its header is its documentation, the sections "Regenerating a twin" below included.
 - `tools/sources.py` - reads the files maya's build adds to its libraries after their `add_library()` calls
@@ -85,10 +87,17 @@ bash sycl/tools/build.sh -j 12 all
 ctest --test-dir build-sycl -R 'sycl_(fixups|migrate|sources)_selftest' --output-on-failure
 ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_parity --output-on-failure
 cmake --build build-sycl --target maya                  # the engine, and its program
+cmake --build build-sycl --target glm_layer_graph_test glm_model_test glmd_ref_parity glmd_width_gpu_test
+ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_glm --output-on-failure
 ```
 
 - `MAYA_SYCL_ENGINE` (ON) builds the engine besides the parity programs: `maya_sycl_engine` (the CUDA build's
   `maya_engine`), `maya_sycl_prefill`, `maya_sycl_spec` and the `maya` program. `MAYA_SYCL_PARITY` (ON) builds those.
+- `sycl_glm` is the GLM engine's label: its three parity programs of the kernel library (`glm_layer_parity`,
+  `glm_kv_stream_parity`, `glm_dsa_parity`) and four of maya's own tests on twins of their sources, registered as maya
+  registers them: `glm_layer_graph_test` (a layer's graph captured and replayed), `glm_model_test --selftest` (the whole
+  synthetic model of `data/glm5-synth.gguf` against its oracle dumps, run from maya's root), `glmd_ref_parity` and
+  `glmd_width_gpu_test`. Each ends with 77, a skip to ctest, when no GPU is visible to it.
 
 - `MAYA_GGML_DIR` is a llama.cpp checkout: the parity programs compare through ggml's own dequantizers and its CPU
   kernels. Empty fetches the commit `third_party/ggml/VERSION.txt` pins.
@@ -283,8 +292,12 @@ the tables are plain `const` arrays that device code can index.
   the `maya` program build, as SPIR-V for JIT and compiled ahead of time for the Arc Pro B60 (`MAYA_SYCL_AOT=bmg-g21`).
   The `maya` target's link is the long step: 904 s with 14 jobs (2026-11-26), every kernel of the program, about 1900,
   handed to `ocloc` one after another; a unit's compile runs the same for its own kernels (46 s for exl3's) and the
-  compiler cache keeps that object. The engine's three parity programs (`glm_dsa_parity`, `glm_kv_stream_parity`,
-  `glm_layer_parity`) pass on the second card with the JIT build (2026-11-26); its other GPU tests are next.
+  compiler cache keeps that object. The GLM engine's seven GPU tests (the label `sycl_glm`) pass on the second
+  card, JIT and compiled ahead of time (2026-11-26): the kernel library's three parity programs (`glm_dsa_parity`,
+  `glm_kv_stream_parity`, `glm_layer_parity`) and maya's own `glm_layer_graph_test`, `glm_model_test` (the whole
+  synthetic model within 2.7e-06 of its oracle, streaming identical to batched), `glmd_ref_parity` and
+  `glmd_width_gpu_test`. Ahead of time a test program's link runs the kernels it pulls through `ocloc` one at a time:
+  19 s for `glmd_ref_parity`, 660 s for `glm_layer_graph_test`, 913 s for `glm_model_test`.
 - Not yet: a fast path for the prompt (`native/mmq_absent.cpp`: the prompt runs token by token until llama.cpp's MMQ
   prompt kernels are ported), exl3's multi-token expert kernels (a 4 KB argument block by value), `ds4` (the DeepSeek
   engine), the tensor-core paths, and any tuning for the card.

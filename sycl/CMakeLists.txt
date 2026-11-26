@@ -208,6 +208,11 @@ foreach(_e IN LISTS _parity)
   list(APPEND _units src/kernels/${_p}.cpp)
 endforeach()
 list(APPEND _units src/kernels/ple_parity.cpp)
+# The GLM engine's own GPU test programs (the label sycl_glm, below): four of maya's tests, on twins of their
+# sources, as maya registers them (root CMakeLists.txt: glm_layer_graph_test and glm_model_test;
+# tests/glm_dsa/glm_dsa_tests.cmake: glmd_ref_parity and glmd_width_gpu_test).
+list(APPEND _units tests/glm_layer_graph_test.cu src/core/glm_model_test.cpp
+                 tests/glm_dsa/glmd_ref_parity.cu tests/glm_dsa/glmd_width_gpu_test.cpp)
 list(REMOVE_DUPLICATES _units)
 list(SORT _units)
 list(LENGTH _units _n)
@@ -371,4 +376,39 @@ if(MAYA_SYCL_PARITY)
   # test with the rest and report it skipped wherever the artifact is missing.
   set_tests_properties(ple_parity PROPERTIES LABELS sycl_needs_inputs SKIP_RETURN_CODE 77 TIMEOUT 1500
                         WORKING_DIRECTORY ${MAYA_ROOT})
+
+  # --- the GLM engine's GPU tests (the label sycl_glm) -------------------------------------------------------
+  # maya's own tests of the GLM engine, on twins of their sources, registered as maya registers them. `ctest -L
+  # sycl_glm` runs these four and the engine's three parity programs above.
+  if(MAYA_SYCL_ENGINE)
+    foreach(_t glm_layer_parity glm_kv_stream_parity glm_dsa_parity)
+      set_property(TEST ${_t} APPEND PROPERTY LABELS sycl_glm)
+    endforeach()
+
+    maya_sycl_resolve(_src tests/glm_layer_graph_test.dp.cpp)
+    add_executable(glm_layer_graph_test ${_src})
+    target_link_libraries(glm_layer_graph_test PRIVATE maya_sycl_kernels)
+    add_test(NAME glm_layer_graph_test COMMAND glm_layer_graph_test)
+    set_tests_properties(glm_layer_graph_test PROPERTIES LABELS sycl_glm TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+    maya_sycl_resolve(_src src/core/glm_model_test.cpp)
+    add_executable(glm_model_test ${_src})
+    target_link_libraries(glm_model_test PRIVATE maya_sycl_engine maya_sycl_prefill)
+    add_test(NAME glm_model_test COMMAND glm_model_test --selftest)
+    # reads data/glm5-synth.gguf and its reference dumps, and writes a mutated copy beside the model
+    set_tests_properties(glm_model_test PROPERTIES LABELS sycl_glm TIMEOUT 1500 SKIP_RETURN_CODE 77
+                          WORKING_DIRECTORY ${MAYA_ROOT})
+
+    maya_sycl_resolve(_src tests/glm_dsa/glmd_ref_parity.dp.cpp)
+    add_executable(glmd_ref_parity ${_src})
+    target_link_libraries(glmd_ref_parity PRIVATE maya_sycl_engine)
+    add_test(NAME glmd_ref_parity COMMAND glmd_ref_parity)
+    set_tests_properties(glmd_ref_parity PROPERTIES LABELS sycl_glm TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    maya_sycl_resolve(_src tests/glm_dsa/glmd_width_gpu_test.cpp)
+    add_executable(glmd_width_gpu_test ${_src})
+    target_link_libraries(glmd_width_gpu_test PRIVATE maya_sycl_engine)
+    add_test(NAME glmd_width_gpu_test COMMAND glmd_width_gpu_test)
+    set_tests_properties(glmd_width_gpu_test PROPERTIES LABELS sycl_glm TIMEOUT 1500 SKIP_RETURN_CODE 77)
+  endif()
 endif()
