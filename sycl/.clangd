@@ -1,0 +1,5 @@
+# clangd on this port's files: where this oneAPI release keeps SYCL's headers, which the editor's compiler is not
+# told by the icpx build. The build (sycl/README.md) is the check that counts; this only stops clangd from reporting
+# every SYCL name as undeclared.
+CompileFlags:
+  Add: [-I/opt/intel/oneapi/compiler/latest/include]
