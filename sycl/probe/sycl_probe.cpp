@@ -29,8 +29,10 @@ int main() {
         std::string name = d.get_info<info::device::name>();
         std::string drv = d.get_info<info::device::driver_version>();
         double mem = double(d.get_info<info::device::global_mem_size>()) / double(gib);
-        std::printf("[%zu] lz=%d platform='%s' name='%s' driver='%s' mem=%.2fGiB max_alloc=%.1fGiB\n", i,
-                    is_level_zero(d) ? 1 : 0, pname.c_str(), name.c_str(), drv.c_str(), mem,
+        double free_gib = -1.0;
+        if (is_level_zero(d)) free_gib = double(d.get_info<ext::intel::info::device::free_memory>()) / double(gib);
+        std::printf("[%zu] lz=%d platform='%s' name='%s' driver='%s' mem=%.2fGiB free=%.2fGiB max_alloc=%.1fGiB\n", i,
+                    is_level_zero(d) ? 1 : 0, pname.c_str(), name.c_str(), drv.c_str(), mem, free_gib,
                     double(d.get_info<info::device::max_mem_alloc_size>()) / double(gib));
     }
     std::vector<std::shared_ptr<queue>> qs;
