@@ -1,31 +1,419 @@
 #!/usr/bin/env python3
 """Hand fixes on top of the SYCLomatic output (sycl/tools/migrate.sh). Idempotent: re-run after every re-migration.
 
-Each entry is a thing dpct 2025.3 got wrong or could not do, with the reason. The CUDA sources are never touched.
+Each pass is a thing dpct 2025.3 got wrong or could not do, with the reason. The CUDA sources are never touched. Most of
+the reasons were learned the hard way in Strata's port of the same kernels (Strata/sycl/tools/fixups.py) and are
+carried over here; the others came from compiling and running maya's twins.
+
+    sycl/tools/fixups.py [<twin path under sycl/>...]     every twin, or only the ones named
 """
-import pathlib, re
+import bisect, pathlib, re, sys
+from typing import Any, Callable, Iterator
 root = pathlib.Path(__file__).resolve().parents[1]
-changed = 0
+changed = set()
 
 def edit(rel, fn):
     global changed
+    if only and rel not in only and rel not in ("include/dpct/dpct.hpp", "include/dpct/device.hpp"):
+        return
     p = root / rel
     if not p.exists():
         return
     s = p.read_text()
     t = fn(s)
     if t != s:
-        p.write_text(t); changed += 1; print("  fixed", rel)
+        if len(t) - len(s) > max(len(s) // 2, 8192):
+            # No hand fix adds half a file again, nor 8 KB: that is a rewrite repeating text (a span bug in a helper,
+            # which once grew twins to gigabytes a pass at a time). A pass inserts hundreds of bytes per site.
+            raise SystemExit(f"fixups: {rel} would grow from {len(s)} to {len(t)} bytes (rule at line {sys._getframe(1).f_lineno})")
+        p.write_text(t); changed.add(rel); print("  fixed", rel)
 
-def sub(pattern, repl, flags=0):
+def sub(pattern: str, repl: str | Callable[[re.Match[str]], str], flags: int = 0):
     return lambda s: re.sub(pattern, repl, s, flags=flags)
 
-def all_sources():
-    return [str(p.relative_to(root)) for p in (root / "src").rglob("*.cpp")]
+def replaced(old: str, new: str) -> Callable[[str], str]:
+    """A rule for edit() that turns every old into new. Once applied there is nothing to do; a text that holds neither
+    means the tool's output changed under the rule, and that is an error: a rule that matches nothing is removed, not
+    left to miss quietly. What the rule writes may hold what it reads (`q_of(nullptr)->f(nullptr)` holds
+    `f(nullptr)`): that is put out of the way first, or every run would wrap it once more."""
+    keep = "\0"                                             # no source file holds a NUL
 
-# 1. cudaMemcpy / cudaMemset are synchronous. dpct emits `q.memcpy(...)` with no wait where the host buffer is
-#    pageable ("call wait() if needed"), so a caller that reuses such a buffer would race the copy. Every queue
-#    memcpy, memset and fill that is not already waited on gets its .wait() back.
+    def rule(s):
+        if old not in s and new not in s:
+            raise SystemExit(f"fixups: neither {old!r} nor what it becomes is in the twin: the rule is stale")
+        return s.replace(new, keep).replace(old, new).replace(keep, new)
+    return rule
+
+def all_sources():
+    return [str(p.relative_to(root)) for p in (root / "src").rglob("*")            # the twins, and the kernel-local
+            if (p.suffix == ".cpp" or p.name.endswith(".dp.hpp"))                  # headers the tool migrated
+            and (not only or str(p.relative_to(root)) in only)]
+
+def code_spans(s):
+    """The [start, end) spans of s that are code. The comments are left out on purpose: they quote the CUDA source."""
+    spans, i, start, n = [], 0, 0, len(s)
+    while i < n:
+        c = s[i]
+        if s.startswith("//", i):
+            spans.append((start, i))
+            j = s.find("\n", i)
+            i, start = (n, n) if j < 0 else (j, j)
+        elif s.startswith("/*", i):
+            spans.append((start, i))
+            j = s.find("*/", i + 2)
+            i, start = (n, n) if j < 0 else (j + 2, j + 2)
+        elif c == '"' or (c == "'" and (i == 0 or not re.match(r"[\w.)]", s[i - 1]))):   # a literal, not 1'000
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if s[j] == "\\" else 1
+            i = j + 1
+        else:
+            i += 1
+    spans.append((start, n))
+    return [(a, b) for a, b in spans if a < b]
+
+CAPABILITY = 610          # what sycl/tools/fixups.py pass 2 makes the vendored dpct.hpp say
+DEFINED = {"SYCL_LANGUAGE_VERSION", "NDEBUG", "__SYCL_DEVICE_ONLY__"}
+
+def condition_value(cond):
+    """The truth of an #if condition under the port's configuration: capability 610, no HIP, SYCL. None when the
+    condition uses something this cannot decide, and such a line then counts as live, so that no rule skips it on a
+    guess."""
+    e = re.sub(r"//.*", "", cond)
+    e = re.sub(r"/\*.*?\*/", "", e, flags=re.S)
+    e = re.sub(r"__has_builtin\s*\(\s*\w+\s*\)", "0", e)                  # none of AMD's or NVIDIA's builtins
+    e = re.sub(r"defined\s*\(?\s*(\w+)\s*\)?", lambda m: str(int(m.group(1) in DEFINED or m.group(1) == "DPCT_COMPATIBILITY_TEMP")), e)
+    e = re.sub(r"(?<![\w.])(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", e)
+    e = re.sub(r"\b([A-Za-z_]\w*)\b", lambda m: str(CAPABILITY if m.group(1) == "DPCT_COMPATIBILITY_TEMP" else 0), e)
+    e = re.sub(r"(?<![!<>=])=(?!=)", "==", e)
+    e = e.replace("&&", " and ").replace("||", " or ")
+    e = re.sub(r"!(?!=)", " not ", e)
+    try:
+        return bool(eval(e, {"__builtins__": {}}, {}))
+    except Exception:                                        # an expression this does not model
+        return None
+
+def dead_line_spans(s):
+    """The [start, end) spans of the lines the preprocessor takes out (directives included) under the port's
+    configuration: the AMD build's code, the tensor-core branches, anything behind an undecidable condition's sibling."""
+    stack, dead, at, n = [], [], 0, len(s)
+    while at < n:
+        end = s.find("\n", at)
+        end = n if end < 0 else end
+        start = at
+        while end < n and s[end - 1] == "\\":                 # a directive continued with a backslash is one condition
+            end = s.find("\n", end + 1)
+            end = n if end < 0 else end
+        line = s[start:end].replace("\\\n", " ")
+        m = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if m:
+            kind, rest = m.groups()
+            if kind in ("if", "ifdef", "ifndef"):
+                v = condition_value(rest) if kind == "if" else rest.strip() in DEFINED or rest.strip() == "DPCT_COMPATIBILITY_TEMP"
+                if kind == "ifndef":
+                    v = not v
+                stack.append([v, v is True])       # [is this branch live, did an earlier branch fire]
+            elif kind == "elif" and stack:
+                stack[-1] = [False if stack[-1][1] else condition_value(rest), stack[-1][1]]
+            elif kind == "else" and stack:
+                stack[-1] = [False if stack[-1][1] else True, True]
+            elif kind == "endif" and stack:
+                stack.pop()
+            live = False
+        else:
+            live = all(v is not False for v, _ in stack)
+        if not live:
+            dead.append((start, end))
+        at = end + 1
+    return dead
+
+_live_spans = {}
+
+def live_code_spans(s):
+    """The [start, end) spans of s that are code and survive the preprocessor. Comments are left out on purpose (they
+    quote the CUDA source), and so is what the port never compiles: a rewriter has no business there. A pass asks
+    for the spans of one text a dozen times; they are kept by content, so that is computed once."""
+    spans = _live_spans.get(s)
+    if spans is not None:
+        return spans
+    dead, out, j = dead_line_spans(s), [], 0
+    for a, b in code_spans(s):                             # both lists are sorted and disjoint: one walk subtracts them
+        if a >= b:
+            continue
+        while j < len(dead) and dead[j][1] <= a:
+            j += 1
+        k, start = j, a
+        while k < len(dead) and dead[k][0] < b:
+            if start < dead[k][0]:
+                out.append((start, dead[k][0]))
+            start, k = max(start, dead[k][1]), k + 1
+        if start < b:
+            out.append((start, b))
+    if len(_live_spans) >= 64:
+        _live_spans.clear()
+    _live_spans[s] = out
+    return out
+
+def over_code(s, fn):
+    """fn over the live code of s; everything else is kept as it is."""
+    out, at = [], 0
+    for a, b in live_code_spans(s):
+        out.append(s[at:a])
+        out.append(fn(s[a:b]))
+        at = b
+    out.append(s[at:])
+    return "".join(out)
+
+def call_arguments(s, open_paren):
+    depth, args, begin, k = 0, [], open_paren + 1, open_paren
+    while True:
+        c = s[k]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                args.append(s[begin:k].strip())
+                return args, k + 1
+        elif c == "," and depth == 1:
+            args.append(s[begin:k].strip())
+            begin = k + 1
+        k += 1
+
+def calls(table):
+    """A rule rewriting every call of table's names outside comments: table[name](argument texts) makes the
+    replacement. A call inside another's arguments is rewritten in the next round, on the text the outer one made."""
+    names = re.compile(r"(?<![\w])(" + "|".join(sorted(map(re.escape, table), key=len, reverse=True)) + r")\(")
+    def one_round(s):
+        return over_code(s, lambda code: _rewrite_in(code, names, table))
+    def fn(s):
+        for round_no in range(1, 101):
+            t = one_round(s)
+            if t == s:
+                return s
+            s = t
+        raise SystemExit(f"fixups: a call rule reproduces its own match (100 rounds in): {table.keys()}")
+    return fn
+
+def _rewrite_in(code, names, table):
+    out, i = [], 0
+    for m in names.finditer(code):
+        if m.start() < i:
+            continue
+        args, end = call_arguments(code, m.end() - 1)
+        out.append(code[i:m.start()])
+        out.append(table[m.group(1)](args))
+        i = end
+    out.append(code[i:])
+    return "".join(out)
+
+# With twin paths as arguments only those are worked on (tools/migrate.sh passes the files it migrated), so that
+# repair loops running side by side never rewrite each other's files; without arguments, all of them.
+only = set(sys.argv[1:])
+for rel in sorted(only):
+    if not (root / rel).is_file():
+        raise SystemExit(f"fixups: {rel} is not a file under sycl/ (name twins as sycl/ sees them, like src/kernels/cuda/glm_fast.dp.cpp)")
+
+# 1. What one twin needs on its own is its own file: tools/fixups.d/<the twin's path under sycl/, .cpp -> .py>, e.g.
+#    fixups.d/src/kernels/cuda/glm_fast.dp.py for sycl/src/kernels/cuda/glm_fast.dp.cpp. It defines
+#    apply(edit, sub, replaced, calls): edit is bound to that twin, the others are the helpers defined above. It runs
+#    first, on the tool's raw output, so that the passes below see what it made (a copy it writes gets its wait from
+#    pass 5 like any other). So twins can be repaired one at a time, without two of them meeting in this file. A
+#    fragment whose twin is gone is an error: its rules would silently stop running.
+fragments = root / "tools" / "fixups.d"
+for path in sorted(fragments.rglob("*.py")) if fragments.exists() else []:
+    rel = path.relative_to(fragments).as_posix()[:-3]          # the twin's path under sycl/, .py taken off
+    if not (root / rel).exists() and (root / (rel + ".cpp")).exists():
+        rel += ".cpp"                                          # a .cu's twin: x.dp.py stands for x.dp.cpp
+    if not (root / rel).exists():
+        raise SystemExit(f"fixups: {path.relative_to(root)} has no twin to work on: sycl/{rel} does not exist")
+    namespace: dict[str, Any] = {"__file__": str(path)}
+    exec(compile(path.read_text(), str(path), "exec"), namespace)
+    if "apply" not in namespace:
+        raise SystemExit(f"fixups: {path.relative_to(root)} defines no apply(edit, sub, replaced, calls)")
+    namespace["apply"](lambda fn, rel=rel: edit(rel, fn), sub, replaced, calls)
+
+# 2. The port is a pre-Volta device as far as the kernels are concerned. The CUDA sources branch on the compute
+#    capability in 35 places; dpct bakes in 900, which switches every sm_80+ path on: the tensor-core kernels written
+#    in inline PTX (mma.sync, ldmatrix), cp.async pipelines, EXL3_TC, the wmma variant. None of that exists in SYCL
+#    here yet (the XMX versions are the tuning goal's work), and each of those paths has the plain alternative the
+#    source ships for the older NVIDIA cards. 610 is a Pascal with __dp4a: every `>= 700` / `>= 800` branch is off,
+#    every `< 700` one on, by one definition instead of 35 edits.
+edit("include/dpct/dpct.hpp", sub(r"^#define DPCT_COMPATIBILITY_TEMP \(\d+\)", "#define DPCT_COMPATIBILITY_TEMP (610)", re.M))
+
+# 2b. dpct opens every migrated main file with `#define DPCT_PROFILING_ENABLED`, which makes its default queue a
+#     profiling queue (sycl/include/dpct/device.hpp) so that event timing works. With the prelude (tools/dpct-prelude.h)
+#     the tool's prologue lands in the prelude instead of the twin, and the define goes missing: in some translation
+#     units of the inline function that creates the queue, and not in others. It goes back in front of the first include.
+for rel in all_sources():
+    if rel.endswith((".dp.cpp", "_parity.cpp")) and "#define DPCT_PROFILING_ENABLED" not in (root / rel).read_text():
+        edit(rel, sub(r"^(#include <sycl/sycl.hpp>)", r"#define DPCT_PROFILING_ENABLED\n\1", re.M))
+
+# 2c. The same capability at run time. maya's launchers ask the device for its compute capability in 21 places and pick
+#     the kernel by the answer. The tool reads it off the device's version string, which on an Intel GPU is the
+#     driver's ('20.1.0' on an Arc Pro B60): every `>= 7` / `>= 8` gate then takes a path pass 2 compiled out, and
+#     qsa_prompt_attn runs with every matrix product compiled to nothing. The device answers what pass 2 compiles for.
+_VERSION_HEAD = "static void get_version(const sycl::device &dev, int &major, int &minor) {\n"
+edit("include/dpct/device.hpp", replaced(
+    _VERSION_HEAD +
+    "  // Version string has the following format:\n"
+    "  // a. OpenCL<space><major.minor><space><vendor-specific-information>\n"
+    "  // b. <major.minor>\n"
+    "  std::string ver;\n"
+    "  ver = dev.get_info<sycl::info::device::version>();\n"
+    "  std::string::size_type i = 0;\n"
+    "  while (i < ver.size()) {\n"
+    "    if (isdigit(ver[i]))\n"
+    "      break;\n"
+    "    i++;\n"
+    "  }\n"
+    "  if (i < ver.size())\n"
+    "    major = std::stoi(&(ver[i]));\n"
+    "  else\n"
+    "    major = 0;\n"
+    "  while (i < ver.size()) {\n"
+    "    if (ver[i] == '.')\n"
+    "      break;\n"
+    "    i++;\n"
+    "  }\n"
+    "  i++;\n"
+    "  if (i < ver.size())\n"
+    "    minor = std::stoi(&(ver[i]));\n"
+    "  else\n"
+    "    minor = 0;\n"
+    "}\n",
+    f"static void get_version(const sycl::device &, int &major, int &minor) {{\n"
+    "  // The port is compiled for one compute capability (tools/fixups.py, pass 2), and every device reports that one\n"
+    "  // here: maya's launchers choose their kernels by it and must choose the ones that were compiled. The device's\n"
+    "  // own version string is its driver's ('20.1.0' on an Arc Pro B60), not a compute capability.\n"
+    f"  major = {CAPABILITY // 100};\n"
+    f"  minor = {CAPABILITY % 100 // 10};\n"
+    "}\n"))
+
+# 2d. The device manager lives until the process ends. It is a static created inside main, so it is destroyed before
+#     every static whose destructor was registered before main (a constant-initialized pointer to an arena), and its
+#     destruction deletes the queues: such a destructor then frees through a null queue and the process dies at exit
+#     (glm_hc_parity's arena; the engine's session cleanup is written the same way). CUDA's cudaFree has no such order.
+edit("include/dpct/device.hpp", replaced(
+    "  static dev_mgr &instance() {\n"
+    "    static dev_mgr d_m;\n"
+    "    return d_m;\n"
+    "  }\n",
+    "  static dev_mgr &instance() {\n"
+    "    // The port's one device manager lives until the process ends (tools/fixups.py, pass 2d): a static object\n"
+    "    // whose destructor frees device memory runs after every manager made inside main is gone.\n"
+    "    static dev_mgr *d_m = new dev_mgr;\n"
+    "    return *d_m;\n"
+    "  }\n"))
+
+# 3. CUDA intrinsics and type spellings that dpct left in the text. The explicitly rounded ones keep their rounding
+#    (sycl/include/maya/sycl_math.hpp: a plain + could be fused with a neighbouring product into one FMA). There is
+#    no __nanosleep on SYCL: a spin stays a spin. __trap() marks a tensor-core path that is compiled but cannot be
+#    reached: its launcher refuses this device. (A .cu no longer reaches the rounded ones here: the prelude the tool
+#    parses with, tools/dpct-prelude.h, spells them as the helpers from the start. The entries stay for a twin made
+#    before that, and for any call the tool still expands.)
+CUDA_MATH: dict[str, Callable[[list[str]], str]] = {name: (lambda a, f=name[2:]: f"maya::gpuport::{f}({a[0]}, {a[1]})")   # f[2:]: the helper has no leading __
+             for name in ("__fadd_rn", "__fsub_rn", "__fmul_rn", "__fdiv_rn")}
+CUDA_MATH.update({
+    "__fmaf_rn": lambda a: f"maya::gpuport::fmaf_rn({a[0]}, {a[1]}, {a[2]})",
+    "__float_as_uint": lambda a: f"sycl::bit_cast<uint32_t>({a[0]})",
+    "__uint_as_float": lambda a: f"sycl::bit_cast<float>({a[0]})",
+    "__isnanf": lambda a: f"sycl::isnan({a[0]})",
+    "__isinff": lambda a: f"sycl::isinf({a[0]})",
+    "__ldg": lambda a: f"*({a[0]})",
+    "__half2float": lambda a: f"((float) ({a[0]}))",
+    "__float2half": lambda a: f"(sycl::half({a[0]}))",
+    "__half22float2": lambda a: f"(({a[0]}).convert<float>())",
+    "__low2float": lambda a: f"((float) ({a[0]}).x())",
+    "__hfma2": lambda a: f"(({a[0]}) * ({a[1]}) + ({a[2]}))",
+    "__bfloat162float": lambda a: f"((float) ({a[0]}))",
+    "clock64": lambda a: "maya::gpuport::dev_clock64()",
+})
+CUDA_TEXT = [(r"(?<![\w])__nv_bfloat162\b", "sycl::ext::oneapi::bfloat16"),
+             (r"(?<![\w])__nv_bfloat16\b", "sycl::ext::oneapi::bfloat16"),
+             (r"(?<![\w])__half2\b", "sycl::half2"),
+             (r"(?<![\w])__half\b", "sycl::half"),
+             (r"__nanosleep\(\d+\);", "/* spin (no __nanosleep on SYCL) */;"),
+             (r"\b__trap\(\);", "/* unreachable on SYCL: the launcher refuses this device */"),
+             (r"\(const volatile sycl::", "(const sycl::")]
+def cuda_spellings(s):
+    s = calls(CUDA_MATH)(s)
+    for pattern, repl in CUDA_TEXT:
+        s = over_code(s, lambda code, p=pattern, r=repl: re.sub(p, r, code))
+    return s
+for rel in all_sources():
+    edit(rel, cuda_spellings)
+
+# 3b. A definition the tool left its CUDA specifiers on, in a branch that was not the one it assumed live (exl3's
+#     dot4_acc, the CUDA-core product the port now uses instead of the tensor cores). Device-inline in SYCL is
+#     dpct's __dpct_inline__.
+for rel in all_sources():
+    edit(rel, lambda s: over_code(s, lambda code: re.sub(r"^__device__\s+__forceinline__\s+", "__dpct_inline__ ", code, flags=re.M)))
+
+# 3c. SYCL_EXTERNAL marks a function callable from device code in another translation unit, and the compiler refuses
+#     it on a function without external linkage. The tool puts it on the file-scope device helpers of glm_fast and
+#     iq_kernels, and on member functions of classes there, which sit in an anonymous namespace: there it is dropped
+#     (a function the compiler sees whole needs no mark).
+def anonymous_namespace_spans(s):
+    braces, depth, i, n = [], 0, 0, len(s)
+    while i < n:                                            # every brace outside comments and literals, with its depth
+        c = s[i]
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+        elif s.startswith("/*", i):
+            j = s.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif c in "\"'":
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if s[j] == "\\" else 1
+            i = j + 1
+        else:
+            if c in "{}":
+                depth += 1 if c == "{" else -1
+                braces.append((i, depth))
+            i += 1
+    spans = []
+    for m in re.finditer(r"\bnamespace\s*(?:\[\[[^\]]*\]\]\s*)?\{", s):
+        opened = next((d for k, d in braces if k == m.end() - 1), None)
+        close = next((k for k, d in braces if k > m.end() and d == opened - 1), None) if opened else None
+        if close is not None:
+            spans.append((m.end(), close))
+    return spans
+
+def strip_sycl_external(s):
+    anonymous = anonymous_namespace_spans(s)
+    inside = sorted((max(a, x), min(b, y)) for a, b in live_code_spans(s) for x, y in anonymous)
+    out, at = [], 0
+    for x, y in inside:
+        if x >= y or y <= at:                         # empty, or covered by what came out already (nested namespaces)
+            continue
+        x = max(x, at)
+        out.append(s[at:x])
+        out.append(re.sub(r"^([ \t]*)SYCL_EXTERNAL (?=\S)", r"\1", "\n" + s[x:y], flags=re.M)[1:])   # ^ must not match the span's own start
+        at = y
+    out.append(s[at:])
+    return "".join(out)
+for rel in all_sources():
+    edit(rel, strip_sycl_external)
+
+# 4. Every queue pointer the tool casts out of a stream goes through maya::gpuport::q_of() (sycl/include/maya/
+#    sycl_queue.hpp): maya's launchers take a CUDA stream and null means the default stream, which dpct's cast
+#    would dereference (a null sycl::queue*). The same rule mends the casts that bind to the wrong operand
+#    ((dpct::queue_ptr)stream->memcpy(...) is a cast of the member call's result). A static_cast in the CUDA source
+#    comes out as static_cast<dpct::queue_ptr>(...): the null gets through there the same way.
+def q_of(s):
+    return over_code(s, lambda code: re.sub(
+        r"static_cast<\s*dpct::queue_ptr\s*>\s*\(\s*(\w+)\s*\)|\(dpct::queue_ptr\)\s*(\w+)",
+        r"maya::gpuport::q_of(\1\2)", code))
+for rel in all_sources():
+    edit(rel, q_of)
+
+# 5. cudaMemcpy / cudaMemset are synchronous. dpct emits `q.memcpy(...)` with no wait where the host buffer is
+#    pageable ("call wait() if needed"), so a caller that reuses such a buffer would race the copy. Every copy,
+#    set or fill on the default queue that is not already waited on gets its .wait() back. A copy on a caller's
+#    stream stays asynchronous, as it was: in the kernel library those are device-to-device or from pinned memory.
 def wait_queue_copies(s):
     out, i = [], 0
     for m in re.finditer(r"(q_ct1|dpct::get_in_order_queue\(\))\.(memcpy|memset|fill)\(", s):
@@ -44,11 +432,20 @@ def wait_queue_copies(s):
 for rel in all_sources():
     edit(rel, wait_queue_copies)
 
-# 2. DPCT1009: cudaGetErrorString(e) came out as get_error_string_dummy(e), a placeholder that prints nothing useful.
-for rel in all_sources():
-    edit(rel, sub(r"get_error_string_dummy\(\w+\)", '"SYCL error (its message is on stderr above)"'))
+# 5b. (Strata, 2026-10-01) A cudaMemcpy on the legacy default stream also waits for every earlier launch on the
+#     device's other streams. `get_in_order_queue().memcpy(...)` does not, so a parity test that launches kernels on
+#     its own queue and copies the result back on the default one could read it before the kernel finished. In the
+#     parity programs every default-queue copy and set first drains the device's queues.
+for p in sorted((root / "src" / "kernels").glob("*_parity.cpp")):
+    edit(str(p.relative_to(root)), sub(r"(?<!queues_wait_and_throw\(\), )dpct::get_in_order_queue\(\)(\s*)\.(memcpy|memset)\(",
+                                       r"(dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())\1.\2("))
 
-# 3. DPCT1009: dpct emptied `check(cudaError_t e, ...)`, whose body compared against cudaSuccess and printed
+# 6. DPCT1009: cudaGetErrorString(e) came out as dpct::get_error_string_dummy(e), a placeholder that prints nothing
+#    useful. The namespace prefix goes with it: a literal after `dpct::` is not an expression.
+for rel in all_sources():
+    edit(rel, sub(r"\b(?:dpct::)?get_error_string_dummy\(\w+\)", '"SYCL error (its message is on stderr above)"'))
+
+# 7. DPCT1009: dpct emptied `check(cudaError_t e, ...)`, whose body compared against cudaSuccess and printed
 #    cudaGetErrorString(e). Nothing was checked any more, so a failed copy or allocation went unnoticed and a parity
 #    test could still print its OK line. The CUDA semantics come back: err0 is 0 on success.
 CHECK_BODY = ('void check(dpct::err0 e, const char *what) {\n'
@@ -60,7 +457,7 @@ CHECK_BODY = ('void check(dpct::err0 e, const char *what) {\n'
 for rel in all_sources():
     edit(rel, sub(r"void check\(dpct::err0 e, const char \*what\) \{\n\}", lambda m: CHECK_BODY))   # a callable: no template escapes
 
-# 4. A program that finds no GPU. dpct's first migrated CUDA call asks for the default device, and the SYCL runtime
+# 8. A program that finds no GPU. dpct's first migrated CUDA call asks for the default device, and the SYCL runtime
 #    aborts with a core dump and "No device of requested type available", naming neither ONEAPI_DEVICE_SELECTOR nor the
 #    GPUs of the PC. maya::gpuport::require_gpu() answers first (sycl/include/maya/sycl_queue.hpp).
 def require_gpu_in_main(s):
@@ -70,9 +467,709 @@ def require_gpu_in_main(s):
     if not m:
         return s
     who = "argv[0]" if "argv" in m.group(1) else '"maya"'
-    s = s[:m.end()] + f"    maya::gpuport::require_gpu({who});\n" + s[m.end():]
-    return s.replace("#include <dpct/dpct.hpp>\n", '#include <dpct/dpct.hpp>\n#include "maya/sycl_queue.hpp"\n', 1)
+    return s[:m.end()] + f"    maya::gpuport::require_gpu({who});\n" + s[m.end():]
 for rel in all_sources():
     edit(rel, require_gpu_in_main)
 
-print(f"fixups: {changed} file(s) changed")
+# 9. The doorbell (Strata's own kernels, same code here). `volatile` device loads and stores of host-mapped flags do
+#    not bypass the GPU caches on Intel: the spin read its first value from cache forever. The accesses that go to
+#    memory are the uncached hints of sycl/include/maya/sycl_doorbell.hpp. Every device spin is bounded, and by a
+#    value chosen per device at run time (spin_max(queue)), because an unbounded spin that never sees its flag makes
+#    the xe driver reset the GPU. The payload doorbell_publish writes for the host gets the same hint: a plain store
+#    to host memory reaches the host only when the kernel ends on an Arc (xe).
+SPIN = "    for (uint32_t spin = 0; spin < spin_max && maya::gpuport::sys_load(flag) %s; ++spin) {}"
+WAIT_KERNELS = (("doorbell_wait_kernel", "doorbell_wait"), ("wait_flag_ge_or_kernel", "wait_flag_ge_or"),
+                ("wait_flag_ge_kernel", "wait_flag_ge"))
+def function_span(s, signature):
+    a = s.find(signature)
+    if a < 0:
+        return None
+    depth = 0
+    for k in range(s.find("{", a), len(s)):
+        depth += (s[k] == "{") - (s[k] == "}")
+        if depth == 0:
+            return a, k + 1
+def doorbell(s):
+    s = sub(r"^(\s*)\*\(volatile uint32_t\*\) seq = \*\(volatile uint32_t\*\) seq \+ 1u;",
+            r"\1maya::gpuport::sys_store(seq, maya::gpuport::sys_load(seq) + 1u);", re.M)(s)
+    for old, new in (("    const uint32_t want = *seq;", "    const uint32_t want = maya::gpuport::sys_load(seq);"),
+                     ("    if (*skip == value) return;", "    if (maya::gpuport::sys_load(skip) == value) return;"),
+                     ("    *skip = ring;\n}", "    maya::gpuport::sys_store(skip, ring);\n}")):
+        s = s.replace(old, new)
+    for cond in ("!= want", "< value"):
+        s = s.replace("    while (*flag %s) {}   // Pascal (sm_6x) has no __nanosleep: a plain spin" % cond, SPIN % cond)
+        s = s.replace("    while (*flag %s) /* spin (no __nanosleep on SYCL) */;" % cond, SPIN % cond)
+    span = function_span(s, "void doorbell_publish_kernel(")
+    if span:
+        a, b = span
+        body = s[a:b]
+        for old, new in (("x_out[i] = x[i];", "maya::gpuport::sys_store_mapped(x_out + i, x[i]);"),
+                         ("ids_out[item_ct1.get_local_id(2)] = ids[item_ct1.get_local_id(2)];",
+                          "maya::gpuport::sys_store_mapped(ids_out + item_ct1.get_local_id(2), ids[item_ct1.get_local_id(2)]);"),
+                         ("w_out[item_ct1.get_local_id(2)] = w[item_ct1.get_local_id(2)];",
+                          "maya::gpuport::sys_store_mapped(w_out + item_ct1.get_local_id(2), w[item_ct1.get_local_id(2)]);")):
+            body = body.replace(old, new)
+        s = s[:a] + body + s[b:]
+    # each waiting kernel takes the bound as a `uint32_t spin_max` argument and its launcher passes spin_max(queue)
+    for kernel, launcher in WAIT_KERNELS:
+        m = re.search(r"(__dpct_inline__ void " + kernel + r"\([^)]*?)\)(\s*\{)", s)
+        if m and "spin_max" not in m.group(1):
+            s = s[:m.start()] + m.group(1) + ", uint32_t spin_max)" + m.group(2) + s[m.end():]
+        call = re.compile(r"\b(" + kernel + r"\((?:[^()]|\([^()]*\))*?)\);")
+        s = call.sub(lambda c: c.group(0) if "spin_max" in c.group(1) else c.group(1) + ", spin_max);", s)
+        h = re.search(r"^(void " + launcher + r"\([^)]*\)(?: try)? \{\n)", s, re.M)
+        if h and "maya::gpuport::spin_max(" not in s[h.end():h.end() + 200]:
+            at = h.end()
+            guard = re.match(r"    if \([^\n]*\) return;\n", s[at:])   # a null-argument guard stays first
+            if guard:
+                at += guard.end()
+            s = s[:at] + "    const uint32_t spin_max = maya::gpuport::spin_max(*maya::gpuport::q_of(stream));\n" + s[at:]
+    return s
+for rel in ("src/kernels/cuda/elementwise.dp.cpp", "src/kernels/cuda/verify_kernels.dp.cpp"):
+    edit(rel, doorbell)
+
+# 10. dpct's static global_memory / constant_memory objects are destroyed after the default queue at exit and
+#     segfault in queue::get_device(). Heap-allocate them and never delete: the process is exiting anyway (Strata).
+for rel in all_sources():
+    edit(rel, sub(r"^inline (dpct::(?:global|constant)_memory<(?:[^<>]|<[^<>]*>)*>)\s+(\w+)\(",
+                  r"inline \1& \2 = *new \1(", re.M))
+
+# 11. (Strata) IQ4_XS in native_mmvq: dpct turned the __constant__ table into a kernel argument and gave that trait
+#     a 3-argument load(), which the shared multi-column kernel cannot call. A constexpr copy of the table restores
+#     the 2-argument form.
+def mmvq(s):
+    if "kIq4nlTable" in s: return s   # already applied (the table is the marker)
+    m = re.search(r"iq4nl_values[^;{]*\(sycl::range\(16\), \{([^}]*)\}", s, re.S)
+    if not m: return s
+    table = "static constexpr int8_t kIq4nlTable[16] = {%s};\n" % " ".join(m.group(1).split())
+    s = s.replace("__dpct_inline__ sycl::int2 iq4_table_lookup(", table + "__dpct_inline__ sycl::int2 iq4_table_lookup(", 1)
+    overloads = (("    static float apply(const W &r, const Q81Block *__restrict__ x, int k,\n                       int8_t *iq4nl_values) {",
+                  "    static float apply(const W &r, const Q81Block *__restrict__ x, int k) { "
+                  "return apply(r, x, k, const_cast<int8_t*>(kIq4nlTable)); }\n"),
+                 ("    static W load(const Block* __restrict__ w, int iqs, int8_t *iq4nl_values) {",
+                  "    static W load(const Block* __restrict__ w, int iqs) { "
+                  "return load(w, iqs, const_cast<int8_t*>(kIq4nlTable)); }\n"))
+    for signature, forwarding in overloads:
+        s = s.replace(signature, forwarding + signature, 1)
+    return s
+edit("src/kernels/cuda/native_mmvq.dp.cpp", mmvq)
+
+# 12. (Strata, A770) Only subgroup row zero reaches the native router's synchronization: the other rows have
+#     returned. CUDA's early-exit block pattern must not become a divergent SYCL work-group barrier.
+edit("src/kernels/cuda/native_router.dp.cpp", lambda s: s.replace(
+    "    item_ct1.barrier(sycl::access::fence_space::local_space);",
+    "    sycl::group_barrier(item_ct1.get_sub_group());"))
+
+# 13. %globaltimer: there is no device-side wall clock in SYCL here, so the verify-window stage profiler reads zeros
+#     (maya::gpuport::dev_clock64, sycl/include/maya/sycl_math.hpp).
+edit("src/kernels/cuda/verify_kernels.dp.cpp", lambda s: s.replace(
+    'asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));',
+    "t = maya::gpuport::dev_clock64();"))
+
+# 14. sycl::free takes void*; the parity programs free const device pointers.
+for rel in all_sources():
+    edit(rel, sub(r"\bsycl::free\((?!\(void \*\))([\w.\[\]>-]+),", r"sycl::free((void *) \1,"))
+
+# 15. The headers of the helpers the passes wrote in. Applied once, after the last pass that names a helper
+#     (pass 21), because a header brought in early is a header a later pass cannot add to.
+HEADERS = (("maya/sycl_math.hpp", r"maya::gpuport::(?:fadd_rn|fsub_rn|fmul_rn|fdiv_rn|fmaf_rn|dev_clock64)\("),
+           ("maya/sycl_doorbell.hpp", r"maya::gpuport::(?:sys_load(?:_mapped)?|sys_store(?:_mapped)?|dev_load|dev_store|spin_max)\("),
+           ("maya/sycl_queue.hpp", r"maya::gpuport::(?:q_of|require_gpu)\("))
+def bring_headers(s):
+    # The block right after the tool's own include holds the helpers' in the table's order, whatever order they were
+    # added in: a rule added later met a tree where the others stood already, and two adjacent #include lines came out
+    # swapped against one clean application (six twins, 2026-11-25).
+    anchor, names = "#include <dpct/dpct.hpp>\n", [h for h, _ in HEADERS]
+    if anchor not in s:
+        return s
+    start = s.index(anchor) + len(anchor)
+    at, block = start, []
+    while True:
+        m = re.match(r'#include "(maya/[a-z_]+\.hpp)"\n', s[at:])
+        if not m or m.group(1) not in names:
+            break
+        block.append(m.group(1))
+        at += m.end()
+    rest = s[:start] + s[at:]
+    wanted = [h for h, used in HEADERS
+              if h in block or (re.search(used, s) and f'#include "{h}"\n' not in rest)]
+    return s if wanted == block else s[:start] + "".join(f'#include "{h}"\n' for h in wanted) + s[at:]
+# 16. DPCT1050: the tool lists one dpct_kernel_name entry per template parameter of the kernel the lambda calls, and
+#     writes a placeholder where the call relies on a default (iq_kernels' grouped GEMM names three, exl3's mv_kernel
+#     one). The list only names the kernel, and a specialization that differs in a defaulted argument is the same
+#     code, so the trailing placeholders go. One that is not trailing is something else: that is left for a person.
+DPCT1050_PLACEHOLDER = "dpct_placeholder /*Fix the type mannually*/"
+_esc = re.escape(DPCT1050_PLACEHOLDER)
+TRAILING_PLACEHOLDERS = re.compile(r",\s*" + _esc + r"(?=\s*(?:,\s*" + _esc + r"\s*)*>>)")
+for rel in all_sources():
+    edit(rel, lambda s: TRAILING_PLACEHOLDERS.sub("", s))
+left = [rel for rel in all_sources() if DPCT1050_PLACEHOLDER in (root / rel).read_text()]
+if left:
+    raise SystemExit(f"fixups: a {DPCT1050_PLACEHOLDER} that is not trailing, for a person to fill in: {' '.join(left)}")
+
+# 17. ggml-common.h has a SYCL declaration mode: sycl::half for CUDA's half, and the IQ tables as plain const arrays,
+#     which device code reads the way the CUDA source read its __constant__ ones. The twin names that mode, and the
+#     threading the tool did instead is undone. Parsed in CUDA mode it had turned each __constant__ table into a
+#     dpct::global_memory and a kernel argument (a launcher initialises it, a lambda captures a copy, a kernel takes
+#     it), and from there a parameter of every device function that reads the table, under the table's own name: one
+#     name per call whatever the quant type needs (DPCT1084), which did not compile (iq_kernels), and in a macro,
+#     four parameters of one name (glm_fast). The functions index the tables by name, so with the parameters and the
+#     arguments gone they read the header's arrays, and every signature is the source's again.
+TABLES = r"(iq2xxs_grid|iq2xs_grid|iq2s_grid|iq3xxs_grid|iq3s_grid|iq1s_grid_gpu|kmask_iq2xs|ksigns_iq2xs|ksigns64|kvalues_iq4nl)"
+GAP = r"(?:\s|\\\n)*"                               # whitespace, with a macro's line continuations in it
+TABLE_PARAMETER = r"(?:const )?(?:uint64_t|uint32_t|uint8_t|int8_t) \*" + TABLES + r"(?![\w\[])"
+TABLE_ARGUMENT = TABLES + r"(?!\s*[+\-])(?!\s*[\w[(.])"
+
+
+def threaded_bodies(s):
+    """The bodies of the functions the tool gave a table-named parameter: there, and only there, a bare table name
+    passes such a parameter on. Elsewhere it is the header's array (maya's source hands GLMF_IQ_F iq2xs_grid)."""
+    spans, end = [], 0
+    for m in re.finditer(TABLE_PARAMETER, s):
+        if m.start() < end:
+            continue
+        k, depth = m.end(), 0
+        while k < len(s) and depth >= 0:                 # to the end of the parameter list
+            depth += (s[k] == "(") - (s[k] == ")")
+            k += 1
+        brace, semi = s.find("{", k), s.find(";", k)
+        if brace < 0 or 0 <= semi < brace:               # a declaration: there is no body to walk into
+            end = k
+            continue
+        k, depth = brace + 1, 1
+        while k < len(s) and depth:
+            depth += (s[k] == "{") - (s[k] == "}")
+            k += 1
+        spans.append((brace + 1, k - 1))
+        end = k - 1
+    return spans
+
+
+def keeps_its_table(s):
+    """The functions that take a table pointer under a name of their own, as get_int_from_table_16 takes 'table': the
+    tool threaded nothing through those, so their callers keep the argument."""
+    pointer = r"(?:const )?(?:uint64_t|uint32_t|uint8_t|int8_t) \*"
+    names = []
+    for m in re.finditer(r"(\w+)\s*\(((?:[^(){}]|\([^()]*\))*)\)\s*(?:const\s*)?\{", s):
+        if not re.search(pointer + TABLES + r"(?![\w\[])", m.group(2)) and re.search(pointer + r"(?!" + TABLES[1:-1] + r")\w+", m.group(2)):
+            names.append(m.group(1))
+    return sorted(set(names))
+
+
+def untangle_tables(s):
+    s = re.sub(r"\b" + TABLES + r"\.init\([^;]*\);[ \t]*", "", s)
+    copy = TABLES + r"_ptr_ct\d+(?![\w])"
+    s = re.sub(r"\bauto " + copy + r" = \w+\.get_ptr\(\);[ \t]*", "", s)
+    kept = keeps_its_table(s)
+    for a, b in reversed(threaded_bodies(s)):
+        body = s[a:b]
+        for name in kept:                               # the argument these take is held behind a NUL while the rest goes
+            body = re.sub(r"(\b" + name + r"\((?:[^()]|\([^()]*\))*?,)(" + GAP + r")(" + TABLES + r")(?=" + GAP + r"[)\\])",
+                          r"\1\2\0\3", body)
+        for pattern, repl in ((r"," + GAP + copy, ""), (r"," + GAP + TABLE_ARGUMENT, ""),
+                              (r"\(" + GAP + TABLE_ARGUMENT + GAP + r"\)", "()"), (r"\(" + GAP + TABLE_ARGUMENT + GAP + r",", "(")):
+            body = re.sub(pattern, repl, body)
+        s = s[:a] + body + s[b:]
+    for thing in (copy, TABLE_PARAMETER):
+        s = re.sub(r"," + GAP + thing, "", s)
+        s = re.sub(r"\(" + GAP + thing + GAP + r"\)", "()", s)
+        s = re.sub(r"\(" + GAP + thing + GAP + r",", "(", s)
+    return re.sub(r"^[ \t]*\\[ \t]*\n", "", s.replace("\0", ""), flags=re.M)
+
+
+for rel in all_sources():
+    text = (root / rel).read_text()
+    if "#define GGML_COMMON_DECL_CUDA" in text:
+        edit(rel, untangle_tables)
+    edit(rel, sub(r"#define GGML_COMMON_(DECL|IMPL)_CUDA\b", r"#define GGML_COMMON_\1_SYCL"))
+
+# 18. The kernel-name tag the tool writes for a kernel that sits in a named namespace is a qualified elaborated type,
+#     `dpct_kernel_name<class tc::gemm_kernel_2298b6, ...>`: that declares nothing, and names a class the namespace
+#     does not have. The tag only has to be unique, so the namespace becomes part of the name.
+for rel in all_sources():
+    edit(rel, sub(r"dpct_kernel_name<class (\w+)::(\w+)", r"dpct_kernel_name<class \1_\2"))
+
+# 19. DPCT1111: where the source asked CUDA's occupancy calculator, the tool asks its own and leaves the kernel's
+#     shared memory size for a person to fill in (`0 + dpct_placeholder`). Zero is that function's own default: the
+#     estimate then leaves shared memory out, which can only misjudge how many work-groups fit. A twin's file under
+#     tools/fixups.d/ gives the exact size where it is a plain sizeof. Any other placeholder stops the tool.
+for rel in all_sources():
+    edit(rel, lambda s: s.replace("0 + dpct_placeholder /* total share local memory size */", "0"))
+left = [rel for rel in all_sources() if "dpct_placeholder" in (root / rel).read_text()]
+if left:
+    raise SystemExit(f"fixups: a dpct_placeholder is left, for a person to fill in: {' '.join(left)}")
+
+# 20. __ldg through a C-style cast. The tool replaces __ldg(p) by *p, and for a cast to float it prints the operand
+#     without the cast: `__ldg((const float*) blk)` became `*blk`, the block's first byte read as its scale (s_gemv's
+#     Q8_K activation, thousands off, and no diagnostic: a byte converts to float). The CUDA source says what each
+#     site reads; a site in neither form stops the tool, as does an __ldg of a shape this pass does not know.
+LDG_THROUGH_CAST = re.compile(r"__ldg\s*\(\s*\(\s*(?:const\s+)?([A-Za-z_][\w \t]*?)\s*\*\s*\)\s*([A-Za-z_]\w*)\s*\)")
+LDG_ANY_PAREN = re.compile(r"__ldg\s*\(\s*\(")
+LDG_KEPT = re.compile(r"\*\s*\(\s*const\s+([\w \t]+?)\*\s*\)\s*(\w+)\b")
+LDG_NOTE = r"/\*\s*DPCT1098:(?:[^*]|\*(?!/))*\*/\s*"
+LDG_TYPE_NAMES = {"unsigned short": "uint16_t", "unsigned int": "uint32_t", "unsigned long long": "uint64_t",
+                  "signed char": "int8_t", "unsigned char": "uint8_t", "short": "int16_t", "long long": "int64_t"}
+
+
+def ldg_type(ty):
+    return LDG_TYPE_NAMES.get(" ".join(ty.split()), " ".join(ty.split()))
+
+
+def ldg_cast(twin, cuda):
+    text = cuda.read_text(errors="replace")
+    sites = [(ldg_type(ty), var) for ty, var in LDG_THROUGH_CAST.findall(text)]
+    unknown = len(LDG_ANY_PAREN.findall(text)) - len(sites)
+    if unknown:
+        raise SystemExit(f"fixups: {cuda.name} has {unknown} __ldg(...) of a parenthesized operand in a shape pass 20 does not read")
+
+    def rule(s):
+        for ty, var in sorted(set(sites)):
+            kept = sum((ldg_type(t), v) == (ty, var) for t, v in LDG_KEPT.findall(s))
+            note = re.compile(rf"({LDG_NOTE}(?:const\s+\w+\s+\w+\s*=\s*)?(?:\w+\s*\?\s*)?)\*\s*{var}\b")
+            s, restored = note.subn(rf"\1*(const {ty} *){var}", s)
+            if kept + restored != sites.count((ty, var)):
+                raise SystemExit(f"fixups: {twin}: __ldg((const {ty} *) {var}) of {cuda.name} is at {kept + restored} of "
+                                 f"{sites.count((ty, var))} sites")
+        return s
+    return rule
+
+
+for rel in all_sources():
+    cuda = root.parent / (rel[:-len(".dp.cpp")] + ".cu") if rel.startswith("src/") and rel.endswith(".dp.cpp") else None
+    if cuda is not None and cuda.exists():
+        edit(rel, ldg_cast(rel, cuda))
+
+# 21. `volatile` in device code is the source's word for an access to memory itself: a word another work-group, the
+#     host or a helper changes or watches, and nvcc serves such a load uncached. An Arc (xe) does not. glm_hc_parity's
+#     fused kernel polls a grid barrier's counter through `*(volatile unsigned long long *) ctr`; on one of the two
+#     B60s of this machine that poll hung in every run (1500 s, then killed) while the same binary passed on the
+#     other, the same board. A 32-work-group arrive-and-poll barrier of its own put numbers on it
+#     (sycl/include/maya/sycl_doorbell.hpp has them): a volatile poll that has to wait hung in 6 of 6 staggered runs
+#     on one card and passed in 8 of 8 on the other; an atomic one never hung, on either card.
+#     Which access stands in follows the memory. Device memory takes an atomic (dev_load, dev_store). Host-mapped
+#     memory, which the device can read from its cache, takes the uncached hint of pass 9 (sys_load_mapped,
+#     sys_store_mapped): and the two are not interchangeable, a device poll on the hint hung on both cards. Where the
+#     tool cannot carry the qualifier it drops it and leaves a plain read (DPCT1052, a vector read of mapped memory):
+#     that read is the source's `volatile` one and goes the same way. Pass 9 is the handshake's own kernels; this is
+#     every other `volatile` access. The source needs no `volatile` for a device load of mapped host memory (nvcc
+#     does not cache it), and three of its wait kernels spin on `r->seq` through a plain `const MoeResponse *`: the
+#     type says where such a pointer points, so a pointer to one of MAPPED_TYPES in device code is read the same
+#     way. The tool converts what it can name the memory of and stops on the rest: a cast
+#     of a type outside DEVICE_TYPES and MAPPED_TYPES, a pointer the source declares `volatile` in a function outside
+#     MAPPED_POINTERS (the declaration stays: host code hands those pointers to kernels as plain pointers, which only
+#     converts because `volatile` is added), code that is neither device code by its test nor a launcher's.
+VOLATILE_CAST = re.compile(r"\(\s*((?:const\s+|volatile\s+)+)((?:unsigned |signed )?\w+(?:\s+\w+)*?)\s*\*+\s*\)")
+POINTER_DECL = re.compile(r"(?<![\w>])((?:(?:const|volatile)\s+)+)(\w+(?:\s+\w+)*?)\s*\*+\s*([A-Za-z_]\w*)\s*(?=[,)=;]|=[^=])")
+DEVICE_TYPES = ("unsigned", "unsigned int", "int", "float", "unsigned long long", "int32_t", "uint32_t")
+MAPPED_TYPES = ("MoeResponse", "CpuAnswer")
+MAPPED_POINTERS = {"doorbell_wait_kernel": ("flag", "seq"), "wait_flag_ge_or_kernel": ("flag", "skip"),
+                   "wait_flag_ge_kernel": ("flag",), "copy_i32_from_mapped_kernel": ("src",),
+                   "copy_i32_unless_kernel": ("src",), "skip_gate_kernel": ("host_from",), "wait_gave_up": ("v",)}
+DROPPED_VECTOR_READ = re.compile(r"const_cast<const sycl::float4 \*>\(")
+_NAME = re.compile(r"[A-Za-z_]\w*")
+_SPACE = re.compile(r"\s+|\\\n")
+Edit = tuple[int, int, str | None]           # [start, end, replacement): None says the memory is not told of
+
+
+def skip_space(code: str, i: int) -> int:
+    while True:
+        m = _SPACE.match(code, i)
+        if not m:
+            return i
+        i = m.end()
+
+
+def skip_space_back(code: str, i: int) -> int:
+    """The index just past the last character before i that is not white."""
+    while code[i - 1].isspace() or code.endswith("\\\n", i):
+        i -= 1
+    return i
+
+
+def after_bracket(code: str, i: int) -> int:
+    """i is at an opening bracket: the index after the one that closes it."""
+    depth = 0
+    while True:
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+
+
+def postfix_end(code: str, i: int) -> int:
+    """Where what is selected from the value ending at i ends: a member, an element, a call."""
+    while True:
+        j = skip_space(code, i)
+        if code.startswith("->", j) or code[j] == ".":
+            i = name_end(code, skip_space(code, j + (2 if code[j] == "-" else 1)))
+        elif code[j] in "[(":
+            i = after_bracket(code, j)
+        else:
+            return i
+
+
+def name_end(code: str, i: int) -> int:
+    """Where the name at i ends."""
+    m = _NAME.match(code, i)
+    if m is None:
+        raise IndexError("a name pass 21 does not find")
+    return m.end()
+
+
+def value_end(code: str, i: int) -> int:
+    """Where the value a cast is applied to ends: an optional &, then a name or a bracketed expression, and what
+    is selected from it."""
+    i = skip_space(code, i)
+    if code[i] == "&":
+        i = skip_space(code, i + 1)
+    if code[i] == "(":
+        return postfix_end(code, after_bracket(code, i))
+    return postfix_end(code, name_end(code, i))
+
+
+def statement_end(code: str, i: int) -> int:
+    """The semicolon that closes the statement running on from i."""
+    depth = 0
+    while code[i] != ";" or depth:
+        depth += (code[i] in "([{") - (code[i] in ")]}")
+        i += 1
+    return i
+
+
+def in_spans(spans: list[tuple[int, int]], i: int) -> bool:
+    k = bisect.bisect_right([a for a, _ in spans], i) - 1
+    return k >= 0 and i < spans[k][1]
+
+
+def open_paren_before(s: str, i: int) -> int:
+    """The parenthesis of the list whose closing one is the last before i."""
+    while s[i - 1] != ")":
+        i -= 1
+    depth = 0
+    while True:
+        i -= 1
+        depth += (s[i] == ")") - (s[i] == "(")
+        if s[i] == "(" and depth == 0:
+            return i
+
+
+def list_paren_before(s: str, i: int) -> int:
+    """The parenthesis of the list the position i is in."""
+    depth = 0
+    while True:
+        i -= 1
+        if s[i] == ")":
+            depth += 1
+        elif s[i] == "(":
+            if depth == 0:
+                return i
+            depth -= 1
+
+
+def name_before(s: str, i: int) -> str:
+    """The identifier that ends just before i, or the empty text."""
+    m = re.compile(r"[A-Za-z_]\w*$").search(s, 0, skip_space_back(s, i))
+    return m.group() if m else ""
+
+
+def body_at(s: str, i: int) -> tuple[str, int, int] | None:
+    """(name, body start, body end) of the function or lambda whose body opens at the brace i: None when the brace
+    is something else (a namespace, a type, an initializer, a control block). A lambda has no name."""
+    k = skip_space_back(s, i)
+    if s[:k].endswith("]"):                # a lambda with no parameter list
+        return "", i + 1, after_bracket(s, i) - 1
+    if not (s[:k].endswith(")") or re.search(r"\b(const|noexcept|override|final|try)$", s[:k])):
+        return None
+    name = name_before(s, open_paren_before(s, k))
+    return None if name in ("if", "while", "for", "switch", "catch") else (name, i + 1, after_bracket(s, i) - 1)
+
+
+def enclosing_function(s: str, pos: int) -> tuple[str, int, int] | None:
+    """What body_at() gives for the innermost function or lambda whose body holds pos, or None."""
+    depth, i = 0, pos
+    while i > 0:
+        i -= 1
+        if s[i] == "}":
+            depth += 1
+        elif s[i] == "{":
+            if depth:
+                depth -= 1
+            else:
+                found = body_at(s, i)
+                if found:
+                    return found
+    return None
+
+
+def function_bodies(s: str) -> list[tuple[str, int, int]]:
+    """(name, body start, body end) of every function and lambda s defines, the outer ones first: what is nested in
+    a body is not listed on its own."""
+    out: list[tuple[str, int, int]] = []
+    i = 0
+    while True:
+        i = s.find("{", i)
+        if i < 0:
+            return out
+        found = body_at(s, i)
+        if found:
+            out.append(found)
+        i = found[2] + 1 if found else i + 1
+
+
+def launch_spans(s: str) -> list[tuple[int, int]]:
+    """The [open, close) of the bracket that holds every parallel_for's arguments."""
+    out: list[tuple[int, int]] = []
+    for m in re.finditer(r"(?<!\w)parallel_for", s):
+        k, depth = skip_space(s, m.end()), 0
+        while s[k] == "<" or depth:
+            depth += (s[k] == "<") - (s[k] == ">")
+            k += 1
+        k = skip_space(s, k)
+        if s[k] == "(":
+            out.append((k, after_bracket(s, k) - 1))
+    return out
+
+
+CALL = r"(?<![\w.])([A-Za-z_]\w*)\s*\("
+
+
+def which_code(s: str) -> tuple[set[str], set[str]]:
+    """(device, launchers): the names of the functions that run on the device, and of the host functions that launch
+    a kernel. A function is device code when the tool marks it, when a parallel_for launches it or when device code
+    calls it: a device helper is not always marked."""
+    spans: list[tuple[int, int]] = live_code_spans(s)
+    text = "".join(s[a:b] for a, b in spans)
+    bodies = function_bodies(text)
+    names = {n for n, _, _ in bodies if n}
+    launched = {c for a, b in launch_spans(text) for c in re.findall(CALL, text[a:b])}
+    marked = set()
+    for n, a, _ in bodies:
+        if n:                              # the declaration: from the last ; { } before the parameter list up to it
+            paren = open_paren_before(text, skip_space_back(text, a - 1))
+            head = text[max(text.rfind(c, 0, paren) for c in ";}{") + 1:paren]
+            if "__dpct_" in head or "__device__" in head:
+                marked.add(n)
+    device = (marked | launched) & names
+    while True:
+        more = {c for n, a, b in bodies if n in device for c in re.findall(CALL, text[a:b])} & names
+        if more <= device:
+            return device, {n for n, a, b in bodies if "parallel_for" in text[a:b]}
+        device |= more
+
+
+def where_it_runs(s: str, pos: int, device: set[str], launchers: set[str]) -> bool | None:
+    """True of device code, False of a host function that launches kernels (its `volatile` is the host's own and
+    stays), None where pass 21 cannot tell."""
+    found = enclosing_function(s, pos)
+    if found is None:
+        return None
+    if not found[0]:                        # a lambda: device code when it is what a parallel_for launches
+        return any(a < pos < b for a, b in launch_spans(s))
+    if found[0] in device:
+        return True
+    return False if found[0] in launchers else None
+
+
+def cast_accesses(code: str) -> list[Edit]:
+    """[start, end, replacement) of the reads and writes a stretch of live code makes through a volatile cast:
+    `*(volatile T *) p`, `((volatile T *) p)->m` and `((volatile T *) p)[i]`. A cast that is only a cast (a pointer
+    handed on) is not an access. One inside another's right-hand side is left for the next round. The replacement is
+    None for a type whose memory pass 21 is not told of."""
+    edits: list[Edit] = []
+    at = 0
+    for m in VOLATILE_CAST.finditer(code):
+        if m.start() < at or "volatile" not in m.group(1):
+            continue
+        if m.group(2) in MAPPED_TYPES:
+            kind = ("sys_load_mapped", "sys_store_mapped")
+        elif " ".join(m.group(2).split()) in DEVICE_TYPES:
+            kind = ("dev_load", "dev_store")
+        else:
+            kind = None
+        ce, k = m.end(), skip_space_back(code, m.start())
+        if code[k - 1] not in "(*" or not re.match(r"\s*[&A-Za-z_(]", code[ce:]):
+            continue                       # a pointer handed on, or a type with no name after it: no access
+        oe = value_end(code, ce)
+        if code[k - 1] == "*":
+            start, end, operand, rest, take = k - 1, oe, code[ce:oe].strip(), "", ""
+        elif skip_space(code, oe) == after_bracket(code, k - 1) - 1 and code[skip_space(code, after_bracket(code, k - 1))] in "[.-":
+            close, operand = after_bracket(code, k - 1), code[ce:oe].strip()
+            if code[skip_space_back(code, k - 1) - 1] == "*":
+                raise IndexError("a volatile member access dereferenced again")
+            start, end = k - 1, postfix_end(code, close)
+            rest, take = code[close:end], "&"
+        else:
+            continue
+        n = skip_space(code, end)
+        # The source's cast stays, without the qualifier: `d.resp` is a `const void *` until it is cast.
+        pointer = f"({m.group(2)} *){operand}"
+        address = f"({pointer}){rest}" if take else pointer
+        readable = f"(const {m.group(2)} *){operand}"
+        read = f"({readable}){rest}" if take else readable
+        if code[n:n + 1] == "=" and code[n:n + 2] != "==" and code[skip_space_back(code, n) - 1] not in "+-*/%&|^<>":
+            e = statement_end(code, n)
+            edits.append((start, e + 1, None if kind is None else f"maya::gpuport::{kind[1]}({take}{address}, {code[n + 1:e].strip()});"))
+            at = e + 1
+        else:
+            edits.append((start, end, None if kind is None else f"maya::gpuport::{kind[0]}({take}{read})"))
+            at = end
+    return edits
+
+
+def dropped_reads(code: str, rel: str) -> list[Edit]:
+    """[start, end, replacement) of the vector reads of mapped memory the tool left plain because it dropped the
+    source's `volatile` (DPCT1052): it writes `const_cast<const sycl::float4 *>(p)[i]` where the source read one."""
+    edits: list[Edit] = []
+    at = 0
+    for m in DROPPED_VECTOR_READ.finditer(code):
+        if m.start() < at:
+            continue
+        i = after_bracket(code, m.end() - 1)
+        j = skip_space(code, i)
+        if code[j] != "[":
+            raise SystemExit(f"fixups: {rel}: a const_cast the tool wrote for a volatile vector read has no subscript")
+        b = after_bracket(code, j)
+        edits.append((m.start(), b, f"maya::gpuport::sys_load_mapped({code[m.end():i - 1].strip()} + {code[j + 1:b - 1].strip()})"))
+        at = b
+    return edits
+
+
+def pointer_accesses(s: str, name: str, body: int) -> Iterator[tuple[int, int, str, bool]]:
+    """(start, end, address, through a member) of the accesses through name in the function body at body: `*p` is the
+    pointee, `p[i]` the element and `p->m` the member, with what is selected from it. Not a call, not a member of
+    something else, not a multiplication."""
+    end = after_bracket(s, body - 1) - 1
+    through = re.compile(r"(?<![\w.)\]])\*\s*" + re.escape(name) + r"\b(?!\s*(\(|->))|(?<![\w.>])" + re.escape(name) + r"\s*(\[|->)")
+    for h in through.finditer(s, body, end):
+        k = skip_space_back(s, h.start())
+        if s[h.start()] == "*" and k and (s[k - 1] in ")]" or s[k - 1].isalnum() or s[k - 1] == "_"):
+            continue                       # `a * p`: the star multiplies
+        if s[h.start()] == "*":
+            yield h.start(), h.end(), name, False
+            continue
+        member = s[h.end() - 1] == ">"
+        if member:                         # past the member's name
+            b = postfix_end(s, name_end(s, skip_space(s, h.end())))
+        else:                              # past the element
+            b = postfix_end(s, after_bracket(s, h.end() - 1))
+        yield h.start(), b, "&" + re.sub(r"\s+", "", s[h.start():b]), member
+
+
+def already_an_access(s: str, i: int) -> bool:
+    """Whether the code at i is what a helper pass 21 wrote already: going back over an optional & and the casts before
+    it, the text ends with the helper's bracket."""
+    k = skip_space_back(s, i)
+    while k and s[k - 1] in "&)":
+        k = open_paren_before(s, k) if s[k - 1] == ")" else k - 1
+        k = skip_space_back(s, k)
+    return bool(re.search(r"_(?:load|store)(?:_mapped)?\($", s[:k]))
+
+
+def pointer_edits(s: str, rel: str, device: set[str], launchers: set[str]) -> list[tuple[int, int, str]]:
+    """[start, end, replacement) in s of the reads and writes through the pointers into host-mapped memory that its
+    live code declares: a pointer the source declares `volatile` (in a function of MAPPED_POINTERS), or a pointer to
+    one of MAPPED_TYPES in device code. A pointer handed on (`f(p)`, `p + i`) is not an access."""
+    live: list[tuple[int, int]] = live_code_spans(s)
+    edits: list[tuple[int, int, str]] = []
+    seen: set[int] = set()
+    for m in POINTER_DECL.finditer(s):
+        if m.start() in seen or not in_spans(live, m.start()):
+            continue
+        seen.add(m.start())
+        qualifiers, type_name, name = m.group(1), m.group(2), m.group(3)
+        through_volatile = "volatile" in qualifiers
+        if not through_volatile and type_name not in MAPPED_TYPES:
+            continue                       # an ordinary pointer
+        after = skip_space(s, m.end())
+        parameter = s[after] in ",)"
+        if parameter:                      # the function's body follows its list
+            depth = 0
+            while depth or s[after] != ")":
+                depth += (s[after] == "(") - (s[after] == ")")
+                after += 1
+            k = skip_space(s, after + 1)
+            while qualifier := re.match(r"(const|noexcept|override|final|try)\b", s[k:]):
+                k = skip_space(s, k + len(qualifier.group()))
+            if s[k] != "{":
+                raise SystemExit(f"fixups: {rel}: {name!r} is a parameter pass 21 sees no function body for")
+            function, body = name_before(s, list_paren_before(s, m.start())), k + 1
+            where = True if function in device else False if function in launchers else None
+        else:                               # a local: its function's body is around it
+            found = enclosing_function(s, m.start())
+            if found is None:
+                continue                   # a declaration with no body around it: nothing reads the pointer here
+            function, body = found[0], found[1]
+            where = where_it_runs(s, m.start(), device, launchers)
+        if type_name in MAPPED_TYPES:
+            if where is False:
+                continue                   # the host's own pointer: its reads are the host's
+            if where is None:
+                raise SystemExit(f"fixups: {rel}: {name!r} of {function!r} points into a {type_name} in a function pass "
+                                 "21 cannot tell device code from host code (tools/fixups.py pass 21)")
+        elif name not in MAPPED_POINTERS.get(function, ()):
+            if where and any(in_spans(live, a) for a, _, _, _ in pointer_accesses(s, name, body)):
+                raise SystemExit(f"fixups: {rel}: {name!r} of {function!r} is a pointer the source declares volatile "
+                                 "and reads through: say which memory it is in (MAPPED_POINTERS, tools/fixups.py pass 21)")
+            continue
+        for a, b, address, member in pointer_accesses(s, name, body):
+            if a < after or not in_spans(live, a) or already_an_access(s, a) or any(x <= a < y for x, y, _ in edits):
+                continue
+            n = skip_space(s, b)
+            # The declaration's type goes with the pointer; a member's type is the struct's, and stays uncast.
+            written, read = ("", "") if member else (f"({type_name} *)", f"(const {type_name} *)")
+            if s[n:n + 1] == "=" and s[n:n + 2] != "==" and s[skip_space_back(s, n) - 1] not in "+-*/%&|^<>":
+                e = statement_end(s, n)
+                edits.append((a, e + 1, f"maya::gpuport::sys_store_mapped({written}{address}, {s[n + 1:e].strip()});"))
+            else:
+                edits.append((a, b, f"maya::gpuport::sys_load_mapped({read}{address})"))
+    return sorted(edits)
+
+
+def volatile_access(s: str, rel: str) -> str:
+    """s with every `volatile` access its device code makes an access to memory. Those nested in another's right-hand
+    side are made in the next round, on the text the outer one wrote. A host function's `volatile` is the host's own."""
+    device, launchers = which_code(s)
+    for _ in range(1, 101):
+        edits: list[tuple[int, int, str | None]] = []
+        for a, b in live_code_spans(s):
+            try:
+                found = cast_accesses(s[a:b]) + dropped_reads(s[a:b], rel)
+            except IndexError:
+                raise SystemExit(f"fixups: {rel} has a volatile access of a shape pass 21 does not read")
+            for x, y, t in found:
+                where = where_it_runs(s, a + x, device, launchers)
+                if t is None and where:
+                    raise SystemExit(f"fixups: {rel}: a volatile access at offset {a + x} of a type outside DEVICE_TYPES "
+                                     "and MAPPED_TYPES: say which memory it is in (tools/fixups.py pass 21)")
+                if where:
+                    edits.append((a + x, a + y, t))
+                elif where is None and t is not None:
+                    raise SystemExit(f"fixups: {rel}: a volatile access at offset {a + x} in a function pass 21 cannot "
+                                     "tell device code from host code: neither marked, launched nor called as device "
+                                     "code, nor a launcher (tools/fixups.py pass 21)")
+        edits += [e for e in pointer_edits(s, rel, device, launchers) if not any(x <= e[0] < y for x, y, _ in edits)]
+        if not edits:
+            break
+        out, at = [], 0
+        for x, y, t in sorted(edits):
+            if x >= at:
+                out += [s[at:x], t]
+                at = y
+        s = "".join(out) + s[at:]
+    else:
+        raise SystemExit("fixups: the volatile accesses reproduce themselves (100 rounds in)")
+    return s
+
+
+for rel in all_sources():
+    edit(rel, lambda s, rel=rel: volatile_access(s, rel))
+
+# 15, applied: once the last pass that names a helper has run.
+for rel in all_sources():
+    edit(rel, bring_headers)
+
+print(f"fixups: {len(changed)} file(s) changed")
