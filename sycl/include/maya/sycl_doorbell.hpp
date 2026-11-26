@@ -39,6 +39,14 @@ inline uint32_t sys_load(const volatile uint32_t* p) {
     return u[0];
 }
 
+// The same read for a flag of another 32-bit integer type: pass 21b keeps the type a poll's source used, and a
+// comparison of an int flag must stay signed.
+template <class T>
+inline std::enable_if_t<sizeof(T) == 4 && std::is_integral_v<T> && !std::is_same_v<T, uint32_t>, T> sys_load(
+    const volatile T* p) {
+    return static_cast<T>(sys_load(reinterpret_cast<const volatile uint32_t*>(p)));
+}
+
 using doorbell_uncached_write = decltype(sycl::ext::oneapi::experimental::properties(
     sycl::ext::intel::experimental::write_hint<sycl::ext::intel::experimental::cache_control<
         sycl::ext::intel::experimental::cache_mode::uncached,
@@ -72,6 +80,11 @@ inline void sys_store_mapped(T* p, std::remove_cv_t<T> v) {
 // vector load is not one for host USM (the cached read sys_load is about), so it gets the same hint. A pointer the
 // source declares `volatile` deduces a volatile T: the qualifier was the source's word for this access, so it is
 // dropped here and the plain type comes back.
+// Not for a read a loop polls: there is no fence in it, and the compiler keeps such a read's first value in a
+// register. Measured 2026-11-26 on an Arc Pro B60 (G004, ahead of time and just in time alike): a spin on
+// `while (sys_load_mapped(&r->seq) != need)` never saw a store the host made 20 ms into the kernel, 2 M reads in
+// 44 ms (22 ns a read: nothing reached memory), on sycl::malloc_host and on uncached host memory alike; the same
+// spin on sys_load saw it as soon as it was written (about 0.9 us a read). Pass 21b gives a polled read that one.
 template <class T>
 inline std::remove_cv_t<T> sys_load_mapped(const T* p) {
     using V = std::remove_cv_t<T>;
@@ -128,5 +141,13 @@ inline uint32_t spin_max(const sycl::queue& q) {
 #endif
     cache.emplace(d, v);
     return v;
+}
+
+// The bound of the engine's own waits for the host's answer (maya's `while (...) { if (clock64() - t0 > 1ll << 36)
+// ...; break; }`), in reads. No clock reaches a kernel here (dev_clock64 reads zero), and spin_max is too short for
+// these: their answer may be a cold read from disk, or the service thread's deepest sleep. A fenced read takes about
+// 0.9 us on an Arc Pro B60 (G004: 9,600-11,700 of them in about 10 ms), so 50,000,000 are about 45 s, maya's ~60 s.
+inline constexpr uint32_t wait_reads() {
+    return 50000000u;
 }
 }  // namespace maya::gpuport

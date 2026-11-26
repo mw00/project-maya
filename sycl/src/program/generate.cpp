@@ -1043,13 +1043,14 @@ double probe_pcie_h2d_gbps() try {
     void* h = nullptr;
     void* d = nullptr;
     dpct::event_ptr ev0, ev1;
-    if (DPCT_CHECK_ERROR(h = (void *)malloc(kBytes)) != 0) return -1.0;
+    if (DPCT_CHECK_ERROR(h = (void *)sycl::malloc_host(kBytes, dpct::get_in_order_queue())) != 0)
+        return -1.0;
     if (DPCT_CHECK_ERROR(d = (void *)sycl::malloc_device(
                              kBytes, dpct::get_in_order_queue())) != 0 ||
         DPCT_CHECK_ERROR(ev0 = new sycl::event()) != 0 ||
         DPCT_CHECK_ERROR(ev1 = new sycl::event()) != 0) {
         if (d != nullptr) sycl::free((void *) d, dpct::get_in_order_queue());
-        free(h);
+        sycl::free((void *) h, dpct::get_in_order_queue());
         return -1.0;
     }
     std::memset(h, 0, kBytes);   // fault the pages in before timing
@@ -1076,7 +1077,7 @@ double probe_pcie_h2d_gbps() try {
     dpct::destroy_event(ev0);
     dpct::destroy_event(ev1);
     sycl::free((void *) d, dpct::get_in_order_queue());
-    free(h);
+    sycl::free((void *) h, dpct::get_in_order_queue());
     return bw;
 }
 catch (sycl::exception const &exc) {

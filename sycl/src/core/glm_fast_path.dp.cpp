@@ -665,7 +665,7 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 static void pin_free(void* p, size_t bytes) {
-    free(p);
+    sycl::free((void *) p, dpct::get_in_order_queue());
     g_pin_held -= (int64_t) bytes;
 }
 constexpr size_t kPinRoom = (size_t) 512 << 20;   // what a tier leaves pinnable above it (the driver's own buffers)
@@ -8160,12 +8160,12 @@ bool Glm5Model::fast_token(int32_t token, std::string &err) try {
     dpct::sync_barrier(FT->ev_done, FT->cs);
     // wait for the token (the service threads answer misses meanwhile)
     const auto tw = std::chrono::steady_clock::now();
-    bool warned = false;
+    int reports = 0;
     dpct::err0 done;
     while ((done = dpct::sycl_event_query(FT->ev_done)) == 1) {
         std::this_thread::yield();
-        if (!warned && std::chrono::steady_clock::now() - tw > std::chrono::seconds(10)) {
-            warned = true;
+        if (std::chrono::steady_clock::now() - tw > std::chrono::seconds(10 + 60 * reports)) {
+            ++reports;
             for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
                 const FastState* Fm = m->fast_;
                 unsigned int last = 0;
@@ -8175,6 +8175,33 @@ bool Glm5Model::fast_token(int32_t token, std::string &err) try {
                 }
                 std::fprintf(stderr, "glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, last answer %u\n",
                              (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);
+                // the stall's place: the service thread's route, the host's last CPU-lane answer, the card's waits
+                // that gave up, and - with MAYA_GLM_PROF=1, maya's own event after every launch - the first phase
+                // of this token that did not complete, with the phases around it
+                {
+                    const unsigned int at = Fm->svc_next.load(std::memory_order_relaxed);
+                    const gf::MoeRequest* r0 =
+                        gf::ring_entry(Fm->ring_h, at - 1u, Fm->md.ring_n, Fm->md.ring_stride);
+                    const unsigned int* wd = Fm->wait_diag_h;
+                    std::fprintf(stderr, "glm fast: CUDA%d the service thread is at route %u (phase %d); "
+                                         "the route before: layer %d, miss mask %u, fetch mask %u, promo mask %u, "
+                                         "CPU mask %u; the host's last CPU-lane answer %u; the card's waits that "
+                                         "gave up: %u (kind %u, seq %u, saw %u)\n",
+                                 m->dev_, at, Fm->svc_phase.load(std::memory_order_relaxed), r0->layer,
+                                 (unsigned) r0->miss_mask, (unsigned) r0->fetch_mask, (unsigned) r0->promo_mask,
+                                 (unsigned) r0->cpu_mask, Fm->cpu_ans_h ? (unsigned) Fm->cpu_ans_h->seq : 0u,
+                                 wd ? wd[0] : 0u, wd ? wd[1] : 0u, wd ? wd[2] : 0u, wd ? wd[3] : 0u);
+                    if (Fm->prof_on) {
+                        size_t stuck = Fm->pn;
+                        for (size_t i = 0; i < stuck; ++i)
+                            if (maya::gpuport::event_state(*Fm->pev[i]) != "complete") stuck = i;
+                        std::fprintf(stderr, "glm fast: CUDA%d this token's marked phases: %zu, the first not "
+                                     "complete is [%zu]\n", m->dev_, Fm->pn, stuck);
+                        for (size_t i = stuck > 3 ? stuck - 3 : 0; i < Fm->pn && i < stuck + 6; ++i)
+                            std::fprintf(stderr, "   [%zu] %s: %s\n", i, Fm->pname[i],
+                                         maya::gpuport::event_state(*Fm->pev[i]).c_str());
+                    }
+                }
             }
         }
     }

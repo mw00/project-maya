@@ -1540,62 +1540,52 @@ for rel in all_sources():
 
 # 9c. It stands here for the function matchers pass 21 defines, and runs before that pass, which then converts the
 #     read its loop condition makes. A device spin that gives up once the device clock has run a limit has no clock
-#     on this port (dev_clock64 reads zeros, pass 13): the limit never comes, and a spin that never ends is what
-#     resets the card (pass 9). glm_tp's tp_pull_kernel waits that way for the host's flag. The spin is bounded by
-#     spin_max instead, as pass 9's are: the function takes the bound as its last parameter, and the host function it
-#     is launched in works it out for its queue, once. A launch in a function without a queue parameter stops the tool.
-CLOCK_SPIN = re.compile(
-    r"(?:[ \t]*/\*\s*DPCT1008:(?:[^*]|\*(?!/))*\*/\s*)?"             # the tool's note on the clock it could not migrate
-    r"[ \t]*const long long \w+ = maya::gpuport::dev_clock64\(\);[ \t]*\n"
-    r"([ \t]*)while \(([^\n]*)\)[ \t]*\n[ \t]*if \(maya::gpuport::dev_clock64\(\) - \w+ > [^\n]*\) break;")
-SPUN = "for (uint32_t spin = 0; spin < spin_max && ("
-SPIN_BOUND = "\n    const uint32_t spin_max = maya::gpuport::spin_max(*maya::gpuport::q_of(%s));"
+#     on this port (dev_clock64 reads zeros, pass 13): the limit never comes, and GLM-5.3-Flash's first real run on
+#     the card stood on one for 25 minutes (G004). The limit becomes a number of reads, wait_reads(): maya's ~60 s of
+#     clock at the ~0.9 us a fenced read of host memory takes on an Arc Pro B60. The tool's note on the clock goes
+#     with the statement it stands over. A clock that starts and is never tested against a limit stops the tool: this
+#     rule once matched a loop only when nothing stood between its lines, and so never fired on a real tree.
+CLOCK_START = re.compile(r"const long long (t\d+) = maya::gpuport::dev_clock64\(\);")
+CLOCK_LIMIT = re.compile(r"maya::gpuport::dev_clock64\(\) - (t\d+) > \(1ll << \d+\)")
 
 
-def named_function(s: str, pos: int) -> tuple[str, int, int] | None:
-    """The innermost named function whose body holds pos, past the lambdas in between. None at file scope."""
-    while True:
-        found = enclosing_function(s, pos)
-        if found is None or found[0]:
-            return found
-        pos = found[1] - 1
+def note_line(s: str, at: int) -> tuple[int, int] | None:
+    """(start, end) of the line when the tool's note on the device clock (DPCT1008) stands alone on the line above the
+    code the expression at at begins with: the first code of its line. None when it does not."""
+    at = skip_space(s, s.rfind("\n", 0, at) + 1)
+    k = skip_space_back(s, at)
+    if k >= 2 and s[k - 2:k] == "*/" and (j := s.rfind("/*", 0, k)) >= 0:
+        line = s.rfind("\n", 0, j) + 1
+        if "DPCT1008" in s[j:k] and not s[line:j].strip():
+            return line, s.index("\n", k) + 1
+    return None
 
 
 def clock_spins(s: str, rel: str) -> str:
     if "maya::gpuport::dev_clock64()" not in s:
         return s
-    s = CLOCK_SPIN.sub(lambda m: f"{m.group(1)}{SPUN}{m.group(2)}); ++spin) {{}}", s)
-    spun = {found[0] for m in re.finditer(re.escape(SPUN), s) if (found := named_function(s, m.start()))}
-    if not spun:
-        return s
-    live, insertions, bounded = live_code_spans(s), [], set()
-    for name in spun:
-        for m in re.finditer(r"(?<![\w])" + re.escape(name) + r"\s*\(", s):
-            if not in_spans(live, m.start()):
-                continue
-            args, end = call_arguments(s, m.end() - 1)
-            after = re.search(r"[;{}]", s[end:])
-            if after is not None and after.group() == "{":   # the definition: the bound is its last parameter
-                if "spin_max" not in args:
-                    insertions.append((end - 1, "uint32_t spin_max" if args == [""] else ", uint32_t spin_max"))
-                continue
-            if args[-1:] != ["spin_max"]:
-                insertions.append((end - 1, ", spin_max"))
-            around = named_function(s, m.start())
-            if around is not None and around[1] in bounded:
-                continue
-            queue = None
-            if around is not None:
-                parameter = open_paren_before(s, around[1])
-                queue = re.search(r"dpct::queue_ptr\s*(\w+)\s*(?=[,)])", s[parameter:after_bracket(s, parameter)])
-            if queue is None or around is None:
-                raise SystemExit(f"fixups: {rel}: '{name}' spins on spin_max, and "
-                                 f"{'the file scope' if around is None else repr(around[0])}, which launches it, has no "
-                                 "dpct::queue_ptr parameter to bound it by (tools/fixups.py pass 9c)")
-            bounded.add(around[1])
-            insertions.append((around[1], SPIN_BOUND % queue.group(1)))
-    for at, text in sorted(insertions, reverse=True):
-        s = s[:at] + text + s[at:]
+    live = live_code_spans(s)
+    edits: list[tuple[int, int, str]] = []
+    starts = [m for m in CLOCK_START.finditer(s) if in_spans(live, m.start())]
+    for k, m in enumerate(starts):
+        # a limit belongs to the nearest clock before it: every wait in a file may call its clock t0
+        stop = starts[k + 1].start() if k + 1 < len(starts) else len(s)
+        limits = [u for u in CLOCK_LIMIT.finditer(s, m.end(), stop) if u.group(1) == m.group(1)]
+        if not limits:
+            raise SystemExit(f"fixups: {rel}: a device clock '{m.group(1)}' starts and no limit on it follows, so pass "
+                             "9c cannot read the spin it bounds (tools/fixups.py pass 9c)")
+        for u in limits:
+            if not re.search(r"\b(?:while|for)\s*\(", s[m.end():u.start()]):
+                raise SystemExit(f"fixups: {rel}: the limit on the device clock '{m.group(1)}' is not inside a loop "
+                                 "(tools/fixups.py pass 9c)")
+        for at, end, text in [(m.start(), m.end(), "unsigned int wait_spins = 0;")] + [
+                (u.start(), u.end(), "++wait_spins > maya::gpuport::wait_reads()") for u in limits]:
+            span = note_line(s, at)
+            if span:
+                edits.append((*span, ""))
+            edits.append((at, end, text))
+    for x, y, text in sorted(edits, reverse=True):
+        s = s[:x] + text + s[y:]
     return s
 
 
@@ -1603,8 +1593,124 @@ for rel in all_sources():
     edit(rel, lambda s, rel=rel: clock_spins(s, rel))
 
 
+
+
+
 for rel in all_sources():
     edit(rel, lambda s, rel=rel: volatile_access(s, rel))
+
+# 21b. A read of host-mapped memory that a loop POLLS takes the fenced reader, sys_load: one in the loop's
+#      condition, or one in a loop's body at an address the loop's own counter does not index (maya's skip gate reads
+#      its flag once per column). sys_load_mapped is for a payload read once: it has no fence, and the compiler keeps
+#      such a read's first value in a register. Measured 2026-11-26 on an Arc Pro B60 (G004, the same ahead of time
+#      and just in time): `while (sys_load_mapped(&r->seq) != need)` never saw a store the host made 20 ms into the
+#      kernel, 2 M reads in 44 ms (22 ns a read: nothing reached memory), on sycl::malloc_host and on uncached host
+#      memory alike; the same spin on sys_load saw it as soon as it was written (about 0.9 us a read, 4 of 4 on
+#      either). This is what stood behind the run pass 9c above tells of.
+Loop = tuple[str, int, int, int, int]   # [kind, the condition's parenthesis (-1: a do loop), the one after its closing, the body's start, its end]
+
+
+def loop_body(s: str, k: int) -> tuple[int, int]:
+    """(start, end) of the statement a loop's condition ends before: its braces, or the one statement."""
+    if s[k] == "{":
+        return k + 1, after_bracket(s, k) - 1
+    return k, statement_end(s, k) + 1
+
+
+def loop_at_brace(s: str, i: int) -> Loop | None:
+    """The loop whose body's brace is i; None when the brace belongs to something else."""
+    k = skip_space_back(s, i)
+    if s[:k].endswith(")"):
+        paren = open_paren_before(s, k)
+        kind = name_before(s, paren)
+        if kind not in ("while", "for"):
+            return None
+        return (kind, paren, after_bracket(s, paren), i + 1, after_bracket(s, i) - 1)
+    if re.search(r"\bdo$", s[:k]):
+        return ("do", -1, -1, i + 1, after_bracket(s, i) - 1)
+    return None
+
+
+def loop_after(s: str, paren: int) -> Loop:
+    """The loop whose condition's parenthesis is at paren."""
+    close = after_bracket(s, paren)
+    return (name_before(s, paren), paren, close, *loop_body(s, skip_space(s, close)))
+
+
+def enclosing_loop(s: str, pos: int, live: bytearray) -> Loop | None:
+    """The innermost loop whose condition or body holds pos, or None. Only code the mask calls live is read: a
+    bracket in a comment is not one."""
+    braces = parens = 0
+    i = pos
+    while i > 0:
+        i -= 1
+        if not live[i]:
+            continue
+        c = s[i]
+        if c == "}":
+            braces += 1
+        elif c == "{":
+            if braces:
+                braces -= 1
+            else:
+                found = loop_at_brace(s, i)
+                if found:
+                    return found
+                if body_at(s, i):       # a function's or a lambda's: no loop outside it holds pos
+                    return None
+        elif c == ")":
+            if not braces and not parens:
+                paren = open_paren_before(s, i + 1)
+                if paren >= 0 and name_before(s, paren) in ("while", "for"):
+                    found = loop_after(s, paren)
+                    if found[3] <= pos < found[4]:   # the loop's statement, after its condition
+                        return found
+            parens += 1
+        elif c == "(" and not parens:
+            kind = name_before(s, i)
+            if kind in ("while", "for"):
+                return loop_after(s, i)
+        elif c == "(":
+            parens -= 1
+    return None
+
+
+def loop_counters(s: str, loop: Loop) -> tuple[str, ...]:
+    """The names a for loop's first clause declares, or the one its range binds."""
+    head = s[loop[1] + 1:loop[2] - 1]
+    if ";" in head:
+        return tuple(re.findall(r"([A-Za-z_]\w*)\s*=(?!=)", head.split(";", 1)[0]))
+    found = re.match(r"\s*(?:const\s+)?[\w:<>]+\s*[*&]?\s*([A-Za-z_]\w*)\s*:", head)
+    return (found.group(1),) if found else ()
+
+
+def polled_reads(s: str, rel: str) -> str:
+    if "maya::gpuport::sys_load_mapped(" not in s:
+        return s
+    live = live_code_spans(s)
+    mask = bytearray(len(s))
+    for x, y in live:
+        mask[x:y] = b"\1" * (y - x)
+    edits: list[tuple[int, int, str]] = []
+    for m in re.finditer(r"maya::gpuport::sys_load_mapped\(", s):
+        if not in_spans(live, m.start()):
+            continue
+        loop = enclosing_loop(s, m.start(), mask)
+        if loop is None:
+            continue
+        end = after_bracket(s, m.end() - 1)
+        in_condition = loop[1] >= 0 and loop[1] < m.start() < loop[2]
+        indexed = any(re.search(r"(?<![\w.])" + re.escape(c) + r"\b", s[m.end():end]) for c in loop_counters(s, loop))
+        if in_condition or not indexed:
+            edits.append((m.start(), m.end(), "maya::gpuport::sys_load("))
+    for x, y, text in sorted(edits, reverse=True):
+        s = s[:x] + text + s[y:]
+    return s
+
+
+for rel in all_sources():
+    edit(rel, lambda s, rel=rel: polled_reads(s, rel))
+
 
 # 15, applied: once the last pass that names a helper has run.
 for rel in all_sources():

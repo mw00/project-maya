@@ -41,7 +41,70 @@ def no_device_spin(s):
     return SPUN.sub("", s, count=1)
 
 
+# maya releases through cudaFreeHost what pin_alloc took through cudaHostAlloc (the twin's sycl::malloc_host). The
+# tool wrote the C allocator's free(p) for that release, and the C allocator faults on the runtime's memory: the first
+# run of the real model on the card died at the RAM tier's first probe (gdb, 2026-11-26).
+PIN_FREE = ("static void pin_free(void* p, size_t bytes) {\n    free(p);\n",
+            "static void pin_free(void* p, size_t bytes) {\n"
+            "    sycl::free((void *) p, dpct::get_in_order_queue());\n")
+
+
+# The stall line names the last route and the last disk answer. On this backend a token also stood still between two
+# routes, and nothing said where: the lines after it name the service thread's route, the host's last CPU-lane answer,
+# the card's waits that gave up, and - with MAYA_GLM_PROF=1, maya's own event after every launch - the first phase of
+# the token that did not complete, with the phases around it. The first such report ended with the token's last 32
+# launches, all behind the stall: a token marks some 400 phases, and the one that held the stream was far ahead of
+# them (G004: the second route, of layer 4).
+STALL = (
+    "                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, last answer %u\\n\",\n"
+    "                             (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);\n",
+    "                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, last answer %u\\n\",\n"
+    "                             (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);\n"
+    "                // the stall's place: the service thread's route, the host's last CPU-lane answer, the card's waits\n"
+    "                // that gave up, and - with MAYA_GLM_PROF=1, maya's own event after every launch - the first phase\n"
+    "                // of this token that did not complete, with the phases around it\n"
+    "                {\n"
+    "                    const unsigned int at = Fm->svc_next.load(std::memory_order_relaxed);\n"
+    "                    const gf::MoeRequest* r0 =\n"
+    "                        gf::ring_entry(Fm->ring_h, at - 1u, Fm->md.ring_n, Fm->md.ring_stride);\n"
+    "                    const unsigned int* wd = Fm->wait_diag_h;\n"
+    "                    std::fprintf(stderr, \"glm fast: CUDA%d the service thread is at route %u (phase %d); \"\n"
+    "                                         \"the route before: layer %d, miss mask %u, fetch mask %u, promo mask %u, \"\n"
+    "                                         \"CPU mask %u; the host's last CPU-lane answer %u; the card's waits that \"\n"
+    "                                         \"gave up: %u (kind %u, seq %u, saw %u)\\n\",\n"
+    "                                 m->dev_, at, Fm->svc_phase.load(std::memory_order_relaxed), r0->layer,\n"
+    "                                 (unsigned) r0->miss_mask, (unsigned) r0->fetch_mask, (unsigned) r0->promo_mask,\n"
+    "                                 (unsigned) r0->cpu_mask, Fm->cpu_ans_h ? (unsigned) Fm->cpu_ans_h->seq : 0u,\n"
+    "                                 wd ? wd[0] : 0u, wd ? wd[1] : 0u, wd ? wd[2] : 0u, wd ? wd[3] : 0u);\n"
+    "                    if (Fm->prof_on) {\n"
+    "                        size_t stuck = Fm->pn;\n"
+    "                        for (size_t i = 0; i < stuck; ++i)\n"
+    "                            if (maya::gpuport::event_state(*Fm->pev[i]) != \"complete\") stuck = i;\n"
+    "                        std::fprintf(stderr, \"glm fast: CUDA%d this token's marked phases: %zu, the first not \"\n"
+    "                                     \"complete is [%zu]\\n\", m->dev_, Fm->pn, stuck);\n"
+    "                        for (size_t i = stuck > 3 ? stuck - 3 : 0; i < Fm->pn && i < stuck + 6; ++i)\n"
+    "                            std::fprintf(stderr, \"   [%zu] %s: %s\\n\", i, Fm->pname[i],\n"
+    "                                         maya::gpuport::event_state(*Fm->pev[i]).c_str());\n"
+    "                    }\n"
+    "                }\n")
+
+# maya's watchdog speaks once. The report comes again every minute after the first: a wait that gives up and the next
+# that stands, or a stall that moves, show only in the later reports.
+WATCHDOG = (
+    "    bool warned = false;\n",
+    "    int reports = 0;\n")
+REPORT_AGAIN = (
+    "        if (!warned && std::chrono::steady_clock::now() - tw > std::chrono::seconds(10)) {\n"
+    "            warned = true;\n",
+    "        if (std::chrono::steady_clock::now() - tw > std::chrono::seconds(10 + 60 * reports)) {\n"
+    "            ++reports;\n")
+
+
 def apply(edit, sub, replaced, calls):
+    edit(replaced(*PIN_FREE))
+    edit(replaced(*STALL))
+    edit(replaced(*WATCHDOG))
+    edit(replaced(*REPORT_AGAIN))
     # The NUMA-bound RAM arena is mapped and bound to its nodes, and on CUDA made device-accessible by registering it.
     # This backend has no such registration (maya::gpuport::can_register_host_memory), so the function answers nullptr
     # at the question it put to the driver, and its callers take the runtime's host memory.

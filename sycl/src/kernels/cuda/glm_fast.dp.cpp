@@ -5945,12 +5945,10 @@ auto &s_need =
     const MoeResponse* r = (const MoeResponse*) d.resp;
     if (tid == 0) {
         // spin on the host's answer (bounded: a dead host must not hang the GPU forever - ~60 s)
-        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-        const long long t0 = maya::gpuport::dev_clock64();
-        while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
-                wait_gave_up(d.wait_diag, 1u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break;
+        unsigned int wait_spins = 0;
+        while (maya::gpuport::sys_load(&r->seq) != s_need) {
+            if (++wait_spins > maya::gpuport::wait_reads()) {
+                wait_gave_up(d.wait_diag, 1u, s_need, maya::gpuport::sys_load(&r->seq)); break;
             }
         }
         /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
@@ -5988,12 +5986,10 @@ auto &s_need =
     if (s_need == 0) return;
     const CpuAnswer* r = (const CpuAnswer*) d.cpu_ans;
     if (tid == 0) {
-        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-        const long long t0 = maya::gpuport::dev_clock64(); // bounded like moe_wait (~60 s)
-        while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
-                wait_gave_up(d.wait_diag, 2u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break;
+        unsigned int wait_spins = 0; // bounded like moe_wait (~60 s)
+        while (maya::gpuport::sys_load(&r->seq) != s_need) {
+            if (++wait_spins > maya::gpuport::wait_reads()) {
+                wait_gave_up(d.wait_diag, 2u, s_need, maya::gpuport::sys_load(&r->seq)); break;
             }
         }
         /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
@@ -6027,12 +6023,10 @@ auto &s_need =
     if (s_need == 0) return;
     const CpuAnswer* r = (const CpuAnswer*) d.cpu_ans;
     if (tid == 0) {
-        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-        const long long t0 = maya::gpuport::dev_clock64();
-        while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
-                wait_gave_up(d.wait_diag, 3u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break;
+        unsigned int wait_spins = 0;
+        while (maya::gpuport::sys_load(&r->seq) != s_need) {
+            if (++wait_spins > maya::gpuport::wait_reads()) {
+                wait_gave_up(d.wait_diag, 3u, s_need, maya::gpuport::sys_load(&r->seq)); break;
             }
         }
         /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
@@ -6105,11 +6099,9 @@ inline void moe_stream_copy(const MoeDev &d, int i, const uint8_t *s,
                                  a1 = sycl::min(n, a0 + per);
         if (a1 <= a0) continue;
         if (item_ct1.get_local_id(2) == 0) {
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            const long long t0 = maya::gpuport::dev_clock64();
-            while (((maya::gpuport::sys_load_mapped(&r->ready[i]) >> bit) & 1u) == 0u) {
-                /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-                if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) break;
+            unsigned int wait_spins = 0;
+            while (((maya::gpuport::sys_load(&r->ready[i]) >> bit) & 1u) == 0u) {
+                if (++wait_spins > maya::gpuport::wait_reads()) break;
 #if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 700
                 /* DPCT1008: __nanosleep function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
                 __nanosleep(128); // (fewer polls over PCIe beside the copies)
@@ -6204,12 +6196,10 @@ auto &s_need =
         if (item_ct1.get_group(2) == 0) {
             const MoeResponse* r = (const MoeResponse*) d.resp;
             if (tid == 0) {
-                /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-                const long long t0 = maya::gpuport::dev_clock64(); // bounded like moe_wait (~60 s)
-                while (maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->seq) != s_need) {
-                    /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-                    if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
-                        wait_gave_up(d.wait_diag, 5u, s_need, maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->seq));
+                unsigned int wait_spins = 0; // bounded like moe_wait (~60 s)
+                while (maya::gpuport::sys_load(&((const MoeResponse *)r)->seq) != s_need) {
+                    if (++wait_spins > maya::gpuport::wait_reads()) {
+                        wait_gave_up(d.wait_diag, 5u, s_need, maya::gpuport::sys_load(&((const MoeResponse *)r)->seq));
                         break;
                     }
                 }
@@ -6242,11 +6232,9 @@ auto &s_need =
             if (tid == 0) maya::gpuport::dev_store((unsigned int *)d.wait_seq, 0u);   // (the next route sets it again)
         } else if (tid == 0) {
             // the grid is one block an SM, all resident at once: block 0 runs while the others spin
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            const long long t0 = maya::gpuport::dev_clock64();
+            unsigned int wait_spins = 0;
             while (maya::gpuport::dev_load((const unsigned int *)d.wait_seq) == s_need) {
-                /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-                if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {
+                if (++wait_spins > maya::gpuport::wait_reads()) {
                     wait_gave_up(d.wait_diag, 5u, s_need, 0u); break;
                 }
             }
@@ -6303,11 +6291,9 @@ auto &s_need =
     if (s_need == 0) return;
     const CpuAnswer* a = (const CpuAnswer*) w.ans[r];
     if (tid == 0) {
-        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-        const long long t0 = maya::gpuport::dev_clock64(); // bounded like moe_wait (~60 s)
-        while (maya::gpuport::sys_load_mapped(&a->seq) != s_need) {
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) break;
+        unsigned int wait_spins = 0; // bounded like moe_wait (~60 s)
+        while (maya::gpuport::sys_load(&a->seq) != s_need) {
+            if (++wait_spins > maya::gpuport::wait_reads()) break;
         }
         /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
         sycl::atomic_fence(sycl::memory_order::acq_rel,

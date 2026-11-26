@@ -8,6 +8,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include <cstdlib>
+#include <string>
 
 namespace maya::gpuport {
 inline sycl::queue* q_of(const void* stream) {
@@ -26,6 +27,21 @@ inline void destroy_queue(const void* stream) {
 // error by where its message is (the runtime prints it). A status that maya prints on the success path says so.
 inline const char* error_name(int e) {
     return e == 0 ? "no error" : "SYCL error (its message is on stderr above)";
+}
+// A command's state as a word, for a stall report: "complete", "running" (on the card) or "submitted" (enqueued, not
+// started). A state the runtime will not name is its exception's text, which lives only as long as its object: the
+// text comes back by value.
+inline std::string event_state(const sycl::event& e) {
+    try {
+        switch (e.get_info<sycl::info::event::command_execution_status>()) {
+            case sycl::info::event_command_status::complete: return "complete";
+            case sycl::info::event_command_status::running: return "running";
+            case sycl::info::event_command_status::submitted: return "submitted";
+            default: return "unknown";
+        }
+    } catch (const sycl::exception& x) {
+        return x.what();
+    }
 }
 }  // namespace maya::gpuport
 

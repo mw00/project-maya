@@ -364,11 +364,90 @@ class VolatileAccesses(unittest.TestCase):
             "    const unsigned long long src = ((volatile const unsigned long long*) fetch_src)[tid];\n"
             "    if (tid < 8) ((volatile int32_t*) out)[tid] = nu;\n"
             "}\n" + self.LAUNCH % "moe_wait(r, fetch_src, out, tid)")
-        self.assertIn("while (maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->seq) != 3u) {", fixed)
+        self.assertIn("while (maya::gpuport::sys_load(&((const MoeResponse *)r)->seq) != 3u) {", fixed)
         self.assertIn("const int nu = maya::gpuport::sys_load_mapped(&((const MoeResponse *)r)->n_upd);", fixed)
         self.assertIn("const unsigned long long src = maya::gpuport::dev_load(&((const unsigned long long *)fetch_src)[tid]);", fixed)
         self.assertIn("if (tid < 8) maya::gpuport::dev_store(&((int32_t *)out)[tid], nu);", fixed)
         self.assertNotIn("volatile", fixed)
+
+    NOTE = "/* DPCT1008: clock64 function is not defined in SYCL. */\n"
+
+    def test_a_wait_bounded_on_the_clock_is_bounded_by_reads_in_its_braces(self):
+        # The shape of glm_fast's seven waits: the bound is tested in the loop's braces, the diagnostic written before
+        # the break, and the tool's note on the clock above each of the two statements.
+        fixed = self.fixed(
+            "__dpct_inline__ void moe_wait_kernel(const MoeDev *d, const MoeResponse *r, unsigned int s_need) {\n"
+            "    if (item_ct1.get_local_id(2) == 0) {\n"
+            "        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. */\n"
+            "        const long long t0 = maya::gpuport::dev_clock64();   // bounded like moe_wait (~60 s)\n"
+            "        while (((volatile const MoeResponse*) r)->seq != s_need) {\n"
+            "            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. */\n"
+            "            if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) {\n"
+            "                wait_gave_up(d->wait_diag, 1u, s_need, ((volatile const MoeResponse*) r)->seq);\n"
+            "                break;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n" + self.LAUNCH % "moe_wait_kernel(d, r, s_need)")
+        self.assertIn("        unsigned int wait_spins = 0;   // bounded like moe_wait (~60 s)\n"
+                      "        while (maya::gpuport::sys_load(&((const MoeResponse *)r)->seq) != s_need) {\n"
+                      "            if (++wait_spins > maya::gpuport::wait_reads()) {\n"
+                      "                wait_gave_up(d->wait_diag, 1u, s_need, "
+                      "maya::gpuport::sys_load(&((const MoeResponse *)r)->seq));\n", fixed)
+        self.assertNotIn("dev_clock64", fixed)
+        self.assertNotIn("DPCT1008", fixed)
+
+    def test_two_waits_in_one_file_each_take_their_own_limit(self):
+        # glm_fast has seven waits, and every one calls its clock t0: a limit belongs to the nearest clock before it.
+        wait = ("__dpct_inline__ void w%d(const MoeResponse *r, unsigned int s_need) {\n"
+                "    /* DPCT1008: clock64 function is not defined in SYCL. */\n"
+                "    const long long t0 = maya::gpuport::dev_clock64();\n"
+                "    while (((volatile const MoeResponse*) r)->seq != s_need + %du) {\n"
+                "        /* DPCT1008: clock64 function is not defined in SYCL. */\n"
+                "        if (maya::gpuport::dev_clock64() - t0 > (1ll << 36)) { wait_gave_up(r, %du); break; }\n"
+                "    }\n"
+                "}\n")
+        fixed = self.fixed(wait % (0, 0, 1) + wait % (1, 1, 2) + self.LAUNCH % "w0(r, 3u)")
+        for n, need, kind in ((0, 0, 1), (1, 1, 2)):
+            self.assertIn("    unsigned int wait_spins = 0;\n"
+                          f"    while (maya::gpuport::sys_load(&((const MoeResponse *)r)->seq) != s_need + {need}u) {{\n"
+                          f"        if (++wait_spins > maya::gpuport::wait_reads()) {{ wait_gave_up(r, {kind}u); break; }}\n"
+                          "    }\n"
+                          "}\n", fixed)
+        self.assertEqual((fixed.count("unsigned int wait_spins = 0;"), fixed.count("++wait_spins >")), (2, 2))
+        self.assertNotIn("dev_clock64", fixed)
+        self.assertNotIn("DPCT1008", fixed)
+
+    def test_a_payload_read_once_keeps_the_hinted_reader(self):
+        fixed = self.fixed(
+            "__dpct_inline__ void add_part(const CpuAnswer *r, float *out, int n_embd, int tid) {\n"
+            "    const int nu = ((volatile const CpuAnswer*) r)->n_upd;\n"
+            "    for (int e = tid; e < n_embd; e += 256) out[e] += ((volatile const CpuAnswer*) r)->part[e];\n"
+            "}\n" + self.LAUNCH % "add_part(r, out, n_embd, tid)")
+        self.assertIn("    const int nu = maya::gpuport::sys_load_mapped(&((const CpuAnswer *)r)->n_upd);\n", fixed)
+        self.assertIn("    for (int e = tid; e < n_embd; e += 256) "
+                      "out[e] += maya::gpuport::sys_load_mapped(&((const CpuAnswer *)r)->part[e]);\n", fixed)
+        self.assertNotIn("sys_load(", fixed)
+
+    def test_a_fixed_address_read_in_a_loop_over_something_else_is_a_poll(self):
+        fixed = self.fixed(
+            "__dpct_inline__ void skip_gate_kernel(const volatile int *host_from, int t, int *out) {\n"
+            "    for (int c = 0; c < 16; ++c) out[c] = *host_from <= t ? 1 : 0;\n"
+            "}\n" + self.LAUNCH % "skip_gate_kernel(host_from, t, out)")
+        self.assertIn("    for (int c = 0; c < 16; ++c) "
+                      "out[c] = maya::gpuport::sys_load((const int *)host_from) <= t ? 1 : 0;\n", fixed)
+
+    def test_a_read_in_a_do_loop_and_in_a_for_condition_is_a_poll(self):
+        fixed = self.fixed(
+            "__dpct_inline__ void polls(const MoeResponse *r, unsigned int s_need, unsigned int *seen) {\n"
+            "    do {\n"
+            "        *seen = ((volatile const MoeResponse*) r)->seq;\n"
+            "    } while (*seen == 0u);\n"
+            "    for (int i = 0; ((volatile const MoeResponse*) r)->seq != s_need; ++i) {\n"
+            "    }\n"
+            "}\n" + self.LAUNCH % "polls(r, s_need, seen)")
+        self.assertEqual(fixed.count("maya::gpuport::sys_load(&((const MoeResponse *)r)->seq)"), 2)
+        self.assertNotIn("sys_load_mapped", fixed)
 
     def test_reads_through_pointers_the_source_declares_volatile(self):
         fixed = self.fixed(
@@ -430,8 +509,8 @@ class VolatileAccesses(unittest.TestCase):
             "    while (r->seq != 3u) {}\n"
             "    s->parallel_for([=](sycl::nd_item<3> item_ct1) { moe_wait(d, 3u); stream_copy(d); });\n"
             "}\n")
-        self.assertIn("    while (maya::gpuport::sys_load_mapped(&r->seq) != s_need) {\n", fixed)
-        self.assertIn("        if (maya::gpuport::sys_load_mapped(&r->ready[2]) >> 1) { wait_gave_up(d.wait_diag, 1u, s_need, maya::gpuport::sys_load_mapped(&r->seq)); break; }\n", fixed)
+        self.assertIn("    while (maya::gpuport::sys_load(&r->seq) != s_need) {\n", fixed)
+        self.assertIn("        if (maya::gpuport::sys_load(&r->ready[2]) >> 1) { wait_gave_up(d.wait_diag, 1u, s_need, maya::gpuport::sys_load(&r->seq)); break; }\n", fixed)
         self.assertIn("    const int rch = maya::gpuport::sys_load_mapped(&r->s_chunks);\n", fixed)
         self.assertIn("    while (r->seq != 3u) {}\n", fixed)          # the host polls its own memory its own way
         self.assertIn("const volatile MoeResponse *r = (const volatile MoeResponse *)d.resp;", fixed)
@@ -528,8 +607,9 @@ class VolatileAccesses(unittest.TestCase):
 
 class TensorParallelThroughHostMemory(unittest.TestCase):
     """glm_tp: two GPUs' partial sums meet in pinned host memory. Pass 9 gives the publisher's payload the uncached
-    store; pass 9c bounds the puller's spin, which the source timed by a device clock, by spin_max; pass 21 keeps the
-    flags in host-mapped memory although their type says device memory."""
+    store; pass 9c bounds the puller's spin, which the source timed by a device clock, by reads; pass 21 keeps the
+    flags in host-mapped memory although their type says device memory, and pass 21b gives the spin's read the fenced
+    reader."""
     HEAD = "#include <dpct/dpct.hpp>\n"
     PATH = "src/core/glm_tp.dp.cpp"
     TWIN = (
@@ -555,6 +635,7 @@ class TensorParallelThroughHostMemory(unittest.TestCase):
         "        */\n"
         "        const long long t0 = maya::gpuport::dev_clock64();\n"
         "        while ((int) (*(const volatile unsigned*) fin - v) < 0)\n"
+        "            /* DPCT1008: clock64 function is not defined in SYCL. */\n"
         "            if (maya::gpuport::dev_clock64() - t0 > (1ll << 37)) break;\n"
         "    }\n"
         "    item_ct1.barrier(sycl::access::fence_space::local_space);\n"
@@ -587,14 +668,13 @@ class TensorParallelThroughHostMemory(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("i += item_ct1.get_local_range(2)) maya::gpuport::sys_store_mapped(dst + i, src[i]);", fixed)
         self.assertIn("        maya::gpuport::sys_store_mapped((unsigned *)flag, v);\n", fixed)
-        self.assertIn("                                    int n, uint32_t spin_max) {\n", fixed)
-        self.assertIn("        for (uint32_t spin = 0; spin < spin_max && ((int) (maya::gpuport::sys_load_mapped("
-                      "(const unsigned *)fin) - v) < 0); ++spin) {}\n", fixed)
+        self.assertIn("        unsigned int wait_spins = 0;\n"
+                      "        while ((int) (maya::gpuport::sys_load((const unsigned *)fin) - v) < 0)\n"
+                      "            if (++wait_spins > maya::gpuport::wait_reads()) break;\n", fixed)
         self.assertIn("    for (int i = 0; i < n; ++i) dst[i] = maya::gpuport::sys_load_mapped((const float *)&s[i]);\n", fixed)
-        self.assertIn("void Glm5Model::tp_all_reduce(float *buf, dpct::queue_ptr s) {\n"
-                      "    const uint32_t spin_max = maya::gpuport::spin_max(*maya::gpuport::q_of(s));\n"
-                      "    GlmTpGroup* G = tpg_;\n", fixed)
-        self.assertIn("                    tp_pull_kernel(G_fin_ct0, v, buf, G_sum_ct3, E, spin_max);\n", fixed)
+        self.assertIn("void Glm5Model::tp_all_reduce(float *buf, dpct::queue_ptr s) {\n    GlmTpGroup* G = tpg_;\n", fixed)
+        self.assertIn("                    tp_pull_kernel(G_fin_ct0, v, buf, G_sum_ct3, E);\n", fixed)
+        self.assertNotIn("spin_max", fixed)
         self.assertNotIn("dev_clock64", fixed)
         self.assertNotIn("DPCT1008", fixed)
 
@@ -608,13 +688,12 @@ class TensorParallelThroughHostMemory(unittest.TestCase):
             self.assertIn("fixups: 0 file(s) changed", again.stdout)
             self.assertEqual((root / self.PATH).read_text(), once)
 
-    def test_stops_where_the_launching_function_has_no_queue_to_bound_the_spin_by(self):
-        twin = self.TWIN.replace("tp_all_reduce(float *buf, dpct::queue_ptr s) {", "tp_all_reduce(float *buf) {")
+    def test_stops_where_a_clock_starts_and_no_limit_follows(self):
+        twin = self.TWIN.replace("if (maya::gpuport::dev_clock64() - t0 > (1ll << 37)) break;", "if (v == 0u) break;")
         with scratch_sycl(self.HEAD + twin, twin_path=self.PATH) as root:
             r = run_fixups(root, self.PATH)
             self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertIn("'tp_pull_kernel' spins on spin_max, and 'tp_all_reduce', which launches it, has no "
-                         "dpct::queue_ptr parameter to bound it by", r.stderr)
+            self.assertIn("'t0' starts and no limit on it follows", r.stderr)
 
 
 class EngineHostCode(unittest.TestCase):
@@ -1131,6 +1210,81 @@ class EngineHostCode(unittest.TestCase):
         self.assertIn("glm_fast.dp.cpp: hc_rows' batched launch is not where this rule looks (the rule is stale)",
                       str(stopped.exception))
 
+    PIN_FREE = ("static void pin_free(void* p, size_t bytes) {\n    free(p);\n"
+                "    g_pin_held -= (int64_t) bytes;\n}\n")
+
+    def test_the_ram_tier_releases_through_the_runtime_that_allocated_it(self):
+        # The tool wrote free(p) for maya's cudaFreeHost beside an allocation it made sycl::malloc_host: the first run
+        # of the real model on the card faulted in the C allocator at the tier's first probe.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_fast_path.dp.py"))
+        rule = helpers["replaced"](*pairs["PIN_FREE"])
+        fixed = rule(self.PIN_FREE)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed, self.PIN_FREE.replace("    free(p);\n",
+                                                     "    sycl::free((void *) p, dpct::get_in_order_queue());\n"))
+
+    STALL_LINE = ("                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, "
+                   "last answer %u\\n\",\n"
+                   "                             (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);\n")
+
+    def test_the_stall_line_is_followed_by_the_place_of_the_stall(self):
+        # A token stood still between two routes on the card and maya's line could not say where: the lines after it
+        # name the service thread's route, the host's last CPU-lane answer, the card's waits, and under
+        # MAYA_GLM_PROF=1 the first of the token's marked phases that did not complete, with the phases around it.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_fast_path.dp.py"))
+        rule = helpers["replaced"](*pairs["STALL"])
+        fixed = rule(self.STALL_LINE)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertTrue(fixed.startswith(self.STALL_LINE))
+        for kept, n in (("Fm->svc_next.load(std::memory_order_relaxed)", 1), ("Fm->wait_diag_h", 1),
+                        ("if (Fm->prof_on) {", 1), ("Fm->cpu_ans_h->seq", 1),
+                        ("maya::gpuport::event_state(*Fm->pev[i])", 2),
+                        ("!= \"complete\") stuck = i;", 1), ("i < stuck + 6", 1)):
+            self.assertEqual(fixed.count(kept), n, kept)
+        for line in fixed.splitlines()[self.STALL_LINE.count("\n"):]:
+            self.assertLessEqual(len(line), 118, line)
+
+    WATCHDOG_LINES = ("    const auto tw = std::chrono::steady_clock::now();\n"
+                      "    bool warned = false;\n"
+                      "    while ((done = dpct::sycl_event_query(FT->ev_done)) == 1) {\n"
+                      "        std::this_thread::yield();\n"
+                      "        if (!warned && std::chrono::steady_clock::now() - tw > std::chrono::seconds(10)) {\n"
+                      "            warned = true;\n"
+                      "        }\n"
+                      "    }\n")
+
+    def test_the_stall_report_comes_again_every_minute(self):
+        # maya's watchdog speaks once. On this backend a wait that gives up and the next that stands, or a stall that
+        # moves, show only in a later report: the first comes at 10 s as before, then one a minute.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_fast_path.dp.py"))
+        named = helpers["replaced"](*pairs["WATCHDOG"])
+        timed = helpers["replaced"](*pairs["REPORT_AGAIN"])
+        fixed = timed(named(self.WATCHDOG_LINES))
+        self.assertEqual(timed(named(fixed)), fixed)
+        self.assertEqual(fixed, self.WATCHDOG_LINES.replace(
+            "    bool warned = false;\n", "    int reports = 0;\n").replace(
+            "        if (!warned && std::chrono::steady_clock::now() - tw > std::chrono::seconds(10)) {\n"
+            "            warned = true;\n",
+            "        if (std::chrono::steady_clock::now() - tw > std::chrono::seconds(10 + 60 * reports)) {\n"
+            "            ++reports;\n"))
+        for line in fixed.splitlines():
+            self.assertLessEqual(len(line), 118, line)
+
+    PROBE = ("double probe() {\n"
+             "    void* h = nullptr;\n"
+             "    if (DPCT_CHECK_ERROR(h = (void *)malloc(kBytes)) != 0) return -1.0;\n"
+             "    if (DPCT_CHECK_ERROR(d = (void *)sycl::malloc_device(kBytes, dpct::get_in_order_queue())) != 0) {\n"
+             "        free(h);\n        return -1.0;\n    }\n"
+             "    free(h);\n    return bw;\n}\n")
+
+    def test_the_link_probe_measures_pinned_memory_as_maya_does(self):
+        first, again, fixed = self.with_fragment(self.PROBE, "src/program/generate.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertEqual(fixed.count("sycl::malloc_host(kBytes, dpct::get_in_order_queue())"), 1)
+        self.assertEqual(fixed.count("sycl::free((void *) h, dpct::get_in_order_queue());"), 2)
+        for gone in ("malloc(kBytes)", " free(h);"):
+            self.assertNotIn(gone, fixed)
+
     def test_a_kernel_name_qualified_by_its_namespace_takes_every_level_into_the_name(self):
         for given, made in (("tc::gemm_kernel_2298b6", "tc_gemm_kernel_2298b6"),
                             ("maya::core::axpy_kernel_2e3c44", "maya_core_axpy_kernel_2e3c44")):
@@ -1225,7 +1379,8 @@ class EngineHostCode(unittest.TestCase):
         "}  // namespace maya::core\n")
 
     def test_the_link_is_timed_with_the_gpu_busy_on_compute_not_on_a_device_spin(self):
-        first, again, fixed = self.with_fragment(self.WAKE, "src/core/glm_fast_path.dp.cpp")
+        first, again, fixed = self.with_fragment(self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+                                                  "src/core/glm_fast_path.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for text in ("    std::jthread wake_thread;\n",
                      "        wake_thread = std::jthread([wake] {\n"
@@ -1237,7 +1392,8 @@ class EngineHostCode(unittest.TestCase):
             self.assertNotIn(gone, fixed)
 
     def test_a_numa_arena_nobody_can_register_for_the_device_is_not_made(self):
-        first, _, fixed = self.with_fragment(self.WAKE, "src/core/glm_fast_path.dp.cpp")
+        first, _, fixed = self.with_fragment(self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+                                              "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("    int dev = 0;\n    dev = dpct::get_current_device_id();\n"
                       "    if (!maya::gpuport::can_register_host_memory()) {\n", fixed)
@@ -1309,11 +1465,11 @@ class EngineHostCode(unittest.TestCase):
         self.assertIn("PinnedArena's constructor no longer opens as it did", first.stderr)
 
     def test_stops_when_the_wake_up_no_longer_opens_as_it_did(self):
-        first, _, _ = self.with_fragment(self.WAKE.replace("create_queue(true)", "create_queue(false)"),
-                                         "src/core/glm_fast_path.dp.cpp")
+        first, _, _ = self.with_fragment(
+            self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE.replace("create_queue(true)", "create_queue(false)"),
+            "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 1, first.stdout)
         self.assertIn("the link's wake-up no longer opens as it did", first.stderr)
-
 
     def test_refuses_a_rule_that_doubles_a_twin_and_leaves_it_as_it_was(self):
         twin = "int x = 1;\n" * 10000

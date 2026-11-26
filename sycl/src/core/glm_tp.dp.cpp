@@ -12,7 +12,6 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
-#include "maya/sycl_math.hpp"
 #include "maya/sycl_doorbell.hpp"
 #include "maya/sycl_queue.hpp"
 #include "glm_fast_state.hpp"
@@ -78,11 +77,9 @@ __dpct_inline__ void tp_pull_kernel(const unsigned *fin, unsigned v,
                                     int n) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (item_ct1.get_local_id(2) == 0) {
-        /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-        const long long t0 = maya::gpuport::dev_clock64();
-        while ((int) (maya::gpuport::sys_load_mapped((const unsigned *)fin) - v) < 0)
-            /* DPCT1008: clock64 function is not defined in SYCL. This is a hardware-specific feature. Consult with your hardware vendor to find a replacement. */
-            if (maya::gpuport::dev_clock64() - t0 > (1ll << 37)) break;
+        unsigned int wait_spins = 0;
+        while ((int) (maya::gpuport::sys_load((const unsigned *)fin) - v) < 0)
+            if (++wait_spins > maya::gpuport::wait_reads()) break;
     }
     item_ct1.barrier(sycl::access::fence_space::local_space);
     const volatile float* s = src;

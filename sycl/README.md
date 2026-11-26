@@ -30,8 +30,9 @@ on this port.
     wall clock here.
   - `sycl_doorbell.hpp` - the accesses that reach memory on an Intel card where the CUDA source wrote `volatile`: the
     uncached loads and stores of host-mapped memory (the CPU-expert handshake's doorbells), the atomic loads and stores
-    of device memory that other work-items change or watch, and the bound on every device spin
-    (`MAYA_SPIN_MAX=<reads>`, else a per-device default; `-DMAYA_SYCL_SPIN_MAX=<reads>` fixes one).
+    of device memory that other work-items change or watch, the bound on the handshake's device spins
+    (`MAYA_SPIN_MAX=<reads>`, else a per-device default; `-DMAYA_SYCL_SPIN_MAX=<reads>` fixes one), and `wait_reads()`,
+    the bound in reads of the engine's own waits for the host's answer.
   - `sycl_compiled_out.hpp` - `compiled_out<Kernel>()`: the constant false a twin answers where its CUDA source
     dispatches to kernels that cannot be compiled for an Intel GPU (exl3's multi-token prompt kernels; see "What the
     port assumes about the device").
@@ -225,6 +226,15 @@ both cards. What replaces the `volatile` follows the memory (pass 21): device me
 pass 9, and the two do not swap: a device poll on the hint hung on both cards, 9 of 9. Nothing in the port polls
 through a `volatile` now, and the tool stops on one it cannot place.
 
+A read of host-mapped memory that a loop polls goes through `sys_load`, with its acquire fence. Through
+`sys_load_mapped`, which has none, the compiler hoists the load out of the loop and the poll never sees a store the
+host makes after the kernel started: on an Arc Pro B60 (2026-11-26, oneAPI 2026.2, the same ahead of time and just
+in time) such a spin read its register 2 M times in 44 ms and saw nothing, 8 of 8 trials, on `sycl::malloc_host` and on
+uncached host memory alike, while the same spin on `sys_load` saw the store as soon as it was written (about 0.9 us a
+read). GLM-5.3-Flash's first real run stood on one for 25 minutes: the service thread had answered the first route,
+and the card's wait for that answer never saw it. And maya bounds these waits on `clock64()`, which reads zero here,
+so nothing ended them.
+
 ## What the tool gets wrong, and where it is put right
 
 Each pass in `tools/fixups.py` says what it met and why its fix is right; this is the index.
@@ -238,8 +248,9 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
 - ggml's IQ tables (11, 17), see below.
 - Kernel names and launches (16, 18, 19).
 - On the device: the doorbell loads and stores that reach host-mapped memory (9), every other `volatile` access
-  and every device read of the host-written response structs (21), the native router's synchronization rows (12),
-  `%globaltimer`, which reads zero here (13).
+  and every device read of the host-written response structs (21), a read of host-mapped memory that a loop polls,
+  which takes the fenced reader (21b), the native router's synchronization rows (12), `%globaltimer`, which reads zero
+  here (13).
 - At exit: the device manager (2d) and the tool's static memory objects (10) outlive what frees through them.
 - Errors and exits: `cudaGetErrorString` (6), a `check()` left empty (7), a program without a GPU (8),
   `sycl::free` takes `void*` (14).
@@ -250,7 +261,8 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
     flag of `cudaEventCreateWithFlags` (4j), `cudaDeviceGetPCIBusId` (4k), `cudaHostRegister` (4l), `cudaHostAlloc`
     of the cast form (4m), a `cudaGetLastError()` left as a statement (4n), a two-line `cudaDeviceGetAttribute` (4o).
   - cuBLAS calls left under their CUDA name (4i): through the tool's BLAS wrappers and oneMKL.
-  - A kernel body that calls a host lambda of its function (4f), and the bound on a device spin (9c).
+  - A kernel body that calls a host lambda of its function (4f), and every spin maya bounds on `clock64()`, eight,
+    bounded by reads instead (9c).
   - Text the tool left out of place: a block maya writes for CUDA and for HIP apart, where HIP's branch is the
     port's too (1c); the profiling define it opens a migrated file with (2b); a definition left with its CUDA
     specifiers (3b); a `SYCL_EXTERNAL` the compiler refuses (3c).
