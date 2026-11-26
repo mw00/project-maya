@@ -14,6 +14,10 @@ cmake_minimum_required(VERSION 3.24)
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../CMakeLists.txt _maya_project_line REGEX "^project\\(maya VERSION [0-9.]+")
 string(REGEX MATCH "VERSION ([0-9.]+)" _maya_version_match "${_maya_project_line}")
 project(maya_sycl VERSION ${CMAKE_MATCH_1} LANGUAGES CXX)
+# No dependency file for a link step. With one, CMake passes --dependency-file to icpx, which lists its own temporary
+# wrapper objects under /tmp in it; they are gone once the link is over, so every later build found all 29 SYCL programs
+# out of date and relinked them (2 minutes) although nothing had changed. A link depends on what build.ninja lists.
+set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
 set(MAYA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
