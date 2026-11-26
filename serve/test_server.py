@@ -902,6 +902,17 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
+    def test_intel(self):
+        """The SYCL backend: the config's cards reach the engine as the SYCL runtime's device selector, and as nothing
+        else."""
+        from serve.server import child_env
+        env = child_env({"gpu": 2, "backend": "sycl"})
+        self.assertEqual(env["ONEAPI_DEVICE_SELECTOR"], "level_zero:2")
+        self.assertEqual({k: v for k, v in env.items() if k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")},
+                         {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") if k in os.environ})
+        self.assertEqual(child_env({"gpu": [0, 2], "backend": "sycl"})["ONEAPI_DEVICE_SELECTOR"],
+                         "level_zero:0,level_zero:2")
+
 
 class RecordingPrompt(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):

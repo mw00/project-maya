@@ -1,0 +1,316 @@
+"""Maya's SYCL (Intel Arc Pro B60) setup regressions; no GPU, oneAPI, network or model downloads required."""
+import os
+import json
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from typing import Any
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import maya
+
+ONEAPI = "Intel oneAPI DPC++ Compiler 2026.2.0 (2026.2.0.20261001)\n"
+# The cards as this PC has them: sysfs numbers the one at 0000:13:00.0 card2 and the one at 0000:03.00.0 card10, and
+# the SYCL runtime lists them over Level Zero in the bus order: GPU 0 is card10 there.  An Arc A770M sits between.
+L0 = "[level_zero:gpu][level_zero:{}] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) {} [1.18]\n"
+OCL = "[opencl:gpu][opencl:{}] Intel(R) OpenCL Graphics (discrete), Intel(R) Arc(TM) {} OpenCL 3.0 NEO [26.40.40196]\n"
+B60, A770 = "Pro B60 Graphics", "A770M Graphics"
+NAMES = {0x03: B60, 0x0D: A770, 0x13: B60}
+UUIDS = {B60: "868011e2-0000-0000-{:02x}00-000000000000", A770: "86809056-0000-0000-{:02x}00-000000000000"}
+
+
+def listing(buses: dict[str, list[int]]) -> str:
+    """sycl-ls --verbose's output for cards at the PCI buses given (numbers): its header lines in `buses`' order for
+    each platform, then each platform's block."""
+    out = "[opencl:cpu][opencl:0] Intel(R) OpenCL, Intel(R) Xeon(R) CPU OpenCL 3.1 [2026.22.10.0.01_160000]\n"
+    out += "".join(OCL.format(i, NAMES[b]) for i, b in enumerate(buses["opencl"]))
+    out += "".join(L0.format(i, NAMES[b]) for i, b in enumerate(buses["level_zero"]))
+    out += "Platforms: 2\n"
+    for n, (kind, title) in enumerate((("opencl", "OpenCL 3.0 LINUX NEO"), ("level_zero", "oneAPI Unified Runtime over "
+                                                                          "Level-Zero V2 20.1.0")), 1):
+        out += f"Platform [#{n}]:\n    Version  : 1.0\n    Name     : Intel(R) {title}\n    Vendor   : Intel(R) Corporation\n"
+        out += f"    Devices  : {len(buses[kind])}\n"
+        for i, b in enumerate(buses[kind]):
+            out += (f"        Device [#{i}]:\n        Type              : gpu\n        Name              : Intel(R) Arc(TM) "
+                    f"{NAMES[b]}\n        Driver            : 26.40.40196\n        UUID              : "
+                    f"{UUIDS[NAMES[b]].format(b)}\n        DeviceID          : 57873\n")
+    return out
+
+
+SYCL_LS = listing({"opencl": [0x13, 0x0D, 0x03], "level_zero": [0x03, 0x0D, 0x13]})
+
+
+def card(drm: Path, name: str, vendor: str, device: str, driver: str | None, pci: str) -> None:
+    """A card in a fake /sys/class/drm: card<N>/device a link to the card's PCI device folder, as in sysfs, which holds
+    its vendor and PCI id and the driver it is bound to (a link)."""
+    bus = drm / "pci" / pci
+    bus.mkdir(parents=True)
+    (bus / "vendor").write_text(vendor + "\n")
+    (bus / "device").write_text(device + "\n")
+    if driver:
+        target = drm / "drivers" / driver
+        target.mkdir(parents=True, exist_ok=True)
+        (bus / "driver").symlink_to(target, target_is_directory=True)
+    (drm / name).mkdir()
+    (drm / name / "device").symlink_to(bus, target_is_directory=True)
+
+
+def said(say) -> str:
+    """Everything a patched say() was given, blank lines included as spaces."""
+    return " ".join(str(arg) for call in say.call_args_list for arg in call.args)
+
+
+class Machine:
+    """A PC as the setup reads it: its folders, its cards in sysfs, a oneAPI, and the setup's arguments (a plain
+    `--check` of the SYCL backend)."""
+
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory[str]()
+        self.root = Path(self.tmp.name)
+        self.drm = self.root / "drm"
+        card(self.drm, "card0", "0x1002", "0x66a1", "amdgpu", "0000:0a:00.0")   # an AMD card: not Maya's, not listed
+        card(self.drm, "card2", "0x8086", "0xe211", "xe", "0000:13:00.0")
+        card(self.drm, "card3", "0x8086", "0x5690", "i915", "0000:0d:00.0")    # an Arc A770M: listed, refused
+        card(self.drm, "card10", "0x8086", "0xe211", "xe", "0000:03:00.0")
+        card(self.drm, "card12", "0x8086", "0x7d55", "i915", "0000:00:02.0")   # an integrated GPU: not listed
+        (self.drm / "card2-DP-8").mkdir()
+        self.oneapi = self.root / "oneapi"
+        (self.oneapi / "compiler" / "latest" / "bin").mkdir(parents=True)
+        (self.oneapi / "setvars.sh").write_text(":\n")
+        (self.oneapi / "compiler" / "latest" / "bin" / "icpx").write_text("#!/bin/sh\n")
+        self.a = SimpleNamespace(backend="sycl", gpu=None, gpus=None, port=8099, host=None, api_key=None, env=[],
+                                 gguf_dir=None, parallel=None, vram_reserve_mib=None, no_start=True, yes=True)
+
+    def patches(self) -> list[Any]:
+        """What the setup must see instead of the machine the tests run on; oneAPI's tools answer with the cards
+        above. The test starts them."""
+
+        def oneapi(root, *cmd):
+            return SimpleNamespace(stdout=ONEAPI if cmd[0] == "icpx" else SYCL_LS, returncode=0)
+
+        return [patch.object(maya, "ROOT", self.root),
+                patch.object(maya, "PROFILE", self.root / "expert-profile-glm.bin"),
+                patch.object(maya, "WIN", False),
+                patch.object(maya, "DRM_CARDS", self.drm),
+                patch.object(maya, "ONEAPI_DEFAULT", self.root / "no-oneapi"),
+                patch.object(maya, "mem_gb", return_value=(63.0, 54.0)),
+                patch.object(maya, "pick_cmake", return_value="/usr/bin/cmake"),
+                patch.object(maya, "tool_version", return_value=(4, 5)),
+                patch.object(maya, "in_oneapi", side_effect=oneapi),
+                patch.object(maya.S, "cpu_info", return_value=("Intel(R) Xeon(R) CPU E5-2680 v4", True, False)),
+                patch.object(maya.S, "gpus", side_effect=AssertionError("the SYCL backend must not query NVIDIA")),
+                patch.object(maya.S, "amd_gpus", side_effect=AssertionError("the SYCL backend must not query AMD"))]
+
+
+class SyclSetupTests(unittest.TestCase):
+    def machine(self) -> Machine:
+        """This test's own PC, the setup patched to see it: gone with the test."""
+        m = Machine()
+        self.addCleanup(m.tmp.cleanup)
+        for ctx in m.patches():
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        return m
+
+    def oneapi_installed(self, m: Machine) -> None:
+        """oneAPI found (the fake install): what the check needs to go past its first question."""
+        ctx = patch.object(maya, "oneapi_root", return_value=m.oneapi)
+        ctx.start()
+        self.addCleanup(ctx.stop)
+
+    def test_build_folder_and_program(self):
+        m = self.machine()
+        maya.select_build_backend("sycl")
+        self.assertEqual((maya.BUILD, maya.EXE, maya.STAMP),
+                         (m.root / "build-sycl-aot", m.root / "build-sycl-aot/maya",
+                          m.root / "build-sycl-aot/MAYA-BUILD.json"))
+        maya.select_build_backend("cuda")                       # (the other backends keep theirs)
+        self.assertEqual(maya.EXE, m.root / "build/maya")
+
+    def test_intel_gpus_come_from_sysfs_in_card_order(self):
+        m = self.machine()
+        gpus = maya.intel_gpus()
+        self.assertEqual([(g["index"], g["name"], g["devid"], g["arch"], g["pci"]) for g in gpus],
+                         [(2, "Intel Arc Pro B60", "e211", "xe", "0000:13:00.0"), (3, "Intel Arc A770M", "5690", "i915",
+                          "0000:0d:00.0"), (10, "Intel Arc Pro B60", "e211", "xe", "0000:03:00.0")])
+        self.assertAlmostEqual(gpus[0]["vram_gb"], 23.9)
+        self.assertEqual(maya.gpu_label(gpus[0]), "GPU 2 (Intel Arc Pro B60, 24 GB)")
+
+    def test_an_identifier_gives_a_cards_address_and_id(self):
+        m = self.machine()
+        self.assertEqual(maya.intel_pci_of_uuid("868011e2-0000-0000-0300-000000000000"), ("0000:03:00.0", "e211"))
+        self.assertEqual(maya.intel_pci_of_uuid("86809056-0000-0000-0d00-000000000000"), ("0000:0d:00.0", "5690"))
+        self.assertEqual(maya.intel_pci_of_uuid("868011e2-0000-0000-1301-000000000000"), ("0000:13:01.0", "e211"))
+        self.assertEqual(maya.intel_pci_of_uuid("868011e2-0000-0000-1301-010000000000"), ("0000:13:01.1", "e211"))
+        for other in ("", "868011e2", "10de11e2-0000-0000-0300-000000000000",       # another vendor
+                      "868011e2-0000-0001-0300-000000000000", "868011e2-0000-0000-0300-000000000001",
+                      "868011e2-0000-0000-03zz-000000000000"):
+            self.assertEqual(maya.intel_pci_of_uuid(other), ("", ""))
+
+    def test_the_runtime_numbers_the_cards_and_sysfs_does_not(self):
+        m = self.machine()
+        self.oneapi_installed(m)
+        self.assertEqual(maya.sycl_level_zero_gpus(),
+                         [(0, "0000:03:00.0", "e211"), (1, "0000:0d:00.0", "5690"), (2, "0000:13:00.0", "e211")])
+        with patch.object(maya, "say") as say:
+            pc = maya.check_pc(m.a)
+        self.assertEqual(said(say), "  Intel GPUs:     GPU 0 (Intel Arc Pro B60, 24 GB) at 0000:03:00.0 - can be used "
+                         "    GPU 2 (Intel Arc Pro B60, 24 GB) at 0000:13:00.0 - can be used "
+                         "    Intel Arc A770M (16 GB) at 0000:0d:00.0, sysfs card3 - cannot be used (Maya's SYCL port is compiled "
+                         "for the Arc Pro B60)     (Maya's SYCL backend runs on one Intel GPU so far: GPU 0, the first; "
+                         "--gpu N picks another)")
+        self.assertEqual([(g["index"], g["sysfs"], g["pci"]) for g in pc["gpus"]], [(0, 10, "0000:03:00.0")])
+        self.assertEqual(pc, {"backend": "sycl", "gpus": pc["gpus"], "archs": [], "oneapi": str(m.oneapi)})
+        self.assertEqual(maya.EXE, m.root / "build-sycl-aot/maya")
+
+    def test_the_card_asked_for_is_the_one_used(self):
+        m = self.machine()
+        self.oneapi_installed(m)
+        m.a.gpu = 2
+        self.assertEqual([(g["index"], g["sysfs"]) for g in maya.check_pc(m.a)["gpus"]], [(2, 2)])
+        m.a.gpu = 1                                                  # the A770M: compiled for the B60 only
+        with patch.object(maya.S, "say") as stopped, self.assertRaises(SystemExit):
+            maya.check_pc(m.a)
+        self.assertIn("[X]  GPU 1 cannot be used", said(stopped))
+        self.assertIn("use one of: 0, 2", said(stopped))
+        m.a.gpu, m.a.gpus = None, "0,2"
+        with patch.object(maya, "say"), self.assertRaises(SystemExit):
+            maya.check_pc(m.a)
+
+    def test_a_card_the_runtime_does_not_list_is_said_so(self):
+        m = self.machine()
+        self.oneapi_installed(m)
+        text = listing({"opencl": [0x13, 0x0D, 0x03], "level_zero": [0x03, 0x0D]})
+        with patch.object(maya, "in_oneapi", return_value=SimpleNamespace(stdout=text, returncode=0)), \
+             patch.object(maya, "say") as say:
+            pc = maya.check_pc(m.a)
+        self.assertIn("Intel Arc Pro B60 (24 GB) at 0000:13:00.0, sysfs card2 - cannot be used (the SYCL runtime does "
+                      "not list it over Level Zero)", said(say))
+        self.assertEqual([(g["index"], g["sysfs"]) for g in pc["gpus"]], [(0, 10)])
+
+    def test_oneapi_is_found_by_its_setvars_and_compiler(self):
+        m = self.machine()
+        with patch.dict(os.environ, {"MAYA_ONEAPI_ROOT": str(m.oneapi), "ONEAPI_ROOT": str(m.root / "elsewhere")}):
+            self.assertEqual(maya.oneapi_root(), m.oneapi)
+        with patch.dict(os.environ, {"MAYA_ONEAPI_ROOT": "", "ONEAPI_ROOT": str(m.oneapi)}):
+            self.assertEqual(maya.oneapi_root(), m.oneapi)
+        with patch.dict(os.environ, {"MAYA_ONEAPI_ROOT": str(m.root), "ONEAPI_ROOT": str(m.root)}):
+            self.assertIsNone(maya.oneapi_root())                        # a folder without icpx is no install
+        (m.oneapi / "compiler" / "latest" / "bin" / "icpx").unlink()
+        with patch.dict(os.environ, {"MAYA_ONEAPI_ROOT": str(m.oneapi), "ONEAPI_ROOT": ""}):
+            self.assertIsNone(maya.oneapi_root())
+
+    def test_check_needs_oneapi_and_the_runtime_seeing_the_card(self):
+        m = self.machine()
+        def missing(check) -> list[str]:
+            """What the check says is missing (its [X] lines) before it stops."""
+            with patch.object(maya, "say") as say, self.assertRaises(SystemExit):
+                check()
+            return [str(call.args[0]).strip() for call in say.call_args_list if call.args and "[X]" in str(call.args[0])]
+
+        with patch.object(maya, "oneapi_root", return_value=None):
+            self.assertEqual(missing(lambda: maya.check_pc(m.a)), [
+                "[X] oneAPI is not installed (its DPC++ compiler builds the SYCL port, its SYCL runtime runs it)"])
+        self.oneapi_installed(m)
+
+        def oneapi(root, *cmd):                                       # the cards over OpenCL only: none over Level Zero
+            return SimpleNamespace(stdout=ONEAPI if cmd[0] == "icpx" else listing({"opencl": [0x13, 0x0D, 0x03], "level_zero": []}),
+                                   returncode=0)
+        with patch.object(maya, "in_oneapi", side_effect=oneapi):
+            self.assertEqual(missing(lambda: maya.check_pc(m.a)), ["[X] the SYCL runtime lists no GPU over Level Zero"])
+
+    def test_the_config_has_its_own_name_on_this_backend(self):
+        m = self.machine()
+        maya.select_build_backend("sycl")
+        self.assertEqual(maya.glm_config_path({"backend": "sycl"}, "GLM-Maya-XS"),
+                         m.root / "maya-glm-maya-xs-sycl.json")
+        self.assertEqual(maya.glm_config_path({"backend": "cuda"}, "GLM-Maya-XS"), m.root / "maya-glm-maya-xs.json")
+
+    def test_the_engine_builds_ahead_of_time_with_oneapi_in_its_own_folder(self):
+        m = self.machine()
+        self.oneapi_installed(m)
+        for part in ("compiler", "mkl"):
+            (m.oneapi / part / "latest" / "lib").mkdir(parents=True)
+        maya.select_build_backend("sycl")
+        maya.BUILD.mkdir(parents=True)
+        llama = m.root / "third_party" / "llama.cpp"
+        runs = []
+        with patch.object(maya, "venv_tool", return_value=None), patch.object(maya.shutil, "which", return_value="/usr/bin/ninja"), \
+             patch.object(maya, "oneapi_env", return_value={"PATH": "/opt/oneapi/bin"}), \
+             patch.object(maya, "cmake_steps", side_effect=lambda conf, build, env, *a: runs.append((conf, build, env))), \
+             patch.object(maya.S, "say"):
+            meta = maya.compile_engine_sycl(
+                {"oneapi": str(m.oneapi), "gpus": [{"index": 0, "name": "Intel Arc Pro B60", "vram_gb": 23.9,
+                                                       "devid": "e211", "pci": "0000:03:00.0"}]},
+                llama, "abcd1234")
+        assert meta is not None
+        conf, build, env = runs[0]
+        self.assertEqual(conf, ["/usr/bin/cmake", "-S", str(m.root / "sycl"), "-B", str(m.root / "build-sycl-aot"),
+                                "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=/usr/bin/ninja", "-DCMAKE_BUILD_TYPE=Release",
+                                "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icpx", "-DMAYA_SYCL_AOT=bmg-g21",
+                                "-DMAYA_SYCL_ENGINE=ON", f"-DMAYA_GGML_DIR={llama.as_posix()}"])
+        self.assertEqual(build[:6], ["/usr/bin/cmake", "--build", str(m.root / "build-sycl-aot"), "--target", "maya", "-j"])
+        self.assertEqual(env, {"PATH": "/opt/oneapi/bin"})
+        self.assertEqual(meta["lib_dirs"], [str(m.oneapi / "compiler" / "latest" / "lib"),
+                                            str(m.oneapi / "mkl" / "latest" / "lib")])
+        stamp = json.loads((m.root / "build-sycl-aot" / "MAYA-BUILD.json").read_text())
+        self.assertEqual((stamp["backend"], stamp["src"], stamp["oneapi"], stamp["aot"], stamp["targets"]),
+                         ("sycl", "abcd1234", str(m.oneapi), ["bmg-g21"], ["maya"]))
+
+    def test_refresh_rebuilds_a_changed_sycl_engine(self):
+        m = self.machine()
+        maya.select_build_backend("sycl")
+        maya.BUILD.mkdir(parents=True)
+        (m.oneapi / "setvars.sh").touch()
+        (m.root / "llama.cpp" / "ggml").mkdir(parents=True)
+        (m.root / "llama.cpp" / "ggml" / "CMakeLists.txt").touch()
+        maya.STAMP.write_text(json.dumps({"backend": "sycl", "src": "old", "oneapi": str(m.oneapi),
+                                          "llama": str(m.root / "llama.cpp"), "aot": ["bmg-g21"]}))
+        with patch.object(maya.S, "source_hash", return_value="new"), \
+             patch.object(maya, "compile_engine_sycl") as compile_:
+            maya.refresh_engine({"backend": "sycl", "exe": str(maya.EXE), "gpu": [1]})
+        compile_.assert_called_once_with({"oneapi": str(m.oneapi), "aot": ["bmg-g21"], "gpus": [{"index": 1}]},
+                                         m.root / "llama.cpp", "new", soft=True, target="maya")
+
+    def test_refresh_without_oneapi_stops(self):
+        self.machine()
+        maya.select_build_backend("sycl")
+        maya.BUILD.mkdir(parents=True)
+        maya.STAMP.write_text(json.dumps({"backend": "sycl", "src": "old", "oneapi": "/gone/oneapi"}))
+        with patch.object(maya.S, "source_hash", return_value="new"), \
+             patch.object(maya, "compile_engine_sycl", side_effect=AssertionError("nothing to compile")), \
+             patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+            with self.assertRaises(SystemExit):
+                maya.refresh_engine({"backend": "sycl", "exe": str(maya.EXE)})
+        self.assertIn("not started", stop.call_args.args[0])
+        self.assertIn("--setup --rebuild", stop.call_args.args[1])
+
+    def test_other_models_and_other_systems_are_refused(self):
+        m = self.machine()
+        with patch.object(maya, "say"), self.assertRaises(SystemExit):
+            maya.check_pc(m.a, "deepseek")
+        with patch.object(maya.sys, "platform", "win32"), patch.object(maya, "say"), self.assertRaises(SystemExit):
+            maya.check_pc(m.a)
+        m.a.parallel = 2
+        with patch.object(maya.S, "say") as stopped, self.assertRaises(SystemExit):
+            maya.check_pc(m.a)
+        self.assertIn("[X]  --parallel: Maya's SYCL backend serves one conversation at a time so far", said(stopped))
+        m.a.parallel = None
+        self.oneapi_installed(m)
+        self.assertEqual(maya.check_pc(m.a, "glm")["backend"], "sycl")    # GLM-5.3-Flash: the model it takes
+
+    def test_check_through_the_command_line_names_the_setup(self):
+        with patch.object(maya, "configs", return_value=[]), patch.dict(os.environ, MAYA_SH="1"), \
+             patch.object(sys, "argv", ["maya.py", "--backend", "sycl", "--check"]), \
+             patch.object(maya, "check_pc", return_value={"backend": "sycl", "gpus": [{"index": 0}]}), \
+             patch.object(maya, "say") as say:
+            self.assertEqual(maya.main(), 0)
+        self.assertIn("This PC can run Maya on Intel (SYCL: experimental, text only). Run ./maya.sh --backend sycl "
+                      "--gpu 0 to set it up.", said(say))
+
+
+if __name__ == "__main__":
+    unittest.main()

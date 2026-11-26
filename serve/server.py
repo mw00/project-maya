@@ -2586,9 +2586,11 @@ def ik2_draft_ids(cfg: dict) -> Path | None:
 
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
-    compiled it) first on the library search path."""
+    compiled it) first on the library search path (the SYCL backend's config: oneAPI's, the same way)."""
     env = dict(os.environ)
-    if gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
+    if gpu_list(cfg) and cfg.get("backend") == "sycl":   # Intel: numbered as the SYCL runtime lists the cards (the setup's)
+        env["ONEAPI_DEVICE_SELECTOR"] = ",".join(f"level_zero:{i}" for i in gpu_list(cfg))
+    elif gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     elif gpu_list(cfg) and cfg.get("backend") != "metal":   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
