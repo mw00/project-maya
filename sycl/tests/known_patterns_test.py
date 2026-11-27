@@ -1,0 +1,244 @@
+"""sycl/tests/known_patterns.py's parts that need no server: the number reader, every checker, the needle document,
+the request for a pattern, the verdict, and one engine's whole run against a stand-in `ask` that answers from the
+patterns file's own expectations. The set itself is checked too: ids unique, the seven kinds present, every checker
+one the runner knows.
+
+    python3 -m unittest sycl.tests.known_patterns_test
+"""
+import decimal
+import json
+import pathlib
+import subprocess
+import tempfile
+import unittest
+from typing import Any
+
+from sycl.tests import known_patterns as kp
+
+HERE = pathlib.Path(__file__).parent
+SET = json.loads((HERE / "known_patterns_glm.json").read_text())
+BY_ID = {p["id"]: p for p in SET["patterns"]}
+KINDS = {"arithmetic", "counting", "format", "code", "tool_call", "needle", "non_english"}
+
+IS_BALANCED = ("def is_balanced(s):\n"
+               "    pairs = {')': '(', ']': '[', '}': '{'}\n"
+               "    stack = []\n"
+               "    for c in s:\n"
+               "        if c in '([{':\n"
+               "            stack.append(c)\n"
+               "        elif c in pairs:\n"
+               "            if not stack or stack.pop() != pairs[c]:\n"
+               "                return False\n"
+               "    return not stack\n")
+TOP3 = ("def top3(text):\n"
+        "    counts = {}\n"
+        "    for word in text.lower().split():\n"
+        "        counts[word] = counts.get(word, 0) + 1\n"
+        "    ranked = sorted(counts, key=lambda w: (-counts[w], w))\n"
+        "    return ranked[:3]\n")
+
+
+def words(text: str) -> list[str]:
+    return text.split()
+
+
+def right_answer(pattern: dict[str, Any]) -> dict[str, Any]:
+    kind, want = pattern["expect"]["type"], pattern["expect"]
+    if kind == "number":
+        return {"text": f"The answer is {want['value']}."}
+    if kind == "json":
+        return {"text": json.dumps(want["value"])}
+    if kind in ("text", "contains"):
+        return {"text": want["value"]}
+    if kind == "python":
+        return {"text": IS_BALANCED if "is_balanced" in pattern["messages"][0]["content"] else TOP3}
+    if kind == "tool_call":
+        return {"text": "", "tool_calls": [{"type": "function", "function": {
+            "name": want["name"], "arguments": json.dumps(want["arguments"])}}]}
+    raise AssertionError(kind)
+
+
+def weather(name: str = "get_weather", arguments: str = '{"city": "Lisbon"}') -> dict[str, Any]:
+    return {"text": "", "tool_calls": [{"type": "function", "function": {"name": name, "arguments": arguments}}]}
+
+
+def reply(answer: dict[str, Any], finish: str = "stop") -> dict[str, Any]:
+    message = {"role": "assistant", "content": answer["text"], "tool_calls": answer.get("tool_calls") or []}
+    return {"choices": [{"message": message, "finish_reason": finish}], "usage": {"completion_tokens": 3}}
+
+
+class TheSet(unittest.TestCase):
+    def test_ids_are_unique_and_every_kind_is_there(self):
+        ids = [p["id"] for p in SET["patterns"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual({p["kind"] for p in SET["patterns"]}, KINDS)
+
+    def test_every_pattern_has_a_user_message_and_a_checker_the_runner_knows(self):
+        for p in SET["patterns"]:
+            self.assertEqual(p["messages"][-1]["role"], "user", p["id"])
+            self.assertIn(p["expect"]["type"], {"number", "json", "text", "contains", "python", "tool_call"}, p["id"])
+            self.assertGreater(p.get("max_tokens", SET["request"]["max_tokens"]), 0, p["id"])
+        self.assertEqual(SET["request"]["temperature"], 0)
+        self.assertIn("{document}", BY_ID["needle-2k"]["messages"][0]["content"])
+        self.assertGreaterEqual(BY_ID["needle-2k"]["needle"]["tokens"], 2000)
+
+
+class Numbers(unittest.TestCase):
+    def test_a_number_is_read_with_either_separator(self):
+        self.assertIn(decimal.Decimal(4042), kp.numbers_in("47 x 86 = 4042"))
+        self.assertIn(decimal.Decimal("2.9"), kp.numbers_in("The change is 2.90 euros."))
+        self.assertIn(decimal.Decimal("2.9"), kp.numbers_in("2,90"))
+        self.assertIn(decimal.Decimal(4042), kp.numbers_in("4 042"))
+        self.assertIn(decimal.Decimal(1234), kp.numbers_in("1,234 items"))
+        self.assertIn(decimal.Decimal("1.234"), kp.numbers_in("1,234 items"))
+
+    def test_nothing_is_read_from_words(self):
+        self.assertEqual(kp.numbers_in("no digits here"), [])
+        self.assertEqual(kp.numbers_in(""), [])
+
+
+class Checkers(unittest.TestCase):
+    def checked(self, expect: dict[str, Any], answer: dict[str, Any]) -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as d:
+            return kp.check(expect, answer, pathlib.Path(d))
+
+    def test_number(self):
+        passed, detail = self.checked({"type": "number", "value": 4042}, {"text": "**4042**"})
+        self.assertTrue(passed, detail)
+        self.assertFalse(self.checked({"type": "number", "value": 4042}, {"text": "4041"})[0])
+        self.assertTrue(self.checked({"type": "number", "value": 2.9}, {"text": "2,90"})[0])
+
+    def test_json_is_strict_about_fences_and_exact(self):
+        want = {"city": "Lisbon", "population": 505526, "coastal": True}
+        expect = {"type": "json", "value": want}
+        self.assertTrue(self.checked(expect, {"text": json.dumps(want)})[0])
+        passed, detail = self.checked(expect, {"text": "```json\n" + json.dumps(want) + "\n```"})
+        self.assertFalse(passed)
+        self.assertIn("code fences", detail)
+        self.assertFalse(self.checked(expect, {"text": json.dumps(dict(want, coastal=False))})[0])
+        self.assertFalse(self.checked(expect, {"text": "Sure! Here it is."})[0])
+
+    def test_text_tolerates_line_ends_and_blank_space_only(self):
+        expect = {"type": "text", "value": "name,age,city\nAda,36,London"}
+        self.assertTrue(self.checked(expect, {"text": "name,age,city\r\nAda,36,London\n"})[0])
+        self.assertTrue(self.checked(expect, {"text": " name,age,city \n\nAda,36,London\n"})[0])
+        self.assertFalse(self.checked(expect, {"text": "name,age,city\nAda,37,London"})[0])
+
+    def test_contains(self):
+        expect = {"type": "contains", "value": "amber falcon 6141"}
+        self.assertTrue(self.checked(expect, {"text": "The secret phrase is 'amber falcon 6141'."})[0])
+        passed, detail = self.checked(expect, {"text": "Amber Falcon 6141"})
+        self.assertFalse(passed)
+        self.assertIn("Amber Falcon 6141", detail)
+
+    def test_code_runs_the_unit_test_on_the_answer(self):
+        for pid, name, code in (("code-balanced-brackets", "is_balanced", IS_BALANCED),
+                                ("code-top3-words", "top3", TOP3)):
+            pattern = BY_ID[pid]
+            passed, detail = self.checked(pattern["expect"], {"text": code})
+            self.assertTrue(passed, detail)
+            self.assertFalse(self.checked(pattern["expect"], {"text": f"def {name}(s):\n    return True\n"})[0],
+                             pid)
+            self.assertTrue(self.checked(pattern["expect"], {"text": f"```python\n{code}```"})[0], pid)
+
+    def test_a_unit_test_that_does_not_end_is_a_failure(self):
+        def never(cmd: list[str], **what: Any) -> None:
+            raise subprocess.TimeoutExpired(cmd, what.get("timeout") or 0.0)
+        run, kp.subprocess.run = kp.subprocess.run, never
+        try:
+            passed, detail = self.checked({"type": "python", "test": "x = 1\n"}, {"text": "x = 1"})
+        finally:
+            kp.subprocess.run = run
+        self.assertFalse(passed)
+        self.assertIn("did not end", detail)
+
+    def test_tool_call(self):
+        expect = BY_ID["tool-call-weather"]["expect"]
+        self.assertTrue(self.checked(expect, weather())[0])
+        self.assertTrue(self.checked(expect, weather(arguments='{"city": "Lisbon, Portugal"}'))[0])
+        self.assertFalse(self.checked(expect, weather(name="get_time"))[0])
+        self.assertFalse(self.checked(expect, weather(arguments='{"city": "Porto"}'))[0])
+        self.assertFalse(self.checked(expect, weather(arguments="not json"))[0])
+        self.assertFalse(self.checked(expect, {"text": "It is sunny."})[0])
+
+    def test_a_checker_nobody_wrote_is_refused(self):
+        with self.assertRaises(KeyError):
+            self.checked({"type": "vibes"}, {"text": "good"})
+
+
+class NeedleAndRequest(unittest.TestCase):
+    def test_the_document_is_the_same_every_time_and_reaches_its_tokens(self):
+        first, count = kp.needle_document("amber falcon 6141", 2000, words)
+        again = kp.needle_document("amber falcon 6141", 2000, words)
+        self.assertEqual((first, count), again)
+        self.assertTrue(2000 <= count < 2200, count)
+        self.assertEqual(first.count("amber falcon 6141"), 1)
+        self.assertTrue(0.4 * len(first) < first.index("amber falcon 6141") < 0.6 * len(first))
+        self.assertNotIn("amber falcon 6141", kp.needle_document("blue heron 42", 50, words)[0])
+        self.assertGreaterEqual(kp.needle_document("blue heron 42", 50, words)[1], 50)
+
+    def test_the_request_is_greedy_without_thinking_and_carries_the_pattern(self):
+        pattern = BY_ID["mul-47-86"]
+        body, tokens = kp.request_for(pattern, SET["request"], words)
+        self.assertEqual(body["messages"], pattern["messages"])
+        self.assertEqual((body["max_tokens"], body["temperature"], body["stream"]), (400, 0, False))
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("tools", body)
+        self.assertEqual(tokens, len(words(pattern["messages"][0]["content"])))
+        self.assertEqual(kp.request_for(pattern, SET["request"])[1], 0)
+
+    def test_a_tool_pattern_carries_its_tools_and_a_cap_of_its_own(self):
+        body, _ = kp.request_for(BY_ID["tool-call-weather"], SET["request"], words)
+        self.assertEqual(body["tools"], BY_ID["tool-call-weather"]["tools"])
+        self.assertEqual(body["max_tokens"], 200)
+
+    def test_the_needle_pattern_gets_its_document(self):
+        pattern = BY_ID["needle-2k"]
+        body, tokens = kp.request_for(pattern, SET["request"], words)
+        text = body["messages"][0]["content"]
+        self.assertNotIn("{document}", text)
+        self.assertIn("the secret phrase is 'amber falcon 6141'", text)
+        self.assertGreaterEqual(tokens, 2000)
+        self.assertEqual(pattern["messages"][0]["content"].count("{document}"), 1)
+        with self.assertRaises(AssertionError):
+            kp.request_for(pattern, SET["request"], None)
+
+
+class VerdictAndRun(unittest.TestCase):
+    GOOD = {"pass": True}
+    BAD = {"pass": False}
+
+    def test_a_pattern_lost_from_the_reference_fails_the_verdict(self):
+        v = kp.verdict({"reference": {"a": self.GOOD, "b": self.GOOD}, "sycl": {"a": self.GOOD, "b": self.BAD}})
+        self.assertEqual((v["pass"], v["lost"], v["port_fails"]), (False, ["b"], ["b"]))
+
+    def test_what_the_reference_fails_itself_is_listed_and_costs_the_port_nothing(self):
+        v = kp.verdict({"reference": {"a": self.BAD, "b": self.GOOD}, "sycl": {"a": self.BAD, "b": self.GOOD}})
+        self.assertEqual((v["pass"], v["lost"], v["reference_fails"], v["port_passed"], v["port_total"]),
+                         (True, [], ["a"], 1, 2))
+
+    def test_without_the_port_there_is_no_verdict(self):
+        self.assertFalse(kp.verdict({"reference": {"a": self.GOOD}})["pass"])
+
+    def test_one_engine_against_a_stand_in_that_answers_right_and_one_that_does_not(self):
+        def pattern_of(body: dict[str, Any]) -> dict[str, Any]:
+            return next((p for p in SET["patterns"] if p["messages"] == body["messages"]), BY_ID["needle-2k"])
+
+        refusing = lambda body: reply({"text": "I cannot help with that.", "tool_calls": []}, "length")
+        said: list[str] = []
+        with tempfile.TemporaryDirectory() as d:
+            right = kp.run_engine("sycl", pathlib.Path(d), SET["patterns"], SET["request"], pathlib.Path(d),
+                                  lambda body: reply(right_answer(pattern_of(body))), words, said.append)
+            wrong = kp.run_engine("sycl", pathlib.Path(d), SET["patterns"], SET["request"], pathlib.Path(d), refusing,
+                                  words, said.append)
+        self.assertEqual(sorted(right), sorted(BY_ID))
+        self.assertEqual([pid for pid, r in right.items() if not r["pass"]], [])
+        self.assertEqual(sorted(pid for pid, r in wrong.items() if r["pass"]), [])
+        self.assertEqual({r["finish_reason"] for r in wrong.values()}, {"length"})
+        self.assertEqual(right["tool-call-weather"]["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertGreaterEqual(right["needle-2k"]["prompt_tokens"], 2000)
+        self.assertEqual(len(said), 2 * len(BY_ID))
+
+
+if __name__ == "__main__":
+    unittest.main()

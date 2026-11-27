@@ -44,7 +44,9 @@ on this port.
   where the tool changed it, or where it reaches a migrated header lying beside it; any other stays in maya's tree,
   compiled as it is. `tools/migrate.sh` writes the twins; nobody edits them by hand.
 - `tests/` - the twins of maya's GPU test programs under `tests/`, made the same way (`tests/X.cu` becomes
-  `tests/X.dp.cpp`): the GLM engine's, which the build registers under the label `sycl_glm`.
+  `tests/X.dp.cpp`): the GLM engine's, which the build registers under the label `sycl_glm`. Written for the port, not
+  migrated: `glm_agreement.py`, the reference agreement on the real pack ("Build and test"), and its test on the host,
+  `glm_agreement_test.py`.
 - `tools/migrate.sh` - runs dpct in the dev image and takes its output over into the tree, then runs `fixups.py` on
   what it wrote. Its header is its documentation, the sections "Regenerating a twin" below included.
 - `tools/sources.py` - reads the files maya's build adds to its libraries after their `add_library()` calls
@@ -99,6 +101,29 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   registers them: `glm_layer_graph_test` (a layer's graph captured and replayed), `glm_model_test --selftest` (the whole
   synthetic model of `data/glm5-synth.gguf` against its oracle dumps, run from maya's root), `glmd_ref_parity` and
   `glmd_width_gpu_test`. Each ends with 77, a skip to ctest, when no GPU is visible to it.
+- The reference agreement on the real pack is `tests/glm_agreement.py`: four requests of 512+ tokens and four short
+  ones, rendered through the pack's chat template with maya's tokenizer, run through this port's `maya` and through
+  maya's HIP build with the arguments maya.py hands them, one engine at a time (a run pins 47.4 GB). Each long prompt
+  goes twice through the decode path teacher-forced, with maya's own `MAYA_GLM_KL_DUMP`: from its start
+  (`--whole-positions 600`: the 599 positions whose next token is in the file, the same path on both builds) and as
+  its tail (`--decode-positions 128`: the prompt path reads the rest first, then 127 positions). The short ones run
+  greedily for 64 tokens (`--stream-token`). It passes when, over the whole run's rows, the argmax is the same at
+  99.5 % of the positions and the mean difference of the log-probabilities is at most 0.01 nats, and three of the
+  four continuations are the same tokens. The tail's rows are reported and do not decide: the reference reads a
+  prompt with its chunked prefill kernels and the port token by token, so a difference there is expected. 24 runs of
+  the engine, 3 to 9 minutes each; a run whose output is in the output directory is not made again. Both engines
+  run with the processor lane off (`MAYA_GLM_CPU_LANE=0`; `--cpu-lane N` or `auto` for maya's own): with maya's
+  calibration the lane's share of the experts depends on timing, and the same card does not repeat its tokens from
+  one run to the next. With `--reference` naming the port's own `maya` the second run is the port again, on the
+  port's card, and the verdict says whether the port repeats itself. An engine that prints its stall line
+  (`token N waiting > 10 s`) is ended at once. `--restarts N` with `--probe <build>/sycl_probe` makes the run again
+  then, at most N times and only once the card has its memory back (within 128 MiB of its free memory at the first
+  start, read with the probe's `--free`); each stalled run's log is kept as `<log>.stalled-<n>` and `compare.json`
+  counts the restarts. Without them the run counts as failed.
+
+  python3 sycl/tests/glm_agreement.py --pack ~/models/glm-maya-xs/pack --port build-sycl-aot/maya \
+      --reference build-hip/maya --out /tmp/glm-agree --device 0 --restarts 3 --probe build-sycl-aot/sycl_probe
+  python3 -m unittest sycl.tests.glm_agreement_test
 
 - `MAYA_GGML_DIR` is a llama.cpp checkout: the parity programs compare through ggml's own dequantizers and its CPU
   kernels. Empty fetches the commit `third_party/ggml/VERSION.txt` pins.
