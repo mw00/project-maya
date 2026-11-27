@@ -1641,12 +1641,19 @@ def oneapi_root() -> Path | None:
     return None
 
 
+def oneapi_child_env() -> dict[str, str]:
+    """This process's environment for a child that is to source oneAPI's setvars.sh: without SETVARS_COMPLETED, with
+    which that script answers "already been run. Skipping re-execution." and exits 3 (a shell profile that sources it
+    sets it)."""
+    return {k: v for k, v in os.environ.items() if k != "SETVARS_COMPLETED"}
+
+
 def in_oneapi(root: Path, *cmd: str) -> subprocess.CompletedProcess:
     """A command run after oneAPI's setvars.sh, which puts its SYCL runtime on the library path: the way the backend's
     tools and its engine run."""
     line = " ".join(shlex.quote(c) for c in cmd)
     return subprocess.run(["bash", "-c", f'source "{root}/setvars.sh" >/dev/null 2>&1 && exec {line}'],
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, text=True, check=False, env=oneapi_child_env())
 
 
 def check_sycl_pc(a, family: str) -> dict:
@@ -3394,7 +3401,7 @@ def oneapi_env(root: Path) -> dict:
     """The environment after oneAPI's setvars.sh: its compiler on the path and its runtime on the library path, the way
     the port's engine is compiled."""
     out = subprocess.run(["bash", "-c", f'source "{root}/setvars.sh" >/dev/null 2>&1 && env -0'],
-                         capture_output=True, check=False).stdout.decode(errors="replace")
+                         capture_output=True, check=False, env=oneapi_child_env()).stdout.decode(errors="replace")
     return dict(item.split("=", 1) for item in out.split("\0") if "=" in item)
 
 

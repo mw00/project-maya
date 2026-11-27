@@ -166,6 +166,20 @@ class SyclSetupTests(unittest.TestCase):
         self.assertEqual(pc, {"backend": "sycl", "gpus": pc["gpus"], "archs": [], "oneapi": str(m.oneapi)})
         self.assertEqual(maya.EXE, m.root / "build-sycl-aot/maya")
 
+    def test_oneapi_is_sourced_in_a_child_that_may_have_it_sourced_already(self):
+        """oneAPI's setvars.sh answers "already been run. Skipping re-execution." and exits 3 whenever SETVARS_COMPLETED
+        is in its environment, so from a shell whose profile sources it (the usual way) Maya's child shell, which
+        sources it again, listed no card and would have compiled nothing. The fake install here behaves as that script
+        does; the child's answer must come through all the same."""
+        with tempfile.TemporaryDirectory() as tmp:
+            oneapi = Path(tmp)
+            (oneapi / "setvars.sh").write_text('[ "${SETVARS_COMPLETED:-}" = "1" ] && { echo "already run" >&2; exit 3; }\n'
+                                               'export SETVARS_COMPLETED=1 MAYA_FAKE_ONEAPI=on\n')
+            with patch.dict(os.environ, {"SETVARS_COMPLETED": "1"}):
+                asked = maya.in_oneapi(oneapi, "sh", "-c", "echo $MAYA_FAKE_ONEAPI")
+                self.assertEqual((asked.returncode, asked.stdout.strip()), (0, "on"))
+                self.assertEqual(maya.oneapi_env(oneapi)["MAYA_FAKE_ONEAPI"], "on")
+
     def test_the_card_asked_for_is_the_one_used(self):
         m = self.machine()
         self.oneapi_installed(m)
