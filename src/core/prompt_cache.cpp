@@ -1,6 +1,5 @@
-// src/core/glm_prompt_cache.cpp - glm-dsa B14.14: the content-addressed prompt-cache store
-// (include/maya/core/glm_prompt_cache.hpp).
-#include "maya/core/glm_prompt_cache.hpp"
+// src/core/prompt_cache.cpp - the content-addressed prompt-cache store (include/maya/core/prompt_cache.hpp).
+#include "maya/core/prompt_cache.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,7 +8,7 @@
 #include <filesystem>
 #include <fstream>
 
-namespace maya::core::glmpc {
+namespace maya::promptcache {
 
 namespace fs = std::filesystem;
 
@@ -29,8 +28,9 @@ uint64_t fnv_u64(uint64_t h, uint64_t v) {
     return h;
 }
 
-double env_num(const char* k, double d) {
-    const char* v = std::getenv(k);
+double env_num(const char* name, const char* older, double d) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') v = std::getenv(older);   // the GLM spelling still works
     return v && v[0] ? std::atof(v) : d;
 }
 
@@ -75,10 +75,12 @@ size_t restore_len(size_t lcp, size_t n_entry, size_t n_prompt) {
 
 StoreConfig config_env(const std::string& identity) {
     StoreConfig c;
-    if (const char* d = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR")) c.dir = d;
-    c.cap_bytes = (uint64_t) (std::max(0.0, env_num("MAYA_GLM_PROMPT_CACHE_GB", 64.0)) * 1073741824.0);
-    c.max_entries = (size_t) std::max(1.0, env_num("MAYA_GLM_PROMPT_CACHE_MAX", 64.0));
-    c.min_tokens = (size_t) std::max(1.0, env_num("MAYA_GLM_PROMPT_CACHE_MIN", 512.0));
+    const char* dir = std::getenv("MAYA_PROMPT_CACHE_DIR");
+    if (dir == nullptr || dir[0] == '\0') dir = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR");
+    if (dir != nullptr) c.dir = dir;
+    c.cap_bytes = (uint64_t) (std::max(0.0, env_num("MAYA_PROMPT_CACHE_GB", "MAYA_GLM_PROMPT_CACHE_GB", 64.0)) * 1073741824.0);
+    c.max_entries = (size_t) std::max(1.0, env_num("MAYA_PROMPT_CACHE_MAX", "MAYA_GLM_PROMPT_CACHE_MAX", 64.0));
+    c.min_tokens = (size_t) std::max(1.0, env_num("MAYA_PROMPT_CACHE_MIN", "MAYA_GLM_PROMPT_CACHE_MIN", 512.0));
     c.min_free_bytes = kMinFreeBytes;
     c.identity = identity;
     return c;
@@ -90,13 +92,14 @@ bool Store::write_meta(const Entry& e, std::string& err) const {
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         const uint64_t il = cfg_.identity.size(), nt = e.tokens.size();
-        f.write((const char*) &kMetaMagic, 8);
+        f.write((const char*) &kMetaMagic2, 8);
         f.write((const char*) &il, 8);
         f.write(cfg_.identity.data(), (std::streamsize) il);
         f.write((const char*) &nt, 8);
         f.write((const char*) e.tokens.data(), (std::streamsize) (nt * sizeof(int32_t)));
+        f.write((const char*) &e.spacing, 8);
         f.write((const char*) &e.bytes, 8);
-        f.write((const char*) &kMetaMagic, 8);
+        f.write((const char*) &kMetaMagic2, 8);
         f.flush();
         if (!f) {
             err = "writing " + tmp + " failed";
@@ -113,13 +116,17 @@ bool Store::read_meta(const std::string& path, Entry& e, bool& foreign) const {
     foreign = false;
     std::ifstream f(path, std::ios::binary);
     uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
-    if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il > (1u << 20)) return false;
+    if (!f.read((char*) &m0, 8) || (m0 != kMetaMagic && m0 != kMetaMagic2) || !f.read((char*) &il, 8) ||
+        il > (1u << 20))
+        return false;
+    const bool v2 = m0 == kMetaMagic2;   // "GMPCACH2" carries the spacing; "GMPCACH1" restores every prefix
     std::string id(il, '\0');
     if (!f.read(id.data(), (std::streamsize) il)) return false;
     if (!f.read((char*) &nt, 8) || nt == 0 || nt > (1ull << 26)) return false;
     e.tokens.resize(nt);
-    if (!f.read((char*) e.tokens.data(), (std::streamsize) (nt * sizeof(int32_t))) || !f.read((char*) &e.bytes, 8) ||
-        !f.read((char*) &m1, 8) || m1 != kMetaMagic)
+    if (!f.read((char*) e.tokens.data(), (std::streamsize) (nt * sizeof(int32_t)))) return false;
+    if (v2 && !f.read((char*) &e.spacing, 8)) return false;
+    if (!f.read((char*) &e.bytes, 8) || !f.read((char*) &m1, 8) || m1 != m0)
         return false;
     if (id != cfg_.identity) {   // whole and readable, but another model's: refused, left alone
         foreign = true;
@@ -255,7 +262,7 @@ void Store::drop(size_t i) {
 }
 
 // ---------------------------------------------------------------- lookup / take
-Store::Match Store::lookup(const std::vector<int32_t>& prompt) const {
+Store::Match Store::lookup(const std::vector<int32_t>& prompt, const Adapter& a) const {
     Match best;
     if (!on_ || prompt.empty()) return best;
     const std::vector<uint64_t> pc = block_chain(prompt);
@@ -270,7 +277,9 @@ Store::Match Store::lookup(const std::vector<int32_t>& prompt) const {
             while (lcp < prompt.size() && lcp < e.tokens.size() && prompt[lcp] == e.tokens[lcp]) ++lcp;
         }
         while (lcp < prompt.size() && lcp < e.tokens.size() && prompt[lcp] == e.tokens[lcp]) ++lcp;
-        const size_t r = restore_len(lcp, e.tokens.size(), prompt.size());
+        size_t r = restore_len(lcp, e.tokens.size(), prompt.size());
+        if (e.spacing > 0 && r < e.tokens.size())   // only where the engine can resume: the nearest mark at or before
+            r = (r / (size_t) e.spacing) * (size_t) e.spacing;
         if (r < cfg_.min_tokens) continue;
         if (r > best.restore || (r == best.restore && best.idx >= 0 && e.used > e_[(size_t) best.idx].used)) {
             best.idx = (int) i;
@@ -281,20 +290,22 @@ Store::Match Store::lookup(const std::vector<int32_t>& prompt) const {
     return best;
 }
 
-size_t Store::take(const std::vector<int32_t>& prompt, const LoadFn& load, std::string& err) {
-    const Match m = lookup(prompt);
+size_t Store::take(const std::vector<int32_t>& prompt, const Adapter& a, std::string& err) {
+    const Match m = lookup(prompt, a);
     if (m.idx < 0) return 0;
     const Entry& e = e_[(size_t) m.idx];
-    if (!load(e.bin(), (int64_t) e.tokens.size(), (int64_t) m.restore, err)) {
+    int64_t actual = 0;
+    if (!a.load_prefix(e.bin(), (int64_t) e.tokens.size(), (int64_t) m.restore, actual, err)) {
         drop((size_t) m.idx);
         return 0;
     }
+    if (actual <= 0) return 0;
     touch((size_t) m.idx);
-    return m.restore;
+    return (size_t) actual;
 }
 
 // ---------------------------------------------------------------- put
-bool Store::put(const std::vector<int32_t>& tokens, const SaveFn& save, std::string& err, bool* stored) {
+bool Store::put(const std::vector<int32_t>& tokens, const Adapter& a, std::string& err, bool* stored) {
     if (stored) *stored = false;
     if (!on_ || tokens.size() < cfg_.min_tokens) return true;
     // already held: an entry with these tokens as a prefix (the same conversation, or a longer one)
@@ -317,11 +328,12 @@ bool Store::put(const std::vector<int32_t>& tokens, const SaveFn& save, std::str
     e.stem = (fs::path(cfg_.dir) / entry_stem(e.key)).string();
     e.tokens = tokens;
     e.chain = block_chain(tokens);
+    e.spacing = a.spacing;
     for (size_t i = e_.size(); i-- > 0;)   // a hash collision with a different conversation: the new one replaces it
         if (e_[i].key == e.key) drop(i);
     std::error_code ec;
     const std::string tmp = e.bin() + ".tmp";
-    e.bytes = save(tmp, err);
+    e.bytes = a.save(tmp, err);
     if (e.bytes == 0 || (fs::rename(tmp, e.bin(), ec), ec) || !write_meta(e, err)) {
         if (err.empty()) err = ec ? ec.message() : "the state was not written";
         fs::remove(tmp, ec);
@@ -355,4 +367,4 @@ bool Store::put(const std::vector<int32_t>& tokens, const SaveFn& save, std::str
     return true;
 }
 
-}  // namespace maya::core::glmpc
+}  // namespace maya::promptcache

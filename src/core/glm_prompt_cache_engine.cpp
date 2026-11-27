@@ -1,7 +1,8 @@
-// src/core/glm_prompt_cache_engine.cpp - glm-dsa B14.14: the prompt cache's engine glue (include/maya/core/
-// glm_prompt_cache.hpp, engine_put / engine_take).  One store per loaded model, opened at its first use with the
-// model's identity (Glm5Model::pcache_identity); saves go through Maya's Glm5Model::slot_save, restores through
-// Glm5Model::slot_load_prefix (src/core/glm_prompt_cache_model.cu).
+// src/core/glm_prompt_cache_engine.cpp - the prompt cache's GLM glue (include/maya/core/glm_prompt_cache.hpp,
+// engine_put / engine_take).  One store per loaded model, opened at its first use with the model's identity
+// (Glm5Model::pcache_identity); saves go through Maya's Glm5Model::slot_save, restores through
+// Glm5Model::slot_load_prefix (src/core/glm_prompt_cache_model.cu).  The store is engine-agnostic
+// (maya::promptcache); this file supplies the adapter.
 #include "maya/core/glm_prompt_cache.hpp"
 
 #include "maya/core/glm_env.hpp"
@@ -16,15 +17,34 @@
 
 namespace maya::core::glmpc {
 
+using maya::promptcache::Store;
+using maya::promptcache::config_env;
+using Adapter = maya::promptcache::Store::Adapter;
+
 namespace {
 
 std::mutex g_mu;
+
+// The engine side of the store: how this model's state is written, read back and where a restore may land.
+Adapter adapter_of(Glm5Model& model) {
+    Adapter a;
+    a.save = [&model](const std::string& path, std::string& err) { return model.slot_save(path, err); };
+    a.load_prefix = [&model](const std::string& path, int64_t n_file, int64_t n_use, int64_t& actual, std::string& err) {
+        const bool ok = model.slot_load_prefix(path, n_file, n_use, err);
+        actual = ok ? n_use : 0;   // glm-dsa: every cache is per position, so any prefix restores exactly
+        return ok;
+    };
+    a.spacing = 0;                 // ... and every prefix restores
+    return a;
+}
+
 
 // the model's store, opened on first use; null when the cache is off for this model.  MAYA_GLM_NO_REUSE turns it off
 // as it turns off Maya's snapshot reuse and slots (slot_max 0): a cold-prefill measurement must not restore anything.
 Store* store_of(Glm5Model& model) {
     static std::map<const Glm5Model*, std::unique_ptr<Store>> stores;
-    const char* dir = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR");
+    const char* dir = std::getenv("MAYA_PROMPT_CACHE_DIR");
+    if (dir == nullptr || dir[0] == '\0') dir = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR");
     if (dir == nullptr || dir[0] == '\0' || !model.fast() || model.geometry().arch != GlmArch::GlmDsa) return nullptr;
     if (maya::glmenv::no_reuse_env()) {
         static bool said = false;
@@ -61,8 +81,7 @@ void engine_put(Glm5Model& model, const std::vector<int32_t>& snap_tokens, bool 
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
     bool stored = false;
-    const bool ok = s->put(snap_tokens, [&](const std::string& path, std::string& e) { return model.slot_save(path, e); },
-                           err, &stored);
+    const bool ok = s->put(snap_tokens, adapter_of(model), err, &stored);
     if (!ok)
         std::fprintf(stderr, "glm prompt cache: storing a %zu-token state failed (%s)\n", snap_tokens.size(), err.c_str());
     else if (stored)
@@ -79,9 +98,7 @@ size_t engine_take(Glm5Model& model, const std::vector<int32_t>& prompt, bool te
     if (s == nullptr || !text_only) return 0;
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
-    const size_t n = s->take(prompt, [&](const std::string& path, int64_t n_file, int64_t n_use, std::string& e) {
-        return model.slot_load_prefix(path, n_file, n_use, e);
-    }, err);
+    const size_t n = s->take(prompt, adapter_of(model), err);
     if (n == 0) {
         if (!err.empty()) {
             std::fprintf(stderr, "glm prompt cache: a restore failed (%s) - the entry is removed, the prompt is read\n",

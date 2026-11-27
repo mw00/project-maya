@@ -4,7 +4,7 @@
 #   B14.14 / B14.13: plain C++ stores and matchers (every backend) plus their engine glue.
 
 if(TARGET maya_engine)
-  target_sources(maya_engine PRIVATE src/core/glm_prompt_cache.cpp src/core/glm_ngram_draft.cpp
+  target_sources(maya_engine PRIVATE src/core/prompt_cache.cpp src/core/glm_ngram_draft.cpp
                                        src/core/glm_prompt_cache_engine.cpp)
   # glm_prompt_cache_engine.cpp (every backend) calls its members; portable runtime calls only (HIP: hip_compat)
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
@@ -26,9 +26,10 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_ngram_draft_test COMMAND glm_ngram_draft_test)
 
   # B14.14 (CPU): the prompt-cache store (hashing, LRU, longest prefix, fingerprint refusal).
-  add_executable(glm_prompt_cache_test tests/glm_dsa/glm_prompt_cache_test.cpp src/core/glm_prompt_cache.cpp)
-  target_include_directories(glm_prompt_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  add_test(NAME glm_prompt_cache_test COMMAND glm_prompt_cache_test)
+  add_executable(prompt_cache_test tests/core/prompt_cache_test.cpp src/core/prompt_cache.cpp)
+  target_include_directories(prompt_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                       ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm_dsa)
+  add_test(NAME prompt_cache_test COMMAND prompt_cache_test)
 
   # B14.10 (CPU, no build of ik_llama.cpp): the oracle script parses, --help works, the dumper compiles against ik's
   # headers when the clone is there (MAYA_IK_SRC, default /home/user/ik_llama.cpp; skipped otherwise).
