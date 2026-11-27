@@ -1493,5 +1493,52 @@ class EngineHostCode(unittest.TestCase):
             self.assertEqual((root / "src/x.cpp").read_text(), twin[:12] + insertion + twin[12:])
 
 
+class PlainFetchLaunch(unittest.TestCase):
+    """Pass 22: the fetch kernel's launch is plain, as the source's; a launch of the same make beside it keeps the
+    property the tool gave it."""
+    HEAD = "#include <sycl/sycl.hpp>\n#include <dpct/dpct.hpp>\n"
+    PATH = "src/kernels/cuda/x.dp.cpp"
+
+    @staticmethod
+    def launch(name: str, arguments: str, call: str) -> str:
+        return (
+            f"void {name}({arguments}, dpct::queue_ptr s) {{\n"
+            "    sycl::range<3> sms(1, 1, 160);\n"
+            "    {\n"
+            "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n"
+            "\n"
+            "        s->submit([&](sycl::handler &cgh) {\n"
+            "            auto n_ct1 = (n_embd + 15) / 16;\n"
+            "\n"
+            f"            cgh.parallel_for<dpct_kernel_name<class {name}_kernel_436ec2>>(\n"
+            "                sycl::nd_range<3>(sycl::range(1, 1, 1) * sycl::range(1, 1, 256),\n"
+            "                                  sycl::range(1, 1, 256)),\n"
+            "                exp_props, [=](sycl::nd_item<3> item_ct1) {\n"
+            f"                    {call};\n"
+            "                });\n"
+            "        });\n"
+            "    }\n"
+            "}\n")
+
+    def fixed(self) -> str:
+        twin = (self.launch("moe_wait", "const MoeDev &d, int n_embd", "moe_wait_kernel(d, n_embd)")
+                + self.launch("moe_fetch", "const MoeDev &d, int k, size_t blob_bytes",
+                              "moe_fetch_kernel(d, k, (blob_bytes + 15) / 16)"))
+        with scratch_sycl(self.HEAD + twin, twin_path=self.PATH) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return (root / self.PATH).read_text()
+
+    def test_the_fetch_launch_is_plain_and_the_one_before_it_keeps_its_property(self):
+        fixed = self.fixed()
+        fetch = fixed[fixed.index("void moe_fetch("):]
+        self.assertNotIn("exp_props", fetch)
+        self.assertNotIn("use_root_sync", fetch)
+        self.assertIn("[=](sycl::nd_item<3> item_ct1)", fetch)
+        wait = fixed[fixed.index("void moe_wait("):fixed.index("void moe_fetch(")]
+        self.assertEqual(wait.count("exp_props"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -246,7 +246,12 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   cast, where it drops a cast to float and reads one byte (20: the CUDA source decides, and a shape the pass does not
   read stops the tool).
 - ggml's IQ tables (11, 17), see below.
-- Kernel names and launches (16, 18, 19).
+- Kernel names and launches (16, 18, 19); the fetch kernel's launch, plain again as the source's (22). The tool
+  gives every launch whose kernel has a work-group barrier `use_root_sync`, which the Level Zero adapter passes on as
+  a cooperative launch, one the card may start only with the whole grid resident (160 work-groups on an Arc Pro B60).
+  That kernel has no grid-wide barrier. Its launch's form is not what stops the engine: with the plain launch it
+  stopped in the same kernel too (2 of 2 runs of the shipped build), as it had with the property (9 of 27 runs
+  before); the stall is open.
 - On the device: the doorbell loads and stores that reach host-mapped memory (9), every other `volatile` access
   and every device read of the host-written response structs (21), a read of host-mapped memory that a loop polls,
   which takes the fenced reader (21b), the native router's synchronization rows (12), `%globaltimer`, which reads zero

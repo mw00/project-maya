@@ -9930,9 +9930,6 @@ void moe_fetch(const MoeDev &d, int k, size_t blob_bytes, dpct::queue_ptr s) {
         if (sms <= 0) sms = 80;
     }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         s->submit([&](sycl::handler &cgh) {
             auto blob_bytes_ct2 = (blob_bytes + 15) / 16;
 
@@ -9940,7 +9937,7 @@ void moe_fetch(const MoeDev &d, int k, size_t blob_bytes, dpct::queue_ptr s) {
                 sycl::nd_range<3>(sycl::range(1, 1, sms) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
-                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                [=](sycl::nd_item<3> item_ct1) {
                     moe_fetch_kernel(d, k, blob_bytes_ct2);
                 });
         });

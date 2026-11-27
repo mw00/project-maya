@@ -1712,6 +1712,28 @@ for rel in all_sources():
     edit(rel, lambda s, rel=rel: polled_reads(s, rel))
 
 
+# 22. The fetch kernel's launch is plain again, as the source's (moe_fetch_kernel<<<sms, 256, 0, s>>>). The tool
+#     gives every launch whose kernel has a work-group barrier use_root_sync; the Level Zero adapter passes that on
+#     as a cooperative launch (zeCommandListAppendLaunchCooperativeKernel), which the card may start only once every
+#     work-group of the grid is resident: 160 of 256 work-items on an Arc Pro B60, the whole card. The kernel has
+#     work-group barriers only; its work-groups never wait for one another, so it asks the card for nothing it needs.
+#     The launch's form is not what stops the engine: it stopped in this kernel with the plain launch too (2 of 2
+#     runs of the shipped build on 2026-11-27), as it had with the property (9 of 27 runs the day before).
+def plain_fetch_launch(s: str) -> str:
+    span = function_span(s, "void moe_fetch(const MoeDev &d, int k, size_t blob_bytes, dpct::queue_ptr s) {")
+    if span is None:
+        return s
+    body = s[span[0]:span[1]]
+    new = re.sub(r"[ \t]*auto exp_props = sycl::ext::oneapi::experimental::properties\{\n"
+                 r"[ \t]*sycl::ext::oneapi::experimental::use_root_sync\};\n\n", "", body, count=1)
+    new = new.replace("exp_props, [=]", "[=]", 1)
+    return s if new == body else s[:span[0]] + new + s[span[1]:]
+
+
+for rel in all_sources():
+    edit(rel, plain_fetch_launch)
+
+
 # 15, applied: once the last pass that names a helper has run.
 for rel in all_sources():
     edit(rel, bring_headers)
