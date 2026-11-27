@@ -1540,5 +1540,56 @@ class PlainFetchLaunch(unittest.TestCase):
         self.assertEqual(wait.count("exp_props"), 2)
 
 
+class StreamQueryCodes(unittest.TestCase):
+    """Pass 23: a queue query whose answer is used is the query itself, in cudaStreamQuery's codes (0 once the queue
+    is empty, 1 while it runs), without dpct's DPCT_CHECK_ERROR, which drops the answer; a query thrown away keeps
+    the macro; a second run changes nothing."""
+    PATH = "src/core/x.dp.cpp"
+    RING = ("int a(dpct::queue_ptr cs) {\n"
+            "    const dpct::err0 q = DPCT_CHECK_ERROR((cs->ext_oneapi_empty()));\n"
+            "    if (q != 1 && q < 3) return 1;\n"
+            "    return 0;\n"
+            "}\n")
+    RING_ON_TWO_LINES = ("int b(dpct::queue_ptr cs_) {\n"
+                         "    const dpct::err0 q =\n"
+                         "        DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));\n"
+                         "    return q;\n"
+                         "}\n")
+    WINDOW = ("int c(dpct::queue_ptr cs, dpct::queue_ptr fast_cs) {\n"
+              "    bool idle = DPCT_CHECK_ERROR(((fast_cs)->ext_oneapi_empty())) == 0;\n"
+              "    return idle;\n"
+              "}\n")
+    FLUSH = ("int f(dpct::queue_ptr cs) {\n"
+             "    (void)DPCT_CHECK_ERROR(((cs)->ext_oneapi_empty()));\n"
+             "    return 0;\n"
+             "}\n")
+
+    def fixed(self, twin: str) -> str:
+        with scratch_sycl(PlainFetchLaunch.HEAD + twin, twin_path=self.PATH) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            fixed = (root / self.PATH).read_text()
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((root / self.PATH).read_text(), fixed)
+        return fixed
+
+    def test_the_ring_waits_get_the_original_codes(self):
+        fixed = self.fixed(self.RING + self.RING_ON_TWO_LINES)
+        self.assertNotIn("DPCT_CHECK_ERROR(", fixed)
+        self.assertIn("const dpct::err0 q = (cs->ext_oneapi_empty() ? 0 : 1);", fixed)
+        self.assertIn("((cs_)->ext_oneapi_empty() ? 0 : 1);", fixed)
+        self.assertIn("if (q != 1 && q < 3) return 1;", fixed)
+
+    def test_the_windows_idle_is_the_queues_emptiness(self):
+        fixed = self.fixed(self.WINDOW)
+        self.assertIn("bool idle = ((fast_cs)->ext_oneapi_empty() ? 0 : 1) == 0;", fixed)
+
+    def test_a_query_thrown_away_stays(self):
+        fixed = self.fixed(self.FLUSH)
+        self.assertIn(self.FLUSH, fixed)
+        self.assertNotIn("? 0 : 1", fixed)
+
+
 if __name__ == "__main__":
     unittest.main()

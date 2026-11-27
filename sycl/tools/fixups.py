@@ -1734,6 +1734,47 @@ for rel in all_sources():
     edit(rel, plain_fetch_launch)
 
 
+# 23. cudaStreamQuery's answer, in its own codes. dpct turns `q = cudaStreamQuery(s)` into
+#     `q = DPCT_CHECK_ERROR(s->ext_oneapi_empty())`, and DPCT_CHECK_ERROR drops the query's answer: it evaluates its
+#     argument and returns success (0) unless the call throws. So the ring waits of session_run_token and of the
+#     verify saw a queue that is always empty (a layer slower than the flush interval: "never rang (graph finished)")
+#     and the window's boundary, with the same-answers mode off, a device that is always idle. Where the answer is
+#     used the macro goes and the query itself is mapped: 0 once the queue is empty (cudaSuccess), 1 while it runs
+#     (cudaErrorNotReady). A query thrown away (a flush) keeps the macro. Strata's port made the same change (its
+#     commit a5682fea1, "sycl: keep cudaStreamQuery's answer in the per-layer ring waits").
+QUEUE_QUERY = re.compile(r"DPCT_CHECK_ERROR\(")
+QUEUE_CALL = re.compile(r"\(*[\w()>-]*ext_oneapi_empty\(\)\)*")
+QUERY_USED = re.compile(r"(?<![=!<>])=\s*$")
+
+
+def unwrapped(expr: str) -> str:
+    """`expr` without the parentheses that enclose all of it: "((q)->f())" gives "(q)->f()"."""
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        for c in expr[1:-1]:
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth < 0:
+                    return expr
+        expr = expr[1:-1]
+    return expr
+
+
+def stream_query_codes(s: str) -> str:
+    """Every DPCT_CHECK_ERROR of a queue query whose answer is assigned, as the query in cudaStreamQuery's codes."""
+    for m in reversed(list(QUEUE_QUERY.finditer(s))):
+        (query,), end = call_arguments(s, m.end() - 1)
+        if QUEUE_CALL.fullmatch(query) and QUERY_USED.search(s[:m.start()]):
+            s = s[:m.start()] + "(" + unwrapped(query) + " ? 0 : 1)" + s[end:]
+    return s
+
+
+for rel in all_sources():
+    edit(rel, lambda s: over_code(s, stream_query_codes))
+
+
 # 15, applied: once the last pass that names a helper has run.
 for rel in all_sources():
     edit(rel, bring_headers)

@@ -1849,7 +1849,7 @@ bool Glm5Model::win_pipe_begin_part(bool fresh, std::string &err) try {
     //  to be idle is timing, and every boundary counts toward when the tier moves go live: other experts on the CPU
     //  lane, other bits, from start to start)
     if (!idle && !glmfast::same_answers()) {
-        idle = DPCT_CHECK_ERROR(((fast_->cs)->ext_oneapi_empty())) == 0;
+        idle = ((fast_->cs)->ext_oneapi_empty() ? 0 : 1) == 0;
         /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
         if (!idle) 0;
     }
