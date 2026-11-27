@@ -9,6 +9,7 @@ import decimal
 import json
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import Any
@@ -244,6 +245,15 @@ class VerdictAndRun(unittest.TestCase):
         self.assertEqual(right["tool-call-weather"]["tool_calls"][0]["function"]["name"], "get_weather")
         self.assertGreaterEqual(right["needle-2k"]["prompt_tokens"], 2000)
         self.assertEqual(len(said), 2 * len(BY_ID))
+
+
+class CommandLine(unittest.TestCase):
+    def test_the_documented_command_starts(self):
+        """`python3 sycl/tests/known_patterns.py --help` names the options. Started as a script, Python puts the script's
+        own folder on the import path, not the worktree's root: the harness puts it there for the siblings it imports."""
+        done = subprocess.run([sys.executable, str(HERE / "known_patterns.py"), "--help"],
+                              capture_output=True, text=True)
+        self.assertEqual((done.returncode, "--pack" in done.stdout), (0, True), done.stderr)
 
 
 if __name__ == "__main__":

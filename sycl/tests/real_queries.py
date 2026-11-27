@@ -26,7 +26,9 @@ import sys
 import time
 from typing import Any
 
-from sycl.tests import known_patterns as kp
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from sycl.tests import glm_agreement as ga  # noqa: E402
+from sycl.tests import known_patterns as kp  # noqa: E402
 
 FACTS = (
     ("capital-of-australia", "What is the capital city of Australia? Reply with the city only.", "Canberra"),
@@ -130,7 +132,6 @@ def main() -> int:
     ap.add_argument("--context-tokens", type=int, default=8192)
     ap.add_argument("--only", default="", help="comma-separated check ids (default: all)")
     a = ap.parse_args()
-    from sycl.tests import glm_agreement as ga
     tok, _ = ga.tokenizer_and_template(a.pack)
     encode = lambda text: tok.encode(text, parse_special=True)
     a.out.mkdir(parents=True, exist_ok=True)

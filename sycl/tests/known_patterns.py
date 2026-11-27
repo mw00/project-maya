@@ -39,6 +39,8 @@ import unicodedata
 from typing import Any, Callable
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from sycl.tests import glm_agreement as ga  # noqa: E402
 PATTERNS = pathlib.Path(__file__).with_name("known_patterns_glm.json")
 ENGINE_EXIT, FAILED_EXIT = 2, 1
 
@@ -292,7 +294,6 @@ def main() -> int:
     wanted = [s for s in a.only.split(",") if s]
     patterns = [p for p in set_["patterns"] if not wanted or p["id"] in wanted]
     assert patterns, "no pattern selected"
-    from sycl.tests import glm_agreement as ga
     tok, _ = ga.tokenizer_and_template(a.pack)
     encode = lambda text: tok.encode(text, parse_special=True)
     a.out.mkdir(parents=True, exist_ok=True)

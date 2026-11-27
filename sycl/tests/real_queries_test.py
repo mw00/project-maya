@@ -4,6 +4,8 @@ every check (the code check against a right and a wrong answer).
     python3 -m unittest sycl.tests.real_queries_test
 """
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -74,6 +76,14 @@ class Checks(unittest.TestCase):
         v = rq.verdict([{"id": "a", "pass": True}, {"id": "b", "pass": False}])
         self.assertEqual((v["pass"], v["failed"], v["passed"], v["total"]), (False, ["b"], 1, 2))
         self.assertFalse(rq.verdict([])["pass"])
+
+
+class CommandLine(unittest.TestCase):
+    def test_the_documented_command_starts(self):
+        """`python3 sycl/tests/real_queries.py --help` names the options: started as a script, the harness must find the
+        two siblings it imports, which live in the worktree's sycl/tests and not on a script's own import path."""
+        done = subprocess.run([sys.executable, rq.__file__, "--help"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, "--pack" in done.stdout), (0, True), done.stderr)
 
 
 if __name__ == "__main__":
