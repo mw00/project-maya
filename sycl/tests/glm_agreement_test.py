@@ -7,8 +7,12 @@ is ended by the engine's stall line or by its time limit (the engines here are s
 """
 import array
 import contextlib
+import io
 import math
+import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +20,9 @@ from typing import Any, Callable, Iterator
 from unittest.mock import patch
 
 from sycl.tests import glm_agreement as ga
+
+HEAP_ALIGN_TEST = pathlib.Path(ga.__file__).with_name("hip_heap_align_test.c")
+HEAP_ALIGN_CPP_TEST = pathlib.Path(ga.__file__).with_name("hip_heap_align_cpp_test.cpp")
 
 
 def within(top1=1.0, dlogprob=0.0, n=100):
@@ -128,6 +135,13 @@ class OnePrompt(unittest.TestCase):
         with scratch() as d, self.assertRaises(ValueError):
             ga.compared(d, "p", self.TOKENS, 0, 2)
 
+    def test_no_tail_run_leaves_the_tail_empty(self):
+        with scratch() as d:
+            self.files(d, "port", rows(self.A, self.A, self.A), b"")
+            self.files(d, "reference", rows(self.A, self.A, self.A), b"")
+            got = ga.compared(d, "p", self.TOKENS, 3, 0)
+        self.assertEqual((got["positions"], got["top1_agree"], got["tail"]), (2, 1.0, None))
+
 
 class Verdict(unittest.TestCase):
     SAME = {"port": [1, 2], "reference": [1, 2]}
@@ -181,6 +195,59 @@ class Environments(unittest.TestCase):
         envs = ga.engine_environments(pathlib.Path("/b/maya"), pathlib.Path("/b/./maya"), 1, "14")
         self.assertEqual(envs["reference"], envs["port"])
 
+    def test_the_reference_gets_the_heap_align_and_the_port_none(self):
+        envs = ga.engine_environments(pathlib.Path("/b/maya"), pathlib.Path("/h/maya"), 0, "0",
+                                       pathlib.Path("/o/hip_heap_align.so"))
+        self.assertNotIn("LD_PRELOAD", envs["port"][1])
+        self.assertEqual(envs["reference"][1]["LD_PRELOAD"], "/o/hip_heap_align.so")
+
+    def test_a_preload_of_the_shell_stays_behind_the_heap_align(self):
+        with patch.dict(ga.os.environ, {"LD_PRELOAD": "/x/first.so"}):
+            envs = ga.engine_environments(pathlib.Path("/b/maya"), pathlib.Path("/h/maya"), 0, "0",
+                                           pathlib.Path("/o/hip_heap_align.so"))
+        self.assertEqual(envs["reference"][1]["LD_PRELOAD"], "/o/hip_heap_align.so /x/first.so")
+
+    def test_no_preload_for_a_reference_that_is_the_port_or_without_the_heap_align(self):
+        for reference, library in ((pathlib.Path("/b/maya"), pathlib.Path("/o/hip_heap_align.so")),
+                                   (pathlib.Path("/h/maya"), None)):
+            envs = ga.engine_environments(pathlib.Path("/b/maya"), reference, 0, "0", library)
+            self.assertNotIn("LD_PRELOAD", envs["reference"][1], reference)
+
+    @unittest.skipIf(not any(shutil.which(name) for name in ("cc", "gcc", "clang")), "no C compiler on this machine")
+    def test_the_heap_align_is_built_from_its_source_and_passes_its_own_test(self):
+        compiler = next(name for name in ("cc", "gcc", "clang") if shutil.which(name))
+        with scratch() as d:
+            library = ga.build_heap_align(d)
+            self.assertIsNotNone(library)
+            subprocess.run([compiler, "-O2", "-Wall", "-o", str(d / "hip_heap_align_test"), str(HEAP_ALIGN_TEST)],
+                           check=True)
+            tested = subprocess.run([str(d / "hip_heap_align_test")], env=dict(os.environ, LD_PRELOAD=str(library)),
+                                    capture_output=True, text=True)
+            loaded = subprocess.run([sys.executable, "-c", "pass"], env=dict(os.environ, LD_PRELOAD=str(library)))
+        self.assertEqual((tested.returncode, tested.stdout.strip()), (0, "hip heap align: ok"), tested.stderr)
+        self.assertEqual(loaded.returncode, 0)
+
+    @unittest.skipIf(not any(shutil.which(name) for name in ("c++", "g++", "clang++")), "no C++ compiler on this machine")
+    def test_the_cpp_routes_run_under_the_heap_align(self):
+        compiler = next(name for name in ("c++", "g++", "clang++") if shutil.which(name))
+        with scratch() as d:
+            library = ga.build_heap_align(d)
+            self.assertIsNotNone(library)
+            subprocess.run([compiler, "-O2", "-pthread", "-o", str(d / "heap_align_cpp_test"), str(HEAP_ALIGN_CPP_TEST)],
+                           check=True)
+            tested = subprocess.run([str(d / "heap_align_cpp_test")], env=dict(os.environ, LD_PRELOAD=str(library)),
+                                    capture_output=True, text=True)
+        self.assertEqual((tested.returncode, tested.stdout.split(":")[0]), (0, "c++ under the aligning allocator"),
+                         tested.stderr)
+
+    def test_a_source_that_does_not_build_gives_no_library_and_the_complaint(self):
+        with scratch() as d, patch.object(ga, "HIP_HEAP_ALIGN", d / "broken.c") as source, contextlib.redirect_stderr(
+                io.StringIO()) as complaint:
+            source.write_text("int f(void) { return this is not C; }\n")
+            library = ga.build_heap_align(d)
+        self.assertIsNone(library)
+        self.assertRegex(complaint.getvalue(), "error")
+
 
 class OneRun(unittest.TestCase):
     def test_an_engine_that_answers_gives_its_exit_code_its_output_and_its_command_line(self):
@@ -190,6 +257,17 @@ class OneRun(unittest.TestCase):
             self.assertEqual(log.read_bytes(), b"")
         self.assertEqual((rc, ga.generated_ids(out)), (0, [5, 7]))
         self.assertEqual(cmd, [str(d / "maya"), "--glm-pack", str(d), "--max-context", "512", *ga.ENGINE_ARGS, "--max-new", "2"])
+
+    def test_the_prompt_setting_is_the_engine_s_own_option_for_both_builds(self):
+        self.assertEqual(ga.engine_args("auto"), ga.ENGINE_ARGS)
+        self.assertEqual(ga.engine_args("0"), ("--expert-cache", "auto", "--prefill", "0", "--kv-streaming", "off",
+                                               "--kv", "int8", "--greedy"))
+        self.assertEqual(ga.engine_args("256"), ("--expert-cache", "auto", "--prefill", "256", "--kv-streaming", "off",
+                                                "--kv", "int8", "--greedy"))
+        with scratch() as d:
+            rc, _, _, cmd = ga.run_engine(script(d, 'print("T 5\\nT 7")\n'), d, 512, {}, ["--max-new", "2"],
+                                          d / "run.log", prefill="0")
+        self.assertEqual((rc, cmd[7:9]), (0, ["--prefill", "0"]))
 
     def test_an_engine_on_its_stall_line_is_ended_at_once(self):
         body = ('import time\n'

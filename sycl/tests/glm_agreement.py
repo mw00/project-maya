@@ -11,7 +11,12 @@ arguments maya.py hands it, one engine at a time (each pins most of the machine'
     positions the verdict is about;
   - the same prompt's tail: n is --decode-positions (128), so the prompt path reads all before them. These rows say
     how close the port's prompt read leaves the state to the reference's (the reference reads a prompt with its chunked
-    prefill kernels, the port token by token); they are reported and do not decide;
+    prefill kernels, the port token by token); they are reported and do not decide. --prefill is the engines' own
+    setting for the prompt path as both get it (maya.py's auto, a number of tokens, or 0, which reads every prompt
+    token by token), and --decode-positions 0 makes no tail run. For a reference whose prompt path cannot run (ROCm
+    10.1's rocBLAS ships no kernel for gfx906, which maya's HIP prompt path needs): --prefill 0 --decode-positions 0
+    --whole-positions <at least the longest prompt>, and the verdict is over every position of each prompt, read one
+    at a time on both builds;
   - a short prompt, greedily for 64 new tokens: --stream-token prints "T <id>" a token.
 (The generator's --dump-logits is no option here: maya's GLM pack path does not write it.)
 Per position the two builds' logits give: whether the argmax is the same token, the mean over the vocabulary of
@@ -27,9 +32,16 @@ itself. An engine that prints its stall line ("token N waiting > 10 s") is ended
 (within 128 MiB of its free memory at the first start); each stalled run's log is kept as <log>.stalled-<n>, and
 compare.json counts the restarts. Without them the run counts as failed, as one that stalls N + 1 times.
 
+The reference, when it is not the port, runs with a small library loaded before it (hip_heap_align.c, built into
+<dir>): ROCm 10.1's runtime stores into the structure of a stream with 32-byte aligned instructions although it holds
+that structure in a block that the C library's allocator may place on a 16-byte boundary, and maya's HIP build then
+dies at its first call into the runtime (SIGSEGV, si_code SI_KERNEL); which blocks get which boundary follows from
+the sizes of everything allocated before. The library hands every block out on a 32-byte boundary. --no-heap-align
+runs the reference without it.
+
     python3 sycl/tests/glm_agreement.py --pack ~/models/glm-maya-xs/pack --port <build>/maya --reference <build>/maya \
         --out <dir> [--device 0] [--cpu-lane 0|N|auto] [--run-seconds 900] [--whole-positions 600] [--decode-positions 128] \
-        [--new 64] [--max-context 4096] [--again] [--restarts N --probe <build>/sycl_probe]
+        [--new 64] [--max-context 4096] [--prefill auto|N|0] [--again] [--no-heap-align] [--restarts N --probe <build>/sycl_probe]
 The port's card is ONEAPI_DEVICE_SELECTOR=level_zero:<device>; the reference runs on HIP device 0. A run whose output
 is in <dir> is not made again. The verdict is <dir>/compare.json. The exit code is 0 when the port agrees with the
 reference on every prompt (the argmax the same at 99.5 % of the positions, the mean difference at most 0.01 nats, and
@@ -40,19 +52,29 @@ from __future__ import annotations
 
 import argparse
 import array
+import functools
 import importlib
 import json
 import math
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Callable
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+HIP_HEAP_ALIGN = pathlib.Path(__file__).with_name("hip_heap_align.c")
 ENGINE_ARGS = ("--expert-cache", "auto", "--prefill", "auto", "--kv-streaming", "off", "--kv", "int8", "--greedy")
+
+
+def engine_args(prefill: str) -> tuple[str, ...]:
+    """The arguments both engines run with, maya.py's, with the prompt chunk `prefill` in place of maya.py's default:
+    auto, a number of tokens, or 0, which reads every prompt token by token."""
+    at = ENGINE_ARGS.index("--prefill")
+    return ENGINE_ARGS[:at + 1] + (prefill,) + ENGINE_ARGS[at + 2:]
 TOP1_MIN = 0.995
 DLOGPROB_MAX = 0.01
 MIN_PROMPT_TOKENS = 512
@@ -341,7 +363,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def compared(out: pathlib.Path, name: str, ids: list[int], whole: int, tail: int) -> dict[str, Any]:
     """One long prompt: the measures over the whole run's rows (what the verdict is about), with the run's token count
     and the tail run's measures beside them. Row i of a run of `count` rows predicts token len - count + i + 1, so the
-    last row of a run has no next token in the file and is not compared."""
+    last row of a run has no next token in the file and is not compared. No tail is made when `tail` is 0."""
     n = len(ids)
     whole = min(whole, n - 1)
     if whole <= 0:
@@ -357,9 +379,9 @@ def compared(out: pathlib.Path, name: str, ids: list[int], whole: int, tail: int
         vocab = v
         return [compare_row(port[i], reference[i], ids[n - count + i + 1]) for i in range(count - 1)]
 
-    tail_rows = run_rows("decode", tail)
-    whole_rows = run_rows("whole", whole) if whole > 0 else []
-    return dict(summarize(whole_rows), tokens=n, tail=summarize(tail_rows))
+    whole_rows = run_rows("whole", whole)
+    return dict(summarize(whole_rows), tokens=n,
+                tail=None if tail <= 0 else summarize(run_rows("decode", tail)))
 
 
 def verdict(prompts: dict[str, Any], continuations: dict[str, Any]) -> dict[str, Any]:
@@ -369,24 +391,42 @@ def verdict(prompts: dict[str, Any], continuations: dict[str, Any]) -> dict[str,
             "pass": bool(prompts) and bool(continuations) and all(agree.values()) and sum(same.values()) >= CONTINUATIONS_MIN}
 
 
-def engine_environments(port: pathlib.Path, reference: pathlib.Path, device: int,
-                        cpu_lane: str) -> dict[str, tuple[pathlib.Path, dict[str, str]]]:
+def build_heap_align(out: pathlib.Path) -> pathlib.Path | None:
+    """Compiles hip_heap_align.c into `out` with the first C compiler found; None when there is none or it fails (the
+    compiler's complaint is then on the standard error)."""
+    compiler = next((name for name in ("cc", "gcc", "clang") if shutil.which(name)), None)
+    if compiler is None:
+        return None
+    library = out / "hip_heap_align.so"
+    built = subprocess.run([compiler, "-shared", "-fPIC", "-O2", "-o", str(library), str(HIP_HEAP_ALIGN)],
+                           capture_output=True, text=True)
+    if built.returncode != 0:
+        sys.stderr.write(built.stderr)
+        library.unlink(missing_ok=True)
+    return library if library.is_file() else None
+
+
+def engine_environments(port: pathlib.Path, reference: pathlib.Path, device: int, cpu_lane: str,
+                        heap_align: pathlib.Path | None = None) -> dict[str, tuple[pathlib.Path, dict[str, str]]]:
     """Each build's binary and the environment its engine runs in. The processor lane is the same on both sides. The
-    reference is maya's HIP build on its device 0; when it names the port's own binary, it is the port again, on the
-    port's card, and the comparison says whether the port repeats itself."""
+    reference is maya's HIP build on its device 0, with `heap_align` loaded before it (see build_heap_align); when it
+    names the port's own binary, it is the port again, on the port's card, without the library, and the comparison says
+    whether the port repeats itself."""
     lane = {} if cpu_lane == "auto" else {"MAYA_GLM_CPU_LANE": cpu_lane}
     sycl = {"ONEAPI_DEVICE_SELECTOR": f"level_zero:{device}", "SYCL_CACHE_PERSISTENT": "0"}
     on_port = reference.resolve() == port.resolve()
-    return {"port": (port, dict(sycl, **lane)),
-            "reference": (reference, dict(sycl if on_port else {"HIP_VISIBLE_DEVICES": "0"}, **lane))}
+    reference_env = dict(sycl if on_port else {"HIP_VISIBLE_DEVICES": "0"}, **lane)
+    if heap_align is not None and not on_port:
+        reference_env["LD_PRELOAD"] = f"{heap_align} {os.environ.get('LD_PRELOAD', '')}".strip()
+    return {"port": (port, dict(sycl, **lane)), "reference": (reference, reference_env)}
 
 
 def run_engine(exe: pathlib.Path, pack: pathlib.Path, max_context: int, env_extra: dict[str, str], args: list[str],
-               log: pathlib.Path, seconds: int = RUN_SECONDS) -> tuple[int, str, float, list[str]]:
+               log: pathlib.Path, seconds: int = RUN_SECONDS, prefill: str = "auto") -> tuple[int, str, float, list[str]]:
     """One engine run: its exit code, stdout, seconds and command line. The engine is ended when it has printed its
     stall line (the exit code is then STALL_EXIT) or when `seconds` are over (STALL_EXIT + 1)."""
     env = dict(os.environ, **env_extra)
-    cmd = [str(exe), "--glm-pack", str(pack), "--max-context", str(max_context), *ENGINE_ARGS, *args]
+    cmd = [str(exe), "--glm-pack", str(pack), "--max-context", str(max_context), *engine_args(prefill), *args]
     t0 = time.monotonic()
     with open(log, "wb") as f:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=f, env=env)
@@ -470,7 +510,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--whole-positions", type=int, default=WHOLE_POSITIONS,
                     help="a long prompt is read from its start, this many of its tokens one at a time (at least 1)")
     ap.add_argument("--decode-positions", type=int, default=128,
-                    help="a long prompt is read again, its prompt path first and then this many tokens one at a time")
+                    help="a long prompt is read again, its prompt path first and then this many tokens one at a time; "
+                         "0 makes no such run and the report has no tail")
+    ap.add_argument("--prefill", default="auto",
+                    help="the engines' --prefill as both get it: auto, a chunk of tokens, or 0 (every prompt token "
+                         "by token, for a reference whose prompt path cannot run)")
     ap.add_argument("--new", type=int, default=64)
     ap.add_argument("--max-context", type=int, default=4096)
     ap.add_argument("--again", action="store_true", help="make every run again")
@@ -478,6 +522,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="an engine that stalls is started again, at most this many times (with --probe)")
     ap.add_argument("--probe", type=pathlib.Path, help="the port's build's sycl_probe, for --restarts: the card's memory")
     ap.add_argument("--tokens-only", action="store_true", help="write the token files and stop")
+    ap.add_argument("--no-heap-align", action="store_true",
+                    help="run the reference without the library that hands every block out on a 32-byte boundary")
     a = ap.parse_args(argv)
     if a.restarts > 0 and a.probe is None:
         print("glm agreement: --restarts needs --probe <build>/sycl_probe", file=sys.stderr)
@@ -490,14 +536,17 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal restarts_made
         ready = ((lambda: card_ready(a.probe, a.device, free_at_start)) if a.probe is not None else (lambda: False))
         rc, out, took, cmd, made = run_engine_restarting(a.restarts, ready, exe, pack, max_context, env_extra, args, log,
-                                                          seconds)
+                                                          seconds, functools.partial(run_engine, prefill=a.prefill))
         restarts_made += made
         if made:
             print(f"glm agreement: {log.name}: restarted after {made} stall(s)", flush=True)
         return rc, out, took, cmd
     tok, chat = tokenizer_and_template(a.pack)
     a.out.mkdir(parents=True, exist_ok=True)
-    builds = engine_environments(a.port, a.reference, a.device, a.cpu_lane)
+    heap_align = None if a.no_heap_align else build_heap_align(a.out)
+    if heap_align is None and not a.no_heap_align:
+        print("glm agreement: hip_heap_align.c could not be built: the reference runs without it", flush=True)
+    builds = engine_environments(a.port, a.reference, a.device, a.cpu_lane, heap_align)
     prompts: dict[str, list[int]] = {}
     for p in LONG_PROMPTS:
         ids = encode_prompt(tok, chat, p["messages"])
@@ -523,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
         for name, ids in prompts.items():
             tokfile = a.out / f"{name}.tokens"
             decode = a.out / f"{build}-{name}.decode.bin"
-            if a.again or not decode.is_file():
+            if a.decode_positions > 0 and (a.again or not decode.is_file()):
                 rc, _, s, cmd = run(exe, a.pack, a.max_context, dict(env_extra, MAYA_GLM_KL_DUMP=f"{decode},{a.decode_positions}"),
                                     ["--tokens-file", str(tokfile)], a.out / f"{build}-{name}.decode.log", a.run_seconds)
                 print(f"{build} {name}: decode {rc} in {s:.0f} s", flush=True)
@@ -553,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
                 path.write_text(json.dumps(ids) + "\n")
     report: dict[str, Any] = {"pack": str(a.pack), "port": str(a.port), "reference": str(a.reference), "device": a.device,
               "whole_positions": a.whole_positions, "decode_positions": a.decode_positions, "new": a.new, "cpu_lane": a.cpu_lane,
+              "prefill": a.prefill,
               "run_seconds": a.run_seconds, "restarts": restarts_made, "probe": None if a.probe is None else str(a.probe),
               "reference_is_port": a.reference.resolve() == a.port.resolve(),
               "thresholds": {"top1_min": TOP1_MIN, "dlogprob_max": DLOGPROB_MAX, "min_prompt_tokens": MIN_PROMPT_TOKENS},
@@ -565,11 +615,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         s = report["prompts"][name]
         t = s["tail"]
+        after = "" if t is None else (f"; after the prompt path, {t['positions']} positions: the same at "
+                                       f"{100 * t['top1_agree']:.2f} %, mean |dlogprob| {t['mean_abs_dlogprob']:.5f}")
         print(f"{name:9s} {s['tokens']} tokens: argmax the same at {100 * s['top1_agree']:.2f} % of {s['positions']} positions "
               f"read one at a time; mean |dlogprob| {s['mean_abs_dlogprob']:.5f} nats, at the argmax "
-              f"{s['mean_abs_dlogprob_argmax']:.5f}; loss {s['mean_nll_port']:.4f} / {s['mean_nll_ref']:.4f}; after "
-              f"the prompt path, {t['positions']} positions: the same at {100 * t['top1_agree']:.2f} %, mean |dlogprob| "
-              f"{t['mean_abs_dlogprob']:.5f}", flush=True)
+              f"{s['mean_abs_dlogprob_argmax']:.5f}; loss {s['mean_nll_port']:.4f} / {s['mean_nll_ref']:.4f}{after}", flush=True)
     for name in short:
         p = json.loads((a.out / f"port-short-{name}.continue.json").read_text())
         r = json.loads((a.out / f"reference-short-{name}.continue.json").read_text())

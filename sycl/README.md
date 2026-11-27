@@ -119,7 +119,17 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   (`token N waiting > 10 s`) is ended at once. `--restarts N` with `--probe <build>/sycl_probe` makes the run again
   then, at most N times and only once the card has its memory back (within 128 MiB of its free memory at the first
   start, read with the probe's `--free`); each stalled run's log is kept as `<log>.stalled-<n>` and `compare.json`
-  counts the restarts. Without them the run counts as failed.
+  counts the restarts. Without them the run counts as failed. maya's HIP build runs with `tests/hip_heap_align.c`
+  loaded before it, built into the output directory (`--no-heap-align` for without): ROCm 10.1's runtime stores
+  into a stream's structure with 32-byte aligned instructions although it holds the structure in a block that the C
+  library's allocator may place on a 16-byte boundary, and the engine then dies at its first call into the runtime
+  (`SIGSEGV`, `si_code` `SI_KERNEL`), depending on the sizes of everything allocated before. The library hands
+  every block out on a 32-byte boundary; `tests/hip_heap_align_test.c` and `tests/hip_heap_align_cpp_test.cpp` are
+  its tests, run by the unit test. `--prefill` is the engines' own prompt setting for both builds and
+  `--decode-positions 0` makes no tail run: on a machine whose ROCm ships no rocBLAS kernel for its HIP card (ROCm
+  10.1 for gfx906; maya's HIP prompt path then stops at its router), `--prefill 0 --decode-positions 0
+  --whole-positions <at least the longest prompt>` reads every token of every prompt one at a time on both builds,
+  and the verdict is over all of those positions.
 
   python3 sycl/tests/glm_agreement.py --pack ~/models/glm-maya-xs/pack --port build-sycl-aot/maya \
       --reference build-hip/maya --out /tmp/glm-agree --device 0 --restarts 3 --probe build-sycl-aot/sycl_probe
