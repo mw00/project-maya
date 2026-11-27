@@ -1,4 +1,5 @@
 // probe.cpp - B60 feasibility probe: device list, PCIe bandwidth, on-device read bandwidth, card-to-card copy.
+// `--free`: the device list alone - nothing is allocated, so it can be asked while an engine runs on a card.
 #include <sycl/sycl.hpp>
 #include <chrono>
 #include <cstdio>
@@ -16,7 +17,8 @@ static bool is_level_zero(const device& d) {
     return d.get_platform().get_info<info::platform::name>().find("Level-Zero") != std::string::npos;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool only_free = argc > 1 && std::strcmp(argv[1], "--free") == 0;
     const size_t gib = (size_t)1 << 30;
     std::vector<device> gpus;
     for (auto& p : platform::get_platforms())
@@ -31,10 +33,17 @@ int main() {
         double mem = double(d.get_info<info::device::global_mem_size>()) / double(gib);
         double free_gib = -1.0;
         if (is_level_zero(d)) free_gib = double(d.get_info<ext::intel::info::device::free_memory>()) / double(gib);
-        std::printf("[%zu] lz=%d platform='%s' name='%s' driver='%s' mem=%.2fGiB free=%.2fGiB max_alloc=%.1fGiB\n", i,
+        std::string pci = "?";
+        try {
+            pci = d.get_info<ext::intel::info::device::pci_address>();
+        } catch (...) {
+        }
+        std::printf("[%zu] lz=%d platform='%s' name='%s' driver='%s' mem=%.2fGiB free=%.2fGiB max_alloc=%.1fGiB "
+                    "pci=%s\n", i,
                     is_level_zero(d) ? 1 : 0, pname.c_str(), name.c_str(), drv.c_str(), mem, free_gib,
-                    double(d.get_info<info::device::max_mem_alloc_size>()) / double(gib));
+                    double(d.get_info<info::device::max_mem_alloc_size>()) / double(gib), pci.c_str());
     }
+    if (only_free) return 0;
     std::vector<std::shared_ptr<queue>> qs;
     std::vector<char*> devs(gpus.size(), nullptr);
     for (size_t i = 0; i < gpus.size(); ++i) {

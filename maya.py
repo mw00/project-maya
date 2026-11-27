@@ -1141,6 +1141,18 @@ def hip_reserve_mib(gpus) -> int:
 VRAM_RESERVE_SETUP = "MAYA_VRAM_RESERVE_SETUP_MB"
 
 
+def sycl_reserve_mib() -> int:
+    """The VRAM (MiB) an engine on an Intel GPU leaves free on each: on the xe driver a card does not refuse an
+    allocation past its memory - it pushes pages out instead - and one filled to its last GiB can wedge.  1536, so
+    that the prompt path's own allocations beside it still leave more than a GiB free."""
+    return 1536
+
+
+def sycl_env() -> dict[str, str]:
+    """The engine settings the SYCL setup writes by itself: its reserve (the setup's own, #1156)."""
+    return {"MAYA_GLM_RESERVE_MB": str(sycl_reserve_mib()), VRAM_RESERVE_SETUP: str(sycl_reserve_mib())}
+
+
 def mark_reserve(env: dict, mib: int | None, hip: bool = True) -> None:
     """A config's environment told whose its VRAM reserve is: `mib` the setup's own (AMD), None the user's ("0" on an
     AMD GPU, where a later setup would else take a kept reserve equal to its own for its own; elsewhere no line)."""
@@ -2871,8 +2883,8 @@ def g53_cache_plan(a, pc: dict, choice: tuple) -> dict:
     have them (write_config): --parallel given now, else the one its config before has (keep_args keeps it - the Models
     page sets it there), else 1; the cache's formats an --env given now asks for (MAYA_GLM_KV_INT8=0: an FP16 latent,
     MAYA_GLM_IDX_FP16=1: FP16 index keys); the reserve: --vram-reserve-mib given now or kept (it wins over the
-    environment in the engine), else an --env MAYA_GLM_RESERVE_MB, else the HIP setup's (hip_reserve_mib), else
-    CUDA's default; the dense weights: the quant's (g53_figures)."""
+    environment in the engine), else an --env MAYA_GLM_RESERVE_MB, else the HIP setup's (hip_reserve_mib) or the
+    SYCL setup's (sycl_reserve_mib), else CUDA's default; the dense weights: the quant's (g53_figures)."""
     quant = choice[1] if choice[0] == "download" else quant_of(Path(choice[1]))
     old = read_json(glm_config_path(pc, quant)).get("args") or []
     env = parse_env(getattr(a, "env", None) or [])
@@ -2887,7 +2899,8 @@ def g53_cache_plan(a, pc: dict, choice: tuple) -> dict:
     if reserve is None:
         reserve = num(N.lookup(env, "MAYA_GLM_RESERVE_MB"))
     if reserve is None:
-        reserve = hip_reserve_mib(pc.get("gpus") or []) if pc.get("backend") == "hip" else G53.RESERVE_MIB
+        reserve = (hip_reserve_mib(pc.get("gpus") or []) if pc.get("backend") == "hip"
+                   else sycl_reserve_mib() if pc.get("backend") == "sycl" else G53.RESERVE_MIB)
     return {"parallel": max(1, num(getattr(a, "parallel", None) or flag_value(old, "--parallel")) or 1),
             "kv_bytes": G53.kv_bytes_of(G53.GEOMETRY, str(N.lookup(env, "MAYA_GLM_KV_INT8", "1")).strip() != "0",
                                         str(N.lookup(env, "MAYA_GLM_IDX_FP16", "")).strip() == "1"),
@@ -5182,6 +5195,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         env = {**hip_env, **env}
     if pc.get("backend") == "sycl":                      # the server names the card to the SYCL runtime (its "gpu")
         cfg["backend"] = "sycl"
+        env = {**sycl_env(), **env}                      # (the reserve is the setup's own: #1156)
     cfg_path = glm_config_path(pc, quant)
     old_cfg = read_json(cfg_path)
     # the config before's own variables (set by hand, on the Models page or with --env then) stay, as the DeepSeek,
