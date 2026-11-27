@@ -472,6 +472,15 @@ A conversation taken up gives the same tokens as one that never left: 200 greedy
 the 24 GB card, and without it on `IK2_VRAM_GB=8`'s offload path, where the K / V rows lent to experts are given back
 first.
 
+**The cache on disk.** `IK2_SESSION_CACHE_DIR=<folder>` puts each entry's payload in that folder instead of host RAM:
+the snapshot's states and windows, the full layers' K / V rows and the drafter's context go to one file per session,
+named by a hash of its tokens with the model's key mixed in (the model file and size, the context, the K / V dtype,
+the visits and whether the drafter is loaded - the header repeats it, so another model or setting never reads it).
+`IK2_SESSION_CACHE_GB` then caps the folder; RAM holds only an entry's tokens, signatures and sizes. A session taken
+up is read back from its file, and the file stays: a later turn of the same conversation, or a request that forks it,
+is served from it again without writing it. A file that does not read back is dropped and its session read from 0.
+The trade is the folder's space against the RAM the cache would hold, at the NVMe's read and write speeds.
+
 **Several conversations at once: `--parallel N`** (1-8; Inkling 2 Mini). `./maya.sh --setup --model inkling-2-mini
 --parallel 4`, or `./maya.sh --parallel 4` on a start (Windows: `START-MAYA.bat`), writes it into the config's `"args"`,
 and a setup again keeps it (the dashboard's Models page: Answers at once). The engine then decodes up to N

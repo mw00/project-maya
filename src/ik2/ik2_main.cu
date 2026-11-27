@@ -19003,6 +19003,7 @@ int main(int argc, char** argv) {
             std::vector<int> tok;                           // the session's tokens up to its snapshot (pos)
             std::vector<uint64_t> sig;
             int pos = 0;
+            std::string file;                               // (IK2_SESSION_CACHE_DIR) the payload in this file; empty: in RAM
             std::vector<std::vector<float>> h;              // [visit * 4 + conv]
             std::vector<std::vector<uint8_t>> kv_k, kv_v;   // [visit]: a full layer's rows 0 .. pos - 1, a window's Snap copy
             std::vector<uint8_t> draft;
@@ -19035,6 +19036,138 @@ int main(int argc, char** argv) {
         const int sc_min = getenv("IK2_SESSION_CACHE_MIN") ? std::max(1, std::atoi(getenv("IK2_SESSION_CACHE_MIN"))) : 1024;
         size_t sc_bytes = 0;
         uint64_t sc_clock = 0;
+        // The cache's disk tier (IK2_SESSION_CACHE_DIR): with a folder, an entry's payload (the snapshot's states, the
+        // full layers' K / V rows, the drafter's context) goes there and the cache keeps only its tokens, signatures,
+        // sizes and name in RAM; IK2_SESSION_CACHE_GB then caps the folder instead of host RAM.  The name is the
+        // tokens' hash with the model's key mixed in, and the file's header repeats that key, so another model, quant,
+        // context, K / V dtype or drafter never reads it.
+        const char* sc_dir_env = getenv("IK2_SESSION_CACHE_DIR");
+        std::string sc_dir = sc_dir_env != nullptr && sc_dir_env[0] != '\0' ? sc_dir_env : std::string();
+        std::string sc_ident;
+        if (!sc_dir.empty()) {
+            std::error_code ec;
+            const auto msz = std::filesystem::file_size(model, ec);
+            sc_ident = "ik2-session-1 model=" + model + " bytes=" + std::to_string(ec ? 0 : (unsigned long long) msz) +
+                       " ctx=" + std::to_string(ctx) + " kv=" + (g_kv_fp8 ? "fp8" : "f16") +
+                       " visits=" + std::to_string(M.V.size()) + " draft=" + (drafter ? "1" : "0");
+#ifdef MAYA_VERSION
+            sc_ident += std::string(" ver=") + MAYA_VERSION;
+#endif
+            ec.clear();
+            std::filesystem::create_directories(sc_dir, ec);
+            if (ec) {
+                std::fprintf(stderr, "session cache: cannot make %s (%s) - keeping the sessions in RAM\n", sc_dir.c_str(),
+                             ec.message().c_str());
+                sc_dir.clear();
+            }
+        }
+        const auto sc_path = [&](const std::vector<int>& t) {
+            uint64_t h = 1469598103934665603ull;
+            for (const int x : t) h = (h ^ (uint64_t) (uint32_t) x) * 1099511628211ull;
+            for (const unsigned char c : sc_ident) h = (h ^ c) * 1099511628211ull;
+            char b[48];
+            std::snprintf(b, sizeof b, "/ik2-%016llx.bin", (unsigned long long) h);
+            return sc_dir + b;
+        };
+        // the entry's payload to its file (written under .tmp, renamed last); false: the caller keeps it in RAM
+        const auto sc_write = [&](Stash& s) -> bool {
+            const std::string tmp = s.file + ".tmp";
+            bool ok = false;
+            {   // (`close` is a macro on Windows: the stream's destructor closes it, before the rename)
+                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                if (!f) return false;
+                const uint64_t magic = 0x3148535453324b49ull;   // "IK2STSH1"
+                const uint64_t il = sc_ident.size();
+                const int64_t p64 = s.pos;
+                f.write((const char*) &magic, 8);
+                f.write((const char*) &il, 8);
+                f.write(sc_ident.data(), (std::streamsize) il);
+                f.write((const char*) &p64, 8);
+                const auto put = [&](const void* p, size_t bytes) {
+                    const uint64_t n = bytes;
+                    f.write((const char*) &n, 8);
+                    f.write((const char*) p, (std::streamsize) bytes);
+                };
+                for (const auto& v : s.h) put(v.data(), v.size() * sizeof(float));
+                for (const auto& v : s.kv_k) put(v.data(), v.size());
+                for (const auto& v : s.kv_v) put(v.data(), v.size());
+                put(s.draft.data(), s.draft.size());
+                const uint64_t npts = s.pts.size();
+                f.write((const char*) &npts, 8);
+                for (const auto& q : s.pts) {
+                    const int64_t qpos = q.pos;
+                    f.write((const char*) &qpos, 8);
+                    for (const auto& v : q.h) put(v.data(), v.size() * sizeof(float));
+                    for (const auto& v : q.kv_k) put(v.data(), v.size());
+                    for (const auto& v : q.kv_v) put(v.data(), v.size());
+                }
+                f.flush();
+                ok = (bool) f;
+            }
+            std::error_code ec;
+            if (!ok) { std::filesystem::remove(tmp, ec); return false; }
+            std::filesystem::rename(tmp, s.file, ec);
+            if (ec) { std::filesystem::remove(tmp, ec); return false; }
+            return true;
+        };
+        // the payload back (the index's tokens and signatures were never on disk)
+        const auto sc_read = [&](Stash& s) -> bool {
+            std::ifstream f(s.file, std::ios::binary);
+            if (!f) return false;
+            std::error_code ec;
+            const uint64_t fsz = (uint64_t) std::filesystem::file_size(s.file, ec);
+            if (ec) return false;
+            uint64_t used = 0;
+            const auto get = [&](void* p, size_t bytes) {
+                if (used > fsz || bytes > fsz - used) return false;
+                if (!f.read((char*) p, (std::streamsize) bytes)) return false;
+                used += bytes;
+                return true;
+            };
+            uint64_t magic = 0, il = 0;
+            int64_t p64 = 0;
+            if (!get(&magic, 8) || magic != 0x3148535453324b49ull || !get(&il, 8) || il != sc_ident.size()) return false;
+            std::string id((size_t) il, '\0');
+            if (!get(id.data(), (size_t) il) || id != sc_ident) return false;
+            if (!get(&p64, 8) || p64 != s.pos) return false;
+            // (the payload was freed when it went to disk: the outer vectors are sized here again, from this model's
+            // visits - the identity the file carried is this model's key, so the counts are the same)
+            s.h.resize(M.V.size() * 4);
+            s.kv_k.resize(M.V.size());
+            s.kv_v.resize(M.V.size());
+            const auto getv = [&](auto& v) -> bool {
+                uint64_t n = 0;
+                if (!get(&n, 8) || n % sizeof(v[0]) != 0 || used > fsz || n > fsz - used) return false;
+                v.resize((size_t) (n / sizeof(v[0])));
+                return get(v.data(), (size_t) n);
+            };
+            for (auto& v : s.h) if (!getv(v)) return false;
+            for (auto& v : s.kv_k) if (!getv(v)) return false;
+            for (auto& v : s.kv_v) if (!getv(v)) return false;
+            if (!getv(s.draft)) return false;
+            uint64_t npts = 0;
+            if (!get(&npts, 8) || npts > 64) return false;
+            s.pts.clear();
+            s.pts.resize((size_t) npts);
+            for (auto& q : s.pts) {
+                int64_t qpos = 0;
+                if (!get(&qpos, 8)) return false;
+                q.pos = (int) qpos;
+                q.h.resize(M.V.size() * 4);
+                q.kv_k.resize(M.V.size());
+                q.kv_v.resize(M.V.size());
+                for (auto& v : q.h) if (!getv(v)) return false;
+                for (auto& v : q.kv_k) if (!getv(v)) return false;
+                for (auto& v : q.kv_v) if (!getv(v)) return false;
+            }
+            return true;
+        };
+        const auto sc_drop = [&](const Stash& s) {
+            if (!s.file.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(s.file, ec);
+            }
+        };
         // (off with --parallel: its own loop keeps each conversation in a slot; off with KV streaming: a full visit's
         //  K / V in host RAM or swinging between the two, where the copies below expect them in VRAM)
         if (sc_budget && (g_par > 1 || g_kv_streaming || g_kv_swing >= 0)) {
@@ -19043,8 +19176,9 @@ int main(int argc, char** argv) {
             sc_budget = 0;
         }
         if (sc_budget)
-            std::fprintf(stderr, "session cache: up to %.1f GiB of host RAM, sessions of %d tokens or more\n",
-                         sc_budget / 1073741824.0, sc_min);
+            std::fprintf(stderr, "session cache: up to %.1f GiB %s, sessions of %d tokens or more\n",
+                         sc_budget / 1073741824.0, sc_dir.empty() ? "of host RAM" : ("on disk in " + sc_dir).c_str(),
+                         sc_min);
         auto full_kv = [&](const Layer& Ly) { return !(Ly.sliding && Ly.kv_cap < ctx); };
         // the session on the GPU (its latest snapshot) into the cache; `keep`: an entry not to evict or replace
         auto stash_put = [&](std::list<Stash>::iterator keep) {
@@ -19064,17 +19198,21 @@ int main(int argc, char** argv) {
                 for (int i = 0; prefix && i < it->pos; ++i)
                     prefix = it->tok[i] == hist[i] && sig_at(it->sig, i) == sig_at(hist_sig, i);
                 if (prefix) {
-                    for (auto& q : it->pts) old_pts.push_back(std::move(q));
-                    if (it->pos < pos) {
-                        Stash::Pt q;
-                        q.pos = it->pos, q.h = std::move(it->h);
-                        q.kv_k.resize(it->kv_k.size()), q.kv_v.resize(it->kv_v.size());
-                        for (size_t l = 0; l < it->kv_k.size(); ++l)
-                            if (!full_kv(bind_visit(M, (int) l)))
-                                q.kv_k[l] = std::move(it->kv_k[l]), q.kv_v[l] = std::move(it->kv_v[l]);
-                        old_pts.push_back(std::move(q));
-                    }
-                    sc_bytes -= it->bytes, it = stash.erase(it);
+                        if (it->file.empty()) {   // (a disk entry's points are in its file: the GPU's snaps carry them)
+                            for (auto& q : it->pts) old_pts.push_back(std::move(q));
+                            if (it->pos < pos) {
+                                Stash::Pt q;
+                                q.pos = it->pos, q.h = std::move(it->h);
+                                q.kv_k.resize(it->kv_k.size()), q.kv_v.resize(it->kv_v.size());
+                                for (size_t l = 0; l < it->kv_k.size(); ++l)
+                                    if (!full_kv(bind_visit(M, (int) l)))
+                                        q.kv_k[l] = std::move(it->kv_k[l]), q.kv_v[l] = std::move(it->kv_v[l]);
+                                old_pts.push_back(std::move(q));
+                            }
+                        }
+                        sc_bytes -= it->bytes;
+                        sc_drop(*it);
+                        it = stash.erase(it);
                 } else {
                     ++it;
                 }
@@ -19136,18 +19274,43 @@ int main(int argc, char** argv) {
             while (s.bytes > sc_budget && !s.pts.empty())   // (the earliest points give way first)
                 s.bytes -= s.pts.front().bytes(), s.pts.erase(s.pts.begin());
             if (s.bytes > sc_budget) return;
+            if (!sc_dir.empty()) {
+                s.file = sc_path(s.tok);
+                if (sc_write(s)) {
+                    std::error_code ec;
+                    const auto fsz = std::filesystem::file_size(s.file, ec);
+                    if (!ec) s.bytes = (size_t) fsz;   // (the folder's cap counts the file)
+                    std::vector<std::vector<float>>().swap(s.h);
+                    std::vector<std::vector<uint8_t>>().swap(s.kv_k);
+                    std::vector<std::vector<uint8_t>>().swap(s.kv_v);
+                    std::vector<uint8_t>().swap(s.draft);
+                    for (auto& q : s.pts) {
+                        for (auto& v : q.h) std::vector<float>().swap(v);
+                        for (auto& v : q.kv_k) std::vector<uint8_t>().swap(v);
+                        for (auto& v : q.kv_v) std::vector<uint8_t>().swap(v);
+                    }
+                } else {
+                    std::fprintf(stderr, "session cache: cannot write %s - keeping the session in RAM\n", s.file.c_str());
+                    s.file.clear();
+                }
+            }
             while (sc_bytes + s.bytes > sc_budget) {   // (the least recently used first)
                 auto lru = stash.end();
                 for (auto it = stash.begin(); it != stash.end(); ++it)
                     if (it != keep && (lru == stash.end() || it->used < lru->used)) lru = it;
-                if (lru == stash.end()) return;
+                if (lru == stash.end()) {   // (nothing else to evict: the new entry does not get room)
+                    sc_drop(s);
+                    return;
+                }
                 sc_bytes -= lru->bytes;
+                sc_drop(*lru);
                 stash.erase(lru);
             }
             s.used = ++sc_clock;
             sc_bytes += s.bytes;
-            std::fprintf(stderr, "session cache: put aside %d tokens (%.0f MiB) in %.0f ms; %zu sessions, %.1f GiB\n", pos,
-                         s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0);
+            std::fprintf(stderr, "session cache: put aside %d tokens (%.0f MiB) in %.0f ms; %zu sessions, %.1f GiB%s\n", pos,
+                         s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0,
+                         sc_dir.empty() ? "" : " on disk");
             stash.push_back(std::move(s));
         };
         // the cached session a request starts with (its tokens, then at least one more), or one it leaves after one of
@@ -19174,14 +19337,21 @@ int main(int argc, char** argv) {
         auto stash_take = [&](std::list<Stash>::iterator it, int p) {
             const double ts = now();
             Stash& s = *it;
-            const bool whole = p == s.pos;
-            const Stash::Pt* pt = nullptr;
-            for (const auto& q : s.pts)
-                if (q.pos == p) pt = &q;
-            if (!whole && !pt) die("session cache: no point at " + std::to_string(p));
-            lend_check(M, p);   // (experts lent the K / V rows it writes given back first)
-            const int si = snap_next;
-            Snap& sn = snaps[si];
+                if (!s.file.empty() && !sc_read(s)) {   // (a half-written or damaged file: the session is lost, read from 0)
+                    std::fprintf(stderr, "session cache: %s does not read back - dropping that session\n", s.file.c_str());
+                    sc_bytes -= s.bytes;
+                    sc_drop(s);
+                    stash.erase(it);
+                    return -1;
+                }
+                const bool whole = p == s.pos;
+                const Stash::Pt* pt = nullptr;
+                for (const auto& q : s.pts)
+                    if (q.pos == p) pt = &q;
+                if (!whole && !pt) die("session cache: no point at " + std::to_string(p));
+                lend_check(M, p);   // (experts lent the K / V rows it writes given back first)
+                const int si = snap_next;
+                Snap& sn = snaps[si];
             snap_next = (snap_next + 1) % (int) snaps.size();
             const size_t cc[4] = {KD, KD, C, C};
             const size_t row_b = (size_t) KD * kv_elem_b;
@@ -19229,14 +19399,34 @@ int main(int argc, char** argv) {
                 else ik2::draft::load_context_prefix(drafter, s.pos, p, s.draft);
             }
             last.clear();
-            if (whole) {
-                hist = std::move(s.tok);
-                hist_sig = std::move(s.sig);
-                sc_bytes -= s.bytes;
-                stash.erase(it);
-            } else {
-                hist.assign(s.tok.begin(), s.tok.begin() + p);
-                hist_sig.assign(s.sig.begin(), s.sig.begin() + std::min((size_t) p, s.sig.size()));
+            if (s.file.empty()) {
+                if (whole) {   // (a RAM entry leaves the cache: the state now lives on the GPU)
+                    hist = std::move(s.tok);
+                    hist_sig = std::move(s.sig);
+                    sc_bytes -= s.bytes;
+                    stash.erase(it);
+                } else {
+                    hist.assign(s.tok.begin(), s.tok.begin() + p);
+                    hist_sig.assign(s.sig.begin(), s.sig.begin() + std::min((size_t) p, s.sig.size()));
+                }
+            } else {           // (its file stays: a fork or a later turn of this session reads it again)
+                if (whole) {
+                    hist = s.tok;
+                    hist_sig = s.sig;
+                } else {
+                    hist.assign(s.tok.begin(), s.tok.begin() + p);
+                    hist_sig.assign(s.sig.begin(), s.sig.begin() + std::min((size_t) p, s.sig.size()));
+                }
+                for (auto& v : s.h) std::vector<float>().swap(v);
+                for (auto& v : s.kv_k) std::vector<uint8_t>().swap(v);
+                for (auto& v : s.kv_v) std::vector<uint8_t>().swap(v);
+                for (auto& q : s.pts) {
+                    for (auto& v : q.h) std::vector<float>().swap(v);
+                    for (auto& v : q.kv_k) std::vector<uint8_t>().swap(v);
+                    for (auto& v : q.kv_v) std::vector<uint8_t>().swap(v);
+                }
+                std::vector<uint8_t>().swap(s.draft);
+                s.used = ++sc_clock;
             }
             std::fprintf(stderr, "session cache: took up %d tokens%s in %.0f ms; %zu sessions, %.1f GiB %s\n", p,
                          whole ? "" : (" (of " + std::to_string(s.pos) + ": the request leaves it there)").c_str(),
@@ -20172,7 +20362,8 @@ int main(int argc, char** argv) {
                 if (it != stash.end() && (size_t) sp > here) {
                     it->used = ++sc_clock;
                     stash_put(it);   // (the session on the GPU first: this request replaces it)
-                    L = (size_t) stash_take(it, sp);
+                      const int taken = stash_take(it, sp);
+                      if (taken >= 0) L = (size_t) taken;   // (a damaged file: the session on the GPU's L stands)
                 }
             }
             if (L < hist.size() || L == ids.size()) {
