@@ -1,12 +1,11 @@
 // src/core/glm_prompt_cache_model.cu - glm-dsa B14.14: the model side of the NVMe prompt cache
 // (include/maya/core/glm_prompt_cache.hpp).
 //
-//   Glm5Model::slot_load_prefix(path, n_file, n_use, err): Maya's slot_load for a PREFIX of a saved state.  The file is
-//   Maya's MAYALST3 slot file (slot_save) of n_file positions; this reads the first n_use positions of every cache run
-//   and skips the rest.  Valid on glm-dsa only, where every run is per-position rows of an append-only cache (latents,
-//   k_pe, the full layers' and the NextN block's index keys; GlmStateLayout::slot_runs) and there is no recurrent
-//   snapshot or open pool; anything else is refused.  The header, fingerprint and per-part layout checks are
-//   slot_load's.  Then the snapshot position is n_use and snapshot_restore() puts the model there.
+//   Glm5Model::slot_load_prefix(path, n_file, n_use, err): Maya's slot_load for a PREFIX of a saved state.  On glm-dsa
+//   the file is a MAYALST3 slot file of n_file positions and this reads the first n_use of every cache run and skips
+//   the rest - every run there is per-position rows of an append-only cache (latents, k_pe, the index keys), so any
+//   prefix is a state.  On Flash the file is a MAYALST2 slot file and only its end is a state (the KDA runs and the
+//   indexer rings are recurrent), so n_use must be n_file and the whole state goes through slot_load.
 //   Glm5Model::pcache_identity(): what a cache entry must match to be restored - the slot fingerprint words (geometry,
 //   latent mode, k_pe / index-key dtype, the B14.11 rotation bit, latent row size), each part's layer range, the
 //   NextN block, and the pack's files (names and sizes, as Maya's kept slots check).
@@ -33,8 +32,15 @@ namespace maya::core {
 
 bool Glm5Model::slot_load_prefix(const std::string& path, int64_t n_file, int64_t n_use, std::string& err) {
     if (!lay_.glm_dsa()) {
-        err = "a prefix restore needs glm-dsa's append-only caches";
-        return false;
+        // Flash keeps a recurrent state (the KDA runs) and the indexer rings, so it resumes only at the position it
+        // was saved at.  The store gives such an entry a spacing of its own length, so lookup hands us n_use == n_file
+        // (a prompt that continues it) and the whole state goes back through slot_load.  A shorter n_use needs a
+        // checkpoint at that position, which a Flash entry does not carry yet.
+        if (n_use != n_file) {
+            err = "a recurrent state resumes only at its end";
+            return false;
+        }
+        return slot_load(path, n_file, err);
     }
     std::ifstream f(path, std::ios::binary);
     if (!f) {

@@ -45,7 +45,7 @@ Store* store_of(Glm5Model& model) {
     static std::map<const Glm5Model*, std::unique_ptr<Store>> stores;
     const char* dir = std::getenv("MAYA_PROMPT_CACHE_DIR");
     if (dir == nullptr || dir[0] == '\0') dir = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR");
-    if (dir == nullptr || dir[0] == '\0' || !model.fast() || model.geometry().arch != GlmArch::GlmDsa) return nullptr;
+    if (dir == nullptr || dir[0] == '\0' || !model.fast()) return nullptr;
     if (maya::glmenv::no_reuse_env()) {
         static bool said = false;
         if (!said) std::fprintf(stderr, "glm prompt cache: off (MAYA_GLM_NO_REUSE)\n");
@@ -81,7 +81,11 @@ void engine_put(Glm5Model& model, const std::vector<int32_t>& snap_tokens, bool 
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
     bool stored = false;
-    const bool ok = s->put(snap_tokens, adapter_of(model), err, &stored);
+    Adapter a = adapter_of(model);
+    // glm-dsa's caches are per position, so every prefix restores (spacing 0).  Flash keeps a recurrent state (the KDA
+    // runs) and the indexer rings: it resumes only at the position it was saved at, which is this entry's end.
+    if (model.geometry().arch != GlmArch::GlmDsa) a.spacing = (int64_t) snap_tokens.size();
+    const bool ok = s->put(snap_tokens, a, err, &stored);
     if (!ok)
         std::fprintf(stderr, "glm prompt cache: storing a %zu-token state failed (%s)\n", snap_tokens.size(), err.c_str());
     else if (stored)

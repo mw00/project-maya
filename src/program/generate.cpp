@@ -1939,8 +1939,8 @@ static int glm_pack_generate(const Options& o) {
                 ckpts[(size_t) ck].tokens.clear();
             }
         }
-        // glm-dsa B14.14: the conversation in the model goes to the NVMe prompt cache before this prompt overwrites it
-        // (no-op unless MAYA_GLM_PROMPT_CACHE_DIR on a glm-dsa model; the slots are off then)
+        // B14.14: the conversation in the model goes to the prompt cache before this prompt overwrites it (no-op
+        // unless MAYA_PROMPT_CACHE_DIR is set; the slots are off then)
         if (reuse == 0 && !model.ablating()) maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);
         if (reuse == 0 && slot_max > 0) {
             slot_put("");              // the conversation in the model, before this prompt overwrites it

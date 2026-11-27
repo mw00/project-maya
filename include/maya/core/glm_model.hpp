@@ -250,8 +250,8 @@ public:
     /// state and the snapshot; false + err on a mismatch or a truncated buffer.
     uint64_t slot_save(std::vector<uint8_t>& data, std::string& err);
     bool slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::string& err);
-    bool slot_load_prefix(const std::string& path, int64_t n_file, int64_t n_use, std::string& err);   // glm-dsa B14.14
-    std::string pcache_identity() const;   // glm-dsa B14.14 (src/core/glm_prompt_cache_model.cu)
+    bool slot_load_prefix(const std::string& path, int64_t n_file, int64_t n_use, std::string& err);   // B14.14 (glm-dsa: any prefix; Flash: its end)
+    std::string pcache_identity() const;   // B14.14 (src/core/glm_prompt_cache_model.cu)
     GlmStateFingerprint state_fp() const; uint32_t mtp_block_id() const; glmmtp::CarrierStats mtp_carrier_stats() const;   // glm-dsa B15.3
     void mtp_carry_note(int64_t p, const float* h, cudaStream_t s); const float* mtp_carry_row(int64_t p, const float* fallback, cudaStream_t s);   // glm-dsa B15.3
     void mtp_carry_reset(); void mtp_carry_snapshot(bool restore); void mtp_carry_forget();   // glm-dsa B15.3 (src/core/glm_mtp_state_model.cu)
