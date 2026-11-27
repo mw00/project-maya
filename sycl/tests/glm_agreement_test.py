@@ -8,6 +8,7 @@ is ended by the engine's stall line or by its time limit (the engines here are s
 import array
 import contextlib
 import io
+import json
 import math
 import os
 import pathlib
@@ -110,14 +111,14 @@ class OnePrompt(unittest.TestCase):
                                 (rows(self.A, self.A, self.A), rows(self.A, self.A)))
         self.assertAlmostEqual(got["top1_agree"], 0.5)
         self.assertGreater(got["mean_abs_dlogprob"], 0.0)
-        self.assertEqual(ga.verdict({"p": got}, {})["prompts"], {"p": False})
+        self.assertEqual(ga.verdict({"p": got}, {})["within_thresholds"], {"p": False})
 
     def test_the_tail_does_not_decide(self):
         with scratch() as d:
             got = self.compared(d, (rows(self.A, self.A, self.A), rows(self.A, self.A)),
                                 (rows(self.A, self.A, self.A), rows(self.B, self.A)))
         self.assertEqual((got["top1_agree"], got["tail"]["top1_agree"]), (1.0, 0.0))
-        self.assertEqual(ga.verdict({"p": got}, {})["prompts"], {"p": True})
+        self.assertEqual(ga.verdict({"p": got}, {})["within_thresholds"], {"p": True})
 
     def test_a_whole_run_asked_longer_than_the_file_stops_at_its_last_known_token(self):
         same = (rows(*[self.A] * 9), rows(self.A, self.A))
@@ -389,6 +390,244 @@ class CardMemory(unittest.TestCase):
         with patch("sys.stderr"):
             self.assertEqual(ga.main(["--pack", "/p", "--port", "/x", "--reference", "/y", "--out", "/o",
                                       "--restarts", "1"]), 2)
+
+
+class LossDifference(unittest.TestCase):
+    @staticmethod
+    def position(port: float, ref: float) -> dict[str, Any]:
+        return {"same": True, "mean_abs": 0.0, "argmax_abs": 0.0, "kl": 0.0, "nll_port": port, "nll_ref": ref}
+
+    def test_the_loss_difference_comes_with_its_paired_standard_error(self):
+        got = ga.summarize([self.position(1.0, 0.5), self.position(2.0, 1.5), self.position(3.0, 4.0)])
+        self.assertEqual((got["nll_diff"], got["nll_diff_se"]), (0.0, 0.5))
+
+    def test_one_position_leaves_the_standard_error_open(self):
+        got = ga.summarize([self.position(2.0, 1.0)])
+        self.assertEqual((got["nll_diff"], got["nll_diff_se"]), (1.0, math.inf))
+
+
+class FloorMeasures(unittest.TestCase):
+    def test_a_distance_within_the_two_own_distances_passes(self):
+        got = ga.floor_measures([0.5, 0.5], [0.3, 0.3], [0.2, 0.2])
+        self.assertEqual((got["between"], got["port_own"], got["reference_own"], got["excess"], got["within"]),
+                         (0.5, 0.3, 0.2, 0.0, True))
+
+    def test_a_build_further_from_the_other_than_either_from_itself_fails(self):
+        got = ga.floor_measures([0.5, 0.5, 0.5], [0.25, 0.25, 0.25], [0.125, 0.125, 0.125])
+        self.assertEqual((got["excess"], got["excess_se"], got["within"]), (0.125, 0.0, False))
+
+    def test_an_excess_within_two_paired_standard_errors_passes(self):
+        got = ga.floor_measures([0.75, 0.5], [0.5, 0.5], [0.0, 0.0])
+        self.assertEqual((got["excess"], got["excess_se"], got["within"]), (0.125, 0.125, True))
+
+
+class FloorOfOnePrompt(unittest.TestCase):
+    """Six tokens of a vocabulary of 3 and dumps of 3 rows: the two positions whose next token is in the file."""
+    TOKENS = [0, 1, 2, 0, 2, 1]
+    A = [1.0, 2.0, 3.0]
+    B = [3.0, 2.0, 1.0]
+    C = [1.0, 3.0, 2.0]
+
+    def floored(self, d: pathlib.Path, port: bytes, reference: bytes, port_lane: bytes,
+                reference_lane: bytes) -> dict[str, Any]:
+        for build, whole, lane in (("port", port, port_lane), ("reference", reference, reference_lane)):
+            (d / f"{build}-p.whole.bin").write_bytes(whole)
+            (d / f"{build}-p.lane.bin").write_bytes(lane)
+        return ga.floored(d, "p", self.TOKENS, 3)
+
+    def test_two_builds_that_differ_no_more_than_each_does_from_itself_pass(self):
+        with scratch() as d:
+            got = self.floored(d, rows(self.A, self.A, self.A), rows(self.A, self.A, self.A),
+                              rows(self.B, self.B, self.B), rows(self.C, self.C, self.C))
+        self.assertEqual((got["positions"], got["within"]), (2, True))
+        self.assertEqual(got["measures"]["kl"]["between"], 0.0)
+        self.assertGreater(got["measures"]["kl"]["port_own"], 0.0)
+        self.assertGreater(got["measures"]["other_argmax"]["port_own"], 0.0)
+
+    def test_a_port_further_from_the_reference_than_from_itself_fails(self):
+        with scratch() as d:
+            got = self.floored(d, rows(self.B, self.B, self.B), rows(self.A, self.A, self.A),
+                              rows(self.B, self.B, self.B), rows(self.C, self.C, self.C))
+        self.assertEqual((got["within"], got["measures"]["kl"]["port_own"]), (False, 0.0))
+        self.assertGreater(got["measures"]["kl"]["excess"], 0.0)
+
+    def test_dumps_that_do_not_all_have_one_vocabulary_are_refused(self):
+        two = [1.0, 2.0]
+        with scratch() as d, self.assertRaises(ValueError):
+            self.floored(d, rows(self.A, self.A, self.A), rows(self.A, self.A, self.A), rows(two, two, two),
+                         rows(self.C, self.C, self.C))
+
+
+class ExpertCheck(unittest.TestCase):
+    LINE = ("glm fast: CPU lane check (layer 3, types 19/22): relative L2 error vs the double reference: device "
+            "0.01998, CPU lane 0.02678; device vs CPU lane 0.03151\n")
+
+    def test_the_check_s_line_gives_its_layer_its_types_and_its_three_errors(self):
+        with scratch() as d:
+            (d / "lane.log").write_text("INFO context=4096\n" + self.LINE)
+            got = ga.expert_check(d / "lane.log")
+        self.assertEqual(got, {"layer": 3, "types": "19/22", "device": 0.01998, "cpu_lane": 0.02678,
+                               "device_vs_cpu_lane": 0.03151})
+
+    def test_a_log_without_the_line_gives_none(self):
+        with scratch() as d:
+            (d / "lane.log").write_text("INFO context=4096\n")
+            self.assertIsNone(ga.expert_check(d / "lane.log"))
+            self.assertIsNone(ga.expert_check(d / "none.log"))
+
+
+def seam_files(d: pathlib.Path, mixer: list[float]) -> None:
+    """maya's seam dump of the first forward in `d`: every seam of layers 0 and 1 is [1, 2, 2], but mixer-1."""
+    for layer in ga.SEAM_LAYERS:
+        for seam in ga.SEAM_NAMES:
+            values = mixer if (seam, layer) == ("mixer", 1) else [1.0, 2.0, 2.0]
+            (d / f"{seam}-{layer}.f32").write_bytes(array.array("f", values).tobytes())
+
+
+class Seams(unittest.TestCase):
+    def test_equal_seams_give_no_difference_and_one_that_parts_gives_its_relative_length(self):
+        with scratch() as d:
+            port, reference = d / "port", d / "reference"
+            port.mkdir()
+            reference.mkdir()
+            seam_files(port, [1.0, 2.0, 2.0])
+            seam_files(reference, [1.0, 2.0, 3.0])
+            got = ga.seam_differences(port, reference)
+        self.assertEqual(len(got), len(ga.SEAM_LAYERS) * len(ga.SEAM_NAMES))
+        self.assertEqual(got["ffn_out-0"], 0.0)
+        self.assertAlmostEqual(got["mixer-1"], 1.0 / math.sqrt(14.0))
+
+    def test_a_zero_reference_is_no_difference_only_for_a_zero_port(self):
+        with scratch() as d:
+            for name, mixer in (("port", [0.0, 0.0, 0.0]), ("reference", [0.0, 0.0, 0.0]),
+                                ("other", [1.0, 0.0, 0.0])):
+                (d / name).mkdir()
+                seam_files(d / name, mixer)
+            zero = ga.seam_differences(d / "port", d / "reference")
+            parting = ga.seam_differences(d / "other", d / "reference")
+        self.assertEqual((zero["mixer-1"], parting["mixer-1"]), (0.0, math.inf))
+
+    def test_a_seam_one_build_left_out_or_wrote_shorter_is_refused(self):
+        with scratch() as d:
+            for name in ("port", "reference"):
+                (d / name).mkdir()
+                seam_files(d / name, [1.0, 2.0, 2.0])
+            (d / "reference" / "mixer-1.f32").unlink()
+            with self.assertRaises(FileNotFoundError):
+                ga.seam_differences(d / "port", d / "reference")
+            seam_files(d / "reference", [1.0, 2.0, 2.0])
+            (d / "port" / "mixer-1.f32").write_bytes(array.array("f", [1.0, 2.0]).tobytes())
+            with self.assertRaises(ValueError):
+                ga.seam_differences(d / "port", d / "reference")
+
+
+class FloorVerdict(unittest.TestCase):
+    CHECK = {"port": {"layer": 3, "types": "19/22", "device": 0.01998, "cpu_lane": 0.02678,
+                      "device_vs_cpu_lane": 0.03151},
+             "reference": {"layer": 3, "types": "19/22", "device": 0.01966, "cpu_lane": 0.027,
+                           "device_vs_cpu_lane": 0.03176}}
+    SEAMS = {"ffn_out-0": 7.6e-08, "mixer-1": 0.0}
+
+    @staticmethod
+    def prompt(within: bool = True, loss: float = 0.04, se: float = 0.03) -> dict[str, Any]:
+        return {"floor": {"within": within}, "nll_diff": loss, "nll_diff_se": se}
+
+    def test_within_the_floor_the_loss_the_check_and_the_seams_pass(self):
+        prompts = {"passage": self.prompt(), "code": self.prompt(loss=-0.05)}
+        got = ga.floor_verdict(prompts, self.CHECK, self.SEAMS)
+        self.assertEqual((got["floor"], got["expert_check_within"], got["seams_within"], got["pass"]),
+                         ({"passage": True, "code": True}, True, True, True))
+
+    def test_each_part_fails_on_its_own(self):
+        good = {"passage": self.prompt()}
+        self.assertFalse(ga.floor_verdict({"passage": self.prompt(within=False)}, self.CHECK, self.SEAMS)["pass"])
+        self.assertFalse(ga.floor_verdict({"passage": self.prompt(loss=0.07)}, self.CHECK, self.SEAMS)["pass"])
+        above = {"port": dict(self.CHECK["port"], device=0.0217), "reference": self.CHECK["reference"]}
+        self.assertFalse(ga.floor_verdict(good, above, self.SEAMS)["pass"])
+        without = {"port": None, "reference": self.CHECK["reference"]}
+        self.assertFalse(ga.floor_verdict(good, without, self.SEAMS)["pass"])
+        self.assertFalse(ga.floor_verdict(good, self.CHECK, {**self.SEAMS, "mixer-1": 2e-06})["pass"])
+        self.assertFalse(ga.floor_verdict({}, self.CHECK, self.SEAMS)["pass"])
+
+
+FAKE_ENGINE = '''import array, os, sys
+lane = os.environ.get("MAYA_GLM_CPU_LANE_CHECK") == "1"
+row = @LANE@ if lane else @WHOLE@
+dump = os.environ.get("MAYA_GLM_KL_DUMP")
+if dump:
+    path, n = dump.rsplit(",", 1)
+    open(path, "wb").write(array.array("f", row).tobytes() * int(n))
+else:
+    print("T 5")
+    print("T 6")
+d = os.environ.get("GLM_CB_DIR")
+if d:
+    for layer in (0, 1):
+        for seam in ("attn_norm", "mixer", "hc_attn_post", "ffn_norm", "ffn_out"):
+            open(f"{d}/{seam}-{layer}.f32", "wb").write(array.array("f", [1.0, 2.0, @SEAM@]).tobytes())
+sys.stderr.write("glm fast: CPU lane check (layer 3, types 19/22): relative L2 error vs the double reference: "
+                 "device @DEVICE@, CPU lane 0.02678; device vs CPU lane 0.03151\\n")
+'''
+
+
+def fake_engine(dir: pathlib.Path, whole: list[float], lane: list[float], seam: float, device: str) -> pathlib.Path:
+    """A stand-in for one build in dir: it writes what MAYA_GLM_KL_DUMP names (its rows `whole`, or `lane` when maya's
+    expert check is switched on) and what GLM_CB_DIR names (every seam [1, 2, `seam`]), prints two tokens when it is
+    asked for neither, and prints maya's expert check line with `device`."""
+    dir.mkdir()
+    body = FAKE_ENGINE
+    for mark, value in (("@WHOLE@", whole), ("@LANE@", lane), ("@SEAM@", seam), ("@DEVICE@", device)):
+        body = body.replace(mark, value if isinstance(value, str) else repr(value))
+    path = dir / "maya"
+    path.write_text(f"#!{sys.executable}\n{body}")
+    path.chmod(0o755)
+    return path
+
+
+class FloorRun(unittest.TestCase):
+    """main() with --floor on two stand-in engines: with the processor lane on each build's rows change, as on a real
+    card; the rows with it off are what the two builds' distance is made of."""
+    A = [1.0, 2.0, 3.0]
+    B = [3.0, 2.0, 1.0]
+    C = [1.0, 3.0, 2.0]
+
+    def main(self, d: pathlib.Path, port: list[float], port_lane: list[float], port_seam: float
+             ) -> tuple[int, dict[str, Any], str]:
+        exe = {"port": fake_engine(d / "port", port, port_lane, port_seam, "0.01998"),
+               "reference": fake_engine(d / "reference", self.A, self.C, 2.0, "0.01966")}
+        said = io.StringIO()
+        tokens = [i % 3 for i in range(600)]
+        with patch.object(ga, "tokenizer_and_template", return_value=(None, None)), \
+                patch.object(ga, "encode_prompt", return_value=tokens), contextlib.redirect_stdout(said):
+            rc = ga.main(["--pack", str(d), "--port", str(exe["port"]), "--reference", str(exe["reference"]),
+                          "--out", str(d / "out"), "--floor", "--whole-positions", "3", "--decode-positions", "0",
+                          "--no-heap-align"])
+        return rc, json.loads((d / "out" / "compare.json").read_text()), said.getvalue()
+
+    def test_a_port_as_far_from_the_reference_as_from_itself_passes(self):
+        with scratch() as d:
+            rc, report, said = self.main(d, self.A, self.B, 2.0)
+        self.assertEqual(rc, 0)
+        self.assertEqual((report["pass"], report["expert_check_within"], report["seams_within"]), (True, True, True))
+        self.assertEqual(report["floor"], {name: True for name in ("passage", "dialogue", "code", "german")})
+        self.assertEqual(report["expert_check"]["port"]["device"], 0.01998)
+        self.assertIn("glm agreement: PASS (the floor,", said)
+
+    def test_a_port_further_from_the_reference_than_from_itself_fails(self):
+        with scratch() as d:
+            rc, report, _ = self.main(d, self.B, self.B, 2.0)
+        self.assertEqual((rc, report["pass"], report["floor"]["passage"]), (1, False, False))
+        self.assertEqual(report["prompts"]["passage"]["floor"]["measures"]["kl"]["port_own"], 0.0)
+
+    def test_a_seam_that_parts_fails_the_run(self):
+        with scratch() as d:
+            rc, report, _ = self.main(d, self.A, self.B, 2.5)
+        self.assertEqual((rc, report["seams_within"], report["pass"]), (1, False, False))
+
+    def test_the_floor_needs_the_lane_off(self):
+        with patch("sys.stderr"):
+            self.assertEqual(ga.main(["--pack", "/p", "--port", "/x", "--reference", "/y", "--out", "/o",
+                                      "--floor", "--cpu-lane", "14"]), 2)
 
 
 if __name__ == "__main__":

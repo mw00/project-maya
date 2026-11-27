@@ -21,7 +21,25 @@ arguments maya.py hands it, one engine at a time (each pins most of the machine'
 (The generator's --dump-logits is no option here: maya's GLM pack path does not write it.)
 Per position the two builds' logits give: whether the argmax is the same token, the mean over the vocabulary of
 |log softmax(port) - log softmax(reference)|, the same at the reference's argmax, KL(reference || port), and each
-build's loss on the true next token where the prompt has one.
+build's loss on the true next token where the prompt has one, and the port's loss minus the reference's with its
+paired standard error.
+
+Those measures are reported, not demanded. The engine requantises activations to 8-bit blocks between its matmuls
+and routes the top 10 of each layer's experts, so one rounding step grows in discrete jumps from layer to layer: on
+the real pack two builds agree to 1e-7 in the layers where their input is the same, and by the logits each differs
+from itself as much as from the other (maya's own note on MAYA_GLM_SAME_ANSWERS: an expert moved between the card
+and the processor lane gives "other bits for the same expert"). --floor measures what a build can hold instead, and
+the exit code follows it:
+  - each build reads every long prompt once more, with the processor lane at maya's default (its calibration decides
+    the share) and MAYA_GLM_CPU_LANE_CHECK=1, maya's own check of one real expert of the pack through the device's
+    kernels, the processor lane and a double-precision reference. A prompt passes when, for KL(reference || port), the
+    mean difference and the share of positions with another argmax, the distance between the two builds stays within
+    each build's distance from itself (the lane on against off) plus two paired standard errors of that excess, and
+    the port's mean loss is within two paired standard errors of the reference's;
+  - the port's device must be within one part in ten of the reference build's against the double reference;
+  - both builds read the first two tokens of the first prompt with maya's seam dump (GLM_CB_DIR: every named
+    intermediate of the last position), and the seams of layers 0 and 1 must agree to a relative L2 of 1e-6: the
+    input is the same there, and this is the one measure that sees rounding.
 
 Both engines run with the processor lane fixed, MAYA_GLM_CPU_LANE=0 unless --cpu-lane says otherwise. With maya's own
 calibration the lane's share of the routed experts depends on timing, and the same card does not repeat its tokens
@@ -41,11 +59,13 @@ runs the reference without it.
 
     python3 sycl/tests/glm_agreement.py --pack ~/models/glm-maya-xs/pack --port <build>/maya --reference <build>/maya \
         --out <dir> [--device 0] [--cpu-lane 0|N|auto] [--run-seconds 900] [--whole-positions 600] [--decode-positions 128] \
-        [--new 64] [--max-context 4096] [--prefill auto|N|0] [--again] [--no-heap-align] [--restarts N --probe <build>/sycl_probe]
+        [--new 64] [--max-context 4096] [--prefill auto|N|0] [--again] [--floor] [--no-heap-align] [--restarts N --probe <build>/sycl_probe]
 The port's card is ONEAPI_DEVICE_SELECTOR=level_zero:<device>; the reference runs on HIP device 0. A run whose output
-is in <dir> is not made again. The verdict is <dir>/compare.json. The exit code is 0 when the port agrees with the
-reference on every prompt (the argmax the same at 99.5 % of the positions, the mean difference at most 0.01 nats, and
-three of the four continuations the same tokens), 1 when it does not, 2 for a run that failed or a prompt too short.
+is in <dir> is not made again. The verdict is <dir>/compare.json. The exit code is 0 when the port passes, 1 when it
+does not, 2 for a run that failed or a prompt too short. Without --floor the test is the argmax the same at 99.5 %
+of the positions, the mean difference at most 0.01 nats and three of the four continuations the same tokens: it says
+whether the port repeats itself when --reference names the port's own binary, and no other build can pass it on this
+model. With --floor the test is the floor, the losses, the expert check and the seams.
 Needs regex and jinja2 (the tokenizer's and the template's), on the system's Python.
 """
 from __future__ import annotations
@@ -79,6 +99,14 @@ TOP1_MIN = 0.995
 DLOGPROB_MAX = 0.01
 MIN_PROMPT_TOKENS = 512
 CONTINUATIONS_MIN = 3
+FLOOR_SE = 2.0
+LOSS_SE = 2.0
+EXPERT_CHECK_RATIO = 1.1
+SEAM_MAX = 1e-6
+SEAM_LAYERS = (0, 1)
+SEAM_NAMES = ("attn_norm", "mixer", "hc_attn_post", "ffn_norm", "ffn_out")
+EXPERT_CHECK = re.compile(r"CPU lane check \(layer (\d+), types (\d+)/(\d+)\): relative L2 error vs the double "
+                          r"reference: device ([\d.]+), CPU lane ([\d.]+); device vs CPU lane ([\d.]+)")
 RUN_SECONDS = 900
 WHOLE_POSITIONS = 600
 STALL_LINE = re.compile(r"token \d+ waiting > \d+ s")
@@ -350,14 +378,21 @@ def compare_row(port: array.array[float], ref: array.array[float], true: int) ->
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The means over `rows` of one position's measures, and the port's loss minus the reference's with its paired
+    standard error (infinite for one position)."""
     n = len(rows)
+    loss = [r["nll_port"] - r["nll_ref"] for r in rows]
+    mean_loss = math.fsum(loss) / n
     return {"positions": n,
             "top1_agree": sum(r["same"] for r in rows) / n,
             "mean_abs_dlogprob": math.fsum(r["mean_abs"] for r in rows) / n,
             "mean_abs_dlogprob_argmax": math.fsum(r["argmax_abs"] for r in rows) / n,
             "mean_kl": math.fsum(r["kl"] for r in rows) / n,
             "mean_nll_port": math.fsum(r["nll_port"] for r in rows) / n,
-            "mean_nll_ref": math.fsum(r["nll_ref"] for r in rows) / n}
+            "mean_nll_ref": math.fsum(r["nll_ref"] for r in rows) / n,
+            "nll_diff": mean_loss,
+            "nll_diff_se": math.sqrt(math.fsum((x - mean_loss) ** 2 for x in loss) / (n - 1) / n)
+            if n > 1 else math.inf}
 
 
 def compared(out: pathlib.Path, name: str, ids: list[int], whole: int, tail: int) -> dict[str, Any]:
@@ -387,8 +422,109 @@ def compared(out: pathlib.Path, name: str, ids: list[int], whole: int, tail: int
 def verdict(prompts: dict[str, Any], continuations: dict[str, Any]) -> dict[str, Any]:
     agree = {name: (s["top1_agree"] >= TOP1_MIN and s["mean_abs_dlogprob"] <= DLOGPROB_MAX) for name, s in prompts.items()}
     same = {name: c["port"] == c["reference"] for name, c in continuations.items()}
-    return {"prompts": agree, "continuations_identical": same,
+    return {"within_thresholds": agree, "continuations_identical": same,
             "pass": bool(prompts) and bool(continuations) and all(agree.values()) and sum(same.values()) >= CONTINUATIONS_MIN}
+
+
+def floor_measures(between: list[float], port_own: list[float], reference_own: list[float]) -> dict[str, Any]:
+    """One measure of one prompt, per position: `between` the two builds, and each build's distance from itself with
+    the processor lane on (`port_own`, `reference_own`). The three means with their standard errors, and the excess
+    `between - (port own + reference own)` with the paired standard error of that difference. `within` while the
+    excess is at most FLOOR_SE of its standard error."""
+    n = len(between)
+
+    def mean_se(x: list[float]) -> tuple[float, float]:
+        m = math.fsum(x) / n
+        return m, math.sqrt(math.fsum((v - m) ** 2 for v in x) / (n - 1) / n) if n > 1 else math.inf
+
+    (b, b_se), (p, p_se), (own_r, r_se), (e, e_se) = (
+        mean_se(x) for x in (between, port_own, reference_own,
+                             [c - q - s for c, q, s in zip(between, port_own, reference_own)]))
+    return {"between": b, "between_se": b_se, "port_own": p, "port_own_se": p_se, "reference_own": own_r,
+            "reference_own_se": r_se, "excess": e, "excess_se": e_se, "within": e <= FLOOR_SE * e_se}
+
+
+def floored(out: pathlib.Path, name: str, ids: list[int], count: int) -> dict[str, Any]:
+    """One long prompt's floor, over the whole run's positions: the whole run (the processor lane off) and the lane
+    run (on) of each build give three distances per position, measured as compare_row measures a pair - its second
+    argument is the baseline: KL(baseline || other) -, the two builds' distance taking the reference for it.
+    `measures` holds floor_measures of KL, of the mean difference and of the share of positions with another argmax;
+    `within` when every measure's excess is within its paired standard errors."""
+    vocab: int | None = None
+
+    def rows_of(kind: str, build: str) -> list[array.array[float]]:
+        nonlocal vocab
+        v, got = read_rows(out / f"{build}-{name}.{kind}.bin", count)
+        if vocab not in (None, v):
+            raise ValueError(f"{name}: the dumps do not all have {vocab} floats a row")
+        vocab = v
+        return got
+
+    port, reference, port_lane, reference_lane = (
+        rows_of(kind, build) for kind, build in (("whole", "port"), ("whole", "reference"), ("lane", "port"),
+                                                 ("lane", "reference")))
+    series = {"kl": ([], [], []), "mean_abs": ([], [], []), "other_argmax": ([], [], [])}
+    for i in range(count - 1):
+        true = ids[len(ids) - count + i + 1]
+        for j, (variant, baseline) in enumerate(((port, reference), (port_lane, port), (reference_lane, reference))):
+            c = compare_row(variant[i], baseline[i], true)
+            series["kl"][j].append(c["kl"])
+            series["mean_abs"][j].append(c["mean_abs"])
+            series["other_argmax"][j].append(1.0 - c["same"])
+    measures = {key: floor_measures(*columns) for key, columns in series.items()}
+    return {"positions": count - 1, "measures": measures, "within": all(m["within"] for m in measures.values())}
+
+
+def expert_check(log: pathlib.Path) -> dict[str, Any] | None:
+    """maya's three-way expert check (MAYA_GLM_CPU_LANE_CHECK=1) as an engine's log holds it: the layer, the types of
+    its gate/up and down weights, and the three relative L2 errors. None without the line."""
+    found = EXPERT_CHECK.search(log.read_text(errors="replace")) if log.is_file() else None
+    if found is None:
+        return None
+    layer, up, down, device, lane, both = found.groups()
+    return {"layer": int(layer), "types": f"{up}/{down}", "device": float(device), "cpu_lane": float(lane),
+            "device_vs_cpu_lane": float(both)}
+
+
+def seam_differences(port: pathlib.Path, reference: pathlib.Path) -> dict[str, float]:
+    """maya's seam dumps of two builds (GLM_CB_DIR, after the first forward): for each seam of SEAM_LAYERS the
+    relative L2 difference |port - reference| / |reference|, by "<seam>-<layer>"; a reference of no length gives
+    0.0 for an equal port and infinity otherwise. A seam one build did not write raises FileNotFoundError, unequal
+    lengths ValueError."""
+    out = {}
+    for layer in SEAM_LAYERS:
+        for seam in SEAM_NAMES:
+            a = array.array("f", (port / f"{seam}-{layer}.f32").read_bytes())
+            b = array.array("f", (reference / f"{seam}-{layer}.f32").read_bytes())
+            if len(a) != len(b):
+                raise ValueError(f"{seam}-{layer}: {len(a)} against {len(b)} floats")
+            norm = math.sqrt(math.fsum(y * y for y in b))
+            gap = math.sqrt(math.fsum((x - y) ** 2 for x, y in zip(a, b)))
+            out[f"{seam}-{layer}"] = gap / norm if norm > 0.0 else (0.0 if gap == 0.0 else math.inf)
+    return out
+
+
+def floor_verdict(prompts: dict[str, Any], checks: dict[str, Any], seams: dict[str, float]) -> dict[str, Any]:
+    """--floor's verdict: a prompt passes when the two builds stay within the floor on every measure and the port's
+    mean loss is within LOSS_SE paired standard errors of the reference's; the check passes when the port's device is
+    within EXPERT_CHECK_RATIO of the reference build's against the double reference; the seams pass when each is
+    within SEAM_MAX. `pass` when every prompt does, the check does and the seams do."""
+    floor = {name: bool(s["floor"]["within"]) and abs(s["nll_diff"]) <= LOSS_SE * s["nll_diff_se"]
+             for name, s in prompts.items()}
+    port, reference = checks.get("port"), checks.get("reference")
+    checked = (port is not None and reference is not None
+               and port["device"] <= EXPERT_CHECK_RATIO * reference["device"])
+    agreed = bool(seams) and all(v <= SEAM_MAX for v in seams.values())
+    return {"floor": floor, "expert_check_within": checked, "seams_within": agreed,
+            "pass": bool(floor) and all(floor.values()) and checked and agreed}
+
+
+def lane_environment(env_extra: dict[str, str]) -> dict[str, str]:
+    """The environment of a lane run: maya's own calibration decides the processor lane (MAYA_GLM_CPU_LANE is not set)
+    and its three-way expert check is switched on."""
+    env = {k: v for k, v in env_extra.items() if k != "MAYA_GLM_CPU_LANE"}
+    env["MAYA_GLM_CPU_LANE_CHECK"] = "1"
+    return env
 
 
 def build_heap_align(out: pathlib.Path) -> pathlib.Path | None:
@@ -518,6 +654,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--new", type=int, default=64)
     ap.add_argument("--max-context", type=int, default=4096)
     ap.add_argument("--again", action="store_true", help="make every run again")
+    ap.add_argument("--floor", action="store_true",
+                    help="measure what a build can hold on this model instead of argmax identity: each build once "
+                         "more with the processor lane on, maya's three-way expert check, and the seams of layers 0 "
+                         "and 1")
     ap.add_argument("--restarts", type=int, default=0,
                     help="an engine that stalls is started again, at most this many times (with --probe)")
     ap.add_argument("--probe", type=pathlib.Path, help="the port's build's sycl_probe, for --restarts: the card's memory")
@@ -525,6 +665,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-heap-align", action="store_true",
                     help="run the reference without the library that hands every block out on a 32-byte boundary")
     a = ap.parse_args(argv)
+    if a.floor and a.cpu_lane != "0":
+        print("glm agreement: --floor compares each build with the processor lane on against off: it needs "
+              "--cpu-lane 0", file=sys.stderr)
+        return 2
     if a.restarts > 0 and a.probe is None:
         print("glm agreement: --restarts needs --probe <build>/sycl_probe", file=sys.stderr)
         return 2
@@ -556,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         (a.out / f"{p['name']}.tokens").write_text(" ".join(map(str, ids)) + "\n")
         prompts[p["name"]] = ids
+    (a.out / "seams.tokens").write_text(" ".join(map(str, next(iter(prompts.values()))[:2])) + "\n")
     short: dict[str, list[int]] = {}
     for name, text in SHORT_PROMPTS:
         ids = encode_prompt(tok, chat, [{"role": "user", "content": text}])
@@ -588,6 +733,32 @@ def main(argv: list[str] | None = None) -> int:
                 if rc != 0 or not whole.is_file():
                     print(failure(build, name, a.out / f"{build}-{name}.whole.log", cmd), file=sys.stderr)
                     return 2
+            if a.floor and whole_n > 0:
+                lane = a.out / f"{build}-{name}.lane.bin"
+                if a.again or not lane.is_file():
+                    rc, _, s, cmd = run(exe, a.pack, a.max_context,
+                                        dict(lane_environment(env_extra), MAYA_GLM_KL_DUMP=f"{lane},{whole_n}"),
+                                        ["--tokens-file", str(tokfile)],
+                                        a.out / f"{build}-{name}.lane.log", a.run_seconds)
+                    print(f"{build} {name}: lane {rc} in {s:.0f} s", flush=True)
+                    if rc != 0 or not lane.is_file():
+                        print(failure(build, f"{name} with the processor lane on",
+                                      a.out / f"{build}-{name}.lane.log", cmd), file=sys.stderr)
+                        return 2
+        if a.floor:
+            seams = a.out / f"seams-{build}"
+            seams.mkdir(exist_ok=True)
+            last = seams / f"ffn_out-{SEAM_LAYERS[-1]}.f32"
+            if a.again or not last.is_file():
+                rc, _, s, cmd = run(exe, a.pack, a.max_context,
+                                    dict(env_extra, GLM_CB_DIR=str(seams),
+                                         MAYA_GLM_KL_DUMP=f"{seams / 'logits.bin'},1"),
+                                    ["--tokens-file", str(a.out / "seams.tokens")], a.out / f"{build}-seams.log",
+                                    a.run_seconds)
+                print(f"{build} seams: {rc} in {s:.0f} s", flush=True)
+                if rc != 0 or not last.is_file():
+                    print(failure(build, "the seams", a.out / f"{build}-seams.log", cmd), file=sys.stderr)
+                    return 2
         for name, _ in short.items():
             path = a.out / f"{build}-short-{name}.continue.json"
             if a.again or not path.is_file():
@@ -605,7 +776,9 @@ def main(argv: list[str] | None = None) -> int:
               "prefill": a.prefill,
               "run_seconds": a.run_seconds, "restarts": restarts_made, "probe": None if a.probe is None else str(a.probe),
               "reference_is_port": a.reference.resolve() == a.port.resolve(),
-              "thresholds": {"top1_min": TOP1_MIN, "dlogprob_max": DLOGPROB_MAX, "min_prompt_tokens": MIN_PROMPT_TOKENS},
+              "thresholds": {"top1_min": TOP1_MIN, "dlogprob_max": DLOGPROB_MAX, "min_prompt_tokens": MIN_PROMPT_TOKENS,
+                             "floor_se": FLOOR_SE, "loss_se": LOSS_SE, "expert_check_ratio": EXPERT_CHECK_RATIO,
+                             "seam_max": SEAM_MAX},
               "prompts": {}, "continuations": {}}
     for name, ids in prompts.items():
         try:
@@ -619,16 +792,54 @@ def main(argv: list[str] | None = None) -> int:
                                        f"{100 * t['top1_agree']:.2f} %, mean |dlogprob| {t['mean_abs_dlogprob']:.5f}")
         print(f"{name:9s} {s['tokens']} tokens: argmax the same at {100 * s['top1_agree']:.2f} % of {s['positions']} positions "
               f"read one at a time; mean |dlogprob| {s['mean_abs_dlogprob']:.5f} nats, at the argmax "
-              f"{s['mean_abs_dlogprob_argmax']:.5f}; loss {s['mean_nll_port']:.4f} / {s['mean_nll_ref']:.4f}{after}", flush=True)
+              f"{s['mean_abs_dlogprob_argmax']:.5f}; loss {s['mean_nll_port']:.4f} / {s['mean_nll_ref']:.4f} "
+              f"(the difference {s['nll_diff']:+.4f}, its standard error {s['nll_diff_se']:.4f}){after}", flush=True)
+        if a.floor:
+            try:
+                s["floor"] = floored(a.out, name, ids, s["positions"] + 1)
+            except (ValueError, OSError) as problem:
+                print(f"glm agreement: {name}: {problem}", file=sys.stderr)
+                return 2
+            for key, label in (("kl", "KL(reference || port)"), ("mean_abs", "mean |dlogprob|"),
+                               ("other_argmax", "another argmax")):
+                m = s["floor"]["measures"][key]
+                print(f"{'':9s} {label:21s} between the builds {m['between']:.4f}; with the processor lane on, "
+                      f"against itself: the port {m['port_own']:.4f}, the reference {m['reference_own']:.4f}; the "
+                      f"excess {m['excess']:+.4f} (its paired standard error {m['excess_se']:.4f}): "
+                      f"{'within' if m['within'] else 'ABOVE'}", flush=True)
+            print(f"{'':9s} loss: the port minus the reference {s['nll_diff']:+.4f}, its paired standard error "
+                  f"{s['nll_diff_se']:.4f}: "
+                  f"{'within' if abs(s['nll_diff']) <= LOSS_SE * s['nll_diff_se'] else 'ABOVE'}", flush=True)
     for name in short:
         p = json.loads((a.out / f"port-short-{name}.continue.json").read_text())
         r = json.loads((a.out / f"reference-short-{name}.continue.json").read_text())
         first = next((i for i, (x, y) in enumerate(zip(p, r)) if x != y), None)
         report["continuations"][name] = {"port": p, "reference": r, "first_difference": first}
         print(f"short {name:12s}: {len(p)} / {len(r)} tokens, {'the same' if first is None else f'differ at {first}'}", flush=True)
-    report.update(verdict(report["prompts"], report["continuations"]))
+    if a.floor:
+        report["expert_check"] = {
+            build: next((c for name in prompts
+                         if (c := expert_check(a.out / f"{build}-{name}.lane.log")) is not None), None)
+            for build in builds}
+        try:
+            report["seams"] = seam_differences(a.out / "seams-port", a.out / "seams-reference")
+        except (ValueError, OSError) as problem:
+            print(f"glm agreement: the seams: {problem}", file=sys.stderr)
+            return 2
+        report.update(floor_verdict(report["prompts"], report["expert_check"], report["seams"]))
+        devices = ", ".join(f"the {build} {c['device']:.5f}"
+                            for build, c in report["expert_check"].items() if c is not None)
+        print(f"expert check, the device against the double reference: {devices or 'no check line'}: "
+              f"{'within' if report['expert_check_within'] else 'ABOVE'} one part in ten", flush=True)
+        worst = max(report["seams"], key=lambda seam: report["seams"][seam])
+        print(f"seams of layers {SEAM_LAYERS[0]} and {SEAM_LAYERS[-1]}: the largest relative difference "
+              f"{report['seams'][worst]:.2e} ({worst}): "
+              f"{'within' if report['seams_within'] else 'ABOVE'} {SEAM_MAX:g}", flush=True)
+    else:
+        report.update(verdict(report["prompts"], report["continuations"]))
     (a.out / "compare.json").write_text(json.dumps(report, indent=1) + "\n")
-    print("glm agreement:", "PASS" if report["pass"] else "FAIL", f"({a.out / 'compare.json'}; {restarts_made} restart(s) after stalls)")
+    print("glm agreement:", "PASS" if report["pass"] else "FAIL",
+          f"({'the floor, ' if a.floor else ''}{a.out / 'compare.json'}; {restarts_made} restart(s) after stalls)")
     return 0 if report["pass"] else 1
 
 

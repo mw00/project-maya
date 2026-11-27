@@ -107,14 +107,29 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   goes twice through the decode path teacher-forced, with maya's own `MAYA_GLM_KL_DUMP`: from its start
   (`--whole-positions 600`: the 599 positions whose next token is in the file, the same path on both builds) and as
   its tail (`--decode-positions 128`: the prompt path reads the rest first, then 127 positions). The short ones run
-  greedily for 64 tokens (`--stream-token`). It passes when, over the whole run's rows, the argmax is the same at
-  99.5 % of the positions and the mean difference of the log-probabilities is at most 0.01 nats, and three of the
-  four continuations are the same tokens. The tail's rows are reported and do not decide: the reference reads a
-  prompt with its chunked prefill kernels and the port token by token, so a difference there is expected. 24 runs of
-  the engine, 3 to 9 minutes each; a run whose output is in the output directory is not made again. Both engines
-  run with the processor lane off (`MAYA_GLM_CPU_LANE=0`; `--cpu-lane N` or `auto` for maya's own): with maya's
-  calibration the lane's share of the experts depends on timing, and the same card does not repeat its tokens from
-  one run to the next. With `--reference` naming the port's own `maya` the second run is the port again, on the
+  greedily for 64 tokens (`--stream-token`). It measures, over the whole run's rows, whether the argmax is the same
+  token, the mean difference of the log-probabilities, KL(reference || port), each build's loss and the difference of
+  the two with its paired standard error, and which continuations are the same tokens. Those measures are reported,
+  not demanded: the engine requantises activations to 8-bit blocks between its matmuls and routes the top 10 of each
+  layer's experts, so two builds that are not bit for bit the same part from the first rounding step (measured
+  2026-11-27, the port against maya's HIP build: the same argmax at 80 to 90 % of the positions, 0.5 to 0.7 nats,
+  and each build as far from itself with the processor lane on against off as from the other). `--floor` is the test
+  for two builds, and the exit code follows it: each build reads every long prompt once more with the processor
+  lane at maya's default and `MAYA_GLM_CPU_LANE_CHECK=1` (maya's check of one real expert through the device's
+  kernels, its processor lane and a double-precision reference); the two builds' distance in KL, in the mean
+  difference and in the share of positions with another argmax must stay within each build's distance from itself
+  plus two paired standard errors; the port's mean loss must be within two paired standard errors of the
+  reference's; its device within one part in ten of the reference build's against the double reference; and the
+  seams of layers 0 and 1 (`GLM_CB_DIR`, both builds on the first two tokens: the one measure that sees rounding)
+  within 1e-6 of each other. Without `--floor` the verdict is the argmax the same at 99.5 % of the positions, the
+  mean difference at most 0.01 nats and three of the four continuations the same tokens: it says whether the port
+  repeats itself, and no other build can pass it on this model. The tail's rows are reported and do not decide:
+  the reference reads a prompt with its chunked prefill kernels and the port token by token, so a difference there
+  is expected. 24 runs of the engine, 36 with `--floor`, 3 to 9 minutes each; a run whose output is in the output
+  directory is not made again. Both engines run with the processor lane off (`MAYA_GLM_CPU_LANE=0`; `--cpu-lane N`
+  or `auto` for maya's own): with maya's calibration the lane's share of the experts depends on timing, and the
+  same card does not repeat its tokens from one run to the next. With `--reference` naming the port's own `maya` the
+  second run is the port again, on the
   port's card, and the verdict says whether the port repeats itself. An engine that prints its stall line
   (`token N waiting > 10 s`) is ended at once. `--restarts N` with `--probe <build>/sycl_probe` makes the run again
   then, at most N times and only once the card has its memory back (within 128 MiB of its free memory at the first
@@ -132,7 +147,7 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   and the verdict is over all of those positions.
 
   python3 sycl/tests/glm_agreement.py --pack ~/models/glm-maya-xs/pack --port build-sycl-aot/maya \
-      --reference build-hip/maya --out /tmp/glm-agree --device 0 --restarts 3 --probe build-sycl-aot/sycl_probe
+      --reference build-hip/maya --out /tmp/glm-agree --device 0 --floor --restarts 3 --probe build-sycl-aot/sycl_probe
   python3 -m unittest sycl.tests.glm_agreement_test
 
 - `MAYA_GGML_DIR` is a llama.cpp checkout: the parity programs compare through ggml's own dequantizers and its CPU
