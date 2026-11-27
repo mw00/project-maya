@@ -1,7 +1,7 @@
 """sycl/tests/known_patterns.py's parts that need no server: the number reader, every checker, the needle document,
 the request for a pattern, the verdict, and one engine's whole run against a stand-in `ask` that answers from the
-patterns file's own expectations. The set itself is checked too: ids unique, the seven kinds present, every checker
-one the runner knows.
+patterns file's own expectations. Both sets are checked too, the GLM one and the DeepSeek one: ids unique, the seven
+kinds present, every checker one the runner knows.
 
     python3 -m unittest sycl.tests.known_patterns_test
 """
@@ -16,7 +16,8 @@ from typing import Any
 from sycl.tests import known_patterns as kp
 
 HERE = pathlib.Path(__file__).parent
-SET = json.loads((HERE / "known_patterns_glm.json").read_text())
+SETS = {name: json.loads((HERE / f"known_patterns_{name}.json").read_text()) for name in ("glm", "ds4")}
+SET = SETS["glm"]
 BY_ID = {p["id"]: p for p in SET["patterns"]}
 KINDS = {"arithmetic", "counting", "format", "code", "tool_call", "needle", "non_english"}
 
@@ -69,18 +70,23 @@ def reply(answer: dict[str, Any], finish: str = "stop") -> dict[str, Any]:
 
 class TheSet(unittest.TestCase):
     def test_ids_are_unique_and_every_kind_is_there(self):
-        ids = [p["id"] for p in SET["patterns"]]
-        self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual({p["kind"] for p in SET["patterns"]}, KINDS)
+        for name, set_ in SETS.items():
+            ids = [p["id"] for p in set_["patterns"]]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            self.assertEqual({p["kind"] for p in set_["patterns"]}, KINDS, name)
 
     def test_every_pattern_has_a_user_message_and_a_checker_the_runner_knows(self):
-        for p in SET["patterns"]:
-            self.assertEqual(p["messages"][-1]["role"], "user", p["id"])
-            self.assertIn(p["expect"]["type"], {"number", "json", "text", "contains", "python", "tool_call"}, p["id"])
-            self.assertGreater(p.get("max_tokens", SET["request"]["max_tokens"]), 0, p["id"])
-        self.assertEqual(SET["request"]["temperature"], 0)
-        self.assertIn("{document}", BY_ID["needle-2k"]["messages"][0]["content"])
-        self.assertGreaterEqual(BY_ID["needle-2k"]["needle"]["tokens"], 2000)
+        for name, set_ in SETS.items():
+            needle = [p for p in set_["patterns"] if p["kind"] == "needle"]
+            for p in set_["patterns"]:
+                self.assertEqual(p["messages"][-1]["role"], "user", (name, p["id"]))
+                self.assertIn(p["expect"]["type"], {"number", "json", "text", "contains", "python", "tool_call"},
+                              (name, p["id"]))
+                self.assertGreater(p.get("max_tokens", set_["request"]["max_tokens"]), 0, (name, p["id"]))
+            self.assertEqual(set_["request"]["temperature"], 0, name)
+            self.assertEqual(len(needle), 1, name)
+            self.assertIn("{document}", needle[0]["messages"][0]["content"], name)
+            self.assertGreaterEqual(needle[0]["needle"]["tokens"], 2000, name)
 
 
 class Numbers(unittest.TestCase):

@@ -2,7 +2,8 @@
 """GLM-5.3-Flash on the real pack through maya's server: a versioned set of known-answer patterns, each with a
 programmatic checker, against this port's engine and against maya's HIP build, through the same server code.
 
-known_patterns_glm.json holds the set: the kinds the criterion names (arithmetic, counting, an exact format, code
+known_patterns_glm.json holds GLM's set and known_patterns_ds4.json DeepSeek's (`--patterns` names the one to run):
+the kinds the criterion names (arithmetic, counting, an exact format, code
 that must pass its unit test, a tool call, a needle in a long context, non-English). A server is started from each
 config given (`serve/server.py --engine maya --config <file>`, as a run-maya-<model>.sh starts it) and stopped
 after its patterns. Each is asked over HTTP at /v1/chat/completions, non-streaming, greedy (temperature 0) and with
