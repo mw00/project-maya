@@ -4,6 +4,17 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.85 - 2026-11-28
+
+Inkling 2 Small is fully supported: one setup command sets it up with pictures, its thinking levels, its own MTP drafter and contexts up to 1M, on NVIDIA and AMD PCs with about 150 GB of VRAM and RAM together. Inkling 2 Mini can now be split over three or more GPUs, and `--bench --compare` alternates which build opens each round.
+
+- **Inkling 2 Small through the setup** (`./maya.sh --setup --model inkling-2-small`, or its row in the setup's model list and on the Models page). Thinking Machines' 594B model (about 17B active) runs on the engine Inkling 2 Mini runs on, from its IQ2_XXS-mix GGUF (150 GB, every file checked before use). The setup works out the fit before it downloads anything and says in one line where a PC is too small, naming the VRAM and the RAM.
+- **Where Inkling 2 Small runs:** about 150 GB of VRAM and RAM together. NVIDIA V100 / RTX 20 and newer with 12 GB of VRAM or more: one GPU or more on Linux (up to 8: each further card holds more of the experts, the rest stay in RAM), one GPU on Windows. AMD under Linux: a Radeon with 12 GB or more, or a Ryzen AI Max with 192 GB, which holds the whole model in its memory.
+- **Inkling 2 Small's defaults:** pictures on (its vision tower is read only while a picture is encoded, so the model's fit does not change; `--no-vision` leaves them out), thinking High with the levels Off, Low, Medium, High and Max, the model's own sampling (temperature 1.0, top-p 1.0), the FP8 cache, and contexts up to its trained 1M where they fit (the setup recommends one for the PC). Drafting is auto with the model's own MTP block (3.4 GB) and the prompt lookup: the engine measures once on the PC which is fastest, and the answers are the same with drafting or without.
+- **Inkling 2 Mini on three or more GPUs** (NVIDIA, Linux, up to 8): `maya-ik2` splits its experts over every card given at setup (`--gpus 0,1,2`), each next card holding more of them, with the same answers as on one or two GPUs. Where the first card holds every expert it still runs alone.
+- **Fix: `--bench --compare` handicapped the build that ran first in each round**, so close results could point the wrong way. The build that opens a round now alternates, so over the default two rounds each build opens once.
+- **Docs:** docs/MODELS.md, docs/MEMORY.md, docs/INKLING2.md and docs/SETTINGS.md cover Inkling 2 Small: where it runs, how much memory it needs and its settings.
+
 ## v1.1.84 - 2026-11-28
 
 Hy4-Flash decodes about 9% faster and Ling-3.2-air keeps its decode speed deep into long contexts, both with the same answers; and 15 community changes for Hy4-Flash, Inkling 2 Mini, GLM-5.3 and DeepSeek.
