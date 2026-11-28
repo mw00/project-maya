@@ -219,7 +219,7 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 ## 7. Next
 
 1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has - done for Inkling-2-Mini as
-   supported (`maya.py --setup --model inkling-2-mini`: docs/MODELS.md); Inkling-2-Small by hand still.
+   supported (`maya.py --setup --model inkling-2-mini`: docs/MODELS.md), and for Inkling-2-Small (section 10).
 2. Several requests at once; the vision tower inside the engine (pictures work through `maya-vision`: section 8).
 3. A Maya quant of the experts in the shape of DeepSeek XS (section 5), for 160 GB of host memory.
 
@@ -674,3 +674,31 @@ rounding boundaries - torch rounds half to even, ggml's `roundf` half away - are
 Needs a python with torch, numpy and safetensors (the ref's venv) and the project's gguf-py on
 `PYTHONPATH` (`build/_deps/strata_llamacpp-src/gguf-py`); the tokenizer export is `tools/strata_tokenizer.py`
 with `tools/ik2/chat_template.jinja` (see section 8's run instructions).
+
+## 10. Inkling-2-Small through the setup
+
+The same engine and the same setup steps as Inkling-2-Mini (section 8); what differs is data - the files, the fit
+figures and the defaults are Small's own:
+
+- **Files** (`tools/ik2/download.json`, its `"small"` table): `peasantsmith/Inkling-2-Small-GGUF` at a pinned revision,
+  four shards of the IQ2_XXS-mix GGUF (150 GB, every shard checked by size and sha256), its drafter
+  `Inkling-2-Small-MTP-BF16.gguf` (the model's MTP block, BF16, arch `inkling2-mtp`: maya-ik2 reads it verbatim) and its
+  vision tower `mmproj-Inkling-2-Small-F16.gguf` (F16; read by maya-vision only while a request's pictures are
+  encoded - vision on demand, as Mini's; pictures on by default, `--no-vision` leaves them out).
+- **Ids:** `--model inkling-2-small` (`inkling2-small`, `ik2-small`, `inkling-2-small-iq2_xxs-mix`); the setup's
+  model list has its own row after Inkling-2-Mini's. Its folder `<models>/Inkling-2-Small` (or `--model-dir`), its
+  config `maya-inkling-2-small.json` beside Inkling-2-Mini's.
+- **Fit** (`tools/ik2_fit.py`, `model="small"`): experts 133.8 GiB and dense weights 5.4 GiB (read from the GGUF's
+  header), 142 GiB in all with every expert resident (Sun's APU run: 142.7 GiB allocated); the cache 16 KiB a token in
+  FP8 as Mini's (8 full layers of 8 K/V heads); the attention's scratch a token past 256K twice Mini's (48 heads). One
+  GPU: the dense weights, the cache and ~1.2 GiB of room on it, a tier of the experts in the rest, the others pinned in
+  RAM (~3.5 GiB of the engine's own beside them). Two: the second card takes the next experts. A Ryzen AI Max needs
+  ~143 GiB of its memory free (a 192 GB one). The setup refuses before any download where RAM + VRAM cannot hold it.
+- **Drafting:** `--drafting auto` - the engine measures once on the PC whether the MTP block, the prompt lookup or
+  neither is fastest (the same answers each way). The drafter's room: its 3.19 GiB, an FP16 copy of the Q6_K head
+  (1.73 GiB) and its rings - ~5.2 GiB; on the offload path the setup turns it off where the tier cannot spare it.
+- **Template and levels:** `tools/ik2/chat_template.jinja`, thinkingmachines' own - the Small and Mini releases ship
+  the same file (their current revision adds only Hugging Face's `{% generation %}` markers, which render nothing);
+  the levels none / low / medium / high / max, High the default (0.9). Sampling temperature 1.0, top-p 1.0.
+- **Profile:** `data/expert-profile-ik2small.bin` seeds the offload path's tier (`IK2_WARM`) where it exists; until
+  then the tier starts cold and fills from the first prompts.

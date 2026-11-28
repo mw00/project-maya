@@ -62,7 +62,7 @@ class Names(unittest.TestCase):
             self.assertEqual(Q.resolve(name), ("ik2", None), name)
         self.assertEqual(Q.resolve("Inkling-2-Mini-Maya-L"), ("ik2", Q.IK2_QUANT))
         self.assertEqual(Q.resolve("inkling-2-mini-ud-q4_k_xl"), ("ik2", Q.IK2_UNSLOTH))
-        self.assertIsNone(Q.resolve("inkling-2-small"))   # (Inkling-2-Small: by hand, no setup)
+        self.assertEqual(Q.resolve("inkling-2-small"), ("ik2", Q.IK2_SMALL_QUANT))   # (Inkling-2-Small: its own files)
         self.assertEqual((maya.IK2, maya.IK2_SHOWN, maya.IK2_MODEL_NAME),
                          ("Inkling-2-Mini", "Inkling 2 Mini", "inkling-2-mini"))
         self.assertIn("ik2", maya.FAMILIES)
@@ -91,7 +91,7 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.model_key(by_hand), "ik2-mini")
         small = {"exe": "build/maya-ik2", "model_name": "inkling-2-small",
                  "args": ["--model", "Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf"]}
-        self.assertEqual((Q.model_key(small), Q.model_defaults(small)[1]), ("ik2", "auto"))
+        self.assertEqual((Q.model_key(small), Q.model_defaults(small)[1]), ("ik2", "high"))   # (its template's 0.9)
         # (thinkingmachines/Inkling-2-Small names no sampling: plain, and its own entry - not Inkling-2-Mini's)
         self.assertEqual(Q.model_defaults(small)[0], {"temperature": 1.0, "top_p": 1.0})
         self.assertIsNot(Q.MODEL_DEFAULTS["ik2"], Q.MODEL_DEFAULTS["ik2-mini"])

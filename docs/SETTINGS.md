@@ -2888,14 +2888,17 @@ The log says what happened (`hy4 slots: saved / took back / wrote ...`, the serv
 ## Inkling-2-Small
 
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on
-its own engine, `maya-ik2` (`src/ik2`; CUDA on Linux, Volta on), from unsloth's GGUFs
-([unsloth/Inkling-2-Small-GGUF](https://huggingface.co/unsloth/Inkling-2-Small-GGUF): UD-Q4_K_XL, UD-Q3_K_XL) read in
-place. The routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache of
-them in VRAM; one request at a time, text only. `maya.py` does not set it up yet: docs/INKLING2.md section 6 has the
-tokenizer folder and the run config, then `python serve/server.py --engine maya --config ik2.json`.
+the engine Inkling-2-Mini runs on, `maya-ik2` (`src/ik2`; NVIDIA Volta on, Linux and Windows; AMD RDNA 3 / 3.5 / 4 on
+Linux), from its IQ2_XXS-mix GGUF ([peasantsmith/Inkling-2-Small-GGUF](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF)):
+`maya.py --setup --model inkling-2-small` downloads it (pinned by revision and sha256), checks the fit first
+(`tools/ik2_fit.py`, "small") and writes `maya-inkling-2-small.json`. The routed experts that do not fit in VRAM sit in
+pinned host memory (one or two GPUs; a Ryzen AI Max with 192 GB holds them all); one request at a time; pictures
+through its vision tower (on by default, read only while a picture is encoded). Other GGUFs of it (unsloth's UD-Q4_K_XL / UD-Q3_K_XL, ~323 / ~260 GiB of experts) run by hand: docs/INKLING2.md
+section 6 has the tokenizer folder and the run config, then `python serve/server.py --engine maya --config ik2.json`.
 
-**Defaults**: temperature 1.0, top-p 1.0 (its card and files name none); the thinking level Auto, the template's own
-(0.9 - "high"). The template is thinkingmachines' (`tools/ik2/chat_template.jinja`), which takes every level by name:
+**Defaults**: temperature 1.0, top-p 1.0 (its card and files name none); the thinking level High, the template's own
+default (0.9). The setup writes `IK2_KV=fp8` (the FP8 cache) and `--drafting auto` with its MTP block
+(`Inkling-2-Small-MTP-BF16.gguf`). The template is thinkingmachines' (`tools/ik2/chat_template.jinja`), which takes every level by name:
 none, low (0.2), medium (0.7), high (0.9), xhigh and max (0.99); Off is none.
 
 Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's most, less if VRAM is short),

@@ -380,11 +380,11 @@ class Defaults(unittest.TestCase):
     def test_models_own(self):
         Q = server.maya_quants
         self.assertEqual(Q.family_of(self.CFG), "ik2")
-        self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "auto"))
+        self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "high"))   # (its template's 0.9)
 
     def test_config_effort(self):
         cfg = server.checked_config_effort(dict(self.CFG), public(), True)
-        self.assertEqual(cfg["reasoning_effort"], "auto")
+        self.assertEqual(cfg["reasoning_effort"], "high")
 
 
 

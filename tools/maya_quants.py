@@ -18,8 +18,8 @@ from pathlib import Path
 
 FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling")
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
-# ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - the setup's is Inkling-2-Mini; the 594B
-#  Inkling-2-Small runs by hand, docs/INKLING2.md)
+# ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
+#  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
          "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
@@ -49,8 +49,9 @@ MODEL_DEFAULTS = {
     "hy4": ({"temperature": 0.9, "top_p": 1.0}, "high"),
     # Inkling-2-Small (maya-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (its
     # generation_config.json, 885d78b: the end and pad tokens only), so plain sampling - temperature 1.0, top_p 1.0;
-    # "auto" its template's own effort (0.9; the template is Inkling-2-Mini's, the same file)
-    "ik2": ({"temperature": 1.0, "top_p": 1.0}, "auto"),
+    # the level its template's own default, 0.9 - "high" by name (the template is Inkling-2-Mini's, the same file and
+    # the same levels)
+    "ik2": ({"temperature": 1.0, "top_p": 1.0}, "high"),
     # Inkling-2-Mini (the setup's Inkling 2; model_key "ik2-mini"), its author's values (PR
     # #1095): thinkingmachines/Inkling-2-Mini's generation_config.json - temperature 1.0, top_p 1.0, no top-k, no
     # penalties; the level its template's own default, 0.9 - "high" by name (the page offers none / low / medium /
@@ -129,7 +130,7 @@ def is_ik2_mini(cfg: dict) -> bool:
     model_name or its GGUF's name) rather than Inkling-2-Small."""
     inst = cfg.get("installer") or {}
     if inst.get("ik2_quant"):
-        return True
+        return str(inst["ik2_quant"]).lower() not in IK2_SMALL_QUANTS
     args = [str(a) for a in cfg.get("args") or []]
     gguf = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
     return "mini" in str(cfg.get("model_name") or "").lower() or "mini" in Path(gguf).name.lower()
@@ -243,9 +244,11 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
-          ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL"}  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
+          ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
+          ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix"}        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
-SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next"}
+SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
+             ("ik2", "iq2_xxs-mix"): "Inkling 2 Small"}   # (Inkling 2's other size: its own name on screen)
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
@@ -261,6 +264,18 @@ IK2_QUANT = "maya-l"
 IK2_UNSLOTH = "ud-q4_k_xl"
 IK2_FILE_IDS = {"inkling-2-mini-maya-l": IK2_QUANT, "inkling-2-mini-ud-q4_k_xl": IK2_UNSLOTH}
 IK2_IDS = ("inkling-2-mini", "inkling2-mini", "ik2-mini", *IK2_FILE_IDS)
+# Inkling-2-Small (594B, the same engine and family): its GGUF (peasantsmith/Inkling-2-Small-GGUF, tools/ik2/
+# download.json's "small") - one more file set of the family, with its own name, config and defaults (model_key "ik2")
+IK2_SMALL = "Inkling-2-Small"
+IK2_SMALL_SHOWN = "Inkling 2 Small"
+IK2_SMALL_QUANT = "iq2_xxs-mix"
+IK2_SMALL_QUANTS = (IK2_SMALL_QUANT,)
+IK2_SMALL_IDS = ("inkling-2-small", "inkling2-small", "ik2-small", "inkling-2-small-iq2_xxs-mix")
+
+
+def ik2_small_key(key) -> bool:
+    """Whether an Inkling 2 file set (the setup's key) is Inkling-2-Small's."""
+    return str(key or "").lower() in IK2_SMALL_QUANTS
 # --mm3-quant also takes the tier as DeepSeek's --ds4-quant does (maya-xs), beside its first names (gguf-xs)
 MM3_QUANT_ALIASES = {"maya-xs": "gguf-xs", "maya-s": "gguf-s"}
 
@@ -297,8 +312,8 @@ def config_stem(family: str, key: str | None) -> str | None:
         return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
         return "maya-hy4-flash"
-    if family == "ik2":                                # (Inkling-2-Mini: one config, whichever file set it runs)
-        return "maya-inkling-2-mini"
+    if family == "ik2":                                # (Inkling-2-Mini: one config, whichever file set it runs;
+        return "maya-inkling-2-small" if ik2_small_key(key) else "maya-inkling-2-mini"   # Small: its own)
     if family == "ling":                               # (a Maya size: its own config; any other GGUF of the model: one)
         return f"maya-{setup_id(family, key)}" if setup_id(family, key) else "maya-ling-3.2-air"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
@@ -327,6 +342,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "hy4", None
     if low in IK2_IDS:                                 # (Inkling-2-Mini: the model, or one of its file sets)
         return "ik2", IK2_FILE_IDS.get(low)
+    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small: its one file set)
+        return "ik2", IK2_SMALL_QUANT
     if low in ("ling", "ling-3.2-air", "ling32", "ling32-air"):
         return "ling", None
     for f in ("deepseek", "minimax", "qwen", "hy4"):
@@ -337,8 +354,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
 
 def family_of(cfg: dict) -> str:
     """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (the `maya` engine with its
-    n-gram table, --ple-gguf), "hy4" for Hy4-flash (maya-hy4, whose --pack is its own), "ik2" for Inkling-2-Small
-    (maya-ik2), "deepseek" for a
+    n-gram table, --ple-gguf), "hy4" for Hy4-flash (maya-hy4, whose --pack is its own), "ik2" for Inkling 2 (maya-ik2:
+    Inkling-2-Mini and Inkling-2-Small), "deepseek" for a
     DeepSeek-V4.1-Flash config (maya-ds4's --pack: also the configs from before the programs' names of v1.1.16), else
     "glm"."""
     inst = cfg.get("installer") or {}
@@ -347,7 +364,7 @@ def family_of(cfg: dict) -> str:
         return "hy4"
     if inst.get("family") == "ling" or exe.startswith("maya-ling"):
         return "ling"
-    if inst.get("family") == "ik2" or exe.startswith("maya-ik2"):   # (Inkling-2-Mini: the setup's; Inkling-2-Small: by hand)
+    if inst.get("family") == "ik2" or exe.startswith("maya-ik2"):   # (Inkling-2-Mini and Inkling-2-Small)
         return "ik2"
     if inst.get("family") == "minimax" or exe.startswith("maya-mm3"):
         return "minimax"
