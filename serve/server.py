@@ -8132,6 +8132,14 @@ def stop_signals(stop: threading.Event) -> None:
             pass
 
 
+def _fileno(f) -> int | None:
+    """A stream's descriptor, or None (an in-memory stream, a closed one)."""
+    try:
+        return f.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     """--parent-pipe: stdin is a pipe from the program that started the server (maya.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
@@ -8157,8 +8165,17 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     def eof():
         try:
             if not (os.name == "nt" and stdin is None and closed_polling()):
-                while src.read(1 << 12):
-                    pass
+                fd = _fileno(src) if os.name != "nt" else None
+                if fd is not None:
+                    # POSIX: the descriptor itself, not the buffered stdin - a thread blocked in the buffer's read()
+                    # holds its lock, and a server that ends while maya.py still runs (a SIGTERM to the server itself)
+                    # could not close stdin at its exit: "Fatal Python error: _enter_buffered_busy", an abort (rc 250
+                    # through maya.py) instead of 0.  os.read holds no lock of Python's.
+                    while os.read(fd, 1 << 12):
+                        pass
+                else:
+                    while src.read(1 << 12):
+                        pass
         except (OSError, ValueError, AttributeError):
             pass
         stop("the program that started it ended")

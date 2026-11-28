@@ -178,6 +178,27 @@ class WatchParent(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(got[:1], ["the program that started it ended"])
 
+    @unittest.skipIf(WIN, "POSIX: Windows polls the pipe (closed_polling)")
+    def test_a_real_pipe_is_read_by_its_descriptor(self):
+        """A stream with a descriptor (stdin, a pipe) is read with os.read, never through its buffer: a thread blocked
+        in a buffered read holds the buffer's lock, and the interpreter's end then aborts closing stdin."""
+        r, w = os.pipe()
+        src = os.fdopen(r, "rb")
+        self.addCleanup(src.close)
+        buffered = []
+        stream = SimpleNamespace(fileno=src.fileno, read=lambda n: buffered.append(n) or b"")
+        got = []
+        SV.watch_parent(got.append, stdin=stream, getppid=lambda: 1234, poll=3600)
+        os.write(w, b"x" * 10000)
+        time.sleep(0.1)
+        self.assertEqual(got, [])                       # (data, the pipe still open: it waits)
+        os.close(w)
+        end = time.monotonic() + 5
+        while not got and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(got[:1], ["the program that started it ended"])
+        self.assertEqual(buffered, [])
+
     def test_a_new_parent_stops(self):
         got, ppid = [], [1234]
         quiet = SimpleNamespace(read=lambda n: time.sleep(3600))   # (a pipe that stays open: the EOF watch waits)
@@ -293,6 +314,16 @@ class ServerStops(unittest.TestCase):
         p = self.start(stdin=subprocess.DEVNULL)
         p.p.send_signal(signal.SIGTERM)
         self.ended(p, "SIGTERM")
+
+    @unittest.skipIf(WIN, "POSIX signals")
+    def test_sigterm_with_the_parent_pipe_open(self):
+        """maya.py's start (--parent-pipe, maya.py still running): a SIGTERM to the server itself ends it with 0.  The
+        pipe's watch blocked in the buffered stdin's read() held its lock, and the interpreter's end aborted on it
+        ("Fatal Python error: _enter_buffered_busy ... <stdin>", rc -6: maya.py's 250)."""
+        p = self.start(["--parent-pipe"], stdin=subprocess.PIPE)
+        p.p.send_signal(signal.SIGTERM)
+        self.ended(p, "SIGTERM")
+        self.assertNotIn("Fatal Python error", p.rest())
 
     @unittest.skipIf(WIN, "POSIX signals")
     def test_sighup(self):
