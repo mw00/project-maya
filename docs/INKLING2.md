@@ -555,7 +555,8 @@ card's own PCIe link into its own small staging - and runs it there with the sam
 rows and the answers are the ones GPU 0 alone would give. At load each layer's experts in RAM are dealt out by the
 profile's picks against every card's fetch time, measured with all cards copying at once (the host's own bus, memory and
 sockets, nothing fixed in the engine); the staging comes out of a card's room only where the split leaves experts in RAM.
-`IK2_SPLIT_FETCH=0`: GPU 0 fetches them all, as before. Verify windows and prompts fetch on GPU 0 as before.
+`IK2_SPLIT_FETCH=0`: GPU 0 fetches them all, as before. Verify windows fetch on GPU 0 as before (prompts: the paragraph
+above).
 Where the experts are the plain kind (Inkling 2 Small's IQ types, not the NVFP4 tensor cores') every card fetches its
 share of each such miss instead (`IK2_PART`, on by default): the gate and up rows of its part of h and the down rows of
 its part of the output, a third of the expert on three cards, all links at once; the parts of h are read across the
