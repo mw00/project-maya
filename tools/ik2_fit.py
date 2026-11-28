@@ -140,6 +140,58 @@ def plan_two(vram0_gb: float, vram1_gb: float, ctx: int, kv: str = DEFAULT_KV, m
     return dict(p0, gpus=2, gpu1_gib=g1, layout="split" if p0["tier_gib"] + g1 >= ex - 0.05 else "split+ram")
 
 
+def plan_gpus(vrams: list, ctx: int, kv: str = DEFAULT_KV, model: str = "mini") -> dict:
+    """N NVIDIA cards (maya-ik2 --gpus N, the largest first): plan_two's rule carried on - the first card on the
+    offload path, each next one in order with the experts the cards before it do not hold (its VRAM less MARGIN_GIB and
+    TWO_ROOM_GIB), the rest pinned in RAM.  One or two cards: plan() / plan_two() exactly.  plan_two's keys plus
+    "gpu_gib": the experts each card after the first holds."""
+    vrams = [float(v or 0) for v in vrams] or [0.0]
+    if len(vrams) == 1:
+        return dict(plan(vrams[0], ctx, kv, model=model), gpus=1, gpu1_gib=0.0, gpu_gib=[])
+    if len(vrams) == 2:
+        p = plan_two(vrams[0], vrams[1], ctx, kv, model)
+        return dict(p, gpu_gib=[p["gpu1_gib"]] if p["gpus"] == 2 else [])
+    p0 = plan(vrams[0], ctx, kv, model=model)
+    if p0["resident"]:
+        return dict(p0, gpus=1, gpu1_gib=0.0, gpu_gib=[])
+    ex = size(model)["experts"]
+    left, held = ex - p0["tier_gib"], []
+    for v in vrams[1:]:
+        g = round(max(0.0, min(left, v - MARGIN_GIB - TWO_ROOM_GIB)), 1)
+        held.append(g)
+        left -= g
+    return dict(p0, gpus=len(vrams), gpu1_gib=held[0], gpu_gib=held,
+                layout="split" if p0["tier_gib"] + sum(held) >= ex - 0.05 else "split+ram")
+
+
+def max_gpus(backend: str = "cuda", windows: bool = False, model: str = "mini") -> int:
+    """The most GPUs unsupported() lets this size run on here (its engine's own limit: 2 on Linux NVIDIA today)."""
+    return next((n for n in range(8, 0, -1) if unsupported(backend, windows, n, [], model=model) is None), 1)
+
+
+def verdict_gpus(vrams: list, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, model: str = "mini") -> tuple:
+    """verdict_two() for N cards (plan_gpus); one or two cards: verdict() / verdict_two() exactly."""
+    vrams = [float(v or 0) for v in vrams] or [0.0]
+    if len(vrams) <= 2:
+        return verdict(vrams[0], ram_gb, ctx, kv, model=model) if len(vrams) == 1 else \
+            verdict_two(vrams[0], vrams[1], ram_gb, ctx, kv, model)
+    p = plan_gpus(vrams, ctx, kv, model)
+    if p["gpus"] == 1:
+        return verdict(vrams[0], ram_gb, ctx, kv, model=model)
+    if ram_gb and ram_gb < p["ram_gib"]:
+        return "does not fit", too_small_line(ram_gb, vrams[0], p["ram_gib"], model)
+    ex, held = size(model)["experts"], p["tier_gib"] + sum(p["gpu_gib"])
+    if p["layout"] == "split":
+        word, line = "fast", f"every expert in VRAM across the {p['gpus']} cards"
+    else:
+        word, line = "runs", (f"about {held:.1f} of the experts' {ex:.1f} GB on the {p['gpus']} cards "
+                              f"({100.0 * held / ex:.0f}%), the other {ex - held:.1f} GB pinned in RAM - slower than "
+                              "with every expert in VRAM")
+    if ram_gb and ram_gb < p["ram_gib"] + OS_GIB:
+        return "tight", line + f"; it takes about {p['ram_gib']:.0f} GB of RAM, this PC has {ram_gb:.0f} GB"
+    return word, line
+
+
 def verdict_two(vram0_gb: float, vram1_gb: float, ram_gb: float, ctx: int, kv: str = DEFAULT_KV,
                 model: str = "mini") -> tuple:
     """verdict() for two cards (plan_two): "fast" - every expert in VRAM (on the first alone, or across the two),

@@ -566,13 +566,13 @@ function qwenFields(m, d, s, ch, gpus) {
 function ik2Fields(m, d, ch) {
   const kvb = (m.ik2_kv_bytes || {})[d.kv] || 16384;
   const fit = ((m.ik2_fit || {})[d.kv] || {})[String(d.context)];
-  // (Inkling-2-Small - m.ik2_size "small": one GPU or two, picked in turn - the first picked holds the dense weights;
+  // (Inkling-2-Small - m.ik2_size "small": one GPU or more (m.ik2_max_gpus), picked in turn - the first picked holds the dense weights;
   //  its hint and its drafter's name from the server.  Inkling-2-Mini's: one GPU, as before)
   const two = m.ik2_size === "small";
   const pick = (i) => {
     if (!two) return [i];
     if (d.gpus.includes(i)) return d.gpus.length > 1 ? d.gpus.filter((x) => x !== i) : d.gpus;
-    return d.gpus.length >= 2 ? [d.gpus[0], i] : [...d.gpus, i];
+    return d.gpus.length >= (m.ik2_max_gpus || 2) ? [...d.gpus.slice(0, -1), i] : [...d.gpus, i];
   };
   const gpu = html`<${Row} label="GPU" flag="gpu" changed=${ch("gpus")} hint=${m.ik2_gpu_hint || "Inkling 2 Mini runs on one GPU for now: NVIDIA 8 GB or more, AMD 12 GB or more (experts that do not fit stay in RAM), a Ryzen AI Max APU with 24 GB."}
     below=${html`<div class="mdl-gpus" role=${two ? "group" : "radiogroup"} aria-label="GPU">${(MS.data.gpus || []).map((g) => {

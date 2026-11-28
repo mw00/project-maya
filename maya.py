@@ -1715,9 +1715,23 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         labels = [f"{gpu_label(one[0])} only" + (" - it holds every expert" if IK2F.plan(
                       one[0]["vram_gb"], IK2F.CONTEXTS[0], model=ik2_size(a))["resident"] else ""),
                   f"{gpu_label(two[0])} + {gpu_label(two[1])} together - the second holds the experts the first does not"]
-        pick = choose("Which GPUs?", [f"{ik2_shown(a)} runs on one GPU, or on two: the first holds the dense weights, the "
-                                      "cache and every prompt,", "the second the experts the first does not (three or "
-                                      "more: not yet)."],
+        # (Inkling-2-Small, where its engine takes more than two cards - ik2_fit.max_gpus: every card of the kind,
+        #  each next one with the experts the cards before it do not hold; recommended where it keeps more of them)
+        n = min(len(big), IK2F.max_gpus("cuda", WIN, ik2_size(a))) if ik2_small(a) else 2
+        if n > 2:
+            alln = big[:n]
+            opts.append(alln)
+            labels.append(" + ".join(gpu_label(g) for g in alln) + " together - each next one holds more experts")
+            if not kept and p["gpus"] == 2:
+                rec = default = 2
+            elif kept and len(kept) == n:
+                default = 2
+        intro = [f"{ik2_shown(a)} runs on one GPU, or on two: the first holds the dense weights, the "
+                 "cache and every prompt,", "the second the experts the first does not (three or "
+                 "more: not yet)."] if n <= 2 else \
+            [f"{ik2_shown(a)} runs on one GPU or on several: the first holds the dense weights, the cache and every "
+             "prompt,", "each next one the experts the cards before it do not hold."]
+        pick = choose("Which GPUs?", intro,
                       [(lab, "recommended" if i == rec else None, None) for i, lab in enumerate(labels)], default,
                       a.yes or a.check)
         return opts[pick]
@@ -12082,8 +12096,9 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     cfg_path = ROOT / f"{Q.config_stem('ik2', Q.IK2_SMALL_QUANT if small else Q.IK2_QUANT)}.json"
     old = read_json(cfg_path)
     args = ["--model", str(gguf), "--max-context", str(ctx)]
-    two = len(pc.get("gpus") or []) == 2 and pc.get("backend") != "hip"
-    args += ["--gpus", "2"] if two else []           # (the split: the config's two GPUs, the larger first)
+    ngpu = len(pc.get("gpus") or []) if pc.get("backend") != "hip" else 1
+    two = ngpu == 2
+    args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
     how = ik2_drafting(a)
     args += (["--draft", str(drafter)] if drafter and how != "off" else []) + ["--drafting", how]
     kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb"))
@@ -12108,7 +12123,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if two else 0.0
     profile = IK2_SMALL_PROFILE if small else IK2_PROFILE   # (Inkling-2-Small: its own, where Maya has one)
     seed = str(profile)
-    if IK2F.plan_two(vram, vram1, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and profile.is_file():
+    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
+    if IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and profile.is_file():
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
         env.pop("IK2_WARM")
@@ -12226,8 +12242,13 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     ok(f"context: {ctx} tokens" + (" (recommended for this card's VRAM)" if ctx == rec else "") +
        (f"; its cache: {kv_gb:.1f} GB ({kv.upper()}), about {fit['kv_ram_gib']:.0f} GB of it in RAM (KV streaming)"
         if fit.get("kv_streamed") else f"; its cache: {kv_gb:.1f} GB of VRAM ({kv.upper()})"))
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if len(pc["gpus"]) == 2 and not amd else 0.0
-    if vram1:   # (two GPUs: the first alone where it holds every expert, else the split)
+    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if len(pc["gpus"]) >= 2 and not amd else 0.0
+    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if vram1 else [vram]   # (Small: two or more)
+    if len(vrams) > 2:   # (Inkling-2-Small on three cards or more: the first, then each next with more experts)
+        word, line = IK2F.verdict_gpus(vrams, mem_gb()[0], ctx, kv, size)
+        (ok if word == "fast" else warn)(f"{len(vrams)} GPUs at {context_label(ctx)}: {line}" +
+                                         (" - it may not start" if word == "tight" else ""))
+    elif vram1:   # (two GPUs: the first alone where it holds every expert, else the split)
         word, line = IK2F.verdict_two(vram, vram1, mem_gb()[0], ctx, kv, size)
         if IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 1:
             warn(f"at {context_label(ctx)} the first card holds every expert: the second is not used (one GPU is "

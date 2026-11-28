@@ -128,6 +128,23 @@ class Fit(unittest.TestCase):
         self.assertIn("Inkling 2 Small", F.unsupported("metal", False, 0, [], model="small"))
         self.assertIn("Inkling 2 Small", F.unsupported("cuda", True, 2, [], model="small"))
 
+    def test_three_cards(self):
+        p = F.plan_gpus([32, 32, 32], 32768, model="small")
+        self.assertEqual((p["gpus"], p["layout"], p["tier_gib"], p["gpu_gib"], p["ram_gib"]),
+                         (3, "split+ram", 21.6, [31.2, 31.2], 115.7))
+        word, line = F.verdict_gpus([32, 32, 32], 183, 32768, model="small")
+        self.assertEqual(word, "runs")
+        self.assertIn("about 84.0 of the experts' 133.8 GB on the 3 cards (63%)", line)
+        for v in ([24], [16, 8], [32, 32]):                           # (one or two cards: plan() / plan_two() as before)
+            for m in ("mini", "small"):
+                q = F.plan_gpus(v, 65536, model=m)
+                want = F.plan(v[0], 65536, model=m) if len(v) == 1 else F.plan_two(v[0], v[1], 65536, model=m)
+                self.assertEqual({k: q[k] for k in want}, want)
+                self.assertEqual(F.verdict_gpus(v, 64, 65536, model=m),
+                                 F.verdict(v[0], 64, 65536, model=m) if len(v) == 1 else
+                                 F.verdict_two(v[0], v[1], 64, 65536, model=m))
+        self.assertEqual(F.max_gpus("cuda", False, "small"), F.max_gpus("cuda", False, "mini"))   # (the engine's limit)
+
     def test_drafter_room(self):
         self.assertAlmostEqual(F.draft_gib(32768, "small"), 5.2 + 32768 * 4096 / 2**30)
         self.assertTrue(F.draft_fits(32, 32768, model="small"))
@@ -320,6 +337,35 @@ class Steps(unittest.TestCase):
                 patch.object(maya.S, "gpus", return_value=[card(8, arch="86", name="NVIDIA GeForce RTX 3050")]):
             self.assertIn("Inkling 2 Small needs one NVIDIA GPU with 12 GB of VRAM or more",
                           refusal(lambda: maya.check_pc(small(), "ik2")))
+
+
+class Gpus(unittest.TestCase):
+    """The GPU question: Inkling-2-Small offers every card where its engine takes more than two (ik2_fit.max_gpus);
+    Inkling-2-Mini's question as before (one or two)."""
+
+    def ask(self, a, n_engine):
+        seen = {}
+
+        def pick(title, intro, opts, default, yes, *x):
+            seen.update(rows=[o[0] for o in opts], default=default, intro=intro)
+            return default
+        found = [card(32, i, "70", "Tesla V100-PCIE-32GB") for i in range(3)]
+        with patch.object(maya, "choose", pick), patch.object(maya, "WIN", False), \
+                patch.object(maya.IK2F, "max_gpus", lambda *x, **k: n_engine), patch.object(maya, "ok", lambda *x: None):
+            got = maya.choose_gpus(a, found, 70, "ik2")
+        return [g["index"] for g in got], seen
+
+    def test_small_on_three(self):
+        got, seen = self.ask(small(gpus=None, gpu=None), 3)
+        self.assertEqual((got, len(seen["rows"])), ([0, 1, 2], 3))   # (recommended: more of its experts in VRAM)
+        self.assertIn("each next one", seen["intro"][1])
+        got, seen = self.ask(small(gpus=None, gpu=None), 2)             # (the engine on this branch: two)
+        self.assertEqual((got, len(seen["rows"])), ([0, 1], 2))
+
+    def test_mini_as_before(self):
+        got, seen = self.ask(args(gpus=None, gpu=None), 3)
+        self.assertEqual((got, len(seen["rows"])), ([0], 2))           # (every expert on one 32 GB card)
+        self.assertIn("three or more: not yet", " ".join(seen["intro"]))
 
 
 class ModelsPage(unittest.TestCase):

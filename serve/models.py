@@ -190,6 +190,14 @@ IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or two (the first holds t
                       "with 192 GB.")
 
 
+def ik2_max_gpus(cfg: dict) -> int:
+    """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
+    engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
+    if ik2_size(cfg) == "mini":
+        return 2
+    return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
+
+
 def ik2_vram_gb(cfg: dict) -> float:
     """The VRAM of the card an Inkling 2 config runs on (its first "gpu"), as the setup reads it; 0 when not known.
     (AMD: a Ryzen AI Max APU's memory is the RAM - the larger figure, less the max(8 GB, 10%) kept free, as the
@@ -831,11 +839,13 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--cpu-threads", ct) if ct else args
     elif fam == "ik2":
         # (maya-ik2: --max-context above; one GPU or two - --gpus 2, the split; the cache's format, IK2_KV)
-        if len(set(gpus)) not in (1, 2):
+        most = ik2_max_gpus(cfg)                       # (Inkling-2-Mini: two; Small: what its engine takes)
+        if not 1 <= len(set(gpus)) <= most:
             raise ValueError(f"GPUs: {IK2F.size(ik2_size(cfg))['name']} runs on one or two GPUs for now - pick one "
-                             "or two")
+                             "or two" if most == 2 else f"GPUs: {IK2F.size(ik2_size(cfg))['name']} runs on one to "
+                             f"{most} GPUs - pick up to {most}")
         if gpus != gpus_of(cfg):
-            args = set_flag(args, "--gpus", "2") if len(set(gpus)) == 2 else drop_flag(args, "--gpus")
+            args = set_flag(args, "--gpus", str(len(set(gpus)))) if len(set(gpus)) >= 2 else drop_flag(args, "--gpus")
         # (the KV cache setting; IK2_KV typed into the variables by hand where the setting itself was not sent)
         kv = str(settings.get("kv") or clean.get("IK2_KV") or s.get("kv") or IK2F.DEFAULT_KV).lower()
         kv = {"fp16": "f16", "e4m3": "fp8"}.get(kv, kv)
@@ -1123,7 +1133,7 @@ def describe(path: Path, running: str | None) -> dict:
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
         if size == "small":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
-            own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP")
+            own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg))
     elif family(cfg) == "ling":
         gpus_cfg = gpus_of(cfg) or [0]
         cards = [g for g in machine_gpus("cuda") if g.get("index") in gpus_cfg]
