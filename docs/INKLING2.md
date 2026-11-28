@@ -535,8 +535,14 @@ MoE goes to every card at once: each routes the input with its own table, runs t
 back; GPU 0's table marks all of them as held elsewhere, and a small map (which card holds which expert) lets each
 card's rows fill only its own picks' places before the sum. Every row is still the token path's kernels' and the sum's
 order one card's, so `--gpus 3` gives the greedy tokens of `--gpus 2` and of one card (cards of one kind). Drafting's
-verify windows go to every card the same way, `IK2_PEER_DIRECT_SIGNAL=1` gives each card its own ring, and prompts stay
-on GPU 0 (the other cards' experts stream from RAM there). Where the first card alone holds every expert it still runs
+verify windows go to every card the same way and `IK2_PEER_DIRECT_SIGNAL=1` gives each card its own ring. A long prompt
+of Inkling 2 Small (the layer-major passes) is read on every card: GPU 0 runs its tier's experts, each other card the ones
+it holds, and each expert in RAM goes to the card whose link and work would end the layer soonest (each link's speed with
+all cards copying at once and an expert's time are measured at load); the other cards send each pick's row back and GPU 0
+adds every expert's rows in index order, as one card does - the same bits as GPU 0 alone, so the same answers on 1, 2 and 3
+cards (cards of one kind; a card of another kind leaves its share to GPU 0). `IK2_PFX=0`: GPU 0 alone, as before;
+`IK2_PFX_LOG=1`: what each card ran a pass. Each other card keeps ~0.3 GB for it (a few dozen fewer experts there). Inkling 2
+Mini's prompts are not layer-major passes and stay on GPU 0. Where the first card alone holds every expert it still runs
 alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
 Windows yet (the same refusals as two cards).
 
