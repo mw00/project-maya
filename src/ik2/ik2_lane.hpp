@@ -18,18 +18,19 @@ class Lane;
 
 namespace ik2::lane {
 
-/// out[i] = ik2_exact.h's row_dot of rows r0 + i of W (rows of K values, type ty: NVFP4 or Q8_0) with x [K]: the
+/// out[i] = ik2_exact.h's row_dot of rows r0 + i of W (rows of K values, type ty: NVFP4, Q8_0 or an IQ type) with x [K]: the
 /// fastest form this CPU runs (AVX-512, AVX2 + FMA, or the reference), all of them the same bits.
 void rows(int ty, const uint8_t* W, int K, int r0, int r1, const float* x, float* out);
 /// the form rows() uses here ("avx512", "avx2", "scalar"); force (tests): that form from now on (false: not here)
 const char* rows_form();
 bool rows_force(const char* form);
 
-/// A layer's experts in host memory: expert e's gate at base + e * stride, up at + off_up, down at + off_down
+/// A layer's experts in host memory: expert e's gate at base + e * stride, up at + off_up, down at + off_down; fmt:
+/// the layer's class in the split's figures (ik2_off.cuh's LaneCost: 0 / 1)
 struct LayerW {
     const uint8_t* base = nullptr;
     size_t stride = 0, off_up = 0, off_down = 0;
-    int ty_gu = 0, ty_d = 0;
+    int ty_gu = 0, ty_d = 0, fmt = 0;
 };
 
 /// The lane: a thread polls the job's seq (spins while jobs come, naps when they stop), runs each job's experts on
@@ -46,7 +47,7 @@ public:
     /// the lane's workers made again (n besides the polling thread; < 0: Hy4's default size, a physical core each
     /// but one, with its measured reserve on a busy PC) - at the start only, before any job
     void set_threads(int n);
-    /// microseconds an expert as measured while it runs (fmt 0 NVFP4, 1 Q8_0; 0: none yet), and the experts done
+    /// microseconds an expert as measured while it runs (by the layers' fmt; 0: none yet), and the experts done
     double us_expert(int fmt) const;
     unsigned long long experts() const { return n_done_.load(); }
     /// one job run here and now (the polling thread not involved): n experts of layer l - the calibration's timing
