@@ -149,6 +149,10 @@ void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd
 /// group_route's) into h [S][F] from every GPU's part [S][Fd]
 void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const uint8_t* const* pblob, const int* n,
                        const int* row, int GM, uint16_t* h, cudaStream_t s);
+/// A verify window's groups (group_route's blob / n / tok / row [S][GM]) a pick at a time: pblob [r], ptok [r] for
+/// each member's pick r - so the one-token expert kernels run the window's picks, each pick's row at its own index
+void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int GM, int S,
+                 const uint8_t** pblob, int* ptok, cudaStream_t s);
 /// part_take_y for a verify window (GPU 0's groups): each member of a group marked kHeldElsewhere - in parts (hold of
 /// its expert == mark): its row from every GPU's part of y [S][Cd]; held by peer p (hold 1 + p): from its rows
 /// [S][C] (whole.p[p]) - one kernel reading where they are

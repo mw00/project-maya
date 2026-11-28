@@ -5036,6 +5036,51 @@ struct BlockBufs {
 BlockBufs g_blk;
 FastGraph g_bgraph[kBlockMax + 1][4];   // by window size and OutMode
 
+// A verify window's experts through the one-token kernels, a pick at a time (IK2_WIN_PICKS, on where it applies:
+// NVIDIA, IQ2_XXS / IQ2_XS gate and up, an IQ down - Inkling 2 Small): those kernels' rows are the window kernels' to
+// the bit (tests: test_window_exact), and on the IQ formats they run ~2x the window's row dots (those are bound by
+// the arithmetic, not by the weights a group reads once).  Each GPU's two sets of pick arrays (its whole groups, its
+// part groups) from block_init - a window's graph cannot allocate.
+struct WinPicks {
+    const uint8_t** pb[2] = {nullptr, nullptr};
+    int* pt[2] = {nullptr, nullptr};
+};
+WinPicks g_wpk[kMaxPeers + 1];   // [0] GPU 0, [p + 1] peer p
+bool win_by_picks(const Layer& Ly) {
+#if defined(MAYA_USE_HIP)
+    (void) Ly;
+    return false;
+#else
+    static const bool on = !(getenv("IK2_WIN_PICKS") && !std::atoi(getenv("IK2_WIN_PICKS")));
+    auto iq2 = [](int t) { return t == k::kIQ2_XXS || t == k::kIQ2_XS; };
+    return on && Ly.ty[0] == Ly.ty[1] && iq2(Ly.ty[0]) && (iq2(Ly.ty[2]) || Ly.ty[2] == k::kIQ1_S || Ly.ty[2] == k::kIQ1_M);
+#endif
+}
+// a window's groups' experts (blob / n / tok / row [S][GM], x [T][C]): h [S][F] and y [S][Cy] (Cy rows of down at
+// off_down; F rows of gate | up at blob, up at eb0) - on device d's pick arrays set (set 0 whole, 1 parts)
+void win_experts(const Layer& Ly, const Config& c, int d, int set, const uint8_t** blob, const int* n, const int* tok,
+                 const int* row, int S, size_t eb0, int F, const float* x, const float* sg, const float* su,
+                 uint16_t* h16, size_t off_down, const uint16_t* hin, int Cy, float* y32, cudaStream_t s, bool gu,
+                 bool down) {
+    if (win_by_picks(Ly) && g_wpk[d].pb[set]) {
+        const uint8_t** pb = g_wpk[d].pb[set];
+        int* pt = g_wpk[d].pt[set];
+        if (gu) {
+            k::group_picks(blob, n, tok, row, k::kGroupMax, S, pb, pt, s);
+            k::experts_gate_up_swiglu(pb, pt, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap, c.up_cap, h16, s);
+        }
+        if (down) {
+            if (!gu) k::group_picks(blob, n, tok, row, k::kGroupMax, S, pb, pt, s);
+            k::experts_down(pb, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s);
+        }
+        return;
+    }
+    if (gu)
+        k::experts_gate_up_swiglu_mem(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap,
+                                      c.up_cap, h16, s);
+    if (down) k::experts_down_mem(blob, n, row, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s);
+}
+
 void block_init(Model& M) {
     if (g_blk.ready) return;
     const Config& c = M.c;
@@ -5062,6 +5107,13 @@ void block_init(Model& M) {
     g_blk.n_recs = (int) recs.size();
     g_blk.recs = dalloc<k::ConvRec>(recs.size());
     CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
+    bool picks = false;   // (win_experts' pick arrays: where a layer's experts take the one-token kernels)
+    for (const Layer& Ly : M.L) picks = picks || win_by_picks(Ly);
+    for (int d = 0; picks && d <= (g_two.on ? g_n_peer : 0); ++d) {
+        CU(cudaSetDevice(d ? g_peer[d - 1].dev : 0));
+        for (int i = 0; i < 2; ++i) g_wpk[d].pb[i] = dalloc<const uint8_t*>(S), g_wpk[d].pt[i] = dalloc<int>(S);
+    }
+    CU(cudaSetDevice(0));
     g_blk.ready = true;
 }
 
@@ -5101,6 +5153,11 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
 // sits: drafting on two GPUs gives plain decoding's answers there.
 static_assert(kTwoWin == kBlockMax, "the two-GPU window's buffers");
 static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc) {
+    if (!tc && win_by_picks(Ly)) {   // (the one-token kernels a pick at a time: the same rows)
+        win_experts(Ly, c, (int) (&G - g_peer) + 1, 0, G.wblob, G.wn, G.wtok, G.wrow, S, Ly.eb[0], c.F, G.wx, G.sg, G.su,
+                    G.h16, Ly.eb[0] + Ly.eb[1], G.h16, c.C, G.y32, G.s, true, true);
+        return;
+    }
     if (tc) {
         k::f16_limbs_rows(G.wx, T, c.C, G.wlimbs, G.s);
         k::experts_block_gu(G.wblob, G.wn, G.wtok, G.wrow, S, T, Ly.eb[0], c.C, c.F, G.wlimbs, G.sg, G.su, c.gate_cap,
@@ -5171,13 +5228,13 @@ void part_win_plan(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, con
     CU(cudaEventRecord(G.ev_cp, G.cs));
 }
 // ... its part of h for every member of its part groups, once the copies are in (ev_h)
-void part_win_gu(const Model& M, int l, PartGpu& G, cudaStream_t s, const int* n, const int* tok, const int* row, int S,
-                 const float* x, const float* sg, const float* su) {
+void part_win_gu(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, const int* n, const int* tok, const int* row,
+                 int S, const float* x, const float* sg, const float* su) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     CU(cudaStreamWaitEvent(s, G.ev_cp, 0));
-    k::experts_gate_up_swiglu_mem(G.pwblob, n, tok, row, S, Ly.ty[0], Ly.ty[1], g_mpart.lay[l].eb0, x, c.C, g_mpart.Fd,
-                                  sg, su, c.gate_cap, c.up_cap, G.hpart, s);
+    win_experts(Ly, c, d, 1, G.pwblob, n, tok, row, S, g_mpart.lay[l].eb0, g_mpart.Fd, x, sg, su, G.hpart, 0, nullptr,
+                0, nullptr, s, true, false);
     CU(cudaEventRecord(G.ev_h, s));
 }
 // ... its second step: every GPU's part of h in, its down rows of the part groups' members
@@ -5191,7 +5248,8 @@ void part_win_down(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, con
         src.p[j] = O.hpart;
     }
     k::part_gather_h_win(src, g_mpart.nf, S, g_mpart.Fd, c.F, G.pwblob, n, row, k::kGroupMax, G.hfull, s);
-    k::experts_down_mem(G.pwblob, n, row, S, Ly.ty[2], g_mpart.lay[l].off_down, G.hfull, g_mpart.Cd, c.F, G.ypart, s);
+    win_experts(Ly, c, d, 1, G.pwblob, n, nullptr, row, S, 0, 0, nullptr, nullptr, nullptr, nullptr,
+                g_mpart.lay[l].off_down, G.hfull, g_mpart.Cd, G.ypart, s, false, true);
 }
 // peer p's share of the window: x and the picks over (peer copies: part_setup's condition), grouped against its token
 // table, its part groups planned and copied, its own experts' groups whole, then its part of h
@@ -5210,7 +5268,7 @@ void two_send_win_part(const Model& M, int l, Work& W, int T, int p) {
     PartGpu& P = g_mpart.peer[p];
     part_win_plan(M, l, p + 1, P, G.s, G.wblob, G.wn, G.wrow, G.wroute, S);
     two_run_win_experts(Ly, c, G, T, S, false);
-    part_win_gu(M, l, P, G.s, G.wn, G.wtok, G.wrow, S, G.wx, G.sg, G.su);
+    part_win_gu(M, l, p + 1, P, G.s, G.wn, G.wtok, G.wrow, S, G.wx, G.sg, G.su);
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(G.s);
 #endif
@@ -5545,10 +5603,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             }
         }
         if (ex && !(exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F))) {
-            k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
-                                          W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
-            k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
-                                g_s);
+            // (the window kernels' rows - by the one-token kernels a pick at a time where those apply: win_experts)
+            win_experts(Ly, c, 0, 0, g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.eb[0], c.F, W.xq, g_blk.sg,
+                        g_blk.su, W.h16, Ly.eb[0] + Ly.eb[1], W.h16, C, W.y32, g_s, true, true);
         } else if (k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F)) {
             uint16_t* limbs = (uint16_t*) W.gu32;
             k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
@@ -5568,7 +5625,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               g_s);
         }
         if (wpart) {   // (GPU 0's part of h, every GPU's down rows, then every other GPU's rows in one take)
-            part_win_gu(M, l, g_mpart.g0, g_s, g_blk.n, g_blk.tok, g_blk.row, S, W.xq, g_blk.sg, g_blk.su);
+            part_win_gu(M, l, 0, g_mpart.g0, g_s, g_blk.n, g_blk.tok, g_blk.row, S, W.xq, g_blk.sg, g_blk.su);
             for (int p = 0; p < g_n_peer; ++p) two_send_win_part2(M, l, T, p);
             part_win_down(M, l, 0, g_mpart.g0, g_s, g_blk.n, g_blk.row, S);
             k::OffPtrs src{}, whole{};

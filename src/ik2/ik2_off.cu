@@ -401,6 +401,17 @@ __global__ void part_gather_h_win_kernel(OffPtrs src, int nf, int Fd, int F, con
         }
     }
 }
+// a window's groups a pick at a time: each member's pick gets its group's block and its token
+__global__ void group_picks_kernel(const uint8_t* const* blob, const int* __restrict__ n, const int* __restrict__ tok,
+                                   const int* __restrict__ row, int GM, int S, const uint8_t** pblob, int* ptok) {
+    for (int g = threadIdx.x; g < S; g += blockDim.x) {
+        const int ng = n[g];
+        for (int m = 0; m < ng; ++m) {
+            const int r = row[g * GM + m];
+            pblob[r] = blob[g], ptok[r] = tok ? tok[g * GM + m] : 0;   // (tok null: down only)
+        }
+    }
+}
 // the window's take (GPU 0's groups): a kHeldElsewhere group's members' rows - in parts (hold mark) from every GPU's
 // part of y [S][Cd], held by peer p (hold 1 + p) from its rows [S][C]
 __global__ void part_take_win_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
@@ -761,6 +772,11 @@ void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const u
                        const int* row, int GM, uint16_t* h, cudaStream_t s) {
     part_gather_h_win_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) S), 256, 0, s>>>(src, nf, Fd, F,
                                                                                                    pblob, n, row, GM, h);
+}
+
+void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int GM, int S,
+                 const uint8_t** pblob, int* ptok, cudaStream_t s) {
+    group_picks_kernel<<<1, 64, 0, s>>>(blob, n, tok, row, GM, S, pblob, ptok);
 }
 
 void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int Cd, int C, const uint8_t* const* blob,
