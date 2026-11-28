@@ -2716,6 +2716,10 @@ bool g_fgraph_abl = false, g_bgraph_abl = false;   // (--ablate: the projection 
 // their rows for two_take_rows to fill in before moe_combine_conv.  Every row is the token path's own, summed in the
 // same order: the answers do not depend on which GPU holds an expert (on two GPUs of one kind, one GPU's answers).
 // A prompt runs on GPU 0 alone (the offload path's streamed experts, index order), so it does not either.
+// --gpus N (three or more): GPUs 1 .. N-1 each a TwoGpu of its own (g_peer, device order), each holding a further share
+// of the experts - the next by the profile's picks, as many as its free memory holds - and running a token's picks of
+// them as GPU 1 does; GPU 0's table marks all of them kHeldElsewhere and takes each GPU's rows by its mark (k::HeldBy,
+// g_hold_d: which GPU holds an expert).  The same rows in the same order: the answers of one GPU and of two.
 struct TwoGpu {
     bool want = false, on = false;
     int dev = 1;
@@ -2750,14 +2754,25 @@ struct TwoGpu {
     int n_exp = 0;
     size_t bytes = 0;
 };
-TwoGpu g_two;
+constexpr int kMaxPeers = 7;   // (--gpus 8 at most: a mark is a byte, the peers' rows one take each)
+TwoGpu g_peer[kMaxPeers];      // the split's GPUs after GPU 0, those holding experts first (g_n_peer of them)
+TwoGpu& g_two = g_peer[0];     // (the split: g_two.want / .on; GPU 1's own fields where there is one other GPU)
+int g_peer_want = 1;           // --gpus N: N - 1 GPUs beside GPU 0
+int g_n_peer = 0;              // the ones that hold experts (two_setup)
+std::vector<uint8_t> g_held;   // [n_layer * E]: 1 + the index in g_peer of the GPU that holds the expert, 0 none
+uint8_t* g_hold_d = nullptr;   // GPU 0: g_held, with two or more peers only (k::HeldBy; null: GPU 1's as ever)
 constexpr int kTwoWin = 8;   // a verify window's tokens at most (kBlockMax)
 
+// (which of peer p's rows a take fills: top - GPU 0's picks of layer l; every kHeldElsewhere row with one peer)
+k::HeldBy held_by(const Config& c, int l, const int* top, int p) {
+    if (!g_hold_d) return {};
+    return k::HeldBy{top, g_hold_d + (size_t) l * c.E, p + 1};
+}
+
 // GPU 1's share of a token's MoE (after GPU 0's router GEMV on g_s): x and the logits over, routed and run there
-void two_send(const Model& M, int l, Work& W, bool exp_tc) {
+void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
-    TwoGpu& T = g_two;
     const int C = c.C;
     std::string err;
     CU(cudaEventRecord(T.ev_x, g_s));
@@ -2790,15 +2805,15 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc) {
     CU(cudaSetDevice(0));
 }
 // GPU 1's rows in place of the picks it ran (on g_s, after GPU 0's own experts): over, then taken
-void two_take(const Model& M, Work& W) {
+void two_take(const Model& M, Work& W, int l, int p) {
     const Config& c = M.c;
-    TwoGpu& T = g_two;
+    TwoGpu& T = g_peer[p];
     std::string err;
     CU(cudaStreamWaitEvent(g_s, T.ev_y, 0));
     if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!T.link.copy(1, T.s, T.y32, 0, g_s, T.y_in, (size_t) c.K * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
-    k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s);
+    k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p));
 }
 
 #if !defined(MAYA_USE_HIP)
@@ -2807,10 +2822,9 @@ void two_take(const Model& M, Work& W) {
 // woken by an event once they are, copies the bytes in, routes and runs its picks as above and writes their rows into
 // the slot; GPU 0 takes the rows only where it has a pick of GPU 1's - a visit without one (most: GPU 1 holds the
 // experts the profile picks rarely) waits for nothing at all.)
-void two_send_mail(const Model& M, int l, Work& W, bool exp_tc) {
+void two_send_mail(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
-    TwoGpu& T = g_two;
     const int C = c.C;
     int* rtop = T.route_d;
     float* rw = (float*) (T.route_d + c.K);
@@ -2847,24 +2861,27 @@ void two_send_mail(const Model& M, int l, Work& W, bool exp_tc) {
 #endif
     CU(cudaSetDevice(0));
 }
-void two_take_mail(const Model& M, Work& W) {
+void two_take_mail(const Model& M, Work& W, int l, int p) {
     const Config& c = M.c;
-    TwoGpu& T = g_two;
+    TwoGpu& T = g_peer[p];
     unsigned char* d0 = T.mail_d0 + (T.n % k::kMailSlots) * T.ml.slot;
     k::two_take_rows_mail(W.blob, (const float*) (d0 + T.ml.rows), (const unsigned*) (d0 + T.ml.rows_word), T.n, c.K, c.C, W.y32,
-                          (unsigned*) (T.mail_d0 + T.ml.err), g_s);
+                          (unsigned*) (T.mail_d0 + T.ml.err), g_s, held_by(c, l, W.route_d, p));
 }
 #endif
 // (IK2_PEER_DIRECT_SIGNAL=1: a hand-off's wait that ran out of time is seen once the token's work is done - never an answer from
 // rows that are not there)
 void two_mail_check() {
 #if !defined(MAYA_USE_HIP)
-    if (!g_two.mail) return;
-    const unsigned n = *reinterpret_cast<volatile unsigned*>(g_two.mail_h + g_two.ml.err);
-    if (n)
-        die("two GPUs, the hand-off through host memory (IK2_PEER_DIRECT_SIGNAL=1): visit " + std::to_string(n) +
-            " waited more than " + std::to_string(k::kMailWaitNs / 1000000) + " ms for the other GPU - its work stopped or"
-            " failed; the answers would not be its rows");
+    for (int p = 0; p < g_n_peer; ++p) {
+        const TwoGpu& T = g_peer[p];
+        if (!T.mail) continue;
+        const unsigned n = *reinterpret_cast<volatile unsigned*>(T.mail_h + T.ml.err);
+        if (n)
+            die("two GPUs, the hand-off through host memory (IK2_PEER_DIRECT_SIGNAL=1): visit " + std::to_string(n) +
+                " waited more than " + std::to_string(k::kMailWaitNs / 1000000) + " ms for GPU " + std::to_string(T.dev) +
+                " - its work stopped or failed; the answers would not be its rows");
+    }
 #endif
 }
 // ---- IK2_PF_GPU1=1 (two GPUs): the experts a prompt chunk needs that GPU 0's tier lacks run on GPU 1, which holds
@@ -3298,13 +3315,14 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
-        if (g_two.on) {   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
+        if (g_two.on)   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
+            for (int p = 0; p < g_n_peer; ++p) {   // (more: each further GPU's picks there too)
 #if !defined(MAYA_USE_HIP)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
-            if (g_two.mail) two_send_mail(M, l, W, exp_tc);
-            else
+                if (g_peer[p].mail) two_send_mail(M, l, W, exp_tc, g_peer[p]);
+                else
 #endif
-            two_send(M, l, W, exp_tc);
-        }
+                two_send(M, l, W, exp_tc, g_peer[p]);
+            }
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
                        Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        exp_tc ? (uint16_t*) W.gu32 : nullptr);
@@ -3335,13 +3353,14 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
         }
-        if (g_two.on) {
+        if (g_two.on)
+            for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_USE_HIP)
-            if (g_two.mail) two_take_mail(M, W);
-            else
+                if (g_peer[p].mail) two_take_mail(M, W, l, p);
+                else
 #endif
-            two_take(M, W);
-        }
+                two_take(M, W, l, p);
+            }
         combine_write(W, Ly, c.K, C, abl::cur());
     }
     if (out_mode == OutMode::kNone) return;
@@ -3413,7 +3432,7 @@ void off_tables(Model& M) {
         for (int e = 0; e < c.E; ++e) {
             const int s = EC.loc[(size_t) l * c.E + e];
             tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.data + (size_t) s * P.slot_bytes
-                                        : g_two.on && g_two.own[(size_t) l * c.E + e] ? (const uint8_t*) k::kHeldElsewhere
+                                        : g_two.on && g_held[(size_t) l * c.E + e] ? (const uint8_t*) k::kHeldElsewhere
                                                                                       : nullptr;
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
                 tab[(size_t) l * c.E + e] = g_lend.ptr[(size_t) l * c.E + e];
@@ -3430,25 +3449,15 @@ void off_tables(Model& M) {
 // (the profile's picks; value) of the experts GPU 0's tier does not hold, as many as its memory holds; then its
 // tables, scales, router bias and token buffers, the link between the two GPUs (mm3_link.cuh) and GPU 0's tables
 // with GPU 1's experts marked.  False: GPU 1 holds none (GPU 0 alone then).
+// (--gpus N: GPUs 1 .. N-1 in turn, each taking the next of the same order as its memory holds - GPU 1's share is the
+// two-GPU split's; a GPU that holds none is left out; g_hold_d says which GPU holds which expert)
+bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
+                   int cls0, bool whole_gib, double& v_got);
 bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     const Config& c = M.c;
-    TwoGpu& T = g_two;
-    const int C = c.C, K = c.K, E = c.E, nE = c.n_layer * c.E;
-    int cls0 = 0, cls1 = 0;
+    const int E = c.E, nE = c.n_layer * c.E;
     CU(cudaSetDevice(0));
-    cls0 = k::arch_class();
-    CU(cudaSetDevice(T.dev));
-    cls1 = k::arch_class();
-    cudaDeviceProp p1{};
-    CU(cudaGetDeviceProperties(&p1, T.dev));
-    // its room: what is free less a quarter of a GiB (IK2_ROOM1_MB) and its token buffers; GPUs of two kinds compute
-    // a row each their own way, so the split must not move between starts there: whole GiB
-    size_t fr = 0, tot = 0;
-    CU(mem_info(&fr, &tot));
-    const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 256.0) * 1048576.0 +
-                        ((size_t) 8 << 20);
-    size_t room = fr > keep ? fr - keep : 0;
-    if (cls0 != cls1) room &= ~(((size_t) 1 << 30) - 1);
+    const int cls0 = k::arch_class();
     std::vector<char> tier(nE, 0);
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& P = EC.pools[EC.layer_pool[l]];
@@ -3467,24 +3476,98 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
             return val(a) / (double) M.L[a / E].slot_bytes > val(b) / (double) M.L[b / E].slot_bytes;
         });
+    if (cand.empty()) {
+        std::printf("two GPUs: GPU 0's tier holds every expert - GPU 0 alone\n");
+        return false;
+    }
+    g_held.assign(nE, 0);
+    g_n_peer = 0;
+    double v_all = 0, v_got = 0;
+    for (int i = 0; i < nE; ++i) v_all += val(i);
+    // (3+ GPUs with one of another kind than GPU 0: every card's room in whole GiB - a room that drifts by a few MB
+    //  between starts moves where the next card's share starts, and so which experts the other kind computes)
+    bool mixed = false;
+    for (int d = 1; g_peer_want > 1 && d <= g_peer_want; ++d) {
+        CU(cudaSetDevice(d));
+        mixed = mixed || k::arch_class() != cls0;
+    }
+    CU(cudaSetDevice(0));
+    for (int d = 1; d <= g_peer_want; ++d) {
+        if (g_n_peer == kMaxPeers) break;
+        TwoGpu& T = g_peer[g_n_peer];
+        T.dev = d;
+        if (two_setup_one(M, EC, cand, value, g_n_peer, cls0, mixed, v_got)) ++g_n_peer;
+        else if (d == 1)
+            break;   // (GPU 1 is the one IK2_PF_GPU1 / IK2_DRAFT_GPU and their link use: the cards after it left out too)
+    }
+    CU(cudaSetDevice(0));
+    if (g_n_peer == 0) {
+        if (g_peer_want > 1)
+            std::printf("the split: GPU 1 holds no experts - GPU 0 alone (the config's gpu list picks the cards)\n");
+        return false;
+    }
+    if (g_n_peer > 1) {   // (which GPU holds which expert, for the takes: k::HeldBy)
+        g_hold_d = dalloc<uint8_t>((size_t) nE);
+        CU(cudaMemcpy(g_hold_d, g_held.data(), (size_t) nE, cudaMemcpyHostToDevice));
+    }
+    for (int p = 0; p < g_n_peer; ++p) g_peer[p].on = true;
+    g_offs.tick = ~0ull;   // (GPU 0's tables again: the other GPUs' experts marked)
+    off_tables(M);
+    if (g_n_peer > 1) {
+        size_t b = 0;
+        int n = 0;
+        for (int p = 0; p < g_n_peer; ++p) b += g_peer[p].bytes, n += g_peer[p].n_exp;
+        std::printf("the split: %d GPUs - GPU 0 and %d beside it hold %d experts (%.1f GiB, %.0f%% of the profile's picks); "
+                    "a token's experts on all of them, every prompt on GPU 0\n", 1 + g_n_peer, g_n_peer, n,
+                    b / 1073741824.0, 100.0 * v_got / v_all);
+        std::fflush(stdout);
+    }
+    return true;
+}
+bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
+                   int cls0, bool whole_gib, double& v_got) {
+    const Config& c = M.c;
+    TwoGpu& T = g_peer[p];
+    const int C = c.C, K = c.K, E = c.E, nE = c.n_layer * c.E;
+    auto val = [&](int i) { return value.empty() ? 1.0 : value[(size_t) i] + 1.0; };
+    CU(cudaSetDevice(T.dev));
+    const int cls1 = k::arch_class();
+    cudaDeviceProp p1{};
+    CU(cudaGetDeviceProperties(&p1, T.dev));
+    // its room: what is free less a quarter of a GiB (IK2_ROOM1_MB) and its token buffers; GPUs of two kinds compute
+    // a row each their own way, so the split must not move between starts there: whole GiB
+    size_t fr = 0, tot = 0;
+    CU(mem_info(&fr, &tot));
+    const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 256.0) * 1048576.0 +
+                        ((size_t) 8 << 20);
+    size_t room = fr > keep ? fr - keep : 0;
+    if (cls0 != cls1 || whole_gib) room &= ~(((size_t) 1 << 30) - 1);
     T.own.assign(nE, 0);
+    T.n_exp = 0;
     std::vector<int> per(c.n_layer, 0);
     size_t used = 0;
     double v_own = 0, v_all = 0;
     for (int i = 0; i < nE; ++i) v_all += val(i);
     for (int i : cand) {
+        if (g_held[i]) continue;   // (an earlier GPU's)
         const size_t sb = M.L[i / E].slot_bytes;
         if (used + sb > room) continue;   // (a smaller slot may still fit)
         used += sb, T.own[i] = 1, ++per[i / E], v_own += val(i), ++T.n_exp;
     }
     T.bytes = used;
     if (T.n_exp == 0) {
-        if (cand.empty()) std::printf("two GPUs: GPU 0's tier holds every expert - GPU 0 alone\n");
-        else std::printf("two GPUs: GPU 1 (%s) has no room for experts (%.1f GiB free) - GPU 0 alone\n", p1.name,
-                         fr / 1073741824.0);
+        if (p == 0 && g_peer_want == 1)
+            std::printf("two GPUs: GPU 1 (%s) has no room for experts (%.1f GiB free) - GPU 0 alone\n", p1.name,
+                        fr / 1073741824.0);
+        else
+            std::printf("the split: GPU %d (%s) has no room for experts (%.1f GiB free) - left out\n", T.dev, p1.name,
+                        fr / 1073741824.0);
         CU(cudaSetDevice(0));
         return false;
     }
+    for (int i = 0; i < nE; ++i)
+        if (T.own[i]) g_held[i] = (uint8_t) (p + 1);
+    v_got += v_own;
     CU(cudaStreamCreate(&T.s));
     CU(cudaEventCreateWithFlags(&T.ev_y, cudaEventDisableTiming));
     const double t0 = now();
@@ -3550,13 +3633,11 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
         CU(cudaSetDevice(0));   // (the caller left GPU 0 current: back there)
     }
 #endif
-    T.on = true;
-    g_offs.tick = ~0ull;   // (GPU 0's tables again: GPU 1's experts marked)
-    off_tables(M);
-    std::printf("two GPUs: GPU 1 (%s) holds %d experts (%.1f GiB, %.0f%% of the profile's picks), copied in %.1f s; "
-                "%s; GPUs of %s\nINFO hand-offs between GPUs: %s\n", p1.name, T.n_exp, used / 1073741824.0,
-                100.0 * v_own / v_all, now() - t0,
-                "a token's experts on both GPUs, every prompt on GPU 0",
+    std::printf("%s: GPU %d (%s) holds %d experts (%.1f GiB, %.0f%% of the profile's picks), copied in %.1f s; "
+                "%s; GPUs of %s\nINFO hand-offs between GPUs: %s\n", g_peer_want == 1 ? "two GPUs" : "the split", T.dev,
+                p1.name, T.n_exp, used / 1073741824.0, 100.0 * v_own / v_all, now() - t0,
+                g_peer_want == 1 ? "a token's experts on both GPUs, every prompt on GPU 0"
+                                 : "a token's experts on every GPU, every prompt on GPU 0",
                 cls0 == cls1 ? "one kind (one GPU's answers)" : "two kinds (each GPU's own kernels; the split kept "
                                                                 "in whole GiB, so it repeats from start to start)",
                 (T.mail ? "through host memory both map (IK2_PEER_DIRECT_SIGNAL=1: a ring of " + std::to_string(k::kMailSlots) +
@@ -4112,10 +4193,9 @@ static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int
         k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
     }
 }
-void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
+void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
-    TwoGpu& G = g_two;
     const int C = c.C, S = T * c.K;
     std::string err;
     CU(cudaEventRecord(G.ev_x, g_s));
@@ -4137,22 +4217,21 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc) {
 #endif
     CU(cudaSetDevice(0));
 }
-void two_take_win(const Model& M, Work& W, int T) {
+void two_take_win(const Model& M, Work& W, int T, int l, int p) {
     const Config& c = M.c;
-    TwoGpu& G = g_two;
+    TwoGpu& G = g_peer[p];
     const int S = T * c.K;
     std::string err;
     CU(cudaStreamWaitEvent(g_s, G.ev_y, 0));
     if (G.link.all_peer) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!G.link.copy(1, G.s, G.y32, 0, g_s, G.y_in, (size_t) S * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
-    k::two_take_rows_g(g_blk.blob, g_blk.n, g_blk.row, G.y_in, S, c.C, W.y32, g_s);
+    k::two_take_rows_g(g_blk.blob, g_blk.n, g_blk.row, G.y_in, S, c.C, W.y32, g_s, held_by(c, l, W.route_d, p));
 }
 #if !defined(MAYA_USE_HIP)
-void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc) {
+void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
-    TwoGpu& G = g_two;
     const int C = c.C, S = T * c.K;
     const unsigned long long v = ++G.visits;
     const unsigned n = G.n = (unsigned) v;
@@ -4178,14 +4257,14 @@ void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc) {
 #endif
     CU(cudaSetDevice(0));
 }
-void two_take_win_mail(const Model& M, Work& W, int T) {
+void two_take_win_mail(const Model& M, Work& W, int T, int l, int p) {
     const Config& c = M.c;
-    TwoGpu& G = g_two;
+    TwoGpu& G = g_peer[p];
     const int S = T * c.K;
     unsigned char* d0 = G.mail_d0 + (G.n % k::kMailSlots) * G.ml.slot;
     k::two_take_rows_mail_g(g_blk.blob, g_blk.n, g_blk.row, (const float*) (d0 + G.ml.rows),
                             (const unsigned*) (d0 + G.ml.rows_word), G.n, S, c.C, W.y32,
-                            (unsigned*) (G.mail_d0 + G.ml.err), g_s);
+                            (unsigned*) (G.mail_d0 + G.ml.err), g_s, held_by(c, l, W.route_d, p));
 }
 #endif
 
@@ -4451,11 +4530,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (two GPUs: GPU 1's groups there with the same kernels, beside GPU 0's - the exact window only: spec_path)
         if (g_two.on) {
             const bool use_tc = exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+            for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_USE_HIP)
-            if (g_two.mail) two_send_win_mail(M, l, W, T, use_tc);
-            else
+                if (g_peer[p].mail) two_send_win_mail(M, l, W, T, use_tc, g_peer[p]);
+                else
 #endif
-            two_send_win(M, l, W, T, use_tc);
+                two_send_win(M, l, W, T, use_tc, g_peer[p]);
+            }
         }
         if (ex && !(exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F))) {
             k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
@@ -4480,13 +4561,14 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
                               g_s);
         }
-        if (g_two.on) {
+        if (g_two.on)
+            for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_USE_HIP)
-            if (g_two.mail) two_take_win_mail(M, W, T);
-            else
+                if (g_peer[p].mail) two_take_win_mail(M, W, T, l, p);
+                else
 #endif
-            two_take_win(M, W, T);
-        }
+                two_take_win(M, W, T, l, p);
+            }
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
@@ -6470,10 +6552,11 @@ std::string draft_key(const std::string& model, const std::string& draft_path, i
                   p.name, p.totalGlobalMem / 1e9, p.major, p.minor, drv, base.c_str(), fsize(model),
                   draft_path.empty() ? -1LL : fsize(draft_path), ctx, g_kv_fp8 ? "fp8" : "f16");
     std::string key = buf;
-    if (g_two.want) {   // (two GPUs, the split: its own measurement - GPU 1 by name and size)
+    // (two GPUs, the split: its own measurement - GPU 1 by name and size; more: each of them)
+    for (int d = 1; g_two.want && d <= g_peer_want; ++d) {
         cudaDeviceProp p1{};
-        CU(cudaGetDeviceProperties(&p1, g_two.dev));
-        std::snprintf(buf, sizeof buf, "|gpu1 %s %.0f GB sm_%d%d", p1.name, p1.totalGlobalMem / 1e9, p1.major, p1.minor);
+        CU(cudaGetDeviceProperties(&p1, d));
+        std::snprintf(buf, sizeof buf, "|gpu%d %s %.0f GB sm_%d%d", d, p1.name, p1.totalGlobalMem / 1e9, p1.major, p1.minor);
         key += buf;
     }
     return key;
@@ -6734,17 +6817,23 @@ void check_hardware(int n_gpu, bool serve) {
     if (e != cudaSuccess || nd < 1)
         refuse(std::string("no ") + vendor + " GPU visible (" + (e != cudaSuccess ? cudaGetErrorString(e) : "0 devices") +
             "): Inkling 2 needs one " + vendor + " GPU");
-    if (n_gpu < 1 || n_gpu > 2)
-        refuse("--gpus " + std::to_string(n_gpu) + ": Inkling 2 runs on one or two GPUs (three or more GPUs are not supported)");
+    // (--gpus N, N up to 1 + kMaxPeers: GPU 0 and N - 1 GPUs with further shares of the experts, the split)
+    if (n_gpu < 1 || n_gpu > 1 + kMaxPeers)
+        refuse("--gpus " + std::to_string(n_gpu) + ": Inkling 2 runs on 1 .. " + std::to_string(1 + kMaxPeers) + " GPUs");
     const bool old_two = (getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) || (getenv("IK2_TP") && std::atoi(getenv("IK2_TP")));
     if (n_gpu == 2 && old_two && !force)
         refuse("--gpus 2 with IK2_EP=1 / IK2_TP=1: the older two-GPU modes are not supported (without them: "
                "the two-GPU split)" + run_anyway);
+    if (n_gpu > 2 && old_two)
+        refuse("--gpus " + std::to_string(n_gpu) + " with IK2_EP=1 / IK2_TP=1: the older modes are two GPUs only "
+               "(without them: the split over all " + std::to_string(n_gpu) + ")");
 #ifdef MAYA_USE_HIP   // (the split runs GPU 0 on the offload path, not checked on AMD yet)
-    if (n_gpu == 2 && !force) refuse("--gpus 2: two AMD GPUs are not supported yet" + run_anyway);
+    if (n_gpu >= 2 && !force)
+        refuse("--gpus " + std::to_string(n_gpu) + ": " + (n_gpu == 2 ? "two" : "several") +
+               " AMD GPUs are not supported yet" + run_anyway);
 #endif
-    if (n_gpu == 2 && nd < 2)
-        refuse("--gpus 2: " + std::to_string(nd) + " GPU visible");
+    if (n_gpu >= 2 && nd < n_gpu)
+        refuse("--gpus " + std::to_string(n_gpu) + ": " + std::to_string(nd) + " GPU" + (nd == 1 ? "" : "s") + " visible");
     for (int d = 0; d < std::min(n_gpu, nd); ++d) {
         cudaDeviceProp p{};
         CU(cudaGetDeviceProperties(&p, d));
@@ -6921,9 +7010,11 @@ int main(int argc, char** argv) {
     check_hardware(n_gpu, serve);
     // --gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load;
     // IK2_EP=1 / IK2_TP=1: the older two-GPU modes on the cache path instead (IK2_UNSUPPORTED)
-    if (n_gpu == 2 && !(getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) &&
-        !(getenv("IK2_TP") && std::atoi(getenv("IK2_TP")))) {
+    // (--gpus N, three or more: the split over all of them - GPUs 1 .. N-1 each a further share of the experts)
+    if (n_gpu > 2 || (n_gpu == 2 && !(getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) &&
+                      !(getenv("IK2_TP") && std::atoi(getenv("IK2_TP"))))) {
         g_two.want = true;
+        g_peer_want = n_gpu - 1;
         n_gpu = 1;
     }
 #ifdef MAYA_USE_HIP
@@ -6986,9 +7077,10 @@ int main(int argc, char** argv) {
     }
     // IK2_VRAM_GB=N (tests): the first GPU as a card of N GiB - the rest of its memory taken now and kept, so every
     // figure the engine reads (cudaMemGetInfo) is a smaller card's
-    // (two GPUs: each of them; IK2_VRAM_GB1: GPU 1's own)
-    for (int d = 0; d < (g_two.want ? 2 : 1); ++d) {
-        const char* vg = getenv(d == 1 && getenv("IK2_VRAM_GB1") ? "IK2_VRAM_GB1" : "IK2_VRAM_GB");
+    // (two GPUs: each of them; IK2_VRAM_GB1: GPU 1's own - IK2_VRAM_GB2 GPU 2's, and so on, on more)
+    for (int d = 0; d < (g_two.want ? 1 + g_peer_want : 1); ++d) {
+        const std::string own_vg = "IK2_VRAM_GB" + std::to_string(d);
+        const char* vg = getenv(d >= 1 && getenv(own_vg.c_str()) ? own_vg.c_str() : "IK2_VRAM_GB");
         if (!vg || !*vg) continue;
         CU(cudaSetDevice(d));
         size_t fr = 0, tot = 0;
@@ -7403,8 +7495,9 @@ int main(int argc, char** argv) {
         if (g_two.want) {
             const char* tw = getenv("IK2_TWO");
             if (fits && !(tw && std::atoi(tw)) && off_set != 1) {
-                std::printf("two GPUs: GPU 0 holds every expert - they all stay there and GPU 1 is not used (the "
-                            "resident path; IK2_TWO=1: the two-GPU split anyway)\n");
+                std::printf("%s: GPU 0 holds every expert - they all stay there and %s not used (the "
+                            "resident path; IK2_TWO=1: the split anyway)\n", g_peer_want == 1 ? "two GPUs" : "the split",
+                            g_peer_want == 1 ? "GPU 1 is" : "the other GPUs are");
                 g_two.want = false;
             } else {
                 off_set = 1;
@@ -7477,11 +7570,12 @@ int main(int argc, char** argv) {
             const int head_rows = head ? (int) (head->elements() / c.C) : 201024;
             // (the fold reads an FP16 head or a planar Q8_0 one: on the layout that keeps the dense weights as their blocks,
             //  a head of another type - UD-IQ3_XXS's is Q5_K, a 150 GB Inkling-2-Small's Q6_K - gets an FP16 copy for
-            //  the drafter where every expert stays in VRAM and it has the room (head_f16_b, counted below); the
-            //  model's own logits still come from the blocks, so its answers are the same with the drafter and without)
+            //  the drafter where every expert stays in VRAM, or on the offload path out of the experts' tier, where it
+            //  has the room (head_f16_b, counted below); the model's own logits still come from the blocks, so its
+            //  answers are the same with the drafter and without.  Inkling 2 Mini's heads are Q8_0: no copy)
             const bool head_q8 = head && (int) head->type == k::kQ8_0 && c.C % 128 == 0;
             const size_t head_f16_b = model_drafter && g_dense_q8 && !head_q8 ? (size_t) head_rows * c.C * 2 : 0;
-            if (head_f16_b && !(head && g_fast_want && k::block_values((int) head->type))) {
+            if (head_f16_b && !(head && (g_fast_want || off_layout) && k::block_values((int) head->type))) {
                 std::printf("NOTE maya-ik2: the drafter left out: the output head is %s, and the fold reads an FP16 or a "
                             "planar Q8_0 one\n",
                             head ? head->type_name() : "missing");
@@ -7504,7 +7598,7 @@ int main(int argc, char** argv) {
                 bool ok = false;
                 for (const auto& t : tries) {
                     ik2::draft::plan_context_rows(t.first == ctx ? 0 : t.first);
-                    need = draft_room(draft_path, ctx, chunk, c, head_rows, t.second);
+                    need = draft_room(draft_path, ctx, chunk, c, head_rows, t.second) + head_f16_b;
                     why.clear();
                     if ((ok = room_ok(need, why))) {
                         g_draft_kv8 = t.second ? 1 : 0;
@@ -8109,6 +8203,9 @@ int main(int argc, char** argv) {
             CU(cudaStreamSynchronize(g_s));
             std::printf("drafter: an FP16 copy of the %.2f GiB output head for it (the model's own logits: from its "
                         "blocks, as without the drafter)\n", (size_t) c.n_rows * c.C * 2 / 1073741824.0);
+            // (a Q6_K head's verify windows: the column products' scratch now, before the tier takes the room - at its
+            //  first window, inside a captured graph on the offload path, it could not be allocated)
+            if (M.out_w.type == k::kQ6_K) k::q6k_cols_reserve();
         }
         if (!draft_head && !M.out_w.q8) die("--draft: the output head is neither FP16 nor planar Q8_0");
         g_final_tap = c.n_pass == 1 ? 7 : 3;
@@ -8331,7 +8428,7 @@ int main(int argc, char** argv) {
         const char* dg_env = getenv("IK2_DRAFT_GPU");
         const int dg = dg_env && *dg_env ? std::atoi(dg_env) : -1;
         if (dg > 0 && g_drem.dev < 0) {
-            if (!g_two.want || dg != g_two.dev || draft_head || !M.out_w.q8 || dual())
+            if (!g_two.want || dg != g_two.dev || draft_head || !M.out_w.q8 || dual())   // (GPU 1: pf1_peer's link)
                 std::printf("NOTE maya-ik2: IK2_DRAFT_GPU=%d is for the two-GPU split with the head as Q8: the drafter stays on GPU 0 "
                             "(gpus %d, split %d on GPU %d, head f16 %d, head q8 %d, ep/tp %d)\n", dg, n_gpu, (int) g_two.want, g_two.dev,
                             draft_head != nullptr, M.out_w.q8 != nullptr, (int) dual());
@@ -8769,8 +8866,11 @@ int main(int argc, char** argv) {
         g_off_measure = g_off_measure && g_lane;   // (mode A is this PC's plain decoding anyway: measured as everywhere)
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
-        if (g_two.want && two_setup(M, EC, off_value))
-            g_graph = g_graph && !g_two.mail && g_two.link.all_peer && getenv("IK2_TWO_GRAPH") && std::atoi(getenv("IK2_TWO_GRAPH"));
+        if (g_two.want && two_setup(M, EC, off_value)) {
+            bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
+            for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
+            g_graph = g_graph && peer_all && getenv("IK2_TWO_GRAPH") && std::atoi(getenv("IK2_TWO_GRAPH"));
+        }
         int n_tier = 0;
         for (int i = 0; i < c.n_layer * c.E; ++i) n_tier += EC.loc[i] >= 0;
         size_t st_b = 0;
@@ -9254,26 +9354,27 @@ int main(int argc, char** argv) {
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
                         "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s starts=1 think=1\n",
                         g_kv_fp8 ? "fp8" : "f16", ctx,
-                        g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
+                        g_two.on ? 1 + g_n_peer : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
                         g_fast ? "resident" : g_off ? "offload" : "cache");
             // what fills each GPU (the Monitor's map): the dense weights, the experts' pool, the K / V cache
-            // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes)
-            for (int d = 0; d < (g_two.on ? 2 : n_gpu); ++d) {
-                const int pd = g_two.on && d == 1 ? g_two.dev : d;
-                if (!(g_two.on && d == 1)) use_dev(d);
+            // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes; more: each one's)
+            for (int d = 0; d < (g_two.on ? 1 + g_n_peer : n_gpu); ++d) {
+                const bool peer = g_two.on && d >= 1;
+                const int pd = peer ? g_peer[d - 1].dev : d;
+                if (!peer) use_dev(d);
                 else CU(cudaSetDevice(pd));
                 size_t fr = 0, tot = 0;
                 CU(mem_info(&fr, &tot));
                 char pci[32] = "-";
                 cudaDeviceGetPCIBusId(pci, sizeof pci, pd);
                 size_t kv_d = d == 0 ? slot_extra : 0;
-                if (!(g_two.on && d == 1))
+                if (!peer)
                     for (const auto& Vi : M.V)
                         if (M.L[Vi.l].dev == d) kv_d += (size_t) Vi.kv_cap * KD * kv_elem_b * 2;
-                std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu pool=%zu\n", d, pci, tot, fr,
+                std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu pool=%zu\n", pd, pci, tot, fr,
                             n_gpu == 1 && d == 0 ? g_dense_bytes : (size_t) 0, kv_d,
-                            g_two.on && d == 1 ? g_two.bytes : g_dev[d].EC.total_bytes());
+                            peer ? g_peer[d - 1].bytes : g_dev[d].EC.total_bytes());
             }
             use_dev(0);
             if (abl::loaded)   // (--ablate: GEN ablate=0|1 turns its projection off / on for a request)

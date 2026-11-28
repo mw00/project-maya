@@ -184,12 +184,23 @@ void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, in
 /// does not hold; the token path's expert kernels leave such a pick's row alone.  two_take_rows: the rows of GPU 0's
 /// picks marked kHeldElsewhere (blob [S]) taken from GPU 1's rows (other [S][C], copied over) into y [S][C].
 constexpr uintptr_t kHeldElsewhere = 1;
-void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s);
+/// Three GPUs or more (GPUs 1 .. N-1 each hold a share of the experts): which of them a pick's row comes from.  hold
+/// [E] (the layer's, on GPU 0): 1 + the index of the GPU among them that holds the expert, 0 none; top: the picks'
+/// experts (route_token's top [K], a window's ids [S]).  A take with mark m fills only the rows of the picks hold says
+/// m for - one take per GPU, each its own rows.  hold null (two GPUs): every pick marked kHeldElsewhere.
+struct HeldBy {
+    const int* top = nullptr;
+    const uint8_t* hold = nullptr;
+    int mark = 0;
+};
+void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s,
+                   HeldBy h = {});
 /// ... for a verify window: group_route's groups (blob / n / row [G]) - the members' rows of the groups marked
 /// kHeldElsewhere from other [S][C] into y [S][C].  The window's expert kernels (experts_block_gu / _down,
-/// experts_*_mem) leave such a group, and one with a null block, alone.
+/// experts_*_mem) leave such a group, and one with a null block, alone.  (h.top: the window's ids [S], a group's
+/// expert that of its first member's row)
 void two_take_rows_g(const uint8_t* const* blob, const int* n, const int* row, const float* other, int G, int C,
-                     float* y, cudaStream_t s);
+                     float* y, cudaStream_t s, HeldBy h = {});
 
 /// Two GPUs, a visit's hand-off through host memory both map (maya-ik2, IK2_PEER_DIRECT_SIGNAL=1; CUDA, NVIDIA sm_70 and newer):
 /// a ring of kMailSlots slots, each holding a visit's x [C] and router logits [E], its rows [K][C], and two words that
@@ -227,11 +238,12 @@ void mail_publish_g(const uint8_t* const* blob, const int* n_g, const int* row_g
 /// block with no such pick leaves at once - most visits have none (GPU 1 holds the experts the profile picks rarely);
 /// one with waits for the rows word to read n.
 void two_take_rows_mail(const uint8_t* const* blob, const float* rows, const unsigned* rows_word, unsigned n, int S, int C,
-                        float* y, unsigned* err, cudaStream_t s);
-/// Grouped form of two_take_rows_mail for a verify window.
+                        float* y, unsigned* err, cudaStream_t s, HeldBy h = {});
+/// Grouped form of two_take_rows_mail for a verify window.  (Three GPUs or more: a ring for each of GPUs 1 .. N-1,
+/// one take each with its mark - HeldBy above; a pick another GPU holds is neither taken nor waited for.)
 void two_take_rows_mail_g(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* rows,
                           const unsigned* rows_word, unsigned visit_n, int G, int C, float* y, unsigned* err,
-                          cudaStream_t s);
+                          cudaStream_t s, HeldBy h = {});
 
 /// y = a + b, n values (y may alias either).
 void add(const float* a, const float* b, size_t n, float* y, cudaStream_t s);
@@ -588,6 +600,9 @@ int block_values(int type);
 size_t block_bytes(int type);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
+/// The Q6_K column products' input scratch (16 x 8 x 8192 floats) on the current GPU, allocated now (else at their
+/// first use): before an expert tier takes the GPU's memory or a CUDA graph is captured.
+void q6k_cols_reserve();
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
