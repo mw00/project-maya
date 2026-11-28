@@ -329,99 +329,203 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         CK(cudaMemcpyAsync(p, gf.tensor_data(t), bytes, cudaMemcpyHostToDevice, g.s));
         return (const uint8_t*) p;
     };
-    auto dev_float = [&](const maya::TensorInfo& t) -> const float* {
+    auto dev_float_slice = [&](const maya::TensorInfo& t, size_t off_elems, size_t cnt_elems) -> const float* {
         if (t.type != 0) throw std::runtime_error("GGUF: " + t.name + ": F32 expected");
-        return (const float*) dev_copy(t);
+        const size_t bytes = cnt_elems * sizeof(float);
+        void* p = dev_alloc(g, bytes);
+        CK(cudaMemcpyAsync(p, (const float*) gf.tensor_data(t) + off_elems, bytes, cudaMemcpyHostToDevice, g.s));
+        return (const float*) p;
+    };
+    auto dev_float = [&](const maya::TensorInfo& t) -> const float* {
+        return dev_float_slice(t, 0, t.elements());
     };
     // an F32 / F16 / BF16 matrix: Q8_0 rows from the load on (ling_dense.hpp), the type the kernels read
-    auto dev_q8 = [&](const maya::TensorInfo& t, int k) -> const uint8_t* {
-        note_dense_converted(t);
-        const std::vector<uint8_t> q = ling::dense::to_q8_0((int) t.type, gf.tensor_data(t), t.elements(), (uint64_t) k, t.name);
+    auto dev_q8_buf = [&](int src_type, const void* src_ptr, size_t elems, int k, const std::string& name) -> const uint8_t* {
+        const std::vector<uint8_t> q =
+            ling::dense::to_q8_0(src_type, (const uint8_t*) src_ptr, elems, (uint64_t) k, name);
         void* p = dev_alloc(g, q.size());
         CK(cudaMemcpyAsync(p, q.data(), q.size(), cudaMemcpyHostToDevice, g.s));
         CK(cudaStreamSynchronize(g.s));   // (q ends here)
         return (const uint8_t*) p;
     };
-    auto dev_mat = [&](const maya::TensorInfo& t, int k, int n) -> Mat {
-        expect_shape(t, {k, n});
+    auto dev_mat_slice = [&](const maya::TensorInfo& t, int k_full, int n_full, int k0, int k_cnt, int n0, int n_cnt) -> Mat {
+        if (k0 == 0 && k_cnt == k_full && n0 == 0 && n_cnt == n_full) {
+            Mat m;
+            if (ling::dense::is_float_type((int) t.type)) {
+                note_dense_converted(t);
+                m.p = dev_q8_buf((int) t.type, gf.tensor_data(t), t.elements(), k_full, t.name);
+                m.type = ling::dense::kQ8_0;
+            } else {
+                if (!iq::mv_supported((int) t.type))
+                    throw std::runtime_error("GGUF: " + t.name + ": type " + std::string(t.type_name()) + " not supported");
+                m.p = dev_copy(t);
+                m.type = (int) t.type;
+            }
+            m.k = k_full;
+            m.n = n_full;
+            m.ld = iq::row_bytes(m.type, k_full);
+            return m;
+        }
+        if (k0 == 0 && k_cnt == k_full) {
+            // Contiguous row slice [n0 .. n0 + n_cnt)
+            Mat m;
+            if (ling::dense::is_float_type((int) t.type)) {
+                note_dense_converted(t);
+                const size_t eb = (t.type == 0) ? 4u : 2u;
+                const uint8_t* src = (const uint8_t*) gf.tensor_data(t) + (size_t) n0 * (size_t) k_full * eb;
+                m.p = dev_q8_buf((int) t.type, src, (size_t) n_cnt * (size_t) k_full, k_full, t.name);
+                m.type = ling::dense::kQ8_0;
+            } else {
+                if (!iq::mv_supported((int) t.type))
+                    throw std::runtime_error("GGUF: " + t.name + ": type " + std::string(t.type_name()) + " not supported");
+                const size_t rb = iq::row_bytes((int) t.type, k_full);
+                const size_t bytes = (size_t) n_cnt * rb;
+                void* p = dev_alloc(g, bytes);
+                CK(cudaMemcpyAsync(p, (const uint8_t*) gf.tensor_data(t) + (size_t) n0 * rb, bytes, cudaMemcpyHostToDevice, g.s));
+                m.p = (const uint8_t*) p;
+                m.type = (int) t.type;
+            }
+            m.k = k_full;
+            m.n = n_cnt;
+            m.ld = iq::row_bytes(m.type, k_full);
+            return m;
+        }
+        // Column slice [k0 .. k0 + k_cnt) across rows [n0 .. n0 + n_cnt)
         Mat m;
         if (ling::dense::is_float_type((int) t.type)) {
-            m.p = dev_q8(t, k);
+            note_dense_converted(t);
+            const size_t eb = (t.type == 0) ? 4u : 2u;
+            const uint8_t* base = (const uint8_t*) gf.tensor_data(t);
+            std::vector<uint8_t> tmp((size_t) n_cnt * (size_t) k_cnt * eb);
+            for (int r = 0; r < n_cnt; ++r) {
+                std::memcpy(tmp.data() + (size_t) r * (size_t) k_cnt * eb,
+                            base + ((size_t) (n0 + r) * (size_t) k_full + (size_t) k0) * eb, (size_t) k_cnt * eb);
+            }
+            m.p = dev_q8_buf((int) t.type, tmp.data(), (size_t) n_cnt * (size_t) k_cnt, k_cnt, t.name);
             m.type = ling::dense::kQ8_0;
         } else {
             if (!iq::mv_supported((int) t.type))
                 throw std::runtime_error("GGUF: " + t.name + ": type " + std::string(t.type_name()) + " not supported");
-            m.p = dev_copy(t);
+            const size_t rb_full = iq::row_bytes((int) t.type, k_full);
+            const size_t off_b = iq::row_bytes((int) t.type, k0);
+            const size_t rb_sub = iq::row_bytes((int) t.type, k_cnt);
+            const uint8_t* base = (const uint8_t*) gf.tensor_data(t);
+            std::vector<uint8_t> tmp((size_t) n_cnt * rb_sub);
+            for (int r = 0; r < n_cnt; ++r) {
+                std::memcpy(tmp.data() + (size_t) r * rb_sub,
+                            base + (size_t) (n0 + r) * rb_full + off_b, rb_sub);
+            }
+            void* p = dev_alloc(g, tmp.size());
+            CK(cudaMemcpyAsync(p, tmp.data(), tmp.size(), cudaMemcpyHostToDevice, g.s));
+            CK(cudaStreamSynchronize(g.s));
+            m.p = (const uint8_t*) p;
             m.type = (int) t.type;
         }
-        m.k = k;
-        m.n = n;
-        m.ld = iq::row_bytes(m.type, k);
+        m.k = k_cnt;
+        m.n = n_cnt;
+        m.ld = iq::row_bytes(m.type, k_cnt);
         return m;
+    };
+    auto dev_mat = [&](const maya::TensorInfo& t, int k, int n) -> Mat {
+        expect_shape(t, {k, n});
+        return dev_mat_slice(t, k, n, 0, k, 0, n);
     };
 
     const Config& c = c_;
     const int E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot;
+    const int h0 = g.tp_h0, hc = g.tp_h, di0 = g.tp_di0, dic = g.tp_di;
+    const int ff0 = g.tp_ff0, ffc = g.tp_ff, sh0 = g.tp_sh0, shc = g.tp_sh;
     const std::string b = "blk." + std::to_string(il) + ".";
 
     l.attn_norm = dev_float(at(b + "attn_norm.weight"));
     l.ffn_norm = dev_float(at(b + "ffn_norm.weight"));
 
     if (l.kda) {
-        l.wq = dev_mat(at(b + "attn_q.weight"), E, DI);
-        l.wk = dev_mat(at(b + "attn_k.weight"), E, DI);
-        l.wv = dev_mat(at(b + "attn_v.weight"), E, DI);
-        l.wo = dev_mat(at(b + "attn_output.weight"), DI, E);
-        l.wf = dev_mat(at(b + "ssm_f_a.weight"), E, DI);
-        l.wbeta = dev_mat(at(b + "ssm_beta.weight"), E, H);
-        l.wg = dev_mat(at(b + "ssm_g_a.weight"), E, DI);
-        l.conv_q = dev_float(at(b + "ssm_conv1d_q.weight"));
-        l.conv_k = dev_float(at(b + "ssm_conv1d_k.weight"));
-        l.conv_v = dev_float(at(b + "ssm_conv1d_v.weight"));
-        l.dt_bias = dev_float(at(b + "ssm_dt.bias"));
+        auto mat_di = [&](const std::string& nm) {
+            const auto& t = at(nm);
+            expect_shape(t, {E, DI});
+            return dev_mat_slice(t, E, DI, 0, E, di0, dic);
+        };
+        l.wq = mat_di(b + "attn_q.weight");
+        l.wk = mat_di(b + "attn_k.weight");
+        l.wv = mat_di(b + "attn_v.weight");
+        {
+            const auto& t = at(b + "attn_output.weight");
+            expect_shape(t, {DI, E});
+            l.wo = dev_mat_slice(t, DI, E, di0, dic, 0, E);
+        }
+        l.wf = mat_di(b + "ssm_f_a.weight");
+        {
+            const auto& t = at(b + "ssm_beta.weight");
+            expect_shape(t, {E, H});
+            l.wbeta = dev_mat_slice(t, E, H, 0, E, h0, hc);
+        }
+        l.wg = mat_di(b + "ssm_g_a.weight");
+        l.conv_q = dev_float_slice(at(b + "ssm_conv1d_q.weight"), (size_t) di0 * c.d_conv, (size_t) dic * c.d_conv);
+        l.conv_k = dev_float_slice(at(b + "ssm_conv1d_k.weight"), (size_t) di0 * c.d_conv, (size_t) dic * c.d_conv);
+        l.conv_v = dev_float_slice(at(b + "ssm_conv1d_v.weight"), (size_t) di0 * c.d_conv, (size_t) dic * c.d_conv);
+        l.dt_bias = dev_float_slice(at(b + "ssm_dt.bias"), (size_t) di0, (size_t) dic);
         l.ssm_norm = dev_float(at(b + "ssm_norm.weight"));
         const maya::TensorInfo& ta = at(b + "ssm_a");
-        l.ssm_a = dev_float(ta);
-        std::vector<float> a_neg(ta.elements());
-        std::memcpy(a_neg.data(), gf.tensor_data(ta), a_neg.size() * sizeof(float));
+        l.ssm_a = dev_float_slice(ta, (size_t) h0, (size_t) hc);
+        std::vector<float> a_neg((size_t) hc);
+        std::memcpy(a_neg.data(), (const float*) gf.tensor_data(ta) + h0, a_neg.size() * sizeof(float));
         for (float& v : a_neg) v = -v;
         void* pa = dev_alloc(g, a_neg.size() * sizeof(float));
         CK(cudaMemcpyAsync(pa, a_neg.data(), a_neg.size() * sizeof(float), cudaMemcpyHostToDevice, g.s));
         CK(cudaStreamSynchronize(g.s));
         l.ssm_a_neg = (const float*) pa;
 
-        const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) DI * sizeof(float);
+        const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) dic * sizeof(float);
         l.conv_state = (float*) dev_alloc(g, cs);
         CK(cudaMemsetAsync(l.conv_state, 0, cs, g.s));
-        const size_t st = (size_t) H * (size_t) c.kda_head * (size_t) c.kda_head * sizeof(float);
+        const size_t st = (size_t) hc * (size_t) c.kda_head * (size_t) c.kda_head * sizeof(float);
         l.state = (float*) dev_alloc(g, st);
         CK(cudaMemsetAsync(l.state, 0, st, g.s));
         // Always allocate window KDA scratch so prompt lookup works without --mtp and trunk VRAM plan is MTP-invariant
         l.conv_bak = (float*) dev_alloc(g, cs);
         l.state_tmp = (float*) dev_alloc(g, st);
-        const size_t wb = ((size_t) 6 * kMaxWin * DI + (size_t) kMaxWin * H) * sizeof(float);
+        const size_t wb = ((size_t) 6 * kMaxWin * dic + (size_t) kMaxWin * hc) * sizeof(float);
         l.w_kda_buf = (float*) dev_alloc(g, wb);
     } else {
-        l.wqm = dev_mat(at(b + "attn_q.weight"), E, H * c.qk_head);
+        {
+            const auto& t = at(b + "attn_q.weight");
+            expect_shape(t, {E, H * c.qk_head});
+            l.wqm = dev_mat_slice(t, E, H * c.qk_head, 0, E, h0 * c.qk_head, hc * c.qk_head);
+        }
         l.wkva = dev_mat(at(b + "attn_kv_a_mqa.weight"), E, KL + R);
         l.kv_a_norm = dev_float(at(b + "attn_kv_a_norm.weight"));
         const maya::TensorInfo& tk = at(b + "attn_k_b.weight");
         const maya::TensorInfo& tv = at(b + "attn_v_b.weight");
         expect_shape(tk, {c.qk_nope, KL, H});
         expect_shape(tv, {KL, c.v_head, H});
-        l.wkb = dev_mat(tk, c.qk_nope, KL);
-        l.wvb = dev_mat(tv, KL, c.v_head);
-        l.wgate = dev_mat(at(b + "attn_gate.weight"), E, H);
-        l.wom = dev_mat(at(b + "attn_output.weight"), H * c.v_head, E);
+        l.wkb = dev_mat_slice(tk, c.qk_nope, KL * H, 0, c.qk_nope, h0 * KL, hc * KL);
+        l.wvb = dev_mat_slice(tv, KL, c.v_head * H, 0, KL, h0 * c.v_head, hc * c.v_head);
+        {
+            const auto& t = at(b + "attn_gate.weight");
+            expect_shape(t, {E, H});
+            l.wgate = dev_mat_slice(t, E, H, 0, E, h0, hc);
+        }
+        {
+            const auto& t = at(b + "attn_output.weight");
+            expect_shape(t, {H * c.v_head, E});
+            l.wom = dev_mat_slice(t, H * c.v_head, E, h0 * c.v_head, hc * c.v_head, 0, E);
+        }
         const size_t lat_row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
         l.lat = dev_alloc(g, (size_t) o_.ctx * lat_row_bytes);
         l.k_pe = (uint16_t*) dev_alloc(g, (size_t) o_.ctx * (size_t) R * sizeof(uint16_t));
     }
 
     if (il < c.n_dense_lead) {
-        l.fg = dev_mat(at(b + "ffn_gate.weight"), E, c.n_ff);
-        l.fu = dev_mat(at(b + "ffn_up.weight"), E, c.n_ff);
-        l.fd = dev_mat(at(b + "ffn_down.weight"), c.n_ff, E);
+        const auto& tfg = at(b + "ffn_gate.weight");
+        const auto& tfu = at(b + "ffn_up.weight");
+        const auto& tfd = at(b + "ffn_down.weight");
+        expect_shape(tfg, {E, c.n_ff});
+        expect_shape(tfu, {E, c.n_ff});
+        expect_shape(tfd, {c.n_ff, E});
+        l.fg = dev_mat_slice(tfg, E, c.n_ff, 0, E, ff0, ffc);
+        l.fu = dev_mat_slice(tfu, E, c.n_ff, 0, E, ff0, ffc);
+        l.fd = dev_mat_slice(tfd, c.n_ff, E, ff0, ffc, 0, E);
     } else {
         const maya::TensorInfo& tr = at(b + "ffn_gate_inp.weight");
         expect_shape(tr, {E, c.n_expert});
@@ -441,9 +545,15 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         const maya::TensorInfo& tb = at(b + "exp_probs_b.bias");
         expect_shape(tb, {c.n_expert});
         l.rb_dev = dev_float(tb);
-        l.fg = dev_mat(at(b + "ffn_gate_shexp.weight"), E, c.n_ff_shexp);
-        l.fu = dev_mat(at(b + "ffn_up_shexp.weight"), E, c.n_ff_shexp);
-        l.fd = dev_mat(at(b + "ffn_down_shexp.weight"), c.n_ff_shexp, E);
+        const auto& tfg = at(b + "ffn_gate_shexp.weight");
+        const auto& tfu = at(b + "ffn_up_shexp.weight");
+        const auto& tfd = at(b + "ffn_down_shexp.weight");
+        expect_shape(tfg, {E, c.n_ff_shexp});
+        expect_shape(tfu, {E, c.n_ff_shexp});
+        expect_shape(tfd, {c.n_ff_shexp, E});
+        l.fg = dev_mat_slice(tfg, E, c.n_ff_shexp, 0, E, sh0, shc);
+        l.fu = dev_mat_slice(tfu, E, c.n_ff_shexp, 0, E, sh0, shc);
+        l.fd = dev_mat_slice(tfd, c.n_ff_shexp, E, sh0, shc, 0, E);
     }
 }
 
@@ -451,6 +561,10 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
     if (o_.gpus.empty()) o_.gpus = {0};
+    if (o_.tp && o_.gpus.size() > 1 && o_.load_mtp) {
+        std::fprintf(stderr, "maya-ling: --tp disables --mtp (windowed MLA requires unsplit heads)\n");
+        o_.load_mtp = false;
+    }
     if (o_.repeatable) {
         o_.lane_parity = true;
         o_.use_graph = false;
@@ -620,10 +734,72 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.numa_node = sys::gpu_numa_node(bus_id);
         }
         if (gp.numa_node < 0 && !cpu_topo_.node_ids.empty()) gp.numa_node = cpu_topo_.node_ids[0];
-        const int m0 = (n_moe * gi) / ngpu;
-        const int m1 = (n_moe * (gi + 1)) / ngpu;
-        gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
-        gp.l1 = c.n_dense_lead + m1;
+        if (o_.tp && ngpu > 1) {
+            gp.l0 = 0;
+            gp.l1 = c.n_layers;
+        } else {
+            const int m0 = (n_moe * gi) / ngpu;
+            const int m1 = (n_moe * (gi + 1)) / ngpu;
+            gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
+            gp.l1 = c.n_dense_lead + m1;
+        }
+    }
+    if (o_.tp && ngpu > 1) {
+        std::vector<int> hs((size_t) ngpu, 0);
+        if (!o_.tp_heads.empty()) {
+            if (o_.tp_heads.size() != (size_t) ngpu)
+                throw std::runtime_error("maya-ling: --tp head list count must match GPU count");
+            int sum = 0;
+            for (int v : o_.tp_heads) {
+                if (v < 2 || (v & 1) != 0)
+                    throw std::runtime_error("maya-ling: --tp head counts must be even and >= 2");
+                sum += v;
+            }
+            if (sum != c.n_head)
+                throw std::runtime_error("maya-ling: --tp head counts must sum to n_head (" + std::to_string(c.n_head) + ")");
+            hs = o_.tp_heads;
+        } else {
+            const int base = (c.n_head / ngpu) & ~1;
+            int rem = c.n_head - base * ngpu;
+            for (int gi = 0; gi < ngpu; ++gi) {
+                const int add = std::min(rem, 2);
+                hs[(size_t) gi] = base + add;
+                rem -= add;
+            }
+        }
+        auto split_blk256 = [&](int total, int gi, int& off, int& cnt) {
+            const int blk = 256;
+            const int nblk = total / blk;
+            int c0 = 0;
+            for (int k = 0; k < gi; ++k) c0 += hs[(size_t) k];
+            const int b0 = (nblk * c0) / c.n_head;
+            const int b1 = (gi == ngpu - 1) ? nblk : (nblk * (c0 + hs[(size_t) gi])) / c.n_head;
+            off = b0 * blk;
+            cnt = (b1 - b0) * blk;
+        };
+        int h_acc = 0;
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            gp.tp_h0 = h_acc;
+            gp.tp_h = hs[(size_t) gi];
+            gp.tp_di0 = h_acc * c.kda_head;
+            gp.tp_di = gp.tp_h * c.kda_head;
+            split_blk256(c.n_ff, gi, gp.tp_ff0, gp.tp_ff);
+            split_blk256(c.n_ff_shexp, gi, gp.tp_sh0, gp.tp_sh);
+            h_acc += gp.tp_h;
+        }
+    } else {
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            gp.tp_h0 = 0;
+            gp.tp_h = c.n_head;
+            gp.tp_di0 = 0;
+            gp.tp_di = c.d_inner();
+            gp.tp_ff0 = 0;
+            gp.tp_ff = c.n_ff;
+            gp.tp_sh0 = 0;
+            gp.tp_sh = c.n_ff_shexp;
+        }
     }
     if (ngpu > 1) {
         std::ostringstream go;
@@ -631,8 +807,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             if (gi > 0) go << ",";
             go << gpus_[(size_t) gi].dev;
         }
-        std::fprintf(stderr, "ling gpus: order=[%s] auto_sort=%s\n", go.str().c_str(),
-                     o_.auto_sort_gpus ? "on" : "off");
+        std::fprintf(stderr, "ling gpus: order=[%s] auto_sort=%s%s\n", go.str().c_str(),
+                     o_.auto_sort_gpus ? "on" : "off", o_.tp ? " tp=on" : "");
+        if (o_.tp) {
+            std::ostringstream ts;
+            for (int gi = 0; gi < ngpu; ++gi) {
+                if (gi > 0) ts << " ";
+                ts << "GPU" << gpus_[(size_t) gi].dev << ":" << gpus_[(size_t) gi].tp_h << "h";
+            }
+            std::fprintf(stderr, "ling tp: heads=[%s]\n", ts.str().c_str());
+        }
     }
     if (cpu_topo_.numa_nodes > 1) {
         std::ostringstream nm;
@@ -678,7 +862,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaMemcpyAsync(pe, gf.tensor_data(te), tensor_bytes(te), cudaMemcpyHostToDevice, gpus_[0].s));
         emb_ = {(const uint8_t*) pe, (int) te.type, E, c_.vocab, 0};
 
-        Gpu& glast = gpus_.back();
+        Gpu& glast = (o_.tp && ngpu > 1) ? gpus_[0] : gpus_.back();
         set_dev(glast.dev);
         const maya::TensorInfo& ton = *want.at("output_norm.weight");
         if (ton.type != 0) throw std::runtime_error("GGUF: output_norm F32 expected");
@@ -705,7 +889,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
 
     // Load trunk layers in parallel across GPUs (1 thread per GPU)
-    layers_.resize((size_t) c.n_layers);
+    if (o_.tp && ngpu > 1) {
+        for (int gi = 0; gi < ngpu; ++gi) gpus_[(size_t) gi].tp_layers.resize((size_t) c.n_layers);
+    } else {
+        layers_.resize((size_t) c.n_layers);
+    }
     if (ngpu > 1) {
         std::vector<std::thread> lthreads;
         std::mutex err_mu;
@@ -716,7 +904,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                     Gpu& gp = gpus_[(size_t) gi];
                     (void) sys::pin_thread_to_numa_node(cpu_topo_, gp.numa_node);
                     for (int il = gp.l0; il < gp.l1; ++il) {
-                        Layer& l = layers_[(size_t) il];
+                        Layer& l = layer_at(gi, il);
                         l.dev_idx = gi;
                         l.kda = c.kda[il];
                         load_layer_weights(l, il, gp, gf, want);
@@ -747,7 +935,6 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     int quant_tg = -1, quant_td = -1;
     std::string quant_mix;   // (the layers whose up's type is not the gate's, and that type: restore / calibration keys)
     for (int il = c.n_dense_lead; il < c.n_layers; ++il) {
-        Layer& l = layers_[(size_t) il];
         const std::string b = "blk." + std::to_string(il) + ".";
         const maya::TensorInfo& tg = *want.at(b + "ffn_gate_exps.weight");
         const maya::TensorInfo& tu = *want.at(b + "ffn_up_exps.weight");
@@ -755,38 +942,40 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         expect_shape(tg, {E, FE, c.n_expert});
         expect_shape(tu, {E, FE, c.n_expert});
         expect_shape(td, {FE, E, c.n_expert});
-        // (gate and up of different types - Maya-M / Maya-L give a few layers a larger up: the kernels' two passes,
-        //  the gate's sums then the up's; such a layer's experts never take the CPU lane, which has one type for both)
         if (!iq::expert_supported((int) tg.type) || !iq::expert_supported((int) tu.type) ||
             !iq::down_supported((int) td.type))
             throw std::runtime_error("GGUF: " + b + "expert type not supported");
         if (tg.type != tu.type) {
-            if (FE > E)   // (the prompt sets keep the gate's F32 sums in their down output's rows: n_ff <= n_embd)
+            if (FE > E)
                 throw std::runtime_error("GGUF: " + b + "gate and up expert types differ (n_ff > n_embd)");
             quant_mix += b + std::to_string((int) tu.type) + ";";
         }
-        l.etg = (int) tg.type;
-        l.etu = (int) tu.type;
-        l.etd = (int) td.type;
-        quant_tg = l.etg;
-        quant_td = l.etd;
-        l.eg_ld = iq::row_bytes(l.etg, E);
-        l.eu_ld = iq::row_bytes(l.etu, E);
-        l.ed_ld = iq::row_bytes(l.etd, FE);
-        l.eg_stride = l.eg_ld * (size_t) FE;
-        l.eu_stride = l.eu_ld * (size_t) FE;
-        l.ed_stride = l.ed_ld * (size_t) E;
-        l.gate_file_off = gf.tensor_file_offset(tg);
-        l.up_file_off = gf.tensor_file_offset(tu);
-        l.down_file_off = gf.tensor_file_offset(td);
-        l.gate_file = gf.file_of(tg);
-        l.up_file = gf.file_of(tu);
-        l.down_file = gf.file_of(td);
-        l.tr[0] = 0;
-        l.tr[1] = align256(l.eg_stride);
-        l.tr[2] = align256(l.tr[1] + l.eu_stride);
-        l.blob = align256(l.tr[2] + l.ed_stride);
-        max_blob_ = std::max(max_blob_, l.blob);
+        const int n_copies = (o_.tp && ngpu > 1) ? ngpu : 1;
+        for (int gi = 0; gi < n_copies; ++gi) {
+            Layer& l = layer_at(gi, il);
+            l.etg = (int) tg.type;
+            l.etu = (int) tu.type;
+            l.etd = (int) td.type;
+            quant_tg = l.etg;
+            quant_td = l.etd;
+            l.eg_ld = iq::row_bytes(l.etg, E);
+            l.eu_ld = iq::row_bytes(l.etu, E);
+            l.ed_ld = iq::row_bytes(l.etd, FE);
+            l.eg_stride = l.eg_ld * (size_t) FE;
+            l.eu_stride = l.eu_ld * (size_t) FE;
+            l.ed_stride = l.ed_ld * (size_t) E;
+            l.gate_file_off = gf.tensor_file_offset(tg);
+            l.up_file_off = gf.tensor_file_offset(tu);
+            l.down_file_off = gf.tensor_file_offset(td);
+            l.gate_file = gf.file_of(tg);
+            l.up_file = gf.file_of(tu);
+            l.down_file = gf.file_of(td);
+            l.tr[0] = 0;
+            l.tr[1] = align256(l.eg_stride);
+            l.tr[2] = align256(l.tr[1] + l.eu_stride);
+            l.blob = align256(l.tr[2] + l.ed_stride);
+            max_blob_ = std::max(max_blob_, l.blob);
+        }
     }
 
     // Verify loaded expert quant formats against ggml-cpu at first use
@@ -892,7 +1081,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.h_tok_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.d_route_win = (k::RoutePackWin*) dev_alloc(gp, sizeof(k::RoutePackWin));
         gp.h_route_win = (k::RoutePackWin*) host_alloc(gp, sizeof(k::RoutePackWin));
-        if (gi == ngpu - 1) {
+        if (gi == ((o_.tp && ngpu > 1) ? 0 : (ngpu - 1))) {
             gp.logits = (float*) dev_alloc(gp, (size_t) Wcap * c_.vocab * 4);
             gp.d_top = (float*) dev_alloc(gp, 2 * sizeof(float));
             gp.d_arg_val = (float*) dev_alloc(gp, 256 * sizeof(float));
@@ -983,14 +1172,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     // ---- Plan per-expert VRAM tier for TRUNK layers FIRST (100% invariant to --mtp) ----
     const size_t lat_row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
     const size_t kv_per_mla = (size_t) o_.ctx * (lat_row_bytes + (size_t) R * sizeof(uint16_t));
-    const size_t kda_per_layer = ((size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) DI +
-                                  (size_t) H * (size_t) c.kda_head * (size_t) c.kda_head) *
-                                 sizeof(float);
     std::vector<size_t> gpu_vram_used((size_t) ngpu, 0);
-    size_t total_vram_experts = 0, total_experts = 0;
+    std::vector<int> tp_placed_so_far((size_t) c.n_layers, 0);
+    size_t total_vram_experts = 0, total_experts = (size_t) std::max(0, c.n_layers - c.n_dense_lead) * (size_t) c.n_expert;
     double total_kv_b = 0.0;
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
+        const size_t kda_per_layer = ((size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) gp.tp_di +
+                                      (size_t) gp.tp_h * (size_t) c.kda_head * (size_t) c.kda_head) *
+                                     sizeof(float);
         set_dev(gp.dev);
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
@@ -1012,19 +1202,22 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         double budget = o_.expert_vram_gib >= 0.0 ? o_.expert_vram_gib * (double) (1ULL << 30)
                                                   : std::max(0.0, (double) eff_free_b - headroom);
         size_t gpu_moe_bytes = 0;
-        for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il)
-            gpu_moe_bytes += layers_[(size_t) il].blob * (size_t) c.n_expert;
+        for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
+            const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
+            gpu_moe_bytes += layer_at(gi, il).blob * (size_t) rem;
+        }
         const double frac = gpu_moe_bytes > 0 ? std::min(1.0, budget / (double) gpu_moe_bytes) : 0.0;
         for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
-            Layer& l = layers_[(size_t) il];
-            int nr = std::min(c.n_expert, (int) std::floor(frac * c.n_expert));
+            Layer& l = layer_at(gi, il);
+            const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
+            int nr = std::min(rem, (int) std::floor(frac * rem));
             while (nr > 0 && (double) nr * (double) l.blob > budget) --nr;
             l.n_res = nr;
+            tp_placed_so_far[(size_t) il] += nr;
             budget -= (double) nr * (double) l.blob;
             l.vram_pool_off = gpu_vram_used[(size_t) gi];
             gpu_vram_used[(size_t) gi] += (size_t) nr * l.blob;
             total_vram_experts += (size_t) nr;
-            total_experts += (size_t) c.n_expert;
         }
         gp.vram_pool_bytes = gpu_vram_used[(size_t) gi];
         if (gp.vram_pool_bytes > 0) {
@@ -1043,7 +1236,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     // ---- Load optional MTP block AFTER trunk pool planning (NEVER alters trunk kv or trunk n_res!) ----
     if (o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty()) {
-        Gpu& glast = gpus_.back();
+        Gpu& glast = (o_.tp && ngpu > 1) ? gpus_[0] : gpus_.back();
         set_dev(glast.dev);
         auto at = [&](const std::string& n) -> const maya::TensorInfo& { return *mtp_want.at(n); };
         auto dev_copy = [&](const maya::TensorInfo& t) -> const uint8_t* {
@@ -1068,7 +1261,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 throw std::runtime_error("GGUF: " + teh.name + ": type " + std::string(teh.type_name()) + " not supported");
             mtp_.eh_proj = {dev_copy(teh), (int) teh.type, 2 * E, E, iq::row_bytes((int) teh.type, 2 * E)};
         }
-        mtp_.layer.dev_idx = ngpu - 1;
+        mtp_.layer.dev_idx = (o_.tp && ngpu > 1) ? 0 : (ngpu - 1);
         mtp_.layer.kda = false;
         load_layer_weights(mtp_.layer, c.n_layers, glast, gf, mtp_want);
         const maya::TensorInfo& tg = at(mtp_prefix + "ffn_gate_exps.weight");
@@ -1199,8 +1392,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const maya::TensorInfo* tg = want.at(b + "ffn_gate_exps.weight");
         const maya::TensorInfo* tu = want.at(b + "ffn_up_exps.weight");
         const maya::TensorInfo* td = want.at(b + "ffn_down_exps.weight");
-        tasks.push_back({&layers_[(size_t) il], tg, tu, td, il, il - c.n_dense_lead, gf.tensor_file_offset(*tg),
-                         gf.file_of(*tg)});
+        const int n_copies = (o_.tp && ngpu > 1) ? ngpu : 1;
+        for (int gi = 0; gi < n_copies; ++gi) {
+            tasks.push_back({&layer_at(gi, il), tg, tu, td, il, il - c.n_dense_lead, gf.tensor_file_offset(*tg),
+                             gf.file_of(*tg)});
+        }
     }
     if (mtp_loaded_) {
         const maya::TensorInfo* tg = mtp_want.at(mtp_prefix + "ffn_gate_exps.weight");
@@ -1234,9 +1430,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     for (size_t idx : file_order) {
         Layer& l = *tasks[idx].l;
+        if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
         if (l.n_res == c.n_expert) continue;
+        int tp_res_sum = l.n_res;
+        if (o_.tp && ngpu > 1 && tasks[idx].il < c.n_layers) {
+            tp_res_sum = 0;
+            for (int k = 0; k < ngpu; ++k) tp_res_sum += layer_at(k, tasks[idx].il).n_res;
+            if (tp_res_sum >= c.n_expert) continue;
+        }
         const size_t bytes = l.blob * (size_t) c.n_expert;
-        const size_t non_vram = (size_t) (c.n_expert - l.n_res);
+        const size_t non_vram = (size_t) std::max(0, c.n_expert - tp_res_sum);
         if (planned_ram_bytes + bytes <= ram_budget_bytes) {
             l.host_bytes = bytes;
             l.host_blobs = (uint8_t*) sys::alloc_nohuge(bytes);
@@ -1357,6 +1560,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
     }
 
+    if (o_.tp && ngpu > 1) tp_own_.assign((size_t) c.n_layers * (size_t) c.n_expert, -1);
+
     // Populate initial VRAM slots by profile rank (in ascending file-offset order!), async on gp.s
     for (size_t idx : file_order) {
         const PackTask& tk = tasks[idx];
@@ -1382,12 +1587,19 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
         if (l.n_res > 0) {
             if (tk.il < c.n_layers) l.fl.vram = gp.vram_pool + l.vram_pool_off;
+            int rank_off = 0;
+            if (o_.tp && ngpu > 1 && tk.il < c.n_layers) {
+                for (int k = 0; k < l.dev_idx; ++k) rank_off += layer_at(k, tk.il).n_res;
+            }
             std::vector<std::pair<int, int>> copies;
             copies.reserve((size_t) l.n_res);
             for (int sl = 0; sl < l.n_res; ++sl) {
-                const int e = ranked[(size_t) sl];
+                const int e = ranked[(size_t) (rank_off + sl)];
                 l.h_slot[(size_t) e] = sl;
                 l.h_owner[(size_t) sl] = e;
+                if (o_.tp && ngpu > 1 && tk.il < c.n_layers) {
+                    tp_own_[(size_t) tk.il * (size_t) c.n_expert + (size_t) e] = l.dev_idx;
+                }
                 copies.push_back({e, sl});
             }
             std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -1536,6 +1748,26 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
     total_vram_gb_ = (double) vram_sum / (double) (1ULL << 30);
 
+    if (o_.tp && ngpu > 1) {
+        double spin_ms = 2.0;
+        if (const char* es = std::getenv("HY4_CREW_SPIN_MS")) spin_ms = std::max(0.0, std::atof(es));
+        tp_crew_ = std::make_unique<hy4::Crew>(ngpu, spin_ms * 1e-3);
+        const int max_r = std::max(kMaxWin, gpus_[0].pf_cap);
+        tp_buf_rows_ = max_r;
+        const size_t part_bytes = (size_t) ngpu * (size_t) max_r * (size_t) E * sizeof(float);
+        const size_t sum_bytes = (size_t) max_r * (size_t) E * sizeof(float);
+        tp_part_host_ = (float*) host_alloc(gpus_[0], part_bytes);
+        tp_sum_host_ = (float*) host_alloc(gpus_[0], sum_bytes);
+        std::vector<int> cpus;
+        if (cpu_topo_.numa_nodes > 0 && !cpu_topo_.node_cpus.empty()) {
+            const int nd = gpus_[0].numa_node >= 0 ? gpus_[0].numa_node : 0;
+            if ((size_t) nd < cpu_topo_.node_cpus.size()) cpus = cpu_topo_.node_cpus[(size_t) nd];
+        }
+        const int helpers = std::max(0, std::min(3, (int) std::thread::hardware_concurrency() / 4));
+        tp_summer_ = std::make_unique<hy4::Summer>(helpers, cpus);
+        tp_summer_->windows_solo(true);
+    }
+
     // Initialize CPU lane (threads = affinity physical cores - 2)
     if (total_vram_experts < total_experts || any_ssd || o_.offload == OffloadMode::kCpu || o_.offload == OffloadMode::kMix) {
         const int workers = std::max(0, o_.cpu_threads - 1);
@@ -1624,12 +1856,23 @@ Model::~Model() {
             hy4::ram_free(l.host_blobs, l.host_bytes);
         }
     };
+    tp_crew_.reset();
+    tp_summer_.reset();
     for (auto& l : layers_) {
         if (l.ev_promo != nullptr) {
             set_dev(gpus_[(size_t) l.dev_idx].dev);
             cudaEventDestroy(l.ev_promo);
         }
         free_layer_host(l);
+    }
+    for (auto& gp : gpus_) {
+        for (auto& l : gp.tp_layers) {
+            if (l.ev_promo != nullptr) {
+                set_dev(gp.dev);
+                cudaEventDestroy(l.ev_promo);
+            }
+            free_layer_host(l);
+        }
     }
     if (mtp_loaded_) free_layer_host(mtp_.layer);
 
@@ -1656,17 +1899,19 @@ Model::~Model() {
 
 void Model::reset() {
     const Config& c = c_;
-    const int DI = c.d_inner(), H = c.n_head;
-    const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) DI * sizeof(float);
-    const size_t st = (size_t) H * (size_t) c.kda_head * (size_t) c.kda_head * sizeof(float);
-    for (auto& l : layers_) {
-        Gpu& gp = gpus_[(size_t) l.dev_idx];
+    auto reset_layer = [&](Layer& l, Gpu& gp) {
         set_dev(gp.dev);
         if (l.kda) {
+            const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) gp.tp_di * sizeof(float);
+            const size_t st = (size_t) gp.tp_h * (size_t) c.kda_head * (size_t) c.kda_head * sizeof(float);
             CK(cudaMemsetAsync(l.conv_state, 0, cs, gp.s));
             CK(cudaMemsetAsync(l.state, 0, st, gp.s));
         }
         std::fill(l.pf_counts.begin(), l.pf_counts.end(), 0);
+    };
+    for (auto& l : layers_) reset_layer(l, gpus_[(size_t) l.dev_idx]);
+    for (auto& gp : gpus_) {
+        for (auto& l : gp.tp_layers) reset_layer(l, gp);
     }
     mtp_done_ = 0;
     mtp_tokens_.clear();
@@ -1794,9 +2039,10 @@ void Model::calibrate_split_and_threads() {
     }
     Layer* probe = nullptr;
     for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
-        if (layers_[(size_t) il].n_res < c_.n_expert && layers_[(size_t) il].host_blobs != nullptr &&
-            layers_[(size_t) il].host_pinned && !layers_[(size_t) il].mixed_gu()) {   // (a layer with a CPU lane)
-            probe = &layers_[(size_t) il];
+        Layer& cand = layer_at(0, il);
+        if (cand.n_res < c_.n_expert && cand.host_blobs != nullptr &&
+            cand.host_pinned && !cand.mixed_gu()) {   // (a layer with a CPU lane)
+            probe = &cand;
             break;
         }
     }
@@ -1990,8 +2236,9 @@ bool Model::save_profile_now(const std::string& path, std::string& err) const {
     pr.n_moe_layers = (uint32_t) n_moe;
     pr.n_expert = (uint32_t) c_.n_expert;
     pr.counts.assign((size_t) n_moe * (size_t) c_.n_expert, 0);
+    if (layers_.empty()) return false;
     for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
-        const auto& pc = layers_[(size_t) il].profile_counts;
+        const auto& pc = layer_at(0, il).profile_counts;
         if (pc.size() == (size_t) c_.n_expert)
             std::copy(pc.begin(), pc.end(), pr.counts.begin() + (size_t) (il - c_.n_dense_lead) * c_.n_expert);
     }
@@ -2081,7 +2328,7 @@ void Model::transfer_x(int g_from, int g_to, int T, bool prefill_buf) {
 
 void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     const Config& c = c_;
-    const int DI = c.d_inner(), H = c.n_head;
+    const int DI = gp.tp_di, H = gp.tp_h;
     cudaStream_t s = gp.s;
     iq::MvJob j[6];
     auto mk = [&](const Mat& m, float* y, const float* bias = nullptr) {
@@ -2111,7 +2358,7 @@ void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
 
 void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     const Config& c = c_;
-    const int H = c.n_head, KL = c.kv_lora, R = c.n_rot;
+    const int H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
     iq::MvJob j[3];
     auto mk = [&](const Mat& m, float* y) {
@@ -2151,18 +2398,19 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     if (add_to_x) hy::add(gp.x, gp.out, (size_t) c.n_embd, s);
 }
 
-void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm) {
+void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial) {
     const Config& c = c_;
     cudaStream_t s = gp.s;
     iq::MvJob j[2] = {
         {l.fg.p, l.fg.ld, l.fg.type, l.fg.k, l.fg.n, 1, gp.xq, gp.xd, gp.gu, (size_t) l.fg.n, nullptr, 1.0f},
-        {l.fu.p, l.fu.ld, l.fu.type, l.fu.k, l.fu.n, 1, gp.xq, gp.xd, gp.gu + c.n_ff, (size_t) l.fu.n, nullptr, 1.0f},
+        {l.fu.p, l.fu.ld, l.fu.type, l.fu.k, l.fu.n, 1, gp.xq, gp.xd, gp.gu + gp.tp_ff, (size_t) l.fu.n, nullptr, 1.0f},
     };
     if (!iq::mv(j, 2, s)) throw std::runtime_error("ffn: type not supported");
-    k::swiglu_clamp_out(gp.gu, gp.gu + c.n_ff, 1, c.n_ff, c.clamp_shexp[il], seam ? gp.eh : nullptr, gp.ehq, gp.ehd,
+    k::swiglu_clamp_out(gp.gu, gp.gu + gp.tp_ff, 1, gp.tp_ff, c.clamp_shexp[il], seam ? gp.eh : nullptr, gp.ehq, gp.ehd,
                         nullptr, s);
     iq::MvJob d{l.fd.p, l.fd.ld, l.fd.type, l.fd.k, l.fd.n, 1, gp.ehq, gp.ehd, gp.out, (size_t) l.fd.n, nullptr, 1.0f};
     if (!iq::mv(&d, 1, s)) throw std::runtime_error("ffn: down type not supported");
+    if (tp_partial) return;
     if (next_norm != nullptr && !seam) {
         k::add_rmsnorm_q8(gp.x, gp.out, next_norm, 1, c.n_embd, c.eps, gp.cur, gp.xq, gp.xd, s);
     } else {
@@ -2170,12 +2418,14 @@ void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* 
     }
 }
 
-void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm) {
+void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial) {
     const Config& c = c_;
-    const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used;
+    const bool is_mtp = (il >= c.n_layers);
+    const int E = c.n_embd, FE = c.n_ff_exp, FS = is_mtp ? c.n_ff_shexp : gp.tp_sh, NU = c.n_used;
     cudaStream_t s = gp.s;
 
-    const bool use_lane = (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
+    const bool tp_slave = !is_mtp && o_.tp && gpus_.size() > 1 && l.dev_idx > 0;
+    const bool use_lane = !tp_slave && (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
                           (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
 
     auto run_shared = [&](cudaStream_t st) {
@@ -2193,6 +2443,11 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     };
 
     auto finish_add = [&] {
+        if (tp_partial) {
+            CK(cudaMemcpyAsync(gp.out, gp.moe, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            hy::add(gp.out, gp.shout, (size_t) E, s);
+            return;
+        }
         if (seam) {
             dump_seam_f32(gp, "ffn_moe_out-" + std::to_string(il), gp.moe, (size_t) E);
             dump_seam_f32(gp, "ffn_shexp-" + std::to_string(il), gp.shout, (size_t) E);
@@ -2229,7 +2484,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
                        (size_t) c.n_expert, 1.0f, s);
 
-    last_kernel_ = "router_grouped";
+    if (!o_.tp || l.dev_idx == 0) last_kernel_ = "router_grouped";
     k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
                       gp.d_w, s, gp.d_route_err);
     if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
@@ -2270,8 +2525,15 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     }
 
     if (!use_lane) {
-        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1, l.n_res > 0 && !o_.repeatable && !o_.no_promo, 0.98f, s);
-        hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        if (tp_slave && l.n_res == 0) {
+            CK(cudaMemsetAsync(gp.moe, 0, (size_t) E * sizeof(float), s));
+            run_shared(s);
+            finish_add();
+            return;
+        }
+        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, tp_slave ? 0 : -1,
+                              !tp_slave && l.n_res > 0 && !o_.repeatable && !o_.no_promo, 0.98f, s);
+        if (!tp_slave) hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
         if (seam && c.clamp_exp[il] > 1e-6f)
@@ -2335,13 +2597,13 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     for (int j2 = 0; j2 < NU; ++j2) {
         const int eid = rp.ids[j2];
         if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
-        if (rp.who[j2] == 1) {
+        if (rp.who[j2] == 1 && (is_mtp || !o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
             entries.push_back({o_.lane_parity ? (int) entry_slots.size() : 0, eid, o_.lane_parity ? 1.0f : rp.w[j2]});
             entry_slots.push_back(j2);
         }
     }
     if (lookahead_on_ && il + 1 < gp.l1 && !o_.repeatable && rp.ids[0] >= 0 && rp.ids[0] < c.n_expert) {
-        Layer& nxt = layers_[(size_t) (il + 1)];
+        Layer& nxt = layer_at(l.dev_idx, il + 1);
         const int cur_top = rp.ids[0];
         if (l.last_top_e >= 0 && l.last_top_e < c.n_expert && !l.la_next.empty()) {
             const int pred = l.la_next[(size_t) cur_top];
@@ -2353,7 +2615,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
 #endif
         }
         if (il > gp.l0 && il > c.n_dense_lead) {
-            Layer& prev = layers_[(size_t) (il - 1)];
+            Layer& prev = layer_at(l.dev_idx, il - 1);
             if (prev.last_top_e >= 0 && prev.last_top_e < c.n_expert && !prev.la_next.empty())
                 prev.la_next[(size_t) prev.last_top_e] = (int16_t) cur_top;
         }
@@ -2383,7 +2645,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
     }
 
-    if (!o_.repeatable && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr && l.host_pinned) {
+    if (!o_.tp && !o_.repeatable && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr && l.host_pinned) {
         if (!l.cpu_cache_ready) {
             if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
             if ((int) l.h_score.size() != c.n_expert) l.h_score.assign((size_t) c.n_expert, 0.0f);
@@ -2504,6 +2766,94 @@ const float* Model::step(int token, int pos) {
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
     promo_rr_ = c_.n_dense_lead + ((pos * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
+    if (o_.tp && ngpu > 1) {
+        const int E = c_.n_embd;
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            set_dev(gp.dev);
+            k::set_step(gp.d_step, token, pos, pos + 1, rope_delta_, gp.s);
+        }
+        {
+            Gpu& g0 = gpus_[0];
+            set_dev(g0.dev);
+            if (!k::emb_rows(emb_.p, emb_.type, emb_.k, g0.d_step, 1, g0.x, g0.s))
+                throw std::runtime_error("emb_rows: type not supported");
+            CK(cudaMemcpyAsync(tp_sum_host_, g0.x, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, g0.s));
+            CK(cudaStreamSynchronize(g0.s));
+            for (int gi = 1; gi < ngpu; ++gi) {
+                Gpu& gp = gpus_[(size_t) gi];
+                set_dev(gp.dev);
+                CK(cudaMemcpyAsync(gp.x, tp_sum_host_, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+            }
+        }
+        for (int il = 0; il < c_.n_layers; ++il) {
+            std::mutex emu;
+            std::string eerr;
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    Layer& l = gp.tp_layers[(size_t) il];
+                    if (il == 0) {
+                        hy::rmsnorm(gp.x, (size_t) E, 1, E, l.attn_norm, c_.eps, gp.cur, (size_t) E, gp.s, {gp.xq, gp.xd});
+                    } else {
+                        CK(cudaMemcpyAsync(gp.out, tp_sum_host_, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                        k::add_rmsnorm_q8(gp.x, gp.out, l.attn_norm, 1, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                    }
+                    if (l.kda) kda_decode(gp, l, il, false, false);
+                    else mla_decode(gp, l, il, false, false);
+                    CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * (size_t) E, gp.out, (size_t) E * sizeof(float),
+                                       cudaMemcpyDeviceToHost, gp.s));
+                    CK(cudaStreamSynchronize(gp.s));
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "step attn GPU" + std::to_string(gi) + " L" + std::to_string(il) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            tp_summer_->sum(tp_sum_host_, tp_part_host_, ngpu, (size_t) E, (size_t) E);
+
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    Layer& l = gp.tp_layers[(size_t) il];
+                    CK(cudaMemcpyAsync(gp.out, tp_sum_host_, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                    k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, 1, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                    if (il < c_.n_dense_lead) ffn_dense_decode(gp, l, il, false, nullptr, true);
+                    else ffn_moe_decode(gp, l, il, false, nullptr, true);
+                    CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * (size_t) E, gp.out, (size_t) E * sizeof(float),
+                                       cudaMemcpyDeviceToHost, gp.s));
+                    CK(cudaStreamSynchronize(gp.s));
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "step ffn GPU" + std::to_string(gi) + " L" + std::to_string(il) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            tp_summer_->sum(tp_sum_host_, tp_part_host_, ngpu, (size_t) E, (size_t) E);
+        }
+        {
+            Gpu& g0 = gpus_[0];
+            set_dev(g0.dev);
+            CK(cudaMemcpyAsync(g0.out, tp_sum_host_, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, g0.s));
+            k::add_rmsnorm_q8(g0.x, g0.out, out_norm_, 1, E, c_.eps, g0.cur, g0.xq, g0.xd, g0.s);
+            if (mtp_loaded_) {
+                CK(cudaMemcpyAsync(g0.hn, g0.cur, (size_t) E * 4, cudaMemcpyDeviceToDevice, g0.s));
+                k::store_hring(g0.hn, 1, E, mtp_.hring, MtpWeights::kRing, pos, g0.s);
+                if ((int) mtp_tokens_.size() <= pos) mtp_tokens_.resize((size_t) (pos + 1), 0);
+                mtp_tokens_[(size_t) pos] = token;
+            }
+            iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, 1, g0.xq, g0.xd, g0.logits,
+                        (size_t) out_w_.n, nullptr, 1.0f};
+            if (!iq::mv(&j, 1, g0.s)) throw std::runtime_error("output: type not supported");
+        }
+        launches_per_tok_ = (unsigned long long) c_.n_layers * 14ULL;
+        check_route_and_fault("decode");
+        return gpus_[0].logits;
+    }
     const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
                           o_.seam_dir.empty();
 
@@ -2534,7 +2884,7 @@ const float* Model::step(int token, int pos) {
         }
     }
     if (mtp_loaded_) {
-        Gpu& gl = gpus_.back();
+        Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
         set_dev(gl.dev);
         k::store_hring(gl.hn, 1, c_.n_embd, mtp_.hring, MtpWeights::kRing, pos, gl.s);
         if ((int) mtp_tokens_.size() <= pos) mtp_tokens_.resize((size_t) (pos + 1), 0);
@@ -2555,9 +2905,9 @@ void Model::gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* o
                         CUDA_R_16F, m.k, &beta, out_f32, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }
 
-void Model::kda_prefill(Gpu& gp, Layer& l, int T, float* x_io) {
+void Model::kda_prefill(Gpu& gp, Layer& l, int T, float* x_io, bool add_to_x) {
     const Config& c = c_;
-    const int E = c.n_embd, DI = c.d_inner(), H = c.n_head;
+    const int E = c.n_embd, DI = gp.tp_di, H = gp.tp_h;
     cudaStream_t s = gp.s;
 
     float* pf_q = gp.pf_tmp;
@@ -2592,13 +2942,14 @@ void Model::kda_prefill(Gpu& gp, Layer& l, int T, float* x_io) {
                       c.eps, H, T, gp.pf_x16, s);
     }
     gemm_mat(gp, l.wo, gp.pf_x16, T, gp.pf_out);
-    hy::add(x_io, gp.pf_out, (size_t) T * E, s);
+    if (add_to_x) hy::add(x_io, gp.pf_out, (size_t) T * E, s);
 }
 
-void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos, int mrope_stride) {
+void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos, int mrope_stride,
+                        bool add_to_x) {
     const int mhw = vision_ ? (vision_->geo().mrope_section[1] + vision_->geo().mrope_section[2]) : 24;
     const Config& c = c_;
-    const int E = c.n_embd, H = c.n_head, KL = c.kv_lora, R = c.n_rot;
+    const int E = c.n_embd, H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     const int QN = c.qk_nope, VH = c.v_head;
     cudaStream_t s = gp.s;
 
@@ -2799,12 +3150,12 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
 
     k::mla_o_finalize_gate(O_acc, l_buf, pf_gate, T, H, VH, gp.pf_x16, s);
     gemm_mat(gp, l.wom, gp.pf_x16, T, gp.pf_out);
-    hy::add(x_io, gp.pf_out, (size_t) T * E, s);
+    if (add_to_x) hy::add(x_io, gp.pf_out, (size_t) T * E, s);
 }
 
-void Model::ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io) {
+void Model::ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io, bool add_to_x) {
     const Config& c = c_;
-    const int E = c.n_embd, FF = c.n_ff;
+    const int E = c.n_embd, FF = gp.tp_ff;
     cudaStream_t s = gp.s;
     float* pf_g = gp.pf_tmp;
     float* pf_u = pf_g + (size_t) T * FF;
@@ -2813,15 +3164,15 @@ void Model::ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io) {
     gemm_mat(gp, l.fu, gp.pf_x16, T, pf_u);
     k::swiglu_clamp_out(pf_g, pf_u, T, FF, c.clamp_shexp[il], nullptr, nullptr, nullptr, gp.pf_x16, s);
     gemm_mat(gp, l.fd, gp.pf_x16, T, gp.pf_out);
-    hy::add(x_io, gp.pf_out, (size_t) T * E, s);
+    if (add_to_x) hy::add(x_io, gp.pf_out, (size_t) T * E, s);
 }
 
 void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_block, bool layer_borrowed,
-                                  const std::vector<MacroBufs>& mbufs) {
+                                  const std::vector<MacroBufs>& mbufs, bool tp_partial) {
     Gpu& gp = gpus_[(size_t) gi];
     const MacroBufs& mb = mbufs[(size_t) gi];
     const Config& c = c_;
-    const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used, NE = c.n_expert;
+    const int E = c.n_embd, FE = c.n_ff_exp, FS = gp.tp_sh, NU = c.n_used, NE = c.n_expert;
     const int P = gp.pf_cap;
     const int ngpu = (int) gpus_.size();
     const int max_set_rows = P * NU;
@@ -2863,7 +3214,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, NE, cur_t, (size_t) E, T, pf_rlog, (size_t) NE,
                            1.0f, s);
         }
-        last_kernel_ = "router_grouped_prefill";
+        if (!o_.tp || l.dev_idx == 0) last_kernel_ = "router_grouped_prefill";
         k::router_grouped(pf_rlog, l.rb_dev, T, NE, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, ids_t, w_t, s, gp.d_route_err);
     }
 
@@ -2891,7 +3242,9 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 ++vram_hits;
                 if (cnt > vram_max_rows) vram_max_rows = cnt;
             } else if (cnt == 1) {
-                miss_list.push_back(e);
+                if (!o_.tp || ngpu <= 1 || (gi == 0 && tp_own_[(size_t) il * (size_t) NE + (size_t) e] < 0)) {
+                    miss_list.push_back(e);
+                }
             }
         }
     } else {
@@ -2899,7 +3252,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
     }
 
     // 3. Inline D2D cache warming plan on last macro-block (skipped for borrowed layers, restored post-prefill)
-    const bool warm_inline = is_last_block && !layer_borrowed && o_.cache_warm && !o_.no_promo &&
+    const bool warm_inline = !o_.tp && is_last_block && !layer_borrowed && o_.cache_warm && !o_.no_promo &&
                              n_res_eff > 0 && n_res_eff < NE && l.host_blobs != nullptr;
     std::vector<int> promote_slot;
     std::vector<int> new_slot;
@@ -3170,17 +3523,20 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
 
     // 6. Owner GPU: Shared expert (tiled by P, accumulated directly into mb.x) overlapped with DMA batch 0
     set_dev(gp.dev);
-    for (int t0 = 0; t0 < B; t0 += P) {
-        const int T = std::min(P, B - t0);
-        float* sh_g = gp.pf_tmp;
-        float* sh_u = sh_g + (size_t) T * FS;
-        hy::to_f16(mb.cur + (size_t) t0 * E, (size_t) E, T, E, gp.pf_x16, (size_t) E, s);
-        gemm_mat(gp, l.fg, gp.pf_x16, T, sh_g);
-        gemm_mat(gp, l.fu, gp.pf_x16, T, sh_u);
-        k::swiglu_clamp_out(sh_g, sh_u, T, FS, c.clamp_shexp[il], nullptr, nullptr, nullptr, gp.pf_x16, s);
-        gemm_mat(gp, l.fd, gp.pf_x16, T, gp.pf_out);
-        hy::add(mb.x + (size_t) t0 * E, gp.pf_out, (size_t) T * E, s);
-    }
+    auto run_shared_prefill = [&](float* dst_buf) {
+        for (int t0 = 0; t0 < B; t0 += P) {
+            const int T = std::min(P, B - t0);
+            float* sh_g = gp.pf_tmp;
+            float* sh_u = sh_g + (size_t) T * FS;
+            hy::to_f16(mb.cur + (size_t) t0 * E, (size_t) E, T, E, gp.pf_x16, (size_t) E, s);
+            gemm_mat(gp, l.fg, gp.pf_x16, T, sh_g);
+            gemm_mat(gp, l.fu, gp.pf_x16, T, sh_u);
+            k::swiglu_clamp_out(sh_g, sh_u, T, FS, c.clamp_shexp[il], nullptr, nullptr, nullptr, gp.pf_x16, s);
+            gemm_mat(gp, l.fd, gp.pf_x16, T, gp.pf_out);
+            hy::add(dst_buf + (size_t) t0 * E, gp.pf_out, (size_t) T * E, s);
+        }
+    };
+    if (!tp_partial) run_shared_prefill(mb.x);
 
     // 7. Owner GPU: VRAM-resident hits (greedily pack max tokens per pass up to max_set_rows to cut redundant dequant)
     bool accum = false;
@@ -3234,7 +3590,9 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         for (int t = 0; t < B; ++t) {
             for (int j = 0; j < NU; ++j) {
                 const int e = gp.h_pf_ids[t * NU + j];
-                if (n_res_eff == 0 || l.h_slot[(size_t) e] < 0) entries.push_back({t, e, gp.h_pf_w[t * NU + j]});
+                const bool is_miss = (n_res_eff == 0 || l.h_slot[(size_t) e] < 0) &&
+                                     (!o_.tp || ngpu <= 1 || tp_own_[(size_t) il * (size_t) NE + (size_t) e] < 0);
+                if (is_miss) entries.push_back({t, e, gp.h_pf_w[t * NU + j]});
             }
         }
         run_cpu_entries(l, entries, h_x.data(), B, h_o.data());
@@ -3306,12 +3664,13 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         std::fill(l.pf_counts.begin(), l.pf_counts.end(), 0);
     }
 
-    hy::add(mb.x, mb.moe, (size_t) B * E, s);
+    if (tp_partial) run_shared_prefill(mb.moe);
+    else hy::add(mb.x, mb.moe, (size_t) B * E, s);
 }
 
 void Model::warm_vram_cache() {
     last_warm_s_ = 0.0;
-    if (!o_.cache_warm || o_.repeatable || o_.no_promo) return;
+    if (o_.tp || !o_.cache_warm || o_.repeatable || o_.no_promo) return;
     const auto t0 = std::chrono::steady_clock::now();
     const Config& c = c_;
     const int NE = c.n_expert;
@@ -3401,6 +3760,10 @@ void Model::kv_reuse_release() {
         l.kvr_filled = 0;
     }
     for (auto& gp : gpus_) {
+        for (auto& l : gp.tp_layers) {
+            l.kvr_slot = -1;
+            l.kvr_filled = 0;
+        }
         if (gp.kvr_buf == nullptr) continue;
         set_dev(gp.dev);
         if (cudaFree(gp.kvr_buf) != cudaSuccess) cudaGetLastError();
@@ -3424,7 +3787,7 @@ void Model::kv_reuse_begin(int pos0, int n) {
         Gpu& gp = gpus_[(size_t) gi];
         int n_mla = 0;
         for (int il = gp.l0; il < gp.l1; ++il)
-            if (!layers_[(size_t) il].kda) ++n_mla;
+            if (!layer_at(gi, il).kda) ++n_mla;
         if (n_mla == 0) continue;
         set_dev(gp.dev);
         cudaDeviceProp prop{};
@@ -3442,7 +3805,7 @@ void Model::kv_reuse_begin(int pos0, int n) {
         size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
         if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
             keep += (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
-        const kv_reuse::Plan pl = kv_reuse::plan(n_mla, c.n_head, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb);
+        const kv_reuse::Plan pl = kv_reuse::plan(n_mla, gp.tp_h, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb);
         if (pl.tiles_per_layer <= 0) continue;
         void* buf = nullptr;
         if (cudaMalloc(&buf, pl.bytes) != cudaSuccess) {
@@ -3456,7 +3819,7 @@ void Model::kv_reuse_begin(int pos0, int n) {
                      gp.dev, pl.tiles_per_layer, n_mla, (double) pl.bytes / (double) (1ULL << 30));
         int slot = 0;
         for (int il = gp.l0; il < gp.l1; ++il) {
-            Layer& l = layers_[(size_t) il];
+            Layer& l = layer_at(gi, il);
             if (!l.kda) l.kvr_slot = slot++;
         }
     }
@@ -3586,7 +3949,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
 
     bool any_offloaded = false;
     for (int il = c.n_dense_lead; il < c.n_layers; ++il) {
-        if (layers_[(size_t) il].n_res < NE && layers_[(size_t) il].host_blobs != nullptr) {
+        if (layer_at(0, il).n_res < NE && layer_at(0, il).host_blobs != nullptr) {
             any_offloaded = true;
             break;
         }
@@ -3630,7 +3993,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 }
                 const size_t cut = gp.vram_pool_bytes - need;
                 for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
-                    const Layer& l = layers_[(size_t) il];
+                    const Layer& l = layer_at(gi, il);
                     if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > cut && l.host_blobs == nullptr && !l.ssd_backed) {
                         fits = false;
                         break;
@@ -3653,7 +4016,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             Gpu& gp = gpus_[(size_t) gi];
             const size_t cut = gp.vram_pool_bytes - borrow_bytes;
             for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
-                const Layer& l = layers_[(size_t) il];
+                const Layer& l = layer_at(gi, il);
                 if (l.n_res > 0 && l.vram_pool_off + (size_t) l.n_res * l.blob > cut)
                     layer_borrowed[(size_t) il] = true;
             }
@@ -3764,7 +4127,216 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         }
     };
 
-    if (use_stage_pipe) {
+    if (o_.tp && ngpu > 1) {
+        const bool tp_tr = std::getenv("LING_TP_TRACE") != nullptr;
+        auto tp_reduce_tile = [&](int T, auto&& emit_fn, auto&& apply_fn) {
+            std::mutex emu;
+            std::string eerr;
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    emit_fn(gi, gp);
+                    CK(cudaStreamSynchronize(gp.s));
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "tp emit GPU" + std::to_string(gi) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            tp_summer_->sum(tp_sum_host_, tp_part_host_, ngpu, (size_t) T * (size_t) E, (size_t) T * (size_t) E);
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    apply_fn(gi, gp);
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "tp apply GPU" + std::to_string(gi) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+        };
+
+        for (int blk = 0; blk < n_blocks; ++blk) {
+            if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) break;
+            const int off = blk * B_max;
+            const int B = std::min(B_max, n - off);
+            const int cp0 = pos0 + off;
+            const bool is_last = (blk + 1 == n_blocks);
+
+            // Embed on GPU 0 and broadcast to all GPUs in P-token tiles
+            {
+                Gpu& g0 = gpus_[0];
+                set_dev(g0.dev);
+                for (int t0 = 0; t0 < B; t0 += P) {
+                    const int T = std::min(P, B - t0);
+                    CK(cudaMemcpyAsync(g0.pf_tok_ids, tokens + off + t0, (size_t) T * sizeof(int),
+                                       cudaMemcpyHostToDevice, g0.s));
+                    if (!k::emb_rows(emb_.p, emb_.type, emb_.k, g0.pf_tok_ids, T, mbufs[0].x + (size_t) t0 * E, g0.s))
+                        throw std::runtime_error("prefill: emb_rows failed");
+                }
+                if (!images_.empty()) {
+                    for (const auto& im : images_) {
+                        const int64_t ntok = (int64_t) (im.rows.size() / (size_t) E);
+                        const int64_t a0 = std::max<int64_t>(im.start, (int64_t) cp0);
+                        const int64_t a1 = std::min<int64_t>(im.start + ntok, (int64_t) (cp0 + B));
+                        if (a1 > a0) {
+                            const int64_t dst_off = a0 - (int64_t) cp0;
+                            const int64_t src_off = a0 - im.start;
+                            CK(cudaMemcpyAsync(mbufs[0].x + (size_t) dst_off * E, im.rows.data() + (size_t) src_off * E,
+                                               (size_t) (a1 - a0) * (size_t) E * sizeof(float), cudaMemcpyHostToDevice,
+                                               g0.s));
+                        }
+                    }
+                }
+                for (int t0 = 0; t0 < B; t0 += P) {
+                    const int T = std::min(P, B - t0);
+                    CK(cudaMemcpyAsync(tp_sum_host_, mbufs[0].x + (size_t) t0 * E, (size_t) T * (size_t) E * sizeof(float),
+                                       cudaMemcpyDeviceToHost, g0.s));
+                    CK(cudaStreamSynchronize(g0.s));
+                    for (int gi = 1; gi < ngpu; ++gi) {
+                        Gpu& gp = gpus_[(size_t) gi];
+                        set_dev(gp.dev);
+                        CK(cudaMemcpyAsync(mbufs[(size_t) gi].x + (size_t) t0 * E, tp_sum_host_,
+                                           (size_t) T * (size_t) E * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                    }
+                }
+            }
+
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (tp_tr) std::fprintf(stderr, "tp_trace: blk=%d L=%d attn\n", blk, il);
+                for (int t0 = 0; t0 < B; t0 += P) {
+                    const int T = std::min(P, B - t0);
+                    tp_reduce_tile(
+                        T,
+                        [&](int gi, Gpu& gp) {
+                            Layer& l = gp.tp_layers[(size_t) il];
+                            float* x_t = mbufs[(size_t) gi].x + (size_t) t0 * E;
+                            hy::rmsnorm(x_t, (size_t) E, T, E, l.attn_norm, c.eps, gp.pf_cur, (size_t) E, gp.s);
+                            if (l.kda) kda_prefill(gp, l, T, x_t, false);
+                            else mla_prefill(gp, l, T, cp0 + t0, x_t,
+                                             use_mrope ? (gp.d_mrope_pos + (cp0 - pos0) + t0) : nullptr,
+                                             use_mrope ? n : 0, false);
+                            CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * (size_t) T * (size_t) E, gp.pf_out,
+                                               (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
+                        },
+                        [&](int gi, Gpu& gp) {
+                            float* x_t = mbufs[(size_t) gi].x + (size_t) t0 * E;
+                            CK(cudaMemcpyAsync(gp.pf_out, tp_sum_host_, (size_t) T * (size_t) E * sizeof(float),
+                                               cudaMemcpyHostToDevice, gp.s));
+                            hy::add(x_t, gp.pf_out, (size_t) T * E, gp.s);
+                        });
+                }
+                if (il < c.n_dense_lead) {
+                    for (int t0 = 0; t0 < B; t0 += P) {
+                        const int T = std::min(P, B - t0);
+                        tp_reduce_tile(
+                            T,
+                            [&](int gi, Gpu& gp) {
+                                Layer& l = gp.tp_layers[(size_t) il];
+                                float* x_t = mbufs[(size_t) gi].x + (size_t) t0 * E;
+                                hy::rmsnorm(x_t, (size_t) E, T, E, l.ffn_norm, c.eps, gp.pf_cur, (size_t) E, gp.s);
+                                ffn_dense_prefill(gp, l, il, T, x_t, false);
+                                CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * (size_t) T * (size_t) E, gp.pf_out,
+                                                   (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
+                            },
+                            [&](int gi, Gpu& gp) {
+                                float* x_t = mbufs[(size_t) gi].x + (size_t) t0 * E;
+                                CK(cudaMemcpyAsync(gp.pf_out, tp_sum_host_, (size_t) T * (size_t) E * sizeof(float),
+                                                   cudaMemcpyHostToDevice, gp.s));
+                                hy::add(x_t, gp.pf_out, (size_t) T * E, gp.s);
+                            });
+                    }
+                } else {
+                    if (tp_tr) std::fprintf(stderr, "tp_trace: blk=%d L=%d moe\n", blk, il);
+                    std::mutex emu;
+                    std::string eerr;
+                    tp_crew_->start([&](int gi) {
+                        try {
+                            Gpu& gp = gpus_[(size_t) gi];
+                            set_dev(gp.dev);
+                            ffn_moe_prefill_macro(gi, gp.tp_layers[(size_t) il], il, B, is_last,
+                                                  layer_borrowed[(size_t) il], mbufs, true);
+                            CK(cudaStreamSynchronize(gp.s));
+                        } catch (const std::exception& e) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            if (eerr.empty()) eerr = "tp moe GPU" + std::to_string(gi) + " L" + std::to_string(il) + ": " + e.what();
+                        }
+                    });
+                    tp_crew_->wait();
+                    if (!eerr.empty()) throw std::runtime_error(eerr);
+                    for (int t0 = 0; t0 < B; t0 += P) {
+                        const int T = std::min(P, B - t0);
+                        tp_reduce_tile(
+                            T,
+                            [&](int gi, Gpu& gp) {
+                                CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * (size_t) T * (size_t) E,
+                                                   mbufs[(size_t) gi].moe + (size_t) t0 * E,
+                                                   (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
+                            },
+                            [&](int gi, Gpu& gp) {
+                                float* x_t = mbufs[(size_t) gi].x + (size_t) t0 * E;
+                                CK(cudaMemcpyAsync(gp.pf_out, tp_sum_host_, (size_t) T * (size_t) E * sizeof(float),
+                                                   cudaMemcpyHostToDevice, gp.s));
+                                hy::add(x_t, gp.pf_out, (size_t) T * E, gp.s);
+                            });
+                    }
+                }
+            }
+
+            {
+                Gpu& g0 = gpus_[0];
+                set_dev(g0.dev);
+                float* x_buf = mbufs[0].x;
+                if (mtp_loaded_ && mtp_pf_h_host_.size() >= (size_t) (off + B) * (size_t) E) {
+                    for (int t0 = 0; t0 < B; t0 += P) {
+                        const int T = std::min(P, B - t0);
+                        hy::rmsnorm(x_buf + (size_t) t0 * E, (size_t) E, T, E, out_norm_, c.eps, g0.pf_cur, (size_t) E, g0.s);
+                        CK(cudaMemcpyAsync(mtp_pf_h_host_.data() + (size_t) (off + t0) * E, g0.pf_cur,
+                                           (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, g0.s));
+                    }
+                    CK(cudaStreamSynchronize(g0.s));
+                }
+                if (is_last && all_logits_host == nullptr) {
+                    if (mtp_loaded_) {
+                        const int k_save = std::min(B, MtpWeights::kRing);
+                        const int s0 = B - k_save;
+                        hy::rmsnorm(x_buf + (size_t) s0 * E, (size_t) E, k_save, E, out_norm_, c.eps, mbufs[0].cur,
+                                    (size_t) E, g0.s);
+                        k::store_hring(mbufs[0].cur, k_save, E, mtp_.hring, MtpWeights::kRing, cp0 + s0, g0.s);
+                    }
+                    hy::rmsnorm(x_buf + (size_t) (B - 1) * E, (size_t) E, 1, E, out_norm_, c.eps, g0.hn, (size_t) E, g0.s,
+                                {g0.xq, g0.xd});
+                    iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, E, c.vocab, 1, g0.xq, g0.xd, g0.logits, (size_t) c.vocab,
+                                nullptr, 1.0f};
+                    if (!iq::mv(&j, 1, g0.s)) throw std::runtime_error("prefill: output failed");
+                }
+                if (all_logits_host != nullptr) {
+                    for (int t0 = 0; t0 < B; t0 += P) {
+                        const int T = std::min(P, B - t0);
+                        hy::rmsnorm(x_buf + (size_t) t0 * E, (size_t) E, T, E, out_norm_, c.eps, g0.pf_cur, (size_t) E, g0.s);
+                        hy::to_f16(g0.pf_cur, (size_t) E, T, E, g0.pf_x16, (size_t) E, g0.s);
+                        std::vector<float> tmp_lg((size_t) T * c.vocab);
+                        for (int r = 0; r < T; ++r) {
+                            hy::rmsnorm(x_buf + (size_t) (t0 + r) * E, (size_t) E, 1, E, out_norm_, c.eps, g0.cur,
+                                        (size_t) E, g0.s, {g0.xq, g0.xd});
+                            iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, E, c.vocab, 1, g0.xq, g0.xd, g0.logits,
+                                        (size_t) c.vocab, nullptr, 1.0f};
+                            if (!iq::mv(&j, 1, g0.s)) throw std::runtime_error("prefill: logits failed");
+                            CK(cudaMemcpyAsync(tmp_lg.data() + (size_t) r * c.vocab, g0.logits, (size_t) c.vocab * 4,
+                                               cudaMemcpyDeviceToHost, g0.s));
+                            CK(cudaStreamSynchronize(g0.s));
+                        }
+                        all_logits_host->insert(all_logits_host->end(), tmp_lg.begin(), tmp_lg.end());
+                    }
+                }
+            }
+            if (on_progress) on_progress(off + B, n);
+        }
+    } else if (use_stage_pipe) {
         // Multi-GPU macro-block stage pipeline: 1 worker thread per GPU stage, ping-pong [0/1] x buffers.
         // Stage gi produces block m into slot (m & 1), transfers it into stage gi+1's slot (m & 1), and signals
         // stage gi+1 while immediately starting block m+1 into slot ((m+1) & 1)!
@@ -4050,7 +4622,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             std::fprintf(stderr, "ling prompt: WARNING tiny prefill window (B=%d for n=%d tokens)\n", B_max, n);
         }
     }
-    return gpus_.back().logits;
+    return (o_.tp && ngpu > 1) ? gpus_[0].logits : gpus_.back().logits;
 }
 
 // ------------------------------ windowed decode & MTP speculative loop ------------------------------
@@ -4058,7 +4630,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
 void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     (void) il;
     const Config& c = c_;
-    const int DI = c.d_inner(), H = c.n_head;
+    const int DI = gp.tp_di, H = gp.tp_h;
     cudaStream_t s = gp.s;
     float* q_buf = l.w_kda_buf;
     float* k_buf = q_buf + (size_t) kMaxWin * DI;
@@ -4093,7 +4665,7 @@ void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
 void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     (void) il;
     const Config& c = c_;
-    const int H = c.n_head, KL = c.kv_lora, R = c.n_rot;
+    const int H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
 
     iq::MvJob j[3] = {
@@ -4136,26 +4708,28 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     if (add_to_x) hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
 }
 
-void Model::ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm) {
+void Model::ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial) {
     const Config& c = c_;
     cudaStream_t s = gp.s;
     iq::MvJob j[2] = {
         {l.fg.p, l.fg.ld, l.fg.type, l.fg.k, l.fg.n, W, gp.xq, gp.xd, gp.gu, (size_t) l.fg.n, nullptr, 1.0f},
-        {l.fu.p, l.fu.ld, l.fu.type, l.fu.k, l.fu.n, W, gp.xq, gp.xd, gp.gu + (size_t) W * c.n_ff, (size_t) l.fu.n, nullptr, 1.0f},
+        {l.fu.p, l.fu.ld, l.fu.type, l.fu.k, l.fu.n, W, gp.xq, gp.xd, gp.gu + (size_t) W * gp.tp_ff, (size_t) l.fu.n, nullptr, 1.0f},
     };
     if (!iq::mv(j, 2, s)) throw std::runtime_error("ffn_win: type not supported");
-    k::swiglu_clamp_out(gp.gu, gp.gu + (size_t) W * c.n_ff, W, c.n_ff, c.clamp_shexp[il], nullptr, gp.ehq, gp.ehd, nullptr, s);
+    k::swiglu_clamp_out(gp.gu, gp.gu + (size_t) W * gp.tp_ff, W, gp.tp_ff, c.clamp_shexp[il], nullptr, gp.ehq, gp.ehd, nullptr, s);
     iq::MvJob d{l.fd.p, l.fd.ld, l.fd.type, l.fd.k, l.fd.n, W, gp.ehq, gp.ehd, gp.out, (size_t) l.fd.n, nullptr, 1.0f};
     if (!iq::mv(&d, 1, s)) throw std::runtime_error("ffn_win: down type not supported");
+    if (tp_partial) return;
     if (next_norm != nullptr) k::add_rmsnorm_q8(gp.x, gp.out, next_norm, W, c.n_embd, c.eps, gp.cur, gp.xq, gp.xd, s);
     else hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
 }
 
-void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm) {
+void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial) {
     const Config& c = c_;
-    const int E = c.n_embd, FE = c.n_ff_exp, FS = c.n_ff_shexp, NU = c.n_used;
+    const int E = c.n_embd, FE = c.n_ff_exp, FS = gp.tp_sh, NU = c.n_used;
     cudaStream_t s = gp.s;
-    const bool use_lane = (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
+    const bool tp_slave = o_.tp && gpus_.size() > 1 && l.dev_idx > 0;
+    const bool use_lane = !tp_slave && (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
                           (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
 
     auto run_shared = [&](cudaStream_t st) {
@@ -4170,6 +4744,11 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     };
 
     auto finish_add = [&] {
+        if (tp_partial) {
+            CK(cudaMemcpyAsync(gp.out, gp.moe, (size_t) W * (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            hy::add(gp.out, gp.shout, (size_t) W * E, s);
+            return;
+        }
         if (next_norm != nullptr) k::add2_rmsnorm_q8(gp.x, gp.moe, gp.shout, next_norm, W, E, c.eps, gp.cur, gp.xq, gp.xd, s);
         else k::add2(gp.x, gp.moe, gp.shout, (int64_t) W * E, s);
     };
@@ -4192,7 +4771,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
     else
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
-    last_kernel_ = "router_grouped_win";
+    if (!o_.tp || l.dev_idx == 0) last_kernel_ = "router_grouped_win";
     k::router_grouped(gp.rlog, l.rb_dev, W, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids, gp.d_w, s, gp.d_route_err);
 
     hy::dup_rows_q8(gp.xq, gp.xd, W, E, gp.x2q, gp.x2d, s);
@@ -4233,8 +4812,15 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
 
     if (!use_lane) {
-        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1, l.n_res > 0 && !o_.repeatable, 0.98f, s);
-        hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        if (tp_slave && l.n_res == 0) {
+            CK(cudaMemsetAsync(gp.moe, 0, (size_t) W * E * sizeof(float), s));
+            CK(cudaStreamWaitEvent(s, gp.ev_sh, 0));
+            finish_add();
+            return;
+        }
+        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, tp_slave ? 0 : -1,
+                              !tp_slave && l.n_res > 0 && !o_.repeatable, 0.98f, s);
+        if (!tp_slave) hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
                           s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, groups, W, s)) throw std::runtime_error("moe_win: gate_up failed");
@@ -4296,7 +4882,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             const int idx = t * NU + j2;
             const int eid = rp.ids[idx];
             if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
-            if (rp.who[idx] == 1) {
+            if (rp.who[idx] == 1 && (!o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
                 entries.push_back({o_.lane_parity ? (int) entry_slots.size() : t, eid, o_.lane_parity ? 1.0f : rp.w[idx]});
                 entry_slots.push_back(idx);
             }
@@ -4328,7 +4914,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
 
     // Async background promotion (same race-free policy as T=1)
-    if (!o_.repeatable && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr && l.host_pinned) {
+    if (!o_.tp && !o_.repeatable && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr && l.host_pinned) {
         if (!l.cpu_cache_ready) {
             if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
             if ((int) l.h_score.size() != c.n_expert) l.h_score.assign((size_t) c.n_expert, 0.0f);
@@ -4431,6 +5017,90 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
     promo_rr_ = c_.n_dense_lead + ((pos0 * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
+    if (o_.tp && ngpu > 1) {
+        const int E = c_.n_embd;
+        const size_t w_floats = (size_t) W * (size_t) E;
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            set_dev(gp.dev);
+            k::set_step_win(gp.d_step, gp.d_tok_win, gp.d_pos_win, tokens[0], W > 1 ? tokens[1] : 0,
+                            W > 2 ? tokens[2] : 0, W > 3 ? tokens[3] : 0, W, pos0, rope_delta_, gp.s);
+        }
+        {
+            Gpu& g0 = gpus_[0];
+            set_dev(g0.dev);
+            if (!k::emb_rows(emb_.p, emb_.type, emb_.k, g0.d_tok_win, W, g0.x, g0.s))
+                throw std::runtime_error("emb_rows_win: type not supported");
+            CK(cudaMemcpyAsync(tp_sum_host_, g0.x, w_floats * sizeof(float), cudaMemcpyDeviceToHost, g0.s));
+            CK(cudaStreamSynchronize(g0.s));
+            for (int gi = 1; gi < ngpu; ++gi) {
+                Gpu& gp = gpus_[(size_t) gi];
+                set_dev(gp.dev);
+                CK(cudaMemcpyAsync(gp.x, tp_sum_host_, w_floats * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+            }
+        }
+        for (int il = 0; il < c_.n_layers; ++il) {
+            std::mutex emu;
+            std::string eerr;
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    Layer& l = gp.tp_layers[(size_t) il];
+                    if (il == 0) {
+                        hy::rmsnorm(gp.x, (size_t) E, W, E, l.attn_norm, c_.eps, gp.cur, (size_t) E, gp.s, {gp.xq, gp.xd});
+                    } else {
+                        CK(cudaMemcpyAsync(gp.out, tp_sum_host_, w_floats * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                        k::add_rmsnorm_q8(gp.x, gp.out, l.attn_norm, W, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                    }
+                    if (l.kda) kda_decode_win(gp, l, il, W, false);
+                    else mla_decode_win(gp, l, il, W, false);
+                    CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * w_floats, gp.out, w_floats * sizeof(float),
+                                       cudaMemcpyDeviceToHost, gp.s));
+                    CK(cudaStreamSynchronize(gp.s));
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "win attn GPU" + std::to_string(gi) + " L" + std::to_string(il) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            tp_summer_->sum(tp_sum_host_, tp_part_host_, ngpu, w_floats, w_floats);
+
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    Layer& l = gp.tp_layers[(size_t) il];
+                    CK(cudaMemcpyAsync(gp.out, tp_sum_host_, w_floats * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                    k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, W, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                    if (il < c_.n_dense_lead) ffn_dense_decode_win(gp, l, il, W, nullptr, true);
+                    else ffn_moe_decode_win(gp, l, il, W, nullptr, true);
+                    CK(cudaMemcpyAsync(tp_part_host_ + (size_t) gi * w_floats, gp.out, w_floats * sizeof(float),
+                                       cudaMemcpyDeviceToHost, gp.s));
+                    CK(cudaStreamSynchronize(gp.s));
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "win ffn GPU" + std::to_string(gi) + " L" + std::to_string(il) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            tp_summer_->sum(tp_sum_host_, tp_part_host_, ngpu, w_floats, w_floats);
+        }
+        {
+            Gpu& g0 = gpus_[0];
+            set_dev(g0.dev);
+            CK(cudaMemcpyAsync(g0.out, tp_sum_host_, w_floats * sizeof(float), cudaMemcpyHostToDevice, g0.s));
+            k::add_rmsnorm_q8(g0.x, g0.out, out_norm_, W, E, c_.eps, g0.cur, g0.xq, g0.xd, g0.s);
+            if (mtp_loaded_) k::store_hring(g0.cur, W, E, mtp_.hring, MtpWeights::kRing, pos0, g0.s);
+            iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, W, g0.xq, g0.xd, g0.logits,
+                        (size_t) out_w_.n, nullptr, 1.0f};
+            if (!iq::mv(&j, 1, g0.s)) throw std::runtime_error("output_win: type not supported");
+        }
+        check_route_and_fault("step_window");
+        return gpus_[0].logits;
+    }
     const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ && o_.seam_dir.empty();
     const int wi = W - 1;
 
@@ -4457,7 +5127,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
             decode_segment_win(gi, W, false);
         }
     }
-    Gpu& gl = gpus_.back();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
     set_dev(gl.dev);
     if (mtp_loaded_) k::store_hring(gl.cur, W, c_.n_embd, mtp_.hring, MtpWeights::kRing, pos0, gl.s);
     check_route_and_fault("step_window");
@@ -4467,23 +5137,27 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
 void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
     if (W <= 1) return;
     const Config& c = c_;
-    const int DI = c.d_inner(), H = c.n_head;
+    const int ngpu = (int) gpus_.size();
+    const int n_copies = (o_.tp && ngpu > 1) ? ngpu : 1;
     for (int il = 0; il < c.n_layers; ++il) {
-        Layer& l = layers_[(size_t) il];
-        if (!l.kda) continue;
-        Gpu& gp = gpus_[(size_t) l.dev_idx];
-        set_dev(gp.dev);
-        float* q_buf = l.w_kda_buf;
-        float* k_buf = q_buf + (size_t) kMaxWin * DI;
-        float* v_buf = k_buf + (size_t) kMaxWin * DI;
-        float* kc_buf = v_buf + (size_t) kMaxWin * DI;
-        float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
-        float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
-        float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
-        if (n_accept < W) {
-            k::kda_conv_rollback(l.conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state, gp.s);
+        if (!c.kda[il]) continue;
+        for (int gi_tp = 0; gi_tp < n_copies; ++gi_tp) {
+            Layer& l = (o_.tp && ngpu > 1) ? gpus_[(size_t) gi_tp].tp_layers[(size_t) il] : layers_[(size_t) il];
+            Gpu& gp = gpus_[(size_t) l.dev_idx];
+            const int DI = gp.tp_di, H = gp.tp_h;
+            set_dev(gp.dev);
+            float* q_buf = l.w_kda_buf;
+            float* k_buf = q_buf + (size_t) kMaxWin * DI;
+            float* v_buf = k_buf + (size_t) kMaxWin * DI;
+            float* kc_buf = v_buf + (size_t) kMaxWin * DI;
+            float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
+            float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
+            float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+            if (n_accept < W) {
+                k::kda_conv_rollback(l.conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state, gp.s);
+            }
+            k::kda_commit_window(kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, n_accept, W, H, c.kda_head, gp.s);
         }
-        k::kda_commit_window(kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, n_accept, W, H, c.kda_head, gp.s);
     }
     if (mtp_loaded_) {
         if ((int) mtp_tokens_.size() < pos0 + n_accept) mtp_tokens_.resize((size_t) (pos0 + n_accept), 0);
@@ -4492,7 +5166,7 @@ void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
 }
 
 void Model::argmax_rows(const float* logits_dev, int W, int* out_ids) {
-    Gpu& gl = gpus_.back();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
     set_dev(gl.dev);
     k::argmax_rows_f32(logits_dev, W, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_arg_rows, gl.s);
     CK(cudaMemcpyAsync(gl.h_arg_rows, gl.d_arg_rows, (size_t) W * sizeof(int), cudaMemcpyDeviceToHost, gl.s));
@@ -4508,7 +5182,7 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
     const Config& c = c_;
     const int E = c.n_embd, KL = c.kv_lora, R = c.n_rot;
     Gpu& g0 = gpus_[0];
-    Gpu& gl = gpus_.back();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
     const int P = std::max(1, gl.pf_cap);
     const int pairs = n - 1;
     float *tmp_eh = nullptr, *tmp_h = nullptr, *tmp_emb = nullptr;
@@ -4561,7 +5235,7 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
     if (!mtp_loaded_ || max_k <= 0 || base_pos <= 0) return;
     wait_warmup();
     check_token_id(base_tok, "mtp_draft");
-    Gpu& gl = gpus_.back();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
     const int E = c_.n_embd;
 
     const int lo = std::max(mtp_done_, std::max(0, base_pos - MtpWeights::kRing + 1));
@@ -4614,7 +5288,7 @@ const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) 
     const Config& c = c_;
     const int E = c.n_embd;
     Gpu& g0 = gpus_[0];
-    Gpu& gl = gpus_.back();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
 
     set_dev(g0.dev);
     k::set_step(g0.d_step, next_token, pos, pos + 1, rope_delta_, g0.s);
@@ -4648,7 +5322,7 @@ const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) 
 // ------------------------------ utilities ------------------------------
 
 int Model::argmax_logits(const float* logits_dev) {
-    Gpu& gl = gpus_.back();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
     set_dev(gl.dev);
     k::argmax_f32(logits_dev, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_arg_out, gl.s);
     CK(cudaMemcpyAsync(gl.h_arg_out, gl.d_arg_out, sizeof(int), cudaMemcpyDeviceToHost, gl.s));
@@ -4728,7 +5402,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
         cut = g0.vram_pool_bytes - need;
         bool can_lend = true;
         for (int il = std::max(g0.l0, c_.n_dense_lead); il < g0.l1; ++il) {
-            Layer& l = layers_[(size_t) il];
+            Layer& l = layer_at(0, il);
             if (l.n_res <= 0) continue;
             const size_t end_off = l.vram_pool_off + (size_t) l.n_res * l.blob;
             if (end_off <= cut) continue;
@@ -4801,7 +5475,7 @@ bool Model::vlend(size_t& lent_mib, std::string& err) {
     if (g0.vram_pool != nullptr && g0.vram_pool_bytes >= need) {
         const size_t cut = g0.vram_pool_bytes - need;
         for (int il = std::max(g0.l0, c_.n_dense_lead); il < g0.l1; ++il) {
-            Layer& l = layers_[(size_t) il];
+            Layer& l = layer_at(0, il);
             if (l.n_res <= 0) continue;
             const size_t end_off = l.vram_pool_off + (size_t) l.n_res * l.blob;
             if (end_off <= cut) continue;
@@ -4876,7 +5550,7 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
     snap.mla_lat.clear();
     snap.mla_kpe.clear();
     for (int il = 0; il < c.n_layers; ++il) {
-        const Layer& l = layers_[(size_t) il];
+        const Layer& l = layer_at(0, il);
         const Gpu& gp = gpus_[(size_t) l.dev_idx];
         cudaSetDevice(gp.dev);
         if (l.kda) {
@@ -4924,7 +5598,7 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     }
     size_t ki = 0, mi = 0;
     for (int il = 0; il < c.n_layers; ++il) {
-        Layer& l = layers_[(size_t) il];
+        Layer& l = layer_at(0, il);
         Gpu& gp = gpus_[(size_t) l.dev_idx];
         set_dev(gp.dev);
         if (l.kda) {

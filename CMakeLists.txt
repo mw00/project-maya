@@ -1240,7 +1240,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR (MAYA_ENABLE_HIP AND NOT WIN32)))
     add_executable(maya-ling src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
                              src/ling/ling_parity.cpp
-                             src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
+                             src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
                              src/kernels/cuda/glmd_dec.cu src/kernels/cuda/glmd_batch.cu
                              src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_lane_parity.cpp
                              src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu)

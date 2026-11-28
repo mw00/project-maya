@@ -1494,7 +1494,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 static void print_usage(FILE* f) {
     std::fprintf(f,
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
-                 "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
+                 "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]] [--tp [auto|H0,H1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
@@ -1548,6 +1548,13 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-gib") opt.expert_vram_gib = std::atof(val("--expert-vram-gib").c_str());
         else if (a == "--pin-ram-gib") opt.pin_ram_gib = std::atof(val("--pin-ram-gib").c_str());
         else if (a == "--gpus" || a == "--device") opt.gpus = parse_ints(val(a.c_str()));
+        else if (a == "--tp") {
+            opt.tp = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string v = val("--tp");
+                if (v != "auto") opt.tp_heads = parse_ints(v);
+            }
+        }
         else if (a == "--offload") {
             const std::string m = val("--offload");
             if (m == "auto") opt.offload = ling::OffloadMode::kAuto;
@@ -1642,6 +1649,14 @@ int main(int argc, char** argv) {
     if (bench_lane) {
         const bool ok = ling::par::bench_lane_verify(300);
         return ok ? 0 : 1;
+    }
+    if (opt.tp && opt.gpus.size() > 1) {
+        if (opt.load_mtp || spec_k != 0) {
+            std::fprintf(stderr, "maya-ling: --tp disables --mtp/speculative window (windowed MLA requires unsplit heads)\n");
+        }
+        opt.load_mtp = false;
+        spec_k = 0;
+        lookup_mode = 0;
     }
     log_env_settings();
     if (gguf.empty() || (!serve_mode && ids_file.empty() && prompt.empty() && vision_dump_emb.empty())) {
