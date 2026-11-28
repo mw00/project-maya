@@ -7570,11 +7570,12 @@ int main(int argc, char** argv) {
             const int head_rows = head ? (int) (head->elements() / c.C) : 201024;
             // (the fold reads an FP16 head or a planar Q8_0 one: on the layout that keeps the dense weights as their blocks,
             //  a head of another type - UD-IQ3_XXS's is Q5_K, a 150 GB Inkling-2-Small's Q6_K - gets an FP16 copy for
-            //  the drafter where every expert stays in VRAM and it has the room (head_f16_b, counted below); the
-            //  model's own logits still come from the blocks, so its answers are the same with the drafter and without)
+            //  the drafter where every expert stays in VRAM, or on the offload path out of the experts' tier, where it
+            //  has the room (head_f16_b, counted below); the model's own logits still come from the blocks, so its
+            //  answers are the same with the drafter and without.  Inkling 2 Mini's heads are Q8_0: no copy)
             const bool head_q8 = head && (int) head->type == k::kQ8_0 && c.C % 128 == 0;
             const size_t head_f16_b = model_drafter && g_dense_q8 && !head_q8 ? (size_t) head_rows * c.C * 2 : 0;
-            if (head_f16_b && !(head && g_fast_want && k::block_values((int) head->type))) {
+            if (head_f16_b && !(head && (g_fast_want || off_layout) && k::block_values((int) head->type))) {
                 std::printf("NOTE maya-ik2: the drafter left out: the output head is %s, and the fold reads an FP16 or a "
                             "planar Q8_0 one\n",
                             head ? head->type_name() : "missing");
@@ -7597,7 +7598,7 @@ int main(int argc, char** argv) {
                 bool ok = false;
                 for (const auto& t : tries) {
                     ik2::draft::plan_context_rows(t.first == ctx ? 0 : t.first);
-                    need = draft_room(draft_path, ctx, chunk, c, head_rows, t.second);
+                    need = draft_room(draft_path, ctx, chunk, c, head_rows, t.second) + head_f16_b;
                     why.clear();
                     if ((ok = room_ok(need, why))) {
                         g_draft_kv8 = t.second ? 1 : 0;
