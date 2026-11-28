@@ -150,11 +150,12 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
         text = "\n".join(engine_lines).lower()
         if family in ("glm", ""):
             said = "MTP" if "glm mtp:" in text else "DFlash2" if "glm dflash" in text else ""
-        elif family == "deepseek":
-            said = "DSpark" if re.search(r"^dspark", text, re.M) else ""
-        said = said or "no drafting"
+        elif family == "deepseek":           # (the CLI's 'dspark: ...' line, the server's '... (DSpark 12 of 20)')
+            said = "DSpark" if re.search(r"^dspark|\(dspark \d", text, re.M) else ""
     acc = sum(x["d_acc"] for x in answers)
     off = sum(x["d_off"] for x in answers)
+    if not said:                             # (drafts offered: drafting was on, whatever the log called it)
+        said = "drafting on" if off > 0 else "no drafting"
     return said + (f", {100.0 * acc / off:.0f}% of drafts accepted" if off > 0 and acc <= off else "")
 
 

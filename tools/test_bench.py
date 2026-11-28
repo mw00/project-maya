@@ -234,6 +234,16 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.drafting_choice([], {}, ["dspark: x"], [], "ik2"), "no drafting")
         self.assertEqual(MB.drafting_choice([], {}, ["dspark: 3 drafts"], [], "deepseek"), "DSpark")
 
+    def test_drafting_choice_of_deepseek_served(self):
+        # (DSpark is on by default: no flag, and the server's line has it mid-line - not 'no drafting')
+        a = [MB.parse_done("DONE 256 9 1 2 length 150 200 0".split())]
+        line = "maya ds4 serve: drafts 150 of 200 kept (DSpark 150 of 200); 1.6 tokens a round"
+        self.assertEqual(MB.drafting_choice([], {}, [line], a, "deepseek"), "DSpark, 75% of drafts accepted")
+        self.assertEqual(MB.drafting_choice(["--dspark", "off"], {}, [], [], "deepseek"), "DSpark off")
+        self.assertEqual(MB.drafting_choice([], {}, ["maya ds4 serve: ready"], [], "deepseek"), "no drafting")
+        # (drafts offered but no line naming the drafter: drafting was on)
+        self.assertEqual(MB.drafting_choice([], {}, [], a, "hy4"), "drafting on, 75% of drafts accepted")
+
     def test_drafting_choice_of_a_first_start(self):
         # (the plan line names every source the engine loaded; the measurement's line says what was kept)
         plan = "drafting: the drafter and the prompt lookup, 1.54 GiB of VRAM from the experts' tier with the window's"
