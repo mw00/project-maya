@@ -53,6 +53,17 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.default_thinking_budget(cfg), 0)
         self.assertEqual(Q.config_label(cfg), "Inkling 2 Small · IQ2_XXS-mix")
 
+    def test_parallel_refusal_names_the_model(self):
+        """--parallel on Inkling 2: the refusal names the model the config (or the setup's options) runs."""
+        small_cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_QUANT}}
+        mini_cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
+        for a, cfg, name in ((args(parallel=2), small_cfg, "Inkling 2 Small"), (args(parallel=2), mini_cfg, "Inkling 2 Mini"),
+                             (small(parallel=2), None, "Inkling 2 Small"), (args(parallel=2), None, "Inkling 2 Mini")):
+            said = refusal(lambda: maya.check_parallel(a, "ik2", cfg))
+            self.assertIn(f"{name} serves one request at a time", said)
+            self.assertNotIn("Inkling 2 Small" if name.endswith("Mini") else "Inkling 2 Mini", said)
+        maya.check_parallel(args(), "ik2", small_cfg)                     # (not asked: nothing)
+
 
 class Manifest(unittest.TestCase):
     def test_pinned(self):
