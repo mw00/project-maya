@@ -452,11 +452,17 @@ def run() -> int:
         verb = "put aside" if action == "write" else "took up"
         suffix = "on disk" if action == "write" else "from disk"
         pattern = re.compile(
-            rf"session cache: {re.escape(verb)} (\d+) tokens {re.escape(suffix)}(?: \([^\n)]*\))? in ([\d.]+) ms"
+            rf"session cache: {re.escape(verb)} (\d+) tokens {re.escape(suffix)}"
+            r"(?: \((\d+) bytes written, (\d+) KV tokens reused\))? in ([\d.]+) ms"
         )
         log = log_path.read_text(encoding="utf-8", errors="replace")
         matches = [
-            {"tokens": int(match.group(1)), "milliseconds": float(match.group(2))}
+            {
+                "tokens": int(match.group(1)),
+                "bytes_written": int(match.group(2) or 0),
+                "kv_tokens_reused": int(match.group(3) or 0),
+                "milliseconds": float(match.group(4)),
+            }
             for match in pattern.finditer(log)
         ]
         adequate = [event for event in matches if event["tokens"] >= minimum_tokens]
@@ -584,6 +590,8 @@ def run() -> int:
         close(disk, "disk-pass")
 
     disk_write_tokens = require_disk_event(out / "disk-pass.stderr.log", "write", a2_snapshot_len)
+    if disk_write_tokens["kv_tokens_reused"] != a1_snapshot_len or disk_write_tokens["bytes_written"] == 0:
+        raise FixtureError(f"A follow-up should append KV after the first {a1_snapshot_len} tokens: {disk_write_tokens}")
     disk_restore_tokens = require_disk_event(out / "disk-pass.stderr.log", "read", a1_snapshot_len)
     disk_files = sorted(cache_dir.rglob("*.ik2"))
     if not disk_files:

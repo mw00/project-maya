@@ -482,13 +482,21 @@ Parked state is transferred through a reusable 1 MiB buffer, plus prompt metadat
 sliding-window snapshots. The operating system can still use its reclaimable file cache. Linux is asked to drop the
 file's cached pages after the transfer.
 
+When a checkpoint extends a saved prefix, Maya appends only the new full-context K / V rows to its `.kv` file,
+including full-context DSpark rows where present. The `.ik2` checkpoint records the new prompt metadata, convolution
+state and sliding windows, including capped drafter rings. For example, going from 100K to 110K tokens appends
+10K tokens of full-context K / V and refreshes the rolling state. The latest checkpoint replaces that prefix's
+previous checkpoint. A diverged prompt starts its own file if no complete saved prefix matches.
+The engine log reports logical file bytes written for each successful checkpoint and how many K / V tokens it reused.
+
 A matching request resumes from the longest saved token and image prefix that leaves at least one new token to
 process. When a DSpark ring would overwrite a saved prefix's rows, Maya parks the state before the write. Files
 survive ordinary restarts, and a clean shutdown also tries to save the active session. An unreadable
 snapshot is skipped or discarded so the prompt can be read again. The disk store shares `IK2_SESSION_CACHE_MIN` with
-the RAM cache. The budget applies to all completed files under the cache directory, with up to one additional
-temporary file during a write. A file is only reused by the same engine build, model files and compatible settings.
-Older incompatible files count toward the budget and age out normally. Give each running engine its own directory.
+the RAM cache. The budget applies to both files of every completed checkpoint, with temporary space for one
+manifest and its K / V append during a write. Startup discards any tail beyond the last committed checkpoint.
+A file is only reused by the same engine build, model files and compatible settings. Older incompatible files count
+toward the budget and age out normally. Give each running engine its own directory.
 
 The files contain prompt token IDs and model state. Maya creates a private subdirectory for them and locks it
 against concurrent writers. To clear saved sessions, stop the engine and remove the `maya-ik2` subdirectory of your

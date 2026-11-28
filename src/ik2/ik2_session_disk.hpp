@@ -125,10 +125,17 @@ public:
         Path path;
         uint64_t bytes;
         uint64_t key;
+        uint64_t kv_bytes;
         int pos;
         std::filesystem::file_time_type used;
     };
     using Iterator = std::list<Entry>::iterator;
+
+    struct Save {
+        bool ok = false;
+        uint64_t written = 0;   // logical bytes written for this completed checkpoint
+        int reused = 0;         // KV tokens already in the append log
+    };
 
     class Transfer {
     public:
@@ -181,30 +188,46 @@ public:
         lock_ = file(dir_ / ".lock", true, true);
         if (!lock_ || !lock_file(lock_.get())) return false;
         std::filesystem::remove(dir_ / ".tmp", ec);
+        std::vector<Path> logs;
         for (std::filesystem::directory_iterator it(dir_, ec), last; !ec && it != last; it.increment(ec)) {
             const auto& path = it->path();
-            if (path.extension() != ".ik2") continue;
+            const auto ext = path.extension();
+            if (ext != ".ik2" && ext != ".kv") continue;
             const auto stem = path.stem().u8string();
             if (stem.empty() || !std::all_of(stem.begin(), stem.end(), [](auto ch) { return ch >= '0' && ch <= '9'; }) ||
                 !std::filesystem::is_regular_file(it->symlink_status(ec)))
                 continue;
+            if (ext == ".kv") {
+                logs.push_back(path);
+                continue;
+            }
             const auto size = it->file_size(ec);
             if (ec) continue;
             const auto used = it->last_write_time(ec);
             if (ec) continue;
             File f(file(path, false));
             Header h{};
-            if (!f || !read_header(f.get(), h, size) ||
+            if (!f || !read_header(f.get(), h, size) || !recover_log(log_path(path), h.kv_bytes) ||
                 (h.key == key_ && (h.pos < static_cast<uint64_t>(min_pos) || h.pos >= static_cast<uint64_t>(context)))) {
                 f.reset();
                 std::filesystem::remove(path, ec);
                 continue;
             }
-            entries_.push_back({path, size, h.key, static_cast<int>(h.pos), used});
-            used_ += size;
+            entries_.push_back({path, size + h.kv_bytes, h.key, h.kv_bytes, static_cast<int>(h.pos), used});
+            used_ += size + h.kv_bytes;
         }
         if (ec) return false;
-        return trim(0, end());
+        for (auto path : logs) {
+            path.replace_extension(".ik2");
+            const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+                return entry.path == path;
+            });
+            if (found == entries_.end()) {
+                std::filesystem::remove(log_path(path), ec);
+                if (ec) return false;
+            }
+        }
+        return trim(0, end(), end());
     }
 
     Iterator end() { return entries_.end(); }
@@ -213,72 +236,95 @@ public:
     }
 
     Iterator find(const std::vector<int>& ids, const std::vector<uint64_t>& sig, size_t better_than,
-                  size_t max_pos) {
+                  size_t max_pos, const Entry* exclude = nullptr) {
         auto best = end();
         for (auto it = entries_.begin(); it != end(); ++it) {
             const size_t pos = static_cast<size_t>(it->pos);
-            if (it->key != key_ || pos <= better_than || pos > max_pos || (best != end() && it->pos <= best->pos)) continue;
+            if (&*it == exclude || it->key != key_ || pos <= better_than || pos > max_pos ||
+                (best != end() && it->pos <= best->pos))
+                continue;
             File f(file(it->path, false));
             Header h{};
-            if (!f || !read_header(f.get(), h, it->bytes) || h.key != key_ || h.pos != pos) continue;
+            if (!f || !read_header(f.get(), h, it->bytes - it->kv_bytes) || h.key != key_ || h.pos != pos ||
+                h.kv_bytes != it->kv_bytes)
+                continue;
             Transfer x(f.get(), false);
             if (match(x, h, ids, sig)) best = it;
         }
         return best;
     }
 
-    template <class F>
-    bool put(const std::vector<int>& ids, const std::vector<uint64_t>& sig, int pos, uint64_t state_bytes,
-             Iterator keep, F&& transfer) {
+    template <class Rolling, class Kv>
+    Save put(const std::vector<int>& ids, const std::vector<uint64_t>& sig, int pos, uint64_t rolling_bytes,
+             uint64_t kv_bytes_per_token, Iterator keep, Rolling&& rolling, Kv&& kv) {
         static_assert(sizeof(int) == 4);
-        if (pos <= 0 || pos >= context_ || static_cast<size_t>(pos) > ids.size() || state_bytes > budget_) return false;
-        const uint64_t sig_count = std::min(static_cast<size_t>(pos), sig.size());
-        Header h{magic, key_, static_cast<uint64_t>(pos), sig_count, state_bytes};
-        const uint64_t total = entry_bytes(h);
+        if (pos <= 0 || pos >= context_ || static_cast<size_t>(pos) > ids.size() || rolling_bytes > budget_)
+            return {};
+        auto base = find(ids, sig, 0, pos);
+        if (base != end() && base->pos == pos) {
+            touch(*base);
+            return {true, 0, pos};
+        }
+        // The caller is about to restore keep. Leave its manifest pointing at the old position.
+        if (base == keep && keep != end()) base = find(ids, sig, 0, pos - 1, &*keep);
+        const int old_pos = base == end() ? 0 : base->pos;
+        const uint64_t old_kv = base == end() ? 0 : base->kv_bytes;
         const uint64_t held = keep == end() ? 0 : keep->bytes;
-        if (total > budget_ - held) return false;
-        auto old = find(ids, sig, static_cast<size_t>(pos - 1), static_cast<size_t>(pos));
-        if (old != end()) {
-            touch(*old);
-            return true;
-        }
+        const uint64_t suffix = static_cast<uint64_t>(pos - old_pos);
+        const uint64_t overhead = sizeof(KvRecord) + sizeof(uint64_t);
+        if (budget_ < overhead || kv_bytes_per_token > (budget_ - overhead) / suffix) return {};
+        const KvRecord record{static_cast<uint64_t>(pos), suffix * kv_bytes_per_token};
+        const uint64_t append = sizeof record + record.bytes + sizeof(uint64_t);
+        if (old_kv > budget_ - append) return {};
+        size_t sig_count = std::min(static_cast<size_t>(pos), sig.size());
+        while (sig_count > 0 && sig[sig_count - 1] == 0) --sig_count;
+        const Header h{magic, key_, static_cast<uint64_t>(pos), sig_count, rolling_bytes, old_kv + append};
+        const uint64_t manifest = entry_bytes(h);
+        if (held > budget_ || h.kv_bytes > budget_ - held || manifest > budget_ - held - h.kv_bytes) return {};
+        const uint64_t total = manifest + h.kv_bytes;
         std::error_code ec;
-        if (std::filesystem::space(dir_, ec).available < total || ec) return false;
+        if (std::filesystem::space(dir_, ec).available < manifest + append || ec) return {};
+        const Path path = base == end() ? next_path(ec) : base->path;
+        if (ec) return {};
         const Path tmp = dir_ / ".tmp";
-        File f(file(tmp, true));
-        if (!f) return false;
-        Transfer x(f.get(), true);
-        const bool ok = std::fwrite(&h, sizeof h, 1, f.get()) == 1 &&
-                        x.write(ids.data(), h.pos * sizeof(int)) && x.write(sig.data(), h.sigs * sizeof(uint64_t)) &&
-                        transfer(x) && x.finish(total - sizeof(Header) - sizeof(uint64_t)) && sync(f.get());
-        const bool closed = std::fclose(f.release()) == 0;
-        if (!ok || !closed || !trim(total, keep)) {
+        const Path log = log_path(path);
+        if (!save_manifest(tmp, h, ids, sig, rolling)) {
             std::filesystem::remove(tmp, ec);
-            return false;
+            return {};
         }
-        Path path;
-        do {
-            path = dir_ / (std::to_string(++serial_) + ".ik2");
-        } while (std::filesystem::exists(path, ec) && !ec);
-        if (!ec) publish(tmp, path, ec);
+        if (!append_log(log, old_pos, old_kv, record, kv) || !trim(total, keep, base)) {
+            discard_append(log, old_kv);
+            std::filesystem::remove(tmp, ec);
+            return {};
+        }
+        publish(tmp, path, ec);
         if (ec) {
+            discard_append(log, old_kv);
             std::filesystem::remove(tmp, ec);
-            return false;
+            return {};
         }
-        entries_.push_back({path, total, key_, pos, std::filesystem::file_time_type::clock::now()});
+        const Entry fresh{path, total, key_, h.kv_bytes, pos, std::filesystem::file_time_type::clock::now()};
+        if (base == end()) {
+            entries_.push_back(fresh);
+        } else {
+            used_ -= base->bytes;
+            *base = fresh;
+        }
         used_ += total;
-        return true;
+        return {true, manifest + append, old_pos};
     }
 
-    template <class F>
-    bool take(Iterator it, const std::vector<int>& ids, const std::vector<uint64_t>& sig, uint64_t state_bytes,
-              F&& transfer) {
+    template <class Rolling, class Kv>
+    bool take(Iterator it, const std::vector<int>& ids, const std::vector<uint64_t>& sig, uint64_t rolling_bytes,
+              uint64_t kv_bytes_per_token, Rolling&& rolling, Kv&& kv) {
         File f(file(it->path, false));
         Header h{};
-        if (f && read_header(f.get(), h, it->bytes) && h.key == key_ && h.pos == static_cast<uint64_t>(it->pos) &&
-            h.state == state_bytes) {
+        const uint64_t manifest = it->bytes - it->kv_bytes;
+        if (f && read_header(f.get(), h, manifest) && h.key == key_ && h.pos == static_cast<uint64_t>(it->pos) &&
+            h.state == rolling_bytes && h.kv_bytes == it->kv_bytes) {
             Transfer x(f.get(), false);
-            if (match(x, h, ids, sig) && transfer(x) && x.finish(it->bytes - sizeof(Header) - sizeof(uint64_t))) {
+            if (match(x, h, ids, sig) && load_log(log_path(it->path), h, kv_bytes_per_token, kv) &&
+                rolling(x) && x.finish(manifest - sizeof(Header) - sizeof(uint64_t))) {
                 evict_pages(f.get());
                 touch(*it);
                 return true;
@@ -291,9 +337,12 @@ public:
 
 private:
     struct Header {
-        uint64_t magic, key, pos, sigs, state;
+        uint64_t magic, key, pos, sigs, state, kv_bytes;
     };
-    static constexpr uint64_t magic = 0x314b534944324b49ULL;   // IK2DISK1
+    struct KvRecord {
+        uint64_t end, bytes;   // positions since the previous record, with a checksum after the payload
+    };
+    static constexpr uint64_t magic = 0x324b534944324b49ULL;   // IK2DISK2
     struct CloseFile {
         void operator()(std::FILE* file) const { std::fclose(file); }
     };
@@ -358,17 +407,17 @@ private:
 #endif
     }
 
-    static File file(const Path& path, bool save, bool lock = false) {
+    static File file(const Path& path, bool save, bool lock = false, bool update = false) {
         std::FILE* f = nullptr;
 #ifdef _WIN32
-        (void) _wfopen_s(&f, path.c_str(), lock ? L"ab+" : save ? L"wb" : L"rb");
+        (void) _wfopen_s(&f, path.c_str(), lock ? L"ab+" : update ? L"rb+" : save ? L"wb" : L"rb");
 #else
-        const int mode = lock ? O_RDWR | O_CREAT : save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
+        const int mode = lock ? O_RDWR | O_CREAT : update ? O_RDWR : save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
         const int fd = ::open(path.c_str(), mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
         if (fd >= 0) {
             struct stat st{};
             if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() && !(st.st_mode & 0077))
-                f = ::fdopen(fd, lock ? "rb+" : save ? "wb" : "rb");
+                f = ::fdopen(fd, lock || update ? "rb+" : save ? "wb" : "rb");
             if (!f) ::close(fd);
         }
 #endif
@@ -377,7 +426,7 @@ private:
 
     void publish(const Path& tmp, const Path& path, std::error_code& ec) const {
 #ifdef _WIN32
-        if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH))
+        if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
             ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
 #else
         std::filesystem::rename(tmp, path, ec);
@@ -426,7 +475,89 @@ private:
     static bool read_header(std::FILE* f, Header& h, uint64_t size) {
         return std::fread(&h, sizeof h, 1, f) == 1 && h.magic == magic &&
                h.pos > 0 && h.pos <= static_cast<uint64_t>(std::numeric_limits<int>::max()) && h.sigs <= h.pos &&
-               h.state > 0 && size >= h.state && size - h.state == entry_bytes({magic, h.key, h.pos, h.sigs, 0});
+               h.kv_bytes >= sizeof(KvRecord) + sizeof(uint64_t) &&
+               h.kv_bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+               size >= h.state && size - h.state == entry_bytes({magic, h.key, h.pos, h.sigs, 0, 0});
+    }
+
+    static Path log_path(Path path) { return path.replace_extension(".kv"); }
+
+    Path next_path(std::error_code& ec) {
+        while (!ec) {
+            Path path = dir_ / (std::to_string(++serial_) + ".ik2");
+            if (!std::filesystem::exists(path, ec) && !ec && !std::filesystem::exists(log_path(path), ec))
+                return path;
+        }
+        return {};
+    }
+
+    // The manifest only points to an fsynced prefix of the log. A crash after an append can leave extra bytes.
+    static bool recover_log(const Path& path, uint64_t committed) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) || ec) return false;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec || size < committed) return false;
+        if (size > committed) std::filesystem::resize_file(path, committed, ec);
+        return !ec;
+    }
+
+    static void discard_append(const Path& path, uint64_t committed) {
+        if (committed != 0) {
+            (void) recover_log(path, committed);
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+
+    template <class Rolling>
+    static bool save_manifest(const Path& path, const Header& h, const std::vector<int>& ids,
+                              const std::vector<uint64_t>& sig, Rolling& rolling) {
+        File f(file(path, true));
+        if (!f) return false;
+        Transfer x(f.get(), true);
+        const bool ok = std::fwrite(&h, sizeof h, 1, f.get()) == 1 &&
+                        x.write(ids.data(), h.pos * sizeof(int)) && x.write(sig.data(), h.sigs * sizeof(uint64_t)) &&
+                        rolling(x) && x.finish(entry_bytes(h) - sizeof(Header) - sizeof(uint64_t)) && sync(f.get());
+        return std::fclose(f.release()) == 0 && ok;
+    }
+
+    template <class Kv>
+    static bool append_log(const Path& path, int begin, uint64_t committed, const KvRecord& rec, Kv& kv) {
+        if (committed && !recover_log(path, committed)) return false;
+        File f(file(path, true, false, committed != 0));
+        if (!f) return false;
+#ifdef _WIN32
+        if (_fseeki64(f.get(), 0, SEEK_END) != 0) return false;
+#else
+        if (::fseeko(f.get(), 0, SEEK_END) != 0) return false;
+#endif
+        Transfer x(f.get(), true);
+        const bool ok = std::fwrite(&rec, sizeof rec, 1, f.get()) == 1 &&
+                        kv(x, begin, static_cast<int>(rec.end)) && x.finish(rec.bytes) && sync(f.get());
+        return std::fclose(f.release()) == 0 && ok;
+    }
+
+    template <class Kv>
+    static bool load_log(const Path& path, const Header& h, uint64_t kv_bytes_per_token, Kv& kv) {
+        File f(file(path, false));
+        if (!f) return false;
+        constexpr uint64_t overhead = sizeof(KvRecord) + sizeof(uint64_t);
+        uint64_t begin = 0, remaining = h.kv_bytes;
+        while (remaining > 0) {
+            KvRecord rec{};
+            if (remaining < overhead || std::fread(&rec, sizeof rec, 1, f.get()) != 1 ||
+                rec.end <= begin || rec.end > h.pos || rec.bytes > remaining - overhead)
+                return false;
+            const uint64_t delta = rec.end - begin;
+            if (rec.bytes / delta != kv_bytes_per_token || rec.bytes % delta != 0) return false;
+            Transfer x(f.get(), false);
+            if (!kv(x, static_cast<int>(begin), static_cast<int>(rec.end)) || !x.finish(rec.bytes)) return false;
+            remaining -= rec.bytes + overhead;
+            begin = rec.end;
+        }
+        evict_pages(f.get());
+        return begin == h.pos;
     }
 
     static bool match(Transfer& x, const Header& h, const std::vector<int>& ids, const std::vector<uint64_t>& sig) {
@@ -452,16 +583,19 @@ private:
         std::error_code ec;
         std::filesystem::remove(it->path, ec);
         if (ec) return false;
+        std::filesystem::remove(log_path(it->path), ec);
+        if (ec) return false;
         used_ -= it->bytes;
         entries_.erase(it);
         return true;
     }
 
-    bool trim(uint64_t incoming, Iterator keep) {
-        while (incoming > budget_ || used_ > budget_ - incoming) {
+    bool trim(uint64_t incoming, Iterator keep, Iterator replaced) {
+        const uint64_t credit = replaced == end() ? 0 : replaced->bytes;
+        while (incoming > budget_ || used_ - credit > budget_ - incoming) {
             auto lru = end();
             for (auto it = entries_.begin(); it != end(); ++it)
-                if (it != keep && (lru == end() || it->used < lru->used)) lru = it;
+                if (it != keep && it != replaced && (lru == end() || it->used < lru->used)) lru = it;
             if (lru == end() || !erase(lru)) return false;
         }
         return true;

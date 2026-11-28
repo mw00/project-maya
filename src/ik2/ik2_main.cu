@@ -12095,7 +12095,7 @@ int main(int argc, char** argv) {
             int device;   // -1 for the snapshot's host-side sliding windows
             cudaStream_t stream;
         };
-        auto disk_spans = [&](Snap& sn, int pos) {
+        auto disk_rolling_spans = [&](Snap& sn, int pos) {
             std::vector<DiskSpan> spans;
             const size_t cc[4] = {KD, KD, C, C};
             const size_t row_b = (size_t) KD * kv_elem_b;
@@ -12103,10 +12103,7 @@ int main(int argc, char** argv) {
                 Layer& ly = bind_visit(M, (int) l);
                 const auto stream = g_dev[ly.dev].s;
                 for (int i = 0; i < 4; ++i) spans.push_back({sn.h[l * 4 + i], 3 * cc[i] * sizeof(float), ly.dev, stream});
-                if (full_kv(ly)) {
-                    spans.push_back({g_kv_fp8 ? ly.kc8 : (uint8_t*) ly.kc, (size_t) pos * row_b, ly.dev, stream});
-                    spans.push_back({g_kv_fp8 ? ly.vc8 : (uint8_t*) ly.vc, (size_t) pos * row_b, ly.dev, stream});
-                } else {
+                if (!full_kv(ly)) {
                     const size_t n = (size_t) std::min(pos, c.window) * row_b;
                     spans.push_back({sn.kv_k[l].data(), n, -1, nullptr});
                     spans.push_back({sn.kv_v[l].data(), n, -1, nullptr});
@@ -12114,14 +12111,39 @@ int main(int argc, char** argv) {
             }
             if (drafter) {
                 std::vector<std::pair<uint8_t*, size_t>> rows;
-                const auto stream = ik2::draft::context_spans(drafter, pos, rows);
+                const auto stream = ik2::draft::context_spans(drafter, pos, ctx, rows);
                 for (const auto& [data, bytes] : rows)
                     spans.push_back({data, bytes, g_drem.dev < 0 ? 0 : g_drem.dev, stream});
             }
-            uint64_t bytes = 0;
-            for (const auto& span : spans) bytes += span.bytes;
-            return std::make_pair(std::move(spans), bytes);
+            return spans;
         };
+        auto disk_kv_spans = [&](int begin, int end) {
+            std::vector<DiskSpan> spans;
+            const size_t row_b = (size_t) KD * kv_elem_b;
+            const size_t offset = (size_t) begin * row_b, n = (size_t) (end - begin) * row_b;
+            for (size_t l = 0; l < M.V.size(); ++l) {
+                Layer& ly = bind_visit(M, (int) l);
+                if (!full_kv(ly)) continue;
+                const auto stream = g_dev[ly.dev].s;
+                uint8_t* keys = g_kv_fp8 ? ly.kc8 : (uint8_t*) ly.kc;
+                uint8_t* values = g_kv_fp8 ? ly.vc8 : (uint8_t*) ly.vc;
+                spans.push_back({keys + offset, n, ly.dev, stream});
+                spans.push_back({values + offset, n, ly.dev, stream});
+            }
+            if (drafter) {
+                std::vector<std::pair<uint8_t*, size_t>> rows;
+                const auto stream = ik2::draft::context_append_spans(drafter, begin, end, ctx, rows);
+                for (const auto& [data, bytes] : rows)
+                    spans.push_back({data, bytes, g_drem.dev < 0 ? 0 : g_drem.dev, stream});
+            }
+            return spans;
+        };
+        auto disk_span_bytes = [](const std::vector<DiskSpan>& spans) {
+            uint64_t total = 0;
+            for (const auto& span : spans) total += span.bytes;
+            return total;
+        };
+        const uint64_t disk_kv_bytes = disk_on ? disk_span_bytes(disk_kv_spans(0, 1)) : 0;
         std::vector<uint8_t> disk_buffer(disk_on ? ik2::SessionDisk::chunk_bytes : 0);
         auto disk_transfer = [&](ik2::SessionDisk::Transfer& io, const std::vector<DiskSpan>& spans, bool save) {
             for (const auto& span : spans) {
@@ -12163,10 +12185,15 @@ int main(int argc, char** argv) {
                     latest = &sn;
             if (!latest || (before_write && draft_covers(latest->pos, before_write))) return;
             const double t = now();
-            const auto [spans, bytes] = disk_spans(*latest, latest->pos);
-            if (disk.put(hist, hist_sig, latest->pos, bytes, keep, [&](auto& io) { return disk_transfer(io, spans, true); }))
-                std::fprintf(stderr, "session cache: put aside %d tokens on disk (%.0f MiB) in %.0f ms\n",
-                             latest->pos, bytes / 1048576.0, (now() - t) * 1e3);
+            const auto spans = disk_rolling_spans(*latest, latest->pos);
+            const auto saved = disk.put(hist, hist_sig, latest->pos, disk_span_bytes(spans), disk_kv_bytes, keep,
+                                        [&](auto& io) { return disk_transfer(io, spans, true); },
+                                        [&](auto& io, int begin, int end) {
+                                            return disk_transfer(io, disk_kv_spans(begin, end), true);
+                                        });
+            if (saved.ok && saved.written)
+                std::fprintf(stderr, "session cache: put aside %d tokens on disk (%llu bytes written, %d KV tokens reused) in %.0f ms\n",
+                             latest->pos, (unsigned long long) saved.written, saved.reused, (now() - t) * 1e3);
         };
         auto disk_take = [&](ik2::SessionDisk::Iterator entry, const std::vector<int>& ids,
                              const std::vector<uint64_t>& sig) {
@@ -12174,8 +12201,12 @@ int main(int argc, char** argv) {
             const double t = now();
             lend_check(M, pos);
             auto& sn = snaps[snap_next];
-            const auto [spans, bytes] = disk_spans(sn, pos);
-            if (!disk.take(entry, ids, sig, bytes, [&](auto& io) { return disk_transfer(io, spans, false); })) {
+            const auto spans = disk_rolling_spans(sn, pos);
+            if (!disk.take(entry, ids, sig, disk_span_bytes(spans), disk_kv_bytes,
+                           [&](auto& io) { return disk_transfer(io, spans, false); },
+                           [&](auto& io, int begin, int end) {
+                               return disk_transfer(io, disk_kv_spans(begin, end), false);
+                           })) {
                 std::fprintf(stderr, "session cache: unreadable disk session, reading the prompt again\n");
                 reset();
                 return 0;

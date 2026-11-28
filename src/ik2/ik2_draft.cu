@@ -1092,17 +1092,27 @@ int snapshot_rows(const DLayer& layer, int pos, bool attended_only) {
     return std::min(pos, span);
 }
 
+struct ContextBuffers {
+    uint8_t* k;
+    uint8_t* v;
+    size_t row;
+};
+
+ContextBuffers context_buffers(const Drafter* d, const DLayer& layer) {
+    const size_t kd = (size_t) d->KV * 128;
+    if (layer.kc8) return {layer.kc8, layer.vc8, kd};
+    if (layer.kc16) return {(uint8_t*) layer.kc16, (uint8_t*) layer.vc16, kd * 2};
+    return {(uint8_t*) layer.kc, (uint8_t*) layer.vc, kd * 4};
+}
+
 template <class F>
-void ctx_rows(const Drafter* d, int pos, F&& copy, bool attended_only = false) {
-    const size_t KD = (size_t) d->KV * 128;
+void ctx_rows(const Drafter* d, int pos, F&& copy, int rolling_context = 0) {
     for (const auto& l : d->L) {
-        const int w = snapshot_rows(l, pos, attended_only);
+        if (rolling_context && !l.local && l.cap >= rolling_context) continue;
+        const int w = snapshot_rows(l, pos, rolling_context != 0);
         if (w <= 0) continue;
         const int s0 = (pos - w) % l.cap, n1 = std::min(w, l.cap - s0), n2 = w - n1;
-        // (rows FP8, FP16 or F32: load's kv8, the whole-context layer's FP16, a window's F32)
-        const size_t row = KD * (l.kc8 ? 1 : l.kc16 ? 2 : 4);
-        uint8_t* kc = l.kc8 ? l.kc8 : l.kc16 ? (uint8_t*) l.kc16 : (uint8_t*) l.kc;
-        uint8_t* vc = l.kc8 ? l.vc8 : l.kc16 ? (uint8_t*) l.vc16 : (uint8_t*) l.vc;
+        const auto [kc, vc, row] = context_buffers(d, l);
         for (uint8_t* c : {kc, vc}) {
             copy(c + (size_t) s0 * row, (size_t) n1 * row);
             if (n2 > 0) copy(c, (size_t) n2 * row);
@@ -1133,8 +1143,19 @@ void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
     cu(cudaStreamSynchronize(d->s), "load_context");
 }
 
-cudaStream_t context_spans(const Drafter* d, int pos, std::vector<std::pair<uint8_t*, size_t>>& spans) {
-    ctx_rows(d, pos, [&](uint8_t* dev, size_t n) { spans.emplace_back(dev, n); }, true);
+cudaStream_t context_spans(const Drafter* d, int pos, int context, std::vector<std::pair<uint8_t*, size_t>>& spans) {
+    ctx_rows(d, pos, [&](uint8_t* dev, size_t n) { spans.emplace_back(dev, n); }, context);
+    return d->s;
+}
+
+cudaStream_t context_append_spans(const Drafter* d, int begin, int end, int context,
+                                 std::vector<std::pair<uint8_t*, size_t>>& spans) {
+    for (const auto& layer : d->L) {
+        if (layer.local || layer.cap < context) continue;
+        const auto [k, v, row] = context_buffers(d, layer);
+        spans.emplace_back(k + (size_t) begin * row, (size_t) (end - begin) * row);
+        spans.emplace_back(v + (size_t) begin * row, (size_t) (end - begin) * row);
+    }
     return d->s;
 }
 
