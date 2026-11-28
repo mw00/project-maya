@@ -145,7 +145,7 @@ in place, a layer at a time: 48 s from NVMe for UD-Q4_K_XL), and the GPU keeps a
 
 **Prompts** go through layer by layer in passes, so a pass copies each expert it misses once. The pass size comes
 from GPU 0's measured room at load: 4,096 tokens, doubled to 8,192 or 16,384 while the bigger pass's scratch stays within
-a tenth of that room (a 32 GB card: 8,192, so an 8K prompt is one sweep of the experts), never past the context
+a ninth of that room (a 32 GB card at 256K context: 8,192, so an 8K prompt is one sweep of the experts), never past the context
 (`prompt passes: N tokens` in the log; `IK2_SUP` sets it). Prompts longer than 4,096 tokens can give other last bits
 in another pass size; drafting on and off, and one to three GPUs, take the same one; the next layer's likely experts are copied while this one runs, and a pass evicts its own experts first
 (scan resistance) instead of flushing the cache. `IK2_WARM` fills the cache at load with the experts tokens pick

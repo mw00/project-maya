@@ -8840,8 +8840,9 @@ int main(int argc, char** argv) {
     //  comes from forward_prefill_sup's taps too, and GPU 0's room is counted before drafting's allocations)
     const size_t fr_sup = d == 0 ? fr_plain0 : fr;
     // The pass size from GPU 0's measured room: 4096 tokens, doubled (8192, 16384) while the bigger pass's scratch
-    // stays within a tenth of that room (a 32 GB card: 8192 - a prompt of up to 8K in one sweep of the experts, half
-    // the expert streaming of two 4096 passes, for ~1 GiB less expert tier), never past the context.
+    // stays within a ninth of that room (a 32 GB card at 256K context, 21.4 GiB: 8192 - a prompt of up to 8K in one sweep
+    // of the experts, half the expert streaming of two 4096 passes, for ~1.2 GiB less expert tier; below ~20.7 GiB, as
+    // with a longer context, 4096), never past the context.
     // (the scratch a pass of T tokens takes: this loop's T_buf-sized buffers, from the model's own sizes)
     auto sup_bytes = [&](size_t T) {
         const size_t S = T * c.K, n_blk = (size_t) (c.n_layer / c.block + 1);
@@ -8852,7 +8853,7 @@ int main(int argc, char** argv) {
         W.T_sup = 0;
         if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) {
             W.T_sup = 4096;
-            while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 10 <= fr_sup) W.T_sup *= 2;
+            while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 9 <= fr_sup) W.T_sup *= 2;
         }
         // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
         if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
