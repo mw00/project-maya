@@ -2146,10 +2146,13 @@ def setup_title(cfg: dict) -> str:
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax")
 
 
-def check_parallel(a, family: str) -> None:
+def check_parallel(a, family: str, cfg: dict | None = None) -> None:
+    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2: Mini or Small,
+    from the config when there is one, else from the setup's options)."""
     if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
+        ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
-            IK2_SHOWN if family == "ik2" else LING if family == "ling" else QWEN_SHOWN
+            ik2 if family == "ik2" else LING if family == "ling" else QWEN_SHOWN
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash; {model} serves "
              "one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
@@ -6834,7 +6837,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
     cfg = read_json(cfg_path)
-    check_parallel(a, config_family(cfg))
+    check_parallel(a, config_family(cfg), cfg)
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs, and the settings as MAYA_*)
     try:
@@ -13028,7 +13031,8 @@ def main() -> int:
             for i, c in enumerate(have, 1):
                 say(f"  {i}) {c.name}")
             pick = have[int(ask("Which one?", [str(i) for i in range(1, len(have) + 1)], "1", a.yes)) - 1]
-        check_parallel(a, config_family(read_json(pick)))
+        picked = read_json(pick)
+        check_parallel(a, config_family(picked), picked)
         if getattr(a, "fast_drafting", None):   # (a setup setting: the cache's rows are worked out with the context)
             warn(f"--fast-drafting is a setup setting of Hy4-Flash: {ME} --setup --fast-drafting {a.fast_drafting} "
                  "sets it up; this start keeps the config as it is")
