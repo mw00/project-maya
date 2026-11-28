@@ -2863,13 +2863,14 @@ bool g_split_lane_auto = false;   // (the split's mode left to split_lane_us' es
 // host memory (ram [n_layer]); the misses K x ram dealt evenly over the GPUs that fetch (fetch [nf]: an expert's copy
 // time, <= 0: that GPU fetches none), in lane parity part of them on the CPU lane first (lat + n x cpu, the count that
 // ends soonest); a GPU's experts after its copies, the resident kernels taken as twice as fast as the exact ones (gpu:
-// an expert's exact time; res > 0: the resident kernels' time measured) - lane_estimate's model, a layer at a time,
-// the slowest GPU's end.
+// an expert's exact time) - lane_estimate's model, a layer at a time, the slowest GPU's end.
+// (Inkling 2 Small on 2x V100, 256K context: the estimate's lane parity measured 11.8 tok/s on --bench against mode
+//  A's parts 9.6, though mode A ran faster at an 8K context and its IQ kernels are ~4x the exact ones - a measured
+//  mode-A kernel figure here picked A there, so it is not used)
 double split_lane_us(bool lane, const std::vector<double>& own, const std::vector<double>& ram,
                      const std::vector<int>& visits, int K, const std::vector<double>& fetch, double cpu, double lat,
-                     double gpu, double res = -1) {
+                     double gpu) {
     const int nf = (int) fetch.size(), nl = (int) ram.size();
-    const double g_res = res > 0 ? res : 0.5 * gpu;
     int n_fetch = 0;
     for (double f : fetch) n_fetch += f > 0;
     double tot = 0;
@@ -2881,7 +2882,7 @@ double split_lane_us(bool lane, const std::vector<double>& own, const std::vecto
             double t = nc > 0 ? lat + nc * cpu : 0.0;
             for (int f = 0; f < nf; ++f) {
                 const double mf = fetch[f] > 0 ? m : 0.0;
-                t = std::max(t, mf * fetch[f] + (K * own[(size_t) l * nf + f] + mf) * (lane ? gpu : g_res));
+                t = std::max(t, mf * fetch[f] + (K * own[(size_t) l * nf + f] + mf) * (lane ? gpu : 0.5 * gpu));
             }
             best = std::min(best, t);
         }
@@ -4350,55 +4351,6 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
     }
     CU(cudaSetDevice(0));
     if (g_lane && g_split_lane_auto) {   // (IK2_LANE unset: the split's mode from these timings - every link copying)
-        // (mode A's own kernels on GPU 0, timed on the experts just copied - where they are the row kernels the part
-        //  path runs (not the NVFP4 tensor cores'): Small's IQ kernels ~4x the exact ones, not the 2x the estimate
-        //  takes otherwise - on 2x V100 it chose lane parity at 10.2 tok/s where mode A made 12.1)
-#ifdef MAYA_USE_HIP
-        const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
-#else
-        const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
-#endif
-        double us_res = -1;
-        bool rows_only = true;   // (no layer's experts on the tensor cores: part_setup's rule)
-        for (const Layer& Ly : M.L)
-            rows_only = rows_only && !(exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], c.C, c.F));
-        if (rows_only) {
-            const k::OffStage& st = g_offs.stage[pool];
-            std::vector<const uint8_t*> slots(n);
-            for (int j = 0; j < n; ++j) slots[j] = st.data + (size_t) j * st.sb;
-            const uint8_t** bd = nullptr;
-            int* td = nullptr;
-            float *xd = nullptr, *sd = nullptr, *yd = nullptr;
-            uint16_t* hd = nullptr;
-            CU(cudaMalloc(&bd, (size_t) n * sizeof(void*)));
-            CU(cudaMalloc(&td, (size_t) n * 4));
-            CU(cudaMalloc(&xd, (size_t) c.C * 4));
-            CU(cudaMalloc(&sd, (size_t) n * 4));
-            CU(cudaMalloc(&yd, (size_t) n * c.C * 4));
-            CU(cudaMalloc(&hd, (size_t) n * c.F * 2));
-            const std::vector<float> ones(n, 1.0f);
-            CU(cudaMemcpy(bd, slots.data(), (size_t) n * sizeof(void*), cudaMemcpyHostToDevice));
-            CU(cudaMemset(td, 0, (size_t) n * 4));
-            CU(cudaMemcpy(xd, xr.data(), (size_t) c.C * 4, cudaMemcpyHostToDevice));
-            CU(cudaMemcpy(sd, ones.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
-            cudaEvent_t a, b;
-            CU(cudaEventCreate(&a));
-            CU(cudaEventCreate(&b));
-            for (int r = 0; r < 4; ++r) {   // (the first warms)
-                CU(cudaEventRecord(a, g_s));
-                k::experts_gate_up_swiglu(bd, td, n, Lm.ty[0], Lm.ty[1], Lm.eb[0], xd, c.C, c.F, sd, sd, c.gate_cap,
-                                          c.up_cap, hd, g_s);
-                k::experts_down(bd, n, Lm.ty[2], Lm.eb[0] + Lm.eb[1], hd, c.C, c.F, yd, g_s);
-                CU(cudaEventRecord(b, g_s));
-                CU(cudaEventSynchronize(b));
-                float ms = 0;
-                CU(cudaEventElapsedTime(&ms, a, b));
-                if (r) us_res = us_res < 0 ? 1000.0 * ms / n : std::min(us_res, 1000.0 * ms / n);
-            }
-            CU(cudaEventDestroy(a));
-            CU(cudaEventDestroy(b));
-            for (void* p : {(void*) bd, (void*) td, (void*) xd, (void*) sd, (void*) yd, (void*) hd}) CU(cudaFree(p));
-        }
         std::vector<double> own, ram;
         split_shares(M, tier, value, own, ram);
         std::vector<int> visits(c.n_layer, 0);
@@ -4406,14 +4358,12 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         const k::LaneCost& cs = g_offs.cost_h;
         std::vector<double> us0(us.size(), 0.0);   // (lane parity: GPU 0 and its CPU lane take every miss, below)
         us0[0] = us[0];
-        const double t_a = split_lane_us(false, own, ram, visits, K, us, us_cpu, cs.lat, cs.gpu[0], us_res);
+        const double t_a = split_lane_us(false, own, ram, visits, K, us, us_cpu, cs.lat, cs.gpu[0]);
         const double t_l = split_lane_us(true, own, ram, visits, K, us0, us_cpu, cs.lat, cs.gpu[0]);
         const bool lane = t_l < 0.95 * t_a;
-        char rb[64] = "";
-        if (us_res > 0) std::snprintf(rb, sizeof rb, "; mode A's kernels %.0f us an expert", us_res);
         std::printf("decode mode (the split): %s (a token's experts ~%.1f ms with the lane, ~%.1f ms without; the CPU "
-                    "lane %.0f us an expert beside the links%s)\n", lane ? "lane parity" : "A (the lane is not faster here)",
-                    t_l / 1000.0, t_a / 1000.0, us_cpu, rb);
+                    "lane %.0f us an expert beside the links)\n", lane ? "lane parity" : "A (the lane is not faster here)",
+                    t_l / 1000.0, t_a / 1000.0, us_cpu);
         if (!lane) g_lane = false, g_offs.lane.reset();
         g_split_lane_auto = false;   // (decided)
     }
