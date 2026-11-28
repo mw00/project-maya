@@ -12124,7 +12124,11 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     profile = IK2_SMALL_PROFILE if small else IK2_PROFILE   # (Inkling-2-Small: its own, where Maya has one)
     seed = str(profile)
     vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
-    if IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and profile.is_file():
+    # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
+    #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
+    apu_small = small and any(g.get("unified_memory") for g in pc.get("gpus") or [])
+    if not apu_small and IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and \
+            profile.is_file():
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
         env.pop("IK2_WARM")
