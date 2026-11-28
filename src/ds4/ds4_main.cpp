@@ -2524,13 +2524,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dys.push_back(a.tok);
                     dix.push_back(i);
                 }
-                // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another
+                // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
+                // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
                 const int nd = (int) dsv.size();
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
-                if (nd > 1 && !one_pass) {   // (more drafters than one pass holds - four with DSpark's block: a drafter
-                                             //  pass each cost more than their drafts won, so a token of each)
-                    for (int j : dix) tried[(size_t) j] = 0;
+                int cap = 0;   // (the conversations one drafter pass holds: n * T <= the window, n * (T + 1) <= it + 2)
+                if (nd > 1 && !one_pass && m.draft_block() >= 1)
+                    for (cap = std::min(nd, m.verify_max() / m.draft_block()); cap >= 2; --cap)
+                        if (cap * (m.draft_block() + 1) <= m.verify_max() + 2) break;
+                if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
+                    for (int j : dix) tried[(size_t) j] = 0;   //  than their drafts won, so a token of each)
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
@@ -2538,6 +2542,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
+                    }
+                } else if (nd > 1) {
+                    for (int j0 = 0; j0 < nd && !failed;) {
+                        int n = std::min(nd - j0, cap);
+                        while (n >= 2 && !m.can_draft_multi(&dsv[(size_t) j0], n)) --n;
+                        if (n >= 2) {
+                            std::vector<std::vector<int>> dd;
+                            std::vector<std::vector<float>> cc;
+                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err);
+                            for (int j = 0; j < n && !failed; ++j) {
+                                drafts[(size_t) dix[(size_t) (j0 + j)]] = std::move(dd[(size_t) j]);
+                                confs[(size_t) dix[(size_t) (j0 + j)]] = std::move(cc[(size_t) j]);
+                            }
+                            j0 += n;
+                        } else {   // (one a group does not hold: alone, as nd == 1 drafts)
+                            bind(dsv[(size_t) j0]);
+                            failed = !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
+                                              confs[(size_t) dix[(size_t) j0]], err);
+                            ++j0;
+                        }
                     }
                 } else
                     for (int j = 0; j < nd && !failed; ++j) {
