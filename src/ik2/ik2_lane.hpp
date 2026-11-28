@@ -33,6 +33,23 @@ struct LayerW {
     int ty_gu = 0, ty_d = 0, fmt = 0;
 };
 
+/// The NUMA placement of the experts the lane reads (Linux, 2+ nodes with CPUs): each span's pages on its node -
+/// first touched from a thread bound to that node (MPOL_BIND where the node's free and file pages hold its share,
+/// else preferred), so it must run before anything writes them (the reads, and the pinning: pinned pages never move).
+/// The caller splits each expert's gate / up / down rows into parts(), part q on node q; returns the nodes used (1:
+/// none - one node, not Linux, IK2_LANE_NUMA=0), which the Servers made after it go by (a piece's node by its rows).
+struct Span {
+    uint8_t* p = nullptr;
+    size_t bytes = 0;
+    int node = 0;
+};
+int numa_parts();                       // (the nodes a placement would use here: 1 when it would not run)
+int place(const std::vector<Span>& spans);
+/// part q of R rows split over n parts: rows [q R / n, (q + 1) R / n)
+inline int part_row(int q, int R, int n) { return (int) ((long long) q * R / n); }
+/// the share of pages of [p, p + bytes) on node `node` (a sample of up to 64 pages; -1: not known)
+double on_node(const void* p, size_t bytes, int node);
+
 /// The lane: a thread polls the job's seq (spins while jobs come, naps when they stop), runs each job's experts on
 /// the lane threads (gate / up rows and the SwiGLU, then down rows, in pieces) and writes the rows and its seq.
 class Server {
@@ -52,13 +69,17 @@ public:
     unsigned long long experts() const { return n_done_.load(); }
     /// one job run here and now (the polling thread not involved): n experts of layer l - the calibration's timing
     double time_experts(int layer, const int* e, int n, const float* x, int reps);
+    double last_gu_us() const { return t_gu_; }   // (the last job's gate / up pieces, us: tests)
 
 private:
     void loop();
     void run(uint32_t seq);
     void compute(int layer, const int* e, const float* sg, const float* su, int n, const float* x, float* y);
+    void parts_setup();
     int C_, F_;
     float gcap_, ucap_;
+    int parts_ = 1;                      // (place()'s nodes: each piece taken first by its rows' node's workers)
+    std::vector<int> gu_node_, d_node_;  // (a job's pieces' nodes, for up to kOffMaxK experts)
     std::vector<LayerW> L_;
     uint8_t *job_, *done_;
     std::unique_ptr<hy4::Lane> lane_;
@@ -68,8 +89,9 @@ private:
     std::atomic<double> us_[2];
     struct Hist {
         unsigned long long n = 0;
-        double sum = 0, max = 0;
+        double sum = 0, max = 0, gu = 0;   // (gu: the gate / up pieces' share of sum)
     };
+    double t_gu_ = 0;   // (the last compute's gate / up pieces, us)
     std::vector<Hist> hist_ = std::vector<Hist>(16);
     std::thread th_;
 };
