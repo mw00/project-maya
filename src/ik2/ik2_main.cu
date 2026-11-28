@@ -12193,14 +12193,15 @@ int main(int argc, char** argv) {
         };
         // If a later write would wrap the drafter's rings, park while the checkpoint's rows are still intact.
         // With before_write unset this is an ordinary switch or shutdown save.
-        auto disk_put = [&](ik2::SessionDisk::Iterator keep, int before_write = 0) {
+        auto disk_put = [&](ik2::SessionDisk::Iterator keep, int before_write = 0, int shared_prefix = 0) {
             if (!disk_on) return;
             Snap* latest = nullptr;
             for (auto& sn : snaps)
                 if (sn.pos >= sc_min && sn.pos <= (int) hist.size() && draft_covers(sn.pos, draft_highwater) &&
                     (!latest || sn.pos > latest->pos))
                     latest = &sn;
-            if (!latest || (before_write && draft_covers(latest->pos, before_write))) return;
+            if (!latest || latest->pos <= shared_prefix || (before_write && draft_covers(latest->pos, before_write)))
+                return;
             const double t = now();
             const auto spans = disk_rolling_spans(*latest, latest->pos);
             const auto saved = disk.put(hist, hist_sig, latest->pos, disk_span_bytes(spans), disk_kv_bytes, keep,
@@ -12399,6 +12400,8 @@ int main(int argc, char** argv) {
                     // (the same tokens again: the last logits answer)
                 } else if (best >= 0) {
                     const int sp = snaps[best].pos;
+                    // A different continuation can reuse the shared GPU snapshot and overwrite this branch's K / V.
+                    if (L < ids.size()) disk_put(disk.end(), 0, (int) L);
                     snap_copy(snaps[best], false);
                     for (auto& sn : snaps)
                         if (sn.pos > sp) sn.pos = -1;

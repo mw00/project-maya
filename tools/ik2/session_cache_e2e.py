@@ -246,6 +246,34 @@ def read_prompt(path: Path, tokenizer: Any, target_tokens: int, name: str) -> li
     return ids[:target_tokens]
 
 
+def check_shared_rewind(
+    engine: ServeEngine, shared: list[int], a_tail: list[int], b_tail: list[int],
+    spacer: list[int], max_new_tokens: int,
+) -> dict[str, Any]:
+    a_prompt = shared + a_tail
+    b_prompt = shared + b_tail
+    if a_prompt == b_prompt:
+        raise FixtureError("shared-rewind branches must have distinct suffixes")
+    engine.request(shared, 1, "shared-rewind shared prefix")
+    engine.request(spacer, 1, "shared-rewind park prefix")
+    a = engine.request(a_prompt, max_new_tokens, "shared-rewind branch A")
+    b = engine.request(b_prompt, max_new_tokens, "shared-rewind branch B")
+    if a["reused_prefix"] != len(shared) or b["reused_prefix"] != len(shared):
+        raise FixtureError("shared-rewind branches must both reuse the shorter prefix")
+    engine.request(spacer, 1, "shared-rewind park branch B")
+    expected = a["generated_tokens"][1:]
+    if not expected:
+        raise FixtureError("shared-rewind branch A needs at least two generated tokens")
+    resumed = engine.request(a_prompt + a["generated_tokens"][:1], len(expected), "shared-rewind resume branch A")
+    if resumed["reused_prefix"] != len(a_prompt):
+        raise FixtureError(
+            f"shared-rewind lost branch A: expected {len(a_prompt)} cached tokens, got {resumed['reused_prefix']}"
+        )
+    if resumed["generated_tokens"] != expected:
+        raise FixtureError("shared-rewind continuation differs from the first branch A output")
+    return {"shared_tokens": len(shared), "restored_tokens": len(a_prompt), "matched_tokens": len(expected)}
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True, help="built maya-ik2 executable")
@@ -294,6 +322,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="also test clean restart of a lone active A session, with no B request to park it",
     )
+    parser.add_argument(
+        "--check-shared-rewind",
+        action="store_true",
+        help="also test switching between branches that share a cached snapshot",
+    )
     parser.add_argument("--threads", type=int, default=8, help="engine CPU thread count")
     parser.add_argument("--gpus", type=int, default=1, help="number of GPUs for the engine")
     parser.add_argument("--timeout", type=float, default=3600.0, help="seconds to wait per startup/request/exit")
@@ -317,6 +350,8 @@ def parse_args() -> argparse.Namespace:
         parser.error(f"max-prompt-tokens must be in prompt-tokens..{MAX_PROMPT_LIMIT}")
     if args.max_new_tokens < 1 or args.cache_min < 1:
         parser.error("max-new-tokens and cache-min must be positive")
+    if args.check_shared_rewind and (args.max_new_tokens < 2 or args.prompt_tokens - args.chunk < args.cache_min):
+        parser.error("the shared-rewind check needs at least two new tokens and a cacheable prefix before the final chunk")
     if not (2 <= args.draft_window <= 8):
         parser.error("draft-window must be in 2..8")
     if args.disk_gb <= 0 or args.ram_cache_gb < 0:
@@ -669,6 +704,18 @@ def run() -> int:
         if not active_files:
             raise FixtureError(f"active-only cache directory has no persisted .ik2 sessions: {active_cache_dir}")
 
+    if args.check_shared_rewind:
+        rewind_cache = out / "shared-rewind-cache"
+        rewind = start("shared-rewind", rewind_cache, disk_gb=args.disk_gb, ram_gb=args.ram_cache_gb,
+                       engine_binary=binary)
+        try:
+            results["shared_rewind"] = check_shared_rewind(
+                rewind, a_ids[:-args.chunk], a_ids[-args.chunk:], b_ids[-args.chunk:], b_ids, args.max_new_tokens,
+            )
+        finally:
+            close(rewind, "shared-rewind")
+        require_disk_event(out / "shared-rewind.stderr.log", "read", len(a_ids))
+
     final_files = sorted(cache_dir.rglob("*.ik2"))
     disk_file_facts = [
         {"path": str(p.relative_to(cache_dir)), "bytes": p.stat().st_size}
@@ -683,6 +730,8 @@ def run() -> int:
         log_names.insert(1, "candidate-disabled")
     if args.check_active_restart:
         log_names.extend(("active-save", "active-restart"))
+    if args.check_shared_rewind:
+        log_names.append("shared-rewind")
     draft_requests = {}
     if args.draft:
         for phase in ("baseline", "candidate_disabled", "disk"):
