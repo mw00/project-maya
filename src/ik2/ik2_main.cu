@@ -8281,6 +8281,12 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
     const char* he = getenv("IK2_HOT");
     if ((he && *he && !std::atoi(he)) || !g_off || g_offs.tab || !g_offs.heat || g_tp || g_ep) return;
     const Config& c = M.c;
+    // (by default for IQ experts - Inkling 2 Small: 3x V100 256K decode 16.1 -> 28.4 tok/s warm, the same tokens;
+    //  Inkling 2 Mini's NVFP4 / Q8_0 tier measured no faster on 2x V100 at 8 GB (39.4 vs 40.3 over both orders):
+    //  IK2_HOT=1 there)
+    bool iq = false;
+    for (int l = 0; l < c.n_layer; ++l) iq = iq || lane_iq(M.L[(size_t) l].ty[0]) || lane_iq(M.L[(size_t) l].ty[2]);
+    if (!iq && !(he && *he)) return;
     const int E = c.E, nE = c.n_layer * E;
     ExpertCache& EC = g_dev[0].EC;
     g_hot.where.assign((size_t) nE, -1);
