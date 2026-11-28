@@ -309,8 +309,9 @@ inkling-2-mini-maya-l` switches it to Maya-L, `--model inkling-2-mini-ud-q4_k_xl
 | [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf`; NVFP4 experts in layers 0-19, their original bits, Q8_0 elsewhere; made from the original model) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); NVIDIA on Linux and Windows, AMD on Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU with 24 GB (every expert in memory) |
 | [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (the same layout; the setup's file before v1.1.82) | 17.6 GB | the same |
 
-- **Where it runs:** the whole model sits on one GPU, or two on Linux. The setup says so in one line and stops on a Mac, an AMD GPU on Windows,
-  two GPUs on Windows, three GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3, NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB.
+- **Where it runs:** the whole model sits on one GPU, or two on Linux (three or more with `--gpus 0,1,2`: the same split
+  over more cards, the same answers). The setup says so in one line and stops on a Mac, an AMD GPU on Windows,
+  two GPUs on Windows, nine GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3, NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB.
 - **AMD (`--backend hip`):** run by Maya's team on a Radeon 8065S (Gorgon Halo, Linux); Radeon RX 7000 / 9000 cards
   build the same engine but have not been run here yet - tell us how it goes.
 - **Context:** up to 256K (the setup offers 32K to 256K and recommends the largest that keeps every expert in VRAM on
@@ -343,9 +344,10 @@ list. Its config is its own (`maya-inkling-2-small.json`), beside Inkling-2-Mini
 
 - **Where it runs:** the setup works out the fit before it downloads anything (`tools/ik2_fit.py`, the same planner the
   Models page reads) and stops in one line where it cannot run: under 12 GB of VRAM, RAM + VRAM under about 150 GB, a
-  Ryzen AI Max with 128 GB, a Mac, AMD on Windows, two GPUs on Windows, three GPUs or more.
-- **Two GPUs:** the first holds the dense weights, the cache and every prompt and as many experts as fit, the second
-  more of the experts; the rest stay in pinned RAM (two 32 GB V100s hold about 40% of the experts).
+  Ryzen AI Max with 128 GB, a Mac, AMD on Windows, two GPUs on Windows, nine GPUs or more.
+- **Two GPUs or more** (up to 8, Linux): the first holds the dense weights, the cache and every prompt and as many
+  experts as fit, each next one more of the experts; the rest stay in pinned RAM (two 32 GB V100s hold about 40% of
+  the experts).
 - **Context:** up to the trained 1M; the setup recommends the largest that keeps the model's layout on the card (on a
   card that does not hold every expert: the smallest, which leaves the most experts in VRAM). The cache in FP8 by
   default (F16 on the Models page).

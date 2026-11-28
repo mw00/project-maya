@@ -11857,7 +11857,7 @@ def ik2_about(small: bool = False) -> str:
         gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 150 GB"
         return ("thinkingmachines' Inkling-2-Small (594B, ~17B active: 8 of 384 experts a token) on the engine "
                 f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}); about 150 GB of VRAM and RAM together: "
-                "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or two GPUs (the experts that do not fit "
+                "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
                 "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
                 "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
                 "thinking levels, up to a 1M context, its own MTP drafter (3.4 GB, measured once on this PC, the "
