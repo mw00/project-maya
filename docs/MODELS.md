@@ -339,7 +339,7 @@ list. Its config is its own (`maya-inkling-2-small.json`), beside Inkling-2-Mini
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (four shards; IQ2_XXS gate/up experts, IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS down experts by layer, Q8_0 / Q6_K dense weights) | 150 GB (+ its drafter, 3.4 GB) | about 150 GB of VRAM and RAM together: NVIDIA V100 / RTX 20 and newer with 12 GB or more, one GPU or two (Linux; one on Windows), the experts that do not fit in VRAM pinned in RAM; AMD RDNA 3 / 3.5 / 4 from 12 GB the same way (Linux); or a Ryzen AI Max (Gorgon Halo) with 192 GB, every expert in its memory ([MEMORY.md](MEMORY.md#inkling-2-small)) |
+| [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (four shards; IQ2_XXS gate/up experts, IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS down experts by layer, Q8_0 / Q6_K dense weights) | 150 GB (+ its drafter, 3.4 GB, and its vision tower, 0.7 GB) | about 150 GB of VRAM and RAM together: NVIDIA V100 / RTX 20 and newer with 12 GB or more, one GPU or two (Linux; one on Windows), the experts that do not fit in VRAM pinned in RAM; AMD RDNA 3 / 3.5 / 4 from 12 GB the same way (Linux); or a Ryzen AI Max (Gorgon Halo) with 192 GB, every expert in its memory ([MEMORY.md](MEMORY.md#inkling-2-small)) |
 
 - **Where it runs:** the setup works out the fit before it downloads anything (`tools/ik2_fit.py`, the same planner the
   Models page reads) and stops in one line where it cannot run: under 12 GB of VRAM, RAM + VRAM under about 150 GB, a
@@ -355,8 +355,10 @@ list. Its config is its own (`maya-inkling-2-small.json`), beside Inkling-2-Mini
 - **Thinking and tools:** thinkingmachines' own template, the same file as Inkling-2-Mini's - its effort levels Off,
   Low, Medium, High (its default) and Max. Tool calls through Maya's OpenAI-compatible server. Sampling: temperature
   1.0, top-p 1.0 (the model's own; its card names no other).
-- **Pictures:** its vision tower (`mmproj-Inkling-2-Small-F16.gguf`, 0.7 GB) is in the same repo; the setup adds it once
-  Maya's image encoder reads it, until then the model reads text.
+- **Pictures:** on by default - the setup fetches the model's vision tower (`mmproj-Inkling-2-Small-F16.gguf`, 0.7 GB,
+  from the same repo; `--no-vision` skips it) and builds Maya's image encoder; the encoder starts only when a picture
+  arrives (on the GPU where its free VRAM holds it, else on the CPU), so the model's fit is the same. Images on the
+  Models page turns them off and on.
 - One request at a time for now.
 - **Other GGUFs of it** (unsloth's UD-Q4_K_XL, 330 GiB, and UD-Q3_K_XL, 266 GiB) run by hand on PCs with that much RAM:
   a tokenizer folder and a run config, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6). Contributors'

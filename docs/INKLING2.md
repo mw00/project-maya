@@ -668,8 +668,8 @@ figures and the defaults are Small's own:
 - **Files** (`tools/ik2/download.json`, its `"small"` table): `peasantsmith/Inkling-2-Small-GGUF` at a pinned revision,
   four shards of the IQ2_XXS-mix GGUF (150 GB, every shard checked by size and sha256), its drafter
   `Inkling-2-Small-MTP-BF16.gguf` (the model's MTP block, BF16, arch `inkling2-mtp`: maya-ik2 reads it verbatim) and its
-  vision tower `mmproj-Inkling-2-Small-F16.gguf` (listed with `"ready": false` until maya-vision reads its projector;
-  the setup leaves pictures off until then).
+  vision tower `mmproj-Inkling-2-Small-F16.gguf` (F16; read by maya-vision only while a request's pictures are
+  encoded - vision on demand, as Mini's; pictures on by default, `--no-vision` leaves them out).
 - **Ids:** `--model inkling-2-small` (`inkling2-small`, `ik2-small`, `inkling-2-small-iq2_xxs-mix`); the setup's
   model list has its own row after Inkling-2-Mini's. Its folder `<models>/Inkling-2-Small` (or `--model-dir`), its
   config `maya-inkling-2-small.json` beside Inkling-2-Mini's.

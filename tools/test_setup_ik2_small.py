@@ -1,6 +1,6 @@
 """tools/test_setup_ik2_small.py - Inkling-2-Small in the setup, on Inkling 2's own steps (maya-ik2, the "ik2" family):
 its ids and names, its defaults (temperature 1.0, top-p 1.0, High), its pinned table (four shards, the MTP drafter, the
-vision tower held back until maya-vision reads it), its fit (tools/ik2_fit.py "small": one or two GPUs + RAM, a
+vision tower, pictures on by default), its fit (tools/ik2_fit.py "small": one or two GPUs + RAM, a
 192 GB Ryzen AI Max; the refusals before a download), the picker's row, the tokenizer step's shards, the config it
 writes - and Inkling-2-Mini's figures, names and choices pinned as they were in v1.1.84.  No GPU, no network.
 
@@ -82,7 +82,12 @@ class Manifest(unittest.TestCase):
         self.assertEqual(list(d["files"]), ["Inkling-2-Small-MTP-BF16.gguf"])
         self.assertEqual(maya.ik2_drafter_model(True, small=True)["files"], d["files"])   # (AMD: the same file)
         self.assertIn("BF16", d["about"])
-        self.assertIsNone(maya.ik2_vision_model(True))                # (not "ready": maya-vision does not read it yet)
+        v = maya.ik2_vision_model(True)                               # (pictures on by default, as Mini's)
+        self.assertEqual((v["repo"], v["revision"], v["files"]), ("peasantsmith/Inkling-2-Small-GGUF",
+                         "929dc580eef5d7bbf32c53bcbce1c2280813f3c7", {"mmproj-Inkling-2-Small-F16.gguf": 658222560}))
+        self.assertEqual(v["sha256"]["mmproj-Inkling-2-Small-F16.gguf"],
+                         "22061516ac3a28b71438b2ecf3f0be3b2451a3bd0fc53f7c481e802c66ec4c8c")
+        self.assertIn("F16", v["about"])
         self.assertIsNotNone(maya.ik2_vision_model())                 # (Inkling-2-Mini's: as before)
 
 
@@ -227,7 +232,7 @@ class Picker(unittest.TestCase):
         self.assertEqual(got["rows"][-2:], ["Inkling 2 Small", "Inkling 2 Mini"])   # (Mini's still the last)
         about = got["about"]["Inkling 2 Small"]
         for part in ("thinkingmachines' Inkling-2-Small", "594B", "IQ2_XXS-mix", "150 GB", "12 GB or more",
-                     "192 GB", "1M context", "MTP drafter"):
+                     "192 GB", "1M context", "MTP drafter", "pictures"):
             self.assertIn(part, about)
 
     def test_picked_and_kept(self):
@@ -309,10 +314,23 @@ class Steps(unittest.TestCase):
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["env"].get("IK2_WARM"), str(prof))       # (its own profile where it exists: the offload tier)
 
-    def test_pictures_held_back(self):
+    def test_pictures_on(self):
         d, _ = self.files()
+        seen = []
+
+        def offer(a, what, folder, files, m):
+            seen.append([f.name for f in files])
+            for f in files:
+                f.write_bytes(b"x")
+            return True
+        with patch.object(maya, "offer_download", offer), patch.object(maya, "sha256_checked", lambda *x: True), \
+                patch.object(maya, "file_incomplete", lambda m, f: None if f.exists() else "missing"), \
+                patch.object(maya, "vision_encoder_ready", lambda *x: True):
+            v = maya.ik2_vision_step(small(), {}, {}, Path("."), d)
+        self.assertEqual(seen, [["mmproj-Inkling-2-Small-F16.gguf"]])
+        self.assertEqual(v, {"exe": str(maya.VEXE), "mmproj": str(d / "mmproj-Inkling-2-Small-F16.gguf"), "gpu": True})
         with patch.object(maya, "offer_download", side_effect=AssertionError("no download")):
-            self.assertIsNone(maya.ik2_vision_step(small(), {}, {}, Path("."), d))
+            self.assertIsNone(maya.ik2_vision_step(small(no_vision=True), {}, {}, Path("."), d))
 
     def test_drafter_step(self):
         d, _ = self.files()

@@ -75,11 +75,11 @@
   },
   "gguf": "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf",
   "vision": {
-   "_": "The pictures: the model's vision tower (llama.cpp's inkling2 projector, F16) from the same repo, read by maya-vision when a picture arrives; not with --no-vision.  \"ready\": whether maya-vision reads this tower's dialect yet - until it does the setup leaves the pictures off (and downloads nothing for them).",
+   "_": "The pictures: the model's vision tower (llama.cpp's inkling2 projector, F16) from the same repo, read by maya-vision (its Inkling-2-Small projector) only while a request's pictures are encoded - vision on demand, as Inkling-2-Mini's; not with --no-vision.  \"ready\": false would keep the setup from fetching it (pictures off).",
    "repo": "peasantsmith/Inkling-2-Small-GGUF",
    "revision": "929dc580eef5d7bbf32c53bcbce1c2280813f3c7",
    "folder": "",
-   "ready": false,
+   "ready": true,
    "files": {
     "mmproj-Inkling-2-Small-F16.gguf": [658222560, "22061516ac3a28b71438b2ecf3f0be3b2451a3bd0fc53f7c481e802c66ec4c8c"]
    }

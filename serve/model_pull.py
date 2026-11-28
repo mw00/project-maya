@@ -73,7 +73,7 @@ def _note(fam: str, key: str, backend: str) -> str:
     if key in GATED:
         out.append("gated repo: needs your Hugging Face token (HF_TOKEN or `hf auth login`)")
     if fam == "ik2" and Q.ik2_small_key(key):
-        out.append("text only for now; about 150 GB of VRAM and RAM together: one or two NVIDIA GPUs of 12 GB or more "
+        out.append("reads pictures; about 150 GB of VRAM and RAM together: one or two NVIDIA GPUs of 12 GB or more "
                    "(Linux; one on Windows), an AMD one (Linux) or a Ryzen AI Max with 192 GB")
     elif fam == "ik2":
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")

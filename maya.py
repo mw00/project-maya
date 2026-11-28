@@ -12049,8 +12049,8 @@ def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | Non
     small = ik2_small(a)
     m = ik2_vision_model(small)
     if m is None and small and (ik2_man(True).get("vision") or {}).get("files"):
-        ok(f"pictures: off for now - the vision encoder does not read {IK2_SMALL_SHOWN}'s vision tower yet (nothing "
-           "downloaded for it); the model reads text")
+        ok(f"pictures: off - {IK2_MANIFEST.name} holds {IK2_SMALL_SHOWN}'s vision tower back (\"ready\": false); the "
+           "model reads text")
         return None
     if m is None:
         warn(f"{IK2_MANIFEST} names no vision tower: the model reads text only")
