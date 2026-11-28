@@ -4713,7 +4713,17 @@ std::string lane_calib_path() {
     }
     return cal_path;
 }
-std::string lane_calib_key(const Config& c, int threads) {
+bool lane_iq(int t) { return t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M; }
+// the lane's NUMA placement (ik2::lane::place): Inkling 2 Small's IQ experts by default (IK2_LANE_NUMA=1: any
+// model's, =0: none)
+bool lane_numa_wanted(const Model& M) {
+    if (const char* e = getenv("IK2_LANE_NUMA"); e && *e) return std::atoi(e) != 0;
+    for (int l = 0; l < M.c.n_layer; ++l)
+        if (lane_iq(M.L[l].ty[0]) || lane_iq(M.L[l].ty[2])) return true;
+    return false;
+}
+std::string lane_calib_key(const Model& M, int threads) {
+    const Config& c = M.c;
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
     size_t fr = 0, tot = 0;
@@ -4723,6 +4733,12 @@ std::string lane_calib_key(const Config& c, int threads) {
                   std::thread::hardware_concurrency(), maya::kernels::cpu::physical_cores(false).size(),
                   ik2::lane::rows_form(), threads, c.C, c.F);
     std::string key = kb;
+    // (the IQ rows' second form, and the experts' rows over the NUMA nodes: a calibration of their own - NVFP4 /
+    //  Q8_0 models without the placement keep their key)
+    bool iq = false;
+    for (int l = 0; l < c.n_layer; ++l) iq = iq || lane_iq(M.L[l].ty[0]) || lane_iq(M.L[l].ty[2]);
+    if (iq) key += "|iqrows2";
+    if (lane_numa_wanted(M) && ik2::lane::numa_parts() > 1) key += "|numa" + std::to_string(ik2::lane::numa_parts());
     for (char& ch : key) ch = ch == ' ' ? '_' : ch;
     return key;
 }
@@ -4789,7 +4805,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     // The per-PC calibration (IK2_CALIB: its file, default ~/.maya/ik2-offload-calib.txt; 0: measured every start,
     // not kept): the lane's size and the split's figures measured once for this GPU, CPU and layer formats, kept
     // under that key and read back on the next start (the decode re-times the lane as it goes either way).
-    const std::string cal_path = lane_calib_path(), key = lane_calib_key(c, threads);
+    const std::string cal_path = lane_calib_path(), key = lane_calib_key(M, threads);
     k::LaneCost cal{};
     int cal_thr = 0;
     const bool have = lane_calib_read(cal_path, key, cal, cal_thr);
@@ -9660,7 +9676,7 @@ int main(int argc, char** argv) {
                 int th = 0;
                 const int thr = getenv("IK2_LANE_THREADS") ? std::atoi(getenv("IK2_LANE_THREADS")) : -1;
                 if (lw != "auto") want = 1;
-                else if (lane_calib_read(lane_calib_path(), lane_calib_key(c, thr), cal, th)) {
+                else if (lane_calib_read(lane_calib_path(), lane_calib_key(M, thr), cal, th)) {
                     g_tier_h_picks = picks_share();
                     want = g_two.want ? split_order_lane(M, budget, cal, off_value)
                                       : ik2::tier::lane_estimate(g_tier_h_picks, c.K, cal.lat, cal.cpu[0], cal.fetch[0],
@@ -9788,6 +9804,40 @@ int main(int argc, char** argv) {
                         die("the offload path: no RAM for the experts the VRAM tier does not hold (Windows' commit "
                             "limit: a larger page file, or IK2_PIN_ALL=1)");
                 });
+#else
+            // (the CPU lane's NUMA placement, lane_numa_wanted: each expert's gate / up / down rows split over the
+            //  nodes, part q's pages first touched on node q - before the reads and the pinning, which never moves a
+            //  page; the lane's workers take a piece on its rows' node first)
+            if (const int np = ik2::lane::numa_parts(); np > 1 && lane_numa_wanted(M)) {
+                std::vector<ik2::lane::Span> sp;
+                for (int l = 0; l < c.n_layer; ++l) {
+                    const Layer& Ly = M.L[l];
+                    uint8_t* blk = (uint8_t*) pin.blocks[l].ptr;
+                    const int R[3] = {c.F, c.F, c.C};
+                    size_t ro = 0;
+                    for (int r = 0; r < 3; ro += Ly.eb[r], ++r) {
+                        if (Ly.eb[r] == 0 || Ly.eb[r] % (size_t) R[r]) continue;
+                        const size_t rb = Ly.eb[r] / (size_t) R[r];
+                        runs_of(l, [&](int e0, int n) {
+                            for (int e = e0; e < e0 + n; ++e)
+                                for (int q = 0; q < np; ++q) {
+                                    const int a = ik2::lane::part_row(q, R[r], np), b = ik2::lane::part_row(q + 1, R[r], np);
+                                    sp.push_back({blk + (size_t) e * Ly.slot_bytes + ro + (size_t) a * rb, (size_t) (b - a) * rb, q});
+                                }
+                        });
+                    }
+                }
+                const double tn = now();
+                if (ik2::lane::place(sp) > 1) {
+                    double on = 0;   // (a sample of the spans: the share of their pages on their node)
+                    int ns = 0;
+                    for (size_t i = 0; i < sp.size(); i += std::max<size_t>(1, sp.size() / 48))
+                        if (const double f = ik2::lane::on_node(sp[i].p, sp[i].bytes, sp[i].node); f >= 0) on += f, ++ns;
+                    std::printf("lane: the RAM experts' rows over %d NUMA nodes (%.1f s, %.0f%% of the pages on their node)\n",
+                                np, now() - tn, ns ? 100.0 * on / ns : -1.0);
+                    std::fflush(stdout);
+                }
+            }
 #endif
             std::vector<std::thread> th;
             for (int t = 0; t < std::max(1, threads); ++t)
