@@ -8630,22 +8630,26 @@ mv_q6k_cols_kernel(const uint8_t* __restrict__ W, int N, int K, const float* __r
 }
 // (the tokens' inputs in the lanes' order: 16 buffers a GPU, kept and taken in turn - a product reads its own, written
 //  just before it on the same stream)
-static float* q6k_cols_scratch() {
-    static float* buf[16] = {};
-    static unsigned turn[16] = {};
+static float* q6k_cols_buf[16] = {};
+static unsigned q6k_cols_turn[16] = {};
+static int q6k_cols_dev() {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) {
         std::fprintf(stderr, "ik2::k::mv_q6k_cols: GPU %d\n", dev);
         std::abort();
     }
-    const size_t one = (size_t) 8 * 8192;
-    if (!buf[dev] && cudaMalloc(&buf[dev], 16 * one * sizeof(float)) != cudaSuccess) {
+    if (!q6k_cols_buf[dev] && cudaMalloc(&q6k_cols_buf[dev], (size_t) 16 * 8 * 8192 * sizeof(float)) != cudaSuccess) {
         std::fprintf(stderr, "ik2::k::mv_q6k_cols: no memory for a window's inputs\n");
         std::abort();
     }
-    return buf[dev] + (size_t) (turn[dev]++ & 15u) * one;
+    return dev;
 }
+static float* q6k_cols_scratch() {
+    const int dev = q6k_cols_dev();
+    return q6k_cols_buf[dev] + (size_t) (q6k_cols_turn[dev]++ & 15u) * 8 * 8192;
+}
+void q6k_cols_reserve() { (void) q6k_cols_dev(); }
 // IK2_Q6_COLS=0: Q6_K through the row dots (mv_blocks_kernel / mv_blocks_rows_kernel)
 static bool q6k_cols_fits(int type, int K, const float* x, int T) {
     static const bool q6 = !(getenv("IK2_Q6_COLS") && !atoi(getenv("IK2_Q6_COLS")));

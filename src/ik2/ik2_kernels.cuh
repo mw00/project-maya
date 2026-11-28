@@ -600,6 +600,9 @@ int block_values(int type);
 size_t block_bytes(int type);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
+/// The Q6_K column products' input scratch (16 x 8 x 8192 floats) on the current GPU, allocated now (else at their
+/// first use): before an expert tier takes the GPU's memory or a CUDA graph is captured.
+void q6k_cols_reserve();
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);

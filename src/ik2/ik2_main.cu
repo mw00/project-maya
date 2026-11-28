@@ -8203,6 +8203,9 @@ int main(int argc, char** argv) {
             CU(cudaStreamSynchronize(g_s));
             std::printf("drafter: an FP16 copy of the %.2f GiB output head for it (the model's own logits: from its "
                         "blocks, as without the drafter)\n", (size_t) c.n_rows * c.C * 2 / 1073741824.0);
+            // (a Q6_K head's verify windows: the column products' scratch now, before the tier takes the room - at its
+            //  first window, inside a captured graph on the offload path, it could not be allocated)
+            if (M.out_w.type == k::kQ6_K) k::q6k_cols_reserve();
         }
         if (!draft_head && !M.out_w.q8) die("--draft: the output head is neither FP16 nor planar Q8_0");
         g_final_tap = c.n_pass == 1 ? 7 : 3;
