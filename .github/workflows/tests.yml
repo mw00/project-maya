@@ -16,13 +16,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks
+      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks;
+      # its tools/mtmd for the picture reader's patch tests (tools/test_inkling2v_patch.py)
       - uses: actions/checkout@v4
         with:
           repository: ggml-org/llama.cpp
           ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
           path: third_party/llama.cpp
-          sparse-checkout: gguf-py
+          sparse-checkout: |
+            gguf-py
+            tools/mtmd
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
