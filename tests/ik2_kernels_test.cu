@@ -3135,7 +3135,8 @@ void test_window_exact(bool mma) {
 #ifdef MAYA_USE_HIP
     mma = false;   // (AMD: the token path's experts are the row dots - IK2_EXPERT_MMA's default 0 there)
 #endif
-    constexpr int C = 2304, F = 1152, K = 8, E = 24;   // (E 24: a window of 5 picks about 2.6x one token's experts)
+    constexpr int C = 2304, F = 1280, K = 8, E = 24;   // (E 24: a window of 5 picks about 2.6x one token's experts; F
+    // a multiple of 256: the IQ types' down rows whole blocks)
     {   // the dense products: rows of a planar Q8_0 matrix (N not a multiple of the rows a block)
         const int N = 1029;
         std::vector<int8_t> q((size_t) N * C);
@@ -3189,7 +3190,11 @@ void test_window_exact(bool mma) {
             for (void* p : {(void*) dqb, (void*) ddb, (void*) yb}) CU(cudaFree(p));
         }
     }
-    for (const int ty : {k::kNVFP4, k::kQ8_0, k::kIQ4_NL}) {   // the experts: a window of T tokens' picks grouped by expert
+    // the experts: a window of T tokens' picks grouped by expert (the IQ types: on NVIDIA the one-token path's own
+    // kernels, experts_iq_gu_kernel / experts_iq_down_kernel, against the window's row dots)
+    for (const int ty : {k::kNVFP4, k::kQ8_0, k::kIQ4_NL, k::kIQ2_XXS, k::kIQ2_XS, k::kIQ1_S, k::kIQ1_M}) {
+        const char* tyn = ty == k::kNVFP4 ? "NVFP4" : ty == k::kQ8_0 ? "Q8_0" : ty == k::kIQ4_NL ? "IQ4_NL"
+                        : ty == k::kIQ2_XXS ? "IQ2_XXS" : ty == k::kIQ2_XS ? "IQ2_XS" : ty == k::kIQ1_S ? "IQ1_S" : "IQ1_M";
         const size_t mb = (size_t) C * F / k::block_values(ty) * k::block_bytes(ty);
         auto pool = rand_blocks(ty, (size_t) E * 3 * C * F);
         auto* dpool = dev(pool);
@@ -3288,7 +3293,7 @@ void test_window_exact(bool mma) {
                 const bool two_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
                 char nm[160];
                 std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over two GPUs: y the one-GPU "
-                              "window's to the bit", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
+                              "window's to the bit", tyn, tc ? "tensor cores" : "row dots", T);
                 expect_true(nm, two_same);
                 {   // three GPUs: GPU 0 runs the experts e % 3 == 0, GPU 1 (mark 1) e % 3 == 1, GPU 2 (mark 2) the rest;
                     // GPU 0's table marks both shares kHeldElsewhere and each take fills only its own GPU's rows
@@ -3314,7 +3319,7 @@ void test_window_exact(bool mma) {
                     k::two_take_rows_g(gblob, gn, grow, y1g, S, C, y0, 0, k::HeldBy{dtop, dhold, 1});
                     const bool three_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
                     std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over three GPUs: y the one-GPU "
-                                  "window's to the bit", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
+                                  "window's to the bit", tyn, tc ? "tensor cores" : "row dots", T);
                     expect_true(nm, three_same);
                     if (ty == k::kQ8_0 && T == 2) {   // (a token's take, two_take_rows: once is enough)
                         // slots s: GPU 0's own (s % 3 == 0, a block), else held elsewhere; pick s's expert s, hold
@@ -3383,14 +3388,14 @@ void test_window_exact(bool mma) {
                     groups = (int) (std::unique(u.begin(), u.end()) - u.begin());
                 }
                 std::printf("  time: experts %s %s, %d tokens (%d experts of %d picks): one-token %.3f ms, window %.3f ms "
-                            "(%.2fx one token's)\n", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T,
+                            "(%.2fx one token's)\n", tyn, tc ? "tensor cores" : "row dots", T,
                             groups, S, ms[0] / 10, ms[1] / 10, ms[1] / (ms[0] / T));
             }
             for (int t = 0; t < T; ++t)
                 for (void* p : {(void*) dbls[t], (void*) dsgs[t], (void*) dsus[t]}) CU(cudaFree(p));
             char name[160];
             std::snprintf(name, sizeof name, "window experts %s (%s), %d tokens: h and y the one-token path's to the bit",
-                          ty == k::kNVFP4 ? "NVFP4" : ty == k::kQ8_0 ? "Q8_0" : "IQ4_NL", tc ? "tensor cores" : "row dots", T);
+                          tyn, tc ? "tensor cores" : "row dots", T);
             expect_true(name, h_same && y_same);
             for (void* p : {(void*) dtop, (void*) dx, (void*) dw, (void*) gblob, (void*) gn, (void*) gtok, (void*) grow,
                             (void*) ginv, (void*) gsg, (void*) gsu, (void*) gwt, (void*) h_win, (void*) y_win,
