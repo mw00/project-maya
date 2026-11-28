@@ -1494,7 +1494,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 static void print_usage(FILE* f) {
     std::fprintf(f,
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
-                 "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
+                 "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]] [--layer-split N0,N1[,...]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
@@ -1548,6 +1548,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-gib") opt.expert_vram_gib = std::atof(val("--expert-vram-gib").c_str());
         else if (a == "--pin-ram-gib") opt.pin_ram_gib = std::atof(val("--pin-ram-gib").c_str());
         else if (a == "--gpus" || a == "--device") opt.gpus = parse_ints(val(a.c_str()));
+        else if (a == "--layer-split") opt.layer_split = parse_ints(val("--layer-split"));
         else if (a == "--offload") {
             const std::string m = val("--offload");
             if (m == "auto") opt.offload = ling::OffloadMode::kAuto;
