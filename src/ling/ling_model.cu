@@ -620,10 +620,30 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.numa_node = sys::gpu_numa_node(bus_id);
         }
         if (gp.numa_node < 0 && !cpu_topo_.node_ids.empty()) gp.numa_node = cpu_topo_.node_ids[0];
-        const int m0 = (n_moe * gi) / ngpu;
-        const int m1 = (n_moe * (gi + 1)) / ngpu;
-        gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
-        gp.l1 = c.n_dense_lead + m1;
+        if (!o_.layer_split.empty()) {
+            if (o_.layer_split.size() != (size_t) ngpu) {
+                throw std::runtime_error("maya-ling: --layer-split count (" + std::to_string(o_.layer_split.size()) +
+                                         ") must match GPU count (" + std::to_string(ngpu) + ")");
+            }
+            int sum = 0;
+            for (int v : o_.layer_split) {
+                if (v < 1) throw std::runtime_error("maya-ling: --layer-split entries must be >= 1");
+                sum += v;
+            }
+            if (sum != c.n_layers) {
+                throw std::runtime_error("maya-ling: --layer-split sum (" + std::to_string(sum) +
+                                         ") must equal model layers (" + std::to_string(c.n_layers) + ")");
+            }
+            int cur = 0;
+            for (int k = 0; k < gi; ++k) cur += o_.layer_split[(size_t) k];
+            gp.l0 = cur;
+            gp.l1 = cur + o_.layer_split[(size_t) gi];
+        } else {
+            const int m0 = (n_moe * gi) / ngpu;
+            const int m1 = (n_moe * (gi + 1)) / ngpu;
+            gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
+            gp.l1 = c.n_dense_lead + m1;
+        }
     }
     if (ngpu > 1) {
         std::ostringstream go;
@@ -633,6 +653,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         std::fprintf(stderr, "ling gpus: order=[%s] auto_sort=%s\n", go.str().c_str(),
                      o_.auto_sort_gpus ? "on" : "off");
+        if (!o_.layer_split.empty()) {
+            std::ostringstream ls;
+            for (int gi = 0; gi < ngpu; ++gi) {
+                if (gi > 0) ls << " ";
+                ls << "GPU" << gpus_[(size_t) gi].dev << ":" << gpus_[(size_t) gi].l0 << "-" << (gpus_[(size_t) gi].l1 - 1);
+            }
+            std::fprintf(stderr, "ling layer-split: %s\n", ls.str().c_str());
+        }
     }
     if (cpu_topo_.numa_nodes > 1) {
         std::ostringstream nm;
