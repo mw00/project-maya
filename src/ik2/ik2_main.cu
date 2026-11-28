@@ -2187,6 +2187,7 @@ bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const E
 void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su);
 void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e);
 void pfx_take(Work& X, int e, int cnt_e, int st_e, int C);
+void pfx_end();
 
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp) {
@@ -2613,6 +2614,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                              cudaMemcpyDefault, g_s));
     } else {
         exec(-1, W, EC, xq16);
+        if (px) pfx_end();
         if (p1) {
             if (g_prof) g_pf.lap(g_pf.experts);
             pf1_add(W, T, C);
@@ -3144,6 +3146,9 @@ struct PfxPeer {
     std::vector<int> fq, slot;                                  // the layer's experts it fetches; [E] their slots
     double bw = 0;                                              // bytes/s from host memory, every GPU copying
     uint64_t n_exp = 0, n_fetch = 0;
+    cudaEvent_t ta = nullptr, tb = nullptr;                     // (IK2_PFX_LOG: its layer's work, start / end)
+    bool timed = false;
+    double busy = 0;
 };
 struct Pfx {
     bool want = false, on = false;
@@ -3159,7 +3164,42 @@ struct Pfx {
     float* hy = nullptr;               // pinned [cap K][C]: the rows, each expert's at its first pick's place
     double bw0 = 0, ca = 0, cb = 0;    // GPU 0's link; an expert: ca + cb a row (seconds)
     uint64_t n_exp0 = 0, n_fetch0 = 0, rx_bytes = 0, layers = 0;
+    bool log = false, timed = false;   // (IK2_PFX_LOG=1: GPU 0's experts timed a layer, each other GPU's work)
+    cudaEvent_t ta = nullptr, tb = nullptr;
+    double moe0 = 0, t_pass = 0;
 } g_pfx;
+
+// (IK2_PFX_LOG) the last layer's times, once its events are done
+void pfx_times() {
+    Pfx& X = g_pfx;
+    float ms = 0;
+    if (X.timed) {
+        CU(cudaEventSynchronize(X.tb));
+        CU(cudaEventElapsedTime(&ms, X.ta, X.tb));
+        X.moe0 += ms * 1e-3, X.timed = false;
+    }
+    for (int p = 0; p < g_n_peer; ++p) {
+        PfxPeer* Q = X.by[p];
+        if (!Q || !Q->timed) continue;
+        DevScope on(Q->dev);
+        CU(cudaEventSynchronize(Q->tb));
+        CU(cudaEventElapsedTime(&ms, Q->ta, Q->tb));
+        Q->busy += ms * 1e-3, Q->timed = false;
+    }
+}
+// (after GPU 0's experts of a layer were queued)
+void pfx_end() {
+    Pfx& X = g_pfx;
+    if (!X.log) return;
+    CU(cudaEventRecord(X.tb, g_s));
+    X.timed = true;
+    for (int p = 0; p < g_n_peer; ++p) {
+        PfxPeer* Q = X.by[p];
+        if (!Q || !Q->timed) continue;
+        DevScope on(Q->dev);
+        CU(cudaEventRecord(Q->tb, Q->ds));
+    }
+}
 
 void pfx_gemm(PfxPeer& Q, const uint16_t* Wt, int N, int Kd, const uint16_t* Xm, int T, float* Y, int ldy) {
     const float one = 1.0f, zero = 0.0f;   // (gemm16's call, on Q's handle: the same kernel on a GPU of the same kind)
@@ -3352,6 +3392,13 @@ void pfx_init(Model& M, ExpertCache& EC) {
         CU(cudaEventDestroy(t1[g]));
     }
     X.on = true;
+    X.log = getenv("IK2_PFX_LOG") && std::atoi(getenv("IK2_PFX_LOG"));
+    for (int g = 0; X.log && g < ng; ++g) {
+        if (g && !X.by[g - 1]) continue;
+        DevScope on(dev_of(g));
+        CU(cudaEventCreate(g ? &X.by[g - 1]->ta : &X.ta));
+        CU(cudaEventCreate(g ? &X.by[g - 1]->tb : &X.tb));
+    }
     char buf[64];
     std::snprintf(buf, sizeof buf, "GPU 0 %.1f", X.bw0 / 1e9);
     std::string links = buf;
@@ -3441,6 +3488,10 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
     const Work& W0 = g_dev[0].W;
     X.rr.reset();
     X.rr.base = (uint8_t*) W0.lg, X.rr.cap = W0.lg_cap * 4;
+    if (X.log) {
+        pfx_times();
+        CU(cudaEventRecord(X.ta, g_s));
+    }
     CU(cudaEventRecord(X.ev_s, g_s));
     CU(cudaStreamWaitEvent(X.rx, X.ev_s, 0));
     CU(cudaMemcpyAsync(X.hx, xq16, (size_t) T * C * 2, cudaMemcpyDeviceToHost, X.rx));
@@ -3461,6 +3512,10 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
         DevScope on(Q->dev);
         Q->yr.reset();
         CU(cudaStreamWaitEvent(Q->s, X.ev_x, 0));
+        if (X.log) {
+            CU(cudaEventRecord(Q->ta, Q->s));
+            Q->timed = true;
+        }
         CU(cudaMemcpyAsync(Q->x16, X.hx, (size_t) T * C * 2, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
@@ -3521,18 +3576,20 @@ void pfx_take(Work& X, int e, int cnt_e, int st_e, int C) {
 // (IK2_PFX_LOG=1: after each pass) who ran what
 void pfx_log() {
     Pfx& X = g_pfx;
-    char b[96];
-    std::snprintf(b, sizeof b, "GPU 0 %llu experts (%llu fetched)", (unsigned long long) X.n_exp0,
-                  (unsigned long long) X.n_fetch0);
+    char b[128];
+    pfx_times();
+    std::snprintf(b, sizeof b, "GPU 0 %llu experts (%llu fetched, its experts' part of the layers %.2f s)",
+                  (unsigned long long) X.n_exp0, (unsigned long long) X.n_fetch0, X.moe0);
+    X.moe0 = 0;
     std::string s = b;
     X.n_exp0 = X.n_fetch0 = 0;
     for (int p = 0; p < g_n_peer; ++p) {
         PfxPeer* Q = X.by[p];
         if (!Q) continue;
-        std::snprintf(b, sizeof b, ", GPU %d %llu (%llu fetched)", Q->dev, (unsigned long long) Q->n_exp,
-                      (unsigned long long) Q->n_fetch);
+        std::snprintf(b, sizeof b, ", GPU %d %llu (%llu fetched, busy %.2f s)", Q->dev, (unsigned long long) Q->n_exp,
+                      (unsigned long long) Q->n_fetch, Q->busy);
         s += b;
-        Q->n_exp = Q->n_fetch = 0;
+        Q->n_exp = Q->n_fetch = 0, Q->busy = 0;
     }
     std::fprintf(stderr, "NOTE prompts on every GPU: %llu layers; %s; rows back to GPU 0 %.2f GiB\n",
                  (unsigned long long) X.layers, s.c_str(), X.rx_bytes / 1073741824.0);
