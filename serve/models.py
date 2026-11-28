@@ -184,10 +184,10 @@ def ik2_size(cfg: dict) -> str:
 
 
 # (Inkling-2-Small's own lines on its card; Inkling-2-Mini's are the page's own - web/models.js)
-IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or two (the first holds the dense weights, the cache and every "
-                      "prompt, the second more of the experts): NVIDIA 12 GB or more, AMD 12 GB or more, the experts "
-                      "that do not fit stay in RAM (about 150 GB of VRAM and RAM together), or a Ryzen AI Max APU "
-                      "with 192 GB.")
+IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the first holds the dense weights, the "
+                      "cache and every prompt, each further one more of the experts): NVIDIA 12 GB or more, AMD 12 GB "
+                      "or more (one GPU), the experts that do not fit stay in RAM (about 150 GB of VRAM and RAM "
+                      "together), or a Ryzen AI Max APU with 192 GB.")
 
 
 def ik2_max_gpus(cfg: dict) -> int:
@@ -196,6 +196,21 @@ def ik2_max_gpus(cfg: dict) -> int:
     if ik2_size(cfg) == "mini":
         return 2
     return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
+
+
+def ik2_small_verdicts(cfg: dict, vram: float, ctxs) -> dict | None:
+    """Inkling-2-Small's setup verdict (tools/ik2_fit.verdict_gpus: [word, line]) for each cache format and context on
+    the config's cards and this PC's RAM - the Models page's line where the model does not all sit on the card (RAM short
+    names the RAM; two or more cards count their experts).  None where the card is not known."""
+    if not vram:
+        return None
+    ids = gpus_of(cfg) or [0]
+    hip = cfg.get("backend") == "hip"
+    cards = {g.get("index"): float(g.get("vram_gb") or 0) for g in machine_gpus("hip" if hip else "cuda")}
+    vrams = [vram] + [cards.get(i) or vram for i in ids[1:]] if not hip else [vram]
+    ram, apu = hy4_ram_gb() or 0.0, ik2_apu(cfg)
+    return {kv: {str(c): list(IK2F.verdict(vram, ram, c, kv, apu, "small") if len(vrams) == 1 or apu else
+                              IK2F.verdict_gpus(vrams, ram, c, kv, "small")) for c in ctxs} for kv in IK2F.KV_BYTES}
 
 
 def ik2_vram_gb(cfg: dict) -> float:
@@ -1133,7 +1148,8 @@ def describe(path: Path, running: str | None) -> dict:
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
         if size == "small":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
-            own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg))
+            own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
+                       ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
     elif family(cfg) == "ling":
         gpus_cfg = gpus_of(cfg) or [0]
         cards = [g for g in machine_gpus("cuda") if g.get("index") in gpus_cfg]

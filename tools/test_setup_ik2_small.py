@@ -126,7 +126,15 @@ class Fit(unittest.TestCase):
 
     def test_refusals_before_a_download(self):
         self.assertEqual(F.unsupported("cuda", False, 1, [{"arch": 86, "vram_gb": 8}], 64, model="small"),
+                         "Inkling 2 Small needs one NVIDIA GPU with 12 GB of VRAM or more and about 150 GB of RAM and "
+                         "VRAM together (this PC has 64 GB of RAM)")          # (RAM short too: both named)
+        self.assertEqual(F.unsupported("cuda", False, 1, [{"arch": 86, "vram_gb": 8}], 192, model="small"),
                          "Inkling 2 Small needs one NVIDIA GPU with 12 GB of VRAM or more")
+        self.assertEqual(F.unsupported("cuda", False, 1, [{"arch": 86, "vram_gb": 4}], 64),      # (Mini: as before)
+                         "Inkling 2 Mini needs one NVIDIA GPU with 8 GB of VRAM or more")
+        word, line = F.verdict(8.0, 63.7, 32768, model="small")          # (the Models page's line: the RAM, not the cache)
+        self.assertEqual(word, "does not fit")
+        self.assertTrue(line.startswith("Inkling 2 Small needs about 150 GB of RAM and VRAM together"), line)
         why = F.unsupported("cuda", False, 1, [{"arch": 86, "vram_gb": 24}], 64, model="small")
         self.assertTrue(why.startswith("Inkling 2 Small needs about 150 GB of RAM and VRAM together"), why)
         self.assertIsNone(F.unsupported("cuda", False, 2, [{"arch": 70, "vram_gb": 32}] * 2, 183, model="small"))
@@ -291,6 +299,18 @@ class Steps(unittest.TestCase):
         rec = json.loads((d / "maya-ik2" / "sources.json").read_text(encoding="utf-8"))
         self.assertEqual([f["name"] for f in rec["files"]], list(SHARDS))
 
+    def test_the_config_three_cards(self):
+        d, gguf = self.files()
+        tok = d / "maya-ik2" / "tokenizer"
+        tok.mkdir(parents=True)
+        mtp = d / "Inkling-2-Small-MTP-BF16.gguf"
+        pc = {"gpus": [card(32, i, "70", "Tesla V100") for i in range(3)], "backend": "cuda"}
+        with patch.object(maya, "ROOT", self.root),                 patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = maya.write_config_ik2(small(), pc, {}, gguf, tok, 32768, self.root / "models", d, None, mtp)
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "3")   # (maya-ik2's split over the 3 cards)
+        self.assertEqual(cfg["gpu"], [0, 1, 2])
+
     def test_the_config(self):
         d, gguf = self.files()
         tok = d / "maya-ik2" / "tokenizer"
@@ -417,6 +437,24 @@ class ModelsPage(unittest.TestCase):
         with patch.object(M, "machine_gpus", return_value=[]):
             ch = M.choices(cfg)
         self.assertIn("auto", ch["draft"])
+
+
+class ModelsPageVerdict(unittest.TestCase):
+    """The Models page's line for Inkling-2-Small: the setup's verdict on its cards and this PC's RAM."""
+
+    def test_ram_short_and_three_cards(self):
+        from serve import models as M
+        cfg = {"family": "ik2", "gpu": [0, 1, 2], "backend": "cuda"}
+        cards = [{"index": i, "vram_gb": 32.0} for i in range(3)]
+        with patch.object(M, "machine_gpus", lambda *a: cards), patch.object(M, "hy4_ram_gb", lambda: 64.0):
+            v = M.ik2_small_verdicts(cfg, 32.0, [32768])
+        self.assertEqual(v["fp8"]["32768"][0], "does not fit")
+        self.assertTrue(v["fp8"]["32768"][1].startswith("Inkling 2 Small needs about 150 GB of RAM"))
+        with patch.object(M, "machine_gpus", lambda *a: cards), patch.object(M, "hy4_ram_gb", lambda: 183.0):
+            v = M.ik2_small_verdicts(cfg, 32.0, [32768])
+        self.assertEqual(v["fp8"]["32768"][0], "runs")
+        self.assertIn("on the 3 cards", v["fp8"]["32768"][1])
+        self.assertIsNone(M.ik2_small_verdicts(cfg, 0.0, [32768]))
 
 
 if __name__ == "__main__":

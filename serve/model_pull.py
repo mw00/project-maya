@@ -61,7 +61,8 @@ def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     if fam == "qwen" and backend != "hip" and ccs:                     # (unsloth's Qwen GGUF: the setup's check_pc)
         return max(ccs) >= QWEN_MIN_CC
     if fam == "ik2" and Q.ik2_small_key(key):          # (Inkling-2-Small: NVIDIA, Linux / Windows; AMD, Linux)
-        return (backend == "hip" and sys.platform.startswith("linux")) or backend == "cuda" and             (sys.platform.startswith("linux") or sys.platform == "win32") and (not ccs or max(ccs) >= IK2_MIN_CC)
+        return (backend == "hip" and sys.platform.startswith("linux")) or backend == "cuda" and \
+            (sys.platform.startswith("linux") or sys.platform == "win32") and (not ccs or max(ccs) >= IK2_MIN_CC)
     if fam == "ik2":                                   # (Inkling-2-Mini: NVIDIA, Linux / Windows - check_pc)
         return backend == "cuda" and (sys.platform.startswith("linux") or sys.platform == "win32") and \
             (not ccs or max(ccs) >= IK2_MIN_CC)
@@ -73,7 +74,7 @@ def _note(fam: str, key: str, backend: str) -> str:
     if key in GATED:
         out.append("gated repo: needs your Hugging Face token (HF_TOKEN or `hf auth login`)")
     if fam == "ik2" and Q.ik2_small_key(key):
-        out.append("reads pictures; about 150 GB of VRAM and RAM together: one or two NVIDIA GPUs of 12 GB or more "
+        out.append("reads pictures; about 150 GB of VRAM and RAM together: one or more NVIDIA GPUs of 12 GB or more "
                    "(Linux; one on Windows), an AMD one (Linux) or a Ryzen AI Max with 192 GB")
     elif fam == "ik2":
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")

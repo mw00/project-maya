@@ -566,6 +566,8 @@ function qwenFields(m, d, s, ch, gpus) {
 function ik2Fields(m, d, ch) {
   const kvb = (m.ik2_kv_bytes || {})[d.kv] || 16384;
   const fit = ((m.ik2_fit || {})[d.kv] || {})[String(d.context)];
+  // (Inkling-2-Small: the setup's own verdict on its cards and this PC's RAM - [word, line]; "fast": no line)
+  const small = ((m.ik2_verdict || {})[d.kv] || {})[String(d.context)];
   // (Inkling-2-Small - m.ik2_size "small": one GPU or more (m.ik2_max_gpus), picked in turn - the first picked holds the dense weights;
   //  its hint and its drafter's name from the server.  Inkling-2-Mini's: one GPU, as before)
   const two = m.ik2_size === "small";
@@ -584,7 +586,8 @@ function ik2Fields(m, d, ch) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kvb}, ["kv"],
-        fit && !fit.resident ? `At this size the model and its cache do not all fit on the card: about ${fmt(fit.tier_gib)} GB of the experts stay on it, the others in RAM (the offload path), and ` +
+        small ? (small[0] === "fast" ? null : `${small[1].charAt(0).toUpperCase()}${small[1].slice(1)}.`)
+        : fit && !fit.resident ? `At this size the model and its cache do not all fit on the card: about ${fmt(fit.tier_gib)} GB of the experts stay on it, the others in RAM (the offload path), and ` +
           (fit.kv_streamed ? `about ${fmt(fit.kv_ram_gib)} GB of the cache stays in RAM too (KV streaming) - slower the deeper a chat goes.` : "the whole cache stays on the card, so the speed holds deep into a chat.")
         : fit && fit.kv_streamed ? `At this size about ${fmt(fit.kv_ram_gib)} GB of the cache stays in RAM (KV streaming): every expert stays on the card, but each token reads that part over the bus - slower the deeper a chat goes. The same answers.` : null),
       html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}

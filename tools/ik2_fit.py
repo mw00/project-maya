@@ -342,6 +342,8 @@ def verdict(vram_gb: float, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, apu: 
     p = plan(vram_gb, ctx, kv, apu, model)
     EXPERTS_GIB = size(model)["experts"]
     if ram_gb and ram_gb < p["ram_gib"] and p["kv_streamed"]:
+        if model and size(model) is not SIZES["mini"] and                 ram_gb < p["ram_gib"] - p["kv_ram_gib"] - (STREAM_HOST_GIB if p["kv_ram_gib"] else 0.0):
+            return "does not fit", too_small_line(ram_gb, vram_gb, p["ram_gib"], model)   # (short of the experts' RAM)
         return "does not fit", (f"at this context the cache keeps about {p['kv_ram_gib']:.0f} GB in RAM (KV "
                                 f"streaming): about {p['ram_gib']:.0f} GB of RAM in all, this PC has {ram_gb:.0f} GB - "
                                 "a smaller context")
@@ -405,6 +407,9 @@ def _unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_
                     "older cards are not supported by its engine")
         vram = max(float(g.get("vram_gb") or 0) for g in new)
         if vram < Z["min_vram"]:
+            if Z is not SIZES["mini"] and ram_gb and ram_gb + vram < Z["min_total"]:   # (RAM short too: both)
+                return (f"Inkling 2 Mini needs one NVIDIA GPU with {Z['card_gb']} GB of VRAM or more and about "
+                        f"{Z['min_total']:.0f} GB of RAM and VRAM together (this PC has {ram_gb:.0f} GB of RAM)")
             return f"Inkling 2 Mini needs one NVIDIA GPU with {Z['card_gb']} GB of VRAM or more"
         if gpus_asked >= 2 and min(float(g.get("vram_gb") or 0) for g in cards) < MIN_VRAM_GB:
             return (f"Inkling 2 Mini on {'two' if gpus_asked == 2 else gpus_asked} GPUs needs 8 GB of VRAM or more on "
