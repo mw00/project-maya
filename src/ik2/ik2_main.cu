@@ -6283,8 +6283,10 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
 // Tokens a pass for a prompt of n new tokens: W.T_sup, or more with a lent scratch (then big_end gives it back).
 int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigScratch& bs) {
     bs.pool = -1;
-    // (the offload path lends none of the tier: what a prompt took would be gone from it for the decode)
-    if (W.T_sup <= 0 || dual() || (g_off && EC.tier_only) || (getenv("IK2_BORROW") && !std::atoi(getenv("IK2_BORROW"))))
+    // (the offload path lends none of the tier: what a prompt took would be gone from it for the decode.  The drafter
+    //  loaded: none either - its taps of a pass are kept in host memory, a lent pass could be the context's length)
+    if (W.T_sup <= 0 || dual() || (g_off && EC.tier_only) || g_taps ||
+        (getenv("IK2_BORROW") && !std::atoi(getenv("IK2_BORROW"))))
         return W.T_sup;
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
@@ -6352,15 +6354,29 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     bs.pool = -1;
 }
 
+// (the drafter's layer taps of a layer-major pass, [g_final_tap][T][C] pinned: the pass sweeps every token through a
+//  layer before the next, so a token's taps are all there only at its end - g_taps holds g_taps_ld rows)
+float* g_sup_taps_h = nullptr;
+size_t g_sup_taps_n = 0;
+
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
+// drafter: its context written for the pass's positions (and its f_rnn from the last one with f_rnn) - the same
+// passes as without it, so that drafting on and off read a prompt to the same bits.
 void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chunk, OutMode out_mode,
-                         std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp) {
+                         std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp,
+                         ik2::draft::Drafter* drafter = nullptr, bool f_rnn = false) {
     const Config& c = M.c;
     const int C = c.C;
     lend_check(M, pos0 + T);
     use_dev(M.L[0].dev);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
+    const bool taps = drafter && g_taps;
+    if (taps && g_sup_taps_n < (size_t) g_final_tap * T * C) {
+        if (g_sup_taps_h) CU(cudaFreeHost(g_sup_taps_h));
+        g_sup_taps_n = (size_t) g_final_tap * T * C;
+        CU(cudaHostAlloc(&g_sup_taps_h, g_sup_taps_n * 4, cudaHostAllocPortable));
+    }
 
     // Embed and norm all T tokens in sub-chunks of <= W.Tm
     {
@@ -6405,6 +6421,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
         g_pf.start();
+        if (taps) {   // (the drafter's taps: the stream at the start of its layers, as forward()'s)
+            const int tap = draft_tap(c, l, vis);
+            if (tap >= 0)
+                CU(cudaMemcpyAsync(g_sup_taps_h + (size_t) tap * T * C, W.h, (size_t) T * C * 4, cudaMemcpyDeviceToHost,
+                                   g_s));
+        }
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
             run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
@@ -6471,6 +6493,24 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         }
         g_pf.lap(g_pf.rest);
     } else {
+        CU(cudaStreamSynchronize(g_s));
+    }
+    if (taps) {
+        // (the drafter's context for the pass's positions, g_taps_ld at a time: the layer taps back from the host and
+        //  the final normed hidden (run_head's) made here - forward()'s chunks give it the same rows)
+        for (int off = 0; off < T; off += g_taps_ld) {
+            const int n = std::min(g_taps_ld, T - off);
+            for (int t = 0; t < g_final_tap; ++t)
+                CU(cudaMemcpyAsync(g_taps + (size_t) t * g_taps_ld * C, g_sup_taps_h + ((size_t) t * T + off) * C,
+                                   (size_t) n * C * 4, cudaMemcpyHostToDevice, g_s));
+            k::ResStates st{};
+            for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + ((size_t) i * W.blk_ld + off) * C;
+            st.st[nb] = W.h + (size_t) off * C;
+            k::attn_res(st, nb + 1, M.out_res_score, 1, n, C, 1e-6f, W.tmp, g_s);
+            k::rms(W.tmp, M.out_norm, n, C, c.eps, g_taps + (size_t) g_final_tap * g_taps_ld * C, g_s);
+            drafter_write_context(drafter, g_taps, g_taps_ld, 0, n, pos0 + off);
+            if (f_rnn && off + n == T) drafter_set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+        }
         CU(cudaStreamSynchronize(g_s));
     }
 }
@@ -8206,6 +8246,14 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
+    // (GPU 0's free memory before drafting's allocations below - the head's FP16 copy, the convs' records, the Q6_K
+    //  scratch: the prompt path's choice (W.T_sup) is made on it, so that drafting on and off take the same one)
+    size_t fr_plain0 = 0;
+    {
+        size_t t0 = 0;
+        DevScope on(0);
+        CU(mem_info(&fr_plain0, &t0));
+    }
     // the drafter: loaded on GPU 0 below, after the work buffers and before the expert cache (draft_path: planned)
     ik2::draft::Drafter* drafter = nullptr;
     uint16_t* draft_head = M.out_w.f16;
@@ -8220,9 +8268,6 @@ int main(int argc, char** argv) {
             CU(cudaStreamSynchronize(g_s));
             std::printf("drafter: an FP16 copy of the %.2f GiB output head for it (the model's own logits: from its "
                         "blocks, as without the drafter)\n", (size_t) c.n_rows * c.C * 2 / 1073741824.0);
-            // (a Q6_K head's verify windows: the column products' scratch now, before the tier takes the room - at its
-            //  first window, inside a captured graph on the offload path, it could not be allocated)
-            if (M.out_w.type == k::kQ6_K) k::q6k_cols_reserve();
         }
         if (!draft_head && !M.out_w.q8) die("--draft: the output head is neither FP16 nor planar Q8_0");
         g_final_tap = c.n_pass == 1 ? 7 : 3;
@@ -8236,6 +8281,15 @@ int main(int argc, char** argv) {
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
             }
         }
+        // (Q6_K blocks - Inkling 2 Small's head and attention outputs - in a verify window: the column products'
+        //  scratch now, before the tier takes the room; at the first window, inside a captured graph on the offload
+        //  path, it could not be allocated - the drafter's windows and the prompt lookup's alike)
+        auto q6 = [](const Mat& m) { return m.raw && !m.q8 && m.type == k::kQ6_K; };
+        bool any_q6 = q6(M.out_w);
+        for (const Layer& Ly : M.L)
+            for (const Mat* m : {&Ly.wq, &Ly.wk, &Ly.wv, &Ly.wr, &Ly.wgate, &Ly.wo, &Ly.wqkvrg, &Ly.wqrg})
+                any_q6 = any_q6 || q6(*m);
+        if (any_q6) k::q6k_cols_reserve();
     }
 
     // the work buffers and the expert cache, a set a GPU
@@ -8249,8 +8303,11 @@ int main(int argc, char** argv) {
     // Tokens a layer-major prefill pass (every expert not in VRAM streams in once a pass): 16384 when there is room
     // (a pass's scratch is ~280 KB a token: 4.6 GB, taken from the expert cache), else 4096.
     // (a looped model's prompts go through forward(): forward_prefill_sup has no loop yet)
-    // ... nor the resident path's models: a pass borrows cache slots, which would evict experts
-    W.T_sup = ((n_gpu == 1 || dual()) && draft_path.empty() && c.n_pass == 1 && !g_fast_want && fr >= (20ULL << 30)) ? (fr >= (60ULL << 30) ? 16384 : 4096) : 0;
+    // ... nor the resident path's models: a pass borrows cache slots, which would evict experts.
+    // (Drafting on or off, the same choice - its passes give other bits than forward()'s chunks: the drafter's context
+    //  comes from forward_prefill_sup's taps too, and GPU 0's room is counted before drafting's allocations)
+    const size_t fr_sup = d == 0 ? fr_plain0 : fr;
+    W.T_sup = ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) ? (fr_sup >= (60ULL << 30) ? 16384 : 4096) : 0;
     // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
     if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
     const size_t Tm = W.Tm, S8 = Tm * c.K;
@@ -10079,7 +10136,8 @@ int main(int argc, char** argv) {
                         const bool last_c = p0 + n == ids.size();
                         std::vector<float> lo;
                         forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
-                                            last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp);
+                                            last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp, drafter,
+                                            last_c);   // (the drafter's context for these positions: their taps)
                         if (last_c) last = std::move(lo);
                         if (serve_maya) {   // (read, total, ms, tok/s, reused)
                             const double ms = (now() - t0) * 1e3;
@@ -10358,17 +10416,17 @@ int main(int argc, char** argv) {
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
     g_lend.want = g_depth + (int) prompt.size();   // (KV lending: at the answer's first token)
-    if (T_sup > 0 && (n_gpu == 1 || dual()) && !drafter && !all && (int) prompt.size() > 64) {
+    if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {   // (the drafter's context: its taps)
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
         if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
-            const OutMode om = (last && gen > 0) ? OutMode::kArgmax : OutMode::kNone;
+            const OutMode om = (last && (gen > 0 || drafter)) ? OutMode::kArgmax : OutMode::kNone;
             std::vector<float> lo;
             std::vector<int> ag;
-            forward_prefill_sup(M, prompt.data() + p0, n, p0, sub_chunk, om, lo, &ag, t_exp);
+            forward_prefill_sup(M, prompt.data() + p0, n, p0, sub_chunk, om, lo, &ag, t_exp, drafter, last);
             if (last && !ag.empty()) first_best = ag[0];
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
