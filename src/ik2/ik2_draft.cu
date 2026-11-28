@@ -1086,11 +1086,17 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
 namespace {
 // save_context / load_context: each layer's K then V rows of positions pos - w .. pos - 1 (w = min(pos, cap)), in
 // ring order from the oldest - the two pieces either side of the ring's end
+int snapshot_rows(const DLayer& layer, int pos, bool attended_only) {
+    // Local attention reads 1023 earlier positions (layer_attn); its ring has room for another window.
+    const int span = attended_only && layer.local ? std::min(layer.cap, 1023) : layer.cap;
+    return std::min(pos, span);
+}
+
 template <class F>
-void ctx_rows(const Drafter* d, int pos, F&& copy) {
+void ctx_rows(const Drafter* d, int pos, F&& copy, bool attended_only = false) {
     const size_t KD = (size_t) d->KV * 128;
     for (const auto& l : d->L) {
-        const int w = std::min(pos, l.cap);
+        const int w = snapshot_rows(l, pos, attended_only);
         if (w <= 0) continue;
         const int s0 = (pos - w) % l.cap, n1 = std::min(w, l.cap - s0), n2 = w - n1;
         // (rows FP8, FP16 or F32: load's kv8, the whole-context layer's FP16, a window's F32)
@@ -1125,6 +1131,18 @@ void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
         at += b;
     });
     cu(cudaStreamSynchronize(d->s), "load_context");
+}
+
+cudaStream_t context_spans(const Drafter* d, int pos, std::vector<std::pair<uint8_t*, size_t>>& spans) {
+    ctx_rows(d, pos, [&](uint8_t* dev, size_t n) { spans.emplace_back(dev, n); }, true);
+    return d->s;
+}
+
+int context_write_margin(const Drafter* d, int pos) {
+    int margin = d->cap;
+    for (const auto& layer : d->L)
+        margin = std::min(margin, layer.cap - snapshot_rows(layer, pos, true));
+    return margin;
 }
 
 }  // namespace ik2::draft

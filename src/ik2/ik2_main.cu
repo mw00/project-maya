@@ -27,6 +27,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#include "ik2_session_disk.hpp"
 #include "ik2_tier.hpp"
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
@@ -38,6 +39,7 @@
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "maya/kernels/cpu/pool.hpp"
+#include "maya_build_id.h"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -11125,6 +11127,7 @@ int main(int argc, char** argv) {
         std::vector<int> hist;
         std::vector<uint64_t> hist_sig;   // a picture row's hash at its position (shorter than hist: the rest are tokens)
         std::vector<float> last;
+        int draft_highwater = 0;          // furthest live DSpark write since a cold start or disk restore
         double t_exp = 0;
         // Snapshots of every short conv's history (plus sliding-layer KV windows in host RAM) at the end of a
         // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
@@ -11210,6 +11213,7 @@ int main(int argc, char** argv) {
             hist.clear();
             hist_sig.clear();
             last.clear();
+            draft_highwater = 0;
         };
         // The session cache (IK2_SESSION_CACHE_GB, 0 / unset: off): the state at the latest snapshot of a session
         // that is about to be replaced - another session's request, or one that shares too little to continue it -
@@ -11228,12 +11232,14 @@ int main(int argc, char** argv) {
             uint64_t used = 0;
         };
         std::list<Stash> stash;
+        const uint64_t disk_budget = ik2::session_disk_budget(getenv("IK2_SESSION_CACHE_DISK_GB"));
         size_t sc_budget = getenv("IK2_SESSION_CACHE_GB")
                                ? (size_t) (std::max(0.0, std::atof(getenv("IK2_SESSION_CACHE_GB"))) * 1073741824.0)
                                : 0;
         const int sc_min = getenv("IK2_SESSION_CACHE_MIN") ? std::max(1, std::atoi(getenv("IK2_SESSION_CACHE_MIN"))) : 1024;
         size_t sc_bytes = 0;
         uint64_t sc_clock = 0;
+        if (disk_budget) sc_budget = 0;   // the disk option never keeps a RAM copy of the parked session
         // (off with --parallel: its own loop keeps each conversation in a slot; off with KV streaming: a full visit's
         //  K / V in host RAM or swinging between the two, where the copies below expect them in VRAM)
         if (sc_budget && (g_par > 1 || g_kv_streaming || g_kv_swing >= 0)) {
@@ -11492,6 +11498,7 @@ int main(int argc, char** argv) {
             g_par = 1;
         }
         if (g_par > 1) {
+            if (disk_budget) std::fprintf(stderr, "session cache: disk off with --parallel\n");
             ctx_s = ctx / g_par;
             slot_extra = slots_init(M, g_par, ctx, ctx_s);
             std::printf("parallel: %d conversations at once, %d positions each (%.2f GiB more for their rings and "
@@ -12045,6 +12052,145 @@ int main(int argc, char** argv) {
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
+        ik2::SessionDisk disk;
+        bool disk_on = false;
+        if (disk_budget) {
+            if (g_kv_streaming || g_kv_swing >= 0 || abl::loaded || g_depth || g_part) {
+                std::fprintf(stderr, "session cache: disk off with streamed K / V, ablation or a measurement run\n");
+            } else if (const char* dir = getenv("IK2_SESSION_CACHE_DIR"); dir && *dir) {
+                // Include the compilation even for a dirty source tree or a custom binary built at the same commit.
+                uint64_t key = 14695981039346656037ULL;
+                auto add_key = [&](const void* p, size_t n) { key = ik2::SessionDisk::checksum(key, p, n); };
+                const char build[] = MAYA_BUILD_ID "|" MAYA_RELEASE "|" __DATE__ " " __TIME__;
+                add_key(build, sizeof build);
+                const int layout[] = {ctx, chunk, c.C, c.KV * c.D, c.window, g_kv_fp8, g_dense_q8,
+                                      g_fast, g_off, g_flash, g_group_attn, g_two.on, g_ep, g_tp, spec_on,
+                                      drafter != nullptr, drafter && ik2::draft::context_fp8(drafter),
+                                      drafter ? ik2::draft::context_rows(ctx) : 0};
+                add_key(layout, sizeof layout);
+                for (int gpu = 0; gpu < (g_two.on ? 2 : n_gpu); ++gpu) {
+                    cudaDeviceProp prop{};
+                    CU(cudaGetDeviceProperties(&prop, g_two.on && gpu == 1 ? g_two.dev : gpu));
+                    const int arch[] = {prop.major, prop.minor};
+                    add_key(arch, sizeof arch);
+                    add_key(prop.name, std::strlen(prop.name) + 1);
+                }
+                for (const auto& v : M.V) add_key(&v.kv_cap, sizeof v.kv_cap);
+                bool valid = true;
+                for (const auto& path : S.paths) valid = valid && ik2::SessionDisk::identify_model_file(path, key);
+                if (drafter) valid = valid && ik2::SessionDisk::identify_model_file(draft_path, key);
+                disk_on = valid && disk.start(dir, key, disk_budget, sc_min, ctx);
+                if (disk_on)
+                    std::fprintf(stderr, "session cache: up to %.3f GiB on disk, sessions of %d tokens or more; "
+                                 "%zu sessions found\n", disk_budget / 1073741824.0, sc_min, disk.count());
+                else
+                    std::fprintf(stderr, "session cache: disk off (model identity or cache directory unavailable)\n");
+            } else {
+                std::fprintf(stderr, "session cache: disk off (set IK2_SESSION_CACHE_DIR to a private directory)\n");
+            }
+        }
+        struct DiskSpan {
+            void* data;
+            size_t bytes;
+            int device;   // -1 for the snapshot's host-side sliding windows
+            cudaStream_t stream;
+        };
+        auto disk_spans = [&](Snap& sn, int pos) {
+            std::vector<DiskSpan> spans;
+            const size_t cc[4] = {KD, KD, C, C};
+            const size_t row_b = (size_t) KD * kv_elem_b;
+            for (size_t l = 0; l < M.V.size(); ++l) {
+                Layer& ly = bind_visit(M, (int) l);
+                const auto stream = g_dev[ly.dev].s;
+                for (int i = 0; i < 4; ++i) spans.push_back({sn.h[l * 4 + i], 3 * cc[i] * sizeof(float), ly.dev, stream});
+                if (full_kv(ly)) {
+                    spans.push_back({g_kv_fp8 ? ly.kc8 : (uint8_t*) ly.kc, (size_t) pos * row_b, ly.dev, stream});
+                    spans.push_back({g_kv_fp8 ? ly.vc8 : (uint8_t*) ly.vc, (size_t) pos * row_b, ly.dev, stream});
+                } else {
+                    const size_t n = (size_t) std::min(pos, c.window) * row_b;
+                    spans.push_back({sn.kv_k[l].data(), n, -1, nullptr});
+                    spans.push_back({sn.kv_v[l].data(), n, -1, nullptr});
+                }
+            }
+            if (drafter) {
+                std::vector<std::pair<uint8_t*, size_t>> rows;
+                const auto stream = ik2::draft::context_spans(drafter, pos, rows);
+                for (const auto& [data, bytes] : rows)
+                    spans.push_back({data, bytes, g_drem.dev < 0 ? 0 : g_drem.dev, stream});
+            }
+            uint64_t bytes = 0;
+            for (const auto& span : spans) bytes += span.bytes;
+            return std::make_pair(std::move(spans), bytes);
+        };
+        std::vector<uint8_t> disk_buffer(disk_on ? ik2::SessionDisk::chunk_bytes : 0);
+        auto disk_transfer = [&](ik2::SessionDisk::Transfer& io, const std::vector<DiskSpan>& spans, bool save) {
+            for (const auto& span : spans) {
+                if (span.device < 0) {
+                    if (!io.bytes(span.data, span.bytes)) return false;
+                    continue;
+                }
+                DevScope device(span.device);
+                auto* p = static_cast<uint8_t*>(span.data);
+                for (size_t left = span.bytes; left > 0;) {
+                    const size_t n = std::min(left, disk_buffer.size());
+                    if (save) {
+                        CU(cudaMemcpyAsync(disk_buffer.data(), p, n, cudaMemcpyDeviceToHost, span.stream));
+                        CU(cudaStreamSynchronize(span.stream));
+                    }
+                    if (!io.bytes(disk_buffer.data(), n)) return false;
+                    if (!save) {
+                        CU(cudaMemcpyAsync(p, disk_buffer.data(), n, cudaMemcpyHostToDevice, span.stream));
+                        CU(cudaStreamSynchronize(span.stream));
+                    }
+                    p += n;
+                    left -= n;
+                }
+                beat(save ? "writing a session to disk" : "reading a session from disk");
+            }
+            return true;
+        };
+        auto draft_covers = [&](int pos, int end) {
+            return !disk_on || !drafter || end - pos <= ik2::draft::context_write_margin(drafter, pos);
+        };
+        // If a later write would wrap the drafter's rings, park while the checkpoint's rows are still intact.
+        // With before_write unset this is an ordinary switch or shutdown save.
+        auto disk_put = [&](ik2::SessionDisk::Iterator keep, int before_write = 0) {
+            if (!disk_on) return;
+            Snap* latest = nullptr;
+            for (auto& sn : snaps)
+                if (sn.pos >= sc_min && sn.pos <= (int) hist.size() && draft_covers(sn.pos, draft_highwater) &&
+                    (!latest || sn.pos > latest->pos))
+                    latest = &sn;
+            if (!latest || (before_write && draft_covers(latest->pos, before_write))) return;
+            const double t = now();
+            const auto [spans, bytes] = disk_spans(*latest, latest->pos);
+            if (disk.put(hist, hist_sig, latest->pos, bytes, keep, [&](auto& io) { return disk_transfer(io, spans, true); }))
+                std::fprintf(stderr, "session cache: put aside %d tokens on disk (%.0f MiB) in %.0f ms\n",
+                             latest->pos, bytes / 1048576.0, (now() - t) * 1e3);
+        };
+        auto disk_take = [&](ik2::SessionDisk::Iterator entry, const std::vector<int>& ids,
+                             const std::vector<uint64_t>& sig) {
+            const int pos = entry->pos;
+            const double t = now();
+            lend_check(M, pos);
+            auto& sn = snaps[snap_next];
+            const auto [spans, bytes] = disk_spans(sn, pos);
+            if (!disk.take(entry, ids, sig, bytes, [&](auto& io) { return disk_transfer(io, spans, false); })) {
+                std::fprintf(stderr, "session cache: unreadable disk session, reading the prompt again\n");
+                reset();
+                return 0;
+            }
+            for (auto& old : snaps) old.pos = -1;
+            sn.pos = pos;
+            snap_next = (snap_next + 1) % (int) snaps.size();
+            snap_copy(sn, false);
+            hist.assign(ids.begin(), ids.begin() + pos);
+            hist_sig.assign(sig.begin(), sig.begin() + pos);
+            last.clear();
+            draft_highwater = pos;
+            std::fprintf(stderr, "session cache: took up %d tokens from disk in %.0f ms\n", pos, (now() - t) * 1e3);
+            return pos;
+        };
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
@@ -12163,7 +12309,7 @@ int main(int argc, char** argv) {
             }
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
             while (L < hist.size() && L < ids.size() && hist[L] == ids[L] && hsig(L) == sig[L]) ++L;
-            if (sc_budget && !stash.empty()) {
+            if (disk_on || (sc_budget && !stash.empty())) {
                 // what the session on the GPU gives this request (a continuation, or a snapshot to go back to)
                 // against the cached session it starts with: the longer one goes on
                 size_t here = 0;
@@ -12171,13 +12317,23 @@ int main(int argc, char** argv) {
                     here = L;
                 } else {
                     for (const auto& sn : snaps)
-                        if (sn.pos >= 0 && sn.pos <= (int) L && sn.pos < (int) ids.size()) here = std::max(here, (size_t) sn.pos);
+                        if (sn.pos >= 0 && sn.pos <= (int) L && sn.pos < (int) ids.size() &&
+                            draft_covers(sn.pos, draft_highwater))
+                            here = std::max(here, (size_t) sn.pos);
                 }
-                auto it = stash_find(ids, sig);
-                if (it != stash.end() && (size_t) it->pos > here) {
-                    it->used = ++sc_clock;
-                    stash_put(it);   // (the session on the GPU first: this request replaces it)
-                    L = (size_t) stash_take(it);
+                if (disk_on) {
+                    auto entry = disk.find(ids, sig, here, ids.size() - 1);
+                    if (entry != disk.end()) {
+                        disk_put(entry);
+                        L = (size_t) disk_take(entry, ids, sig);
+                    }
+                } else {
+                    auto it = stash_find(ids, sig);
+                    if (it != stash.end() && (size_t) it->pos > here) {
+                        it->used = ++sc_clock;
+                        stash_put(it);   // (the session on the GPU first: this request replaces it)
+                        L = (size_t) stash_take(it);
+                    }
                 }
             }
             if (L < hist.size() || L == ids.size()) {
@@ -12186,6 +12342,7 @@ int main(int argc, char** argv) {
                 int best = -1;
                 for (int i = 0; i < (int) snaps.size(); ++i)
                     if (snaps[i].pos >= 0 && snaps[i].pos <= (int) L && snaps[i].pos < (int) ids.size() &&
+                        draft_covers(snaps[i].pos, draft_highwater) &&
                         (best < 0 || snaps[i].pos > snaps[best].pos))
                         best = i;
                 if (L == hist.size() && L == ids.size() && !last.empty()) {
@@ -12201,6 +12358,7 @@ int main(int argc, char** argv) {
                     L = sp;
                 } else {
                     stash_put(stash.end());   // (another session, or too little shared: the one there is kept aside)
+                    disk_put(disk.end());
                     reset(), L = 0;
                 }
             }
@@ -12212,6 +12370,7 @@ int main(int argc, char** argv) {
             bool cancelled = false;
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
             if (L < ids.size()) {
+                disk_put(disk.end(), (int) ids.size());
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
                 if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
@@ -12253,6 +12412,7 @@ int main(int argc, char** argv) {
                         if (last_c) last = std::move(lo);
                         if (drafter) {   // (the drafter's context for these positions, from their taps)
                             drafter_write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
+                            draft_highwater = std::max(draft_highwater, (int) p0 + n);
                             if (last_c) drafter_set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
                         }
                         if (serve_maya) {   // (read, total, ms, tok/s, reused: the page's live bar and prompt speed;
@@ -12267,6 +12427,7 @@ int main(int argc, char** argv) {
             }
             if (cancelled) {
                 stash_put(stash.end());   // (its snapshots are still good: the prompt ran only past them)
+                disk_put(disk.end());
                 reset();
                 if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
@@ -12283,6 +12444,7 @@ int main(int argc, char** argv) {
                 sn.pos = (int) hist.size();
                 snap_copy(sn, true);
             }
+            if (max_new > 1) disk_put(disk.end(), (int) hist.size() + max_new - 1);
             const double t1 = now();
             if (getenv("IK2_STATS"))
                 std::printf("prefill stats: %zu tokens run, %llu expert copies (%.1f GiB) in %.2f s; experts that ran 1 / 2 / 3-7 / 8+ "
@@ -12412,6 +12574,7 @@ int main(int argc, char** argv) {
                         hist.push_back(next[j]);
                         lk.append(next[j]);
                     }
+                    if (drafter) draft_highwater = std::max(draft_highwater, (int) hist.size());
                     if (serve_maya && req_rounds % 8 == 0) stat_line(n_out + (int) next.size() - 1, now());
                     std::fflush(stdout);
                     n_out += (int) next.size() - 1;
@@ -12448,6 +12611,7 @@ int main(int argc, char** argv) {
                 }
                 if (drafter && spec_on) {   // (the drafter's context for the token: its taps, row 0)
                     drafter_write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
+                    draft_highwater = std::max(draft_highwater, (int) hist.size() + 1);
                     drafter_set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                 }
                 if (req_spec) {
@@ -12491,6 +12655,7 @@ int main(int argc, char** argv) {
             busy = false;
             g_wd_busy = false;
         }
+        disk_put(disk.end());
         g_cpu.reset();
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
         std::fflush(stdout);

@@ -250,6 +250,11 @@ if(MAYA_BUILD_TESTS)
   # (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
   add_test(NAME ik2_tier_test COMMAND ik2_tier_test)
+  add_executable(ik2_session_disk_test tests/ik2_session_disk_test.cpp)
+  if(WIN32)
+    target_link_libraries(ik2_session_disk_test PRIVATE advapi32)
+  endif()
+  add_test(NAME ik2_session_disk_test COMMAND ik2_session_disk_test)
   # maya-hy4's HY4_EG_POPULATE: a mapping's pages walked on every platform (src/mm3/mm3_os.hpp; no GPU, #1069)
   add_executable(hy4_populate_test tests/hy4_populate_test.cpp)
   target_include_directories(hy4_populate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -404,6 +409,14 @@ target_link_libraries(strata-plan PRIVATE maya_plan)
 # ---- maya_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  # A build identity for diagnostics and for persisted engine state.
+  set(MAYA_BUILD_ID "" CACHE STRING "Maya build id (empty: git's commit, or the BUILD_ID file)")
+  add_custom_target(maya_build_id
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h -DID=${MAYA_BUILD_ID}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h
+    VERBATIM)
   add_library(maya_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp)
   target_include_directories(maya_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -759,15 +772,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       set_source_files_properties(src/ds4/ds4_lane_parity.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
     target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
-    # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
-    # git's commit, a source archive's BUILD_ID file, or -DMAYA_BUILD_ID=...; the release from VERSION)
-    set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
-    add_custom_target(maya_build_id
-      COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
-              -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h -DID=${MAYA_BUILD_ID}
-              -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake
-      BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h
-      VERBATIM)
     add_dependencies(maya-ds4 maya_build_id)
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
@@ -968,9 +972,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
     add_executable(maya-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
-    target_include_directories(maya-ik2 PRIVATE include src/hy4 src/mm3 third_party/ggml)
+    add_dependencies(maya-ik2 maya_build_id)
+    target_include_directories(maya-ik2 PRIVATE include src/hy4 src/mm3 third_party/ggml ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target} Threads::Threads
                           maya_spec)
+    if(WIN32)
+      target_link_libraries(maya-ik2 PRIVATE advapi32)
+    endif()
     target_compile_definitions(maya-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
     if(_ik2_hip)   # (AMD: the prompt's FP16 GEMMs on hipBLASLt, each shape's kernel measured and kept - ds4_lt.cu)
       target_sources(maya-ik2 PRIVATE src/ds4/ds4_lt.cu)

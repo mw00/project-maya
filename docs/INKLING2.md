@@ -464,6 +464,36 @@ A conversation taken up gives the same tokens as one that never left: 200 greedy
 the 24 GB card, and without it on `IK2_VRAM_GB=8`'s offload path, where the K / V rows lent to experts are given back
 first.
 
+#### Disk-backed sessions
+
+Set `IK2_SESSION_CACHE_DISK_GB` to a positive size in GiB and `IK2_SESSION_CACHE_DIR` to a private directory on
+an SSD or NVMe volume. These are environment variables of the `maya-ik2` process. For example, on Linux:
+
+```sh
+IK2_SESSION_CACHE_DISK_GB=4 IK2_SESSION_CACHE_DIR=/path/to/private/inkling-cache \
+  maya-ik2 --model /path/to/model.gguf --serve
+```
+
+For the Maya HTTP server, add these two variables to the existing model config's `env` object. In a container,
+put the cache directory on a writable volume that survives replacement of the container.
+
+This selects disk storage in place of the RAM session cache. The active conversation uses the usual GPU cache.
+Parked state is transferred through a reusable 1 MiB buffer, plus prompt metadata and the engine's existing
+sliding-window snapshots. The operating system can still use its reclaimable file cache. Linux is asked to drop the
+file's cached pages after the transfer.
+
+A matching request resumes from the longest saved token and image prefix that leaves at least one new token to
+process. When a DSpark ring would overwrite a saved prefix's rows, Maya parks the state before the write. Files
+survive ordinary restarts, and a clean shutdown also tries to save the active session. An unreadable
+snapshot is skipped or discarded so the prompt can be read again. The disk store shares `IK2_SESSION_CACHE_MIN` with
+the RAM cache. The budget applies to all completed files under the cache directory, with up to one additional
+temporary file during a write. A file is only reused by the same engine build, model files and compatible settings.
+Older incompatible files count toward the budget and age out normally. Give each running engine its own directory.
+
+The files contain prompt token IDs and model state. Maya creates a private subdirectory for them and locks it
+against concurrent writers. To clear saved sessions, stop the engine and remove the `maya-ik2` subdirectory of your
+cache path. The disk store is available for single-conversation serving with K / V in VRAM, without an ablation vector.
+
 **Smaller cards: the offload path.** Where the experts do not all fit (an 8, 12 or 16 GB card, or a 24 GB one past
 its context), tokens still take the resident path's launches, one CUDA graph a token, with a tier of the experts in
 VRAM - the ones Maya's profile (`data/expert-profile-ik2mini.bin`, prompts and answers over code, docs and a tool
