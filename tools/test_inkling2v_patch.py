@@ -61,8 +61,8 @@ class Edit(unittest.TestCase):
 
     def test_mini_names_first(self):
         # Mini's file keeps its own names and keys; Small's are the fallback (and its mean/std only for "inkling2")
-        self.assertIn('small ? "v.class_pos_embd" : TN_CLASS_POS_EMBD', P.TENSORS)
-        self.assertIn('small ? "mm.down.weight" : string_format(TN_LLAVA_PROJ, 2, "weight")', P.TENSORS)
+        self.assertIn('ik2_small ? "v.class_pos_embd" : TN_CLASS_POS_EMBD', P.TENSORS)
+        self.assertIn('ik2_small ? "mm.down.weight" : string_format(TN_LLAVA_PROJ, 2, "weight")', P.TENSORS)
         self.assertIn("gguf_find_key(ctx_gguf.get(), KEY_SPATIAL_MERGE_SIZE) >= 0", P.HPARAMS)
         self.assertIn('if (type == "inkling2")', P.HPARAMS)
 
