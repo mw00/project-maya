@@ -117,11 +117,23 @@ struct OffPart {
 /// off_peer_plan for parts: a pick whose block is `mark` found in staging (by key0 + its expert: a part's own tags)
 /// or listed for its part's copy; pblob [K] its slot (null: not a part pick), its blob set to kHeldElsewhere (1) so
 /// the whole experts' kernels leave it; pbytes: a part's bytes (the counters).  One warp.
+/// guard (GPU 0: its part slots share the staging's bytes with the prompts' ring): the pool's whole staging tag 0 -
+/// kPartGuard while no prompt wrote there since the last plan (a prompt's ring frees every tag of it); otherwise the
+/// part slots' tags are cleared first and it is set again.  Null: no check (the other GPUs' part slots are theirs).
+constexpr int kPartGuard = -2;
 void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
-                   size_t pbytes, cudaStream_t s);
-/// The listed copies of a part (OffPart's ranges of each listed expert), host-mapped memory to VRAM.
-void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s);
+                   size_t pbytes, cudaStream_t s, int* guard = nullptr);
+/// off_part_plan for a verify window's groups (group_route's blob / n / row [S][GM], top [S] the picks): a group whose
+/// block is `mark` - the first cap of them in group order, the same groups on every GPU - found in staging or listed
+/// for its part's copy (fl [n_fl] runs of kOffMaxK), its slot in pblob [g], its blob kHeldElsewhere; a mark group past
+/// cap gets a null blob (GPU 0 fetches it whole into the window's staging, the other GPUs leave it); every other
+/// group's pblob null.  cap <= st.n, cap <= n_fl kOffMaxK.  One warp.
+void off_part_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
+                       const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
+                       const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap, int* guard, cudaStream_t s);
+/// The listed copies of a part (OffPart's ranges of each listed expert), host-mapped memory to VRAM; n_fl lists.
+void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s, int n_fl = 1);
 /// Every GPU's buffer of a part's step (peer pointers, read in place by the kernel)
 struct OffPtrs {
     const void* p[8];
@@ -133,6 +145,16 @@ void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h
 /// one kernel reading where they are (peer pointers) - IK2_PART's take
 void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
                  const int* top, const uint8_t* hold, int mark, float* y, cudaStream_t s);
+/// part_gather_h for a verify window: the rows of its part groups' members (pblob [g] set, n / row [S][GM] as
+/// group_route's) into h [S][F] from every GPU's part [S][Fd]
+void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const uint8_t* const* pblob, const int* n,
+                       const int* row, int GM, uint16_t* h, cudaStream_t s);
+/// part_take_y for a verify window (GPU 0's groups): each member of a group marked kHeldElsewhere - in parts (hold of
+/// its expert == mark): its row from every GPU's part of y [S][Cd]; held by peer p (hold 1 + p): from its rows
+/// [S][C] (whole.p[p]) - one kernel reading where they are
+void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int Cd, int C, const uint8_t* const* blob,
+                   const int* n, const int* row, int GM, const int* top, const uint8_t* hold, int mark, float* y,
+                   cudaStream_t s);
 /// The look-ahead (IK2_AHEAD): the next visit's likely picks (pred [n], -1 skipped) whose table entry (tab: that
 /// visit's layer's E blocks) is `mark` - the experts this GPU fetches - found in staging or copied there (fl, an
 /// off_fetch_copy) under the next visit's number, at most cap of them, so that visit's plan finds them by tag.  Run

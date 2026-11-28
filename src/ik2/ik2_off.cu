@@ -226,10 +226,24 @@ __global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict
 
 // off_peer_plan for parts (IK2_PART): a `mark` pick's part found in staging or listed, its slot in pblob, its blob
 // kHeldElsewhere (the whole experts' kernels skip it, the takes find it).  One warp.
+// (GPU 0's part slots over the prompts' ring: a prompt that wrote there freed the pool's whole tags - guard no longer
+//  kPartGuard - so its part tags are cleared before the plan looks; the whole warp)
+__device__ void part_guard(const OffStage& st, int* guard) {
+    if (!guard) return;
+    const int g = *guard;
+    __syncwarp();
+    if (g == kPartGuard) return;
+    for (int s = threadIdx.x; s < st.n; s += 32) st.tag[s] = -1;
+    __syncwarp();
+    if (threadIdx.x == 0) *guard = kPartGuard;
+    __syncwarp();
+}
+
 __global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
                                      const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
-                                     const uint8_t* mark, const uint8_t** pblob, size_t pbytes) {
+                                     const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int* guard) {
     const int lane = threadIdx.x;
+    part_guard(st, guard);
     uint32_t seq = 0;
     if (lane == 0) seq = ++cnt->seq;
     seq = __shfl_sync(0xffffffffu, seq, 0);
@@ -267,22 +281,84 @@ __global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict
     }
 }
 
-__global__ void off_fetch_copy_part_kernel(const OffFetch* __restrict__ fl, OffPart p) {
-    const int n = fl->n;
+// off_part_plan for a verify window's groups: the first cap groups whose block is mark in parts (their slots in
+// pblob, blob kHeldElsewhere), the later ones a null blob (GPU 0 fetches those whole), the others' pblob null
+__global__ void off_part_plan_win_kernel(const uint8_t** blob, const int* __restrict__ n, const int* __restrict__ row,
+                                         int GM, const int* __restrict__ top, int S, int key0, const uint8_t* host,
+                                         size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
+                                         const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap,
+                                         int* guard) {
+    const int lane = threadIdx.x;
+    part_guard(st, guard);
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int n_fetch = 0, n_stage = 0, n_mine = 0, n_part = 0;
+    for (int g = 0; g < S; ++g) {
+        const int ng = n[g];
+        if (ng == 0) break;   // (past the last group)
+        const bool mine = blob[g] == mark;
+        __syncwarp();
+        if (!mine || n_part >= cap) {
+            if (lane == 0) {
+                pblob[g] = nullptr;
+                if (mine) blob[g] = nullptr;   // (past the part slots a window takes: whole on GPU 0)
+            }
+            __syncwarp();
+            continue;
+        }
+        ++n_part, n_mine += ng;
+        const int e = top[row[g * GM]];
+        const int f = stage_find(st, key0 + e);
+        if (lane == 0) {
+            int s = f;
+            if (f >= 0) {
+                st.used[f] = seq;
+                n_stage += ng;
+            } else {
+                s = stage_take(st, key0 + e, seq);
+                if (n_fetch < n_fl * kOffMaxK) {
+                    fl[n_fetch / kOffMaxK].src[n_fetch % kOffMaxK] = off_src(host, hstride, e);
+                    fl[n_fetch / kOffMaxK].dst[n_fetch % kOffMaxK] = st.data + (size_t) s * st.sb;
+                }
+                ++n_fetch;
+            }
+            pblob[g] = st.data + (size_t) s * st.sb;
+            blob[g] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere)
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        for (int j = 0; j < n_fl; ++j) {
+            const int left = n_fetch - j * kOffMaxK;
+            fl[j].n = left < 0 ? 0 : left > kOffMaxK ? kOffMaxK : left;
+        }
+        cnt->picks += (unsigned long long) n_mine;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_fetch;
+        cnt->bytes += (unsigned long long) n_fetch * pbytes;
+    }
+}
+
+__global__ void off_fetch_copy_part_kernel(const OffFetch* __restrict__ fl, OffPart p, int n_fl) {
     const size_t stride = (size_t) gridDim.x * blockDim.x;
     const size_t t0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    for (int j = 0; j < n; ++j)
-        for (int r = 0; r < 3; ++r) {
-            const uint4* src = (const uint4*) (fl->src[j] + p.so[r]);
-            uint4* dst = (uint4*) (fl->dst[j] + p.doff[r]);
-            const size_t n16 = p.n16[r];
-            size_t i = t0;
-            for (; i + 3 * stride < n16; i += 4 * stride) {
-                const uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
-                dst[i] = a, dst[i + stride] = b, dst[i + 2 * stride] = c, dst[i + 3 * stride] = d;
+    for (int q = 0; q < n_fl; ++q) {
+        const OffFetch* L = fl + q;
+        const int n = L->n;
+        for (int j = 0; j < n; ++j)
+            for (int r = 0; r < 3; ++r) {
+                const uint4* src = (const uint4*) (L->src[j] + p.so[r]);
+                uint4* dst = (uint4*) (L->dst[j] + p.doff[r]);
+                const size_t n16 = p.n16[r];
+                size_t i = t0;
+                for (; i + 3 * stride < n16; i += 4 * stride) {
+                    const uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+                    dst[i] = a, dst[i + stride] = b, dst[i + 2 * stride] = c, dst[i + 3 * stride] = d;
+                }
+                for (; i < n16; i += stride) dst[i] = src[i];
             }
-            for (; i < n16; i += stride) dst[i] = src[i];
-        }
+    }
 }
 
 // every GPU's part of h [K][Fd] (src[j], read where it is: peer pointers) into h [K][F] at column j Fd
@@ -309,6 +385,44 @@ __global__ void part_take_y_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, i
         const float* w = (const float*) whole.p[h - 1];
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
             y[(size_t) s * C + i] = w[(size_t) s * C + i];
+    }
+}
+// the window's: a part group's members' rows of h [S][F] (pblob [g] set) from every GPU's part [S][Fd]
+__global__ void part_gather_h_win_kernel(OffPtrs src, int nf, int Fd, int F, const uint8_t* const* pblob,
+                                         const int* __restrict__ n, const int* __restrict__ row, int GM,
+                                         uint16_t* __restrict__ h) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0 || !pblob[g]) return;
+    for (int m = 0; m < ng; ++m) {
+        const size_t r = (size_t) row[g * GM + m];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nf * Fd; i += gridDim.x * blockDim.x) {
+            const int j = i / Fd, f = i - j * Fd;
+            h[r * F + i] = ((const uint16_t*) src.p[j])[r * Fd + f];
+        }
+    }
+}
+// the window's take (GPU 0's groups): a kHeldElsewhere group's members' rows - in parts (hold mark) from every GPU's
+// part of y [S][Cd], held by peer p (hold 1 + p) from its rows [S][C]
+__global__ void part_take_win_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
+                                     const int* __restrict__ n, const int* __restrict__ row, int GM,
+                                     const int* __restrict__ top, const uint8_t* hold, int mark,
+                                     float* __restrict__ y) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0 || (uintptr_t) blob[g] != 1u) return;
+    const int h = hold[top[row[g * GM]]];
+    if (h != mark && (h < 1 || h >= nf)) return;
+    for (int m = 0; m < ng; ++m) {
+        const size_t s = (size_t) row[g * GM + m];
+        if (h == mark) {
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x) {
+                const int j = i / Cd, c = i - j * Cd;
+                y[s * C + i] = ((const float*) src.p[j])[s * Cd + c];
+            }
+        } else {
+            const float* w = (const float*) whole.p[h - 1];
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
+                y[s * C + i] = w[s * C + i];
+        }
     }
 }
 
@@ -624,16 +738,36 @@ void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s
 
 void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
-                   size_t pbytes, cudaStream_t s) {
-    off_part_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes);
+                   size_t pbytes, cudaStream_t s, int* guard) {
+    off_part_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes, guard);
 }
 
-void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s) {
-    off_fetch_copy_part_kernel<<<blocks, 256, 0, s>>>(fl, p);
+void off_part_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
+                       const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
+                       const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap, int* guard, cudaStream_t s) {
+    off_part_plan_win_kernel<<<1, 32, 0, s>>>(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, mark,
+                                              pblob, pbytes, cap, guard);
+}
+
+void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s, int n_fl) {
+    off_fetch_copy_part_kernel<<<blocks, 256, 0, s>>>(fl, p, n_fl);
 }
 
 void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h, cudaStream_t s) {
     part_gather_h_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) K), 256, 0, s>>>(src, nf, Fd, F, h);
+}
+
+void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const uint8_t* const* pblob, const int* n,
+                       const int* row, int GM, uint16_t* h, cudaStream_t s) {
+    part_gather_h_win_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) S), 256, 0, s>>>(src, nf, Fd, F,
+                                                                                                   pblob, n, row, GM, h);
+}
+
+void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int Cd, int C, const uint8_t* const* blob,
+                   const int* n, const int* row, int GM, const int* top, const uint8_t* hold, int mark, float* y,
+                   cudaStream_t s) {
+    part_take_win_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, 0, s>>>(src, whole, nf, Cd, C, blob, n,
+                                                                                           row, GM, top, hold, mark, y);
 }
 
 void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
