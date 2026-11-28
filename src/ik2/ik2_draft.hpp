@@ -77,7 +77,7 @@ size_t bytes(const Drafter* d);
 /// cache).  Synchronous.
 void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out);
 void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in);
-/// The attended rows of the drafter rings that can wrap before the engine reaches its context limit.
+/// Fixed-size attended windows in logical ring order, with null spans for unfilled rows.
 cudaStream_t context_spans(const Drafter* d, int pos, int context, std::vector<std::pair<uint8_t*, size_t>>& spans);
 /// The rows [begin, end) of the drafter layers with space for the entire engine context.
 cudaStream_t context_append_spans(const Drafter* d, int begin, int end, int context,

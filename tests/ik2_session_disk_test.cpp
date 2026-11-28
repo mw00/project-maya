@@ -36,8 +36,10 @@ struct Payload {
                 kv[token * bytes_per_token + byte] = static_cast<uint8_t>(ids[token] * 13 + byte * 29);
     }
 
-    bool transfer_rolling(ik2::SessionDisk::Transfer& io) {
-        return io.bytes(rolling.data(), rolling.size());
+    template <class Transfer>
+    bool transfer_rolling(Transfer& io) {
+        const size_t first = std::min<size_t>(rolling.size(), 17);
+        return io.bytes(rolling.data(), first) && io.bytes(rolling.data() + first, rolling.size() - first);
     }
 
     bool transfer_kv(ik2::SessionDisk::Transfer& io, int begin, int end) {
@@ -84,7 +86,7 @@ static void flip_last_byte(const fs::path& path) {
 int main() try {
     using ik2::SessionDisk;
     Scratch scratch;
-    constexpr uint64_t budget = 5 << 20;
+    constexpr uint64_t budget = 9 << 20;
     constexpr int kv_bytes_per_token = 64;
     constexpr size_t rolling_bytes = 2 << 20;
     const std::vector<int> a = {10, 20, 30, 40, 50};
@@ -109,7 +111,8 @@ int main() try {
           "model change time detects an edit with identical size and mtime");
 
     Payload a3(rolling_bytes, {a[0], a[1], a[2]}, kv_bytes_per_token, 4);
-    Payload a4(rolling_bytes, a_checkpoint, kv_bytes_per_token, 7);
+    Payload a4(rolling_bytes, a_checkpoint, kv_bytes_per_token, 4);
+    a4.rolling[SessionDisk::rolling_block_bytes] ^= 1;
     Payload b5(rolling_bytes, branch, kv_bytes_per_token, 11);
     const auto disk_dir = cache_dir / "maya-ik2";
     uint64_t branch_committed_size = 0;
@@ -127,8 +130,9 @@ int main() try {
         auto base_log = base_manifest;
         base_log.replace_extension(".kv");
         const uint64_t first_log_size = size_on_disk(base_log);
-        check(first.written == size_on_disk(base_manifest) + first_log_size,
-              "initial logical write counts manifest and KV log bytes");
+        check(first.rolling_written == rolling_bytes &&
+              first.written == size_on_disk(base_manifest) + first_log_size + rolling_bytes,
+              "initial logical write counts all three cache files");
 
         a4.kv_ranges.clear();
         const auto extension = put(disk, extended_a, sig_extended, 4, a4, disk.end());
@@ -138,8 +142,9 @@ int main() try {
         const uint64_t appended_bytes = extended_log_size - first_log_size;
         check(appended_bytes >= kv_bytes_per_token && appended_bytes < first_log_size,
               "line extension appends only the new KV record");
-        check(extension.written == size_on_disk(base_manifest) + appended_bytes,
-              "extension logical size counts the manifest and appended KV record");
+        check(extension.rolling_written == SessionDisk::rolling_block_bytes &&
+              extension.written == size_on_disk(base_manifest) + appended_bytes + extension.rolling_written,
+              "extension writes exactly one modified rolling block");
         check(std::find(a4.kv_ranges.begin(), a4.kv_ranges.end(), std::make_pair(3, 4)) != a4.kv_ranges.end(),
               "line extension transfers only the new token range");
         a4.kv_ranges.clear();
@@ -200,11 +205,13 @@ int main() try {
         branch_committed_size = size_on_disk(branch_log);
         std::ofstream(branch_log, std::ios::binary | std::ios::app).write("crash-tail", 10);
         std::ofstream(disk_dir / ".tmp", std::ios::binary) << "interrupted manifest";
+        std::ofstream(disk_dir / "999.roll", std::ios::binary) << "uncommitted rolling state";
     }
     {
         SessionDisk disk;
         check(disk.start(cache_dir, 1, budget, 1, 32), "restart session cache");
         check(!fs::exists(disk_dir / ".tmp"), "discard interrupted temporary manifest");
+        check(!fs::exists(disk_dir / "999.roll"), "remove orphaned rolling state on restart");
         auto branch_hit = disk.find(branch, sig_branch, 0, 5);
         check(branch_hit != disk.end(), "find branch after restart");
         auto branch_log = branch_hit->path;
@@ -249,6 +256,65 @@ int main() try {
         log.replace_extension(".kv");
         flip_last_byte(log);
         check(!take(disk, hit, ids, sig, output) && !fs::exists(log), "reject and remove a damaged KV log");
+        check(put(disk, ids, sig, 3, saved, disk.end()).ok, "replace discarded log");
+        hit = disk.find(ids, sig, 0, 3);
+        check(hit != disk.end(), "find regenerated line");
+        auto roll = hit->path;
+        roll.replace_extension(".roll");
+        flip_last_byte(roll);
+        check(!take(disk, hit, ids, sig, output) && !fs::exists(roll), "reject and remove damaged rolling state");
+    }
+
+    // A missing (zero-filled) block needs no disk write. Clearing and repopulating a block also works.
+    {
+        SessionDisk disk;
+        check(disk.start(scratch.path / "zero-cache", 8, budget, 1, 32), "open zero-block cache");
+        const std::vector<int> ids = {1, 2, 3, 4};
+        const std::vector<uint64_t> sig;
+        Payload payload(2 * SessionDisk::rolling_block_bytes + 17, ids, kv_bytes_per_token, 0);
+        std::fill(payload.rolling.begin(), payload.rolling.end(), uint8_t{0});
+        payload.rolling.back() = 42;
+        const auto first = put(disk, ids, sig, 2, payload, disk.end());
+        check(first.ok && first.rolling_written == 17, "write only the nonzero short block");
+        payload.rolling.back() = 0;
+        const auto cleared = put(disk, ids, sig, 3, payload, disk.end());
+        check(cleared.ok && cleared.reused == 2 && cleared.rolling_written == 0,
+              "clear a committed block without another data write");
+        Payload output(payload.rolling.size(), ids, kv_bytes_per_token, 44);
+        auto hit = disk.find(ids, sig, 0, 3);
+        check(hit != disk.end() && take(disk, hit, ids, sig, output) && output.rolling == payload.rolling,
+              "restore zero blocks after clearing a populated block");
+        payload.rolling.back() = 73;
+        const auto repopulated = put(disk, ids, sig, 4, payload, disk.end());
+        check(repopulated.ok && repopulated.reused == 3 && repopulated.rolling_written == 17,
+              "update a zero block with a short write");
+        hit = disk.find(ids, sig, 0, 4);
+        check(hit != disk.end() && take(disk, hit, ids, sig, output) && output.rolling == payload.rolling,
+              "restore a repopulated block");
+    }
+
+    // An upgrade discards incompatible legacy cache files and opens an empty, usable store.
+    {
+        const auto root = scratch.path / "legacy-cache";
+        const auto dir = root / "maya-ik2";
+        {
+            SessionDisk disk;
+            check(disk.start(root, 10, budget, 1, 32), "create private cache directory");
+        }
+        constexpr uint64_t legacy_magic = 0x324b534944324b49ULL;
+        const uint64_t legacy_header[] = {legacy_magic, 10, 1, 0, 0, 24};
+        std::ofstream(dir / "1.ik2", std::ios::binary)
+            .write(reinterpret_cast<const char*>(legacy_header), sizeof legacy_header);
+        std::ofstream(dir / "1.kv") << "legacy KV";
+        std::ofstream(dir / "keep.txt") << "other file";
+        SessionDisk disk;
+        check(disk.start(root, 10, budget, 1, 32) && disk.count() == 0,
+              "open the disk store after a format upgrade");
+        check(!fs::exists(dir / "1.ik2") && !fs::exists(dir / "1.kv") && fs::exists(dir / "keep.txt"),
+              "remove legacy files within the cache filename namespace");
+        const std::vector<int> ids{1, 2, 3};
+        Payload payload(128, ids, kv_bytes_per_token, 29);
+        check(put(disk, ids, {}, 3, payload, disk.end()).ok, "save the first checkpoint in the new format");
     }
 
     // Keep the current restore source pinned while making room for another large line.
@@ -304,7 +370,7 @@ int main() try {
         const std::vector<uint64_t> no_sig;
         constexpr int row_bytes = 1;
         Payload first_payload(64, ids_100k, row_bytes, 51);
-        Payload extended_payload(64, ids_110k, row_bytes, 52);
+        Payload extended_payload(64, ids_110k, row_bytes, 51);
         SessionDisk disk;
         check(disk.start(long_cache, 12, 2 << 20, 1, 120000), "open long-sequence cache");
         const auto first = put(disk, ids_100k, no_sig, 100000, first_payload, disk.end());
@@ -318,7 +384,7 @@ int main() try {
         check(extended.ok && extended.reused == 100000, "extend 100,000 cached tokens to 110,000");
         const uint64_t appended = size_on_disk(log_path) - old_log_bytes;
         check(appended >= 10000 && appended < old_log_bytes, "append only the 10,000 small KV rows");
-        check(extended.written == size_on_disk(prefix->path) + appended,
+        check(extended.rolling_written == 0 && extended.written == size_on_disk(prefix->path) + appended,
               "long extension write accounting matches manifest and suffix record");
         check(std::find(extended_payload.kv_ranges.begin(), extended_payload.kv_ranges.end(),
                         std::make_pair(100000, 110000)) != extended_payload.kv_ranges.end(),

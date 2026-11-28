@@ -453,7 +453,8 @@ def run() -> int:
         suffix = "on disk" if action == "write" else "from disk"
         pattern = re.compile(
             rf"session cache: {re.escape(verb)} (\d+) tokens {re.escape(suffix)}"
-            r"(?: \((\d+) bytes written, (\d+) KV tokens reused\))? in ([\d.]+) ms"
+            r"(?: \((\d+) bytes written, (\d+) KV tokens reused"
+            r"(?:, (\d+) rolling bytes written)?\))? in ([\d.]+) ms"
         )
         log = log_path.read_text(encoding="utf-8", errors="replace")
         matches = [
@@ -461,7 +462,8 @@ def run() -> int:
                 "tokens": int(match.group(1)),
                 "bytes_written": int(match.group(2) or 0),
                 "kv_tokens_reused": int(match.group(3) or 0),
-                "milliseconds": float(match.group(4)),
+                "rolling_bytes_written": int(match.group(4) or 0),
+                "milliseconds": float(match.group(5)),
             }
             for match in pattern.finditer(log)
         ]

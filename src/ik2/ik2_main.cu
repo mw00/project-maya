@@ -12092,7 +12092,7 @@ int main(int argc, char** argv) {
         struct DiskSpan {
             void* data;
             size_t bytes;
-            int device;   // -1 for the snapshot's host-side sliding windows
+            int device;   // -1 for host data, with a null data pointer for unfilled rows
             cudaStream_t stream;
         };
         auto disk_rolling_spans = [&](Snap& sn, int pos) {
@@ -12104,16 +12104,24 @@ int main(int argc, char** argv) {
                 const auto stream = g_dev[ly.dev].s;
                 for (int i = 0; i < 4; ++i) spans.push_back({sn.h[l * 4 + i], 3 * cc[i] * sizeof(float), ly.dev, stream});
                 if (!full_kv(ly)) {
-                    const size_t n = (size_t) std::min(pos, c.window) * row_b;
-                    spans.push_back({sn.kv_k[l].data(), n, -1, nullptr});
-                    spans.push_back({sn.kv_v[l].data(), n, -1, nullptr});
+                    const int n = std::min(pos, c.window);
+                    const int high = std::min(n, c.window - (pos - n) % c.window);
+                    // The in-memory snapshot is chronological. Keep each token in the same disk slot
+                    // until the sliding window overwrites it.
+                    for (auto* data : {sn.kv_k[l].data(), sn.kv_v[l].data()}) {
+                        if (high < n)
+                            spans.push_back({data + (size_t) high * row_b, (size_t) (n - high) * row_b, -1, nullptr});
+                        spans.push_back({data, (size_t) high * row_b, -1, nullptr});
+                        if (n < c.window)
+                            spans.push_back({nullptr, (size_t) (c.window - n) * row_b, -1, nullptr});
+                    }
                 }
             }
             if (drafter) {
                 std::vector<std::pair<uint8_t*, size_t>> rows;
                 const auto stream = ik2::draft::context_spans(drafter, pos, ctx, rows);
                 for (const auto& [data, bytes] : rows)
-                    spans.push_back({data, bytes, g_drem.dev < 0 ? 0 : g_drem.dev, stream});
+                    spans.push_back({data, bytes, !data ? -1 : g_drem.dev < 0 ? 0 : g_drem.dev, stream});
             }
             return spans;
         };
@@ -12145,8 +12153,17 @@ int main(int argc, char** argv) {
         };
         const uint64_t disk_kv_bytes = disk_on ? disk_span_bytes(disk_kv_spans(0, 1)) : 0;
         std::vector<uint8_t> disk_buffer(disk_on ? ik2::SessionDisk::chunk_bytes : 0);
-        auto disk_transfer = [&](ik2::SessionDisk::Transfer& io, const std::vector<DiskSpan>& spans, bool save) {
+        auto disk_transfer = [&](auto& io, const std::vector<DiskSpan>& spans, bool save) {
             for (const auto& span : spans) {
+                if (!span.data) {
+                    for (size_t left = span.bytes; left > 0;) {
+                        const size_t n = std::min(left, disk_buffer.size());
+                        if (save) std::fill_n(disk_buffer.data(), n, uint8_t{0});
+                        if (!io.bytes(disk_buffer.data(), n)) return false;
+                        left -= n;
+                    }
+                    continue;
+                }
                 if (span.device < 0) {
                     if (!io.bytes(span.data, span.bytes)) return false;
                     continue;
@@ -12192,8 +12209,10 @@ int main(int argc, char** argv) {
                                             return disk_transfer(io, disk_kv_spans(begin, end), true);
                                         });
             if (saved.ok && saved.written)
-                std::fprintf(stderr, "session cache: put aside %d tokens on disk (%llu bytes written, %d KV tokens reused) in %.0f ms\n",
-                             latest->pos, (unsigned long long) saved.written, saved.reused, (now() - t) * 1e3);
+                std::fprintf(stderr, "session cache: put aside %d tokens on disk "
+                             "(%llu bytes written, %d KV tokens reused, %llu rolling bytes written) in %.0f ms\n",
+                             latest->pos, (unsigned long long) saved.written, saved.reused,
+                             (unsigned long long) saved.rolling_written, (now() - t) * 1e3);
         };
         auto disk_take = [&](ik2::SessionDisk::Iterator entry, const std::vector<int>& ids,
                              const std::vector<uint64_t>& sig) {

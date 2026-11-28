@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include <aclapi.h>
 #include <io.h>
 #include <sddl.h>
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -51,6 +53,7 @@ class SessionDisk {
     using Path = std::filesystem::path;
 public:
     static constexpr size_t chunk_bytes = 1 << 20;
+    static constexpr size_t rolling_block_bytes = 64 << 10;
 
     // This checksum guards against damaged files. Split transfers must follow the same order on save and restore.
     static uint64_t checksum(uint64_t hash, const void* data, size_t n) {
@@ -126,6 +129,7 @@ public:
         uint64_t bytes;
         uint64_t key;
         uint64_t kv_bytes;
+        uint64_t state;
         int pos;
         std::filesystem::file_time_type used;
     };
@@ -135,11 +139,13 @@ public:
         bool ok = false;
         uint64_t written = 0;   // logical bytes written for this completed checkpoint
         int reused = 0;         // KV tokens already in the append log
+        uint64_t rolling_written = 0;
     };
 
     class Transfer {
     public:
-        Transfer(std::FILE* f, bool save) : file_(f), save_(save) {}
+        Transfer(std::FILE* f, bool save, uint64_t seed = 14695981039346656037ULL)
+            : file_(f), save_(save), hash_(seed) {}
 
         bool bytes(void* data, size_t n) {
             if (save_) return write(data, n);
@@ -172,8 +178,89 @@ public:
         std::FILE* file_;
         bool save_;
         uint64_t total_ = 0;
-        uint64_t hash_ = 14695981039346656037ULL;
+        uint64_t hash_;
     };
+
+private:
+    struct RollBlock {
+        uint64_t hash, bank;
+    };
+    static constexpr uint64_t zero_bank = 2;
+
+    // The committed manifest owns one slot per block. Stage changed blocks in the other slot
+    // so a failed save or an interrupted process leaves the committed checkpoint readable.
+    class RollingTransfer {
+    public:
+        RollingTransfer(std::FILE* f, bool save, uint64_t size, std::vector<RollBlock>& blocks, bool extend)
+            : file_(f), save_(save), size_(size), blocks_(blocks), extend_(extend) {}
+
+        bool bytes(void* data, size_t n) {
+            if (n > size_ - total_) return false;
+            auto* p = static_cast<uint8_t*>(data);
+            while (n) {
+                const size_t at = static_cast<size_t>(total_ % rolling_block_bytes);
+                const size_t block_size = static_cast<size_t>(std::min<uint64_t>(rolling_block_bytes, size_ - (total_ - at)));
+                const size_t count = std::min(n, block_size - at);
+                const size_t index = static_cast<size_t>(total_ / rolling_block_bytes);
+                if (!save_ && at == 0 && !load(index, block_size)) return false;
+                if (save_) {
+                    std::memcpy(buffer_.data() + at, p, count);
+                    if (at + count == block_size && !store(index, block_size)) return false;
+                } else {
+                    std::memcpy(p, buffer_.data() + at, count);
+                }
+                total_ += count;
+                n -= count;
+                p += count;
+            }
+            return true;
+        }
+
+        bool complete() const { return total_ == size_; }
+        uint64_t written() const { return written_; }
+
+    private:
+        uint64_t offset(size_t index, uint64_t bank) const {
+            return (bank * blocks_.size() + index) * rolling_block_bytes;
+        }
+
+        uint64_t hash(size_t n) const { return checksum(14695981039346656037ULL, buffer_.data(), n); }
+
+        bool load(size_t index, size_t n) {
+            const auto block = blocks_[index];
+            if (block.bank == zero_bank) {
+                std::fill_n(buffer_.data(), n, uint8_t{0});
+                return true;
+            }
+            return seek(file_, offset(index, block.bank)) && std::fread(buffer_.data(), 1, n, file_) == n &&
+                   hash(n) == block.hash;
+        }
+
+        bool store(size_t index, size_t n) {
+            auto& block = blocks_[index];
+            if (std::all_of(buffer_.data(), buffer_.data() + n, [](uint8_t byte) { return byte == 0; })) {
+                block = {0, zero_bank};
+                return true;
+            }
+            const uint64_t next_hash = hash(n);
+            if (extend_ && block.bank != zero_bank && block.hash == next_hash) return true;
+            const uint64_t bank = extend_ && block.bank != zero_bank ? 1 - block.bank : 0;
+            if (!seek(file_, offset(index, bank)) || std::fwrite(buffer_.data(), 1, n, file_) != n) return false;
+            block = {next_hash, bank};
+            written_ += n;
+            return true;
+        }
+
+        std::FILE* file_;
+        bool save_;
+        uint64_t size_;
+        std::vector<RollBlock>& blocks_;
+        bool extend_;
+        uint64_t total_ = 0, written_ = 0;
+        std::vector<uint8_t> buffer_ = std::vector<uint8_t>(rolling_block_bytes);
+    };
+
+public:
 
     bool start(const Path& root, uint64_t key, uint64_t budget, int min_pos, int context) {
         if (root.empty() || budget == 0) return false;
@@ -188,17 +275,17 @@ public:
         lock_ = file(dir_ / ".lock", true, true);
         if (!lock_ || !lock_file(lock_.get())) return false;
         std::filesystem::remove(dir_ / ".tmp", ec);
-        std::vector<Path> logs;
+        std::vector<Path> state_files;
         for (std::filesystem::directory_iterator it(dir_, ec), last; !ec && it != last; it.increment(ec)) {
             const auto& path = it->path();
             const auto ext = path.extension();
-            if (ext != ".ik2" && ext != ".kv") continue;
+            if (ext != ".ik2" && ext != ".kv" && ext != ".roll") continue;
             const auto stem = path.stem().u8string();
             if (stem.empty() || !std::all_of(stem.begin(), stem.end(), [](auto ch) { return ch >= '0' && ch <= '9'; }) ||
                 !std::filesystem::is_regular_file(it->symlink_status(ec)))
                 continue;
-            if (ext == ".kv") {
-                logs.push_back(path);
+            if (ext != ".ik2") {
+                state_files.push_back(path);
                 continue;
             }
             const auto size = it->file_size(ec);
@@ -207,23 +294,26 @@ public:
             if (ec) continue;
             File f(file(path, false));
             Header h{};
-            if (!f || !read_header(f.get(), h, size) || !recover_log(log_path(path), h.kv_bytes) ||
+            if (!f || !read_header(f.get(), h, size) || !fits(size, h, 0) ||
+                !valid_rolling(roll_path(path), h.state) || !valid_manifest(f.get(), h) ||
+                !recover_log(log_path(path), h.kv_bytes) ||
                 (h.key == key_ && (h.pos < static_cast<uint64_t>(min_pos) || h.pos >= static_cast<uint64_t>(context)))) {
                 f.reset();
                 std::filesystem::remove(path, ec);
                 continue;
             }
-            entries_.push_back({path, size + h.kv_bytes, h.key, h.kv_bytes, static_cast<int>(h.pos), used});
-            used_ += size + h.kv_bytes;
+            const uint64_t bytes = size + h.kv_bytes + rolling_reserve(h.state);
+            entries_.push_back({path, bytes, h.key, h.kv_bytes, h.state, static_cast<int>(h.pos), used});
+            used_ += bytes;
         }
         if (ec) return false;
-        for (auto path : logs) {
-            path.replace_extension(".ik2");
+        for (const auto& path : state_files) {
+            const auto manifest = Path(path).replace_extension(".ik2");
             const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
-                return entry.path == path;
+                return entry.path == manifest;
             });
             if (found == entries_.end()) {
-                std::filesystem::remove(log_path(path), ec);
+                std::filesystem::remove(path, ec);
                 if (ec) return false;
             }
         }
@@ -245,10 +335,10 @@ public:
                 continue;
             File f(file(it->path, false));
             Header h{};
-            if (!f || !read_header(f.get(), h, it->bytes - it->kv_bytes) || h.key != key_ || h.pos != pos ||
-                h.kv_bytes != it->kv_bytes)
+            if (!f || !read_header(f.get(), h, manifest_bytes(*it)) || h.key != key_ || h.pos != pos ||
+                h.kv_bytes != it->kv_bytes || h.state != it->state)
                 continue;
-            Transfer x(f.get(), false);
+            auto x = manifest_transfer(f.get(), false, h);
             if (match(x, h, ids, sig)) best = it;
         }
         return best;
@@ -258,7 +348,8 @@ public:
     Save put(const std::vector<int>& ids, const std::vector<uint64_t>& sig, int pos, uint64_t rolling_bytes,
              uint64_t kv_bytes_per_token, Iterator keep, Rolling&& rolling, Kv&& kv) {
         static_assert(sizeof(int) == 4);
-        if (pos <= 0 || pos >= context_ || static_cast<size_t>(pos) > ids.size() || rolling_bytes > budget_)
+        if (pos <= 0 || pos >= context_ || static_cast<size_t>(pos) > ids.size() ||
+            rolling_bytes > max_rolling_bytes || rolling_reserve(rolling_bytes) > budget_)
             return {};
         auto base = find(ids, sig, 0, pos);
         if (base != end() && base->pos == pos) {
@@ -267,6 +358,11 @@ public:
         }
         // The caller is about to restore keep. Leave its manifest pointing at the old position.
         if (base == keep && keep != end()) base = find(ids, sig, 0, pos - 1, &*keep);
+        std::vector<RollBlock> blocks;
+        if (base != end() && !read_checkpoint(*base, ids, sig, rolling_bytes, blocks)) {
+            if (!erase(base)) return {};
+            base = end();
+        }
         const int old_pos = base == end() ? 0 : base->pos;
         const uint64_t old_kv = base == end() ? 0 : base->kv_bytes;
         const uint64_t held = keep == end() ? 0 : keep->bytes;
@@ -280,30 +376,39 @@ public:
         while (sig_count > 0 && sig[sig_count - 1] == 0) --sig_count;
         const Header h{magic, key_, static_cast<uint64_t>(pos), sig_count, rolling_bytes, old_kv + append};
         const uint64_t manifest = entry_bytes(h);
-        if (held > budget_ || h.kv_bytes > budget_ - held || manifest > budget_ - held - h.kv_bytes) return {};
-        const uint64_t total = manifest + h.kv_bytes;
+        if (!fits(manifest, h, held)) return {};
+        blocks.resize(static_cast<size_t>(rolling_blocks(rolling_bytes)));
+        const uint64_t total = manifest + h.kv_bytes + rolling_reserve(rolling_bytes);
         std::error_code ec;
+        // A rolling update can reuse allocated blocks. If it needs new space and the write fails,
+        // the committed manifest still selects the old blocks.
         if (std::filesystem::space(dir_, ec).available < manifest + append || ec) return {};
         const Path path = base == end() ? next_path(ec) : base->path;
         if (ec) return {};
         const Path tmp = dir_ / ".tmp";
         const Path log = log_path(path);
-        if (!save_manifest(tmp, h, ids, sig, rolling)) {
+        const Path roll = roll_path(path);
+        uint64_t roll_written = 0;
+        const auto discard = [&] {
+            discard_append(log, old_kv);
+            if (base == end()) std::filesystem::remove(roll, ec);
             std::filesystem::remove(tmp, ec);
+        };
+        if (!save_rolling(roll, rolling_bytes, blocks, base != end(), rolling, roll_written) ||
+            !save_manifest(tmp, h, ids, sig, blocks)) {
+            discard();
             return {};
         }
         if (!append_log(log, old_pos, old_kv, record, kv) || !trim(total, keep, base)) {
-            discard_append(log, old_kv);
-            std::filesystem::remove(tmp, ec);
+            discard();
             return {};
         }
         publish(tmp, path, ec);
         if (ec) {
-            discard_append(log, old_kv);
-            std::filesystem::remove(tmp, ec);
+            discard();
             return {};
         }
-        const Entry fresh{path, total, key_, h.kv_bytes, pos, std::filesystem::file_time_type::clock::now()};
+        const Entry fresh{path, total, key_, h.kv_bytes, h.state, pos, std::filesystem::file_time_type::clock::now()};
         if (base == end()) {
             entries_.push_back(fresh);
         } else {
@@ -311,26 +416,20 @@ public:
             *base = fresh;
         }
         used_ += total;
-        return {true, manifest + append, old_pos};
+        return {true, manifest + append + roll_written, old_pos, roll_written};
     }
 
     template <class Rolling, class Kv>
     bool take(Iterator it, const std::vector<int>& ids, const std::vector<uint64_t>& sig, uint64_t rolling_bytes,
               uint64_t kv_bytes_per_token, Rolling&& rolling, Kv&& kv) {
-        File f(file(it->path, false));
+        std::vector<RollBlock> blocks;
         Header h{};
-        const uint64_t manifest = it->bytes - it->kv_bytes;
-        if (f && read_header(f.get(), h, manifest) && h.key == key_ && h.pos == static_cast<uint64_t>(it->pos) &&
-            h.state == rolling_bytes && h.kv_bytes == it->kv_bytes) {
-            Transfer x(f.get(), false);
-            if (match(x, h, ids, sig) && load_log(log_path(it->path), h, kv_bytes_per_token, kv) &&
-                rolling(x) && x.finish(manifest - sizeof(Header) - sizeof(uint64_t))) {
-                evict_pages(f.get());
-                touch(*it);
-                return true;
-            }
+        if (read_checkpoint(*it, ids, sig, rolling_bytes, blocks, &h) &&
+            load_log(log_path(it->path), h, kv_bytes_per_token, kv) &&
+            load_rolling(roll_path(it->path), rolling_bytes, blocks, rolling)) {
+            touch(*it);
+            return true;
         }
-        f.reset();
         erase(it);
         return false;
     }
@@ -342,7 +441,9 @@ private:
     struct KvRecord {
         uint64_t end, bytes;   // positions since the previous record, with a checksum after the payload
     };
-    static constexpr uint64_t magic = 0x324b534944324b49ULL;   // IK2DISK2
+    static constexpr uint64_t magic = 0x334b534944324b49ULL;   // IK2DISK3
+    static constexpr uint64_t max_rolling_bytes =
+        (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / (2 * rolling_block_bytes)) * rolling_block_bytes;
     struct CloseFile {
         void operator()(std::FILE* file) const { std::fclose(file); }
     };
@@ -468,8 +569,34 @@ private:
         return true;
     }
 
+    static bool seek(std::FILE* f, uint64_t offset) {
+#ifdef _WIN32
+        return _fseeki64(f, static_cast<int64_t>(offset), SEEK_SET) == 0;
+#else
+        return ::fseeko(f, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+    }
+
+    static uint64_t rolling_blocks(uint64_t bytes) {
+        return (bytes + rolling_block_bytes - 1) / rolling_block_bytes;
+    }
+
+    static uint64_t rolling_reserve(uint64_t bytes) {
+        return rolling_blocks(bytes) * (2 * rolling_block_bytes);
+    }
+
+    static uint64_t manifest_bytes(const Entry& entry) {
+        return entry.bytes - entry.kv_bytes - rolling_reserve(entry.state);
+    }
+
+    bool fits(uint64_t manifest, const Header& h, uint64_t held) const {
+        return held <= budget_ && h.kv_bytes <= budget_ - held && manifest <= budget_ - held - h.kv_bytes &&
+               rolling_reserve(h.state) <= budget_ - held - h.kv_bytes - manifest;
+    }
+
     static uint64_t entry_bytes(const Header& h) {
-        return sizeof(Header) + h.pos * sizeof(int) + h.sigs * sizeof(uint64_t) + h.state + sizeof(uint64_t);
+        return sizeof(Header) + h.pos * sizeof(int) + h.sigs * sizeof(uint64_t) +
+               rolling_blocks(h.state) * sizeof(RollBlock) + sizeof(uint64_t);
     }
 
     static bool read_header(std::FILE* f, Header& h, uint64_t size) {
@@ -477,15 +604,17 @@ private:
                h.pos > 0 && h.pos <= static_cast<uint64_t>(std::numeric_limits<int>::max()) && h.sigs <= h.pos &&
                h.kv_bytes >= sizeof(KvRecord) + sizeof(uint64_t) &&
                h.kv_bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
-               size >= h.state && size - h.state == entry_bytes({magic, h.key, h.pos, h.sigs, 0, 0});
+               h.state <= max_rolling_bytes && size == entry_bytes(h);
     }
 
     static Path log_path(Path path) { return path.replace_extension(".kv"); }
+    static Path roll_path(Path path) { return path.replace_extension(".roll"); }
 
     Path next_path(std::error_code& ec) {
         while (!ec) {
             Path path = dir_ / (std::to_string(++serial_) + ".ik2");
-            if (!std::filesystem::exists(path, ec) && !ec && !std::filesystem::exists(log_path(path), ec))
+            if (!std::filesystem::exists(path, ec) && !ec && !std::filesystem::exists(log_path(path), ec) && !ec &&
+                !std::filesystem::exists(roll_path(path), ec) && !ec)
                 return path;
         }
         return {};
@@ -510,16 +639,95 @@ private:
         }
     }
 
-    template <class Rolling>
+    static Transfer manifest_transfer(std::FILE* f, bool save, const Header& h) {
+        return Transfer(f, save, checksum(14695981039346656037ULL, &h, sizeof h));
+    }
+
+    static bool read_blocks(Transfer& x, const Header& h, std::vector<RollBlock>& blocks) {
+        blocks.resize(static_cast<size_t>(rolling_blocks(h.state)));
+        return x.bytes(blocks.data(), blocks.size() * sizeof(RollBlock)) &&
+               x.finish(entry_bytes(h) - sizeof(Header) - sizeof(uint64_t)) &&
+               std::all_of(blocks.begin(), blocks.end(), [](const RollBlock& block) {
+                   return block.bank < zero_bank || (block.bank == zero_bank && block.hash == 0);
+               });
+    }
+
+    static bool valid_manifest(std::FILE* f, const Header& h) {
+        auto x = manifest_transfer(f, false, h);
+        std::array<uint8_t, 4096> buffer;
+        // Preserve the checksum's word boundaries, including when the token array ends on a 4-byte boundary.
+        for (uint64_t bytes : {h.pos * sizeof(int), h.sigs * sizeof(uint64_t)}) {
+            while (bytes) {
+                const auto n = static_cast<size_t>(std::min<uint64_t>(bytes, buffer.size()));
+                if (!x.bytes(buffer.data(), n)) return false;
+                bytes -= n;
+            }
+        }
+        std::vector<RollBlock> blocks;
+        return read_blocks(x, h, blocks);
+    }
+
+    bool read_checkpoint(const Entry& entry, const std::vector<int>& ids, const std::vector<uint64_t>& sig,
+                         uint64_t rolling_bytes, std::vector<RollBlock>& blocks, Header* header = nullptr) const {
+        File f(file(entry.path, false));
+        Header h{};
+        if (!f || !read_header(f.get(), h, manifest_bytes(entry)) || h.key != key_ ||
+            h.pos != static_cast<uint64_t>(entry.pos) || h.kv_bytes != entry.kv_bytes ||
+            h.state != entry.state || h.state != rolling_bytes || !valid_rolling(roll_path(entry.path), h.state))
+            return false;
+        auto x = manifest_transfer(f.get(), false, h);
+        if (!match(x, h, ids, sig) || !read_blocks(x, h, blocks)) return false;
+        if (header) *header = h;
+        evict_pages(f.get());
+        return true;
+    }
+
     static bool save_manifest(const Path& path, const Header& h, const std::vector<int>& ids,
-                              const std::vector<uint64_t>& sig, Rolling& rolling) {
+                              const std::vector<uint64_t>& sig, const std::vector<RollBlock>& blocks) {
         File f(file(path, true));
         if (!f) return false;
-        Transfer x(f.get(), true);
+        auto x = manifest_transfer(f.get(), true, h);
         const bool ok = std::fwrite(&h, sizeof h, 1, f.get()) == 1 &&
                         x.write(ids.data(), h.pos * sizeof(int)) && x.write(sig.data(), h.sigs * sizeof(uint64_t)) &&
-                        rolling(x) && x.finish(entry_bytes(h) - sizeof(Header) - sizeof(uint64_t)) && sync(f.get());
+                        x.write(blocks.data(), blocks.size() * sizeof(RollBlock)) &&
+                        x.finish(entry_bytes(h) - sizeof(Header) - sizeof(uint64_t)) && sync(f.get());
         return std::fclose(f.release()) == 0 && ok;
+    }
+
+    static bool valid_rolling(const Path& path, uint64_t bytes) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) || ec) return false;
+        const auto size = std::filesystem::file_size(path, ec);
+        return !ec && size <= rolling_reserve(bytes);
+    }
+
+    template <class Rolling>
+    static bool save_rolling(const Path& path, uint64_t bytes, std::vector<RollBlock>& blocks, bool extend,
+                             Rolling& rolling, uint64_t& written) {
+        File f(file(path, true, false, extend));
+        if (!f) return false;
+#ifdef _WIN32
+        if (!extend) {
+            // An unused bank slot is a hole. Mark the file sparse where the filesystem supports it.
+            DWORD returned = 0;
+            (void) DeviceIoControl(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f.get()))), FSCTL_SET_SPARSE,
+                                   nullptr, 0, nullptr, 0, &returned, nullptr);
+        }
+#endif
+        RollingTransfer x(f.get(), true, bytes, blocks, extend);
+        if (!rolling(x) || !x.complete() || ((!extend || x.written()) && !sync(f.get()))) return false;
+        written = x.written();
+        return std::fclose(f.release()) == 0;
+    }
+
+    template <class Rolling>
+    static bool load_rolling(const Path& path, uint64_t bytes, std::vector<RollBlock>& blocks, Rolling& rolling) {
+        File f(file(path, false));
+        if (!f) return false;
+        RollingTransfer x(f.get(), false, bytes, blocks, false);
+        const bool ok = rolling(x) && x.complete();
+        evict_pages(f.get());
+        return ok;
     }
 
     template <class Kv>
@@ -583,11 +791,12 @@ private:
         std::error_code ec;
         std::filesystem::remove(it->path, ec);
         if (ec) return false;
+        std::error_code roll_ec;
         std::filesystem::remove(log_path(it->path), ec);
-        if (ec) return false;
+        std::filesystem::remove(roll_path(it->path), roll_ec);
         used_ -= it->bytes;
         entries_.erase(it);
-        return true;
+        return !ec && !roll_ec;
     }
 
     bool trim(uint64_t incoming, Iterator keep, Iterator replaced) {

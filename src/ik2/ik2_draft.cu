@@ -1106,10 +1106,9 @@ ContextBuffers context_buffers(const Drafter* d, const DLayer& layer) {
 }
 
 template <class F>
-void ctx_rows(const Drafter* d, int pos, F&& copy, int rolling_context = 0) {
+void ctx_rows(const Drafter* d, int pos, F&& copy) {
     for (const auto& l : d->L) {
-        if (rolling_context && !l.local && l.cap >= rolling_context) continue;
-        const int w = snapshot_rows(l, pos, rolling_context != 0);
+        const int w = snapshot_rows(l, pos, false);
         if (w <= 0) continue;
         const int s0 = (pos - w) % l.cap, n1 = std::min(w, l.cap - s0), n2 = w - n1;
         const auto [kc, vc, row] = context_buffers(d, l);
@@ -1144,7 +1143,27 @@ void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
 }
 
 cudaStream_t context_spans(const Drafter* d, int pos, int context, std::vector<std::pair<uint8_t*, size_t>>& spans) {
-    ctx_rows(d, pos, [&](uint8_t* dev, size_t n) { spans.emplace_back(dev, n); }, context);
+    for (const auto& layer : d->L) {
+        if (!layer.local && layer.cap >= context) continue;
+        const int window = snapshot_rows(layer, layer.cap, true);
+        const int n = std::min(pos, window), begin = pos - n;
+        const int high = std::min(n, window - begin % window);
+        const auto [k, v, row] = context_buffers(d, layer);
+        for (uint8_t* data : {k, v}) {
+            const auto append = [&](int absolute, int count) {
+                while (count > 0) {
+                    const int slot = absolute % layer.cap, batch = std::min(count, layer.cap - slot);
+                    spans.emplace_back(data + (size_t) slot * row, (size_t) batch * row);
+                    absolute += batch;
+                    count -= batch;
+                }
+            };
+            // Rotate by the attended window's size even when the physical GPU ring is larger.
+            append(begin + high, n - high);
+            append(begin, high);
+            if (n < window) spans.emplace_back(nullptr, (size_t) (window - n) * row);
+        }
+    }
     return d->s;
 }
 
