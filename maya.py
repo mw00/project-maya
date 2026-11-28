@@ -12126,7 +12126,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
     # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
     #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
-    apu_small = small and any(g.get("unified_memory") for g in pc.get("gpus") or [])
+    apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
     if not apu_small and IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and \
             profile.is_file():
         env.setdefault("IK2_WARM", seed)
@@ -12214,7 +12214,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     step(2, "your choices")                            # 2
     small, size = ik2_small(a), ik2_size(a)            # (Inkling-2-Small: the same steps, its own files and figures)
     if small:
-        warn(f"{IK2_SMALL_SHOWN} is run by Maya's team on V100s (Linux, one or two with the other experts in RAM) "
+        warn(f"{IK2_SMALL_SHOWN} is run by Maya's team on V100s (Linux, one to three with the other experts in RAM) "
              "and a Radeon 8065S (Gorgon Halo, 192 GB, Linux), not yet on every card - tell us how it goes in an issue")
     else:
         warn(f"{IK2_SHOWN} is run by its contributor on RTX 3090 cards (Linux) and by Maya's "

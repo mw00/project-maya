@@ -319,6 +319,11 @@ class Steps(unittest.TestCase):
             path = maya.write_config_ik2(small(), apu, {}, gguf, tok, 32768, self.root / "models", d, None, mtp)
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertNotIn("IK2_WARM", cfg["env"])   # (an APU: every expert stays in its memory - no warm copy at start)
+        path.unlink()
+        sun = {"gpus": [card(0.5, 0, "gfx1151", "AMD Radeon (gfx1151)")], "backend": "hip"}   # (as the setup reads Sun)
+        with patch.object(maya, "ROOT", self.root),                 patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = maya.write_config_ik2(small(), sun, {}, gguf, tok, 32768, self.root / "models", d, None, mtp)
+        self.assertNotIn("IK2_WARM", json.loads(path.read_text(encoding="utf-8"))["env"])
 
     def test_the_config(self):
         d, gguf = self.files()
