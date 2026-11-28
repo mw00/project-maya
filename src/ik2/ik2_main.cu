@@ -3819,17 +3819,35 @@ inline void lend_check(Model& M, int end, bool token = false) {
 
 // The lane-parity mode (IK2_LANE=1, =fetch / =cpu: every miss to one side - tests): the CPU lane started and the
 // split's figures measured here (an expert on the lane, over the bus, on the GPU).  False: the layers' experts are
-// not in formats the exact lane has (NVFP4 / Q8_0, gate and up of one type) - the offload path goes on without it.
+// not in formats the exact lane has (NVFP4 / Q8_0, or IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M - Inkling 2 Small's - with
+// rows of whole 256-value blocks; gate and up of one type) - the offload path goes on without it.
 // (whether the exact lane has every layer's expert formats - lane_init's own test, also asked before the tier's plan)
+bool lane_fmt_ok(const Config& c, int t) {
+    const bool iq = t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M;
+    return t == k::kNVFP4 || t == k::kQ8_0 || (iq && c.C % 256 == 0 && c.F % 256 == 0);
+}
 bool lane_formats(const Model& M) {
     const Config& c = M.c;
-    auto fmt_ok = [](int t) { return t == k::kNVFP4 || t == k::kQ8_0; };
     if (c.F % 32 || c.C % 64 || c.K > k::kOffMaxK) return false;
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
-        if (!fmt_ok(Ly.ty[0]) || Ly.ty[1] != Ly.ty[0] || !fmt_ok(Ly.ty[2])) return false;
+        if (!lane_fmt_ok(c, Ly.ty[0]) || Ly.ty[1] != Ly.ty[0] || !lane_fmt_ok(c, Ly.ty[2])) return false;
     }
     return true;
+}
+// The layers' classes in the split's figures (LaneCost's 0 / 1): NVFP4 / Q8_0 by the gate's type (Mini's, as
+// before); the IQ types by the down's - 0 the most common down type (Small: IQ1_S), 1 the others
+std::vector<int> lane_classes(const Model& M) {
+    const Config& c = M.c;
+    std::vector<int> cls(c.n_layer, 0), n_down(64, 0);
+    for (int l = 0; l < c.n_layer; ++l)
+        if (M.L[l].ty[2] >= 0 && M.L[l].ty[2] < 64) ++n_down[M.L[l].ty[2]];
+    const int top = (int) (std::max_element(n_down.begin(), n_down.end()) - n_down.begin());
+    for (int l = 0; l < c.n_layer; ++l) {
+        const Layer& Ly = M.L[l];
+        cls[l] = Ly.ty[0] == k::kNVFP4 ? 0 : Ly.ty[0] == k::kQ8_0 ? 1 : Ly.ty[2] == top ? 0 : 1;
+    }
+    return cls;
 }
 
 // The per-PC calibration's file (IK2_CALIB: its file, default ~/.maya/ik2-offload-calib.txt; "0" or empty: none)
@@ -3875,15 +3893,12 @@ bool lane_calib_read(const std::string& cal_path, const std::string& key, k::Lan
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
-    auto fmt_ok = [](int t) { return t == k::kNVFP4 || t == k::kQ8_0; };
-    if (F % 32 || C % 64 || K > k::kOffMaxK) return false;
-    g_offs.fmt.assign(c.n_layer, 0);
+    if (!lane_formats(M)) return false;
+    g_offs.fmt = lane_classes(M);
     std::vector<ik2::lane::LayerW> lw(c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
-        if (!fmt_ok(Ly.ty[0]) || Ly.ty[1] != Ly.ty[0] || !fmt_ok(Ly.ty[2])) return false;
-        g_offs.fmt[l] = Ly.ty[0] == k::kNVFP4 ? 0 : 1;
-        lw[l] = {Ly.host[0], Ly.slot_bytes, Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2]};
+        lw[l] = {Ly.host[0], Ly.slot_bytes, Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2], g_offs.fmt[l]};
     }
     g_offs.cost = dalloc<k::LaneCost>(1);
     g_offs.ls = dalloc<k::LaneState>(1);
@@ -4032,9 +4047,11 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     cudaFree(tb), cudaFree(sgd), cudaFree(xd), cudaFree(yd);
     cudaEventDestroy(e0), cudaEventDestroy(e1);
     std::printf("lane parity: the CPU lane on %d threads (%s rows); an expert %.0f / %.0f us on the CPU, %.0f / %.0f us "
-                "over the bus, %.0f / %.0f us on the GPU (NVFP4 / Q8_0)%s\n",
+                "over the bus, %.0f / %.0f us on the GPU (%s)%s\n",
                 g_offs.lane->threads(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
-                cs.gpu[0], cs.gpu[1], cs.force == 1 ? "; every miss fetched (IK2_LANE=fetch)"
+                cs.gpu[0], cs.gpu[1],
+                M.L[0].ty[0] == k::kNVFP4 || M.L[0].ty[0] == k::kQ8_0 ? "NVFP4 / Q8_0" : "the main down type / others",
+                cs.force == 1 ? "; every miss fetched (IK2_LANE=fetch)"
                                       : cs.force == 2 ? "; every miss on the CPU (IK2_LANE=cpu)" : "");
     return true;
 }

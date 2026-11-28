@@ -300,17 +300,30 @@ __device__ __forceinline__ void sub_w(int ty, const uint8_t* row, int s, float* 
         }
     }
 }
-// chain c (0 .. 3) of a row's dot: sub-blocks c, c + 4, .. into acc [16]
+// chain c (0 .. 3) of a row's dot: sub-blocks c, c + 4, .. into acc [16] (IQ: the IQ types' kernels - NVFP4's and
+// Q8_0's built as before)
+template <bool IQ>
 __device__ __forceinline__ void chain_dot(int ty, const uint8_t* row, int K, const float* xs, int c, float* acc) {
 #pragma unroll
     for (int j = 0; j < 16; ++j) acc[j] = 0.0f;
     for (int s = c; s < K / 16; s += 4) {
         float w[16];
-        sub_w(ty, row, s, w);
+        if constexpr (IQ)
+            x::iq_sub_weights(ty, row, s, w);
+        else
+            sub_w(ty, row, s, w);
         const float* xp = xs + 16 * s;
 #pragma unroll
         for (int j = 0; j < 16; ++j) acc[j] = x::fma(xp[j], w[j], acc[j]);
     }
+}
+// a row's bytes (NVFP4 / Q8_0: the two types' own sum, the kernels as built before the IQ types)
+template <bool IQ>
+__device__ __forceinline__ size_t row_b(int ty, int K) {
+    if constexpr (IQ)
+        return x::row_bytes(ty, K);
+    else
+        return ty == x::kNVFP4 ? (size_t) K / 64 * 36 : (size_t) K / 32 * 34;
 }
 // the four chains' threads (lanes t, t^1, t^2, t^3) to the row's sum: (c0 + c1) + (c2 + c3), then the tree
 __device__ __forceinline__ float chains_sum(float* acc) {
@@ -322,6 +335,7 @@ __device__ __forceinline__ float chains_sum(float* acc) {
 }
 
 // a block: 32 rows of gate and up, 8 threads a row (4 chains of gate, 4 of up)
+template <bool IQ>
 __global__ void __launch_bounds__(256) off_gate_up_x_kernel(const uint8_t* const* blob, const int* cls, int ty,
                                                              size_t eb0, const float* __restrict__ xin, int C, int F,
                                                              const float* __restrict__ sg, const float* __restrict__ su,
@@ -333,15 +347,16 @@ __global__ void __launch_bounds__(256) off_gate_up_x_kernel(const uint8_t* const
     for (int i = threadIdx.x; i < C; i += blockDim.x) xs[i] = xin[i];
     __syncthreads();
     const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
-    const uint8_t* row = base + (t >= 4 ? eb0 : 0) + (size_t) r * x::row_bytes(ty, C);
+    const uint8_t* row = base + (t >= 4 ? eb0 : 0) + (size_t) r * row_b<IQ>(ty, C);
     float acc[16];
-    chain_dot(ty, row, C, xs, t & 3, acc);
+    chain_dot<IQ>(ty, row, C, xs, t & 3, acc);
     const float d = chains_sum(acc);
     const float du = __shfl_down_sync(0xffffffffu, d, 4);
     if (t == 0 && r < F) h[(size_t) slot * F + r] = x::swiglu(x::mul(d, sg[slot]), x::mul(du, su[slot]), gcap, ucap);
 }
 
 // a block: 64 rows of down, 4 threads (chains) a row
+template <bool IQ>
 __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* blob, const int* cls, int ty,
                                                           size_t off_down, const float* __restrict__ h, int C, int F,
                                                           float* __restrict__ y) {
@@ -352,9 +367,9 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     for (int i = threadIdx.x; i < F; i += blockDim.x) xs[i] = h[(size_t) slot * F + i];
     __syncthreads();
     const int r = blockIdx.x * 64 + (threadIdx.x >> 2);
-    const uint8_t* row = base + off_down + (size_t) r * x::row_bytes(ty, F);
+    const uint8_t* row = base + off_down + (size_t) r * row_b<IQ>(ty, F);
     float acc[16];
-    chain_dot(ty, row, F, xs, threadIdx.x & 3, acc);
+    chain_dot<IQ>(ty, row, F, xs, threadIdx.x & 3, acc);
     const float d = chains_sum(acc);
     if ((threadIdx.x & 3) == 0 && r < C) y[(size_t) slot * C + r] = d;
 }
@@ -431,13 +446,20 @@ void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const 
 
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,
                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
-    off_gate_up_x_kernel<<<dim3((F + 31) / 32, K), 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap,
-                                                                              ucap, h);
+    const dim3 g((F + 31) / 32, K);
+    if (x::iq_type(ty))
+        off_gate_up_x_kernel<true><<<g, 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
+    else
+        off_gate_up_x_kernel<false><<<g, 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
 }
 
 void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t off_down, const float* h, int C,
                 int F, float* y, cudaStream_t s) {
-    off_down_x_kernel<<<dim3((C + 63) / 64, K), 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
+    const dim3 g((C + 63) / 64, K);
+    if (x::iq_type(ty))
+        off_down_x_kernel<true><<<g, 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
+    else
+        off_down_x_kernel<false><<<g, 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
 }
 
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s) {
