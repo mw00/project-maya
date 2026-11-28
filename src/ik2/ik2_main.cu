@@ -8839,9 +8839,30 @@ int main(int argc, char** argv) {
     // (Drafting on or off, the same choice - its passes give other bits than forward()'s chunks: the drafter's context
     //  comes from forward_prefill_sup's taps too, and GPU 0's room is counted before drafting's allocations)
     const size_t fr_sup = d == 0 ? fr_plain0 : fr;
-    W.T_sup = ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) ? (fr_sup >= (60ULL << 30) ? 16384 : 4096) : 0;
-    // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
-    if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
+    // The pass size from GPU 0's measured room: 4096 tokens, doubled (8192, 16384) while the bigger pass's scratch
+    // stays within a tenth of that room (a 32 GB card: 8192 - a prompt of up to 8K in one sweep of the experts, half
+    // the expert streaming of two 4096 passes, for ~1 GiB less expert tier), never past the context.
+    // (the scratch a pass of T tokens takes: this loop's T_buf-sized buffers, from the model's own sizes)
+    auto sup_bytes = [&](size_t T) {
+        const size_t S = T * c.K, n_blk = (size_t) (c.n_layer / c.block + 1);
+        return T * (4 * ((5 + n_blk) * C + c.E + 2 * (size_t) c.F) + 2 * (2 * C + (size_t) c.F) + 4) + S * 8 * 4 +
+               (g_tp ? S * c.F * 2 : 0);
+    };
+    if (d == 0) {
+        W.T_sup = 0;
+        if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) {
+            W.T_sup = 4096;
+            while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 10 <= fr_sup) W.T_sup *= 2;
+        }
+        // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
+        if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
+        if (W.T_sup > 0)
+            std::printf("prompt passes: %d tokens (scratch %.2f GiB of GPU 0's %.1f GiB free%s)\n", W.T_sup,
+                        sup_bytes(W.T_sup) / 1073741824.0, fr_sup / 1073741824.0,
+                        getenv("IK2_SUP") ? ", IK2_SUP" : "; IK2_SUP=N sets it");
+    } else {
+        W.T_sup = g_dev[0].W.T_sup;   // (one pass size on every device: the passes run across them)
+    }
     const size_t Tm = W.Tm, S8 = Tm * c.K;
     const size_t T_buf = std::max(Tm, (size_t) W.T_sup), S_buf = T_buf * c.K;
     W.blk_ld = T_buf;
