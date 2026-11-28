@@ -94,6 +94,7 @@ def plan(vram_gb: float, ctx: int, kv: str = DEFAULT_KV, apu: bool = False) -> d
 
 
 TWO_ROOM_GIB = 0.3                                  # the second card's room beside its experts (token buffers, slack)
+MAX_GPUS = 8                                        # maya-ik2 --gpus N at most (its split: GPU 0 and 7 more)
 
 
 def plan_two(vram0_gb: float, vram1_gb: float, ctx: int, kv: str = DEFAULT_KV) -> dict:
@@ -291,9 +292,9 @@ def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_g
     # (NVIDIA: Linux and Windows alike, the same card rules; two cards on Linux only - untested on Windows)
     if windows and gpus_asked > 1:
         return "Inkling 2 Mini on Windows runs on one GPU for now (two are Linux only): pick one (--gpu N)"
-    if gpus_asked > 2:
-        return ("Inkling 2 Mini runs on one or two NVIDIA GPUs for now (three or more GPUs are not supported): pick one or "
-                "two (--gpu N, --gpus N,M)")
+    if gpus_asked > MAX_GPUS:   # (maya-ik2's split: GPU 0 and up to 7 more, each a further share of the experts)
+        return (f"Inkling 2 Mini runs on 1 to {MAX_GPUS} NVIDIA GPUs: pick {MAX_GPUS} or fewer (--gpu N, "
+                "--gpus N,M,...)")
     if cards:
         new = [g for g in cards if int(g.get("arch") or 0) >= MIN_CC]
         if not new:
@@ -302,8 +303,9 @@ def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_g
         vram = max(float(g.get("vram_gb") or 0) for g in new)
         if vram < MIN_VRAM_GB:
             return "Inkling 2 Mini needs one NVIDIA GPU with 8 GB of VRAM or more"
-        if gpus_asked == 2 and min(float(g.get("vram_gb") or 0) for g in cards) < MIN_VRAM_GB:
-            return "Inkling 2 Mini on two GPUs needs 8 GB of VRAM or more on each of them (or one GPU: --gpu N)"
+        if gpus_asked >= 2 and min(float(g.get("vram_gb") or 0) for g in cards) < MIN_VRAM_GB:
+            return (f"Inkling 2 Mini on {'two' if gpus_asked == 2 else gpus_asked} GPUs needs 8 GB of VRAM or more on "
+                    "each of them (or one GPU: --gpu N)")
         if ram_gb and vram - MARGIN_GIB < need_gib(CONTEXTS[0]) and ram_gb < plan(vram, CONTEXTS[0])["ram_gib"]:
             return too_small_line(ram_gb, vram)
     return None

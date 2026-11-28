@@ -244,7 +244,8 @@ class Refusals(unittest.TestCase):
             ("hip", False, 0, [amd("gfx1102", 8)], "12 GB of VRAM or more"),
             ("hip", False, 0, [amd("gfx1151", 0.5, unified_memory=True, memory_gb=20)], "APU with 24 GB"),
             ("cuda", True, 2, ok, "two are Linux only"),
-            ("cuda", False, 3, ok, "one or two NVIDIA GPUs"),
+            ("cuda", False, 9, ok, "1 to 8 NVIDIA GPUs"),
+            ("cuda", False, 3, [card(32), card(32, 1), card(6, 2, arch="86")], "on 3 GPUs needs 8 GB of VRAM or more"),
             ("cuda", False, 2, [card(24), card(6, 1, arch="86")], "8 GB of VRAM or more on each"),
             ("cuda", True, 0, [card(6, arch="86")], "8 GB of VRAM or more"),   # (Windows: the same card rules)
             ("cuda", False, 0, [card(24, arch="61", name="Tesla P40")], "V100 / RTX 20 or newer"),
@@ -262,6 +263,8 @@ class Refusals(unittest.TestCase):
             self.assertIsNone(F.unsupported("cuda", True, 1, cards))   # (Windows + NVIDIA: as on Linux)
         for cards in ([card(12, arch="86"), card(12, 1, arch="86")], [card(8, arch="70"), card(8, 1, arch="70")], []):
             self.assertIsNone(F.unsupported("cuda", False, 2, cards))   # (two cards: the split)
+        for cards in ([card(32, arch="70"), card(32, 1, arch="70"), card(32, 2, arch="70")], []):
+            self.assertIsNone(F.unsupported("cuda", False, 3, cards))   # (three: the split over all of them)
         # (AMD on Linux: RDNA 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU whose shared memory
         #  leaves 24 GB)
         for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16), amd("gfx1100", 24, 1)],
@@ -284,7 +287,7 @@ class Refusals(unittest.TestCase):
         self.assertIsNone(F.unsupported("cuda", False, 1, [card(8, arch="86")], ram_gb=15.4))
 
     def test_check_pc_refuses_first(self):
-        for a, part in ((args(gpus="0,1,2"), "one or two NVIDIA GPUs"),):
+        for a, part in ((args(gpus="0,1,2,3,4,5,6,7,8"), "1 to 8 NVIDIA GPUs"),):
             with patch.object(maya.S, "gpus", side_effect=AssertionError("no GPU read before the refusal")), \
                     patch.object(maya, "WIN", False):
                 out = refusal(lambda: maya.check_pc(a, "ik2"))

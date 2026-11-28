@@ -3290,6 +3290,63 @@ void test_window_exact(bool mma) {
                 std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over two GPUs: y the one-GPU "
                               "window's to the bit", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
                 expect_true(nm, two_same);
+                {   // three GPUs: GPU 0 runs the experts e % 3 == 0, GPU 1 (mark 1) e % 3 == 1, GPU 2 (mark 2) the rest;
+                    // GPU 0's table marks both shares kHeldElsewhere and each take fills only its own GPU's rows
+                    std::vector<const uint8_t*> u0(tab), u1(tab), u2(tab);
+                    std::vector<uint8_t> hold(E);
+                    for (int e = 0; e < E; ++e) {
+                        hold[e] = (uint8_t) (e % 3);
+                        if (e % 3) u0[e] = (const uint8_t*) k::kHeldElsewhere;
+                        if (e % 3 != 1) u1[e] = nullptr;
+                        if (e % 3 != 2) u2[e] = nullptr;
+                    }
+                    auto **du0 = dev(u0), **du1 = dev(u1), **du2 = dev(u2);
+                    uint8_t* dhold = dev_n<uint8_t>(E);
+                    CU(cudaMemcpy(dhold, hold.data(), E, cudaMemcpyHostToDevice));
+                    auto* y2g = dev_n<float>((size_t) S * C);
+                    CU(cudaMemset(y0, 0xA5, (size_t) S * C * 4));
+                    CU(cudaMemset(y1g, 0x5A, (size_t) S * C * 4));
+                    CU(cudaMemset(y2g, 0x3C, (size_t) S * C * 4));
+                    run(du1, gb1, h1g, y1g);   // (GPU 1's share)
+                    run(du2, gb1, h1g, y2g);   // (GPU 2's)
+                    run(du0, gblob, h0, y0);   // (GPU 0's, then each one's rows taken by its mark)
+                    k::two_take_rows_g(gblob, gn, grow, y2g, S, C, y0, 0, k::HeldBy{dtop, dhold, 2});
+                    k::two_take_rows_g(gblob, gn, grow, y1g, S, C, y0, 0, k::HeldBy{dtop, dhold, 1});
+                    const bool three_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
+                    std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over three GPUs: y the one-GPU "
+                                  "window's to the bit", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
+                    expect_true(nm, three_same);
+                    if (ty == k::kQ8_0 && T == 2) {   // (a token's take, two_take_rows: once is enough)
+                        // slots s: GPU 0's own (s % 3 == 0, a block), else held elsewhere; pick s's expert s, hold
+                        // s % 3: each take copies its own GPU's rows and leaves the rest as they were
+                        std::vector<const uint8_t*> bt(S);
+                        std::vector<int> topt(S);
+                        std::vector<uint8_t> ht(S);
+                        for (int s = 0; s < S; ++s)
+                            bt[s] = s % 3 ? (const uint8_t*) k::kHeldElsewhere : (const uint8_t*) (uintptr_t) (0x2000 + s),
+                            topt[s] = s, ht[s] = (uint8_t) (s % 3);
+                        auto** dbt = dev(bt);
+                        int* dtt = dev_n<int>(S);
+                        uint8_t* dht = dev_n<uint8_t>(S);
+                        CU(cudaMemcpy(dtt, topt.data(), (size_t) S * 4, cudaMemcpyHostToDevice));
+                        CU(cudaMemcpy(dht, ht.data(), S, cudaMemcpyHostToDevice));
+                        CU(cudaMemset(y0, 0, (size_t) S * C * 4));
+                        k::two_take_rows(dbt, y1g, S, C, y0, 0, k::HeldBy{dtt, dht, 1});
+                        k::two_take_rows(dbt, y2g, S, C, y0, 0, k::HeldBy{dtt, dht, 2});
+                        const auto got = host(y0, (size_t) S * C), r1 = host(y1g, (size_t) S * C), r2 = host(y2g, (size_t) S * C);
+                        bool ok = true;
+                        for (int s = 0; s < S; ++s)
+                            for (int i = 0; i < C; ++i) {
+                                const size_t j = (size_t) s * C + i;
+                                const float want = s % 3 == 0 ? 0.0f : s % 3 == 1 ? r1[j] : r2[j];
+                                ok &= !std::memcmp(&got[j], &want, 4);
+                            }
+                        expect_true("a token's take over three GPUs (two_take_rows, HeldBy): each GPU's rows, the others "
+                                    "left alone", ok);
+                        for (void* p : {(void*) dbt, (void*) dtt, (void*) dht}) CU(cudaFree(p));
+                    }
+                    for (void* p : {(void*) du0, (void*) du1, (void*) du2, (void*) dhold, (void*) y2g}) CU(cudaFree(p));
+                }
                 for (void* p : {(void*) dt0, (void*) dt1, (void*) gb1, (void*) h0, (void*) h1g, (void*) y0, (void*) y1g})
                     CU(cudaFree(p));
                 k::group_route(dtop, dw, S, K, dtab, dsg_t, dsu_t, nullptr, gblob, gn, gtok, grow, gsg, gsu, gwt, ginv, 0);

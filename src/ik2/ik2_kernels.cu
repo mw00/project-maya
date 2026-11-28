@@ -6970,11 +6970,16 @@ experts_block_down_v70_kernel(const uint8_t* const* __restrict__ blob, const int
         y[(size_t) slot * C + r] = tot[i], y[(size_t) slot * C + r + 8] = tot[8 + i];
     }
 }
+// (three GPUs or more: a pick's row is this take's only where hold says its mark - HeldBy; s: the pick's row)
+__device__ __forceinline__ bool held_here(const HeldBy& h, int s) {
+    return !h.hold || h.hold[h.top[s]] == (uint8_t) h.mark;
+}
 // two_take_rows for a window's groups: the rows of the groups GPU 0's table marks kHeldElsewhere from GPU 1's
 __global__ void two_take_rows_g_kernel(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* other,
-                                       int C, float* y) {
+                                       int C, float* y, HeldBy h) {
     const int grp = blockIdx.y, n = n_g[grp];
     if (n <= 0 || (uintptr_t) blob[grp] != kHeldElsewhere) return;
+    if (!held_here(h, row_g[grp * kGroupMax])) return;
     for (int m = 0; m < n; ++m) {
         const size_t s = (size_t) row_g[grp * kGroupMax + m];
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
@@ -7805,21 +7810,21 @@ void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, in
     check("moe_combine_conv");
 }
 
-__global__ void two_take_rows_kernel(const uint8_t* const* blob, const float* other, int C, float* y) {
+__global__ void two_take_rows_kernel(const uint8_t* const* blob, const float* other, int C, float* y, HeldBy h) {
     const int s = blockIdx.y;
-    if ((uintptr_t) blob[s] != kHeldElsewhere) return;
+    if ((uintptr_t) blob[s] != kHeldElsewhere || !held_here(h, s)) return;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
         y[(size_t) s * C + i] = other[(size_t) s * C + i];
 }
-void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s) {
+void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s, HeldBy h) {
     if (S <= 0) return;
-    two_take_rows_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, 0, s>>>(blob, other, C, y);
+    two_take_rows_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, 0, s>>>(blob, other, C, y, h);
     check("two_take_rows");
 }
 void two_take_rows_g(const uint8_t* const* blob, const int* n, const int* row, const float* other, int G, int C,
-                     float* y, cudaStream_t s) {
+                     float* y, cudaStream_t s, HeldBy h) {
     if (G <= 0) return;
-    two_take_rows_g_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) G), 256, 0, s>>>(blob, n, row, other, C, y);
+    two_take_rows_g_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) G), 256, 0, s>>>(blob, n, row, other, C, y, h);
     check("two_take_rows_g");
 }
 
@@ -7907,18 +7912,20 @@ __global__ void mail_publish_g_kernel(const uint8_t* const* blob, const int* n_g
     mail_signal(rows_word, visit_n);
 }
 __global__ void two_take_rows_mail_kernel(const uint8_t* const* blob, const float* rows, const unsigned* rows_word,
-                                          unsigned n, int C, float* y, unsigned* err) {
+                                          unsigned n, int C, float* y, unsigned* err, HeldBy h) {
     const int s = blockIdx.y;
     if ((uintptr_t) blob[s] != kHeldElsewhere) return;   // (a pick GPU 0 ran: nothing to take, nothing to wait for)
+    if (!held_here(h, s)) return;                        // (... or another GPU's: its own ring's take)
     if (!mail_wait(rows_word, n, err)) return;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
         y[(size_t) s * C + i] = mail_value(rows + (size_t) s * C + i);
 }
 __global__ void two_take_rows_mail_g_kernel(const uint8_t* const* blob, const int* n_g, const int* row_g,
                                             const float* rows, const unsigned* rows_word, unsigned visit_n, int C,
-                                            float* y, unsigned* err) {
+                                            float* y, unsigned* err, HeldBy h) {
     const int grp = blockIdx.y, n = n_g[grp];
     if (n <= 0 || (uintptr_t) blob[grp] != kHeldElsewhere) return;
+    if (!held_here(h, row_g[grp * kGroupMax])) return;
     if (!mail_wait(rows_word, visit_n, err)) return;
     for (int m = 0; m < n; ++m) {
         const size_t s = (size_t) row_g[grp * kGroupMax + m];
@@ -7964,18 +7971,18 @@ void mail_publish_g(const uint8_t* const* blob, const int* n_g, const int* row_g
     check("mail_publish_g");
 }
 void two_take_rows_mail(const uint8_t* const* blob, const float* rows, const unsigned* rows_word, unsigned n, int S, int C,
-                        float* y, unsigned* err, cudaStream_t s) {
+                        float* y, unsigned* err, cudaStream_t s, HeldBy h) {
     if (S <= 0) return;
     two_take_rows_mail_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, 0, s>>>(blob, rows, rows_word, n, C, y,
-                                                                                               err);
+                                                                                               err, h);
     check("two_take_rows_mail");
 }
 void two_take_rows_mail_g(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* rows,
                           const unsigned* rows_word, unsigned visit_n, int G, int C, float* y, unsigned* err,
-                          cudaStream_t s) {
+                          cudaStream_t s, HeldBy h) {
     if (G <= 0) return;
     two_take_rows_mail_g_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) G), 256, 0, s>>>(
-        blob, n_g, row_g, rows, rows_word, visit_n, C, y, err);
+        blob, n_g, row_g, rows, rows_word, visit_n, C, y, err, h);
     check("two_take_rows_mail_g");
 }
 #endif  // MAYA_USE_HIP
