@@ -630,6 +630,20 @@ THINK_RESTARTS = 2
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
+# Inkling 2, thinking off, a picture in the request (Service.prepare): the prompt opens the model's own thinking
+# segment, and run() leaves that reasoning out of the answer.  This is that prompt's end - and run()'s sign for it.
+IK2_HIDDEN_THINK = "<|message_model|><|content_thinking|>"
+
+
+def without_reasoning(answer):
+    """Service.run's events without the reasoning's (Inkling 2's hidden thinking); closed with it."""
+    try:
+        for item in answer:
+            if not (isinstance(item, tuple) and item[0] == "event" and getattr(item[1], "kind", None) == "reasoning"):
+                yield item
+    finally:
+        answer.close()
+
 # A model whose thinking ends the turn even after the restarts above leaves nothing for the answer; the turn goes out
 # with a reasoning block and no content at all, which an agent client retries as an empty answer.  As the loop guard
 # does (LOOP_STOP_NOTE), the turn says so in one line instead of ending empty.
@@ -3070,6 +3084,10 @@ class RequestStat:
 
 
 class Service:
+    # Inkling 2 Small (main(): its config): a picture with thinking off gets the model's thinking segment, hidden
+    # (prepare, IK2_HIDDEN_THINK).  Mini answers those plainly in its text segment and keeps it, as before.
+    ik2_hidden_think = False
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
@@ -4336,6 +4354,13 @@ class Service:
             # first segment may be a call.)
             kwargs = {**kwargs, "enable_thinking": False}
             prefill = "<|message_model|><|content_text|>"
+            if self.ik2_hidden_think and media_of(messages):
+                # Inkling 2 Small, a picture: at that level the model still reasons first - and with its text segment
+                # opened, it wrote that reasoning as the answer's text, then a second text message with the answer
+                # ("The user is asking ... I should answer directly.The word written is ...").  The prompt opens its
+                # thinking segment instead, as with thinking on, and run() keeps that reasoning out of the answer.
+                # (Text requests, and Mini: as before.)
+                prefill = IK2_HIDDEN_THINK
         given["_prefill"] = prefill
         given["_starts"] = starts
         given["_think_after"] = self._think_after(tools) if not prefill else None
@@ -4509,7 +4534,8 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        thinking = kwargs.get("enable_thinking", True) is not False
+        # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
+        thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -5109,7 +5135,15 @@ class Service:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
-        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
+        hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
+        if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
+            return without_reasoning(answer)
+        return answer
+
+    def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
+        """run()'s answer, every event of it."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -8529,6 +8563,7 @@ def main() -> int:
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
         svc.model_label += " · AMD + NVIDIA"
     if a.config:
