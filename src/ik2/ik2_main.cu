@@ -3452,7 +3452,7 @@ void off_tables(Model& M) {
 // (--gpus N: GPUs 1 .. N-1 in turn, each taking the next of the same order as its memory holds - GPU 1's share is the
 // two-GPU split's; a GPU that holds none is left out; g_hold_d says which GPU holds which expert)
 bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
-                   int cls0, double& v_got);
+                   int cls0, bool whole_gib, double& v_got);
 bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     const Config& c = M.c;
     const int E = c.E, nE = c.n_layer * c.E;
@@ -3484,15 +3484,26 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     g_n_peer = 0;
     double v_all = 0, v_got = 0;
     for (int i = 0; i < nE; ++i) v_all += val(i);
+    // (3+ GPUs with one of another kind than GPU 0: every card's room in whole GiB - a room that drifts by a few MB
+    //  between starts moves where the next card's share starts, and so which experts the other kind computes)
+    bool mixed = false;
+    for (int d = 1; g_peer_want > 1 && d <= g_peer_want; ++d) {
+        CU(cudaSetDevice(d));
+        mixed = mixed || k::arch_class() != cls0;
+    }
+    CU(cudaSetDevice(0));
     for (int d = 1; d <= g_peer_want; ++d) {
         if (g_n_peer == kMaxPeers) break;
         TwoGpu& T = g_peer[g_n_peer];
         T.dev = d;
-        if (two_setup_one(M, EC, cand, value, g_n_peer, cls0, v_got)) ++g_n_peer;
+        if (two_setup_one(M, EC, cand, value, g_n_peer, cls0, mixed, v_got)) ++g_n_peer;
+        else if (d == 1)
+            break;   // (GPU 1 is the one IK2_PF_GPU1 / IK2_DRAFT_GPU and their link use: the cards after it left out too)
     }
     CU(cudaSetDevice(0));
     if (g_n_peer == 0) {
-        if (g_peer_want > 1) std::printf("the split: no GPU beside GPU 0 has room for experts - GPU 0 alone\n");
+        if (g_peer_want > 1)
+            std::printf("the split: GPU 1 holds no experts - GPU 0 alone (the config's gpu list picks the cards)\n");
         return false;
     }
     if (g_n_peer > 1) {   // (which GPU holds which expert, for the takes: k::HeldBy)
@@ -3514,7 +3525,7 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     return true;
 }
 bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
-                   int cls0, double& v_got) {
+                   int cls0, bool whole_gib, double& v_got) {
     const Config& c = M.c;
     TwoGpu& T = g_peer[p];
     const int C = c.C, K = c.K, E = c.E, nE = c.n_layer * c.E;
@@ -3530,7 +3541,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 256.0) * 1048576.0 +
                         ((size_t) 8 << 20);
     size_t room = fr > keep ? fr - keep : 0;
-    if (cls0 != cls1) room &= ~(((size_t) 1 << 30) - 1);
+    if (cls0 != cls1 || whole_gib) room &= ~(((size_t) 1 << 30) - 1);
     T.own.assign(nE, 0);
     T.n_exp = 0;
     std::vector<int> per(c.n_layer, 0);

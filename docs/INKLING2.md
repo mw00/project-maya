@@ -525,6 +525,21 @@ second card's experts from RAM, so they run at the offload path's speed. On Wind
 are untested there). CMake skips `maya-ik2` without a CUDA arch of 70 or more in the list (`-DMAYA_IK2_WINDOWS=OFF`:
 not on Windows).
 
+**Three or more NVIDIA GPUs** (`--gpus N`, N up to 8, Linux): the same split with more cards beside the first. Each of
+GPUs 1 .. N-1 in turn takes the next experts of the same order (the profile's picks a byte), as many as its own free
+memory holds (no sizes fixed in the engine; `IK2_VRAM_GB2`, `IK2_VRAM_GB3`, ... cap one card for tests as
+`IK2_VRAM_GB1` does GPU 1); GPU 1's share is the two-card split's, and a later card that gets none is left out (GPU 1
+with none: GPU 0 alone, as with two cards). Where one card is of another kind than GPU 0, every card's room counts in
+whole GiB, so the split does not move between starts. A token's
+MoE goes to every card at once: each routes the input with its own table, runs the picks it holds and sends their rows
+back; GPU 0's table marks all of them as held elsewhere, and a small map (which card holds which expert) lets each
+card's rows fill only its own picks' places before the sum. Every row is still the token path's kernels' and the sum's
+order one card's, so `--gpus 3` gives the greedy tokens of `--gpus 2` and of one card (cards of one kind). Drafting's
+verify windows go to every card the same way, `IK2_PEER_DIRECT_SIGNAL=1` gives each card its own ring, and prompts stay
+on GPU 0 (the other cards' experts stream from RAM there). Where the first card alone holds every expert it still runs
+alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
+Windows yet (the same refusals as two cards).
+
 **Long prompts on Turing and two cards (opt-in settings; the defaults and their answers are unchanged).** On an RTX 20 card the fused
 prompt attention was off (it wants `cp.async` and more shared memory than a Turing SM has) and the prompt's attention ran through cuBLAS with the
 whole logits matrix in memory, so a 100K prompt was attention-bound (79% of the time). `IK2_FLASH_TURING=1` runs the Ampere flash kernel on sm_75
