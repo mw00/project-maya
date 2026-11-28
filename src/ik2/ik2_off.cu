@@ -184,6 +184,49 @@ __device__ int stage_take(const OffStage& st, int key, uint32_t seq) {
     return s;
 }
 
+// off_fetch_plan on another GPU of the split (its share of the misses): only the picks whose block is `mark` (the
+// experts it fetches) found in its staging or copied there; every other pick (its own experts', or null: another
+// GPU's) left as it is.  No heat (GPU 0 counts every pick).  One warp.
+__global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
+                                     const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
+                                     const uint8_t* mark) {
+    const int lane = threadIdx.x;
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int n_fetch = 0, n_stage = 0, n_mine = 0;
+    for (int i = 0; i < K; ++i) {
+        if (blob[i] != mark) continue;
+        ++n_mine;
+        const int f = stage_find(st, key0 + top[i]);
+        if (lane == 0) {
+            if (f >= 0) {
+                st.used[f] = seq;
+                blob[i] = st.data + (size_t) f * st.sb;
+                ++n_stage;
+            } else {
+                const int s = stage_take(st, key0 + top[i], seq);
+                uint8_t* dst = st.data + (size_t) s * st.sb;
+                blob[i] = dst;
+                fl->src[n_fetch] = off_src(host, hstride, top[i]);
+                fl->dst[n_fetch] = dst;
+                ++n_fetch;
+            }
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        fl->n = n_fetch;
+        cnt->picks += (unsigned long long) n_mine;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_fetch;
+        cnt->bytes += (unsigned long long) n_fetch * hstride;
+    }
+}
+
+// (SPLIT: lane parity on the split - a pick whose block is kHeldElsewhere (1) runs on another GPU: no work of GPU 0's,
+//  cls 2 so the exact kernels leave it; the old kernel built as before without it)
+template <bool SPLIT>
 __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
                                      const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
                                      uint32_t* heat, const LaneCost* __restrict__ cost, int fmt,
@@ -197,7 +240,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
     int miss[kOffMaxK], nm = 0, n_gpu = 0, n_stage = 0;
     for (int i = 0; i < K; ++i) {
         if (blob[i]) {   // in the tier
-            ++n_gpu;
+            if (!SPLIT || (uintptr_t) blob[i] != 1) ++n_gpu;
             continue;
         }
         const int f = stage_find(st, key0 + top[i]);
@@ -226,7 +269,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         }
     }
     if (lane == 0) {
-        for (int i = 0; i < K; ++i) cls[i] = 0;
+        for (int i = 0; i < K; ++i) cls[i] = SPLIT && (uintptr_t) blob[i] == 1 ? 2 : 0;
         int n_fetch = 0;
         for (int m = 0; m < nm - n_cpu; ++m) {
             const int i = miss[m];
@@ -426,6 +469,11 @@ void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const
     off_fetch_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat);
 }
 
+void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                   OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s) {
+    off_peer_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark);
+}
+
 void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
                         const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
                         uint32_t* heat, cudaStream_t s) {
@@ -439,9 +487,13 @@ void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, const LaneCost* cost, int fmt,
                    const float* x, int C, const float* sg, const float* su, int layer, LaneJob* job, LaneState* ls,
-                   int* cls, cudaStream_t s) {
-    off_lane_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C, sg, su,
-                                          layer, job, ls, cls);
+                   int* cls, cudaStream_t s, bool split) {
+    if (split)
+        off_lane_plan_kernel<true><<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C,
+                                                    sg, su, layer, job, ls, cls);
+    else
+        off_lane_plan_kernel<false><<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x,
+                                                     C, sg, su, layer, job, ls, cls);
 }
 
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,

@@ -80,10 +80,11 @@ struct LaneState {
 /// off_fetch_plan with the CPU lane beside the fetch: each miss not in staging fetched or given to the lane, the split
 /// the one the costs (fmt: the layer's) say finishes first; the lane's picks get cls 1 (the GPU skips them), the
 /// others cls 0.  x [C] (the experts' input), sg / su [K] (route_token's) go into the job.  One warp.
+/// (split: lane parity on the split - a pick marked held elsewhere left to that GPU, cls 2)
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, const LaneCost* cost, int fmt,
                    const float* x, int C, const float* sg, const float* su, int layer, LaneJob* job, LaneState* ls,
-                   int* cls, cudaStream_t s);
+                   int* cls, cudaStream_t s, bool split = false);
 /// h [K][F] = swiglu(gate . x sg, up . x su) for the slots of cls 0 (ik2_exact.h's sums; gate and up of type ty, up at
 /// eb0 after gate)
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,
@@ -100,6 +101,11 @@ void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStr
 /// heat (null: not counted): heat[key0 + top[i]] += 1.  One launch of one warp.
 void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                     OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, cudaStream_t s);
+/// off_fetch_plan on another GPU of the split, for its share of the misses (it fetches them over its own link): only
+/// the picks whose block is `mark` (its table's marker for those experts) found in its staging or copied there, their
+/// blob filled; the other picks left alone (its own experts' blocks, or null: not its).  No heat.  One warp.
+void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                   OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s);
 /// off_fetch_plan for a verify window (drafting on the offload path): the window's picks grouped by expert
 /// (group_route's blob / n / row [S][GM], top [S] the picks) - a group the tier does not hold found in staging or
 /// listed for one copy, its blob filled.  fl [n_fl]: the copies in runs of kOffMaxK (an off_fetch_copy each);
