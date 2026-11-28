@@ -547,10 +547,12 @@ rows and the answers are the ones GPU 0 alone would give. At load each layer's e
 profile's picks against every card's fetch time, measured with all cards copying at once (the host's own bus, memory and
 sockets, nothing fixed in the engine); the staging comes out of a card's room only where the split leaves experts in RAM.
 `IK2_SPLIT_FETCH=0`: GPU 0 fetches them all, as before. Verify windows and prompts fetch on GPU 0 as before.
-Lane parity on the split is by hand (`IK2_LANE=1` or `auto` with `--gpus 2` or more; the split's default stays mode A, so
-its answers do not change): every card's rows are then the exact sums, GPU 0's share of the misses goes to its bus or
-the CPU lane, and the answers are one card's lane-parity answers. The lane is timed at load while the cards copy, since
-it shares the RAM's bandwidth with them.
+Lane parity on the split is the engine's choice, as on one card (`IK2_LANE` unset; `0`: mode A, `1`: lane parity by
+hand): at load it works out a token's expert time both ways from the PC's calibration and then from the links' and the
+lane's times measured while every card copies (the lane shares the RAM's bandwidth with them), and takes lane parity
+only where it is the faster (the `decode mode (the split)` line). Every card's rows are then the exact sums, GPU 0's
+share of the misses goes to its bus or the CPU lane, and the answers are one card's lane-parity answers; where mode A
+stays, the split's answers are mode A's as before. Drafting on the offload path keeps mode A.
 
 **Long prompts on Turing and two cards (opt-in settings; the defaults and their answers are unchanged).** On an RTX 20 card the fused
 prompt attention was off (it wants `cp.async` and more shared memory than a Turing SM has) and the prompt's attention ran through cuBLAS with the

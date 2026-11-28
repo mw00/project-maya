@@ -8542,12 +8542,12 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
         std::fprintf(stderr, "ik2::k::mv_blocks: type %d, K %d\n", type, K);
         std::abort();
     }
-#ifdef MAYA_USE_HIP   // (AMD, Q6_K: a lane's 8 values of a block in two loads of the input - twice the row dots' speed)
+    // (Q6_K - Inkling 2 Small's attention outputs and head: a lane's 8 values of a block in two loads of the input, the
+    //  row dots' sums to the bit, faster than them on AMD and NVIDIA alike; IK2_Q6_COLS=0: the row dots)
     if (q6k_cols_fits(type, K, x, 1)) {
         q6k_cols(W, N, K, x, K, 1, y, N, s);
         return;
     }
-#endif
     if (N <= 512) launch_mv_blocks<2, 1>(type, W, N, K, x, y, s);
     else if (N <= 2048) launch_mv_blocks<4, 1>(type, W, N, K, x, y, s);
     else launch_mv_blocks<4, 2>(type, W, N, K, x, y, s);

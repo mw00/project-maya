@@ -41,6 +41,7 @@ struct OffCount {
     uint32_t seq;
     uint32_t pad;
     unsigned long long picks, tier, stage, fetched, bytes, cpu;
+    unsigned long long ahead;   // (IK2_AHEAD: the look-ahead's copies)
 };
 
 // ---- the lane-parity mode (IK2_LANE): every expert in ik2_exact.h's arithmetic, so the CPU lane can take misses too
@@ -106,6 +107,14 @@ void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const
 /// blob filled; the other picks left alone (its own experts' blocks, or null: not its).  No heat.  One warp.
 void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s);
+/// The look-ahead (IK2_AHEAD): the next visit's likely picks (pred [n], -1 skipped) whose table entry (tab: that
+/// visit's layer's E blocks) is `mark` - the experts this GPU fetches - found in staging or copied there (fl, an
+/// off_fetch_copy) under the next visit's number, at most cap of them, so that visit's plan finds them by tag.  Run
+/// after this visit's plan in stream order and before the next one's; the visit counter is read only (cnt->ahead
+/// counts the copies).  One warp.
+void off_ahead_plan(const uint8_t* const* tab, const uint8_t* mark, const int* pred, int n, int key0,
+                    const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt, int cap,
+                    cudaStream_t s);
 /// off_fetch_plan for a verify window (drafting on the offload path): the window's picks grouped by expert
 /// (group_route's blob / n / row [S][GM], top [S] the picks) - a group the tier does not hold found in staging or
 /// listed for one copy, its blob filled.  fl [n_fl]: the copies in runs of kOffMaxK (an off_fetch_copy each);

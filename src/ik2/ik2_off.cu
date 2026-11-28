@@ -224,6 +224,50 @@ __global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict
     }
 }
 
+// The look-ahead (IK2_AHEAD): the next visit's likely picks (pred [n], its router on this visit's MoE input) whose
+// table entry is `mark` (the experts this GPU fetches) copied into staging before that visit's plan runs - so its
+// plan finds them there by tag.  The bytes and the kernels stay the same (an expert's row does not depend on its
+// slot): only when the copy happens moves.  The visit counter is read, not moved: the slots it takes or finds are
+// marked with the NEXT visit's number, so that visit's plan never hands them to another pick, and the clock here
+// skips this visit's slots (its kernels may still read them) and the ones already marked.  At most `cap` slots
+// (2 cap + K <= st.n keeps both plans' clocks a free slot).  One warp, after this visit's plan in stream order.
+__global__ void off_ahead_plan_kernel(const uint8_t* const* tab, const uint8_t* mark, const int* __restrict__ pred,
+                                      int n, int key0, const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl,
+                                      OffCount* cnt, int cap) {
+    const int lane = threadIdx.x;
+    const uint32_t seq = cnt->seq, nxt = seq + 1;
+    int n_fetch = 0, n_mark = 0;
+    for (int i = 0; i < n && n_mark < cap; ++i) {
+        const int e = pred[i];
+        if (e < 0 || tab[e] != mark) continue;
+        const int f = stage_find(st, key0 + e);
+        if (lane == 0) {
+            if (f >= 0) {
+                st.used[f] = nxt;
+            } else {
+                int h = *st.hand, s = h;
+                for (int t = 0; t < st.n; ++t) {
+                    s = h;
+                    h = h + 1 == st.n ? 0 : h + 1;
+                    if (st.used[s] != seq && st.used[s] != nxt) break;
+                }
+                *st.hand = h;
+                st.tag[s] = key0 + e;
+                st.used[s] = nxt;
+                fl->src[n_fetch] = off_src(host, hstride, e);
+                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                ++n_fetch;
+            }
+        }
+        ++n_mark;
+        __syncwarp();
+    }
+    if (lane == 0) {
+        fl->n = n_fetch;
+        cnt->ahead += (unsigned long long) n_fetch;
+    }
+}
+
 // (SPLIT: lane parity on the split - a pick whose block is kHeldElsewhere (1) runs on another GPU: no work of GPU 0's,
 //  cls 2 so the exact kernels leave it; the old kernel built as before without it)
 template <bool SPLIT>
@@ -472,6 +516,12 @@ void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const
 void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s) {
     off_peer_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark);
+}
+
+void off_ahead_plan(const uint8_t* const* tab, const uint8_t* mark, const int* pred, int n, int key0,
+                    const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt, int cap,
+                    cudaStream_t s) {
+    off_ahead_plan_kernel<<<1, 32, 0, s>>>(tab, mark, pred, n, key0, host, hstride, st, fl, cnt, cap);
 }
 
 void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
