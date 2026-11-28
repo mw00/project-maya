@@ -7579,7 +7579,8 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
 def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
                   t_quiet, t_all, SV):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
-    (this, other, this, other ...), each round one engine session; exactness first, then the medians."""
+    (this, other | other, this | ...: MB.round_order), each round one engine session per build; exactness first, then
+    the medians."""
     other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say)
     ocfg = MB.map_cfg(cfg, ROOT, other)
     if not Path(ocfg["exe"]).exists():
@@ -7611,7 +7612,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                 say(f"  the other build's CPU-lane timing set to this build's ({n} line(s))")
                 learned.prime_keep(other)
         for r in range(rounds):
-            for side in ("this", "other"):
+            for side in MB.round_order(r):      # (the build that opens a round alternates: the opener runs slower)
                 learned.restore(other if side == "other" else None)
                 say(f"  round {r + 1} of {rounds}: {side} build")
                 runs[side].append(MB.run_session(here if side == "this" else there, chats, prompts, warm,

@@ -475,6 +475,58 @@ class LayoutFingerprint(unittest.TestCase):
 
 
 
+class CompareOrder(unittest.TestCase):
+    """--compare: the build that opens a round alternates (the opening start runs a little slower), so over an even
+    number of rounds the order adds nothing to the difference between the builds."""
+
+    def test_round_order_alternates(self):
+        self.assertEqual([MB.round_order(r) for r in range(4)],
+                         [("this", "other"), ("other", "this"), ("this", "other"), ("other", "this")])
+        for rounds in (2, 4, 6):
+            firsts = [MB.round_order(r)[0] for r in range(rounds)]
+            self.assertEqual(firsts.count("this"), firsts.count("other"))
+        self.assertEqual(MB.round_order(0)[0], "this")      # (round 1 opens with this build: its first start learns)
+
+    def test_bench_compare_runs_in_that_order(self):
+        class Stop(Exception):
+            pass
+
+        class Learned:
+            def __init__(self, *a):
+                pass
+
+            def restore(self, other=None):
+                pass
+
+            def adopt(self, cfg):
+                order.append("adopt")
+                return self
+
+            def finish(self):
+                pass
+
+        def run(start, chats, prompts, warm, label, say, **kw):
+            order.append(label.strip("[] "))
+            return {"tokens": [], "facts": {}, "engine_lines": [], "answers": []}
+
+        order = []
+        SV = type("SV", (), {"child_env": staticmethod(lambda cfg: {}),
+                             "engine_args": staticmethod(lambda cfg: [])})
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "maya-x"
+            exe.write_text("", encoding="utf-8")
+            with patch.object(MB, "other_root", return_value=Path(d)), \
+                    patch.object(MB, "map_cfg", return_value={"exe": str(exe)}), \
+                    patch.object(MB, "start_command", return_value=(["x"], {})), \
+                    patch.object(MB, "LearnedState", Learned), patch.object(MB, "run_session", run), \
+                    patch.object(MB, "summarize", side_effect=Stop), patch.object(maya, "ROOT", Path(d)), \
+                    patch.object(maya, "say", lambda *a, **k: None):
+                with self.assertRaises(Stop):
+                    maya.bench_compare({"exe": str(exe)}, Path(d) / "c.json", "x", 4, "here", lambda *a: "there",
+                                       [], [], [], {}, "1.0", 0, [], "", 0.0, 0.0, SV)
+        self.assertEqual(order, ["this", "adopt", "other", "other", "this", "this", "other", "other", "this"])
+
+
 class SetupWording(unittest.TestCase):
     def test_picture_reader_time_is_an_honest_range(self):
         self.assertIn("up to about 10 minutes", maya.VISION_BUILD_TIME)
