@@ -4038,7 +4038,14 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
                 k::off_fetch_copy(f ? g_peer[f - 1].fl : g_offs.fl, Lm.slot_bytes, g_offs.blocks, st_of(f));
             CU(cudaEventRecord(e1[f], st_of(f)));
         }
-        if (g_lane && rep) us_cpu = std::min(us_cpu, g_offs.lane->time_experts(lm, lex, 4, xr.data(), 1));
+        // (the lane timed on a thread of its own: the lane pins a thread that brings it jobs to the core it leaves
+        //  free, and the main thread pinned there shared that core with the lane's feeder - both slow, the lane twice)
+        if (g_lane && rep) {
+            double t = 1e30;
+            std::thread th([&] { t = g_offs.lane->time_experts(lm, lex, 4, xr.data(), 1); });
+            th.join();
+            us_cpu = std::min(us_cpu, t);
+        }
         for (int f = 0; f < nf; ++f) {
             CU(cudaSetDevice(dev_of(f)));
             CU(cudaEventSynchronize(e1[f]));
