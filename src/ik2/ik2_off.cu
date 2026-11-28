@@ -224,6 +224,94 @@ __global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict
     }
 }
 
+// off_peer_plan for parts (IK2_PART): a `mark` pick's part found in staging or listed, its slot in pblob, its blob
+// kHeldElsewhere (the whole experts' kernels skip it, the takes find it).  One warp.
+__global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
+                                     const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
+                                     const uint8_t* mark, const uint8_t** pblob, size_t pbytes) {
+    const int lane = threadIdx.x;
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int n_fetch = 0, n_stage = 0, n_mine = 0;
+    for (int i = 0; i < K; ++i) {
+        if (blob[i] != mark) {
+            if (lane == 0) pblob[i] = nullptr;
+            __syncwarp();
+            continue;
+        }
+        ++n_mine;
+        const int f = stage_find(st, key0 + top[i]);
+        if (lane == 0) {
+            int s = f;
+            if (f >= 0) {
+                st.used[f] = seq;
+                ++n_stage;
+            } else {
+                s = stage_take(st, key0 + top[i], seq);
+                fl->src[n_fetch] = off_src(host, hstride, top[i]);
+                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                ++n_fetch;
+            }
+            pblob[i] = st.data + (size_t) s * st.sb;
+            blob[i] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere, ik2_kernels.cuh)
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        fl->n = n_fetch;
+        cnt->picks += (unsigned long long) n_mine;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_fetch;
+        cnt->bytes += (unsigned long long) n_fetch * pbytes;
+    }
+}
+
+__global__ void off_fetch_copy_part_kernel(const OffFetch* __restrict__ fl, OffPart p) {
+    const int n = fl->n;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t t0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (int j = 0; j < n; ++j)
+        for (int r = 0; r < 3; ++r) {
+            const uint4* src = (const uint4*) (fl->src[j] + p.so[r]);
+            uint4* dst = (uint4*) (fl->dst[j] + p.doff[r]);
+            const size_t n16 = p.n16[r];
+            size_t i = t0;
+            for (; i + 3 * stride < n16; i += 4 * stride) {
+                const uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+                dst[i] = a, dst[i + stride] = b, dst[i + 2 * stride] = c, dst[i + 3 * stride] = d;
+            }
+            for (; i < n16; i += stride) dst[i] = src[i];
+        }
+}
+
+// every GPU's part of h [K][Fd] (src[j], read where it is: peer pointers) into h [K][F] at column j Fd
+__global__ void part_gather_h_kernel(OffPtrs src, int nf, int Fd, int F, uint16_t* __restrict__ h) {
+    const int k = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nf * Fd; i += gridDim.x * blockDim.x) {
+        const int j = i / Fd, f = i - j * Fd;
+        h[(size_t) k * F + i] = ((const uint16_t*) src.p[j])[(size_t) k * Fd + f];
+    }
+}
+// the rows other GPUs made (blob kHeldElsewhere): a part pick's (hold mark) from every GPU's part of y [K][Cd]
+// (src[j]) at column j Cd, a whole pick's (hold 1 + p) from peer p's rows [K][C] (whole.p[p])
+__global__ void part_take_y_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
+                                   const int* top, const uint8_t* hold, int mark, float* __restrict__ y) {
+    const int s = blockIdx.y;
+    if ((uintptr_t) blob[s] != 1u) return;
+    const int h = hold[top[s]];
+    if (h == mark) {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x) {
+            const int j = i / Cd, c = i - j * Cd;
+            y[(size_t) s * C + i] = ((const float*) src.p[j])[(size_t) s * Cd + c];
+        }
+    } else if (h >= 1 && h < nf) {
+        const float* w = (const float*) whole.p[h - 1];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
+            y[(size_t) s * C + i] = w[(size_t) s * C + i];
+    }
+}
+
 // The look-ahead (IK2_AHEAD): the next visit's likely picks (pred [n], its router on this visit's MoE input) whose
 // table entry is `mark` (the experts this GPU fetches) copied into staging before that visit's plan runs - so its
 // plan finds them there by tag.  The bytes and the kernels stay the same (an expert's row does not depend on its
@@ -532,6 +620,26 @@ void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int 
 
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s) {
     off_fetch_copy_kernel<<<blocks, 256, 0, s>>>(fl, bytes / 16);
+}
+
+void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                   OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
+                   size_t pbytes, cudaStream_t s) {
+    off_part_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes);
+}
+
+void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s) {
+    off_fetch_copy_part_kernel<<<blocks, 256, 0, s>>>(fl, p);
+}
+
+void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h, cudaStream_t s) {
+    part_gather_h_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) K), 256, 0, s>>>(src, nf, Fd, F, h);
+}
+
+void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
+                 const int* top, const uint8_t* hold, int mark, float* y, cudaStream_t s) {
+    part_take_y_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, 0, s>>>(src, whole, nf, Cd, C, blob, top,
+                                                                                         hold, mark, y);
 }
 
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,

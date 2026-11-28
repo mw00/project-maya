@@ -107,6 +107,32 @@ void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const
 /// blob filled; the other picks left alone (its own experts' blocks, or null: not its).  No heat.  One warp.
 void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s);
+/// The split's misses in parts (IK2_PART): each GPU of the split copies its share of a missing expert's rows - the
+/// gate and up rows of its part of h, the down rows of its part of y - over its own link, so one miss takes every
+/// link at once.  A part: three byte ranges (r = gate, up, down) from the expert's start in host memory (so) to its
+/// staging slot (doff), n16 16-byte words each; the slot holds gate | up | down part rows back to back.
+struct OffPart {
+    size_t so[3], doff[3], n16[3];
+};
+/// off_peer_plan for parts: a pick whose block is `mark` found in staging (by key0 + its expert: a part's own tags)
+/// or listed for its part's copy; pblob [K] its slot (null: not a part pick), its blob set to kHeldElsewhere (1) so
+/// the whole experts' kernels leave it; pbytes: a part's bytes (the counters).  One warp.
+void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                   OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
+                   size_t pbytes, cudaStream_t s);
+/// The listed copies of a part (OffPart's ranges of each listed expert), host-mapped memory to VRAM.
+void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s);
+/// Every GPU's buffer of a part's step (peer pointers, read in place by the kernel)
+struct OffPtrs {
+    const void* p[8];
+};
+/// h [K][F] from every GPU's part [K][Fd] (src.p[j], j < nf): column j Fd on
+void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h, cudaStream_t s);
+/// y [K][C]: every row another GPU made (blob kHeldElsewhere) - a part pick's (hold[top[s]] == mark) from every
+/// GPU's part of y [K][Cd] (src.p[j]), a whole one's (hold 1 + p, p < nf - 1) from peer p's rows [K][C] (whole.p[p]);
+/// one kernel reading where they are (peer pointers) - IK2_PART's take
+void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
+                 const int* top, const uint8_t* hold, int mark, float* y, cudaStream_t s);
 /// The look-ahead (IK2_AHEAD): the next visit's likely picks (pred [n], -1 skipped) whose table entry (tab: that
 /// visit's layer's E blocks) is `mark` - the experts this GPU fetches - found in staging or copied there (fl, an
 /// off_fetch_copy) under the next visit's number, at most cap of them, so that visit's plan finds them by tag.  Run

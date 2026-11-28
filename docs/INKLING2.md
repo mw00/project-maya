@@ -547,6 +547,12 @@ rows and the answers are the ones GPU 0 alone would give. At load each layer's e
 profile's picks against every card's fetch time, measured with all cards copying at once (the host's own bus, memory and
 sockets, nothing fixed in the engine); the staging comes out of a card's room only where the split leaves experts in RAM.
 `IK2_SPLIT_FETCH=0`: GPU 0 fetches them all, as before. Verify windows and prompts fetch on GPU 0 as before.
+Where the experts are the plain kind (Inkling 2 Small's IQ types, not the NVFP4 tensor cores') every card fetches its
+share of each such miss instead (`IK2_PART`, on by default): the gate and up rows of its part of h and the down rows of
+its part of the output, a third of the expert on three cards, all links at once; the parts of h are read across the
+cards (peer access) and each card makes its down rows on the whole h, so every row is still the one GPU 0 would make.
+Its slots are a part's size (three times as many in the same staging), and the token runs as one CUDA graph over the
+cards (`IK2_TWO_GRAPH=0`: one by one).
 Lane parity on the split is the engine's choice, as on one card (`IK2_LANE` unset; `0`: mode A, `1`: lane parity by
 hand): at load it works out a token's expert time both ways from the PC's calibration and then from the links' and the
 lane's times measured while every card copies (the lane shares the RAM's bandwidth with them), and takes lane parity

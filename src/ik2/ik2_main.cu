@@ -2792,6 +2792,43 @@ constexpr int kTwoWin = 8;   // a verify window's tokens at most (kBlockMax)
 // g_held (a verify window fetches its misses on GPU 0, a prompt streams them there).
 bool g_pfetch = false;
 std::vector<uint8_t> g_fby;
+// The split's misses in parts (IK2_PART, on by default where it applies: mode A, every GPU fetching, the experts'
+// kernels the plain ones - not the NVFP4 tensor cores' - and every layer's rows dividing evenly).  An expert in host
+// memory only is fetched by EVERY GPU of the split when a token picks it, each its part of the rows over its own link
+// (GPU d of nf: the gate and up rows of h [d F/nf, (d+1) F/nf), the down rows of y [d C/nf, (d+1) C/nf)), so one miss
+// takes every link at once (a third of its wait on 3 GPUs).  Each GPU's gate_up on its part's rows gives its part of
+// h (the same kernel, a row's sum the whole expert's); the parts go to every GPU (h [K][F] each), each GPU's down rows
+// on the whole h give its part of y, GPU 0 takes the parts into the pick's row: every value the one GPU 0 would make
+// (GPUs of one kind), mode A's answers.  g_fby: kPartBy for those experts; g_fhold_d: kPartBy, the part rows' take.
+constexpr uint8_t kPartBy = 0xFE;
+struct PartGpu {   // a GPU's side of it (GPU 0's in g_mpart.g0, a peer's in g_mpart.peer[p])
+    const uint8_t** pblob = nullptr;   // [kOffMaxK] the part picks' slots (null: not a part pick)
+    uint16_t* hpart = nullptr;         // [kOffMaxK][F / nf] its part of h
+    uint16_t* hfull = nullptr;         // [kOffMaxK][F] every part
+    float* ypart = nullptr;            // [kOffMaxK][C / nf] its part of y
+    k::OffFetch* fl = nullptr;
+    k::OffCount* cnt = nullptr;
+    cudaStream_t cs = nullptr;         // (its copies, beside the whole experts' kernels)
+    cudaEvent_t ev_pl = nullptr, ev_cp = nullptr, ev_h = nullptr;
+    // (its part slots: the staging's bytes in slots a part's size - 1 / nf of an expert, nf times as many - their own
+    //  tags; part_reset frees them when the position jumps: a prompt's ring may have written those bytes)
+    std::vector<k::OffStage> st;
+};
+struct PartState {
+    bool on = false;
+    int nf = 0, Fd = 0, Cd = 0;
+    int last_pos = -2;                 // (the last token's position: another than last + 1 -> part_reset)
+    int blocks = 0;                    // the part copies' grid (IK2_PART_BLOCKS): beside the experts' kernels
+    PartGpu g0;
+    PartGpu peer[kMaxPeers];
+    // a layer's part d: its ranges, and the part slot's gate | up | down offsets
+    struct Lay {
+        std::vector<k::OffPart> part;   // [nf]
+        size_t eb0 = 0, off_down = 0, bytes = 0;
+    };
+    std::vector<Lay> lay;              // [n_layer]
+};
+PartState g_mpart;
 // Lane parity on the split (with --gpus 2 or more): every GPU's rows in ik2_exact.h's sums (the exact kernels, also for
 // the experts the other GPUs hold), GPU 0's share of the misses fetched or on the CPU lane as on one GPU - the answers
 // of one GPU's lane parity, wherever an expert runs.  IK2_LANE unset (auto): the engine's choice, as on one GPU - lane
@@ -2986,6 +3023,72 @@ void peer_fetch(const Model& M, int l, TwoGpu& T, const uint8_t** blob, const in
     T.apend = true;
 }
 
+// IK2_PART, a visit on GPU d of the split (0: GPU 0, p + 1: peer p; stream s, its current device), after route_token:
+// (1) the part picks' slots, their parts' copies on G.cs, the whole experts on s beside them, then its part of h once
+// the copies are in (G.ev_h); (2) once every GPU's (1) is queued: every part of h in, its down rows of the part picks.
+void part_one(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, const uint8_t** blob, const int* top,
+              const int* tok, const float* x, const float* sg, const float* su, uint16_t* h16, float* y32,
+              const k::OffStage& st) {
+    const Config& c = M.c;
+    const Layer& Ly = M.L[l];
+    const PartState::Lay& P = g_mpart.lay[l];
+    k::off_part_plan(blob, top, c.K, c.n_layer * c.E + l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, G.fl,
+                     G.cnt, kFetchHere, G.pblob, P.bytes, s);
+    CU(cudaEventRecord(G.ev_pl, s));
+    CU(cudaStreamWaitEvent(G.cs, G.ev_pl, 0));
+    k::off_fetch_copy_part(G.fl, P.part[d], g_mpart.blocks, G.cs);
+    CU(cudaEventRecord(G.ev_cp, G.cs));
+    k::experts_gate_up_swiglu(blob, tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], x, c.C, c.F, sg, su, c.gate_cap, c.up_cap,
+                              h16, s);
+    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], h16, c.C, c.F, y32, s);
+    CU(cudaStreamWaitEvent(s, G.ev_cp, 0));
+    k::experts_gate_up_swiglu(G.pblob, tok, c.K, Ly.ty[0], Ly.ty[1], P.eb0, x, c.C, g_mpart.Fd, sg, su, c.gate_cap,
+                              c.up_cap, G.hpart, s);
+    CU(cudaEventRecord(G.ev_h, s));
+}
+// IK2_PART: every GPU's part slots free again (before a token whose position is not the last one's + 1: a prompt -
+// GPU 0's ring writes the staging's bytes - or another conversation or window ran in between)
+void part_reset() {
+    for (auto& st : g_mpart.g0.st) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));
+    for (int p = 0; p < g_n_peer; ++p) {
+        CU(cudaSetDevice(g_peer[p].dev));
+        for (auto& st : g_mpart.peer[p].st) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_peer[p].s));
+    }
+    CU(cudaSetDevice(0));
+}
+// IK2_PART with the look-ahead (IK2_AHEAD=n): after this visit's part copies on G.cs, the next visit's likely picks'
+// parts (pred: the router of that visit on this visit's input) found or copied there under that visit's number - the
+// next plan waits ev (after this plan), the next copies queue behind these on G.cs, so its gate_up's wait covers them.
+void part_ahead(const Model& M, int d, PartGpu& G, const uint8_t* const* tab_n, const int* pred,
+                const std::vector<k::OffStage>& stage, k::OffFetch* fl, cudaEvent_t ev, bool& pend, bool have) {
+    const int nl = g_ahead.nl;
+    if (!g_ahead.on || nl < 0 || !have || !tab_n) return;
+    const Config& c = M.c;
+    const Layer& Ln = M.L[nl];
+    const k::OffStage& sn = stage[g_offs.pool[nl]];
+    const int cap = ahead_cap(sn, c.K);
+    if (cap <= 0) return;
+    CU(cudaStreamWaitEvent(G.cs, g_ahead.ev_top, 0));
+    k::off_ahead_plan(tab_n, kFetchHere, pred, g_ahead.n, c.n_layer * c.E + nl * c.E, g_offs.host[nl],
+                      g_offs.tab ? 0 : Ln.slot_bytes, sn, fl, G.cnt, cap, G.cs);
+    CU(cudaEventRecord(ev, G.cs));
+    pend = true;
+    k::off_fetch_copy_part(fl, g_mpart.lay[nl].part[d], g_mpart.blocks, G.cs);
+}
+void part_two(const Model& M, int l, int d, PartGpu& G, cudaStream_t s) {
+    const Config& c = M.c;
+    const Layer& Ly = M.L[l];
+    const int Fd = g_mpart.Fd;
+    k::OffPtrs src{};
+    for (int j = 0; j < g_mpart.nf; ++j) {
+        const PartGpu& O = j ? g_mpart.peer[j - 1] : g_mpart.g0;
+        if (j != d) CU(cudaStreamWaitEvent(s, O.ev_h, 0));
+        src.p[j] = O.hpart;
+    }
+    k::part_gather_h(src, g_mpart.nf, c.K, Fd, c.F, G.hfull, s);   // (the parts read where they are: peer access)
+    k::experts_down(G.pblob, c.K, Ly.ty[2], g_mpart.lay[l].off_down, G.hfull, g_mpart.Cd, c.F, G.ypart, s);
+}
+
 // GPU 1's share of a token's MoE (after GPU 0's router GEMV on g_s): x and the logits over, routed and run there
 void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     const Config& c = M.c;
@@ -3007,6 +3110,19 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     k::route_token(T.rlog, T.bias[l], c.E, c.K, c.route_scale, T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l],
                    T.sc[1][l], T.sc[2][l], rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s, T.xq, C,
                    exp_tc ? (uint16_t*) T.gu32 : nullptr);
+    if (g_mpart.on) {   // (its parts of the misses and its whole experts; the rest in two_send_part once GPU 0's are queued)
+        const int p = (int) (&T - g_peer);
+        PartGpu& G = g_mpart.peer[p];
+        if (T.apend) {   // (the look-ahead's plan for this visit done before this one's)
+            CU(cudaStreamWaitEvent(T.s, T.ev_ad, 0));
+            T.apend = false;
+        }
+        part_one(M, l, p + 1, G, T.s, T.blob, rtop, T.tok, T.xq, T.sg, T.su, T.h16, T.y32, G.st[g_offs.pool[l]]);
+        part_ahead(M, p + 1, G, T.ftab.empty() ? nullptr : T.ftab[std::max(0, g_ahead.nl)], T.atop[g_ahead.par],
+                   G.st, T.afl, T.ev_ad, T.apend, T.as != nullptr);
+        CU(cudaSetDevice(0));
+        return;
+    }
     peer_fetch(M, l, T, T.blob, rtop);
     if (g_lane) {   // (lane parity on the split: every row in ik2_exact.h's sums, wherever its expert runs)
         k::off_gate_up_x(T.blob, T.cls, c.K, Ly.ty[0], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap, T.hx, T.s);
@@ -3023,6 +3139,17 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     CU(cudaEventRecord(T.ev_y, T.s));
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(T.s);   // (Windows + AMD start queued work only at a host wait)
+#endif
+    CU(cudaSetDevice(0));
+}
+// IK2_PART: peer p's second step (every part of h in, its down rows of the part picks), then its rows ready (ev_y)
+void two_send_part(const Model& M, int l, int p) {
+    TwoGpu& T = g_peer[p];
+    CU(cudaSetDevice(T.dev));
+    part_two(M, l, p + 1, g_mpart.peer[p], T.s);
+    CU(cudaEventRecord(T.ev_y, T.s));
+#if defined(_WIN32)
+    if (!g_graph) (void) cudaStreamQuery(T.s);
 #endif
     CU(cudaSetDevice(0));
 }
@@ -3589,6 +3716,35 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 combine_write(W, Ly, c.K, C, abl::cur());
                 continue;
             }
+            if (g_mpart.on) {   // (IK2_PART: the misses in parts on every GPU - part_one / part_two, the rows taken)
+                const int Cd = g_mpart.Cd;
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st,
+                                  g_offs.fl, g_offs.cnt, g_offs.heat, g_s);   // (the heat and the counts: no copy here)
+                if (g_ahead.pend) {   // (the look-ahead's plan for this visit done before this one's)
+                    CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
+                    g_ahead.pend = false;
+                }
+                part_one(M, l, 0, g_mpart.g0, g_s, W.blob, rtop, W.tok, W.xq, W.sg, W.su, W.h16, W.y32,
+                         g_mpart.g0.st[g_offs.pool[l]]);
+                part_ahead(M, 0, g_mpart.g0, g_ahead.nl >= 0 ? M.L[g_ahead.nl].tab_tok : nullptr, g_ahead.top,
+                           g_mpart.g0.st, g_ahead.fl, g_ahead.ev_d, g_ahead.pend, true);
+                for (int p = 0; p < g_n_peer; ++p) two_send_part(M, l, p);
+                part_two(M, l, 0, g_mpart.g0, g_s);
+                k::OffPtrs src{}, whole{};   // (every other GPU's rows in one take, read where they are)
+                src.p[0] = g_mpart.g0.ypart;
+                for (int p = 0; p < g_n_peer; ++p) {
+                    CU(cudaStreamWaitEvent(g_s, g_peer[p].ev_y, 0));
+                    src.p[p + 1] = g_mpart.peer[p].ypart, whole.p[p] = g_peer[p].y32;
+                }
+                k::part_take_y(src, whole, g_mpart.nf, c.K, Cd, C, W.blob, rtop, g_fhold_d + (size_t) l * c.E, kPartBy,
+                               W.y32, g_s);
+                if (g_ahead.pend) {   // (its plan's reads of the predicted picks (and the predictor's of W.xq) done)
+                    CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
+                    g_ahead.pend = false;
+                }
+                combine_write(W, Ly, c.K, C, abl::cur());
+                continue;
+            }
             if (g_ahead.pend) {
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
@@ -3715,7 +3871,7 @@ void off_tables(Model& M) {
     if (g_pfetch) {   // (the token path's: the experts the other GPUs fetch marked as theirs too)
         tok = tab;
         for (size_t i = 0; i < tok.size(); ++i)
-            if (!tok[i] && g_fby[i]) tok[i] = (const uint8_t*) k::kHeldElsewhere;
+            if (!tok[i] && g_fby[i]) tok[i] = g_fby[i] == kPartBy ? kFetchHere : (const uint8_t*) k::kHeldElsewhere;
         for (int l = 0; l < c.n_layer; ++l)
             CU(cudaMemcpyAsync(M.L[l].tab_tok, tok.data() + (size_t) l * c.E, (size_t) c.E * sizeof(void*),
                                cudaMemcpyHostToDevice, g_s));
@@ -3970,6 +4126,125 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
 // layer's experts in host memory dealt out by it - the most picked first, each to the GPU that would be done
 // soonest with it - so a token's misses of a layer take about as long on every link.  Where an expert is fetched
 // changes no row (the same kernels on the same bytes), so the measured times move only the speed.
+// IK2_PART (g_mpart): whether the split fetches its misses in parts, and if so its ranges, buffers, streams; g_fby
+// kPartBy for every expert in host memory.  Off (false): IK2_PART=0, lane parity, the hand-off through host memory
+// (IK2_PEER_DIRECT_SIGNAL=1), the tensor cores' experts (NVFP4), rows that do not divide evenly or ranges off 16 bytes.
+bool part_setup(const Model& M, const std::vector<char>& tier, const std::vector<double>& us) {
+    const Config& c = M.c;
+    const char* pe = getenv("IK2_PART");
+    const int nf = 1 + g_n_peer, E = c.E;
+    if ((pe && std::atoi(pe) == 0) || g_lane || nf < 2 || nf > 1 + kMaxPeers || c.F % nf || c.C % nf || c.K > k::kOffMaxK)
+        return false;
+    for (int p = 0; p < g_n_peer; ++p)   // (the parts' hand-offs: plain peer copies)
+        if (g_peer[p].mail || g_peer[p].stage.empty() || !g_peer[p].link.all_peer) return false;
+#ifdef MAYA_USE_HIP
+    const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
+#else
+    const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
+#endif
+    std::vector<int> devs{0};   // (every pair of the split's GPUs: h's parts go peer to peer between all of them)
+    for (int p = 0; p < g_n_peer; ++p) devs.push_back(g_peer[p].dev);
+    for (int a : devs)
+        for (int b : devs) {
+            if (a == b) continue;
+            int ok = 0;
+            if (cudaDeviceCanAccessPeer(&ok, a, b) != cudaSuccess || !ok) {
+                (void) cudaGetLastError();
+                CU(cudaSetDevice(0));
+                return false;
+            }
+            CU(cudaSetDevice(a));
+            const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
+            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+                CU(cudaSetDevice(0));
+                return false;
+            }
+            (void) cudaGetLastError();
+        }
+    CU(cudaSetDevice(0));
+    const int Fd = c.F / nf, Cd = c.C / nf;
+    std::vector<PartState::Lay> lay(c.n_layer);
+    for (int l = 0; l < c.n_layer; ++l) {
+        const Layer& Ly = M.L[l];
+        if (exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], c.C, c.F)) return false;
+        if (Ly.eb[0] % c.F || Ly.eb[1] % c.F || Ly.eb[2] % c.C) return false;
+        const size_t rbg = Ly.eb[0] / c.F, rbu = Ly.eb[1] / c.F, rbd = Ly.eb[2] / c.C;
+        const size_t len[3] = {Fd * rbg, Fd * rbu, Cd * rbd};
+        PartState::Lay& L = lay[l];
+        L.eb0 = len[0], L.off_down = len[0] + len[1], L.bytes = len[0] + len[1] + len[2];
+        for (int d = 0; d < nf; ++d) {
+            k::OffPart P{};
+            const size_t so[3] = {d * len[0], Ly.eb[0] + d * len[1], Ly.eb[0] + Ly.eb[1] + d * len[2]};
+            const size_t doff[3] = {0, len[0], len[0] + len[1]};
+            for (int r = 0; r < 3; ++r) {
+                if (so[r] % 16 || len[r] % 16) return false;
+                P.so[r] = so[r], P.doff[r] = doff[r], P.n16[r] = len[r] / 16;
+            }
+            L.part.push_back(P);
+        }
+    }
+    g_mpart.on = true, g_mpart.nf = nf, g_mpart.Fd = Fd, g_mpart.Cd = Cd, g_mpart.lay = std::move(lay);
+    {   // (a link's bytes need few reads in flight, and the grid runs beside the experts' kernels: a tenth of the
+        //  SMs - Small on 3x V100: 8 blocks 19.4 tok/s, 16 19.2, 40 19.0, 160 (the whole fetch's 2 a SM) 19.1)
+        const char* pb = getenv("IK2_PART_BLOCKS");
+        int sms = 0;
+        CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+        g_mpart.blocks = pb && std::atoi(pb) > 0 ? std::atoi(pb) : std::max(4, sms / 10);
+    }
+    auto make = [&](PartGpu& G, int dev) {
+        CU(cudaSetDevice(dev));
+        G.pblob = dalloc<const uint8_t*>(k::kOffMaxK);
+        G.hpart = dalloc<uint16_t>((size_t) k::kOffMaxK * Fd);
+        G.hfull = dalloc<uint16_t>((size_t) k::kOffMaxK * c.F);
+        G.ypart = dalloc<float>((size_t) k::kOffMaxK * Cd);
+        CU(cudaMemset(G.hfull, 0, (size_t) k::kOffMaxK * c.F * 2));
+        G.fl = dalloc<k::OffFetch>(1);
+        G.cnt = dalloc<k::OffCount>(1);
+        CU(cudaMemset(G.fl, 0, sizeof(k::OffFetch)));
+        CU(cudaMemset(G.cnt, 0, sizeof(k::OffCount)));
+        CU(cudaStreamCreateWithFlags(&G.cs, cudaStreamNonBlocking));
+        for (cudaEvent_t* ev : {&G.ev_pl, &G.ev_cp, &G.ev_h}) CU(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
+    };
+    // (each GPU's part slots over its staging's bytes - GPU 0's are the prompts' ring too: part_reset)
+    auto pools = [&](PartGpu& G, const std::vector<k::OffStage>& base, int dev) {
+        CU(cudaSetDevice(dev));
+        for (size_t q = 0; q < base.size(); ++q) {
+            size_t pb = 0;
+            for (int l = 0; l < c.n_layer; ++l)
+                if (g_offs.pool[l] == (int) q) pb = std::max(pb, g_mpart.lay[l].bytes);
+            pb = (pb + 255) / 256 * 256;
+            k::OffStage s = base[q];
+            if (pb && pb < s.sb) s.n = (int) ((size_t) s.n * s.sb / pb), s.sb = pb;
+            s.tag = dalloc<int>(s.n), s.used = dalloc<uint32_t>(s.n), s.hand = dalloc<int>(1);
+            CU(cudaMemset(s.tag, 0xff, (size_t) s.n * 4));
+            CU(cudaMemset(s.used, 0, (size_t) s.n * 4));
+            CU(cudaMemset(s.hand, 0, 4));
+            G.st.push_back(s);
+        }
+    };
+    make(g_mpart.g0, 0);
+    pools(g_mpart.g0, g_offs.stage, 0);
+    for (int p = 0; p < g_n_peer; ++p) {
+        make(g_mpart.peer[p], g_peer[p].dev);
+        pools(g_mpart.peer[p], g_peer[p].stage, g_peer[p].dev);
+    }
+    CU(cudaSetDevice(0));
+    int n_ram = 0;
+    for (int l = 0; l < c.n_layer; ++l)
+        for (int e = 0; e < E; ++e) {
+            const size_t i = (size_t) l * E + e;
+            if (!tier[i] && !g_held[i]) g_fby[i] = kPartBy, ++n_ram;
+        }
+    double us_max = 0;
+    for (double u : us) us_max = std::max(us_max, u);
+    std::printf("the split: the experts in host memory (%d) fetched in parts by every GPU over its own link at once "
+                "(IK2_PART=0: whole, each by one GPU) - a miss ~%.0f us (a whole expert %.0f us over one link)\n", n_ram,
+                us_max / nf, us_max);
+    std::fflush(stdout);
+    return true;
+}
+
 void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<double>& value) {
     const Config& c = M.c;
     const int E = c.E, K = c.K, nE = c.n_layer * E, nf = 1 + g_n_peer;
@@ -4128,6 +4403,7 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
             ++nown[best], vown[best] += val(i);
         }
     }
+    const bool part = part_setup(M, tier, us);   // (IK2_PART: every expert in host memory fetched in parts by every GPU)
     // the peers' token tables: their own blocks, kFetchHere for the experts they fetch
     for (int p = 0; p < g_n_peer; ++p) {
         TwoGpu& T = g_peer[p];
@@ -4138,14 +4414,14 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         for (int l = 0; l < c.n_layer; ++l) {
             CU(cudaMemcpy(tab.data(), T.tab[l], (size_t) E * sizeof(void*), cudaMemcpyDeviceToHost));
             for (int e = 0; e < E; ++e)
-                if (g_fby[(size_t) l * E + e] == p + 1) tab[e] = kFetchHere;
+                if (g_fby[(size_t) l * E + e] == p + 1 || g_fby[(size_t) l * E + e] == kPartBy) tab[e] = kFetchHere;
             T.ftab[l] = dalloc<const uint8_t*>(E);
             CU(cudaMemcpy(T.ftab[l], tab.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
         }
     }
     CU(cudaSetDevice(0));
     for (auto& Ly : M.L) Ly.tab_tok = dalloc<const uint8_t*>(E);
-    if (g_n_peer > 1) {   // (the token path's takes: who runs each expert's row - held or fetched)
+    if (g_n_peer > 1 || part) {   // (the token path's takes: who runs each expert's row - held, fetched, in parts)
         std::vector<uint8_t> h(g_held);
         for (int i = 0; i < nE; ++i)
             if (!h[(size_t) i]) h[(size_t) i] = g_fby[(size_t) i];
@@ -4153,6 +4429,7 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         CU(cudaMemcpy(g_fhold_d, h.data(), (size_t) nE, cudaMemcpyHostToDevice));
     }
     g_pfetch = true;
+    if (part) return;
     double v_ram = 0;
     for (double v : vown) v_ram += v;
     std::string say;
@@ -4178,6 +4455,7 @@ void ahead_setup(const Model& M) {
     const char* e = getenv("IK2_AHEAD");
     const int n = e ? std::atoi(e) : 0;
     if (!g_off || g_lane || n <= 0 || g_offs.stage.empty()) return;
+    // (IK2_PART: the same predictor, each GPU's parts copied on its part stream after its own - part_ahead)
     g_ahead.n = std::min(n, 16);
     CU(cudaStreamCreateWithFlags(&g_ahead.s, cudaStreamNonBlocking));
     for (cudaEvent_t* ev : {&g_ahead.ev_x, &g_ahead.ev_top, &g_ahead.ev_f, &g_ahead.ev_d})
@@ -4622,6 +4900,10 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
     if (g_off) off_tables(M);
+    if (g_mpart.on) {   // (IK2_PART: a jump in the position - its part slots free again)
+        if (pos != g_mpart.last_pos + 1) part_reset();
+        g_mpart.last_pos = pos;
+    }
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
         bool moved = false;
         for (int f = 0; f < 2; ++f) {
@@ -9507,7 +9789,10 @@ int main(int argc, char** argv) {
         if (g_two.want && two_setup(M, EC, off_value)) {
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
             for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
-            g_graph = g_graph && peer_all && getenv("IK2_TWO_GRAPH") && std::atoi(getenv("IK2_TWO_GRAPH"));
+            // (IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x
+            //  V100 16.9 tok/s as one graph, 14.4 one by one, 15.2 whole experts one by one)
+            const char* tg = getenv("IK2_TWO_GRAPH");
+            g_graph = g_graph && peer_all && (tg && *tg ? std::atoi(tg) != 0 : g_mpart.on);
             if (g_lane && g_split_lane_auto && !g_pfetch) {   // (GPU 0 fetches every miss: the calibration's figures)
                 std::vector<char> tier((size_t) c.n_layer * c.E, 0);
                 for (int i = 0; i < c.n_layer * c.E; ++i) tier[(size_t) i] = EC.loc[(size_t) i] >= 0;
@@ -11357,6 +11642,13 @@ int main(int argc, char** argv) {
                     oc.bytes / 1073741824.0,
                     oc.picks ? oc.bytes / 1048576.0 / ((double) oc.picks / (M.c.n_visit * M.c.K)) : 0.0, oc.cpu * p);
         if (g_ahead.on) std::printf("look-ahead: GPU 0 copied %.1f%% of the picks ahead\n", oc.ahead * p);
+        if (g_mpart.on) {   // (IK2_PART: GPU 0's part of each miss; every other GPU copies the same picks' parts)
+            k::OffCount po{};
+            CU(cudaMemcpy(&po, g_mpart.g0.cnt, sizeof po, cudaMemcpyDeviceToHost));
+            std::printf("offload: in parts on %d GPUs - %.1f%% of the picks (GPU 0: %.1f%% from its staging, %.1f%% "
+                        "copied, %.1f%% copied ahead, %.2f GiB)\n", g_mpart.nf, po.picks * p, po.stage * p,
+                        po.fetched * p, po.ahead * p, po.bytes / 1073741824.0);
+        }
         for (int q = 0; g_pfetch && q < g_n_peer; ++q) {   // (GPU 0's "VRAM tier" above counts these picks too)
             if (!g_peer[q].cnt) continue;
             k::OffCount po{};
