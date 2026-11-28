@@ -432,9 +432,12 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
     };
 
     const Config& c = c_;
+    const bool is_mtp = (il >= c.n_layers);
     const int E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot;
-    const int h0 = g.tp_h0, hc = g.tp_h, di0 = g.tp_di0, dic = g.tp_di;
-    const int ff0 = g.tp_ff0, ffc = g.tp_ff, sh0 = g.tp_sh0, shc = g.tp_sh;
+    const int h0 = is_mtp ? 0 : g.tp_h0, hc = is_mtp ? H : g.tp_h;
+    const int di0 = is_mtp ? 0 : g.tp_di0, dic = is_mtp ? DI : g.tp_di;
+    const int ff0 = is_mtp ? 0 : g.tp_ff0, ffc = is_mtp ? c.n_ff : g.tp_ff;
+    const int sh0 = is_mtp ? 0 : g.tp_sh0, shc = is_mtp ? c.n_ff_shexp : g.tp_sh;
     const std::string b = "blk." + std::to_string(il) + ".";
 
     l.attn_norm = dev_float(at(b + "attn_norm.weight"));
@@ -561,10 +564,6 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
     if (o_.gpus.empty()) o_.gpus = {0};
-    if (o_.tp && o_.gpus.size() > 1 && o_.load_mtp) {
-        std::fprintf(stderr, "maya-ling: --tp disables --mtp (windowed MLA requires unsplit heads)\n");
-        o_.load_mtp = false;
-    }
     if (o_.repeatable) {
         o_.lane_parity = true;
         o_.use_graph = false;
@@ -2358,7 +2357,7 @@ void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
 
 void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     const Config& c = c_;
-    const int H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
+    const int H = (il >= c.n_layers) ? c.n_head : gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
     iq::MvJob j[3];
     auto mk = [&](const Mat& m, float* y) {
@@ -4684,17 +4683,11 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
 
     if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                          gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
-#if defined(MAYA_USE_HIP)
-        // AMD (no tensor-core window kernel): each row on the token path's kernel with its own cache length
-        // (set_step_win's counts) - the rows a verify window gets are the ones the tokens get one at a time
         for (int t = 0; t < W; ++t)
             if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
                                l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, gp.d_step + k::kStepWinCounts + t, H,
                                KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
-#else
-        throw std::runtime_error("mla_win: mla_dec_wmma failed");
-#endif
     }
 
     hy::q8_heads(gp.ctxo, (size_t) H * KL, (size_t) KL, W, H, KL, gp.q8c, gp.d8c, s);

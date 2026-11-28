@@ -399,7 +399,7 @@ void Summer::windows_solo(bool on) {
 }
 void Summer::go(size_t n) {
     const int threads = (int) th_.size() + 1;
-    if (th_.empty() || (mode_ == 4 && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
+    if (th_.empty() || (solo_ && (mode_ == 4 || (mode_ == 0 && n <= 16384))) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
         per_ = n;
         run(0, n);
         return;

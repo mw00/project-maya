@@ -2384,9 +2384,7 @@ __global__ void set_step_win_kernel(int* __restrict__ d_step, int* __restrict__ 
     for (int i = 0; i < W; ++i) {
         d_tok[i] = ts[i];
         d_pos[i] = pos0 + i;
-#if defined(MAYA_USE_HIP)
-        d_step[kStepWinCounts + i] = pos0 + i + 1;   // (AMD: each window row's own cache length - mla_decode_win)
-#endif
+        d_step[kStepWinCounts + i] = pos0 + i + 1;
     }
 }
 

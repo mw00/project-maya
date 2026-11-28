@@ -1650,14 +1650,6 @@ int main(int argc, char** argv) {
         const bool ok = ling::par::bench_lane_verify(300);
         return ok ? 0 : 1;
     }
-    if (opt.tp && opt.gpus.size() > 1) {
-        if (opt.load_mtp || spec_k != 0) {
-            std::fprintf(stderr, "maya-ling: --tp disables --mtp/speculative window (windowed MLA requires unsplit heads)\n");
-        }
-        opt.load_mtp = false;
-        spec_k = 0;
-        lookup_mode = 0;
-    }
     log_env_settings();
     if (gguf.empty() || (!serve_mode && ids_file.empty() && prompt.empty() && vision_dump_emb.empty())) {
         print_usage(stderr);
