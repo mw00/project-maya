@@ -540,6 +540,18 @@ on GPU 0 (the other cards' experts stream from RAM there). Where the first card 
 alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
 Windows yet (the same refusals as two cards).
 
+**The split's misses on every card's link** (two cards or more, cards of one kind): the experts no card holds stay in
+pinned RAM, and each of them now has one card that fetches it when a token picks it - GPU 0 or another card, over that
+card's own PCIe link into its own small staging - and runs it there with the same kernels on the same bytes, so the
+rows and the answers are the ones GPU 0 alone would give. At load each layer's experts in RAM are dealt out by the
+profile's picks against every card's fetch time, measured with all cards copying at once (the host's own bus, memory and
+sockets, nothing fixed in the engine); the staging comes out of a card's room only where the split leaves experts in RAM.
+`IK2_SPLIT_FETCH=0`: GPU 0 fetches them all, as before. Verify windows and prompts fetch on GPU 0 as before.
+Lane parity on the split is by hand (`IK2_LANE=1` or `auto` with `--gpus 2` or more; the split's default stays mode A, so
+its answers do not change): every card's rows are then the exact sums, GPU 0's share of the misses goes to its bus or
+the CPU lane, and the answers are one card's lane-parity answers. The lane is timed at load while the cards copy, since
+it shares the RAM's bandwidth with them.
+
 **Long prompts on Turing and two cards (opt-in settings; the defaults and their answers are unchanged).** On an RTX 20 card the fused
 prompt attention was off (it wants `cp.async` and more shared memory than a Turing SM has) and the prompt's attention ran through cuBLAS with the
 whole logits matrix in memory, so a 100K prompt was attention-bound (79% of the time). `IK2_FLASH_TURING=1` runs the Ampere flash kernel on sm_75
