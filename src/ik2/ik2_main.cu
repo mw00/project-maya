@@ -250,6 +250,7 @@ struct Layer {
     // the offload path's tier, pinned after its plan: nopin[e] 1 - expert e is held in VRAM only, its place in host[]
     // never read (no RAM); copied in from where the files are mapped instead, fh[r] + e * fstride[r]. Empty: all pinned
     std::vector<uint8_t> nopin;
+    std::vector<uint8_t> hotpin;   // (IK2_HOT: [e] 1 - its RAM copy pinned on its own, after the load; copy_in splits it)
     const uint8_t* fh[3] = {nullptr, nullptr, nullptr};
     size_t fstride[3] = {0, 0, 0};
     std::vector<float> scale[3];                   // empty: 1
@@ -794,6 +795,14 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
     for (int r = 0; r < 3; ++r) tp_part(Ly, d, r, o, b), t += b;
     return t;
 }
+inline uintptr_t hot_page() {   // (the host's page: IK2_HOT's own pinned copies are whole pages)
+#ifdef _WIN32
+    return 4096;
+#else
+    static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    return pg;
+#endif
+}
 struct ExpertCache {
     static constexpr uint8_t kMaxFreq = 7;
     struct Pool {
@@ -1200,6 +1209,18 @@ struct ExpertCache {
                 CU(cudaMemcpyAsync(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r] + o, b, cudaMemcpyHostToDevice, st));
                 off += b, bytes_up += b;
             }
+            return;
+        }
+        if (Ly.host_contig && !Ly.hotpin.empty() && Ly.hotpin[e]) {   // (IK2_HOT's copy: split at its end pages, each
+            const uint8_t* s0 = Ly.host[0] + (size_t) e * Ly.slot_bytes;  //  maybe a neighbour's pinned run's)
+            const uintptr_t pm = hot_page() - 1;
+            const uint8_t *s1 = s0 + Ly.slot_bytes, *a = (const uint8_t*) (((uintptr_t) s0 + pm) & ~pm),
+                          *b = (const uint8_t*) ((uintptr_t) s1 & ~pm);
+            if (a > b) a = b = s1;
+            if (a > s0) CU(cudaMemcpyAsync(dst, s0, (size_t) (a - s0), cudaMemcpyHostToDevice, st));
+            if (b > a) CU(cudaMemcpyAsync(dst + (a - s0), a, (size_t) (b - a), cudaMemcpyHostToDevice, st));
+            if (s1 > b) CU(cudaMemcpyAsync(dst + (b - s0), b, (size_t) (s1 - b), cudaMemcpyHostToDevice, st));
+            bytes_up += Ly.slot_bytes;
             return;
         }
         if (Ly.host_contig) {
@@ -7963,6 +7984,407 @@ void check_hardware(int n_gpu, bool serve) {
     CU(cudaSetDevice(0));
 }
 
+// ---- IK2_HOT: the offload path's VRAM tier follows the answers (maya-hy4's HY4_HOT, maya-ds4's learned profile).
+// Which experts sit in VRAM - GPU 0's tier slots and each other GPU's blocks - moves a layer at a time: an expert in
+// host memory that the answers pick more than one in VRAM (by more than ratio x + margin picks: a copy costs about the
+// misses of a few tokens) takes its place.  The scores: GPU 0's heat (the token path's and the verify windows' picks;
+// a prompt's routing predicts an answer's poorly) since the last round, older picks fading over `horizon` tokens; a
+// start without a saved file seeds them with the profile's counts (IK2_WARM) as horizon / 4 tokens of history.  The
+// swaps run where nothing reads the slots: between requests (the serve loop's wait for its next line, a few at a
+// time, stopping when a line comes - after at least IK2_HOT_MIN_MS, by default a hundredth of the last request's
+// time) and right after the load (the saved scores' placement: the warm start); the tables are written after them,
+// so no token sees a half-moved expert.  Every choice the load makes (lane parity or mode A, the split and its
+// dealing, drafting) is made on the profile's placement before the warm start's swaps, and an expert's rows are the
+// same kernels on the same bytes wherever it sits (mode A: the resident kernels; lane parity: ik2_exact.h's on a GPU
+// and on the CPU lane alike) - so the answers are those of IK2_HOT=0, bit for bit.  The scores are saved after every
+// round to IK2_HOT_FILE (default ik2-expert-hot.bin beside the model's first file: this PC's, this model's) and read
+// at the next start.  GPU 0's tier experts have no copy in RAM (the load pins only the rest): one leaving VRAM gets
+// one first (its rows' pages on the CPU lane's NUMA nodes as at the load, then pinned) while the RAM's available
+// memory stays above a tenth of the total - else GPU 0's swaps wait and the other GPUs' go on.
+struct HotState {
+    bool on = false;
+    int log = 0;                            // IK2_HOT_LOG: 1 a line a round, 2 every swap too
+    std::string file;
+    double horizon = 4096.0, ratio = 1.25, margin = 2.0, min_ms = -1.0;
+    size_t max_swaps = (size_t) 1 << 30;    // IK2_HOT_SWAPS: a round's swaps at most
+    std::vector<float> score;               // [n_layer * E]
+    std::vector<uint32_t> prev;             // GPU 0's heat at the last round
+    std::vector<int8_t> where;              // -1 host memory, 0 GPU 0's tier, 1 + p the split's peer p
+    std::vector<std::vector<const uint8_t*>> ptab;   // [peer][n_layer * E] its block of the expert (T.tab's mirror)
+    std::vector<std::pair<int, int>> plan;  // (hot, cold) keys, the most gain first
+    size_t next = 0;
+    bool fresh = false;                     // a line was served since the last round
+    double last_req_s = 0, t_line = 0;
+    long long ram_left = 0;                 // bytes of new host copies the RAM allows this round
+    uint8_t* bounce = nullptr;              // (pinned: a GPU 0 slot's bytes on their way to its host copy)
+    size_t bounce_bytes = 0;
+    int numa = 1;
+    long long swaps = 0, rounds = 0, n_host = 0, waits_ram = 0;
+    double t_swap = 0;
+    unsigned long long picks = 0, held = 0, picks_all = 0, held_all = 0;
+};
+HotState g_hot;
+
+long long hot_mem_avail(long long* total) {
+    long long av = -1, tot = -1;
+#ifndef _WIN32
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char ln[256];
+        while (std::fgets(ln, sizeof ln, f)) {
+            if (!std::strncmp(ln, "MemAvailable:", 13)) av = std::atoll(ln + 13) * 1024;
+            if (!std::strncmp(ln, "MemTotal:", 9)) tot = std::atoll(ln + 9) * 1024;
+        }
+        std::fclose(f);
+    }
+#endif
+    if (total) *total = tot;
+    return av;
+}
+inline bool hot_has_host(const Model& M, int key) {
+    const Layer& Ly = M.L[(size_t) key / M.c.E];
+    return Ly.nopin.empty() || !Ly.nopin[(size_t) key % M.c.E];
+}
+void hot_save(const Model& M) {
+    if (g_hot.file.empty()) return;
+    const std::string tmp = g_hot.file + ".tmp";
+    FILE* o = std::fopen(tmp.c_str(), "wb");
+    if (!o) return;
+    const char magic[8] = {'I', 'K', '2', 'H', 'O', 'T', '1', 0};
+    const int32_t hdr[2] = {(int32_t) M.c.n_layer, (int32_t) M.c.E};
+    bool ok = std::fwrite(magic, 1, 8, o) == 8 && std::fwrite(hdr, 4, 2, o) == 2 &&
+              std::fwrite(g_hot.score.data(), 4, g_hot.score.size(), o) == g_hot.score.size();
+    ok = std::fclose(o) == 0 && ok;
+    if (!ok || std::rename(tmp.c_str(), g_hot.file.c_str()) != 0) std::remove(tmp.c_str());
+}
+bool hot_read(const Model& M) {
+    FILE* f = std::fopen(g_hot.file.c_str(), "rb");
+    if (!f) return false;
+    char magic[8] = {};
+    int32_t hdr[2] = {};
+    std::vector<float> s((size_t) M.c.n_layer * M.c.E);
+    const bool ok = std::fread(magic, 1, 8, f) == 8 && !std::memcmp(magic, "IK2HOT1", 8) && std::fread(hdr, 4, 2, f) == 2 &&
+                    hdr[0] == M.c.n_layer && hdr[1] == M.c.E && std::fread(s.data(), 4, s.size(), f) == s.size();
+    std::fclose(f);
+    if (ok) g_hot.score.swap(s);
+    return ok;
+}
+// GPU 0's heat since the last round into the scores; the round's swaps planned (hot_do runs them)
+void hot_round(const Model& M, bool heat) {
+    const Config& c = M.c;
+    const int E = c.E, nE = c.n_layer * E;
+    if (heat) {
+        std::vector<uint32_t> h((size_t) nE);
+        CU(cudaSetDevice(0));
+        CU(cudaMemcpy(h.data(), g_offs.heat, (size_t) nE * 4, cudaMemcpyDeviceToHost));
+        unsigned long long picks = 0, held = 0;
+        for (int i = 0; i < nE; ++i) {
+            const uint32_t d = h[(size_t) i] - g_hot.prev[(size_t) i];
+            picks += d, held += g_hot.where[(size_t) i] >= 0 ? d : 0;
+        }
+        g_hot.prev.swap(h);
+        if (!picks) return;   // (nothing answered since: the plan as it was)
+        g_hot.picks = picks, g_hot.held = held, g_hot.picks_all += picks, g_hot.held_all += held;
+        const double toks = (double) picks / ((double) c.K * std::max<size_t>(1, M.V.size()));
+        const float decay = (float) std::exp(-toks / g_hot.horizon);
+        for (int i = 0; i < nE; ++i) g_hot.score[(size_t) i] = g_hot.score[(size_t) i] * decay + (float) (g_hot.prev[(size_t) i] - h[(size_t) i]);
+    }
+    long long tot = 0;
+    const long long av = hot_mem_avail(&tot);
+    g_hot.ram_left = av > 0 && tot > 0 ? std::max(0LL, av - tot / 10) : 0;
+    std::vector<std::tuple<float, int, int>> pl;
+    std::vector<int> ram, res;
+    for (int l = 0; l < c.n_layer; ++l) {
+        ram.clear(), res.clear();
+        for (int e = 0; e < E; ++e) (g_hot.where[(size_t) l * E + e] < 0 ? ram : res).push_back(l * E + e);
+        if (ram.empty() || res.empty()) continue;
+        const auto& S = g_hot.score;
+        std::sort(ram.begin(), ram.end(), [&](int a, int b) { return S[a] != S[b] ? S[a] > S[b] : a < b; });
+        std::sort(res.begin(), res.end(), [&](int a, int b) { return S[a] != S[b] ? S[a] < S[b] : a < b; });
+        for (size_t i = 0; i < std::min(ram.size(), res.size()); ++i) {
+            const float sh = S[(size_t) ram[i]], sc = S[(size_t) res[i]];
+            if (!(sh > g_hot.ratio * sc + g_hot.margin)) break;
+            pl.emplace_back(sh - sc, ram[i], res[i]);
+        }
+    }
+    std::stable_sort(pl.begin(), pl.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+    if (pl.size() > g_hot.max_swaps) pl.resize(g_hot.max_swaps);
+    g_hot.plan.clear();
+    for (const auto& t : pl) g_hot.plan.emplace_back(std::get<1>(t), std::get<2>(t));
+    g_hot.next = 0;
+    ++g_hot.rounds;
+}
+// the tables after swaps: GPU 0's (off_tables), who holds what (g_hold_d, g_fhold_d), and every peer's rows of the
+// layers a swap touched (any GPU's: a peer's token table marks the experts in RAM it fetches - in parts, all of them)
+void hot_tables(Model& M, const std::vector<char>& touched) {
+    const Config& c = M.c;
+    const int E = c.E, nE = c.n_layer * E;
+    ExpertCache& EC = g_dev[0].EC;
+    ++EC.tick;
+    g_offs.tick = ~0ull;
+    off_tables(M);
+    CU(cudaSetDevice(0));
+    if (g_hold_d) CU(cudaMemcpy(g_hold_d, g_held.data(), (size_t) nE, cudaMemcpyHostToDevice));
+    if (g_fhold_d) {
+        std::vector<uint8_t> h(g_held);
+        for (int i = 0; i < nE; ++i)
+            if (!h[(size_t) i] && !g_fby.empty()) h[(size_t) i] = g_fby[(size_t) i];
+        CU(cudaMemcpy(g_fhold_d, h.data(), (size_t) nE, cudaMemcpyHostToDevice));
+    }
+    std::vector<const uint8_t*> row((size_t) E);
+    for (int p = 0; p < g_n_peer; ++p) {
+        TwoGpu& T = g_peer[p];
+        CU(cudaSetDevice(T.dev));
+        for (int l = 0; l < c.n_layer; ++l) {
+            if (!touched[(size_t) l]) continue;
+            const uint8_t* const* src = g_hot.ptab[(size_t) p].data() + (size_t) l * E;
+            CU(cudaMemcpy(T.tab[(size_t) l], src, (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
+            if ((size_t) l < T.ftab.size() && T.ftab[(size_t) l]) {
+                for (int e = 0; e < E; ++e) {
+                    const uint8_t f = g_fby.empty() ? 0 : g_fby[(size_t) l * E + e];
+                    row[(size_t) e] = src[e] ? src[e] : f == p + 1 || f == kPartBy ? kFetchHere : nullptr;
+                }
+                CU(cudaMemcpy(T.ftab[(size_t) l], row.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
+            }
+        }
+    }
+    CU(cudaSetDevice(0));
+}
+// a GPU 0 tier expert's copy in RAM (Linux, the load's pin_later blocks): its rows' pages on the lane's NUMA nodes,
+// its bytes from the slot, its pages pinned - those it shares with a neighbour that has a copy are pinned already
+bool hot_pin_copy(Model& M, int key, const uint8_t* slot) {
+#ifdef _WIN32
+    (void) M, (void) key, (void) slot;
+    return false;
+#else
+    const Config& c = M.c;
+    Layer& Ly = M.L[(size_t) key / c.E];
+    const int e = key % c.E;
+    const size_t sb = Ly.slot_bytes;
+    uint8_t* hp = (uint8_t*) Ly.host[0] + (size_t) e * sb;
+    const uintptr_t pg = hot_page(), s0 = (uintptr_t) hp, s1 = s0 + sb;
+    uintptr_t a = s0 & ~(pg - 1), b = (s1 + pg - 1) & ~(pg - 1);
+    if ((s0 & (pg - 1)) && e > 0 && !Ly.nopin[(size_t) e - 1]) a += pg;
+    if ((s1 & (pg - 1)) && e + 1 < c.E && !Ly.nopin[(size_t) e + 1]) b -= pg;
+    if (g_hot.numa > 1) {
+        std::vector<ik2::lane::Span> sp;
+        const int R[3] = {c.F, c.F, c.C};
+        size_t ro = 0;
+        for (int r = 0; r < 3; ro += Ly.eb[r], ++r) {
+            if (Ly.eb[r] == 0 || Ly.eb[r] % (size_t) R[r]) continue;
+            const size_t rb = Ly.eb[r] / (size_t) R[r];
+            for (int q = 0; q < g_hot.numa; ++q) {
+                const int r0 = ik2::lane::part_row(q, R[r], g_hot.numa), r1 = ik2::lane::part_row(q + 1, R[r], g_hot.numa);
+                sp.push_back({hp + ro + (size_t) r0 * rb, (size_t) (r1 - r0) * rb, q});
+            }
+        }
+        ik2::lane::place(sp);
+    }
+    CU(cudaSetDevice(0));
+    CU(cudaMemcpy(g_hot.bounce, slot, sb, cudaMemcpyDeviceToHost));
+    std::memcpy(hp, g_hot.bounce, sb);
+    if (b > a) {
+        if (cudaHostRegister((void*) a, b - a, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        void* dp = nullptr;
+        if (cudaHostGetDevicePointer(&dp, (void*) a, 0) != cudaSuccess || dp != (void*) a) {
+            cudaGetLastError();
+            cudaHostUnregister((void*) a);
+            return false;
+        }
+    }
+    Ly.nopin[(size_t) e] = 0;
+    if (Ly.hotpin.empty()) Ly.hotpin.assign((size_t) c.E, 0);
+    Ly.hotpin[(size_t) e] = 1;
+    g_hot.ram_left -= (long long) (b > a ? b - a : 0);
+    ++g_hot.n_host;
+    return true;
+#endif
+}
+// up to n of the plan's swaps: the GPUs idle, each pair's hot expert into its cold one's slot or block (GPU 0's cold
+// one copied to RAM first where it has no copy there), every GPU's copies at once, then the tables
+size_t hot_do(Model& M, size_t n) {
+    const Config& c = M.c;
+    const int E = c.E;
+    ExpertCache& EC = g_dev[0].EC;
+    const double t0 = now();
+    for (int d = 0; d <= g_n_peer; ++d) {
+        CU(cudaSetDevice(d ? g_peer[d - 1].dev : 0));
+        CU(cudaDeviceSynchronize());
+    }
+    std::vector<char> touched((size_t) c.n_layer, 0);
+    std::vector<std::pair<int, int>> done;
+    const uint64_t b0 = EC.bytes_up;
+    size_t k = 0;
+    for (; g_hot.next < g_hot.plan.size() && k < n; ++g_hot.next, ++k) {
+        const int h = g_hot.plan[g_hot.next].first, cd = g_hot.plan[g_hot.next].second;
+        if (g_hot.where[(size_t) h] >= 0 || g_hot.where[(size_t) cd] < 0) continue;   // (moved since it was planned)
+        const int l = h / E, w = g_hot.where[(size_t) cd];
+        Layer& Ly = M.L[(size_t) l];
+        if (!hot_has_host(M, h)) continue;   // (a host expert without its bytes: never on the load's layout)
+        uint8_t* dst = nullptr;
+        if (w == 0) {
+            auto& P = EC.pools[(size_t) EC.layer_pool[(size_t) l]];
+            const int s = EC.loc[(size_t) cd];
+            dst = P.data + (size_t) s * P.slot_bytes;
+            if (!hot_has_host(M, cd)) {
+                if (g_hot.ram_left < (long long) Ly.slot_bytes || !g_hot.bounce || !hot_pin_copy(M, cd, dst)) {
+                    ++g_hot.waits_ram;
+                    continue;
+                }
+            }
+            CU(cudaSetDevice(0));
+            EC.copy_in(Ly, h % E, dst, g_s);
+            EC.loc[(size_t) h] = s, EC.loc[(size_t) cd] = -1, P.owner[(size_t) s] = h;
+        } else {
+            TwoGpu& T = g_peer[w - 1];
+            auto& pt = g_hot.ptab[(size_t) w - 1];
+            dst = (uint8_t*) pt[(size_t) cd];
+            CU(cudaSetDevice(T.dev));
+            EC.copy_in(Ly, h % E, dst, T.s);
+            pt[(size_t) h] = dst, pt[(size_t) cd] = nullptr;
+            T.own[(size_t) h] = 1, T.own[(size_t) cd] = 0;
+            g_held[(size_t) h] = (uint8_t) w, g_held[(size_t) cd] = 0;
+        }
+        if (!g_fby.empty()) g_fby[(size_t) cd] = g_fby[(size_t) h], g_fby[(size_t) h] = 0;
+        g_hot.where[(size_t) h] = (int8_t) w, g_hot.where[(size_t) cd] = -1;
+        touched[(size_t) l] = 1;
+        done.emplace_back(h, cd);
+    }
+    EC.bytes_up = b0;
+    if (done.empty()) return k;
+    for (int d = 0; d <= g_n_peer; ++d) {
+        CU(cudaSetDevice(d ? g_peer[d - 1].dev : 0));
+        CU(cudaDeviceSynchronize());
+    }
+    hot_tables(M, touched);
+    g_hot.swaps += (long long) done.size();
+    g_hot.t_swap += now() - t0;
+    if (g_hot.log > 1)
+        for (const auto& pr : done)
+            std::fprintf(stderr, "hot: layer %d expert %d (%.1f) in, %d (%.1f) out\n", pr.first / E, pr.first % E,
+                         g_hot.score[(size_t) pr.first], pr.second % E, g_hot.score[(size_t) pr.second]);
+    return k;
+}
+void hot_say(FILE* o, const char* what) {
+    std::fprintf(o, "hot: %s - round %lld: %.1f%% of %llu picks held in VRAM (%.1f%% since the start); %zu swaps planned, "
+                    "%lld made in all (%.2f s), %lld RAM copies of GPU 0's experts made, %lld waited for RAM\n", what,
+                 g_hot.rounds, g_hot.picks ? 100.0 * g_hot.held / g_hot.picks : 0.0, g_hot.picks,
+                 g_hot.picks_all ? 100.0 * g_hot.held_all / g_hot.picks_all : 0.0, g_hot.plan.size(), g_hot.swaps,
+                 g_hot.t_swap, g_hot.n_host, g_hot.waits_ram);
+    std::fflush(o);
+}
+// at the load's end (the offload path, every choice made): where each expert sits, the scores (the saved file's, else
+// the profile's counts), then the file's placement by swaps (the warm start)
+void hot_init(Model& M, const std::string& model, const std::vector<double>& prof) {
+    const char* he = getenv("IK2_HOT");
+    if ((he && *he && !std::atoi(he)) || !g_off || g_offs.tab || !g_offs.heat || g_tp || g_ep) return;
+    const Config& c = M.c;
+    const int E = c.E, nE = c.n_layer * E;
+    ExpertCache& EC = g_dev[0].EC;
+    g_hot.where.assign((size_t) nE, -1);
+    for (int i = 0; i < nE; ++i) {
+        const int l = i / E, s = EC.loc[(size_t) i];
+        if (s >= 0 && s < EC.pools[(size_t) EC.layer_pool[(size_t) l]].n_active) g_hot.where[(size_t) i] = 0;
+        else if (g_two.on && g_held[(size_t) i]) g_hot.where[(size_t) i] = (int8_t) g_held[(size_t) i];
+    }
+    bool any = false;   // (a layer with experts both in VRAM and in RAM)
+    for (int l = 0; l < c.n_layer && !any; ++l) {
+        int nv = 0;
+        for (int e = 0; e < E; ++e) nv += g_hot.where[(size_t) l * E + e] >= 0;
+        any = nv > 0 && nv < E;
+    }
+    if (!any) {
+        std::printf("hot: nothing to move (no layer holds some of its experts in VRAM and the rest in RAM)\n");
+        return;
+    }
+    g_hot.ptab.assign((size_t) g_n_peer, std::vector<const uint8_t*>((size_t) nE, nullptr));
+    for (int p = 0; p < g_n_peer; ++p) {
+        CU(cudaSetDevice(g_peer[p].dev));
+        for (int l = 0; l < c.n_layer; ++l)
+            CU(cudaMemcpy(g_hot.ptab[(size_t) p].data() + (size_t) l * E, g_peer[p].tab[(size_t) l], (size_t) E * sizeof(void*),
+                          cudaMemcpyDeviceToHost));
+    }
+    CU(cudaSetDevice(0));
+    if (const char* v = getenv("IK2_HOT_HORIZON"); v && std::atof(v) > 0) g_hot.horizon = std::atof(v);
+    if (const char* v = getenv("IK2_HOT_SWAPS"); v && *v) g_hot.max_swaps = (size_t) std::max(0LL, std::atoll(v));
+    if (const char* v = getenv("IK2_HOT_MIN_MS"); v && *v) g_hot.min_ms = std::atof(v);
+    g_hot.log = getenv("IK2_HOT_LOG") ? std::atoi(getenv("IK2_HOT_LOG")) : 0;
+    if (const char* f = getenv("IK2_HOT_FILE"); f && *f) g_hot.file = f;
+    else {   // (beside the profile the setup gives - Maya's data folder: this PC's - else beside the model)
+        const char* wf = getenv("IK2_WARM");
+        const std::string base = wf && *wf && std::strcmp(wf, "1") ? std::string(wf) : model;
+        const size_t sl = base.find_last_of("/\\"), ms = model.find_last_of("/\\");
+        std::string stem = model.substr(ms == std::string::npos ? 0 : ms + 1);
+        if (const size_t dash = stem.find("-0000"); dash != std::string::npos) stem.resize(dash);
+        if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".gguf") == 0) stem.resize(stem.size() - 5);
+        for (char& ch : stem) ch = std::isalnum((unsigned char) ch) || ch == '-' || ch == '_' || ch == '.' ? ch : '_';
+        g_hot.file = (sl == std::string::npos ? std::string(".") : base.substr(0, sl)) + "/ik2-expert-hot-" + stem + ".bin";
+    }
+    bool have = false;
+    if (g_hot.file != "none") have = hot_read(M);
+    else g_hot.file.clear();
+    if (!have) {   // (the profile's counts as horizon / 4 tokens of each layer's picks; none: no history)
+        g_hot.score.assign((size_t) nE, 0.0f);
+        std::vector<int> visits((size_t) c.n_layer, 0);
+        for (const auto& Vi : M.V) ++visits[(size_t) Vi.l];
+        for (int l = 0; !prof.empty() && l < c.n_layer; ++l) {
+            double tot = 0;
+            for (int e = 0; e < E; ++e) tot += prof[(size_t) l * E + e];
+            const double want = g_hot.horizon / 4.0 * c.K * visits[(size_t) l];
+            for (int e = 0; tot > 0 && e < E; ++e)
+                g_hot.score[(size_t) l * E + e] = (float) (prof[(size_t) l * E + e] / tot * want);
+        }
+    }
+    g_hot.prev.assign((size_t) nE, 0);
+    CU(cudaMemcpy(g_hot.prev.data(), g_offs.heat, (size_t) nE * 4, cudaMemcpyDeviceToHost));
+    size_t sbm = 0;
+    for (const auto& Ly : M.L) sbm = std::max(sbm, Ly.slot_bytes);
+    bool nopin = false;
+    for (const auto& Ly : M.L) nopin = nopin || !Ly.nopin.empty();
+    if (nopin && cudaHostAlloc((void**) &g_hot.bounce, sbm, cudaHostAllocPortable) != cudaSuccess)
+        cudaGetLastError(), g_hot.bounce = nullptr;
+    g_hot.bounce_bytes = g_hot.bounce ? sbm : 0;
+    g_hot.numa = ik2::lane::numa_parts() > 1 && lane_numa_wanted(M) ? ik2::lane::numa_parts() : 1;
+    g_hot.on = true;
+    if (have) {   // the warm start: the saved scores' placement
+        hot_round(M, false);
+        const size_t n = g_hot.plan.size();
+        const double t0 = now();
+        while (g_hot.next < g_hot.plan.size()) hot_do(M, 64);
+        std::printf("hot: the experts in VRAM follow the answers (IK2_HOT=0: fixed) - warm start from %s: %lld of %zu "
+                    "planned swaps in %.1f s (%lld RAM copies of GPU 0's experts)\n", g_hot.file.c_str(), g_hot.swaps,
+                    n, now() - t0, g_hot.n_host);
+    } else
+        std::printf("hot: the experts in VRAM follow the answers (IK2_HOT=0: fixed) - learning from this start's "
+                    "answers, kept in %s\n", g_hot.file.empty() ? "no file" : g_hot.file.c_str());
+    g_hot.plan.clear(), g_hot.next = 0;
+    std::fflush(stdout);
+}
+// between requests (the serve loop's wait): this request's picks into the scores and the plan, then swaps a few at a
+// time until a line comes (after IK2_HOT_MIN_MS at least: by default a hundredth of the last request's time, at most
+// 100 ms); the scores saved once a round is planned
+template <class Stop>
+void hot_idle(Model& M, Stop&& stop) {
+    if (!g_hot.on) return;
+    if (g_hot.fresh) {
+        g_hot.fresh = false;
+        const long long r0 = g_hot.rounds;
+        hot_round(M, true);
+        if (g_hot.rounds != r0) {
+            hot_save(M);
+            if (g_hot.log) hot_say(stderr, "between requests");
+        }
+    }
+    const double min_ms = g_hot.min_ms >= 0 ? g_hot.min_ms : std::min(100.0, 10.0 * g_hot.last_req_s);
+    const double t0 = now();
+    while (g_hot.next < g_hot.plan.size()) {
+        hot_do(M, 8);
+        if ((now() - t0) * 1e3 >= min_ms && stop()) break;
+    }
+}
+
 int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path, drafting;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
@@ -10040,6 +10462,7 @@ int main(int argc, char** argv) {
                     "memory through %zu staging pools (%.2f GiB); tokens take the resident path's launches%s\n",
                     n_tier, c.n_layer * c.E, EC.total_bytes() / 1073741824.0, g_offs.stage.size(), st_b / 1073741824.0,
                     g_graph ? ", a CUDA graph each" : "");
+        hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
@@ -10573,10 +10996,22 @@ int main(int argc, char** argv) {
         }).detach();
         auto next_line = [&](std::string& l) {
             std::unique_lock<std::mutex> lk(in_m);
+            if (g_hot.on && g_par == 1) {   // (IK2_HOT: the last line's picks counted, swaps until the next one comes)
+                if (g_hot.t_line > 0) g_hot.last_req_s = now() - g_hot.t_line, g_hot.fresh = true;
+                if (!in_eof) {   // (a line waiting already: the minimum's swaps, then that line)
+                    lk.unlock();
+                    hot_idle(M, [&] {
+                        std::lock_guard<std::mutex> g(in_m);
+                        return !in_q.empty() || in_eof;
+                    });
+                    lk.lock();
+                }
+            }
             in_cv.wait(lk, [&] { return !in_q.empty() || in_eof; });
             if (in_q.empty()) return false;
             l = std::move(in_q.front());
             in_q.pop_front();
+            g_hot.t_line = now();
             return true;
         };
         // STAT's expert tiers and K / V figures (the Monitor's "Where the experts live", Throughput and Context): the
@@ -11894,6 +12329,11 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     if (g_trace) std::fclose(g_trace);
     pop_dump();
+    if (g_hot.on) {   // (IK2_HOT: the last answers' picks into the saved scores)
+        hot_round(M, true);
+        hot_save(M);
+        hot_say(stderr, "at the end");
+    }
     g_cpu.reset();
     g_offs.lane.reset();
     return 0;
