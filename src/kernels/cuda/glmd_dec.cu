@@ -305,10 +305,9 @@ const DevCfg& dev_cfg() {
                      cudaSuccess &&
                  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, mla_dec_kernel<1, 1>, kThreads, sm) == cudaSuccess;
         }
-        if (ok && per > 0) {
+        if (ok && per > 0 && c.hpw == 0) {
             c.hpw = hpw;
             c.per_sm = per;
-            break;
         }
         cudaGetLastError();
     }
@@ -319,16 +318,20 @@ const DevCfg& dev_cfg() {
 
 }  // namespace
 
+static int eff_hpw(int n_head, int cfg_hpw) {
+    return (cfg_hpw == 2 && (n_head % (kWarps * 2)) == 0) ? 2 : 1;
+}
+
 bool mla_dec_ok(int n_head, int kv_lora, int qk_rope) {
     if (kv_lora != kLora || qk_rope != kRope || n_head <= 0) return false;
     const DevCfg& c = dev_cfg();
-    return c.on && n_head % (kWarps * c.hpw) == 0;
+    return c.on && n_head % (kWarps * eff_hpw(n_head, c.hpw)) == 0;
 }
 
 int mla_dec_splits(int n_head) {
     const DevCfg& c = dev_cfg();
     if (c.hpw <= 0) return 0;
-    const int groups = std::max(1, n_head / (kWarps * c.hpw));
+    const int groups = std::max(1, n_head / (kWarps * eff_hpw(n_head, c.hpw)));
     return std::max(1, std::min(kMaxSplits, c.per_sm * std::max(1, c.sms) / groups));
 }
 
@@ -343,12 +346,13 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
         return false;
     cudaStream_t s = (cudaStream_t) stream;
     const DevCfg& c = dev_cfg();
+    const int hpw = eff_hpw(n_head, c.hpw);
     const int s_max = mla_dec_splits(n_head);
     if (n_sel > 0) {
-        const dim3 grid(s_max, n_head / (kWarps * c.hpw));
-        const size_t sm = smem_bytes(c.hpw);
+        const dim3 grid(s_max, n_head / (kWarps * hpw));
+        const size_t sm = smem_bytes(hpw);
         const unsigned short* kp = k_pe;
-        if (c.hpw == 2) {
+        if (hpw == 2) {
             if (lat_q8)
                 mla_dec_kernel<1, 2><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
                                                                 n_sel_dev, n_head, scale, s_max, part);
