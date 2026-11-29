@@ -421,7 +421,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
 /// (DS4_ROUTE_FUSE) a decoded token's (T 1) route_publish and route_ahead in one launch of two blocks, each its old
 /// kernel's code (disjoint request fields), then publish_kernel as route_publish launches it (na0 / na1, T 1, seq).
-/// (=2) T up to kWin: the two blocks a row (both logits rows 1024 apart), the publish with T.
+/// (=2) T up to kWin: the two blocks a row (both logits rows 1024 apart), the publish with T - the last of the
+/// launch's blocks to leave, over publish_cnt (route_pair fills it; no counter: publish_kernel its own launch).
 /// The caller passes bias_vl only when vl != 0, as route_publish does.  false, nothing launched: no request, n or a_n
 /// not 1 .. 1024, k not 1 .. kPicks, m < 1 or off + m past kAhead, dim not 1 .. kMaxDim, T not 1 .. kWin; false,
 /// nothing published: the routing's launch did not go in; false: the publish's launch did not go in.
@@ -447,7 +448,7 @@ struct RoutePair {
     int rs_k = 0;
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
-    unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
+    unsigned* pub_cnt = nullptr;   // (route_pair's: the device's arrival count, 0 between launches - the last block publishes)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
