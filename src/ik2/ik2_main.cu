@@ -5967,12 +5967,12 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             q_ld = r_ld = gate_ld = Nu;
             if (g_blk_fuse) {   // (k's and v's convs: one launch)
                 k::conv_block2(W.qkv + HD, Ly.h_k, Ly.sc_k, nullptr, W.kconv, Ly.rec_old[0], Ly.rec_x[0],
-                               W.qkv + HD + KD, Ly.h_v, Ly.sc_v, nullptr, W.vconv, Ly.rec_old[1], Ly.rec_x[1], N, 0, 0, T,
+                               W.qkv + HD + KD, Ly.h_v, Ly.sc_v, nullptr, W.vconv, Ly.rec_old[1], Ly.rec_x[1], Nu, 0, 0, T,
                                KD, KD, g_s);
             } else {
-                k::conv_block(W.qkv + HD, N, Ly.h_k, Ly.sc_k, nullptr, 0, 0, T, KD, nullptr, 0, W.kconv, KD,
+                k::conv_block(W.qkv + HD, Nu, Ly.h_k, Ly.sc_k, nullptr, 0, 0, T, KD, nullptr, 0, W.kconv, KD,
                               Ly.rec_old[0], Ly.rec_x[0], g_s);
-                k::conv_block(W.qkv + HD + KD, N, Ly.h_v, Ly.sc_v, nullptr, 0, 0, T, KD, nullptr, 0, W.vconv, KD,
+                k::conv_block(W.qkv + HD + KD, Nu, Ly.h_v, Ly.sc_v, nullptr, 0, 0, T, KD, nullptr, 0, W.vconv, KD,
                               Ly.rec_old[1], Ly.rec_x[1], g_s);
             }
         } else {
