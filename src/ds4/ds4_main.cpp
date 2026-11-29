@@ -2690,10 +2690,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
                     }
                 } else if (nd > 1) {
+                    // the groups launched together where the head is one GPU (each one's launch overlapping the
+                    // one before it on the GPU, their read backs draft_multi_take's one wait); a split head's
+                    // rounds one wait a group, as before
+                    const bool defer = m.can_defer_drafts();
+                    int gs[8], gj[8], gn[8], ng = 0;   // (the deferred groups: slot, first conversation, count)
                     for (int j0 = 0; j0 < nd && !failed;) {
                         int n = std::min(nd - j0, cap);
                         while (n >= 2 && !m.can_draft_multi(&dsv[(size_t) j0], n)) --n;
-                        if (n >= 2) {
+                        if (n >= 2 && defer && ng < 8) {
+                            const int sl = m.draft_multi_defer(&dsv[(size_t) j0], &dys[(size_t) j0], n, err);
+                            if ((failed = sl < 0) == false) gs[ng] = sl, gj[ng] = j0, gn[ng] = n, ++ng;
+                            j0 += n;
+                        } else if (n >= 2) {
                             std::vector<std::vector<int>> dd;
                             std::vector<std::vector<float>> cc;
                             failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err);
@@ -2707,6 +2716,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             failed = !m.draft(dys[(size_t) j0], drafts[(size_t) dix[(size_t) j0]],
                                               confs[(size_t) dix[(size_t) j0]], err);
                             ++j0;
+                        }
+                    }
+                    for (int g = 0; g < ng; ++g) {   // (one wait covered them all; a failed round's groups taken
+                        std::vector<std::vector<int>> dd;   //  too, their stages free for the next round)
+                        std::vector<std::vector<float>> cc;
+                        const bool ok = m.draft_multi_take(gs[g], dd, cc, err);
+                        if (!ok) failed = true;
+                        for (int j = 0; ok && !failed && j < gn[g]; ++j) {
+                            drafts[(size_t) dix[(size_t) (gj[g] + j)]] = std::move(dd[(size_t) j]);
+                            confs[(size_t) dix[(size_t) (gj[g] + j)]] = std::move(cc[(size_t) j]);
                         }
                     }
                 } else

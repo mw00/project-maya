@@ -351,6 +351,17 @@ public:
     bool can_draft_multi(const int* seqs, int n) const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);
+    /// draft_multi with the read back deferred - the group's GPU work left in flight, its answers a stage of their
+    /// own (the serve loop's groups launched one after another, each one's launch overlapping the one before it on
+    /// the GPU).  can_defer_drafts(): one GPU's head only; a split head's rounds draft_multi, one wait a group.
+    /// The slot draft_multi_take reads; -1: the error, as draft_multi's.
+    bool can_defer_drafts() const;
+    int draft_multi_defer(const int* seqs, const int* ys, int n, std::string& err);
+    /// draft_multi_defer's group `slot`: its drafts and confidences, the wait it deferred - the first take waits
+    /// the head stream once, every group's copies together, the ones after it no wait at all.  The trim
+    /// draft_multi made at its own end.  false: a CUDA error or no such group.
+    bool draft_multi_take(int slot, std::vector<std::vector<int>>& drafts, std::vector<std::vector<float>>& conf,
+                          std::string& err);
     /// verify_multi's greedy sampling for every open window of the last step_multi_spec in one launch and one read
     /// back - every window greedy on the same penalties and logit_bias (set once for them all; a mixed round:
     /// verify_multi its own, as before).  One answer a window row, the runs' rows in the window's order; pass it to

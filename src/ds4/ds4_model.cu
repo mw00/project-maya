@@ -18215,6 +18215,20 @@ struct Model::Impl {
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
+    // (the serve loop's groups launched together) a deferred draft_multi's read-back staging: the pinned rows its
+    // own (the shared h_emb / h_idx / h_w the next group's uploads would overwrite while this one's copies are
+    // still in flight) and where its answers unpack from once the head stream's one wait has covered every group.
+    // One GPU only (a group's whole footprint the one head stream's, the groups behind one another on it); a split
+    // head falls back to draft_multi, one wait a group
+    struct DraftStage {
+        uint16_t* emb = nullptr;
+        int32_t* idx = nullptr;
+        float* w = nullptr;
+        int n = 0, T = 0;
+        bool live = false;
+    };
+    std::vector<DraftStage> dstage;
+    bool dstage_waited = false;   // take(): the head stream waited once for every group's copies
     bool can_draft_multi(const int* sv, int n) const {
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
@@ -18249,9 +18263,81 @@ struct Model::Impl {
         st.drafts_rounds += n;
         return ok;
     }
+    // draft_multi with the read back deferred: the group's GPU work and its copies left in flight, the answers into
+    // a stage of their own - the serve loop's groups launched one after another, the next one's launch overlapping
+    // the one before it on the GPU, draft_multi_take's one wait covering every group's copies together.  One GPU's
+    // head only (a group's whole footprint the one head stream's); -1: the error, as draft_multi's (the caller
+    // falls back to it, one wait a group)
+    bool can_defer_drafts() const { return devs.size() == 1 && !mk_split; }
+    int draft_multi_defer(const int* sv, const int* ys, int n, std::string& err) {
+        if (!can_defer_drafts()) {
+            err = "draft_multi_defer: one GPU's head only";
+            return -1;
+        }
+        if (!can_draft_multi(sv, n)) {
+            err = "draft_multi: these conversations do not draft in one pass";
+            return -1;
+        }
+        size_t k = 0;
+        while (k < dstage.size() && dstage[k].live) ++k;
+        if (k == dstage.size()) {   // (a stage a group: the rounds reuse the ones taken)
+            DraftStage s;
+            if (!halloc(s.emb, (size_t) kWin * g.dim, err) || !halloc(s.idx, (size_t) kWin * kPicks, err) ||
+                !halloc(s.w, (size_t) kWin * kPicks, err))
+                return -1;
+            dstage.push_back(s);
+            k = dstage.size() - 1;
+        }
+        DraftStage* sg = &dstage[k];
+        std::vector<std::vector<int>> no_o;
+        std::vector<std::vector<float>> no_c;
+        const double t0 = now_ms();
+        drafts_q = false;
+        seq_park();
+        const bool ok = draft_multi_(sv, ys, n, no_o, no_c, err, sg);
+        seq_unpark();
+        st.draft_ms += now_ms() - t0;
+        st.drafts_rounds += n;
+        return ok ? (int) k : -1;
+    }
+    // draft_multi_defer's group `slot`: its drafts and confidences, the wait it deferred (the first take waits the
+    // head stream once - every group's copies together, the ones after it no wait at all).  The trim draft_multi
+    // made at its own end.  false: a CUDA error or no such group
+    bool draft_multi_take(int slot, std::vector<std::vector<int>>& out, std::vector<std::vector<float>>& conf,
+                          std::string& err) {
+        out.clear();
+        conf.clear();
+        if (slot < 0 || slot >= (int) dstage.size() || !dstage[(size_t) slot].live) {
+            err = "draft_multi_take: no deferred group " + std::to_string(slot);
+            return false;
+        }
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        if (!dstage_waited) {
+            CK(cudaStreamSynchronize(hd.st));
+            dstage_waited = true;
+        }
+        const DraftStage& s = dstage[(size_t) slot];
+        const int W = s.T + 1;
+        out.assign((size_t) s.n, {});
+        conf.assign((size_t) s.n, {});
+        for (int c = 0; c < s.n; ++c)
+            for (int i = 0; i < s.T && (max_drafts <= 0 || (int) out[(size_t) c].size() < max_drafts); ++i) {
+                out[(size_t) c].push_back(s.idx[(size_t) c * W + i + 1]);
+                conf[(size_t) c].push_back(s.w[(size_t) c * s.T + i]);
+            }
+        dstage[(size_t) slot].live = false;
+        bool any = false;
+        for (const DraftStage& t : dstage) any = any || t.live;
+        if (!any) dstage_waited = false;   // (the next round's groups wait their own wait)
+        return true;
+    }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, DraftStage* st = nullptr) {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
+        uint16_t* const h_eb = st != nullptr ? st->emb : h_emb;   // (the deferred group's rows its own: the next
+        int32_t* const h_ix = st != nullptr ? st->idx : h_idx;    //  group's uploads would overwrite the shared ones
+        float* const h_ww = st != nullptr ? st->w : h_w;          //  while this group's copies are in flight)
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
         int tk[kWin];
@@ -18264,8 +18350,8 @@ struct Model::Impl {
             }
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
-        for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
-        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
+        for (int r = 0; r < NR; ++r) std::memcpy(h_eb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
+        CK(cudaMemcpyAsync(d.emb_rows, h_eb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
@@ -18376,7 +18462,7 @@ struct Model::Impl {
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
-        for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
+        for (int c = 0; c < n; ++c) h_ix[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
             const int nm = (int) hg.size();
             const unsigned seq = ++mk_seq;
@@ -18404,7 +18490,7 @@ struct Model::Impl {
             }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ints, h_ix, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -18420,13 +18506,19 @@ struct Model::Impl {
         for (int c = 0; c < n; ++c)
             confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
                        hd.st);
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_ix, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_ww, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+        if (st != nullptr) {   // (the deferred group: draft_multi_take waits the head stream once for them all and
+            st->n = n;         //  unpacks; a group's launch overlaps the one before it on the GPU)
+            st->T = T;
+            st->live = true;
+            return true;
+        }
         CK(cudaStreamSynchronize(hd.st));
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < T; ++i) {
-                out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
-                conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
+                out[(size_t) c].push_back(h_ix[(size_t) c * W + i + 1]);
+                conf[(size_t) c].push_back(h_ww[(size_t) c * T + i]);
             }
         return true;
     }
@@ -25211,6 +25303,14 @@ bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err) {
     return p_->draft_multi(seqs, ys, n, d, c, err);
+}
+bool Model::can_defer_drafts() const { return p_->can_defer_drafts(); }
+int Model::draft_multi_defer(const int* seqs, const int* ys, int n, std::string& err) {
+    return p_->draft_multi_defer(seqs, ys, n, err);
+}
+bool Model::draft_multi_take(int slot, std::vector<std::vector<int>>& d, std::vector<std::vector<float>>& c,
+                             std::string& err) {
+    return p_->draft_multi_take(slot, d, c, err);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err, const std::vector<int>* pre) {
