@@ -3,12 +3,15 @@ every check (the code check against a right and a wrong answer).
 
     python3 -m unittest sycl.tests.real_queries_test
 """
+import http.server
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from typing import Any
 
 from sycl.tests import real_queries as rq
 
@@ -113,12 +116,78 @@ class Checks(unittest.TestCase):
             self.assertEqual((rq.context_tokens(with_context), rq.context_tokens(without)), (32768, 0))
 
 
+class Compare(unittest.TestCase):
+    OTHERS = ("streamed-in-pieces", "cancelled-then-healthy", "empty-prompt", "malformed-body")
+
+    def transcript(self, failed: frozenset[str] | set[str] = frozenset()) -> list[dict[str, Any]]:
+        return [{"id": cid, "pass": cid not in failed} for cid in rq.VERIFIABLE + self.OTHERS]
+
+    def test_a_slip_the_reference_makes_too_is_listed_and_costs_the_port_nothing(self):
+        result = rq.compare(self.transcript({"train-arrival"}), self.transcript({"train-arrival"}))
+        self.assertEqual((result["pass"], result["lost"], result["reference_fails"], result["port_fails"]),
+                         (True, [], ["train-arrival"], ["train-arrival"]))
+
+    def test_an_answer_the_reference_gets_right_is_lost_when_the_port_does_not_get_it(self):
+        result = rq.compare(self.transcript(), self.transcript({"train-arrival"}))
+        self.assertEqual((result["pass"], result["lost"], result["reference_fails"]), (False, ["train-arrival"], []))
+
+    def test_the_port_s_other_checks_must_pass_and_its_transcript_must_hold_every_answer(self):
+        stream = rq.compare(self.transcript(), self.transcript({"streamed-in-pieces"}))
+        missing = rq.compare(self.transcript(), [c for c in self.transcript() if c["id"] != "needle-8k"])
+        self.assertEqual((stream["pass"], stream["other_fails"]), (False, ["streamed-in-pieces"]))
+        self.assertEqual((missing["pass"], missing["missing"]), (False, ["needle-8k"]))
+        self.assertEqual(rq.compare(self.transcript(), self.transcript()),
+                         {"pass": True, "lost": [], "reference_fails": [], "port_fails": [], "other_fails": [],
+                          "missing": []})
+
+
+class RawCall(unittest.TestCase):
+    def test_a_body_that_is_not_json_goes_as_given_and_the_status_comes_back(self):
+        self.assertRaises(ValueError, json.loads, rq.MALFORMED)
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error": {"message": "Expecting a delimiter"}}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            status, reply = rq.raw_call(server.server_port, "/v1/chat/completions", rq.MALFORMED)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual((status, reply, received),
+                         (400, '{"error": {"message": "Expecting a delimiter"}}', [rq.MALFORMED.encode()]))
+
+
 class CommandLine(unittest.TestCase):
     def test_the_documented_command_starts(self):
         """`python3 sycl/tests/real_queries.py --help` names the options: started as a script, the harness must find the
         two siblings it imports, which live in the worktree's sycl/tests and not on a script's own import path."""
         done = subprocess.run([sys.executable, rq.__file__, "--help"], capture_output=True, text=True)
         self.assertEqual((done.returncode, "--pack" in done.stdout), (0, True), done.stderr)
+
+
+    def test_two_transcripts_are_judged_against_each_other(self):
+        ids = rq.VERIFIABLE + Compare.OTHERS
+        right = [{"id": cid, "pass": True} for cid in ids]
+        with tempfile.TemporaryDirectory() as d:
+            reference, port = pathlib.Path(d) / "r.json", pathlib.Path(d) / "s.json"
+            reference.write_text(json.dumps({"checks": right, "verdict": {}}))
+            port.write_text(json.dumps({"checks": [{**c, "pass": False} if c["id"] == "needle-8k" else c
+                                                for c in right], "verdict": {}}))
+            script = [sys.executable, str(pathlib.Path(rq.__file__)), "--compare"]
+            lost = subprocess.run([*script, str(reference), str(port)], capture_output=True, text=True, timeout=60)
+            same = subprocess.run([*script, str(reference), str(reference)], capture_output=True, text=True, timeout=60)
+        self.assertEqual((lost.returncode, same.returncode), (1, 0))
 
 
 if __name__ == "__main__":

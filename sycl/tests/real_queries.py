@@ -5,14 +5,22 @@ The server is started from the config given (`serve/server.py --engine maya --co
 run-maya-<model>.sh starts it). Then, at /v1/chat/completions: three factual questions with verifiable answers, two
 multi-step arithmetic questions, a code request whose answer is compiled and run against a unit test, a JSON-only
 instruction, a needle in a document of at least 8K tokens, one streaming request, one streaming request cancelled
-after its first pieces followed by a look at /health and another request, and a malformed request (an empty prompt).
+after its first pieces followed by a look at /health and another request, and a malformed request (a body that is
+not JSON); an empty prompt is asked as well, which maya's server answers rather than rejects.
 
     python3 sycl/tests/real_queries.py --pack ~/models/glm-maya-xs/pack --engine sycl=<config>.json --out <dir> \
-        [--port 8097] [--needle-tokens 8192] [--context-tokens N]
+        [--port 8097] [--needle-tokens 8192] [--context-tokens N] [--only id,id]
 
-It passes when every verifiable answer is right, the code compiles and passes its test, the JSON parses, the needle is
-found, the streamed answer arrives in pieces, the malformed request gets a 4xx status, and after the cancel /health
-answers 200 and the next request is answered. The transcript and the verdict are in <dir>/real-queries.json, written
+Two transcripts, the reference's and the port's, are judged against each other with
+    python3 sycl/tests/real_queries.py --compare <reference>/real-queries.json <sycl>/real-queries.json
+
+A run passes when every verifiable answer is right, the code compiles and passes its test, the JSON parses, the needle
+is found, the streamed answer arrives in pieces, the malformed request gets a 4xx status, the empty prompt an answer or
+a 4xx with /health well after it, and after the cancel /health answers 200 and the next request is answered. At this
+quantization the model itself misses a verifiable answer now and then, on maya's own engine too, so two runs are
+judged against each other: the port passes that when it loses no verifiable answer the reference gets right and passes
+every check that is not a verifiable answer; what the reference itself gets wrong is listed. The transcript and the
+verdict are in <dir>/real-queries.json, written
 after every check; a request that fails or runs into its time limit is a failed check that keeps the error's text. The
 exit code is 0 when it passes, 1 when it does not, 2 when the server did not come up or the needle needs more tokens
 than the context has room for (the port runs a prompt token by token: 8K tokens take about half an hour). The needle
@@ -58,6 +66,7 @@ JSON_PROMPT = "Return only a JSON array of the first five prime numbers, and not
 NEEDLE_SECRET = "copper meadow 7392"
 STREAM_PROMPT = "In three short sentences, describe what a river does to the land it flows through."
 NEXT_PROMPT = "What is 7 multiplied by 8? Reply with the number only."
+MALFORMED = '{"messages": [{"role": "user", "content": "hi"'
 
 
 def chat_body(messages: list[dict[str, Any]], max_tokens: int, **more: Any) -> dict[str, Any]:
@@ -132,6 +141,17 @@ def ask_or_error(ask: Callable[[dict[str, Any], float], tuple[int, Any]], body: 
         return 0, f"{type(what).__name__}: {what}"
 
 
+def raw_call(port: int, path: str, text: str) -> tuple[int, str]:
+    """One request whose body goes as given, not made into JSON: for a body that is not JSON. The status, the reply."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
+    try:
+        conn.request("POST", path, body=text.encode("utf-8"), headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        return response.status, response.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+
+
 def save(path: pathlib.Path, checks: list[dict[str, Any]]) -> None:
     """The transcript and the verdict as they stand: written after every check, so an ended run keeps its checks."""
     path.write_text(json.dumps({"checks": checks, "verdict": verdict(checks)}, indent=1, ensure_ascii=False),
@@ -150,18 +170,51 @@ def verdict(checks: list[dict[str, Any]]) -> dict[str, Any]:
             "passed": len(checks) - len(failed)}
 
 
+VERIFIABLE = ("capital-of-australia", "author-of-hamlet", "symbol-of-gold", "train-arrival", "eggs-left",
+              "code-compiled-and-tested", "json-only", "needle-8k")
+
+
+def compare(reference: list[dict[str, Any]], port: list[dict[str, Any]]) -> dict[str, Any]:
+    """The port's checks beside the reference's, as the pattern harness judges them: a verifiable answer that the
+    reference gets right and the port does not is lost; what the reference itself gets wrong is listed (the model misses
+    some at this quantization, on maya's own engine too); every check of the port that is not a verifiable answer must
+    pass, and its transcript must hold every verifiable one."""
+    right = {check["id"] for check in reference if check["pass"]}
+    held = {check["id"] for check in port}
+    return {"pass": not [c for c in port if c["id"] in VERIFIABLE and not c["pass"] and c["id"] in right]
+            and not [c for c in port if c["id"] not in VERIFIABLE and not c["pass"]]
+            and not [c for c in VERIFIABLE if c not in held],
+            "lost": [check["id"] for check in port if check["id"] in VERIFIABLE and not check["pass"] and check["id"] in right],
+            "reference_fails": [c for c in VERIFIABLE if c in {x["id"] for x in reference} and c not in right],
+            "port_fails": [check["id"] for check in port if not check["pass"]],
+            "other_fails": [check["id"] for check in port if check["id"] not in VERIFIABLE and not check["pass"]],
+            "missing": [c for c in VERIFIABLE if c not in held]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    ap.add_argument("--pack", type=pathlib.Path, required=True)
+    ap.add_argument("--pack", type=pathlib.Path)
     ap.add_argument("--engine", action="append", default=[], metavar="NAME=CONFIG")
-    ap.add_argument("--out", type=pathlib.Path, required=True)
+    ap.add_argument("--out", type=pathlib.Path)
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--load-seconds", type=int, default=1500)
     ap.add_argument("--needle-tokens", type=int, default=8192)
     ap.add_argument("--context-tokens", type=int, default=None,
                     help="the context the engine has room for (default: its --max-context in the config)")
     ap.add_argument("--only", default="", help="comma-separated check ids (default: all)")
+    ap.add_argument("--compare", nargs=2, type=pathlib.Path, metavar=("REFERENCE", "SYCL"),
+                    help="judge two transcripts against each other (the reference's, then the port's) and exit")
     a = ap.parse_args()
+    if a.compare:
+        reference, port = (json.loads(path.read_text(encoding="utf-8"))["checks"] for path in a.compare)
+        result = compare(reference, port)
+        print(f"glm queries compared: {'pass' if result['pass'] else 'FAIL'} - lost from the reference: "
+              f"{result['lost']}; the reference itself fails {result['reference_fails']}; the port's checks that are not "
+              f"verifiable answers and fail: {result['other_fails']}; verifiable checks the port's transcript lacks: "
+              f"{result['missing']}")
+        return 0 if result["pass"] else kp.FAILED_EXIT
+    if a.pack is None or a.out is None:
+        ap.error("--pack and --out are needed")
     tok, _ = ga.tokenizer_and_template(a.pack)
     encode = lambda text: tok.encode(text, parse_special=True)
     a.out.mkdir(parents=True, exist_ok=True)
@@ -286,9 +339,26 @@ def main() -> int:
                 record(result)
                 print(f"{name} cancelled-then-healthy: {'pass' if result['pass'] else 'FAIL'}", flush=True)
 
-            run("malformed-empty-prompt", chat_body(user(""), 20), short,
-                lambda status, reply: {"id": "malformed-empty-prompt", "pass": 400 <= status < 500,
-                                       "answer": str(reply)[:400]})
+            if not wanted or "empty-prompt" in wanted:
+                t0 = time.monotonic()
+                status, reply = ask_or_error(ask, chat_body(user(""), 20), short)
+                health, _ = kp.call(a.port, "GET", "/health", timeout=120)
+                result: dict[str, Any] = {"id": "empty-prompt", "status": status, "health_after": health,
+                          "pass": 200 <= status < 500 and health == 200,
+                          "answer": (answer_text(reply) if status == 200 else str(reply))[:300]}
+                result.update(seconds=round(time.monotonic() - t0, 1), usage=(reply or {}).get("usage")
+                              if isinstance(reply, dict) else None)
+                record(result)
+                print(f"{name} empty-prompt: {'pass' if result['pass'] else 'FAIL'} with HTTP {status}", flush=True)
+
+            if not wanted or "malformed-body" in wanted:
+                t0 = time.monotonic()
+                status, reply = raw_call(a.port, "/v1/chat/completions", MALFORMED)
+                result = {"id": "malformed-body", "status": status, "pass": 400 <= status < 500,
+                          "answer": reply[:400], "seconds": round(time.monotonic() - t0, 1), "usage": None}
+                record(result)
+                print(f"{name} malformed-body: {'pass' if result['pass'] else 'FAIL'} with HTTP {status}",
+                      flush=True)
             exe = pathlib.Path(json.loads(pathlib.Path(config).read_text())["exe"])
         if not kp.engine_gone(exe):
             print(f"glm queries: {name}: the engine {exe} did not end within 180 s", file=sys.stderr)
