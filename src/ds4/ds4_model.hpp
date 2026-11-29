@@ -366,6 +366,11 @@ public:
     /// a caller that cannot check them must not serve it).
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err,
                    std::vector<PicMark>* pics = nullptr);
+    /// Where the parts of a slot (`data`: what slot_save wrote) that never change are in its bytes, each piece its byte
+    /// ranges (offset, bytes): every full 4,096 tokens' rows of every source, every checkpoint - what the folder
+    /// stores once for every conversation that holds them (ds4_slot_pieces.hpp, maya/core/slot_pieces.hpp).  None:
+    /// the bytes are not a slot of this model.
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> slot_pieces(const uint8_t* data, size_t bytes) const;
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;

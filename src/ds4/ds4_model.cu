@@ -44,6 +44,7 @@
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
+#include "ds4_slot_pieces.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
@@ -10767,6 +10768,18 @@ struct Model::Impl {
         slot_held = false;
         ok = true;
         return true;
+    }
+
+    // the slot's pieces (slot_pieces(), ds4_slot_pieces.hpp): the sizes slot_save wrote it with
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> slot_pieces(const uint8_t* data, size_t bytes) const {
+        SlotShape s;
+        for (const Layer& l : L)
+            s.state += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
+        for (const Src& x : srcs) s.ratios.push_back(x.ratio);
+        s.row = ckv_rb();
+        s.key = ik_rb();
+        s.check = check_bytes() - 16;
+        return maya::ds4::slot_pieces(data, bytes, s);
     }
 
     std::string slot_identity() const {
@@ -24137,6 +24150,9 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
         return false;
     }
     return p_->slot_load(data, bytes, n_pos, err, pics);
+}
+std::vector<std::vector<std::pair<uint64_t, uint64_t>>> Model::slot_pieces(const uint8_t* data, size_t bytes) const {
+    return p_->slot_pieces(data, bytes);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
 void Model::save_profile() const { p_->save_profile(); }
