@@ -2061,7 +2061,15 @@ struct Model::Impl {
     bool mtp_room = false;
     bool mtp_counted() const { return mtp_room && g.n_mtp > 0; }
     double mtp_plan_bytes() const {
-        return mtp_counted() ? (double) layer_bytes(g.n_layer) * 0.56 + mtp_rows_bytes(Tc, g.n_embd) : 0;
+        if (!mtp_counted()) return 0;
+        // (its tensors already quantized in the file load as they are - mat() rounds BF16 ones only: their whole size,
+        //  hy4_plan.hpp's mtp_block_bytes, #1295)
+        double kept = 0;
+        const std::string pre = "blk." + std::to_string(g.n_layer) + ".";
+        for (const auto& [n, t] : pk.t)
+            if (n.compare(0, pre.size(), pre) == 0 && t.type != "BF16" && t.type != "F32" && t.type != "F16")
+                kept += (double) t.bytes + 256;
+        return mtp_block_bytes((double) layer_bytes(g.n_layer), kept) + mtp_rows_bytes(Tc, g.n_embd);
     }
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
