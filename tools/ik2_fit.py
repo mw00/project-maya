@@ -59,6 +59,12 @@ SIZES = {
     "small": {"name": "Inkling 2 Small", "base": 142.0, "experts": 133.8, "host": 3.5, "off_host": 3.5,
               "scratch": 2304, "min_vram": 11.0, "amd_min_vram": 11.0, "apu_min": 143.0, "min_total": 150.0,
               "card_gb": 12, "amd_gb": 12, "apu_gb": 150, "peer_room": 1.5, "split_ram": True},
+    # (Inkling-2-Small's IQ1_S-mix, 129.7 GB: its experts in fewer bits, 18.9 GiB less - the files' sizes; the dense
+    #  weights, embedding, cache, scratch and drafter as the IQ2_XXS-mix's)
+    "small-iq1s": {"name": "Inkling 2 Small", "base": 123.1, "experts": 114.9, "host": 3.5, "off_host": 3.5,
+                   "scratch": 2304, "min_vram": 11.0, "amd_min_vram": 11.0, "apu_min": 124.1, "min_total": 130.0,
+                   "card_gb": 12, "amd_gb": 12, "apu_gb": 130, "peer_room": 1.5,
+                   "split_ram": True},
 }
 # The split (two cards or more, Linux): "peer_room" - each card after the first keeps that beside its experts (Mini:
 # TWO_ROOM_GIB; Small: its prompts' scratch and its share of the misses' staging too); "split_ram" - the RAM holds only
@@ -247,7 +253,8 @@ DRAFT_MIN_ROWS = 65536                              # the fewest context rows th
 # (Inkling-2-Small's: its drafter 3.19 GiB + the FP16 copy of its Q6_K head 1.73 + its 4 rings and taps; its dense
 #  weights 5.43 GiB; its verify window's staging four slot sizes of 64 slots, ~7 MiB a slot)
 DRAFT_SIZES = {"mini": {"base": DRAFT_BASE_GIB, "dense": PLAN_DENSE_GIB, "stage": OFF_WIN_STAGE_GIB},
-               "small": {"base": 5.2, "dense": 5.43, "stage": 1.8}}
+               "small": {"base": 5.2, "dense": 5.43, "stage": 1.8},
+               "small-iq1s": {"base": 5.2, "dense": 5.43, "stage": 1.8}}
 
 
 def draft_gib(ctx: int, model: str = "mini") -> float:

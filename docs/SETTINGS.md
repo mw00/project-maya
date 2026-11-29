@@ -2916,8 +2916,9 @@ The log says what happened (`hy4 slots: saved / took back / wrote ...`, the serv
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on
 the engine Inkling-2-Mini runs on, `maya-ik2` (`src/ik2`; NVIDIA Volta on, Linux and Windows; AMD RDNA 3 / 3.5 / 4 on
 Linux), from its IQ2_XXS-mix GGUF ([peasantsmith/Inkling-2-Small-GGUF](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF)):
-`maya.py --setup --model inkling-2-small` downloads it (pinned by revision and sha256), checks the fit first
-(`tools/ik2_fit.py`, "small") and writes `maya-inkling-2-small.json`. The routed experts that do not fit in VRAM sit in
+`maya.py --setup --model inkling-2-small` downloads it (pinned by revision and sha256) - or its IQ1_S-mix GGUF
+(129.7 GB, the same repo; `--model inkling-2-small-iq1_s-mix` by name) where the IQ2_XXS-mix does not fit in the PC's
+VRAM and RAM together - checks the fit first (`tools/ik2_fit.py`, "small" / "small-iq1s") and writes `maya-inkling-2-small.json`. The routed experts that do not fit in VRAM sit in
 pinned host memory (one GPU or more, up to 8 on Linux; a Ryzen AI Max with 192 GB holds them all); one request at a time; pictures
 through its vision tower (on by default, read only while a picture is encoded). Other GGUFs of it (unsloth's UD-Q4_K_XL / UD-Q3_K_XL, ~323 / ~260 GiB of experts) run by hand: docs/INKLING2.md
 section 6 has the tokenizer folder and the run config, then `python serve/server.py --engine maya --config ik2.json`.

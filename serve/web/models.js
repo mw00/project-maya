@@ -570,7 +570,7 @@ function ik2Fields(m, d, ch) {
   const small = ((m.ik2_verdict || {})[d.kv] || {})[String(d.context)];
   // (Inkling-2-Small - m.ik2_size "small": one GPU or more (m.ik2_max_gpus), picked in turn - the first picked holds the dense weights;
   //  its hint and its drafter's name from the server.  Inkling-2-Mini's: one GPU, as before)
-  const two = m.ik2_size === "small";
+  const two = String(m.ik2_size || "").startsWith("small");
   const pick = (i) => {
     if (!two) return [i];
     if (d.gpus.includes(i)) return d.gpus.length > 1 ? d.gpus.filter((x) => x !== i) : d.gpus;

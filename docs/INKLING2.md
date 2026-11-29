@@ -745,7 +745,12 @@ figures and the defaults are Small's own:
   `Inkling-2-Small-MTP-BF16.gguf` (the model's MTP block, BF16, arch `inkling2-mtp`: maya-ik2 reads it verbatim) and its
   vision tower `mmproj-Inkling-2-Small-F16.gguf` (F16; read by maya-vision only while a request's pictures are
   encoded - vision on demand, as Mini's; pictures on by default, `--no-vision` leaves them out).
-- **Ids:** `--model inkling-2-small` (`inkling2-small`, `ik2-small`, `inkling-2-small-iq2_xxs-mix`); the setup's
+- **Its smaller file** (the table's `"small"` `"sizes"`): the IQ1_S-mix GGUF (three shards, 129.7 GB, the same repo,
+  pinned the same way; the same drafter and vision tower), fit figures `tools/ik2_fit.py` `"small-iq1s"`. The model by
+  its name takes the IQ2_XXS-mix where it fits in the PC's VRAM and RAM together, else the IQ1_S-mix; a setup again
+  keeps the file set up before, and a file whole in the folder is used (nothing downloaded again).
+- **Ids:** `--model inkling-2-small` (`inkling2-small`, `ik2-small`; one file by name: `inkling-2-small-iq2_xxs-mix`,
+  `inkling-2-small-iq1_s-mix` or `inkling-2-small-iq1s`); the setup's
   model list has its own row after Inkling-2-Mini's. Its folder `<models>/Inkling-2-Small` (or `--model-dir`), its
   config `maya-inkling-2-small.json` beside Inkling-2-Mini's.
 - **Fit** (`tools/ik2_fit.py`, `model="small"`): experts 133.8 GiB and dense weights 5.4 GiB (read from the GGUF's

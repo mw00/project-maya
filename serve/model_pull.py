@@ -42,6 +42,8 @@ IK2_MAYA = ("inkling-2-mini-maya-l", "ik2", Q.IK2_QUANT, "Maya")
 IK2_OTHER = (("inkling-2-mini-ud-q4_k_xl", "ik2", Q.IK2_UNSLOTH, "unsloth"),)
 # (Inkling-2-Small on the same engine: its GGUF, peasantsmith/Inkling-2-Small-GGUF - the setup id maya_quants.IK2_SMALL_IDS[0])
 IK2_SMALL = (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "peasantsmith")
+# (its smaller GGUF, IQ1_S-mix, 129.7 GB - the setup's where the IQ2_XXS-mix does not fit: its own row, its own id)
+IK2_SMALL_IQ1S = ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S, "peasantsmith")
 OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
 GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
@@ -154,10 +156,10 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     if _offered(fam, key, backend, ccs):
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
                     "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
-    ident, fam, key, by = IK2_SMALL                    # (Inkling-2-Small: the owner's GGUF, beside CYBER-FROST's kind)
-    if _offered(fam, key, backend, ccs):
-        out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
-                    "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
+    for ident, fam, key, by in (IK2_SMALL, IK2_SMALL_IQ1S):   # (Inkling-2-Small: the owner's GGUFs, beside CYBER-FROST's kind)
+        if _offered(fam, key, backend, ccs):
+            out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
+                        "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
     for ident, fam, key, by in OTHER:
         if not _offered(fam, key, backend, ccs):
             continue
@@ -231,7 +233,7 @@ def _other_sizes() -> dict:
         import maya                                    # (the setup's own tables; nothing runs on import)
     except Exception:  # noqa: BLE001 - a size is a nicety
         return {}
-    for ident, fam, key, _by in (*OTHER, IK2_MAYA, IK2_SMALL):
+    for ident, fam, key, _by in (*OTHER, IK2_MAYA, IK2_SMALL, IK2_SMALL_IQ1S):
         try:
             if fam == "deepseek" and key == "exl3":
                 gb = 414                               # (the setup's own figure for it)

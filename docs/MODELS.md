@@ -335,12 +335,14 @@ inkling-2-mini-maya-l` switches it to Maya-L, `--model inkling-2-mini-ud-q4_k_xl
 
 **[Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)** (thinkingmachines; 594 B, ~17 B active:
 48 layers, 8 of 384 experts a token; Apache 2.0) runs on the engine Inkling-2-Mini runs on, `maya-ik2`, from its
-IQ2_XXS-mix GGUF: `maya.py --setup --model inkling-2-small` (also `inkling2-small`, `ik2-small`), or the Models page's
-list. Its config is its own (`maya-inkling-2-small.json`), beside Inkling-2-Mini's.
+IQ2_XXS-mix GGUF, or its IQ1_S-mix GGUF where that does not fit: `maya.py --setup --model inkling-2-small` (also
+`inkling2-small`, `ik2-small`; the setup picks the file by the PC's VRAM and RAM, and keeps the one set up before),
+`--model inkling-2-small-iq2_xxs-mix` / `inkling-2-small-iq1_s-mix` for one by name, or the Models page's list. Its config is its own (`maya-inkling-2-small.json`), beside Inkling-2-Mini's.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
 | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (four shards; IQ2_XXS gate/up experts, IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS down experts by layer, Q8_0 / Q6_K dense weights) | 150 GB (+ its drafter, 3.4 GB, and its vision tower, 0.7 GB) | about 150 GB of VRAM and RAM together: NVIDIA V100 / RTX 20 and newer with 12 GB or more, one GPU or more (up to 8; Linux; one on Windows), the experts that do not fit in VRAM pinned in RAM; AMD RDNA 3 / 3.5 / 4 from 12 GB the same way (Linux); or a Ryzen AI Max (Gorgon Halo) with 192 GB, every expert in its memory ([MEMORY.md](MEMORY.md#inkling-2-small)) |
+| [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (three shards; its experts in fewer bits, the same dense weights) | 129.7 GB (+ the same drafter and vision tower) | about 130 GB of VRAM and RAM together, the same cards and layouts; the setup's pick where the IQ2_XXS-mix does not fit. Quality against the IQ2_XXS-mix (Maya's scorer): the same top token 92.6% against 93.1%, KL 0.062 against 0.053 |
 
 - **Where it runs:** the setup works out the fit before it downloads anything (`tools/ik2_fit.py`, the same planner the
   Models page reads) and stops in one line where it cannot run: under 12 GB of VRAM, RAM + VRAM under about 150 GB, a
