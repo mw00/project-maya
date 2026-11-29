@@ -55,6 +55,10 @@ class Checks(unittest.TestCase):
             self.assertFalse(rq.answer_is_alone("capital-of-australia", "Canberra", text)["pass"], text)
         self.assertTrue(rq.answer_is_alone("train-arrival", "13:05", "13:05")["pass"])
         self.assertFalse(rq.answer_is_alone("train-arrival", "13:05", "13:05 (1:05 pm)")["pass"])
+        self.assertTrue(rq.answer_is_alone("author-of-hamlet", "Shakespeare", "William Shakespeare")["pass"])
+        self.assertFalse(rq.answer_is_alone("author-of-hamlet", "Shakespeare", "Francis Bacon")["pass"])
+        self.assertFalse(rq.answer_is_alone("author-of-hamlet", "Shakespeare",
+                                           "The play Hamlet was written by William Shakespeare.")["pass"])
         self.assertEqual(len(rq.FACTS), 5)
 
     def test_the_code_check_compiles_and_runs_the_unit_test(self):

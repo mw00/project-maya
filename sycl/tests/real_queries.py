@@ -93,8 +93,14 @@ def answer_text(reply: dict[str, Any]) -> str:
 
 
 def answer_is_alone(name: str, want: str, text: str) -> dict[str, Any]:
+    """Right when the answer is the wanted text alone, or ends with it as a name of at most three words (a first name
+    before a surname: "William Shakespeare" for "Shakespeare"); a sentence is not the answer alone."""
     bare = re.sub(r"[*_`]", "", text).strip().rstrip(".!?。").strip()
-    return {"id": name, "pass": bare.casefold() == want.casefold(), "wanted": want, "answer": text[:400]}
+    words = bare.casefold().split()
+    wanted = want.casefold().split()
+    right = (bare.casefold() == want.casefold()
+             or len(words) <= 3 and words[len(words) - len(wanted):] == wanted)
+    return {"id": name, "pass": right, "wanted": want, "answer": text[:400]}
 
 
 def check_code(text: str, workdir: pathlib.Path) -> dict[str, Any]:
