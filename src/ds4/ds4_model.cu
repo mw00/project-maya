@@ -672,6 +672,9 @@ struct Dev {
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     int* cpu_any = nullptr;                           // the window's routing has a CPU-lane pick (route_publish's)
+    // (DS4_MULTI_ATTN) the window's rows' indexer keys, a conversation's own array a row (index_score_rows):
+    // the pinned rows the host fills, d_ikrow their upload
+    const void** h_ikrow = nullptr, ** d_ikrow = nullptr;
     // the expert profile's routes of the host-free layers this device leads ([nl + n_mtp][n_exp], route_publish's
     // count): such a layer's picks never reach the host, where the profile is counted (issue #501: the DSpark blocks,
     // every expert of theirs in VRAM, were never counted); added to the profile when it is saved
@@ -4676,7 +4679,8 @@ struct Model::Impl {
                       dalloc(d, d.ext, ((size_t) g.win + W) * g.hd, err) && dalloc(d, d.xe, P * D, err) &&
                       dalloc(d, d.xg, P * g.ff, err) && dalloc(d, d.xu, P * g.ff, err) && dalloc(d, d.xhh, P * g.ff, err) &&
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err) && dalloc(d, d.cpu_any, 1, err) &&
-                      dalloc(d, d.rcnt, (size_t) (g.nl + g.n_mtp) * g.n_exp, err);
+                      dalloc(d, d.rcnt, (size_t) (g.nl + g.n_mtp) * g.n_exp, err) &&
+                      dalloc(d, d.d_ikrow, W, err) && halloc(d.h_ikrow, W, err);
             if (!ok) return false;
             CK(cudaMemset(d.cpu_any, 0, sizeof(int)));
             d.attn_scr.max_t = kAttnScratchT;
@@ -22822,7 +22826,7 @@ struct Model::Impl {
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
-                  cudaEvent_t qev = nullptr) {
+                  cudaEvent_t qev = nullptr, bool skip_indexer = false) {
         cudaStream_t s = s_ != nullptr ? s_ : d.st;   // (MAYA_DS4_ATTN_OL: the chain on st2 beside the q side)
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -22920,7 +22924,7 @@ struct Model::Impl {
                                               (size_t) ng * ik_rb(), l.dev, err))
                         return false;
                 }
-                if (clen_max > 0) {
+                if (clen_max > 0 && !skip_indexer) {   // (skip: the multi window's runs one chain, attn_indexer_multi)
                     // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
                     if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
                     if (!mv_s(s, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
@@ -23164,6 +23168,80 @@ struct Model::Impl {
     // a run at a time (attn_sel, the k-th run's snapshot k); then the sparse attention - the runs attn_core gives the
     // few-queries kernels in a launch for all of them (sparse_attn_rows, d.mscr), any other run alone - and the
     // output's finish.  Only which launch computes a row differs: each row's values and kernels are attn_core's
+    // the indexer's chain of a multi window's runs at once (attn_sel's per-run chain, six launches a run): the
+    // runs' rows one window, their bases contiguous - q's low-rank GEMV, its finish (a rope position a row), the
+    // indexer's projection, the scores and their top-k one call each - a run's own keys a row each
+    // (index_score_rows' pointer rows, the host's up).  The runs' chains agree on the candidates (every run's rows
+    // the same side of the cap): the caller checked, as it did the tensor cores' kernel being off; the runs'
+    // compress / kv parts stay their own calls, before this one.  Each row's picks the per-run calls', bit for bit
+    bool attn_indexer_multi(Layer& l, int mi, Dev& d, const Layer& L0, const MaPlan& mp, const WinPlan& wp,
+                            std::string& err) {
+        cudaStream_t s = d.st;
+        const int D = g.dim, T = mp.T, HD = g.hd;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const long long ss = (long long) o.max_context + 64;
+        Rows lim;
+        int clen_max = 0;
+        for (int t = 0; t < T; ++t) {
+            lim.n[t] = (int) ((mp.pos[t] + 1) / l.ratio);
+            lim.k[t] = std::min(g.ix_topk, lim.n[t]);
+            clen_max = std::max(clen_max, lim.n[t]);
+        }
+        if (clen_max <= 0) return true;
+        // (the candidates' chain or the plain one, as the caller checked the window's every run agreed)
+        bool restrict_ = false;
+        for (int t = 0; t < T; ++t) restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+        // q's low-rank rows through the indexer (one job the window's rows; the runs' rows a slice each of the
+        // same buffers), their finish with each row's own position
+        if (!mv_s(s, {job(l.i_wq_b, d.qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
+        Finish fi;
+        fi.rd = g.rd;
+        fi.vpp = g.ix_heads;
+        fi.freqs = freqs;
+        fi.quant = 3;
+        FinishRows fr;
+        for (int t = 0; t < T; ++t) fr.pos[t] = (int) mp.pos[t];
+        if (!finish_rows(d.iq, T * g.ix_heads, g.ix_hd, g.ix_hd, fi, fr, s)) {
+            err = "DS4_MULTI_ATTN: the indexer's q finish refused";
+            return false;
+        }
+        // (iw rows are 64 apart)
+        gemv_f16_rows(l.i_wproj, d.x, (size_t) D, g.ix_heads, D, T,
+                      1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
+        // the runs' keys a row each: the pointer rows up, the kernel reading its row's base
+        for (int t = 0; t < T; ++t)
+            d.h_ikrow[t] = (*attn_seq(L0, mi, mp.run[mp.row_run[t]].seq).ik)[(size_t) l.dev];
+        CK(cudaMemcpyAsync(d.d_ikrow, d.h_ikrow, (size_t) T * sizeof(void*), cudaMemcpyHostToDevice, s));
+        if (l.uses_cand && restrict_) {
+            Rows cl;   // the candidate positions of each query: its blocks x blk
+            Rows tr;
+            int nmax = 0;
+            for (int t = 0; t < T; ++t) {
+                cl.n[t] = lim.n[t];
+                cl.k[t] = wp.cand[l.il][t];
+                tr.n[t] = wp.cand[l.il][t] * g.cand_blk;
+                tr.k[t] = lim.k[t];
+                nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
+            }
+            index_score_rows(d.iq, d.iw, d.d_ikrow, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
+                             g.cand_blk, cl, d.scores, ss, s);
+            topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s, &d.tks);
+        } else {
+            index_score_rows(d.iq, d.iw, d.d_ikrow, g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1, lim, d.scores, ss,
+                             s);
+            if (l.cand_src) {
+                Rows cr;
+                for (int t = 0; t < T; ++t) {
+                    cr.n[t] = lim.n[t];
+                    cr.k[t] = g.cand_topk;
+                }
+                cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), d.cand, (int) cand_stride(),
+                            s);
+            }
+            topk(d.scores, ss, T, lim, nullptr, 0, 1, d.topk, (int) topk_stride(), s, &d.tks);
+        }
+        return true;
+    }
     bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
@@ -23206,12 +23284,32 @@ struct Model::Impl {
             ar.nwin[t] = mp.nwin[t];
             ar.nsel[t] = l.mtp ? mp.run[mp.row_run[t]].n : 0;
         }
+        // the ix_src layer's indexer chains one call the window's runs where they share the parts - every run's
+        // rows the same side of the candidates' cap, and the tensor cores' kernel off (its one base); the rounds
+        // that do not their per-run chains, as before, as a non-ix_src layer's always do
+        bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr && index_rows_ok();
+        if (sel_multi) {
+            bool r_any = false, r_all = true;
+            for (int k = 0; k < mp.nrun; ++k) {
+                const MaRun& u = mp.run[k];
+                for (int i = 0; i < u.n; ++i) {
+                    const int nn = (int) ((u.p0 + i + 1) / l.ratio);
+                    const bool r = (nn + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+                    r_any = r_any || r;
+                    r_all = r_all && r;
+                }
+            }
+            sel_multi = r_any == r_all;   // (every run the same chain: the candidates' or the plain one)
+        }
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             const void* c = nullptr;
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c)) return false;
+            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c, nullptr,
+                          nullptr, sel_multi))
+                return false;
             for (int i = 0; i < u.n; ++i) ck.ckv[u.r0 + i] = c;
         }
+        if (sel_multi && !attn_indexer_multi(l, mi, d, L0, mp, wp, err)) return false;
         if (NHL == 0) return true;
         const float scale = 1.0f / std::sqrt((float) HD);
         if (l.mtp) {   // (each block's rows after its ring's in d.mext, as its queries' selection: one launch)
