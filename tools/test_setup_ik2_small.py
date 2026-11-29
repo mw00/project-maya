@@ -483,5 +483,82 @@ class ModelsPageVerdict(unittest.TestCase):
         self.assertIsNone(M.ik2_small_verdicts(cfg, 0.0, [32768]))
 
 
+IQ1S = {"Inkling-2-Small-IQ1_S-mix-00001-of-00003.gguf": 44265834752,
+        "Inkling-2-Small-IQ1_S-mix-00002-of-00003.gguf": 44967140320,
+        "Inkling-2-Small-IQ1_S-mix-00003-of-00003.gguf": 40509324448}
+
+
+class SmallerFile(unittest.TestCase):
+    """Inkling-2-Small's IQ1_S-mix (129.7 GB): its ids, its pinned files, its fit figures, the setup's pick (the
+    IQ2_XXS-mix where it fits, else this one; a named file set as named; the config before's kept), its Models row."""
+
+    def test_ids(self):
+        for name in ("inkling-2-small-iq1_s-mix", "inkling-2-small-iq1s", "Inkling-2-Small-IQ1_S-mix"):
+            self.assertEqual(Q.resolve(name), ("ik2", Q.IK2_SMALL_IQ1S), name)
+        self.assertEqual(Q.resolve("inkling-2-small"), ("ik2", Q.IK2_SMALL_QUANT))
+        for name, auto in (("inkling-2-small", True), ("inkling-2-small-iq1_s-mix", False),
+                           ("inkling-2-small-iq2_xxs-mix", False)):
+            a = args(model=name)
+            self.assertIsNone(maya.model_option(a))
+            self.assertEqual(a.ik2_small_auto, auto, name)
+        self.assertTrue(Q.ik2_small_key(Q.IK2_SMALL_IQ1S))
+        self.assertFalse(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_IQ1S}}))
+        self.assertEqual(Q.shown("ik2", Q.IK2_SMALL_IQ1S), "Inkling 2 Small · IQ1_S-mix")
+        self.assertEqual(Q.config_stem("ik2", Q.IK2_SMALL_IQ1S), "maya-inkling-2-small")
+        self.assertEqual([Q.ik2_fit_size(k) for k in (Q.IK2_QUANT, Q.IK2_SMALL_QUANT, Q.IK2_SMALL_IQ1S)],
+                         ["mini", "small", "small-iq1s"])
+        self.assertEqual(maya.ik2_size(args(ik2_quant=Q.IK2_SMALL_IQ1S)), "small-iq1s")
+
+    def test_pinned(self):
+        top = json.loads(maya.IK2_MANIFEST.read_text(encoding="utf-8"))["small"]
+        man = top["sizes"][Q.IK2_SMALL_IQ1S]
+        self.assertEqual(man["repo"], "peasantsmith/Inkling-2-Small-GGUF")
+        self.assertRegex(man["revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual({k: v[0] for k, v in man["files"].items()}, IQ1S)
+        self.assertAlmostEqual(sum(IQ1S.values()) / 1e9, 129.742, places=3)
+        for name, (_, sha) in man["files"].items():
+            self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
+            self.assertNotIn("maya", name.lower())
+        m = maya.ik2_entry(Q.IK2_SMALL_IQ1S)
+        self.assertEqual((m["gguf"], m["quant"], m["repo"]), (next(iter(IQ1S)), Q.IK2_SMALL_IQ1S, man["repo"]))
+        self.assertEqual(maya.ik2_entry(Q.IK2_SMALL_QUANT)["gguf"], next(iter(SHARDS)))   # (the larger: as before)
+
+    def test_fit(self):
+        z, big = F.size("small-iq1s"), F.size("small")
+        self.assertLess(z["experts"], big["experts"])
+        self.assertEqual(z["min_total"], 130.0)
+        self.assertEqual(F.verdict(32, 183, 32768, model="small-iq1s")[0], "runs")
+        self.assertEqual(F.verdict_two(32, 32, 96, 32768, model="small-iq1s")[0], "does not fit")
+        self.assertIsNone(F.drafting_off_reason("70", 32, 32768, gpus2=True, model="small-iq1s"))
+
+    def test_pick(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            self.assertEqual(maya.ik2_small_pick(d, {}, True), Q.IK2_SMALL_QUANT)    # (fits: the larger)
+            self.assertEqual(maya.ik2_small_pick(d, {}, False), Q.IK2_SMALL_IQ1S)    # (else the smaller)
+            prev = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_IQ1S}}
+            self.assertEqual(maya.ik2_small_pick(d, prev, True), Q.IK2_SMALL_IQ1S)   # (the config before's)
+            a = small(ik2_small_auto=False)
+            self.assertEqual(maya.ik2_quant_pick(a, d, {}, False), Q.IK2_SMALL_QUANT)   # (named: as named)
+            a = small(ik2_small_auto=True)
+            self.assertEqual(maya.ik2_quant_pick(a, d, {}, False), Q.IK2_SMALL_IQ1S)
+        self.assertTrue(maya.ik2_small_fits([32.0], 183.0, False))      # (VRAM + RAM >= 150)
+        self.assertFalse(maya.ik2_small_fits([24.0], 110.0, False))     # (134: the smaller one)
+        self.assertTrue(maya.ik2_small_fits([24.0, 24.0], 110.0, False))
+        self.assertFalse(maya.ik2_small_fits([120.0], 0.0, True))       # (a 128 GB APU)
+        self.assertTrue(maya.ik2_small_fits([176.0], 0.0, True))
+
+    def test_models_page_row(self):
+        from serve import model_pull as P
+        self.assertEqual(P.IK2_SMALL_IQ1S[:3], ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S))
+        cmd = P.setup_command("inkling-2-small-iq1_s-mix", None)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "inkling-2-small-iq1_s-mix")
+        rows = {r["id"]: r for r in P.catalog(ROOT, glm_sizes={}, cfg={"backend": "cuda"}, ccs=[70], other_sizes={})}
+        self.assertEqual(rows["inkling-2-small-iq1_s-mix"]["name"], "Inkling 2 Small · IQ1_S-mix")
+        from serve import models as M
+        cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_IQ1S}}
+        self.assertEqual(M.ik2_size(cfg), "small-iq1s")
+
+
 if __name__ == "__main__":
     unittest.main()
