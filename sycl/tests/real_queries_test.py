@@ -3,6 +3,7 @@ every check (the code check against a right and a wrong answer).
 
     python3 -m unittest sycl.tests.real_queries_test
 """
+import json
 import pathlib
 import subprocess
 import sys
@@ -76,6 +77,26 @@ class Checks(unittest.TestCase):
         v = rq.verdict([{"id": "a", "pass": True}, {"id": "b", "pass": False}])
         self.assertEqual((v["pass"], v["failed"], v["passed"], v["total"]), (False, ["b"], 1, 2))
         self.assertFalse(rq.verdict([])["pass"])
+
+    def test_a_request_that_fails_or_runs_into_its_limit_is_a_failed_answer_with_the_error(self):
+        def answers(body, limit):
+            return 200, {"choices": [{"message": {"content": "Canberra"}}]}
+
+        def times_out(body, limit):
+            raise TimeoutError("timed out")
+
+        self.assertEqual(rq.ask_or_error(answers, {}, 1)[0], 200)
+        self.assertEqual(rq.ask_or_error(times_out, {}, 1), (0, "TimeoutError: timed out"))
+
+    def test_the_transcript_holds_the_checks_so_far_and_their_verdict(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "real-queries.json"
+            rq.save(path, [{"id": "a", "pass": True}])
+            first = json.loads(path.read_text())
+            rq.save(path, [{"id": "a", "pass": True}, {"id": "needle-8k", "pass": False}])
+            second = json.loads(path.read_text())
+        self.assertEqual((first["verdict"]["pass"], len(second["checks"]), second["verdict"]["failed"]),
+                         (True, 2, ["needle-8k"]))
 
 
 class CommandLine(unittest.TestCase):

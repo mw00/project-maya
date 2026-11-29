@@ -12,10 +12,10 @@ after its first pieces followed by a look at /health and another request, and a 
 
 It passes when every verifiable answer is right, the code compiles and passes its test, the JSON parses, the needle is
 found, the streamed answer arrives in pieces, the malformed request gets a 4xx status, and after the cancel /health
-answers 200 and the next request is answered. The transcripts and the verdict are <dir>/real-queries.json. The exit
-code is 0 when it passes, 1 when it does not, 2 when the server did not come up, a request failed or the needle needs
-more tokens than the context given has room for (the port runs a prompt token by token: 8K tokens take about half an
-hour).
+answers 200 and the next request is answered. The transcript and the verdict are in <dir>/real-queries.json, written
+after every check; a request that fails or runs into its time limit is a failed check that keeps the error's text. The
+exit code is 0 when it passes, 1 when it does not, 2 when the server did not come up or the needle needs more tokens
+than the context given has room for (the port runs a prompt token by token: 8K tokens take about half an hour).
 """
 import argparse
 import http.client
@@ -24,7 +24,7 @@ import pathlib
 import re
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from sycl.tests import glm_agreement as ga  # noqa: E402
@@ -115,6 +115,21 @@ def check_json(text: str) -> dict[str, Any]:
     return {"id": "json-only", "pass": got == [2, 3, 5, 7, 11], "parsed": got, "answer": text[:400]}
 
 
+def ask_or_error(ask: Callable[[dict[str, Any], float], tuple[int, Any]], body: dict[str, Any],
+                 limit: float) -> tuple[int, Any]:
+    """`ask`'s answer, or the status 0 and the error's text when the request fails or runs into its limit."""
+    try:
+        return ask(body, limit)
+    except OSError as what:
+        return 0, f"{type(what).__name__}: {what}"
+
+
+def save(path: pathlib.Path, checks: list[dict[str, Any]]) -> None:
+    """The transcript and the verdict as they stand: written after every check, so an ended run keeps its checks."""
+    path.write_text(json.dumps({"checks": checks, "verdict": verdict(checks)}, indent=1, ensure_ascii=False),
+                    encoding="utf-8")
+
+
 def verdict(checks: list[dict[str, Any]]) -> dict[str, Any]:
     failed = [c["id"] for c in checks if not c["pass"]]
     return {"pass": not failed and bool(checks), "failed": failed, "total": len(checks),
@@ -138,6 +153,10 @@ def main() -> int:
     checks: list[dict[str, Any]] = []
     wanted = {s for s in a.only.split(",") if s}
 
+    def record(result: dict[str, Any]) -> None:
+        checks.append(result)
+        save(a.out / "real-queries.json", checks)
+
     if a.needle_tokens + 600 > a.context_tokens:
         print(f"glm queries: the needle needs {a.needle_tokens} tokens and the context given has "
               f"{a.context_tokens}", file=sys.stderr)
@@ -156,11 +175,11 @@ def main() -> int:
                 if wanted and check_id not in wanted:
                     return
                 t0 = time.monotonic()
-                status, reply = ask(body, limit)
+                status, reply = ask_or_error(ask, body, limit)
                 result = done(status, reply)
                 result.update(seconds=round(time.monotonic() - t0, 1), status=status, usage=(reply or {}).get("usage")
                               if isinstance(reply, dict) else None)
-                checks.append(result)
+                record(result)
                 print(f"{name} {check_id}: {'pass' if result['pass'] else 'FAIL'} in {result['seconds']} s",
                       flush=True)
 
@@ -223,7 +242,7 @@ def main() -> int:
                           "pass": response.status == 200 and len(pieces) >= 5 and all(
                               t2 > t1 for t1, t2 in zip(times, times[1:])),
                           "answer": "".join(pieces)[:600], "seconds": round(time.monotonic() - t0, 1)}
-                checks.append(result)
+                record(result)
                 print(f"{name} streamed-in-pieces: {'pass' if result['pass'] else 'FAIL'} with "
                       f"{result['pieces']} pieces", flush=True)
 
@@ -249,7 +268,7 @@ def main() -> int:
                 result = {"id": "cancelled-then-healthy", "pieces_before_cancel": seen, "health": status,
                           "health_status": (body or {}).get("status"), "next_answer": answer_text(reply2)[:200],
                           "pass": seen >= 3 and ok and next_ok, "seconds": round(time.monotonic() - t0, 1)}
-                checks.append(result)
+                record(result)
                 print(f"{name} cancelled-then-healthy: {'pass' if result['pass'] else 'FAIL'}", flush=True)
 
             run("malformed-empty-prompt", chat_body(user(""), 20), short,
@@ -261,8 +280,7 @@ def main() -> int:
             return kp.ENGINE_EXIT
 
     final = verdict(checks)
-    (a.out / "real-queries.json").write_text(json.dumps({"checks": checks, "verdict": final}, indent=1,
-                                                        ensure_ascii=False))
+    save(a.out / "real-queries.json", checks)
     print(f"glm queries: {'pass' if final['pass'] else 'FAIL'} - {final['passed']} of {final['total']}; failed: "
           f"{final['failed']}")
     return 0 if final["pass"] else kp.FAILED_EXIT
