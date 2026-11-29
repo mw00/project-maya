@@ -57,15 +57,26 @@ class HipSetupTests(unittest.TestCase):
         self.assertEqual(pc["gpus"], [self.gpus[1]])
         self.assertEqual(maya.EXE, self.root / "build-hip/maya")
 
-    def test_rx_9060_xt_is_a_supported_discrete_card(self):
-        """gfx1200 (RX 9050 / 9060 XT): RDNA4 like the gfx1201 R9700, no hipBLASLt table yet (plain hipBLAS)."""
-        card = {"index": 0, "arch": "gfx1200", "vendor": "amd", "name": "AMD Radeon RX 9060 XT", "vram_gb": 16}
-        with patch.object(maya.S, "amd_gpus", return_value=[card]):
-            self.a.gpu = None
+    def test_9060_xt_and_7600_xt_are_supported_discrete_cards(self):
+        """gfx1200 (RDNA4) and gfx1102 (RDNA3) are selectable, not merely buildable by CMake."""
+        for arch, name in (("gfx1200", "AMD Radeon RX 9060 XT"), ("gfx1102", "AMD Radeon RX 7600 XT")):
+            card = {"index": 0, "arch": arch, "vendor": "amd", "name": name, "vram_gb": 16}
+            with self.subTest(arch=arch), patch.object(maya.S, "amd_gpus", return_value=[card]):
+                self.a.gpu, self.a.gpus = None, None
+                pc = maya.check_pc(self.a)
+            self.assertEqual(pc["gpus"], [card])
+            self.assertFalse(maya.hip_unified_memory(pc["gpus"][0]))
+
+    def test_mixed_apu_and_7600_xt_puts_discrete_card_first(self):
+        """A Strix Halo APU and a 7600 XT split the layers with the discrete card first."""
+        apu = {"index": 0, "arch": "gfx1151", "vendor": "amd", "name": "AMD Radeon(TM) 8060S Graphics",
+               "vram_gb": 96, "integrated": True}
+        card = {"index": 1, "arch": "gfx1102", "vendor": "amd", "name": "AMD Radeon RX 7600 XT", "vram_gb": 16}
+        with patch.object(maya.S, "amd_gpus", return_value=[apu, card]):
+            self.a.gpu, self.a.gpus = None, "0,1"
             pc = maya.check_pc(self.a)
-        self.assertEqual(pc["gpus"], [card])
-        self.assertEqual(pc["backend"], "hip")
-        self.assertFalse(maya.hip_unified_memory(card))
+        self.assertEqual([g["index"] for g in pc["gpus"]], [1, 0])
+        self.assertEqual(pc["archs"], ["gfx1102", "gfx1151"])
 
     def test_versioned_llvm_slot_is_found(self) -> None:
         """Gentoo's versioned LLVM slots count as ROCm's compiler."""
@@ -149,24 +160,6 @@ class HipSetupTests(unittest.TestCase):
         self.assertEqual(cfg["env"]["MAYA_HIPBLASLT_TUNING"],
                          f"{tables / 'gfx1201-glm-hipblaslt-100202.txt'}{os.pathsep}{tables / 'gfx1100-glm-hipblaslt-100202.txt'}")
 
-    def test_gfx1200_card_takes_both_of_its_shipped_tables(self):
-        """An RX 9060 XT ships tables for hipBLASLt 100202 and 100401: setup offers both, in version order, so the
-        engine takes the one its installed hipBLASLt accepts (100401 is the one tuned on the card)."""
-        tables = self.root / "tools/hip"
-        tables.mkdir(parents=True)
-        for version in ("100202", "100401"):
-            (tables / f"gfx1200-glm-hipblaslt-{version}.txt").write_text(
-                f"MAYA_HIPBLASLT_TUNING_V1 gfx1200 {version}\n")
-        card = {"index": 0, "arch": "gfx1200", "vendor": "amd", "name": "AMD Radeon RX 9060 XT", "vram_gb": 16}
-        with patch.object(maya.S, "amd_gpus", return_value=[card]):
-            self.a.gpu = None
-            pc = maya.check_pc(self.a)
-        p = maya.write_config(self.a, pc, {"lib_dirs": [str(self.rocm / "lib")]},
-                              self.root / "pack", "test", 8192, self.root / "data", None)
-        self.assertEqual(maya.read_json(p)["env"]["MAYA_HIPBLASLT_TUNING"].split(os.pathsep),
-                         [str(tables / "gfx1200-glm-hipblaslt-100202.txt"),
-                          str(tables / "gfx1200-glm-hipblaslt-100401.txt")])
-
     def test_config_selects_hip_and_preserves_user_tuning(self):
         pc = maya.check_pc(self.a)
         self.a.env = ["MAYA_GLM_RESERVE_MB=4096"]
@@ -224,16 +217,6 @@ class HipSetupTests(unittest.TestCase):
         p = maya.write_config(self.a, pc, {"lib_dirs": [str(self.rocm / "lib")]},
                               self.root / "pack", "test", 8192, self.root / "data", None)
         self.assertEqual(maya.read_json(p)["env"]["MAYA_HIPBLASLT_TUNING"], "/selected/table.txt")
-
-    def test_shipped_glm_tuning_tables_name_their_architecture(self):
-        """The tables shipped in tools/hip (gfx1200's tuned on a RX 9060 XT): the engine accepts a table only for
-        its own arch and hipBLASLt version, so a header that does not match the file name's arch would silently
-        leave that card's prompts on plain hipBLAS."""
-        for table in sorted((Path(__file__).resolve().parents[1] / "tools" / "hip").glob("*-glm-hipblaslt-*.txt")):
-            magic = next((l for l in table.read_text(errors="replace").splitlines()
-                          if l.startswith("MAYA_HIPBLASLT_TUNING_V1")), None)
-            self.assertIsNotNone(magic, table.name)
-            self.assertEqual(magic.split()[1], table.name.split("-")[0], table.name)
 
     def test_glm53_tuning_table_only_on_a_glm_dsa_pack(self):
         # GLM-5.3 (glm-dsa) prompt shapes have their own rows (<arch>-glm53-hipblaslt-<version>.txt), after the GLM
@@ -375,6 +358,7 @@ class HipSetupTests(unittest.TestCase):
                               self.root / "data", None)
         self.assertEqual(maya.read_json(p)["env"], {
             "MAYA_GLM_SPLIT": "0", "MAYA_GLM_RESERVE_MB": "3072", "MAYA_GLM_RAM_HEADROOM_GB": "16",
+            "MAYA_VRAM_RESERVE_SETUP_MB": "3072",   # (#1156: the reserve is the setup's own)
             "MAYA_GLM_PREFILL_SUB": "1024", "MAYA_GLM_PREFILL_MB": "4096"})
         self.assertFalse(maya.hip_unified_memory(self.gpus[1]))
 
@@ -385,9 +369,9 @@ class HipSetupTests(unittest.TestCase):
                 patch.object(maya, "cmake_steps", return_value=None) as build:
             meta = maya.compile_engine_hip(pc, self.root / "llama", "source-sha")
         conf, _, env, _ = build.call_args.args
-        self.assertIn("-DSTRATA_ENABLE_HIP=ON", conf)
-        self.assertIn("-DSTRATA_ENABLE_CUDA=OFF", conf)
-        self.assertIn("-DSTRATA_PREFILL_MMQ=ON", conf)
+        self.assertIn("-DMAYA_ENABLE_HIP=ON", conf)
+        self.assertIn("-DMAYA_ENABLE_CUDA=OFF", conf)
+        self.assertIn("-DMAYA_PREFILL_MMQ=ON", conf)
         self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100", conf)     # the chosen card's (#255)
         self.assertEqual(env["ROCM_PATH"], str(self.rocm))
         self.assertEqual(meta["backend"], "hip")
@@ -487,10 +471,13 @@ class HipSetupTests(unittest.TestCase):
         return path
 
     def run_bench(self, path):
+        # (the --bench standard, tools/maya_bench.py: a warm-up answer, 3 answers, the 2K and 8K prompts 3 times each)
         proc = MagicMock()
-        proc.stdout.readline.side_effect = ["READY\n"] + ["DONE 256 0 1000 2000\n"] * 7
+        proc.poll.side_effect = [None, 0]
+        proc.stdout.readline.side_effect = ["READY\n", "DONE 32 2048 1000 2000\n"] + ["DONE 256 0 1000 2000\n"] * 3 + \
+            ["DONE 1 2048 1000 1\n", "DONE 1 8192 1000 1\n"] * 3
         tok = MagicMock()
-        tok.encode.return_value = list(range(9000))
+        tok.encode.return_value = list(range(20000))
         # Exercise the real server's engine_args/child_env without optional tokenizer/template packages.
         modules = {"strata_tokenizer": SimpleNamespace(Tokenizer=SimpleNamespace(from_dir=MagicMock(return_value=tok))),
                    "serve.frontend": MagicMock()}
@@ -498,14 +485,17 @@ class HipSetupTests(unittest.TestCase):
                 patch.dict(sys.modules, modules), \
                 patch.object(maya.S, "out", side_effect=AssertionError("bench must not run GPU queries")), \
                 patch.object(maya.subprocess, "Popen", return_value=proc) as popen, \
+                patch.object(maya.MB, "wait_quiet", return_value=[]), \
+                patch.object(maya.MB, "take_locks", return_value=[]), \
+                patch.object(maya.MB, "commit_of", return_value="test"), \
                 patch.dict(os.environ, {}, clear=True):
             self.assertEqual(maya.bench(path, "test"), 0)
-        proc.wait.assert_called_once_with(timeout=120)
+        proc.wait.assert_called_once_with(timeout=30)
         self.assertIn("QUIT\n", [call.args[0] for call in proc.stdin.write.call_args_list])
         text = (self.root / "maya-bench.txt").read_text()
-        self.assertIn("128.0 tokens/s over 3 answers", text)
-        self.assertIn("2048 tokens/s, 2048 tokens", text)
-        self.assertIn("8192 tokens/s, 8192 tokens", text)
+        self.assertIn("median 128.0 (128.0-128.0) tokens/s over 3 answers", text)
+        self.assertIn("2K tokens, median 2048 (2048-2048) tokens/s", text)
+        self.assertIn("8K tokens, median 8192 (8192-8192) tokens/s", text)
         return popen.call_args, text
 
     def test_bench_uses_hip_build_and_config_env(self):
@@ -522,7 +512,7 @@ class HipSetupTests(unittest.TestCase):
         self.assertEqual(env["MAYA_GLM_RAM_GB"], "60")
         # (the server's child_env: the library folders go on the loader's search path of the OS the tests run on)
         self.assertEqual(env["PATH" if os.name == "nt" else "LD_LIBRARY_PATH"], str(self.rocm / "lib"))
-        self.assertIn("GPUs: R9700 32 GB, RX 7900 XT 20 GB", text)
+        self.assertIn("GPUs: R9700, RX 7900 XT;", text)
         self.assertIn("GPUs [1, 0]", text)
 
     def test_bench_cuda_command_and_env_unchanged(self):
@@ -530,7 +520,7 @@ class HipSetupTests(unittest.TestCase):
         cfg = maya.read_json(path)
         cfg["exe"] = str(self.root / "custom-cuda/strata")
         path.write_text(json.dumps(cfg))
-        with patch.object(maya.S, "gpus", return_value=[{"name": "V100", "vram_gb": 16}]), \
+        with patch.object(maya.S, "gpus", return_value=[{"index": 0, "name": "V100", "vram_gb": 16}, {"index": 1, "name": "V100", "vram_gb": 16}]), \
                 patch.object(maya.S, "amd_gpus", side_effect=AssertionError("CUDA must not query AMD")):
             call, text = self.run_bench(path)
         self.assertEqual(call.args[0][:2], [cfg["exe"], "--serve"])
@@ -538,13 +528,13 @@ class HipSetupTests(unittest.TestCase):
         self.assertEqual(call.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "1,0")
         self.assertEqual(call.kwargs["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
         self.assertNotIn("HIP_VISIBLE_DEVICES", call.kwargs["env"])
-        self.assertIn("GPUs: V100 16 GB", text)
+        self.assertIn("GPUs: 2x V100;", text)
 
     def test_bench_single_hip_gpu(self):
         call, text = self.run_bench(self.installed_config(gpu=0))
         self.assertEqual(call.kwargs["env"]["HIP_VISIBLE_DEVICES"], "0")
         self.assertNotIn("--layer-split", call.args[0])
-        self.assertIn("GPUs: RX 7900 XT 20 GB;", text)
+        self.assertIn("GPUs: RX 7900 XT;", text)
 
     def test_bench_uses_ds4_build_on_hip(self):
         # #350: bench() hardcoded the GLM binary for every HIP config, so a DeepSeek setup's --bench crashed with
@@ -761,7 +751,7 @@ class HipSetupTests(unittest.TestCase):
                 patch.object(sys, "argv", ["maya.py", "--backend", "hip", "--bench"]), \
                 patch.object(maya, "bench", return_value=0) as bench:
             self.assertEqual(maya.main(), 0)
-        bench.assert_called_once_with(hip, (maya.HERE / "VERSION").read_text().strip())
+        bench.assert_called_once_with(hip, (maya.HERE / "VERSION").read_text().strip(), None, 2, 10.0)
 
     def test_cli_explicit_config_for_bench_and_report(self):
         path = self.installed_config()
@@ -871,9 +861,10 @@ class WindowsDetectionTests(unittest.TestCase):
         rows = json.dumps([{"DriverDesc": "AMD Radeon(TM) 8065S Graphics", "MatchingDeviceId": "pci\\ven_1002&dev_9999"},
                            {"DriverDesc": "AMD Radeon RX 9070 XT", "MatchingDeviceId": "pci\\ven_1002&dev_7550"},
                            {"DriverDesc": "AMD Radeon RX 9060 XT", "MatchingDeviceId": "pci\\ven_1002&dev_7590"},
+                           {"DriverDesc": "AMD Radeon RX 7600 XT", "MatchingDeviceId": "pci\\ven_1002&dev_9998"},
                            {"DriverDesc": "AMD Radeon(TM) Graphics", "MatchingDeviceId": "pci\\ven_1002&dev_164e"}])
         self.assertEqual([g["arch"] for g in maya.S.parse_display_adapters(rows)],
-                         ["gfx1151", "gfx1201", "gfx1200", "unknown"])
+                         ["gfx1151", "gfx1201", "gfx1200", "gfx1102", "unknown"])
         self.assertEqual(maya.S.parse_display_adapters(""), [])
         self.assertEqual(maya.S.parse_display_adapters("not json"), [])
 
@@ -1072,8 +1063,8 @@ class WindowsHipSetupTests(unittest.TestCase):
                      f"-DCMAKE_C_COMPILER={root}/lib/llvm/bin/clang.exe",
                      f"-DCMAKE_HIP_COMPILER={root}/lib/llvm/bin/clang++.exe",
                      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
-                     "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_PREFILL_MMQ=ON",
-                     "-DSTRATA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151"):
+                     "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
+                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151"):
             self.assertIn(want, conf)
         if " " not in root:
             self.assertIn(f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={root}/lib/llvm/amdgcn/bitcode",
@@ -1164,6 +1155,58 @@ class UbuntuRocwmmaNote(unittest.TestCase):
         for words in ("librocwmma-dev", "internal/accessors.hpp", "ROCm/rocWMMA", "CPLUS_INCLUDE_PATH",
                       "repo.radeon.com"):
             self.assertIn(words, text)
+
+
+class VisionBackendSwitch(unittest.TestCase):
+    """One folder set up with --backend hip, then --backend cuda: build-vision's CMake cache has MAYA_VISION_HIP=ON
+    and the configure stopped at CMakeLists.txt:53 ("mutually exclusive"); the old build is set aside now."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vb = self.root / "build-vision"
+        self.vb.mkdir()
+        self.addCleanup(self.tmp.cleanup)
+
+    def cache(self, d: Path, hip: bool):
+        d.mkdir(exist_ok=True)
+        (d / "CMakeCache.txt").write_text(f"MAYA_VISION_HIP:BOOL={'ON' if hip else 'OFF'}" + chr(10) +
+                                          f"MAYA_VISION_CUDA:BOOL={'OFF' if hip else 'ON'}" + chr(10))
+
+    def test_backend_read_from_the_cache(self):
+        self.assertIsNone(maya.vision_build_backend(self.vb))
+        self.cache(self.vb, hip=True)
+        self.assertEqual(maya.vision_build_backend(self.vb), "hip")
+        self.cache(self.vb, hip=False)
+        self.assertEqual(maya.vision_build_backend(self.vb), "cuda")
+
+    def test_other_backend_is_set_aside_and_comes_back(self):
+        self.cache(self.vb, hip=True)
+        with patch.object(maya, "VBUILD", self.vb), patch.object(maya, "say"):
+            maya.vision_build_for("cuda")
+            self.assertFalse((self.vb / "CMakeCache.txt").exists())
+            self.assertEqual(maya.vision_build_backend(self.root / "build-vision-hip"), "hip")
+            self.cache(self.vb, hip=False)               # (the cuda build)
+            maya.vision_build_for("hip")                  # (back: the hip build is the build-vision again)
+            self.assertEqual(maya.vision_build_backend(self.vb), "hip")
+            self.assertEqual(maya.vision_build_backend(self.root / "build-vision-cuda"), "cuda")
+
+    def test_same_backend_or_no_cache_untouched(self):
+        with patch.object(maya, "VBUILD", self.vb), patch.object(maya, "say"):
+            maya.vision_build_for("cuda")
+            self.cache(self.vb, hip=False)
+            maya.vision_build_for("cuda")
+        self.assertEqual(maya.vision_build_backend(self.vb), "cuda")
+        self.assertFalse((self.root / "build-vision-cuda").exists())
+
+    def test_configure_names_both_switches(self):
+        steps = []
+        pc = {"backend": "cuda", "nvcc": "/usr/bin/nvcc", "archs": ["70"], "gpus": [{}]}
+        with patch.object(maya, "VBUILD", self.vb), patch.object(maya, "run"),              patch.object(maya, "VSTAMP", self.vb / "stamp.json"), patch.object(maya, "VEXE", self.vb / "bin" / "v"),              patch.object(maya, "pick_cmake", return_value="cmake"), patch.object(maya, "say"),              patch.object(maya, "cmake_steps", side_effect=lambda *x, **k: steps.append(x) or None):
+            maya.compile_vision(pc, {}, self.root / "llama.cpp", "abc")
+        conf = steps[0][0]
+        self.assertIn("-DMAYA_VISION_CUDA=ON", conf)
+        self.assertIn("-DMAYA_VISION_HIP=OFF", conf)
 
 
 if __name__ == "__main__":

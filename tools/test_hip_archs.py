@@ -14,7 +14,7 @@ class HipArchitectureTests(unittest.TestCase):
     def probe(self, value):
         # Run the same validation/normalization code used before enable_language.
         source = (ROOT / "cmake/hip_backend.cmake").read_text().split("enable_language(HIP)")[0]
-        source += '\nmessage(STATUS "compiler=${CMAKE_HIP_ARCHITECTURES};runtime=${STRATA_HIP_ARCHS}")\n'
+        source += '\nmessage(STATUS "compiler=${CMAKE_HIP_ARCHITECTURES};runtime=${MAYA_HIP_ARCHS}")\n'
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "probe.cmake"
             script.write_text("cmake_minimum_required(VERSION 3.24)\n" + source)
@@ -49,6 +49,12 @@ class HipArchitectureTests(unittest.TestCase):
         r = self.probe("   ")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("empty", r.stderr)
+
+    def test_selected_hip_headers_are_prepended(self):
+        """Mixed distro/AMD ROCm installs must use the selected SDK's HIP headers, not /usr/include's."""
+        cmake = (ROOT / "cmake/hip_backend.cmake").read_text()
+        self.assertIn("$<$<COMPILE_LANGUAGE:HIP>:-isystem>", cmake)
+        self.assertIn("$<$<COMPILE_LANGUAGE:HIP>:${hip_INCLUDE_DIR}>", cmake)
 
 
 if __name__ == "__main__":
