@@ -3670,6 +3670,11 @@ struct Model::Impl {
             err = "DS4_RHELPER and DS4_RHELPER_SERVE: one of them";
             return false;
         }
+        if (const char* v = ds4_env("DS4_HELPER_DRAFT"); rh_lead && v != nullptr && std::atoi(v) != 0) {
+            // (a draft's blocks go to this engine's helper thread; the other engine takes the trunk's windows only)
+            err = "DS4_HELPER_DRAFT: not with DS4_RHELPER (MAYA_MIXED_HELPER)";
+            return false;
+        }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
