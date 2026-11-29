@@ -60,6 +60,18 @@ class KernelLogTests(unittest.TestCase):
         self.assertEqual(cold_starts.trouble(["sr 2:0:0:0: Power-on or device reset occurred", "",
                                               "pcieport 0000:00:01.0: PCIe Bus Error: severity=Correctable"]), [])
 
+    def test_trouble_is_also_a_card_the_driver_could_not_wake(self):
+        lines = ["xe 0000:12:00.0: Unable to change power state from D3hot to D0, device inaccessible",
+                 "xe 0000:12:00.0: Unable to change power state from D3cold to D0, device inaccessible",
+                 "xe 0000:12:00.0: not ready 1023ms after resume; giving up",
+                 "xe 0000:12:00.0: Runtime PM usage count underflow!",
+                 "xe 0000:12:00.0: [drm] PCI error: detected state = 3",
+                 "xe 0000:12:00.0: Runtime PM usage count underflow!"]
+        self.assertEqual(cold_starts.trouble(lines), lines)
+        self.assertEqual(cold_starts.trouble(["xe 0000:03:00.0: [drm] ATM: MOC index 29 not supported for",
+                                              "pcieport 0000:0f:08.0: Unable to change power state from D3cold to D0"]),
+                         [])
+
 
 class FreeMemoryTests(unittest.TestCase):
     def test_each_card_s_free_memory_is_read_from_the_probe_s_line(self):
@@ -80,9 +92,24 @@ def start(answered: bool = True, ended: bool = True, free: float = 1.25) -> dict
             "engine_ended": ended}
 
 
+class Held(unittest.TestCase):
+    """A card held awake after the last stop (a desktop has it) and one that fell asleep and came back."""
+    HELD = {"pci": "0000:03:00.0", "went_to_sleep": False, "power_state": "active", "after": 60.0}
+    BACK = {"pci": "0000:03:00.0", "went_to_sleep": True, "power_state": "suspended", "after": 14.2, "woke": True,
+            "free_gib_after_wake": 22.31}
+    LOST = {"pci": "0000:12:00.0", "went_to_sleep": True, "power_state": "suspended", "after": 17.1, "woke": False,
+            "free_gib_after_wake": None}
+
+
 class JudgeTests(unittest.TestCase):
     def test_starts_that_answered_ended_left_a_gib_free_and_kept_the_driver_quiet_pass(self):
         self.assertEqual(cold_starts.judge([start(), start(free=1.0)], [], 1.0), (True, []))
+
+    def test_a_card_held_awake_passes_and_one_that_did_not_come_back_fails_with_it_named(self):
+        self.assertEqual(cold_starts.judge([start()], [], 1.0, [Held.HELD, Held.BACK]), (True, []))
+        self.assertEqual(cold_starts.judge([start()], [], 1.0, [Held.HELD, Held.LOST]),
+                         (False, ["the card at 0000:12:00.0 fell asleep after the last stop and did not come back when "
+                                  "read"]))
 
     def test_each_shortcoming_is_one_reason(self):
         starts = [start(), start(answered=False), start(ended=False), start(free=0.72)]
@@ -101,9 +128,10 @@ class JudgeTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def run_main(self, root: pathlib.Path, argv: list[str], starts: list[dict[str, Any]], logs: list[list[str]],
-                 error: Exception | None = None) -> tuple[int, dict[str, Any] | None]:
+                 error: Exception | None = None,
+                 idle: list[dict[str, Any]] | None = None) -> tuple[int, dict[str, Any] | None]:
         """Runs main() in `root` on two kernel-log readings; each cold start answers the next of `starts` or raises
-        `error`."""
+        `error`; the step after the last stop answers the first of `idle` or a card held awake."""
         readings: list[int] = []
         made: list[int] = []
 
@@ -125,6 +153,7 @@ class MainTests(unittest.TestCase):
                                         str(root / "sycl_probe"), "--out", str(out), *argv]), \
              patch.object(cold_starts, "kernel_log", side_effect=fake_log), \
              patch.object(cold_starts, "cold_start", side_effect=fake_start), \
+             patch.object(cold_starts, "idle_and_wake", side_effect=lambda *_: (idle or [Held.HELD])[0]), \
              patch("builtins.print"):
             code = cold_starts.main()
         return code, (json.loads((out / "cold-starts.json").read_text())
@@ -168,6 +197,19 @@ class MainTests(unittest.TestCase):
                 "start 1: its engine had not ended 180 s after the server's stop",
                 "start 1: 0000:03:00.0 has 0.72 GiB free, under 1"])
 
+    def test_a_card_that_fell_asleep_and_did_not_come_back_fails_with_it_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, facts = self.run_main(pathlib.Path(tmp), ["--starts", "1"], [start()], [[]], idle=[Held.LOST])
+            self.assertEqual(code, 1)
+            assert facts is not None
+            self.assertEqual((facts["pass"], facts["idle"], facts["driver_lines"]), (False, [Held.LOST], []))
+            report = (pathlib.Path(tmp) / "out" / "restart.log").read_text()
+            self.assertIn("the card at 0000:12:00.0: fell asleep 17 s after the last stop and DID NOT come back when read",
+                          report)
+            self.assertTrue(report.splitlines()[-1].startswith(
+                "FAIL: the card at 0000:12:00.0 fell asleep after the last stop and did not come back when read"),
+                report[-300:])
+
     def test_a_server_that_did_not_come_up_exits_2_and_says_so(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = pathlib.Path(tmp) / "out"
@@ -182,6 +224,61 @@ class MainTests(unittest.TestCase):
                 "cold_starts.py", "--engine", "reference=/x.json", "--probe", "/p", "--out", tmp]), \
                 patch("builtins.print"), patch("sys.stderr"):
             self.assertEqual(cold_starts.main(), 2)
+
+
+class EngineAccountTests(unittest.TestCase):
+    def test_the_engine_s_account_is_taken_from_the_lines_of_its_start(self):
+        lines = ("glm fast: CUDA0: 1524 MiB too soon\n"
+                 "maya serve: CUDA0: 1558 MiB of VRAM free with everything loaded\n"
+                 "glm vram: prompt 27 tokens read in 4.3 s; VRAM free CUDA0 1.5 of 23.9 GB before, 1.2 after\n"
+                 "glm vram: prompt 26 tokens read in 3.4 s; VRAM free CUDA0 1.2 of 23.9 GB before, 1.2 after\n")
+        self.assertEqual(cold_starts.engine_report(lines),
+                         {"loaded_free_mib": 1558, "free_gib_after_the_prompt": 1.2})
+        self.assertEqual(cold_starts.engine_report("nothing of the kind\n"),
+                         {"loaded_free_mib": None, "free_gib_after_the_prompt": None})
+        self.assertEqual(cold_starts.account(None), "")
+        said = cold_starts.account(cold_starts.engine_report(lines))
+        self.assertTrue(said.startswith("; ") and "1558 MiB" in said and "1.2 GiB" in said, said)
+        self.assertNotIn("GiB", cold_starts.account(cold_starts.engine_report("CUDA0: 1558 MiB of VRAM free with "
+                                                                     "everything loaded\n")))
+
+
+class IdleAndWakeTests(unittest.TestCase):
+    def test_a_card_that_stays_awake_is_said_so_and_not_read_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = pathlib.Path(tmp) / "runtime_status"
+            status.write_text("active\n")
+            probe = pathlib.Path(tmp) / "sycl_probe"
+            probe.write_text("#!/bin/sh\nexit 3\n")
+            probe.chmod(probe.stat().st_mode | stat.S_IXUSR)
+            card = cold_starts.idle_and_wake("0000:03:00.0", probe, 0, status)
+            self.assertEqual(cold_starts.idle_and_wake("0000:ff:00.0", probe, 0, pathlib.Path(tmp) / "none"),
+                             {"pci": "0000:ff:00.0", "went_to_sleep": False, "power_state": "absent", "after": 0.0})
+        self.assertEqual((card["went_to_sleep"], card["power_state"], "woke" in card), (False, "active", False))
+
+    def test_a_card_that_fell_asleep_is_read_again(self):
+        line = ("[{}] lz=1 platform='x' name='y' driver='z' mem=23.91GiB free={}GiB max_alloc=22.7GiB pci={}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            status = pathlib.Path(tmp) / "runtime_status"
+            status.write_text("suspended\n")
+            probe = pathlib.Path(tmp) / "sycl_probe"
+            probe.write_text("#!/bin/sh\necho 'gpu devices: 1'\necho \"" + line.format(0, "22.31", "0000:03:00.0")
+                             + "\"\n")
+            probe.chmod(probe.stat().st_mode | stat.S_IXUSR)
+            card = cold_starts.idle_and_wake("0000:03:00.0", probe, 0, status)
+            probe.write_text("#!/bin/sh\necho 'gpu devices: 0'\n")
+            probe.chmod(probe.stat().st_mode | stat.S_IXUSR)
+            lost = cold_starts.idle_and_wake("0000:03:00.0", probe, 0, status)
+        self.assertEqual((card["went_to_sleep"], card["woke"], card["free_gib_after_wake"]), (True, True, 22.31))
+        self.assertEqual((lost["went_to_sleep"], lost["woke"], lost["free_gib_after_wake"]), (True, False, None))
+
+
+class ReportLines(unittest.TestCase):
+    def test_the_line_of_a_card_after_the_last_stop(self):
+        self.assertEqual(cold_starts.after_the_last_stop(Held.HELD),
+                         "did not fall asleep within 60 s of the last stop (its power state: active); not read again")
+        back = cold_starts.after_the_last_stop(Held.BACK)
+        self.assertTrue("14 s after the last stop" in back and "22.31 GiB free" in back, back)
 
 
 if __name__ == "__main__":

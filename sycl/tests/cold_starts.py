@@ -2,17 +2,22 @@
 """Maya's server started cold on this port's engine, in a row, with the kernel log read around them.
 
     python3 sycl/tests/cold_starts.py --engine sycl=<config>.json --probe <build>/sycl_probe --out <dir>
-        [--starts 2] [--port 8097] [--load-seconds 1500] [--free-gib 1.0] [--max-tokens 64]
+        [--starts 2] [--port 8097] [--load-seconds 1500] [--free-gib 1.0] [--max-tokens 64] [--sleep-seconds 60]
 
 A start is cold when no engine is running before it. Each one: the server from the config (as known_patterns.py
 starts it), /health in service, one question answered over HTTP, then each card's free memory read with the probe's
 `--free` (the cards' figures alone: nothing is allocated); then the server is stopped and its engine has ended before
-the next start. The kernel log (journalctl -k) is read before the first start and after the last stop, as lines
-without their stamps; the delta is what the second reading has beyond the first.
+the next start. What the engine itself says of its card's free memory (with everything loaded, and after the prompt)
+is kept from the lines it wrote to its log during that start. After the last stop the harness waits up to
+--sleep-seconds for each card to fall asleep on its own and, when one has, reads it again, which wakes it: a card
+that does not come back fails the run, and one that stays awake (a desktop holds it) is said so. The kernel log
+(journalctl -k) is read before the first start and after that last reading, as lines without their stamps; the delta
+is what the second reading has beyond the first.
 
 It passes when every start answered, each engine ended at its server's stop, after each answer every card has at
-least --free-gib free, and no line of the delta has the graphics driver (xe) telling of a fault, an error, a reset
-or a hang. <dir>/restart.log says each start and the verdict, <dir>/dmesg-delta.log holds the delta, and
+least --free-gib free, every card that fell asleep came back, and no line of the delta has the graphics driver (xe)
+telling of a fault, an error, a reset, a hang or a card it could not wake. <dir>/restart.log says each start and the
+verdict, <dir>/dmesg-delta.log holds the delta, and
 <dir>/cold-starts.json the facts. Exit 0 when it passes, 1 when it does not, 2 when a server did not come up.
 """
 import argparse
@@ -35,8 +40,11 @@ STAMP = re.compile(r"\[\s*[\d.]+\] \S+ kernel: (.*)")
 DRIVER_LINE = re.compile(r"xe \S+: (.*)")
 DUMP_LINE = re.compile(r"\s{10,}(?:ASID|Faulted Address|FaultType|AccessType|FaultLevel|EngineClass|EngineInstance"
                        r"|ClientType|SourceType|Physical Address|Aux Data):")
-TROUBLE = re.compile(r"Fault|ERROR|reset|hung|hang|wedged|timed?\s?out|CAT error", re.IGNORECASE)
+TROUBLE = re.compile(r"Fault|ERROR|reset|hung|hang|wedged|timed?\s?out|CAT error|underflow|device inaccessible|giving up",
+                     re.IGNORECASE)
 FREE_LINE = re.compile(r"free=(-?[\d.]+)GiB .*pci=(\S+)")
+LOADED = re.compile(r"(\d+) MiB of VRAM free with everything loaded")
+PROMPT_READ = re.compile(r"VRAM free CUDA\d [\d.]+ of [\d.]+ GB before, ([\d.]+) after")
 ENGINE_EXIT, FAILED_EXIT = 2, 1
 
 
@@ -74,9 +82,58 @@ def free_memory(probe: pathlib.Path) -> dict[str, float]:
     return {pci: float(gib) for gib, pci in FREE_LINE.findall(run.stdout)}
 
 
-def cold_start(config: pathlib.Path, exe: pathlib.Path, port: int, log: pathlib.Path, load_seconds: int,
-               question: str, max_tokens: int, probe: pathlib.Path) -> dict[str, Any]:
+def engine_report(text: str) -> dict[str, Any]:
+    """What the engine says of its card's free memory in the lines it wrote during one start: what it had free with
+    everything loaded (MiB), and what after the last prompt it read (GiB); None for a figure the lines do not hold."""
+    loaded, after = LOADED.findall(text), PROMPT_READ.findall(text)
+    return {"loaded_free_mib": int(loaded[-1]) if loaded else None,
+            "free_gib_after_the_prompt": float(after[-1]) if after else None}
+
+
+def account(report: dict[str, Any] | None) -> str:
+    """The engine's account for the report's line of a start: '' when it gave none."""
+    if not report or report["loaded_free_mib"] is None:
+        return ""
+    after = report["free_gib_after_the_prompt"]
+    said = f"; the engine's own account: {report['loaded_free_mib']} MiB free with everything loaded"
+    return said + (f", {after:.1f} GiB after the prompt" if after is not None else "")
+
+
+def idle_and_wake(pci: str, probe: pathlib.Path, seconds: int,
+                  status: pathlib.Path | None = None) -> dict[str, Any]:
+    """After the last stop: whether the card at `pci` falls asleep on its own within `seconds` (its runtime status
+    read each second), and, when it has, whether it answers the probe's reading again, which wakes it. A card that
+    stays awake is held by something (a desktop): said so, and not counted against the run."""
+    status = status or pathlib.Path("/sys/bus/pci/devices") / pci / "power/runtime_status"
     t0 = time.monotonic()
+    state = status.read_text().strip() if status.is_file() else "absent"
+    while state not in ("suspended", "absent") and time.monotonic() - t0 < seconds:
+        time.sleep(1)
+        state = status.read_text().strip()
+    card: dict[str, Any] = {"pci": pci, "went_to_sleep": state == "suspended", "power_state": state,
+                            "after": round(time.monotonic() - t0, 1)}
+    if card["went_to_sleep"]:
+        again = free_memory(probe)
+        card.update(woke=pci in again, free_gib_after_wake=again.get(pci))
+    return card
+
+
+def after_the_last_stop(card: dict[str, Any]) -> str:
+    """The report's line on a card after the last stop: whether it fell asleep, and came back."""
+    if not card["went_to_sleep"]:
+        return (f"did not fall asleep within {card['after']:.0f} s of the last stop (its power state: "
+                f"{card['power_state']}); not read again")
+    if not card["woke"]:
+        return f"fell asleep {card['after']:.0f} s after the last stop and DID NOT come back when read"
+    return (f"fell asleep {card['after']:.0f} s after the last stop and came back when read, with "
+            f"{card['free_gib_after_wake']:.2f} GiB free")
+
+
+def cold_start(config: pathlib.Path, exe: pathlib.Path, port: int, log: pathlib.Path, load_seconds: int,
+               question: str, max_tokens: int, probe: pathlib.Path,
+               engine_log: pathlib.Path | None = None) -> dict[str, Any]:
+    t0 = time.monotonic()
+    mark = engine_log.stat().st_size if engine_log is not None and engine_log.is_file() else 0
     with Server(config, port, log, load_seconds):
         body = {"messages": [{"role": "user", "content": question}], "max_tokens": max_tokens, "temperature": 0,
                 "stream": False, "chat_template_kwargs": {"enable_thinking": False}}
@@ -84,16 +141,24 @@ def cold_start(config: pathlib.Path, exe: pathlib.Path, port: int, log: pathlib.
         choice = ((reply or {}).get("choices") or [{}])[0]
         text = ((choice.get("message") or {}).get("content")) or ""
         free = free_memory(probe)
+    written = ""
+    if engine_log is not None and engine_log.is_file():
+        with engine_log.open("rb") as stream:
+            stream.seek(mark)
+            written = stream.read().decode("utf-8", "replace")
     return {"status": status, "text": text[:300], "free_gib": free, "seconds": round(time.monotonic() - t0),
-            "engine_ended": engine_gone(exe)}
+            "engine_ended": engine_gone(exe), "engine_report": engine_report(written)}
 
 
-def judge(starts: list[dict[str, Any]], bad: list[str], free_gib: float) -> tuple[bool, list[str]]:
+def judge(starts: list[dict[str, Any]], bad: list[str], free_gib: float,
+          idle: list[dict[str, Any]] | tuple[dict[str, Any], ...] = ()) -> tuple[bool, list[str]]:
     why = [f"start {i + 1} answered nothing (HTTP {s['status']})" for i, s in enumerate(starts) if not s["text"].strip()]
     why += [f"start {i + 1}: its engine had not ended 180 s after the server's stop" for i, s in enumerate(starts)
             if not s["engine_ended"]]
     why += [f"start {i + 1}: {pci} has {gib:.2f} GiB free, under {free_gib:g}" for i, s in enumerate(starts)
             for pci, gib in s["free_gib"].items() if gib < free_gib]
+    why += [f"the card at {card['pci']} fell asleep after the last stop and did not come back when read"
+            for card in idle if card["went_to_sleep"] and not card["woke"]]
     why += [f"the kernel log gained {len(bad)} line(s) of the driver: {bad[0][:160]}", *bad] if bad else []
     return bool(starts) and not why, why
 
@@ -109,6 +174,8 @@ def main() -> int:
     ap.add_argument("--load-seconds", type=int, default=1500)
     ap.add_argument("--free-gib", type=float, default=1.0)
     ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--sleep-seconds", type=int, default=60,
+                    help="how long to wait after the last stop for each card to fall asleep on its own")
     ap.add_argument("--question", default=QUESTION)
     args = ap.parse_args()
     engines = dict(e.split("=", 1) for e in args.engine)
@@ -116,14 +183,15 @@ def main() -> int:
         print("cold starts: --engine sycl=<config> once", file=sys.stderr)
         return ENGINE_EXIT
     config = pathlib.Path(engines["sycl"])
-    exe = pathlib.Path(json.loads(config.read_text(encoding="utf-8-sig"))["exe"])
+    cfg = json.loads(config.read_text(encoding="utf-8-sig"))
+    exe, engine_log = pathlib.Path(cfg["exe"]), pathlib.Path(cfg["log"]) if cfg.get("log") else None
     args.out.mkdir(parents=True, exist_ok=True)
     before = kernel_log()
     starts: list[dict[str, Any]] = []
     try:
         for i in range(args.starts):
             start = cold_start(config, exe, args.port, args.out / f"start-{i + 1}.server.log", args.load_seconds,
-                               args.question, args.max_tokens, pathlib.Path(args.probe))
+                               args.question, args.max_tokens, pathlib.Path(args.probe), engine_log)
             starts.append(start)
             print(f"start {i + 1}: HTTP {start['status']}, {len(start['text'])} characters in {start['seconds']} s; "
                   f"free {start['free_gib']}; the engine ended: {start['engine_ended']}", flush=True)
@@ -131,18 +199,22 @@ def main() -> int:
         args.out.joinpath("restart.log").write_text(f"a server did not come up: {exc}\n", encoding="utf-8")
         print(f"cold starts: a server did not come up: {exc}", file=sys.stderr)
         return ENGINE_EXIT
+    idle = [idle_and_wake(pci, pathlib.Path(args.probe), args.sleep_seconds)
+            for pci in sorted({pci for start in starts for pci in start["free_gib"]})]
     gained = delta(before, kernel_log())
     bad = trouble(gained)
-    passed, why = judge(starts, bad, args.free_gib)
+    passed, why = judge(starts, bad, args.free_gib, idle)
     args.out.joinpath("dmesg-delta.log").write_text("".join(line + "\n" for line in gained), encoding="utf-8")
     args.out.joinpath("cold-starts.json").write_text(json.dumps(
-        {"pass": passed, "starts": starts, "free_gib": args.free_gib, "driver_lines": bad, "why": why}, indent=1),
-        encoding="utf-8")
+        {"pass": passed, "starts": starts, "free_gib": args.free_gib, "idle": idle, "driver_lines": bad, "why": why},
+        indent=1), encoding="utf-8")
     lines = [f"start {i + 1}: HTTP {s['status']}, answered {'yes' if s['text'].strip() else 'nothing'} in "
              f"{s['seconds']} s; free after the answer "
              + (", ".join(f"{pci} {gib:.2f} GiB" for pci, gib in s["free_gib"].items()) or "not read")
              + f"; the engine ended: {'yes' if s['engine_ended'] else 'NO'}; the answer: {s['text'][:120]!r}"
+             + account(s.get("engine_report"))
              for i, s in enumerate(starts)]
+    lines += [f"the card at {card['pci']}: {after_the_last_stop(card)}" for card in idle]
     lines.append(f"the kernel log gained {len(gained)} line(s); the driver's lines of fault, error, reset or hang: "
                  f"{len(bad)}")
     lines += [f"   {line}" for line in bad]
