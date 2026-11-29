@@ -174,6 +174,7 @@ struct WinArgs {
     // the caller's (the scratch's takes a window's).  Each group's weights decoded once per kTok of its rows
     bool rows = false;
     float* u = nullptr;
+    int max_rows = 0;   // (rows) the most rows a group has: blocks sized for 2 / 4 when that few (0: 8)
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// (WinArgs::rows) whether win_experts takes such a launch: the shapes, the gate's and the up's K, the counters for

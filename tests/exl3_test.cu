@@ -2314,6 +2314,7 @@ void bench_win() {
                 w.T = n;
                 w.k = 1;
                 w.max_groups = RG;
+                w.max_rows = rr;
                 w.n_embd = E;
                 w.n_ff = F;
                 w.limit = 10.0f;

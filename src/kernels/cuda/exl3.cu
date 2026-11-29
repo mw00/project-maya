@@ -4100,7 +4100,7 @@ bool win_rows_covered(const WinArgs& a) {
         a.n_ff % kCols != 0 || a.n_embd > kMaxMoeK || a.n_ff > kMaxMoeK || a.lay.k2[0] != a.lay.k2[1] ||
         kCntGU + (size_t) a.max_groups * (a.n_ff / kCols) > kCounters)
         return false;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     int gS, gkr, dS, dkr;   // (xsplit_set's check, without its message)
     xsplit(a.n_embd, gS, gkr);
     xsplit(a.n_ff, dS, dkr);
@@ -4156,7 +4156,8 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
         w.svh[r] = a.lay.svh[r];
         w.tr[r] = a.lay.trellis[r];
     }
-    w.T = a.T;
+    // (win_tok's blocks: the most entries a group holds - a window's T; rows: its largest group, WinArgs::max_rows)
+    w.T = a.rows ? (a.max_rows > 0 ? a.max_rows : kTok) : a.T;
     w.k = a.k;
     w.n_embd = a.n_embd;
     w.n_ff = a.n_ff;
