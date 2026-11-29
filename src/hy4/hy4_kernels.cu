@@ -786,6 +786,24 @@ float* hc_part_buf(int T) {
     }
     return b.first;
 }
+// hc_fin_a's warp sums (16 floats a token), a buffer a device, grown as needed
+float* hc_wsum_buf(int T) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static std::mutex mu;
+    static std::map<int, std::pair<float*, size_t>> bufs;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& b = bufs[dev];
+    const size_t need = (size_t) 16 * std::max(T, 1024);
+    if (b.second < need) {
+        if (b.first) cudaFree(b.first);
+        b.first = nullptr;
+        b.second = 0;
+        if (cudaMalloc(&b.first, need * sizeof(float)) != cudaSuccess) return nullptr;
+        b.second = need;
+    }
+    return b.first;
+}
 // grid (kPostBlocks, T): every block the RMS of y's row (12 KB from L2), then its slice: x[s] += y r w post[s]
 // (yo: the normed y written there too - the debug read-outs)
 constexpr int kPostBlocks = 12;
@@ -2640,6 +2658,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
 void hc_reserve(int T) {
     (void) hc_part_buf(T);
     (void) hc_cnt_buf(T);
+    (void) hc_wsum_buf(T);
 }
 bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
             float hc_eps, float mag, float* cur, float* post, cudaStream_t s, const float* norm_w, float norm_eps,
@@ -2662,13 +2681,7 @@ bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* 
         else hc_part_kernel<false><<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc * E, 2 * hc, fn, part);
         static const bool split = !(std::getenv("HY4_HC_SPLIT") && std::getenv("HY4_HC_SPLIT")[0] == '0');
         if (split && norm_w != nullptr && E <= 512 * 8 && E % 32 == 0 && T <= 4096) {
-            static float* wsum = nullptr;
-            static int wsum_T = 0;
-            if (T > wsum_T) {
-                if (wsum) cudaFree(wsum);
-                wsum_T = std::max(T, 1024);
-                if (cudaMalloc(&wsum, sizeof(float) * 16 * (size_t) wsum_T) != cudaSuccess) wsum = nullptr, wsum_T = 0;
-            }
+            float* wsum = hc_wsum_buf(T);
             if (wsum) {
                 hc_fin_a_kernel<<<dim3(16 / kFinSplitW, (unsigned) T), 32 * kFinSplitW, 0, s>>>(
                     x, hc, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum);
