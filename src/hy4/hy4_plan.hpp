@@ -113,6 +113,13 @@ int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base) {
 /// states a token), its residual, the hidden states it reads and its output - five F32 rows a token.
 inline double mtp_rows_bytes(long long chunk, long long n_embd) { return (double) chunk * (double) n_embd * 5 * 4; }
 
+/// The MTP block's own VRAM by its file: `layer` = its bytes as the engine's layer_bytes counts them (its tensors, 256
+/// a tensor, its caches), `kept` = the part of them (256 a tensor included) in tensors already quantized in the file.
+/// A BF16 matrix is rounded to Q8_0 at load, so the plan counts 0.56 of the block - as it always has for the BF16
+/// block of the download (kept 0: the same bytes).  A quantized tensor (a block made Q3_K / Q8_0 by hand, #1295) loads
+/// as it is: its whole size, not 0.56 of it - the plan's room for it came out ~0.75 GB short on a 1.69 GB block.
+inline double mtp_block_bytes(double layer, double kept) { return 0.56 * (layer - kept) + kept; }
+
 /// The indexed layers' dense prompt path (S = Q K^T over every key a sub-batch of `sub` tokens may see, on the tensor
 /// cores, the indexer's picks kept by a mask): what its buffers come to for a span of `dense` key positions at most.
 /// The engine's plan counts them and its scratch allocates them from these same three, so a span the plan took is a
