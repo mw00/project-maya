@@ -9,18 +9,23 @@ after its first pieces followed by a look at /health and another request, and a 
 not JSON); an empty prompt is asked as well, which maya's server answers rather than rejects.
 
     python3 sycl/tests/real_queries.py --pack ~/models/glm-maya-xs/pack --engine sycl=<config>.json --out <dir> \
-        [--port 8097] [--needle-tokens 8192] [--context-tokens N] [--only id,id]
+        [--port 8097] [--needle-tokens 8192] [--context-tokens N] [--only id,id] [--repeat N]
 
-Two transcripts, the reference's and the port's, are judged against each other with
-    python3 sycl/tests/real_queries.py --compare <reference>/real-queries.json <sycl>/real-queries.json
+The seven verifiable checks that take seconds (the questions, the code and the JSON requests) are asked --repeat times
+(default 1) in one run of the server: with the processor lane on, the model's answer to a question whose two best
+tokens are close changes from one asking to the next, on maya's own engine too, and one asking of each engine decides
+nothing. Transcripts are judged against each other with
+    python3 sycl/tests/real_queries.py --compare <reference>/real-queries.json <sycl>/real-queries.json \
+        [--pairs <reference 2>/real-queries.json <sycl 2>/real-queries.json ...]
 
 A run passes when every verifiable answer is right, the code compiles and passes its test, the JSON parses, the needle
 is found, the streamed answer arrives in pieces, the malformed request gets a 4xx status, the empty prompt an answer or
-a 4xx with /health well after it, and after the cancel /health answers 200 and the next request is answered. At this
-quantization the model itself misses a verifiable answer now and then, on maya's own engine too, so two runs are
-judged against each other: the port passes that when it loses no verifiable answer the reference gets right and passes
-every check that is not a verifiable answer; what the reference itself gets wrong is listed. The transcript and the
-verdict are in <dir>/real-queries.json, written
+a 4xx with /health well after it, and after the cancel /health answers 200 and the next request is answered. Two
+engines are judged by their transcripts (further pairs with --pairs), over every asking of each check: a check that is
+not a verifiable answer must pass every time on the port; a verifiable check the reference passes every time it was
+asked, the port must pass all but one of as many (one slip of the model's own is borne, none when each was asked
+once); a verifiable check the reference itself slips on, the port must pass at least once less than the reference.
+What the reference itself gets wrong is listed. The transcript and the verdict are in <dir>/real-queries.json, written
 after every check; a request that fails or runs into its time limit is a failed check that keeps the error's text. The
 exit code is 0 when it passes, 1 when it does not, 2 when the server did not come up or the needle needs more tokens
 than the context has room for (the port runs a prompt token by token: 8K tokens take about half an hour). The needle
@@ -124,6 +129,12 @@ def check_code(text: str, workdir: pathlib.Path) -> dict[str, Any]:
             "fenced": source != text, "tail": tail, "answer": text[:4000]}
 
 
+def uncompiled_code(text: str, error: SyntaxError) -> dict[str, Any]:
+    """The code check's result for an answer that is not Python: the interpreter's line, and the code itself."""
+    return {"id": "code-compiled-and-tested", "pass": False, "returncode": None, "tail": [str(error)],
+            "answer": text[:4000]}
+
+
 def check_json(text: str) -> dict[str, Any]:
     try:
         got = json.loads(text.strip())
@@ -165,7 +176,7 @@ def context_tokens(config: pathlib.Path) -> int:
 
 
 def verdict(checks: list[dict[str, Any]]) -> dict[str, Any]:
-    failed = [c["id"] for c in checks if not c["pass"]]
+    failed = list(dict.fromkeys(c["id"] for c in checks if not c["pass"]))
     return {"pass": not failed and bool(checks), "failed": failed, "total": len(checks),
             "passed": len(checks) - len(failed)}
 
@@ -174,21 +185,44 @@ VERIFIABLE = ("capital-of-australia", "author-of-hamlet", "symbol-of-gold", "tra
               "code-compiled-and-tested", "json-only", "needle-8k")
 
 
+def tally(checks: list[dict[str, Any]]) -> dict[str, tuple[int, int]]:
+    """By check id, in order of first appearance: how many of its entries pass, and how many there are."""
+    out: dict[str, list[int]] = {}
+    for check in checks:
+        count = out.setdefault(check["id"], [0, 0])
+        count[0] += int(bool(check["pass"]))
+        count[1] += 1
+    return {check_id: (passed, total) for check_id, (passed, total) in out.items()}
+
+
+def needed(reference: tuple[int, int]) -> int:
+    """Of how many of its askings the port must pass a verifiable check that the reference passed `reference[0]` of
+    `reference[1]`: all but one when the reference never slipped and was asked more than once (one slip of the model's
+    own is borne), the one asking when it was asked once, and one less than the reference when the reference slipped."""
+    right, asked = reference
+    if right == asked:
+        return asked - 1 if asked > 1 else 1
+    return max(right - 1, 0)
+
+
 def compare(reference: list[dict[str, Any]], port: list[dict[str, Any]]) -> dict[str, Any]:
-    """The port's checks beside the reference's, as the pattern harness judges them: a verifiable answer that the
-    reference gets right and the port does not is lost; what the reference itself gets wrong is listed (the model misses
-    some at this quantization, on maya's own engine too); every check of the port that is not a verifiable answer must
-    pass, and its transcript must hold every verifiable one."""
-    right = {check["id"] for check in reference if check["pass"]}
-    held = {check["id"] for check in port}
-    return {"pass": not [c for c in port if c["id"] in VERIFIABLE and not c["pass"] and c["id"] in right]
+    """The port's checks beside the reference's, as the pattern harness judges them, over every asking of each
+    (`tally`): a verifiable check the port passes fewer times than `needed` says of the reference's count is lost;
+    what the reference itself gets wrong is listed (the model misses some at this quantization, on maya's own engine
+    too); every check of the port that is not a verifiable answer must pass every time, and its transcript must hold
+    every verifiable one. A verifiable check the reference was never asked is not judged against it."""
+    theirs, mine = tally(reference), tally(port)
+    lost = [c for c in VERIFIABLE if c in theirs and c in mine and mine[c][0] < needed(theirs[c])]
+    return {"pass": not lost
             and not [c for c in port if c["id"] not in VERIFIABLE and not c["pass"]]
-            and not [c for c in VERIFIABLE if c not in held],
-            "lost": [check["id"] for check in port if check["id"] in VERIFIABLE and not check["pass"] and check["id"] in right],
-            "reference_fails": [c for c in VERIFIABLE if c in {x["id"] for x in reference} and c not in right],
-            "port_fails": [check["id"] for check in port if not check["pass"]],
+            and not [c for c in VERIFIABLE if c not in mine],
+            "lost": lost,
+            "reference_fails": [c for c in VERIFIABLE if c in theirs and theirs[c][0] < theirs[c][1]],
+            "port_fails": [c for c, (passed, total) in mine.items() if passed < total],
             "other_fails": [check["id"] for check in port if check["id"] not in VERIFIABLE and not check["pass"]],
-            "missing": [c for c in VERIFIABLE if c not in held]}
+            "missing": [c for c in VERIFIABLE if c not in mine],
+            "counts": {c: {"reference": list(theirs[c]) if c in theirs else None,
+                           "port": list(mine[c]) if c in mine else None} for c in VERIFIABLE}}
 
 
 def main() -> int:
@@ -204,15 +238,30 @@ def main() -> int:
     ap.add_argument("--only", default="", help="comma-separated check ids (default: all)")
     ap.add_argument("--compare", nargs=2, type=pathlib.Path, metavar=("REFERENCE", "SYCL"),
                     help="judge two transcripts against each other (the reference's, then the port's) and exit")
+    ap.add_argument("--pairs", nargs="+", type=pathlib.Path, default=[], metavar="PATH",
+                    help="with --compare: further transcripts, each reference's before the port's, counted with the two")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="how many times to ask the questions and the code and JSON requests (default: 1)")
     a = ap.parse_args()
     if a.compare:
-        reference, port = (json.loads(path.read_text(encoding="utf-8"))["checks"] for path in a.compare)
+        transcripts = [json.loads(path.read_text(encoding="utf-8"))["checks"] for path in [*a.compare, *a.pairs]]
+        if len(transcripts) % 2:
+            ap.error("--pairs takes an even number of transcripts, each reference's before the port's")
+        reference = [check for i in range(0, len(transcripts), 2) for check in transcripts[i]]
+        port = [check for i in range(1, len(transcripts), 2) for check in transcripts[i]]
         result = compare(reference, port)
         print(f"glm queries compared: {'pass' if result['pass'] else 'FAIL'} - lost from the reference: "
               f"{result['lost']}; the reference itself fails {result['reference_fails']}; the port's checks that are not "
               f"verifiable answers and fail: {result['other_fails']}; verifiable checks the port's transcript lacks: "
               f"{result['missing']}")
+        for check_id, count in result["counts"].items():
+            if count["port"]:
+                said = [f"{where} {count[where][0]} of {count[where][1]}" for where in ("port", "reference")
+                        if count[where]]
+                print(f"   {check_id}: {', '.join(said)}")
         return 0 if result["pass"] else kp.FAILED_EXIT
+    if a.repeat < 1:
+        ap.error("--repeat is at least 1")
     if a.pack is None or a.out is None:
         ap.error("--pack and --out are needed")
     tok, _ = ga.tokenizer_and_template(a.pack)
@@ -252,12 +301,6 @@ def main() -> int:
                       flush=True)
 
             short = 900.0
-            for check_id, prompt, want in FACTS:
-                run(check_id, chat_body(user(prompt), 60), short,
-                    lambda status, reply, check_id=check_id, want=want: dict(answer_is_alone(check_id, want, answer_text(reply))
-                                                                           if status == 200 else
-                                                                           {"id": check_id, "pass": False, "wanted": want,
-                                                                            "answer": str(reply)[:400]}))
             work = a.out / f"{name}-code"
             work.mkdir(exist_ok=True)
 
@@ -267,12 +310,20 @@ def main() -> int:
                 try:
                     return check_code(answer_text(reply), work)
                 except SyntaxError as what:
-                    return {"id": "code-compiled-and-tested", "pass": False, "returncode": None, "tail": [str(what)]}
+                    return uncompiled_code(answer_text(reply), what)
 
-            run("code-compiled-and-tested", chat_body(user(CODE_PROMPT), 600), short, as_code)
-            run("json-only", chat_body(user(JSON_PROMPT), 100), short,
-                lambda status, reply: dict(check_json(answer_text(reply)), status=status) if status == 200 else
-                {"id": "json-only", "pass": False, "answer": str(reply)[:400]})
+            for repetition in range(1, a.repeat + 1):
+                if a.repeat > 1:
+                    print(f"{name}: the short verifiable checks, asking {repetition} of {a.repeat}", flush=True)
+                for check_id, prompt, want in FACTS:
+                    run(check_id, chat_body(user(prompt), 60), short,
+                        lambda status, reply, check_id=check_id, want=want: dict(
+                            answer_is_alone(check_id, want, answer_text(reply)) if status == 200 else
+                            {"id": check_id, "pass": False, "wanted": want, "answer": str(reply)[:400]}))
+                run("code-compiled-and-tested", chat_body(user(CODE_PROMPT), 600), short, as_code)
+                run("json-only", chat_body(user(JSON_PROMPT), 100), short,
+                    lambda status, reply: dict(check_json(answer_text(reply)), status=status) if status == 200 else
+                    {"id": "json-only", "pass": False, "answer": str(reply)[:400]})
             document, tokens = kp.needle_document(NEEDLE_SECRET, a.needle_tokens, encode)
             needle_prompt = ("Read the following inventory record and answer the question at the end.\n\n" + document +
                              "\n\nQuestion: what is the secret phrase written in the record above? "

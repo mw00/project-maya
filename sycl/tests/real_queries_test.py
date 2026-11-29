@@ -136,9 +136,43 @@ class Compare(unittest.TestCase):
         missing = rq.compare(self.transcript(), [c for c in self.transcript() if c["id"] != "needle-8k"])
         self.assertEqual((stream["pass"], stream["other_fails"]), (False, ["streamed-in-pieces"]))
         self.assertEqual((missing["pass"], missing["missing"]), (False, ["needle-8k"]))
-        self.assertEqual(rq.compare(self.transcript(), self.transcript()),
+        same = rq.compare(self.transcript(), self.transcript())
+        self.assertEqual({k: v for k, v in same.items() if k != "counts"},
                          {"pass": True, "lost": [], "reference_fails": [], "port_fails": [], "other_fails": [],
                           "missing": []})
+        self.assertEqual(same["counts"]["eggs-left"], {"reference": [1, 1], "port": [1, 1]})
+
+    def fives(self, failed: dict[str, int]) -> list[dict[str, Any]]:
+        return [{**c, "pass": c["id"] not in failed or repetition >= failed[c["id"]]}
+                for repetition in range(5) for c in self.transcript()]
+
+    def test_how_many_askings_the_port_must_pass(self):
+        self.assertEqual([rq.needed(count) for count in ((1, 1), (0, 1), (5, 5), (4, 5), (1, 5), (0, 5))],
+                         [1, 0, 4, 3, 0, 0])
+
+    def test_over_five_askings_one_slip_is_borne_where_the_reference_never_slips(self):
+        one = rq.compare(self.fives({}), self.fives({"eggs-left": 1}))
+        two = rq.compare(self.fives({}), self.fives({"eggs-left": 2}))
+        self.assertEqual((one["pass"], one["lost"], one["port_fails"], one["counts"]["eggs-left"]),
+                         (True, [], ["eggs-left"], {"reference": [5, 5], "port": [4, 5]}))
+        self.assertEqual((two["pass"], two["lost"]), (False, ["eggs-left"]))
+
+    def test_where_the_reference_slips_itself_the_port_must_pass_once_less_at_least(self):
+        same = rq.compare(self.fives({"train-arrival": 2}), self.fives({"train-arrival": 3}))
+        fewer = rq.compare(self.fives({"train-arrival": 2}), self.fives({"train-arrival": 4}))
+        self.assertEqual((same["pass"], same["reference_fails"], same["counts"]["train-arrival"]),
+                         (True, ["train-arrival"], {"reference": [3, 5], "port": [2, 5]}))
+        self.assertEqual((fewer["pass"], fewer["lost"]), (False, ["train-arrival"]))
+
+
+class UncompiledCode(unittest.TestCase):
+    def test_the_code_that_does_not_compile_is_kept_with_the_interpreter_s_line(self):
+        with self.assertRaises(SyntaxError) as raised:
+            compile("def add(a, b)\n    return a + b\n", "answer.py", "exec")
+        result = rq.uncompiled_code("def add(a, b)\n    return a + b\n", raised.exception)
+        self.assertEqual((result["id"], result["pass"], result["returncode"], result["answer"]),
+                         ("code-compiled-and-tested", False, None, "def add(a, b)\n    return a + b\n"))
+        self.assertIn("answer.py", result["tail"][0])
 
 
 class RawCall(unittest.TestCase):
@@ -188,6 +222,20 @@ class CommandLine(unittest.TestCase):
             lost = subprocess.run([*script, str(reference), str(port)], capture_output=True, text=True, timeout=60)
             same = subprocess.run([*script, str(reference), str(reference)], capture_output=True, text=True, timeout=60)
         self.assertEqual((lost.returncode, same.returncode), (1, 0))
+
+    def test_further_pairs_of_transcripts_are_counted_with_the_two(self):
+        right = [{"id": cid, "pass": True} for cid in rq.VERIFIABLE + Compare.OTHERS]
+        no_needle = [{**c, "pass": False} if c["id"] == "needle-8k" else c for c in right]
+        with tempfile.TemporaryDirectory() as d:
+            paths = [pathlib.Path(d) / f"{n}.json" for n in "abcd"]
+            for path, checks in zip(paths, (right, no_needle, right, right)):
+                path.write_text(json.dumps({"checks": checks, "verdict": {}}))
+            script = [sys.executable, str(pathlib.Path(rq.__file__)), "--compare", str(paths[0]), str(paths[1])]
+            pairs = subprocess.run([*script, "--pairs", str(paths[2]), str(paths[3])], capture_output=True,
+                                   text=True, timeout=60)
+            odd = subprocess.run([*script, "--pairs", str(paths[2])], capture_output=True, text=True, timeout=60)
+        self.assertEqual((pairs.returncode, odd.returncode), (0, 2))
+        self.assertIn("needle-8k: port 1 of 2, reference 2 of 2", pairs.stdout)
 
 
 if __name__ == "__main__":
