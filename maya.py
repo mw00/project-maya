@@ -12306,7 +12306,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
                  f"(the config keeps --parallel {par})")
         else:
             ok(f"answers at once: {par} (--parallel): each conversation up to {ctx // par:,} tokens of the "
-               f"{context_label(ctx)} context; no drafting while it is above 1")
+               f"{context_label(ctx)} context; no drafting while it is above 1; the engine starts fewer where the "
+               "VRAM left beside the model does not hold them all, and says so")
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
