@@ -2847,6 +2847,84 @@ bool verify_fused_kernels(cudaStream_t s, std::string& err) {
     return cudaGetLastError() == cudaSuccess;
 }
 
+__device__ __forceinline__ void tp_wait_u32(const volatile uint32_t* p, uint32_t target) {
+    while (*p < target) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(MAYA_USE_HIP)
+        __nanosleep(64);
+#endif
+    }
+}
+
+__global__ void tp_bcast_pub_kernel(const float* __restrict__ src, float* __restrict__ mapped_sum, int n,
+                                    uint32_t* __restrict__ mapped_flag0, uint32_t seq) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) mapped_sum[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *const_cast<volatile uint32_t*>(mapped_flag0) = seq;
+    }
+}
+
+__global__ void tp_bcast_wait_kernel(float* __restrict__ dst, const float* __restrict__ mapped_sum, int n,
+                                     const uint32_t* __restrict__ mapped_flag0, uint32_t seq) {
+    if (threadIdx.x == 0) tp_wait_u32(mapped_flag0, seq);
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = mapped_sum[i];
+}
+
+__global__ void tp_slave_allreduce_kernel(float* __restrict__ gp_out, float* __restrict__ mapped_part_gi,
+                                          const float* __restrict__ mapped_sum, int n,
+                                          uint32_t* __restrict__ mapped_flag_gi,
+                                          const uint32_t* __restrict__ mapped_flag0, uint32_t seq) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) mapped_part_gi[i] = gp_out[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *const_cast<volatile uint32_t*>(mapped_flag_gi) = seq;
+        tp_wait_u32(mapped_flag0, seq);
+    }
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) gp_out[i] = mapped_sum[i];
+}
+
+__global__ void tp_master_allreduce_kernel(float* __restrict__ g0_out, const float* __restrict__ mapped_parts,
+                                           int ngpu, int stride, int n, float* __restrict__ mapped_sum,
+                                           uint32_t* __restrict__ mapped_flags, uint32_t seq) {
+    if (threadIdx.x == 0) {
+        for (int g = 1; g < ngpu; ++g) tp_wait_u32(mapped_flags + g, seq);
+    }
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        float v = g0_out[i];
+        for (int g = 1; g < ngpu; ++g) v += mapped_parts[(size_t) g * (size_t) stride + (size_t) i];
+        g0_out[i] = v;
+        mapped_sum[i] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *const_cast<volatile uint32_t*>(mapped_flags) = seq;
+    }
+}
+
+void tp_bcast_pub(const float* src, float* mapped_sum, int n, uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s) {
+    tp_bcast_pub_kernel<<<1, 256, 0, s>>>(src, mapped_sum, n, mapped_flag0, seq);
+}
+
+void tp_bcast_wait(float* dst, const float* mapped_sum, int n, const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s) {
+    tp_bcast_wait_kernel<<<1, 256, 0, s>>>(dst, mapped_sum, n, mapped_flag0, seq);
+}
+
+void tp_slave_allreduce(float* gp_out, float* mapped_part_gi, const float* mapped_sum, int n, uint32_t* mapped_flag_gi,
+                        const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s) {
+    tp_slave_allreduce_kernel<<<1, 256, 0, s>>>(gp_out, mapped_part_gi, mapped_sum, n, mapped_flag_gi, mapped_flag0, seq);
+}
+
+void tp_master_allreduce(float* g0_out, const float* mapped_parts, int ngpu, int stride, int n, float* mapped_sum,
+                         uint32_t* mapped_flags, uint32_t seq, cudaStream_t s) {
+    tp_master_allreduce_kernel<<<1, 256, 0, s>>>(g0_out, mapped_parts, ngpu, stride, n, mapped_sum, mapped_flags, seq);
+}
+
 }  // namespace ling::k
 
 

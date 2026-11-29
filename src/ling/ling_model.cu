@@ -1765,6 +1765,34 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const int helpers = std::max(0, std::min(3, (int) std::thread::hardware_concurrency() / 4));
         tp_summer_ = std::make_unique<hy4::Summer>(helpers, cpus);
         tp_summer_->windows_solo(true);
+#if !defined(MAYA_USE_HIP)
+        if (std::getenv("LING_TP_DIRECT_OFF") == nullptr) {
+            const size_t mp_bytes = (size_t) ngpu * (size_t) kMaxWin * (size_t) E * sizeof(float);
+            const size_t ms_bytes = (size_t) kMaxWin * (size_t) E * sizeof(float);
+            const size_t mf_bytes = (size_t) ngpu * sizeof(uint32_t);
+            set_dev(gpus_[0].dev);
+            if (cudaHostAlloc((void**) &tp_mapped_part_, mp_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostAlloc((void**) &tp_mapped_sum_, ms_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostAlloc((void**) &tp_mapped_flags_, mf_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                std::memset(tp_mapped_flags_, 0, mf_bytes);
+                gpus_[0].host_allocs.push_back(tp_mapped_part_);
+                gpus_[0].host_allocs.push_back(tp_mapped_sum_);
+                gpus_[0].host_allocs.push_back(tp_mapped_flags_);
+                bool ok = true;
+                for (int gi = 0; gi < ngpu; ++gi) {
+                    set_dev(gpus_[(size_t) gi].dev);
+                    if (cudaHostGetDevicePointer((void**) &gpus_[(size_t) gi].tp_dev_part, tp_mapped_part_, 0) != cudaSuccess ||
+                        cudaHostGetDevicePointer((void**) &gpus_[(size_t) gi].tp_dev_sum, tp_mapped_sum_, 0) != cudaSuccess ||
+                        cudaHostGetDevicePointer((void**) &gpus_[(size_t) gi].tp_dev_flags, tp_mapped_flags_, 0) != cudaSuccess) {
+                        ok = false;
+                        break;
+                    }
+                }
+                tp_direct_ = ok;
+                if (tp_direct_) std::fprintf(stderr, "ling tp: direct mapped-PCIe signaling enabled\n");
+            }
+        }
+#endif
     }
 
     // Initialize CPU lane (threads = affinity physical cores - 2)
@@ -2767,6 +2795,78 @@ const float* Model::step(int token, int pos) {
     const int ngpu = (int) gpus_.size();
     if (o_.tp && ngpu > 1) {
         const int E = c_.n_embd;
+        if (tp_direct_) {
+            const uint32_t seq_base = tp_seq_;
+            tp_seq_ += (uint32_t) (1 + 2 * c_.n_layers);
+            std::mutex emu;
+            std::string eerr;
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    k::set_step(gp.d_step, token, pos, pos + 1, rope_delta_, gp.s);
+                    if (gi == 0) {
+                        if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_step, 1, gp.x, gp.s))
+                            throw std::runtime_error("emb_rows: type not supported");
+                        k::tp_bcast_pub(gp.x, gp.tp_dev_sum, E, gp.tp_dev_flags, seq_base + 1, gp.s);
+                    } else {
+                        k::tp_bcast_wait(gp.x, gp.tp_dev_sum, E, gp.tp_dev_flags, seq_base + 1, gp.s);
+                    }
+                    const int stride = kMaxWin * E;
+                    for (int il = 0; il < c_.n_layers; ++il) {
+                        Layer& l = gp.tp_layers[(size_t) il];
+                        if (il == 0) {
+                            hy::rmsnorm(gp.x, (size_t) E, 1, E, l.attn_norm, c_.eps, gp.cur, (size_t) E, gp.s, {gp.xq, gp.xd});
+                        } else {
+                            k::add_rmsnorm_q8(gp.x, gp.out, l.attn_norm, 1, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                        }
+                        if (l.kda) kda_decode(gp, l, il, false, false);
+                        else mla_decode(gp, l, il, false, false);
+                        const uint32_t seq_a = seq_base + 2u + (uint32_t) (2 * il);
+                        if (gi == 0) {
+                            k::tp_master_allreduce(gp.out, gp.tp_dev_part, ngpu, stride, E, gp.tp_dev_sum,
+                                                   gp.tp_dev_flags, seq_a, gp.s);
+                        } else {
+                            k::tp_slave_allreduce(gp.out, gp.tp_dev_part + (size_t) gi * (size_t) stride,
+                                                  gp.tp_dev_sum, E, gp.tp_dev_flags + gi, gp.tp_dev_flags, seq_a, gp.s);
+                        }
+                        k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, 1, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                        if (il < c_.n_dense_lead) ffn_dense_decode(gp, l, il, false, nullptr, true);
+                        else ffn_moe_decode(gp, l, il, false, nullptr, true);
+                        const uint32_t seq_f = seq_base + 3u + (uint32_t) (2 * il);
+                        if (gi == 0) {
+                            k::tp_master_allreduce(gp.out, gp.tp_dev_part, ngpu, stride, E, gp.tp_dev_sum,
+                                                   gp.tp_dev_flags, seq_f, gp.s);
+                        } else {
+                            k::tp_slave_allreduce(gp.out, gp.tp_dev_part + (size_t) gi * (size_t) stride,
+                                                  gp.tp_dev_sum, E, gp.tp_dev_flags + gi, gp.tp_dev_flags, seq_f, gp.s);
+                        }
+                    }
+                    if (gi == 0) {
+                        k::add_rmsnorm_q8(gp.x, gp.out, out_norm_, 1, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                        if (mtp_loaded_) {
+                            CK(cudaMemcpyAsync(gp.hn, gp.cur, (size_t) E * 4, cudaMemcpyDeviceToDevice, gp.s));
+                            k::store_hring(gp.hn, 1, E, mtp_.hring, MtpWeights::kRing, pos, gp.s);
+                            if ((int) mtp_tokens_.size() <= pos) mtp_tokens_.resize((size_t) (pos + 1), 0);
+                            mtp_tokens_[(size_t) pos] = token;
+                        }
+                        iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, 1, gp.xq, gp.xd, gp.logits,
+                                    (size_t) out_w_.n, nullptr, 1.0f};
+                        if (!iq::mv(&j, 1, gp.s)) throw std::runtime_error("output: type not supported");
+                    } else {
+                        CK(cudaStreamSynchronize(gp.s));
+                    }
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "step GPU" + std::to_string(gi) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            launches_per_tok_ = (unsigned long long) c_.n_layers * 14ULL;
+            check_route_and_fault("decode");
+            return gpus_[0].logits;
+        }
         for (int gi = 0; gi < ngpu; ++gi) {
             Gpu& gp = gpus_[(size_t) gi];
             set_dev(gp.dev);
@@ -5012,6 +5112,74 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     const int ngpu = (int) gpus_.size();
     if (o_.tp && ngpu > 1) {
         const int E = c_.n_embd;
+        const int w_n = W * E;
+        if (tp_direct_) {
+            const uint32_t seq_base = tp_seq_;
+            tp_seq_ += (uint32_t) (1 + 2 * c_.n_layers);
+            std::mutex emu;
+            std::string eerr;
+            tp_crew_->start([&](int gi) {
+                try {
+                    Gpu& gp = gpus_[(size_t) gi];
+                    set_dev(gp.dev);
+                    k::set_step_win(gp.d_step, gp.d_tok_win, gp.d_pos_win, tokens[0], W > 1 ? tokens[1] : 0,
+                                    W > 2 ? tokens[2] : 0, W > 3 ? tokens[3] : 0, W, pos0, rope_delta_, gp.s);
+                    if (gi == 0) {
+                        if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_tok_win, W, gp.x, gp.s))
+                            throw std::runtime_error("emb_rows_win: type not supported");
+                        k::tp_bcast_pub(gp.x, gp.tp_dev_sum, w_n, gp.tp_dev_flags, seq_base + 1, gp.s);
+                    } else {
+                        k::tp_bcast_wait(gp.x, gp.tp_dev_sum, w_n, gp.tp_dev_flags, seq_base + 1, gp.s);
+                    }
+                    const int stride = kMaxWin * E;
+                    for (int il = 0; il < c_.n_layers; ++il) {
+                        Layer& l = gp.tp_layers[(size_t) il];
+                        if (il == 0) {
+                            hy::rmsnorm(gp.x, (size_t) E, W, E, l.attn_norm, c_.eps, gp.cur, (size_t) E, gp.s, {gp.xq, gp.xd});
+                        } else {
+                            k::add_rmsnorm_q8(gp.x, gp.out, l.attn_norm, W, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                        }
+                        if (l.kda) kda_decode_win(gp, l, il, W, false);
+                        else mla_decode_win(gp, l, il, W, false);
+                        const uint32_t seq_a = seq_base + 2u + (uint32_t) (2 * il);
+                        if (gi == 0) {
+                            k::tp_master_allreduce(gp.out, gp.tp_dev_part, ngpu, stride, w_n, gp.tp_dev_sum,
+                                                   gp.tp_dev_flags, seq_a, gp.s);
+                        } else {
+                            k::tp_slave_allreduce(gp.out, gp.tp_dev_part + (size_t) gi * (size_t) stride,
+                                                  gp.tp_dev_sum, w_n, gp.tp_dev_flags + gi, gp.tp_dev_flags, seq_a, gp.s);
+                        }
+                        k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, W, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                        if (il < c_.n_dense_lead) ffn_dense_decode_win(gp, l, il, W, nullptr, true);
+                        else ffn_moe_decode_win(gp, l, il, W, nullptr, true);
+                        const uint32_t seq_f = seq_base + 3u + (uint32_t) (2 * il);
+                        if (gi == 0) {
+                            k::tp_master_allreduce(gp.out, gp.tp_dev_part, ngpu, stride, w_n, gp.tp_dev_sum,
+                                                   gp.tp_dev_flags, seq_f, gp.s);
+                        } else {
+                            k::tp_slave_allreduce(gp.out, gp.tp_dev_part + (size_t) gi * (size_t) stride,
+                                                  gp.tp_dev_sum, w_n, gp.tp_dev_flags + gi, gp.tp_dev_flags, seq_f, gp.s);
+                        }
+                    }
+                    if (gi == 0) {
+                        k::add_rmsnorm_q8(gp.x, gp.out, out_norm_, W, E, c_.eps, gp.cur, gp.xq, gp.xd, gp.s);
+                        if (mtp_loaded_) k::store_hring(gp.cur, W, E, mtp_.hring, MtpWeights::kRing, pos0, gp.s);
+                        iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, W, gp.xq, gp.xd, gp.logits,
+                                    (size_t) out_w_.n, nullptr, 1.0f};
+                        if (!iq::mv(&j, 1, gp.s)) throw std::runtime_error("output_win: type not supported");
+                    } else {
+                        CK(cudaStreamSynchronize(gp.s));
+                    }
+                } catch (const std::exception& e) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (eerr.empty()) eerr = "win GPU" + std::to_string(gi) + ": " + e.what();
+                }
+            });
+            tp_crew_->wait();
+            if (!eerr.empty()) throw std::runtime_error(eerr);
+            check_route_and_fault("step_window");
+            return gpus_[0].logits;
+        }
         const size_t w_floats = (size_t) W * (size_t) E;
         for (int gi = 0; gi < ngpu; ++gi) {
             Gpu& gp = gpus_[(size_t) gi];

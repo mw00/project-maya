@@ -179,6 +179,14 @@ void set_step_win(int* d_step, int* d_tok, int* d_pos, int t0, int t1, int t2, i
 /// Per-256 Q8_K activation quantization matching maya::ds4::par::quant bit-for-bit (for --lane-parity / --repeatable).
 void q8k_rows(const float* x, int rows, int k, int8_t* xq, float* xd, cudaStream_t s);
 
+/// Zero-CPU-sync mapped-PCIe direct signaling & AllReduce for --tp.
+void tp_bcast_pub(const float* src, float* mapped_sum, int n, uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s);
+void tp_bcast_wait(float* dst, const float* mapped_sum, int n, const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s);
+void tp_slave_allreduce(float* gp_out, float* mapped_part_gi, const float* mapped_sum, int n, uint32_t* mapped_flag_gi,
+                        const uint32_t* mapped_flag0, uint32_t seq, cudaStream_t s);
+void tp_master_allreduce(float* g0_out, const float* mapped_parts, int ngpu, int stride, int n, float* mapped_sum,
+                         uint32_t* mapped_flags, uint32_t seq, cudaStream_t s);
+
 /// Startup bit-for-bit self-check of fused kernels (add_rmsnorm_q8, add2_rmsnorm_q8, swiglu_clamp_out, kda_prep_full).
 /// Returns true on exact match; writes mismatch detail into `err` and returns false otherwise.
 bool verify_fused_kernels(cudaStream_t s, std::string& err);

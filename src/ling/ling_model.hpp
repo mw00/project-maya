@@ -325,6 +325,9 @@ private:
         size_t vram_pool_bytes = 0;
         std::vector<void*> dev_allocs;
         std::vector<void*> host_allocs;
+        float* tp_dev_part = nullptr;
+        float* tp_dev_sum = nullptr;
+        uint32_t* tp_dev_flags = nullptr;
         // decode scratch
         float *x = nullptr, *cur = nullptr, *out = nullptr, *hn = nullptr;
         int8_t *xq = nullptr, *xq2 = nullptr;
@@ -450,6 +453,11 @@ private:
     float* tp_part_host_ = nullptr;  // pinned [ngpu * tp_buf_rows_ * E]
     float* tp_sum_host_ = nullptr;   // pinned [tp_buf_rows_ * E]
     int tp_buf_rows_ = 0;
+    bool tp_direct_ = false;
+    float* tp_mapped_part_ = nullptr;
+    float* tp_mapped_sum_ = nullptr;
+    uint32_t* tp_mapped_flags_ = nullptr;
+    uint32_t tp_seq_ = 0;
     Layer& layer_at(int gi, int il) { return o_.tp ? gpus_[(size_t) gi].tp_layers[(size_t) il] : layers_[(size_t) il]; }
     const Layer& layer_at(int gi, int il) const { return o_.tp ? gpus_[(size_t) gi].tp_layers[(size_t) il] : layers_[(size_t) il]; }
     Mat emb_, out_w_;
