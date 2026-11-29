@@ -184,6 +184,306 @@ __device__ int stage_take(const OffStage& st, int key, uint32_t seq) {
     return s;
 }
 
+// off_fetch_plan on another GPU of the split (its share of the misses): only the picks whose block is `mark` (the
+// experts it fetches) found in its staging or copied there; every other pick (its own experts', or null: another
+// GPU's) left as it is.  No heat (GPU 0 counts every pick).  One warp.
+__global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
+                                     const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
+                                     const uint8_t* mark) {
+    const int lane = threadIdx.x;
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int n_fetch = 0, n_stage = 0, n_mine = 0;
+    for (int i = 0; i < K; ++i) {
+        if (blob[i] != mark) continue;
+        ++n_mine;
+        const int f = stage_find(st, key0 + top[i]);
+        if (lane == 0) {
+            if (f >= 0) {
+                st.used[f] = seq;
+                blob[i] = st.data + (size_t) f * st.sb;
+                ++n_stage;
+            } else {
+                const int s = stage_take(st, key0 + top[i], seq);
+                uint8_t* dst = st.data + (size_t) s * st.sb;
+                blob[i] = dst;
+                fl->src[n_fetch] = off_src(host, hstride, top[i]);
+                fl->dst[n_fetch] = dst;
+                ++n_fetch;
+            }
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        fl->n = n_fetch;
+        cnt->picks += (unsigned long long) n_mine;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_fetch;
+        cnt->bytes += (unsigned long long) n_fetch * hstride;
+    }
+}
+
+// off_peer_plan for parts (IK2_PART): a `mark` pick's part found in staging or listed, its slot in pblob, its blob
+// kHeldElsewhere (the whole experts' kernels skip it, the takes find it).  One warp.
+// (GPU 0's part slots over the prompts' ring: a prompt that wrote there freed the pool's whole tags - guard no longer
+//  kPartGuard - so its part tags are cleared before the plan looks; the whole warp)
+__device__ void part_guard(const OffStage& st, int* guard) {
+    if (!guard) return;
+    const int g = *guard;
+    __syncwarp();
+    if (g == kPartGuard) return;
+    for (int s = threadIdx.x; s < st.n; s += 32) st.tag[s] = -1;
+    __syncwarp();
+    if (threadIdx.x == 0) *guard = kPartGuard;
+    __syncwarp();
+}
+
+__global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
+                                     const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
+                                     const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int* guard) {
+    const int lane = threadIdx.x;
+    part_guard(st, guard);
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int n_fetch = 0, n_stage = 0, n_mine = 0;
+    for (int i = 0; i < K; ++i) {
+        if (blob[i] != mark) {
+            if (lane == 0) pblob[i] = nullptr;
+            __syncwarp();
+            continue;
+        }
+        ++n_mine;
+        const int f = stage_find(st, key0 + top[i]);
+        if (lane == 0) {
+            int s = f;
+            if (f >= 0) {
+                st.used[f] = seq;
+                ++n_stage;
+            } else {
+                s = stage_take(st, key0 + top[i], seq);
+                fl->src[n_fetch] = off_src(host, hstride, top[i]);
+                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                ++n_fetch;
+            }
+            pblob[i] = st.data + (size_t) s * st.sb;
+            blob[i] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere, ik2_kernels.cuh)
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        fl->n = n_fetch;
+        cnt->picks += (unsigned long long) n_mine;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_fetch;
+        cnt->bytes += (unsigned long long) n_fetch * pbytes;
+    }
+}
+
+// off_part_plan for a verify window's groups: the first cap groups whose block is mark in parts (their slots in
+// pblob, blob kHeldElsewhere), the later ones a null blob (GPU 0 fetches those whole), the others' pblob null
+__global__ void off_part_plan_win_kernel(const uint8_t** blob, const int* __restrict__ n, const int* __restrict__ row,
+                                         int GM, const int* __restrict__ top, int S, int key0, const uint8_t* host,
+                                         size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
+                                         const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap,
+                                         int* guard) {
+    const int lane = threadIdx.x;
+    part_guard(st, guard);
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int n_fetch = 0, n_stage = 0, n_mine = 0, n_part = 0;
+    for (int g = 0; g < S; ++g) {
+        const int ng = n[g];
+        if (ng == 0) break;   // (past the last group)
+        const bool mine = blob[g] == mark;
+        __syncwarp();
+        if (!mine || n_part >= cap) {
+            if (lane == 0) {
+                pblob[g] = nullptr;
+                if (mine) blob[g] = nullptr;   // (past the part slots a window takes: whole on GPU 0)
+            }
+            __syncwarp();
+            continue;
+        }
+        ++n_part, n_mine += ng;
+        const int e = top[row[g * GM]];
+        const int f = stage_find(st, key0 + e);
+        if (lane == 0) {
+            int s = f;
+            if (f >= 0) {
+                st.used[f] = seq;
+                n_stage += ng;
+            } else {
+                s = stage_take(st, key0 + e, seq);
+                if (n_fetch < n_fl * kOffMaxK) {
+                    fl[n_fetch / kOffMaxK].src[n_fetch % kOffMaxK] = off_src(host, hstride, e);
+                    fl[n_fetch / kOffMaxK].dst[n_fetch % kOffMaxK] = st.data + (size_t) s * st.sb;
+                }
+                ++n_fetch;
+            }
+            pblob[g] = st.data + (size_t) s * st.sb;
+            blob[g] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere)
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        for (int j = 0; j < n_fl; ++j) {
+            const int left = n_fetch - j * kOffMaxK;
+            fl[j].n = left < 0 ? 0 : left > kOffMaxK ? kOffMaxK : left;
+        }
+        cnt->picks += (unsigned long long) n_mine;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_fetch;
+        cnt->bytes += (unsigned long long) n_fetch * pbytes;
+    }
+}
+
+__global__ void off_fetch_copy_part_kernel(const OffFetch* __restrict__ fl, OffPart p, int n_fl) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t t0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (int q = 0; q < n_fl; ++q) {
+        const OffFetch* L = fl + q;
+        const int n = L->n;
+        for (int j = 0; j < n; ++j)
+            for (int r = 0; r < 3; ++r) {
+                const uint4* src = (const uint4*) (L->src[j] + p.so[r]);
+                uint4* dst = (uint4*) (L->dst[j] + p.doff[r]);
+                const size_t n16 = p.n16[r];
+                size_t i = t0;
+                for (; i + 3 * stride < n16; i += 4 * stride) {
+                    const uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
+                    dst[i] = a, dst[i + stride] = b, dst[i + 2 * stride] = c, dst[i + 3 * stride] = d;
+                }
+                for (; i < n16; i += stride) dst[i] = src[i];
+            }
+    }
+}
+
+// every GPU's part of h [K][Fd] (src[j], read where it is: peer pointers) into h [K][F] at column j Fd
+__global__ void part_gather_h_kernel(OffPtrs src, int nf, int Fd, int F, uint16_t* __restrict__ h) {
+    const int k = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nf * Fd; i += gridDim.x * blockDim.x) {
+        const int j = i / Fd, f = i - j * Fd;
+        h[(size_t) k * F + i] = ((const uint16_t*) src.p[j])[(size_t) k * Fd + f];
+    }
+}
+// the rows other GPUs made (blob kHeldElsewhere): a part pick's (hold mark) from every GPU's part of y [K][Cd]
+// (src[j]) at column j Cd, a whole pick's (hold 1 + p) from peer p's rows [K][C] (whole.p[p])
+__global__ void part_take_y_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
+                                   const int* top, const uint8_t* hold, int mark, float* __restrict__ y) {
+    const int s = blockIdx.y;
+    if ((uintptr_t) blob[s] != 1u) return;
+    const int h = hold[top[s]];
+    if (h == mark) {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x) {
+            const int j = i / Cd, c = i - j * Cd;
+            y[(size_t) s * C + i] = ((const float*) src.p[j])[(size_t) s * Cd + c];
+        }
+    } else if (h >= 1 && h < nf) {
+        const float* w = (const float*) whole.p[h - 1];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
+            y[(size_t) s * C + i] = w[(size_t) s * C + i];
+    }
+}
+// the window's: a part group's members' rows of h [S][F] (pblob [g] set) from every GPU's part [S][Fd]
+__global__ void part_gather_h_win_kernel(OffPtrs src, int nf, int Fd, int F, const uint8_t* const* pblob,
+                                         const int* __restrict__ n, const int* __restrict__ row, int GM,
+                                         uint16_t* __restrict__ h) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0 || !pblob[g]) return;
+    for (int m = 0; m < ng; ++m) {
+        const size_t r = (size_t) row[g * GM + m];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nf * Fd; i += gridDim.x * blockDim.x) {
+            const int j = i / Fd, f = i - j * Fd;
+            h[r * F + i] = ((const uint16_t*) src.p[j])[r * Fd + f];
+        }
+    }
+}
+// a window's groups a pick at a time: each member's pick gets its group's block and its token
+__global__ void group_picks_kernel(const uint8_t* const* blob, const int* __restrict__ n, const int* __restrict__ tok,
+                                   const int* __restrict__ row, int GM, int S, const uint8_t** pblob, int* ptok) {
+    for (int g = threadIdx.x; g < S; g += blockDim.x) {
+        const int ng = n[g];
+        for (int m = 0; m < ng; ++m) {
+            const int r = row[g * GM + m];
+            pblob[r] = blob[g], ptok[r] = tok ? tok[g * GM + m] : 0;   // (tok null: down only)
+        }
+    }
+}
+// the window's take (GPU 0's groups): a kHeldElsewhere group's members' rows - in parts (hold mark) from every GPU's
+// part of y [S][Cd], held by peer p (hold 1 + p) from its rows [S][C]
+__global__ void part_take_win_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
+                                     const int* __restrict__ n, const int* __restrict__ row, int GM,
+                                     const int* __restrict__ top, const uint8_t* hold, int mark,
+                                     float* __restrict__ y) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0 || (uintptr_t) blob[g] != 1u) return;
+    const int h = hold[top[row[g * GM]]];
+    if (h != mark && (h < 1 || h >= nf)) return;
+    for (int m = 0; m < ng; ++m) {
+        const size_t s = (size_t) row[g * GM + m];
+        if (h == mark) {
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x) {
+                const int j = i / Cd, c = i - j * Cd;
+                y[s * C + i] = ((const float*) src.p[j])[s * Cd + c];
+            }
+        } else {
+            const float* w = (const float*) whole.p[h - 1];
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
+                y[s * C + i] = w[s * C + i];
+        }
+    }
+}
+
+// The look-ahead (IK2_AHEAD): the next visit's likely picks (pred [n], its router on this visit's MoE input) whose
+// table entry is `mark` (the experts this GPU fetches) copied into staging before that visit's plan runs - so its
+// plan finds them there by tag.  The bytes and the kernels stay the same (an expert's row does not depend on its
+// slot): only when the copy happens moves.  The visit counter is read, not moved: the slots it takes or finds are
+// marked with the NEXT visit's number, so that visit's plan never hands them to another pick, and the clock here
+// skips this visit's slots (its kernels may still read them) and the ones already marked.  At most `cap` slots
+// (2 cap + K <= st.n keeps both plans' clocks a free slot).  One warp, after this visit's plan in stream order.
+__global__ void off_ahead_plan_kernel(const uint8_t* const* tab, const uint8_t* mark, const int* __restrict__ pred,
+                                      int n, int key0, const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl,
+                                      OffCount* cnt, int cap) {
+    const int lane = threadIdx.x;
+    const uint32_t seq = cnt->seq, nxt = seq + 1;
+    int n_fetch = 0, n_mark = 0;
+    for (int i = 0; i < n && n_mark < cap; ++i) {
+        const int e = pred[i];
+        if (e < 0 || tab[e] != mark) continue;
+        const int f = stage_find(st, key0 + e);
+        if (lane == 0) {
+            if (f >= 0) {
+                st.used[f] = nxt;
+            } else {
+                int h = *st.hand, s = h;
+                for (int t = 0; t < st.n; ++t) {
+                    s = h;
+                    h = h + 1 == st.n ? 0 : h + 1;
+                    if (st.used[s] != seq && st.used[s] != nxt) break;
+                }
+                *st.hand = h;
+                st.tag[s] = key0 + e;
+                st.used[s] = nxt;
+                fl->src[n_fetch] = off_src(host, hstride, e);
+                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                ++n_fetch;
+            }
+        }
+        ++n_mark;
+        __syncwarp();
+    }
+    if (lane == 0) {
+        fl->n = n_fetch;
+        cnt->ahead += (unsigned long long) n_fetch;
+    }
+}
+
+// (SPLIT: lane parity on the split - a pick whose block is kHeldElsewhere (1) runs on another GPU: no work of GPU 0's,
+//  cls 2 so the exact kernels leave it; the old kernel built as before without it)
+template <bool SPLIT>
 __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
                                      const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
                                      uint32_t* heat, const LaneCost* __restrict__ cost, int fmt,
@@ -197,7 +497,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
     int miss[kOffMaxK], nm = 0, n_gpu = 0, n_stage = 0;
     for (int i = 0; i < K; ++i) {
         if (blob[i]) {   // in the tier
-            ++n_gpu;
+            if (!SPLIT || (uintptr_t) blob[i] != 1) ++n_gpu;
             continue;
         }
         const int f = stage_find(st, key0 + top[i]);
@@ -226,7 +526,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         }
     }
     if (lane == 0) {
-        for (int i = 0; i < K; ++i) cls[i] = 0;
+        for (int i = 0; i < K; ++i) cls[i] = SPLIT && (uintptr_t) blob[i] == 1 ? 2 : 0;
         int n_fetch = 0;
         for (int m = 0; m < nm - n_cpu; ++m) {
             const int i = miss[m];
@@ -300,17 +600,30 @@ __device__ __forceinline__ void sub_w(int ty, const uint8_t* row, int s, float* 
         }
     }
 }
-// chain c (0 .. 3) of a row's dot: sub-blocks c, c + 4, .. into acc [16]
+// chain c (0 .. 3) of a row's dot: sub-blocks c, c + 4, .. into acc [16] (IQ: the IQ types' kernels - NVFP4's and
+// Q8_0's built as before)
+template <bool IQ>
 __device__ __forceinline__ void chain_dot(int ty, const uint8_t* row, int K, const float* xs, int c, float* acc) {
 #pragma unroll
     for (int j = 0; j < 16; ++j) acc[j] = 0.0f;
     for (int s = c; s < K / 16; s += 4) {
         float w[16];
-        sub_w(ty, row, s, w);
+        if constexpr (IQ)
+            x::iq_sub_weights(ty, row, s, w);
+        else
+            sub_w(ty, row, s, w);
         const float* xp = xs + 16 * s;
 #pragma unroll
         for (int j = 0; j < 16; ++j) acc[j] = x::fma(xp[j], w[j], acc[j]);
     }
+}
+// a row's bytes (NVFP4 / Q8_0: the two types' own sum, the kernels as built before the IQ types)
+template <bool IQ>
+__device__ __forceinline__ size_t row_b(int ty, int K) {
+    if constexpr (IQ)
+        return x::row_bytes(ty, K);
+    else
+        return ty == x::kNVFP4 ? (size_t) K / 64 * 36 : (size_t) K / 32 * 34;
 }
 // the four chains' threads (lanes t, t^1, t^2, t^3) to the row's sum: (c0 + c1) + (c2 + c3), then the tree
 __device__ __forceinline__ float chains_sum(float* acc) {
@@ -322,6 +635,7 @@ __device__ __forceinline__ float chains_sum(float* acc) {
 }
 
 // a block: 32 rows of gate and up, 8 threads a row (4 chains of gate, 4 of up)
+template <bool IQ>
 __global__ void __launch_bounds__(256) off_gate_up_x_kernel(const uint8_t* const* blob, const int* cls, int ty,
                                                              size_t eb0, const float* __restrict__ xin, int C, int F,
                                                              const float* __restrict__ sg, const float* __restrict__ su,
@@ -333,15 +647,16 @@ __global__ void __launch_bounds__(256) off_gate_up_x_kernel(const uint8_t* const
     for (int i = threadIdx.x; i < C; i += blockDim.x) xs[i] = xin[i];
     __syncthreads();
     const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
-    const uint8_t* row = base + (t >= 4 ? eb0 : 0) + (size_t) r * x::row_bytes(ty, C);
+    const uint8_t* row = base + (t >= 4 ? eb0 : 0) + (size_t) r * row_b<IQ>(ty, C);
     float acc[16];
-    chain_dot(ty, row, C, xs, t & 3, acc);
+    chain_dot<IQ>(ty, row, C, xs, t & 3, acc);
     const float d = chains_sum(acc);
     const float du = __shfl_down_sync(0xffffffffu, d, 4);
     if (t == 0 && r < F) h[(size_t) slot * F + r] = x::swiglu(x::mul(d, sg[slot]), x::mul(du, su[slot]), gcap, ucap);
 }
 
 // a block: 64 rows of down, 4 threads (chains) a row
+template <bool IQ>
 __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* blob, const int* cls, int ty,
                                                           size_t off_down, const float* __restrict__ h, int C, int F,
                                                           float* __restrict__ y) {
@@ -352,9 +667,9 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     for (int i = threadIdx.x; i < F; i += blockDim.x) xs[i] = h[(size_t) slot * F + i];
     __syncthreads();
     const int r = blockIdx.x * 64 + (threadIdx.x >> 2);
-    const uint8_t* row = base + off_down + (size_t) r * x::row_bytes(ty, F);
+    const uint8_t* row = base + off_down + (size_t) r * row_b<IQ>(ty, F);
     float acc[16];
-    chain_dot(ty, row, F, xs, threadIdx.x & 3, acc);
+    chain_dot<IQ>(ty, row, F, xs, threadIdx.x & 3, acc);
     const float d = chains_sum(acc);
     if ((threadIdx.x & 3) == 0 && r < C) y[(size_t) slot * C + r] = d;
 }
@@ -411,6 +726,17 @@ void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const
     off_fetch_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat);
 }
 
+void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                   OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s) {
+    off_peer_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark);
+}
+
+void off_ahead_plan(const uint8_t* const* tab, const uint8_t* mark, const int* pred, int n, int key0,
+                    const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt, int cap,
+                    cudaStream_t s) {
+    off_ahead_plan_kernel<<<1, 32, 0, s>>>(tab, mark, pred, n, key0, host, hstride, st, fl, cnt, cap);
+}
+
 void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
                         const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
                         uint32_t* heat, cudaStream_t s) {
@@ -421,23 +747,79 @@ void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s
     off_fetch_copy_kernel<<<blocks, 256, 0, s>>>(fl, bytes / 16);
 }
 
+void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                   OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
+                   size_t pbytes, cudaStream_t s, int* guard) {
+    off_part_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes, guard);
+}
+
+void off_part_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
+                       const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
+                       const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap, int* guard, cudaStream_t s) {
+    off_part_plan_win_kernel<<<1, 32, 0, s>>>(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, mark,
+                                              pblob, pbytes, cap, guard);
+}
+
+void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s, int n_fl) {
+    off_fetch_copy_part_kernel<<<blocks, 256, 0, s>>>(fl, p, n_fl);
+}
+
+void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h, cudaStream_t s) {
+    part_gather_h_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) K), 256, 0, s>>>(src, nf, Fd, F, h);
+}
+
+void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const uint8_t* const* pblob, const int* n,
+                       const int* row, int GM, uint16_t* h, cudaStream_t s) {
+    part_gather_h_win_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) S), 256, 0, s>>>(src, nf, Fd, F,
+                                                                                                   pblob, n, row, GM, h);
+}
+
+void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int GM, int S,
+                 const uint8_t** pblob, int* ptok, cudaStream_t s) {
+    group_picks_kernel<<<1, 64, 0, s>>>(blob, n, tok, row, GM, S, pblob, ptok);
+}
+
+void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int Cd, int C, const uint8_t* const* blob,
+                   const int* n, const int* row, int GM, const int* top, const uint8_t* hold, int mark, float* y,
+                   cudaStream_t s) {
+    part_take_win_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, 0, s>>>(src, whole, nf, Cd, C, blob, n,
+                                                                                           row, GM, top, hold, mark, y);
+}
+
+void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
+                 const int* top, const uint8_t* hold, int mark, float* y, cudaStream_t s) {
+    part_take_y_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, 0, s>>>(src, whole, nf, Cd, C, blob, top,
+                                                                                         hold, mark, y);
+}
+
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, const LaneCost* cost, int fmt,
                    const float* x, int C, const float* sg, const float* su, int layer, LaneJob* job, LaneState* ls,
-                   int* cls, cudaStream_t s) {
-    off_lane_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C, sg, su,
-                                          layer, job, ls, cls);
+                   int* cls, cudaStream_t s, bool split) {
+    if (split)
+        off_lane_plan_kernel<true><<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C,
+                                                    sg, su, layer, job, ls, cls);
+    else
+        off_lane_plan_kernel<false><<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x,
+                                                     C, sg, su, layer, job, ls, cls);
 }
 
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,
                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
-    off_gate_up_x_kernel<<<dim3((F + 31) / 32, K), 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap,
-                                                                              ucap, h);
+    const dim3 g((F + 31) / 32, K);
+    if (x::iq_type(ty))
+        off_gate_up_x_kernel<true><<<g, 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
+    else
+        off_gate_up_x_kernel<false><<<g, 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
 }
 
 void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t off_down, const float* h, int C,
                 int F, float* y, cudaStream_t s) {
-    off_down_x_kernel<<<dim3((C + 63) / 64, K), 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
+    const dim3 g((C + 63) / 64, K);
+    if (x::iq_type(ty))
+        off_down_x_kernel<true><<<g, 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
+    else
+        off_down_x_kernel<false><<<g, 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
 }
 
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s) {

@@ -3135,7 +3135,8 @@ void test_window_exact(bool mma) {
 #ifdef MAYA_USE_HIP
     mma = false;   // (AMD: the token path's experts are the row dots - IK2_EXPERT_MMA's default 0 there)
 #endif
-    constexpr int C = 2304, F = 1152, K = 8, E = 24;   // (E 24: a window of 5 picks about 2.6x one token's experts)
+    constexpr int C = 2304, F = 1280, K = 8, E = 24;   // (E 24: a window of 5 picks about 2.6x one token's experts; F
+    // a multiple of 256: the IQ types' down rows whole blocks)
     {   // the dense products: rows of a planar Q8_0 matrix (N not a multiple of the rows a block)
         const int N = 1029;
         std::vector<int8_t> q((size_t) N * C);
@@ -3189,7 +3190,11 @@ void test_window_exact(bool mma) {
             for (void* p : {(void*) dqb, (void*) ddb, (void*) yb}) CU(cudaFree(p));
         }
     }
-    for (const int ty : {k::kNVFP4, k::kQ8_0, k::kIQ4_NL}) {   // the experts: a window of T tokens' picks grouped by expert
+    // the experts: a window of T tokens' picks grouped by expert (the IQ types: on NVIDIA the one-token path's own
+    // kernels, experts_iq_gu_kernel / experts_iq_down_kernel, against the window's row dots)
+    for (const int ty : {k::kNVFP4, k::kQ8_0, k::kIQ4_NL, k::kIQ2_XXS, k::kIQ2_XS, k::kIQ1_S, k::kIQ1_M}) {
+        const char* tyn = ty == k::kNVFP4 ? "NVFP4" : ty == k::kQ8_0 ? "Q8_0" : ty == k::kIQ4_NL ? "IQ4_NL"
+                        : ty == k::kIQ2_XXS ? "IQ2_XXS" : ty == k::kIQ2_XS ? "IQ2_XS" : ty == k::kIQ1_S ? "IQ1_S" : "IQ1_M";
         const size_t mb = (size_t) C * F / k::block_values(ty) * k::block_bytes(ty);
         auto pool = rand_blocks(ty, (size_t) E * 3 * C * F);
         auto* dpool = dev(pool);
@@ -3288,8 +3293,65 @@ void test_window_exact(bool mma) {
                 const bool two_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
                 char nm[160];
                 std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over two GPUs: y the one-GPU "
-                              "window's to the bit", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
+                              "window's to the bit", tyn, tc ? "tensor cores" : "row dots", T);
                 expect_true(nm, two_same);
+                {   // three GPUs: GPU 0 runs the experts e % 3 == 0, GPU 1 (mark 1) e % 3 == 1, GPU 2 (mark 2) the rest;
+                    // GPU 0's table marks both shares kHeldElsewhere and each take fills only its own GPU's rows
+                    std::vector<const uint8_t*> u0(tab), u1(tab), u2(tab);
+                    std::vector<uint8_t> hold(E);
+                    for (int e = 0; e < E; ++e) {
+                        hold[e] = (uint8_t) (e % 3);
+                        if (e % 3) u0[e] = (const uint8_t*) k::kHeldElsewhere;
+                        if (e % 3 != 1) u1[e] = nullptr;
+                        if (e % 3 != 2) u2[e] = nullptr;
+                    }
+                    auto **du0 = dev(u0), **du1 = dev(u1), **du2 = dev(u2);
+                    uint8_t* dhold = dev_n<uint8_t>(E);
+                    CU(cudaMemcpy(dhold, hold.data(), E, cudaMemcpyHostToDevice));
+                    auto* y2g = dev_n<float>((size_t) S * C);
+                    CU(cudaMemset(y0, 0xA5, (size_t) S * C * 4));
+                    CU(cudaMemset(y1g, 0x5A, (size_t) S * C * 4));
+                    CU(cudaMemset(y2g, 0x3C, (size_t) S * C * 4));
+                    run(du1, gb1, h1g, y1g);   // (GPU 1's share)
+                    run(du2, gb1, h1g, y2g);   // (GPU 2's)
+                    run(du0, gblob, h0, y0);   // (GPU 0's, then each one's rows taken by its mark)
+                    k::two_take_rows_g(gblob, gn, grow, y2g, S, C, y0, 0, k::HeldBy{dtop, dhold, 2});
+                    k::two_take_rows_g(gblob, gn, grow, y1g, S, C, y0, 0, k::HeldBy{dtop, dhold, 1});
+                    const bool three_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
+                    std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over three GPUs: y the one-GPU "
+                                  "window's to the bit", tyn, tc ? "tensor cores" : "row dots", T);
+                    expect_true(nm, three_same);
+                    if (ty == k::kQ8_0 && T == 2) {   // (a token's take, two_take_rows: once is enough)
+                        // slots s: GPU 0's own (s % 3 == 0, a block), else held elsewhere; pick s's expert s, hold
+                        // s % 3: each take copies its own GPU's rows and leaves the rest as they were
+                        std::vector<const uint8_t*> bt(S);
+                        std::vector<int> topt(S);
+                        std::vector<uint8_t> ht(S);
+                        for (int s = 0; s < S; ++s)
+                            bt[s] = s % 3 ? (const uint8_t*) k::kHeldElsewhere : (const uint8_t*) (uintptr_t) (0x2000 + s),
+                            topt[s] = s, ht[s] = (uint8_t) (s % 3);
+                        auto** dbt = dev(bt);
+                        int* dtt = dev_n<int>(S);
+                        uint8_t* dht = dev_n<uint8_t>(S);
+                        CU(cudaMemcpy(dtt, topt.data(), (size_t) S * 4, cudaMemcpyHostToDevice));
+                        CU(cudaMemcpy(dht, ht.data(), S, cudaMemcpyHostToDevice));
+                        CU(cudaMemset(y0, 0, (size_t) S * C * 4));
+                        k::two_take_rows(dbt, y1g, S, C, y0, 0, k::HeldBy{dtt, dht, 1});
+                        k::two_take_rows(dbt, y2g, S, C, y0, 0, k::HeldBy{dtt, dht, 2});
+                        const auto got = host(y0, (size_t) S * C), r1 = host(y1g, (size_t) S * C), r2 = host(y2g, (size_t) S * C);
+                        bool ok = true;
+                        for (int s = 0; s < S; ++s)
+                            for (int i = 0; i < C; ++i) {
+                                const size_t j = (size_t) s * C + i;
+                                const float want = s % 3 == 0 ? 0.0f : s % 3 == 1 ? r1[j] : r2[j];
+                                ok &= !std::memcmp(&got[j], &want, 4);
+                            }
+                        expect_true("a token's take over three GPUs (two_take_rows, HeldBy): each GPU's rows, the others "
+                                    "left alone", ok);
+                        for (void* p : {(void*) dbt, (void*) dtt, (void*) dht}) CU(cudaFree(p));
+                    }
+                    for (void* p : {(void*) du0, (void*) du1, (void*) du2, (void*) dhold, (void*) y2g}) CU(cudaFree(p));
+                }
                 for (void* p : {(void*) dt0, (void*) dt1, (void*) gb1, (void*) h0, (void*) h1g, (void*) y0, (void*) y1g})
                     CU(cudaFree(p));
                 k::group_route(dtop, dw, S, K, dtab, dsg_t, dsu_t, nullptr, gblob, gn, gtok, grow, gsg, gsu, gwt, ginv, 0);
@@ -3326,14 +3388,14 @@ void test_window_exact(bool mma) {
                     groups = (int) (std::unique(u.begin(), u.end()) - u.begin());
                 }
                 std::printf("  time: experts %s %s, %d tokens (%d experts of %d picks): one-token %.3f ms, window %.3f ms "
-                            "(%.2fx one token's)\n", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T,
+                            "(%.2fx one token's)\n", tyn, tc ? "tensor cores" : "row dots", T,
                             groups, S, ms[0] / 10, ms[1] / 10, ms[1] / (ms[0] / T));
             }
             for (int t = 0; t < T; ++t)
                 for (void* p : {(void*) dbls[t], (void*) dsgs[t], (void*) dsus[t]}) CU(cudaFree(p));
             char name[160];
             std::snprintf(name, sizeof name, "window experts %s (%s), %d tokens: h and y the one-token path's to the bit",
-                          ty == k::kNVFP4 ? "NVFP4" : ty == k::kQ8_0 ? "Q8_0" : "IQ4_NL", tc ? "tensor cores" : "row dots", T);
+                          tyn, tc ? "tensor cores" : "row dots", T);
             expect_true(name, h_same && y_same);
             for (void* p : {(void*) dtop, (void*) dx, (void*) dw, (void*) gblob, (void*) gn, (void*) gtok, (void*) grow,
                             (void*) ginv, (void*) gsg, (void*) gsu, (void*) gwt, (void*) h_win, (void*) y_win,
@@ -3759,8 +3821,9 @@ int main() {
     test_fp8_kv();
     test_round6();
     if (!k::attn_flash_available()) std::printf("skip attn_flash: not built for this GPU\n");
-    else if (k::arch_class() >= 80) test_attn_flash();   // (last: its random data leaves the others' as they were)
-    else std::printf("--   attn_flash: Ampere's kernel (sm_%d class here)\n", k::arch_class());
+    else if (k::arch_class() >= 75) test_attn_flash();   // (last: its random data leaves the others' as they were; Turing: its one-tile
+                                                          //  layouts - IK2_FLASH_TV=0 the 64-key one, run the test again with it)
+    else std::printf("--   attn_flash: Ampere's and Turing's kernel (sm_%d class here)\n", k::arch_class());
     test_attn_decode_mma();
     test_cand_topk();
     test_token_path();
