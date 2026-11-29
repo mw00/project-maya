@@ -291,6 +291,29 @@ read). GLM-5.3-Flash's first real run stood on one for 25 minutes: the service t
 and the card's wait for that answer never saw it. And maya bounds these waits on `clock64()`, which reads zero here,
 so nothing ended them.
 
+## A card that does not come back from sleep
+
+The kernel puts an Intel card to sleep when nothing holds it open, and wakes it at the next open. On 2026-11-29, on
+the machine this port was built on, a B60 whose path runs through a PLX switch (PCI 12:00.0 in that boot) went to sleep
+seventeen seconds after maya's engine on it had stopped and did not wake: the driver logged `Unable to change power
+state from D3hot to D0, device inaccessible`, then `from D3cold to D0` again and again, and `not ready 1023ms after
+resume; giving up`, with a warning in xe's display code (`bxt_get_cdclk`) from the error-recovery thread. From then on
+the kernel reported the card about ten lines a second (`Runtime PM usage count underflow!`, `PCI error: detected
+state = 3`), and the ports above it `Unable to change power state from D3cold to D0` and `AER: device recovery
+failed` every few seconds, whether or not anything ran. The runtime has not listed the card since: `sycl_probe --free`
+shows the other one alone. Nothing without root brings such a card back: a PCI remove and rescan of its bus, or a
+reboot.
+
+What it costs the port: nothing while an engine runs, since the engine holds its card open. Afterwards any card that
+nothing else holds is at that risk, and the next start finds one card fewer; maya.py's setup takes the cards the
+runtime lists, so the dead one is passed over, not chosen. `sycl/tests/cold_starts.py` reads each card again after
+its last stop and fails on a card that fell asleep and did not come back. What the kernel keeps saying about a card
+that was gone before a run began it reports with its count and does not count, since nothing of the run can reach
+that card. Not determined: whether the failed wake lies in the switch's path, in the card or in the driver, and
+whether an engine's having run on the card matters (it failed in the one sleep of that card this day's runs saw).
+A card kept from sleeping (`power/control` `on` in sysfs) is not at that risk; that is the machine's to set, not the
+port's.
+
 ## What the tool gets wrong, and where it is put right
 
 Each pass in `tools/fixups.py` says what it met and why its fix is right; this is the index.
