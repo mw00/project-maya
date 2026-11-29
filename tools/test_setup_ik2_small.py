@@ -633,7 +633,13 @@ class SmallerFile(unittest.TestCase):
         self.assertLess(z["experts"], big["experts"])
         self.assertEqual(z["min_total"], 130.0)
         self.assertEqual(F.verdict(32, 183, 32768, model="small-iq1s")[0], "runs")
-        self.assertEqual(F.verdict_two(32, 32, 96, 32768, model="small-iq1s")[0], "does not fit")
+        # (two cards: the other card's experts stay out of RAM - split_ram)
+        self.assertEqual(F.verdict_two(16, 16, 96, 32768, model="small-iq1s")[0], "does not fit")
+        # (the 129.7 GB file runs where the 150 GB one does not fit)
+        self.assertEqual(F.verdict(32, 110, 32768, model="small-iq1s")[0], "runs")
+        self.assertEqual(F.verdict(32, 110, 32768, model="small")[0], "does not fit")
+        self.assertEqual(F.verdict_two(24, 24, 96, 32768, model="small-iq1s")[0], "runs")
+        self.assertEqual(F.verdict_two(24, 24, 96, 32768, model="small")[0], "does not fit")
         self.assertIsNone(F.drafting_off_reason("70", 32, 32768, gpus2=True, model="small-iq1s"))
 
     def test_pick(self):
