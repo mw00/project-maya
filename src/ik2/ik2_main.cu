@@ -4445,6 +4445,9 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                    int cls0, bool whole_gib, double& v_got, size_t reserve);
 size_t two_room(int cls0, bool whole_gib, size_t* free_out);
 void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<double>& value);
+}  // namespace (split_pin_rest: defined with the IK2_HOT code, outside it)
+void split_pin_rest(Model& M, ExpertCache& EC);
+namespace {
 bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     const Config& c = M.c;
     const int E = c.E, nE = c.n_layer * c.E;
@@ -4527,6 +4530,7 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
         CU(cudaMemcpy(g_hold_d, g_held.data(), (size_t) nE, cudaMemcpyHostToDevice));
     }
     for (int p = 0; p < g_n_peer; ++p) g_peer[p].on = true;
+    split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned before anything reads them)
     if (reserve) pfetch_setup(M, tier, value);
     g_offs.tick = ~0ull;   // (GPU 0's tables again: the other GPUs' experts marked)
     off_tables(M);
@@ -4555,6 +4559,65 @@ size_t two_room(int cls0, bool whole_gib, size_t* free_out) {
     if (free_out) *free_out = fr;
     return room;
 }
+// The split's share kept out of RAM (Linux, a model without looped layers - Inkling 2 Small - whose prompts run each
+// GPU's experts on that GPU, pfx_plan; a short prompt's or an outsize expert's bytes from where the files are mapped,
+// copy_in).  Before the experts GPU 0's tier does not hold are read and pinned, the ones the other GPUs will take are
+// marked as the tier's are (nopin: no copy in host memory, copied to their GPU from the files' mapping), so the RAM
+// holds only the experts no GPU holds: 2 x 16 GB with 125 GB of RAM runs Small instead of filling the RAM before GPU 1
+// is used.  IK2_SPLIT_PIN=1: every one pinned (as before); =0: marked always; unset: only where the RAM does not hold
+// them all with 2 GiB beside them (a PC that runs today runs as before).  A marked expert the split does not take
+// after all is read and pinned after it (split_pin_rest).  The number marked (g_split_unpin).
+int g_split_unpin = 0;
+int split_unpin_plan(Model& M, const std::vector<double>& value) {
+#if defined(_WIN32) || defined(MAYA_USE_HIP)
+    (void) M, (void) value;
+    return 0;
+#else
+    const Config& c = M.c;
+    const char* sp = getenv("IK2_SPLIT_PIN");
+    const char* pv = getenv("IK2_PFX");
+    if (!g_two.want || c.n_pass != 1 || g_ep || g_tp || (sp && *sp && std::atoi(sp)) || (pv && *pv && !std::atoi(pv)) ||
+        (getenv("IK2_PF_GPU1") && std::atoi(getenv("IK2_PF_GPU1"))))
+        return 0;
+    const int E = c.E, nE = c.n_layer * E;
+    auto unheld = [&](int i) { return !M.L[(size_t) i / E].nopin[(size_t) (i % E)]; };
+    size_t all = 0;
+    std::vector<int> cand;
+    for (int i = 0; i < nE; ++i)
+        if (unheld(i)) all += M.L[(size_t) i / E].slot_bytes, cand.push_back(i);
+    const size_t av = host_ram_avail();
+    if (!(sp && *sp) && (!av || all + ((size_t) 2 << 30) <= av)) return 0;
+    auto val = [&](int i) { return value.empty() ? 1.0 : value[(size_t) i] + 1.0; };
+    if (g_tier_rank.size() == (size_t) nE)   // (two_setup's order: the next in the tier's, else picks a byte)
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+    else
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+            return val(a) / (double) M.L[a / E].slot_bytes > val(b) / (double) M.L[b / E].slot_bytes;
+        });
+    CU(cudaSetDevice(0));
+    const int cls0 = k::arch_class();
+    int n = 0;
+    size_t b = 0;
+    for (int d = 1; d <= std::min(g_peer_want, kMaxPeers); ++d) {   // (each GPU's free room now: the split's own
+        CU(cudaSetDevice(d));                                         //  later is a little less - the rest pinned then)
+        const size_t room = two_room(cls0, false, nullptr);
+        size_t used = 0;
+        for (int i : cand) {
+            Layer& Ly = M.L[(size_t) i / E];
+            if (Ly.nopin[(size_t) (i % E)] || used + Ly.slot_bytes > room) continue;
+            used += Ly.slot_bytes, Ly.nopin[(size_t) (i % E)] = 1, ++n;
+        }
+        b += used;
+    }
+    CU(cudaSetDevice(0));
+    if (n)
+        std::printf("the split: %d experts (%.1f GiB) for the other GPUs kept out of RAM - copied to them from the "
+                    "files (the RAM holds %.1f GiB of experts: %.1f GiB free, IK2_SPLIT_PIN=1 pins every one)\n", n,
+                    b / 1073741824.0, (all - b) / 1073741824.0, av / 1073741824.0);
+    std::fflush(stdout);
+    return n;
+#endif
+}
 bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
                    int cls0, bool whole_gib, double& v_got, size_t reserve) {
     const Config& c = M.c;
@@ -4574,12 +4637,15 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     size_t used = 0;
     double v_own = 0, v_all = 0;
     for (int i = 0; i < nE; ++i) v_all += val(i);
-    for (int i : cand) {
-        if (g_held[i]) continue;   // (an earlier GPU's)
-        const size_t sb = M.L[i / E].slot_bytes;
-        if (used + sb > room) continue;   // (a smaller slot may still fit)
-        used += sb, T.own[i] = 1, ++per[i / E], v_own += val(i), ++T.n_exp;
-    }
+    // (split_unpin_plan's experts - not in host memory - first, then the order; without them one pass, as before)
+    for (int pass = g_split_unpin ? 0 : 1; pass < 2; ++pass)
+        for (int i : cand) {
+            if (g_held[i] || T.own[i]) continue;   // (an earlier GPU's, or taken in the first pass)
+            if (pass == 0 && !M.L[i / E].nopin[(size_t) (i % E)]) continue;
+            const size_t sb = M.L[i / E].slot_bytes;
+            if (used + sb > room) continue;   // (a smaller slot may still fit)
+            used += sb, T.own[i] = 1, ++per[i / E], v_own += val(i), ++T.n_exp;
+        }
     T.bytes = used;
     if (T.n_exp == 0) {
         if (p == 0 && g_peer_want == 1)
@@ -8764,6 +8830,91 @@ bool hot_pin_copy(Model& M, int key, const uint8_t* slot) {
     return true;
 #endif
 }
+// The RAM for experts about to be pinned (Linux; need: bytes): more than the PC has at all (MemTotal less 1 GiB for the
+// system) - a refusal in one line, before the pinning fills the RAM and the system ends the engine; more than is free
+// now - a NOTE, and the load goes on (what the free figure leaves out, a ZFS cache or swap, may still make room).
+// IK2_UNSUPPORTED=1: no refusal.  what: the line's start, a %.1f for the GiB; more: the other way out to name.
+void pin_ram_check(size_t need, const char* what, const char* more) {
+    long long tot = 0;
+    const long long av = hot_mem_avail(&tot);
+    if (av <= 0 || (long long) need <= av) return;
+    char m[480], w[160];
+    std::snprintf(w, sizeof w, what, need / 1073741824.0);
+    if (tot > 0 && (long long) need + (1LL << 30) > tot && !(getenv("IK2_UNSUPPORTED") && std::atoi(getenv("IK2_UNSUPPORTED")))) {
+        std::snprintf(m, sizeof m, "%s and this PC has %.1f GiB in all: a smaller context (--max-context), %s or more "
+                      "RAM (IK2_UNSUPPORTED=1 tries anyway)", w, tot / 1073741824.0, more);
+        std::printf("NOTE maya-ik2: %s\n", m), std::fflush(stdout);
+        die(m);
+    }
+    std::printf("NOTE maya-ik2: %s, %.1f GiB is free now - other programs' memory may have to make room (the load may "
+                "run out of memory)\n", w, av / 1073741824.0);
+    std::fflush(stdout);
+}
+// an expert without its copy in RAM (nopin: GPU 0's tier, or split_unpin_plan's) given one from where the files are
+// mapped, its pages pinned as hot_pin_copy's (those it shares with a neighbour that has a copy are pinned already);
+// the bytes it pinned in *pinned
+bool pin_from_file(Model& M, int key, size_t* pinned) {
+#ifdef _WIN32
+    (void) M, (void) key, (void) pinned;
+    return false;
+#else
+    const Config& c = M.c;
+    Layer& Ly = M.L[(size_t) key / c.E];
+    const int e = key % c.E;
+    if (Ly.nopin.empty() || !Ly.nopin[(size_t) e]) return true;
+    const size_t sb = Ly.slot_bytes;
+    uint8_t* hp = (uint8_t*) Ly.host[0] + (size_t) e * sb;
+    const uintptr_t pg = hot_page(), s0 = (uintptr_t) hp, s1 = s0 + sb;
+    uintptr_t a = s0 & ~(pg - 1), b = (s1 + pg - 1) & ~(pg - 1);
+    if ((s0 & (pg - 1)) && e > 0 && !Ly.nopin[(size_t) e - 1]) a += pg;
+    if ((s1 & (pg - 1)) && e + 1 < c.E && !Ly.nopin[(size_t) e + 1]) b -= pg;
+    size_t off = 0;
+    for (int r = 0; r < 3; off += Ly.eb[r], ++r)
+        if (Ly.eb[r]) std::memcpy(hp + off, Ly.fh[r] + (size_t) e * Ly.fstride[r], Ly.eb[r]);
+    if (b > a) {
+        if (cudaHostRegister((void*) a, b - a, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        void* dp = nullptr;
+        if (cudaHostGetDevicePointer(&dp, (void*) a, 0) != cudaSuccess || dp != (void*) a) {
+            cudaGetLastError();
+            cudaHostUnregister((void*) a);
+            return false;
+        }
+    }
+    Ly.nopin[(size_t) e] = 0;
+    if (pinned) *pinned = b > a ? b - a : 0;
+    return true;
+#endif
+}
+// after the split (or none): split_unpin_plan's experts that no GPU took read and pinned now - checked against the
+// free RAM first, so a PC that cannot hold them is told so before it runs out of memory
+void split_pin_rest(Model& M, ExpertCache& EC) {
+    if (!g_split_unpin) return;
+    const Config& c = M.c;
+    const int E = c.E, nE = c.n_layer * E;
+    std::vector<int> rest;
+    size_t need = 0;
+    for (int i = 0; i < nE; ++i) {
+        const Layer& Ly = M.L[(size_t) i / E];
+        if (Ly.nopin.empty() || !Ly.nopin[(size_t) (i % E)] || EC.loc[(size_t) i] >= 0) continue;
+        if (g_two.on && !g_held.empty() && g_held[(size_t) i]) continue;
+        rest.push_back(i), need += Ly.slot_bytes;
+    }
+    if (rest.empty()) return;
+    pin_ram_check(need, "the experts no GPU holds need %.1f GiB more of RAM", "more VRAM");
+    size_t pinned = 0;
+    for (int i : rest) {
+        size_t p = 0;
+        if (!pin_from_file(M, i, &p))
+            die("the split: an expert no GPU took could not be pinned (IK2_SPLIT_PIN=1: every one pinned at the load)");
+        pinned += p;
+    }
+    std::printf("the split: %zu experts no GPU took (%.1f GiB) read and pinned after it\n", rest.size(),
+                pinned / 1073741824.0);
+    std::fflush(stdout);
+}
 // up to n of the plan's swaps: the GPUs idle, each pair's hot expert into its cold one's slot or block (GPU 0's cold
 // one copied to RAM first where it has no copy there), every GPU's copies at once, then the tables
 size_t hot_do(Model& M, size_t n) {
@@ -8802,6 +8953,14 @@ size_t hot_do(Model& M, size_t n) {
         } else {
             TwoGpu& T = g_peer[w - 1];
             auto& pt = g_hot.ptab[(size_t) w - 1];
+            if (!hot_has_host(M, cd)) {   // (split_unpin_plan's: its copy in RAM first, from the files)
+                size_t pb = 0;
+                if (g_hot.ram_left < (long long) Ly.slot_bytes || !pin_from_file(M, cd, &pb)) {
+                    ++g_hot.waits_ram;
+                    continue;
+                }
+                g_hot.ram_left -= (long long) pb;
+            }
             dst = (uint8_t*) pt[(size_t) cd];
             CU(cudaSetDevice(T.dev));
             EC.copy_in(Ly, h % E, dst, T.s);
@@ -10795,6 +10954,16 @@ int main(int argc, char** argv) {
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
                 for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
+            g_split_unpin = split_unpin_plan(M, off_value);   // (the split's share out of RAM where it does not fit)
+#ifndef _WIN32
+            {   // (the RAM for them checked first: a PC short of it told so in one line, not ended by the system)
+                size_t need = 0;
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e) need += M.L[l].nopin[e] ? 0 : M.L[l].slot_bytes;
+                pin_ram_check(need, "the experts the GPUs do not hold need %.1f GiB of RAM",
+                              g_two.want ? "more VRAM" : "a second GPU (--gpus 2, Linux), more VRAM");
+            }
+#endif
 #ifdef _WIN32
             SYSTEM_INFO si{};
             GetSystemInfo(&si);
@@ -11106,7 +11275,10 @@ int main(int argc, char** argv) {
 #endif
         // (drafting on the offload path: mode A - the verify window's arithmetic)
         g_off_measure = g_off_measure && g_off_draft && !g_two.want && !g_kv_streaming;
-        const std::string lw = (g_two.want && !split_lane_ok()) || g_kv_streaming || (g_off_draft && !g_off_measure)
+        // (split_unpin_plan's layout: mode A - the CPU lane reads the RAM experts, set before the split's rest is
+        //  pinned)
+        const std::string lw = (g_two.want && (!split_lane_ok() || g_split_unpin)) || g_kv_streaming ||
+                                       (g_off_draft && !g_off_measure)
                                    ? "0"
                                : le && *le ? le : lane_def;
         if (g_off_draft && !g_off_measure && !(le && *le) && std::string(lane_def) != "0")
@@ -11188,6 +11360,7 @@ int main(int argc, char** argv) {
             g_split_lane_auto = false;
             one_gpu_mode();
         }
+        split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
         ahead_setup(M);
         if (g_two.want) pfx_init(M, EC);
         int n_tier = 0;
