@@ -7025,7 +7025,7 @@ struct Model::Impl {
         CK(cudaEventSynchronize(c.lt_g));   // (the rows are in host memory: the helper reads them there)
         const int e0 = x3::launch_errors();
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
-        int nw = 0, wrows = 0;   // (DS4_LIGHT_WIN: its groups, rows)
+        int nw = 0, wrows = 0, wmax = 0;   // (DS4_LIGHT_WIN: its groups, rows, most rows a group)
         int WL = WR;   // (DS4_LIGHT_WIN, this call's: 0 when the window launch would refuse it - decided up front, so
                        //  those experts take the set kernels instead of failing the request)
         if (WL > 0) {
@@ -7062,6 +7062,7 @@ struct Model::Impl {
                 c.lt_wgp[nw] = (unsigned long long) wb;
                 for (int r = c.lt_hb[q]; r < c.lt_hb[q + 1]; ++r) c.lt_went[wrows++] = r;
                 c.lt_wgs[++nw] = wrows;
+                wmax = std::max(wmax, rows);
                 continue;
             }
             x3::SetArgs sa;
@@ -7099,6 +7100,7 @@ struct Model::Impl {
             w.T = c.lt_hb[lv.size()];   // (the entries: the packed rows, every one below it)
             w.k = 1;
             w.max_groups = nw;
+            w.max_rows = wmax;
             w.n_embd = D;
             w.n_ff = g.ff;
             w.limit = g.lim;

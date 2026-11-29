@@ -1055,6 +1055,7 @@ struct KWin {
     const float* x;
     size_t x_stride;
     int x_shift;         // an entry's input row: e >> x_shift (3: a window's e = t * 8 + i; 0: rows, WinArgs::rows)
+    int tok_rows;        // the most entries a group holds (win_tok's blocks: a window's T; rows: WinArgs::max_rows)
     float* h;            // [T * 8][n_ff]: the gate's values, then the swiglu
     float* u;            // [T * 8][n_ff]: the up's values
     float* part;         // [T * 8][n_embd]
@@ -2767,7 +2768,7 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 }
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(groups / a.k, [&](auto tk) {
+        win_tok<K2, cb>(a.tok_rows, [&](auto tk) {
             win_gu_kernel<K2, cb, decltype(tk)::value>
                 <<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * EXL3_XS(a.gS)), kThreads, 0, s>>>(a);
         });
@@ -2777,7 +2778,7 @@ template <int K2, int cb> struct RunWin {
 };
 template <int K2, int cb> struct RunWinDown {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(groups / a.k, [&](auto tk) {
+        win_tok<K2, cb>(a.tok_rows, [&](auto tk) {
             win_down_kernel<K2, cb, decltype(tk)::value>
                 <<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS)), kThreads, 0, s>>>(a);
         });
@@ -3332,7 +3333,7 @@ bool win_rows_covered(const WinArgs& a) {
         a.n_ff % kCols != 0 || a.n_embd > kMaxMoeK || a.n_ff > kMaxMoeK || a.lay.k2[0] != a.lay.k2[1] ||
         kCntGU + (size_t) a.max_groups * (a.n_ff / kCols) > kCounters)
         return false;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     int gS, gkr, dS, dkr;   // (xsplit_set's check, without its message)
     xsplit(a.n_embd, gS, gkr);
     xsplit(a.n_ff, dS, dkr);
@@ -3375,6 +3376,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.x = a.x;
     w.x_stride = a.x_stride;
     w.x_shift = a.rows ? 0 : 3;
+    w.tok_rows = a.rows ? (a.max_rows > 0 ? a.max_rows : kTok) : groups / a.k;   // (a window's: its T)
     w.h = a.h;
     w.u = a.rows ? a.u : sc->u;
     w.cnt_gu = sc->cnt + kCntGU;
