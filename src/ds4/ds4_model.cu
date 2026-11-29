@@ -6238,15 +6238,19 @@ struct Model::Impl {
             int mi = 0;
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) mi = m;
-            if (S.cp >= (size_t) P) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
             uint8_t* sb = nullptr;   // in place: the batch's regions in the part's staging slots
             bool staged = false;     // (a batch of copies in place, alone: nothing to stage)
             for (int i = 0; i < bt.n && !staged; ++i)
                 staged = stage_needed(l0, l0.host_list[(size_t) (bt.j0 + i)]);
             // (DS4_FLOW_HELPER, EXL3: each item's source decided once - its staging and its copy must agree)
             std::vector<const uint8_t*> pool((size_t) bt.n, nullptr);
-            if (c.stage != nullptr && staged) {
-                if (S.cp >= (size_t) P) CK(cudaEventSynchronize(c.filled[half]));   // (its last batch's copies out)
+            const bool reuse = S.cp >= (size_t) P;
+            const bool use_stage = c.stage != nullptr && staged;
+            // Release the host staging buffer while the previous copy is still the only batch in scope.
+            // The next batch's GPU ring dependency must be queued after this host wait.
+            if (reuse && use_stage) CK(cudaEventSynchronize(c.filled[half]));
+            if (reuse) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
+            if (use_stage) {
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 for (int i = 0; i < bt.n; ++i) pool[(size_t) i] = x3_pool(l0, l0.host_list[(size_t) (bt.j0 + i)]);
                 std::atomic<bool> bad{false};
