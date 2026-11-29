@@ -6728,15 +6728,23 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
                  int kpool, int top_pools, int n_sel, int pos, float* score, int* cells, cudaStream_t s) {
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_DSA_INDEXER");
-        if (e != nullptr && e[0] == '0' && e[1] == 0) return false;
-        int dev = 0, major = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        if (major < 8) return false;
-        std::fprintf(stderr, "glm fast: DSA indexer in one call (MAYA_GLM_DSA_INDEXER)\n");
-        return true;
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
     }();
     if (!on || key_dim != dsa_idx::kKey || idx_heads != dsa_idx::kHeads) return false;
+    // sm_80+ per device: an older card of a mixed rig would reach mma16816's trap (sticky) past tc_from pools
+    static int cap[64];   // 0 unknown, 1 takes it, 2 keeps the pair
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (cap[dev] == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cap[dev] = major >= 8 ? 1 : 2;
+        static std::atomic<bool> told{false};
+        if (cap[dev] == 1 && !told.exchange(true))
+            std::fprintf(stderr, "glm fast: DSA indexer in one call (MAYA_GLM_DSA_INDEXER)\n");
+    }
+    if (cap[dev] != 1) return false;
     struct Slot {
         int dev = -1;
         cudaStream_t s = nullptr;
@@ -6745,8 +6753,6 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
     };
     static Slot tab[16];
     static std::atomic_flag lock = ATOMIC_FLAG_INIT;
-    int dev = 0;
-    cudaGetDevice(&dev);
     while (lock.test_and_set(std::memory_order_acquire)) {
     }
     Slot* x = nullptr;
