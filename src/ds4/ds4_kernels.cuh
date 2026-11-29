@@ -220,6 +220,15 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true);
+/// index_score over the rows of several conversations: the keys a row each (k_row[t], that conversation's own
+/// array; every row's when null), otherwise index_score's - the multi window's per-run chains one launch, each
+/// row's picks the per-run call's, bit for bit.  The tensor cores' kernel takes one base only: false when it is
+/// on (index_rows_ok tells beforehand), the caller its per-run calls
+bool index_score_rows(const float* q, const float* w, const void* const* k_row, int heads, int hd, int T, int n,
+                      const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                      cudaStream_t s, int kfmt = kKvFp4p);
+/// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
+bool index_rows_ok();
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k) - those above the k-th value, then of the values equal to it the
 /// first, each run in position order (the same every run).  r.k[t] >= r.n[t] takes them all.
