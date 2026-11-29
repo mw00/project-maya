@@ -13,7 +13,29 @@ struct Slot {
     cudaStream_t s = nullptr;
     pdsa::Plan pl{};
     bool ready = false;
+    bool bad = false;   // its plan failed once: the pair from then on (no set-up and free on every call)
 };
+
+// this device takes the path: sm_80+ and a block's shared-memory opt-in holds score_smem() (RTX 30 / 40 / 50: 99 KB,
+// short of it). Asked once per device: a mixed rig's cards differ.
+inline bool device_ok() {
+    static int cap[64];   // 0 unknown, 1 takes it, 2 keeps the pair
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (cap[dev] == 0) {
+        int major = 0, minor = 0, optin = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        const size_t need = std::max(pdsa::score_smem(), pdsa::select_smem());
+        cap[dev] = major >= 8 && (size_t) optin >= need ? 1 : 2;
+        if (cap[dev] == 2 && major >= 8)
+            std::fprintf(stderr, "glm prefill: prompt DSA indexer: GPU %d (sm_%d%d) allows %d B of shared memory a block, "
+                         "it needs %zu; dsa_score + dsa_select stay there\n", dev, major, minor, optin, need);
+    }
+    return cap[dev] == 1;
+}
 
 inline Slot* slot(cudaStream_t s) {
     static Slot tab[16];
@@ -50,6 +72,7 @@ inline bool ensure(Slot* x, int max_vis, int T) {
     if (pdsa::init(x->pl, pools, toks) != cudaSuccess) {
         cudaGetLastError();
         pdsa::release(x->pl);
+        x->bad = true;
         static std::atomic<bool> told{false};
         if (!told.exchange(true))
             std::fprintf(stderr, "glm prefill: prompt DSA indexer: no VRAM for a %d-pool plan; dsa_score + dsa_select stay\n", pools);
@@ -82,20 +105,17 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
     namespace oe = pdsa_engine;
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_PROMPT_DSA");
-        if (e != nullptr && e[0] == '0' && e[1] == 0) return false;
-        int dev = 0, major = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        if (major < 8) return false;
-        std::fprintf(stderr, "glm prefill: prompt DSA indexer in one pass (MAYA_GLM_PROMPT_DSA)%s\n",
-                     oe::check_state().left > 0 ? ", checking its cells against dsa_score + dsa_select" : "");
-        return true;
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
     }();
     if (!on || T <= 0 || key_dim != pdsa::kKey || idx_heads != pdsa::kHeads ||
-        top_pools_max > pdsa::kMaxTop)
+        top_pools_max > pdsa::kMaxTop || !oe::device_ok())
         return false;
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true))
+        std::fprintf(stderr, "glm prefill: prompt DSA indexer in one pass (MAYA_GLM_PROMPT_DSA)%s\n",
+                     oe::check_state().left > 0 ? ", checking its cells against dsa_score + dsa_select" : "");
     oe::Slot* x = oe::slot(s);
-    if (x == nullptr || !oe::ensure(x, std::max(max_vis, 1), T)) return false;
+    if (x == nullptr || x->bad || !oe::ensure(x, std::max(max_vis, 1), T)) return false;
     oe::Check& ck = oe::check_state();
     const bool chk = ck.left > 0;
     if (chk) {   // the pair first, its cells and n_sel kept aside
