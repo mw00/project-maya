@@ -5,8 +5,8 @@ answer: the prompt path and the decode path both warm), 3 answers of 256 new tok
 and 8K prompts 3 times each (different openings: nothing reused).  Medians with min-max, what drafting chose, the
 wall time of each phase, and one result line (machine, GPU, driver, model, config, commit, release, date) appended to
 maya-bench-results.txt.  --compare: the same on this build and another one (a folder or a git ref), alternated
-A, B, A, B on the same model files, config and learned files (copied, never learned again): exactness first, then
-the speed medians and the difference.
+A, B | B, A | A, B ... (the build that opens a round alternates: round_order) on the same model files, config and
+learned files (copied, never learned again): exactness first, then the speed medians and the difference.
 
 The pure parts (parsing, medians, the result line, the quiet-machine verdict, the comparison) have no GPU, network or
 engine dependency: tools/test_bench.py tests them.
@@ -150,11 +150,12 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
         text = "\n".join(engine_lines).lower()
         if family in ("glm", ""):
             said = "MTP" if "glm mtp:" in text else "DFlash2" if "glm dflash" in text else ""
-        elif family == "deepseek":
-            said = "DSpark" if re.search(r"^dspark", text, re.M) else ""
-        said = said or "no drafting"
+        elif family == "deepseek":           # (the CLI's 'dspark: ...' line, the server's '... (DSpark 12 of 20)')
+            said = "DSpark" if re.search(r"^dspark|\(dspark \d", text, re.M) else ""
     acc = sum(x["d_acc"] for x in answers)
     off = sum(x["d_off"] for x in answers)
+    if not said:                             # (drafts offered: drafting was on, whatever the log called it)
+        said = "drafting on" if off > 0 else "no drafting"
     return said + (f", {100.0 * acc / off:.0f}% of drafts accepted" if off > 0 and acc <= off else "")
 
 
@@ -780,6 +781,13 @@ def prime_session(start, warm, say, label):
         s.gen(warm, WARM_TOKENS)
     finally:
         s.close()
+
+
+def round_order(r: int) -> tuple:
+    """--compare: the two builds' order in round r (from 0).  The start that opens a round comes out a little slower
+    than the one after it, so the opening build alternates (this, other | other, this | ...): over an even number of
+    rounds each build opens as often as the other and the order adds nothing to their difference."""
+    return ("this", "other") if r % 2 == 0 else ("other", "this")
 
 
 class LearnedState:

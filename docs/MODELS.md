@@ -10,7 +10,7 @@ special about it. Back to the [README](../README.md).
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
-- [Inkling-2-Small (by hand, for now)](#inkling-2-small-by-hand-for-now)
+- [Inkling-2-Small](#inkling-2-small)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## How the quants are named
@@ -251,7 +251,7 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 Not available for Hy4-Flash yet (the dashboard offers no switch for them):
 
 - **Several requests at once:** no `--parallel`; one request at a time for now.
-- **AMD and Mac:** NVIDIA only.
+- **Mac:** no Mac engine yet (it runs on NVIDIA, and on AMD under Linux: see above).
 
 ### Tencent's own Q4_K_M (AngelSlim), with drafting
 
@@ -306,11 +306,12 @@ inkling-2-mini-maya-l` switches it to Maya-L, `--model inkling-2-mini-ud-q4_k_xl
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf`; NVFP4 experts in layers 0-19, their original bits, Q8_0 elsewhere; made from the original model) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU with 24 GB (every expert in memory); Windows is not supported yet |
+| [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf`; NVFP4 experts in layers 0-19, their original bits, Q8_0 elsewhere; made from the original model) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); NVIDIA on Linux and Windows, AMD on Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU with 24 GB (every expert in memory) |
 | [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (the same layout; the setup's file before v1.1.82) | 17.6 GB | the same |
 
-- **Where it runs:** the whole model sits on one GPU. The setup says so in one line and stops on a Mac, Windows, two
-  GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3, NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB.
+- **Where it runs:** the whole model sits on one GPU, or two on Linux (three or more with `--gpus 0,1,2`: the same split
+  over more cards, the same answers). The setup says so in one line and stops on a Mac, an AMD GPU on Windows,
+  two GPUs on Windows, nine GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3, NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB.
 - **AMD (`--backend hip`):** run by Maya's team on a Radeon 8065S (Gorgon Halo, Linux); Radeon RX 7000 / 9000 cards
   build the same engine but have not been run here yet - tell us how it goes.
 - **Context:** up to 256K (the setup offers 32K to 256K and recommends the largest that keeps every expert in VRAM on
@@ -330,18 +331,41 @@ inkling-2-mini-maya-l` switches it to Maya-L, `--model inkling-2-mini-ud-q4_k_xl
   ([docs/SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). Drafting stays exact with it on.
 - One request at a time for now.
 
-## Inkling-2-Small (by hand, for now)
+## Inkling-2-Small
 
-**[Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)** (thinkingmachines; 594 B, ~17 B active,
-Apache 2.0) runs on its own engine, `maya-ik2` (#974), from unsloth's GGUFs as they are - not from the setup yet: a
-tokenizer folder and a run config by hand, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6).
+**[Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)** (thinkingmachines; 594 B, ~17 B active:
+48 layers, 8 of 384 experts a token; Apache 2.0) runs on the engine Inkling-2-Mini runs on, `maya-ik2`, from its
+IQ2_XXS-mix GGUF: `maya.py --setup --model inkling-2-small` (also `inkling2-small`, `ik2-small`), or the Models page's
+list. Its config is its own (`maya-inkling-2-small.json`), beside Inkling-2-Mini's.
 
 | Files | Size | Runs on |
-| --- | --- | --- |
-| [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Small-GGUF) (NVFP4 experts, layers 0-39) | 330 GiB; the experts ~323 GiB of pinned RAM | NVIDIA, Ampere on (CUDA), Linux; one or two GPUs. Run on H200 (35 tok/s) and RTX PRO 6000 (22; two: 42) |
-| unsloth's UD-Q3_K_XL (IQ3_XXS / IQ4_XS experts) | 266 GiB; ~260 GiB of pinned RAM | the same; H200: 44.6 tok/s |
+| --- | ---: | --- |
+| [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (four shards; IQ2_XXS gate/up experts, IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS down experts by layer, Q8_0 / Q6_K dense weights) | 150 GB (+ its drafter, 3.4 GB, and its vision tower, 0.7 GB) | about 150 GB of VRAM and RAM together: NVIDIA V100 / RTX 20 and newer with 12 GB or more, one GPU or more (up to 8; Linux; one on Windows), the experts that do not fit in VRAM pinned in RAM; AMD RDNA 3 / 3.5 / 4 from 12 GB the same way (Linux); or a Ryzen AI Max (Gorgon Halo) with 192 GB, every expert in its memory ([MEMORY.md](MEMORY.md#inkling-2-small)) |
 
-Text only, one request at a time. Its engine settings: [SETTINGS.md](SETTINGS.md#inkling-2-small).
+- **Where it runs:** the setup works out the fit before it downloads anything (`tools/ik2_fit.py`, the same planner the
+  Models page reads) and stops in one line where it cannot run: under 12 GB of VRAM, RAM + VRAM under about 150 GB, a
+  Ryzen AI Max with 128 GB, a Mac, AMD on Windows, two GPUs on Windows, nine GPUs or more.
+- **Two GPUs or more** (up to 8, Linux): the first holds the dense weights, the cache and every prompt and as many
+  experts as fit, each next one more of the experts; the rest stay in pinned RAM (two 32 GB V100s hold about 40% of
+  the experts).
+- **Context:** up to the trained 1M; the setup recommends the largest that keeps the model's layout on the card (on a
+  card that does not hold every expert: the smallest, which leaves the most experts in VRAM). The cache in FP8 by
+  default (F16 on the Models page).
+- **Drafting:** auto by default - the setup fetches the model's own MTP block (`Inkling-2-Small-MTP-BF16.gguf`,
+  3.4 GB, from the same repo; `--drafting off` skips it), and the engine measures once on the PC whether it, the
+  prompt lookup or neither is fastest. The model checks every drafted token: the same answers with drafting or without.
+- **Thinking and tools:** thinkingmachines' own template, the same file as Inkling-2-Mini's - its effort levels Off,
+  Low, Medium, High (its default) and Max. Tool calls through Maya's OpenAI-compatible server. Sampling: temperature
+  1.0, top-p 1.0 (the model's own; its card names no other).
+- **Pictures:** on by default - the setup fetches the model's vision tower (`mmproj-Inkling-2-Small-F16.gguf`, 0.7 GB,
+  from the same repo; `--no-vision` skips it) and builds Maya's image encoder; the encoder starts only when a picture
+  arrives (on the GPU where its free VRAM holds it, else on the CPU), so the model's fit is the same. Images on the
+  Models page turns them off and on.
+- One request at a time for now.
+- **Other GGUFs of it** (unsloth's UD-Q4_K_XL, 330 GiB, and UD-Q3_K_XL, 266 GiB) run by hand on PCs with that much RAM:
+  a tokenizer folder and a run config, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6). Contributors'
+  runs: H200 35 tok/s (Q4_K_XL) and 44.6 (Q3_K_XL), RTX PRO 6000 22 (two: 42). Its engine settings:
+  [SETTINGS.md](SETTINGS.md#inkling-2-small).
 
 ## Community quants of GLM-5.3-Flash
 
