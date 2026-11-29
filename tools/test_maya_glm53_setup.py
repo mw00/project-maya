@@ -274,12 +274,12 @@ class Setup(unittest.TestCase):
                                                self.root / "models", None, g53).read_text())
         self.assertEqual(maya.N.lookup(cfg["env"], "MAYA_GLM_RESERVE_MB"), "3072")   # (what the plan counted)
         intel = {"backend": "sycl", "gpus": [{"index": 0, "name": "Intel Arc Pro B60", "vram_gb": 24}]}
-        self.assertEqual(maya.g53_cache_plan(self.a, intel, g53)["reserve_mib"], 1536)
+        self.assertEqual(maya.g53_cache_plan(self.a, intel, g53)["reserve_mib"], 2048)
         with Quiet():
             cfg = json.loads(maya.write_config(self.a, intel, {}, self.dsa, "GLM-5.3-UD-IQ2_M", 32768,
                                                self.root / "models", None, g53).read_text())
         self.assertEqual((cfg["backend"], maya.N.lookup(cfg["env"], "MAYA_GLM_RESERVE_MB"),
-                          maya.N.lookup(cfg["env"], maya.VRAM_RESERVE_SETUP)), ("sycl", "1536", "1536"))
+                          maya.N.lookup(cfg["env"], maya.VRAM_RESERVE_SETUP)), ("sycl", "2048", "2048"))
         env = SimpleNamespace(**{**vars(self.a), "env": ["MAYA_GLM_RESERVE_MB=1024"]})
         self.assertEqual(maya.g53_cache_plan(env, hip, g53)["reserve_mib"], 1024)       # (an --env one wins)
         given = SimpleNamespace(**{**vars(self.a), "vram_reserve_mib": 2048})

@@ -243,20 +243,22 @@ class SyclSetupTests(unittest.TestCase):
                          m.root / "maya-glm-maya-xs-sycl.json")
         self.assertEqual(maya.glm_config_path({"backend": "cuda"}, "GLM-Maya-XS"), m.root / "maya-glm-maya-xs.json")
 
-    def test_the_setup_leaves_a_gib_and_a_half_free_on_each_intel_card(self):
+    def test_the_setup_leaves_two_gib_free_on_each_intel_card(self):
         """On the xe driver a card filled to its last GiB can wedge (it pushes pages out instead of refusing an
-        allocation): the setup's own reserve for the port is 1536 MiB, counted by the context plan and written into the
-        config's environment, and the user's --env and --vram-reserve-mib still win."""
+        allocation): the setup's own reserve for the port is 2048 MiB (a reader saw 0.94 GiB free with 1536 on the Arc
+        Pro B60: the first request takes about 330 MiB past the plan, a program coming to the card 150 to 300 MiB),
+        counted by the context plan and written into the config's environment, and the user's --env and
+        --vram-reserve-mib still win."""
         intel = {"backend": "sycl", "gpus": [{"index": 0, "name": "Intel Arc Pro B60", "vram_gb": 24}]}
         a = SimpleNamespace(vram_reserve_mib=None, env=[], parallel=None)
         quant = ("download", "GLM-5.3-Maya-XS")
-        self.assertEqual(maya.sycl_reserve_mib(), 1536)
-        self.assertEqual(maya.sycl_env(), {"MAYA_GLM_RESERVE_MB": "1536", maya.VRAM_RESERVE_SETUP: "1536"})
-        self.assertEqual(maya.g53_cache_plan(a, intel, quant)["reserve_mib"], 1536)
+        self.assertEqual(maya.sycl_reserve_mib(), 2048)
+        self.assertEqual(maya.sycl_env(), {"MAYA_GLM_RESERVE_MB": "2048", maya.VRAM_RESERVE_SETUP: "2048"})
+        self.assertEqual(maya.g53_cache_plan(a, intel, quant)["reserve_mib"], 2048)
         env = SimpleNamespace(**{**vars(a), "env": ["MAYA_GLM_RESERVE_MB=4096"]})
         self.assertEqual(maya.g53_cache_plan(env, intel, quant)["reserve_mib"], 4096)
-        given = SimpleNamespace(**{**vars(a), "vram_reserve_mib": 2048})
-        self.assertEqual(maya.g53_cache_plan(given, intel, quant)["reserve_mib"], 2048)
+        given = SimpleNamespace(**{**vars(a), "vram_reserve_mib": 3072})
+        self.assertEqual(maya.g53_cache_plan(given, intel, quant)["reserve_mib"], 3072)
 
     def test_the_engine_builds_ahead_of_time_with_oneapi_in_its_own_folder(self):
         m = self.machine()

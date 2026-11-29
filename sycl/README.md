@@ -156,16 +156,19 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   first start of every program.
 - `SYCL_CACHE_PERSISTENT=0` is required on Xe2: the persistent JIT cache segfaults there.
 - `ONEAPI_DEVICE_SELECTOR` picks the GPU (`level_zero:0`, `level_zero:1`, `level_zero:*`); a bare `level_zero` is
-  rejected by the runtime. The number is the runtime's order of enumeration. On this machine, measured on 2026-11-25
-  through the cards' energy counters, `level_zero:0` is the card at PCI `03:00.0` and `level_zero:1` the one at
-  `13:00.0`, which also drives the desktop: a number alone does not say which card it is.
+  rejected by the runtime. The number is the runtime's order of enumeration, and neither the order nor the cards' bus
+  numbers last from boot to boot: on 2026-11-25 `level_zero:0` was the card at PCI `03:00.0` and `level_zero:1` the one
+  at `13:00.0`, which also drove the desktop; on 2026-11-29 the second card came up at `12:00.0`. A number alone does
+  not say which card it is: read the address the probe prints beside it.
 - How much memory a card has free is read from the device, `sycl::ext::intel::info::device::free_memory`;
   `build-sycl/sycl_probe --free` prints it (`free=`, and the card's PCI address): the cards' figures alone, nothing
   allocated, so it can be asked while an engine runs. The `xe` driver keeps no counter for these cards in sysfs. Leave at
   least 1 GiB free on every card: an allocation past VRAM does not fail there, the driver evicts, and the card can
-  wedge. The setup of the port writes the engine's reserve for this into its config, `MAYA_GLM_RESERVE_MB` 1536
-  (maya's default is 700: measured 2026-11-26, with it the engine leaves 0.72 GiB free, 0.5 once the prompt path has
-  taken its own), unless `--env` or `--vram-reserve-mib` says otherwise.
+  wedge. The setup of the port writes the engine's reserve for this into its config, `MAYA_GLM_RESERVE_MB` 2048
+  (with the 1536 it wrote before 2026-11-29 a reader saw 0.94 GiB free on an Arc Pro B60 once loaded and used: the first
+  request takes about 330 MiB past the memory plan, and a program coming to the card costs 150 to 300 MiB before it has
+  anything of its own; maya's default is 700, with which the engine left 0.72 GiB free on 2026-11-26), unless `--env`
+  or `--vram-reserve-mib` says otherwise.
 - A parity test ends with exit 77, a skip to ctest, when no GPU is visible to it. `ple_parity` skips the same way
   while the Qwen artifact it reads is not on the machine. It carries its own label, `sycl_needs_inputs`: ctest's `-L`
   takes a regular expression, so `-L sycl_parity` selects the other 28 programs exactly.

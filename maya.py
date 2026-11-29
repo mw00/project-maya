@@ -1143,9 +1143,11 @@ VRAM_RESERVE_SETUP = "MAYA_VRAM_RESERVE_SETUP_MB"
 
 def sycl_reserve_mib() -> int:
     """The VRAM (MiB) an engine on an Intel GPU leaves free on each: on the xe driver a card does not refuse an
-    allocation past its memory - it pushes pages out instead - and one filled to its last GiB can wedge.  1536, so
-    that the prompt path's own allocations beside it still leave more than a GiB free."""
-    return 1536
+    allocation past its memory - it pushes pages out instead - and one filled to its last GiB can wedge.  2048: the
+    first request takes about 330 MiB past the memory plan, and a program that comes to the card beside the engine
+    costs 150 to 300 MiB before it has anything of its own (measured on the Arc Pro B60 on 2026-11-29: a reader saw
+    0.94 GiB free with the 1536 the setup wrote before)."""
+    return 2048
 
 
 def sycl_env() -> dict[str, str]:
