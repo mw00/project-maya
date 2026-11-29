@@ -2584,6 +2584,23 @@ void gemv_bf16w(const uint16_t* W, size_t ld, int k, int n, const float* x, size
                 float alpha, cudaStream_t s) {
     gemv<uint16_t>(W, ld, k, n, x, ldx, ncol, y, ldy, alpha, s);
 }
+// rms_a's warp sums (8 floats a row, up to 32 rows), a buffer a device, made once
+float* rms_wsum_buf() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static std::mutex mu;
+    static std::map<int, float*> bufs;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = bufs.find(dev);
+    if (it != bufs.end()) return it->second;
+    float* p = nullptr;
+    if (cudaMalloc(&p, sizeof(float) * 8 * 32) != cudaSuccess) {
+        (void) cudaGetLastError();
+        p = nullptr;   // (rms_kernel then, on this device)
+    }
+    bufs[dev] = p;
+    return p;
+}
 bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float eps, float* y, size_t ldy, cudaStream_t s,
              Q8Out q8) {
     if (rows <= 0) return false;
@@ -2591,8 +2608,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
     static const int ahead = !(std::getenv("HY4_RMS_AHEAD") && std::atoi(std::getenv("HY4_RMS_AHEAD")) == 0);   // (=0: as before)
     static const bool split = !(std::getenv("HY4_RMS_SPLIT") && std::getenv("HY4_RMS_SPLIT")[0] == '0');
     if (split && ahead && rows <= 32 && n <= kRmsPer * 256 && n >= 1024) {
-        static float* wsum = nullptr;   // (8 sums a row; one device)
-        if (wsum == nullptr && cudaMalloc(&wsum, sizeof(float) * 8 * 32) != cudaSuccess) wsum = nullptr;
+        float* wsum = rms_wsum_buf();
         if (wsum != nullptr) {
             rms_a_kernel<<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
             rms_b_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0, s>>>(x, ldx, n, w, eps, y, ldy,
