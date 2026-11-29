@@ -153,6 +153,7 @@ constexpr size_t kMmqSlab = (size_t) 16 << 20;
 // prestaging (PrefillState::pbuf): the buffer's slots on one GPU, the chunk from which it is carved, and the fewest
 // predicted rows an expert is prestaged for (below that it may not be routed at all)
 constexpr int kPreSlots = 160, kPreMinRows = 4;
+constexpr int kSplitPreSlots = 32;   // a GLM-5.3-Flash split's part, by default (#1227; MAYA_GLM_PRESTAGE sets another)
 // resident experts routed by at most kLightRows rows of a chunk take the light kernels (gf::rows_experts) instead of
 // MMQ (MAYA_GLM_PREFILL_LIGHT overrides, 0 = MMQ only); their {slot, r0, nr} ride the bounds array from kLightOff
 constexpr int kLightRows = 32, kLightOff = 6144, kLightMax = (8192 - kLightOff) / 3;
@@ -1353,6 +1354,12 @@ bool Glm5Model::prefill_setup(std::string& err) {
     const size_t gbuf = has_moe ? glmd::mmq_group_ring_bytes(PrefillState::NG, PrefillState::GE, gstride) : 0;   // glm-dsa B15.2: a 512-B tail a group
     // the prestage buffer (the ring): one GPU (a split's parts hold most of their experts); MAYA_GLM_PRESTAGE=<slots>
     int ring_max = has_moe && (n_parts_ == 1 || glmpfs::split_prestage(g.arch == GlmArch::GlmDsa, n_parts_)) ? kPreSlots : 0;   // glm-dsa B9.9: a glm-dsa split's parts too
+    // A GLM-5.3-Flash split's part: a small ring by default (#1227: 4x RTX 4090, Maya-M with ~28% of its prompt reads
+    // from RAM, --bench prompt 2K +11.6%, 8K +5.2% with 32 against 0; 64 lost the 2K gain), out of the room its chunk
+    // leaves - the chunk is the one it was without a ring (split_ring below), so the prompt is cut where it was
+    const bool split_ring = has_moe && n_parts_ > 1 && g.arch == GlmArch::Glm5Next && ring_max == 0 &&
+                            getenv("MAYA_GLM_PRESTAGE") == nullptr;
+    if (split_ring) ring_max = kSplitPreSlots;
     if (const char* v = getenv("MAYA_GLM_PRESTAGE")) ring_max = has_moe ? std::max(0, std::atoi(v)) : 0;
     const bool ring_set = getenv("MAYA_GLM_PRESTAGE") != nullptr;   // (glm-dsa L1-2: an explicit buffer is kept whole)
     // A COMPLETE pool to come (fast_setup: every expert and the spares in each layer's main slots, this path's buffers
@@ -1426,6 +1433,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
             // keeps the rule before: the largest chunk beside all n slots (=160: L1-1's chunks)
             if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)
                 T = biggest(kPreMinSlots);
+            if (split_ring) T = biggest(0);   // (#1227: the chunk without a ring; the ring is what room it leaves)
             if (T == 0) T = biggest(ring_max);
             if (T == 0 && ring_max > kPreMinSlots) T = biggest(kPreMinSlots);
             if (T == 0) T = biggest(0);
