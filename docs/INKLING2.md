@@ -476,7 +476,9 @@ by `tests/ik2_off_test.cu`), so an answer does not depend on where an expert ran
 hold are pinned (Linux and Windows - Windows maps each pinned run at a device address of its own, so the GPU
 finds an expert through a table of them): the tier is planned on the card's free VRAM first, copied in from the mapped files, then
 the rest read and pinned - an 8 GB card's tier is 2.6 GiB of RAM the PC does not need (12.1 GiB pinned; 12 GB card
-~8 GiB, 16 GB ~4 GiB). `IK2_PIN_ALL=1` pins every expert. The PC needs the model in RAM and VRAM together (about
+~8 GiB, 16 GB ~4 GiB). `IK2_PIN_ALL=1` pins every expert. Where the system will not lock that much (Windows locks
+only part of the RAM for the GPU) the runs are pinned in pieces as far as it allows, and the engine starts on the cache
+path with the rest in plain RAM - slower, a NOTE says so (`IK2_PIN_CAP_GB`, docs/SETTINGS.md). The PC needs the model in RAM and VRAM together (about
 13 GB of RAM with an 8 GB card at its default 32K context, more at longer ones; no SSD tier): the setup refuses less in one line. Drafting stays off on
 the offload path (its window runs only where every expert is in VRAM; a NOTE says so).
 

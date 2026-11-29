@@ -251,6 +251,8 @@ struct Layer {
     // never read (no RAM); copied in from where the files are mapped instead, fh[r] + e * fstride[r]. Empty: all pinned
     std::vector<uint8_t> nopin;
     std::vector<uint8_t> hotpin;   // (IK2_HOT: [e] 1 - its RAM copy pinned on its own, after the load; copy_in splits it)
+    // (the load's pinning in pieces: [e] 1 - its bytes cross the edge of a pinned piece, so copy_in splits it too)
+    std::vector<uint8_t> pin_edge;
     const uint8_t* fh[3] = {nullptr, nullptr, nullptr};
     size_t fstride[3] = {0, 0, 0};
     std::vector<float> scale[3];                   // empty: 1
@@ -732,8 +734,10 @@ struct Pinned {
     };
     std::vector<Block> blocks;
     std::vector<std::pair<void*, size_t>> runs;   // (the offload path's pinned runs inside blocks not registered whole)
+    std::vector<void*> own;   // (Windows, pinned in pieces: an expert across two pieces' edge, pinned as a copy of its own)
     ~Pinned() {
         for (const auto& r : runs) cudaHostUnregister(r.first);
+        for (void* p : own) cudaFreeHost(p);
         for (const auto& b : blocks) {
             if (b.mapped) {
                 if (b.registered) cudaHostUnregister(b.ptr);
@@ -1211,7 +1215,8 @@ struct ExpertCache {
             }
             return;
         }
-        if (Ly.host_contig && !Ly.hotpin.empty() && Ly.hotpin[e]) {   // (IK2_HOT's copy: split at its end pages, each
+        if (Ly.host_contig && ((!Ly.hotpin.empty() && Ly.hotpin[e]) || (!Ly.pin_edge.empty() && Ly.pin_edge[e]))) {
+            // (IK2_HOT's copy, or one across a pinned piece's edge: split at its end pages, each
             const uint8_t* s0 = Ly.host[0] + (size_t) e * Ly.slot_bytes;  //  maybe a neighbour's pinned run's)
             const uintptr_t pm = hot_page() - 1;
             const uint8_t *s1 = s0 + Ly.slot_bytes, *a = (const uint8_t*) (((uintptr_t) s0 + pm) & ~pm),
@@ -10750,6 +10755,7 @@ int main(int argc, char** argv) {
             EC.misses = m0, EC.bytes_up = b0;
         }
     }
+    bool off_cache = false;   // (the experts the tier does not hold not all pinned: the cache path instead, below)
     if (g_off_want && d == 0) {   // the offload path: the tier is what the cache holds (warmed above), tables a layer
         if (pin_later) {   // the experts the tier does not hold: read into their blocks, then pinned a run at a time
             const double tp0 = now();
@@ -10828,6 +10834,116 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            // (a run pinned whole, as ever; where the system refuses that - Windows locks only part of the RAM for the
+            //  GPU, #1378 - in pieces of whole experts, IK2_PIN_CHUNK_MB (256) at most, until a piece is refused or
+            //  IK2_PIN_CAP_GB is reached; the rest stays in plain RAM and the load goes on on the cache path below.
+            //  IK2_PIN_CHUNK_MB set: every run in pieces - tests)
+            const char* cap_e = getenv("IK2_PIN_CAP_GB");
+            const char* chk_e = getenv("IK2_PIN_CHUNK_MB");
+            const size_t pin_cap = cap_e && *cap_e ? (size_t) (std::max(0.0, std::atof(cap_e)) * 1073741824.0) : SIZE_MAX;
+            const size_t piece_b = (size_t) (std::max(1.0, chk_e && *chk_e ? std::atof(chk_e) : 256.0) * 1048576.0);
+            const bool pieces_always = chk_e && *chk_e;
+            std::atomic<bool> refused{false};
+            std::atomic<size_t> reg_b{0}, left_b{0};   // (pinned ranges' bytes; the experts' left in plain RAM)
+            std::atomic<int> n_pieced{0};
+            auto reg = [&](uintptr_t a, uintptr_t b) {   // one range pinned and kept (false: refused, or over the cap)
+                const size_t sz = b - a;
+                if (pin_cap != SIZE_MAX && reg_b.fetch_add(sz) + sz > pin_cap) {
+                    reg_b -= sz;
+                    return false;
+                }
+                if (cudaHostRegister((void*) a, sz, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (pin_cap != SIZE_MAX) reg_b -= sz;
+                    return false;
+                }
+                std::lock_guard<std::mutex> lk(rm);
+                pin.runs.push_back({(void*) a, sz});
+                return true;
+            };
+            auto map = [&](int l, uintptr_t a, int e0, int e1) {   // (a pinned range's experts e0 .. e1 - 1, each whole in it)
+                void* dp = nullptr;
+#ifdef _WIN32
+                // (the range's own device address: each of its experts' in the table)
+                const uint8_t* blk = (const uint8_t*) pin.blocks[l].ptr;
+                if (cudaHostGetDevicePointer(&dp, (void*) a, 0) != cudaSuccess || !dp)
+                    cudaGetLastError(), ++fails;
+                else
+                    for (int e = e0; e < e1; ++e)
+                        g_offs.htab_h[(size_t) l * c.E + e] =
+                            (const uint8_t*) dp + ((uintptr_t) blk + (size_t) e * M.L[l].slot_bytes - a);
+#else
+                (void) l, (void) e0, (void) e1;
+                if (cudaHostGetDevicePointer(&dp, (void*) a, 0) != cudaSuccess || dp != (void*) a)
+                    cudaGetLastError(), ++fails;
+#endif
+            };
+#ifdef _WIN32
+            // (an expert across two pinned pieces: Windows gives each its own device address, so a pinned copy of
+            //  its own for the GPU - the same bytes; false: refused)
+            auto own_copy = [&](int l, int e) {
+                const size_t sb = M.L[l].slot_bytes;
+                void *q = nullptr, *dp = nullptr;
+                if (cudaHostAlloc(&q, sb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+                    cudaGetLastError();
+                    refused = true;
+                    return false;
+                }
+                std::memcpy(q, (const uint8_t*) pin.blocks[l].ptr + (size_t) e * sb, sb);
+                {
+                    std::lock_guard<std::mutex> lk(rm);
+                    pin.own.push_back(q);
+                }
+                if (cudaHostGetDevicePointer(&dp, q, 0) != cudaSuccess || !dp) {
+                    cudaGetLastError(), ++fails;
+                    return false;
+                }
+                g_offs.htab_h[(size_t) l * c.E + e] = (const uint8_t*) dp;
+                return true;
+            };
+#endif
+            auto pin_run = [&](int l, int e0, int n) {
+                const auto ab = run_span(l, e0, n);
+                Layer& Ly = M.L[l];
+                const size_t sb = Ly.slot_bytes;
+                if (!pieces_always && !refused && reg(ab.first, ab.second)) {   // (whole)
+                    map(l, ab.first, e0, e0 + n);
+                    pinned += (size_t) n * sb;
+                    return;
+                }
+                // (in pieces: experts [k0, k1) each; a piece's pages from its first expert's page (the run's own first
+                //  page for the first) up to the next piece's, the run's own last page for the last - no page in two)
+                ++n_pieced;
+                const uintptr_t blk = (uintptr_t) pin.blocks[l].ptr;
+                auto edge = [&](int k) { return k == e0 + n ? ab.second : (blk + (size_t) k * sb) & ~(uintptr_t) (pg - 1); };
+                auto across = [&](int k) { return ((blk + (size_t) k * sb) & (pg - 1)) != 0; };   // (expert k - 1 ends on k's page)
+                const int per = (int) std::max<size_t>(1, piece_b / sb);
+                if (Ly.pin_edge.empty()) Ly.pin_edge.assign(c.E, 0);   // (a run's layer: this thread's alone)
+                bool prev = false;   // (the piece before was pinned)
+                for (int k0 = e0; k0 < e0 + n; k0 += per) {
+                    const int k1 = std::min(e0 + n, k0 + per);
+                    const uintptr_t a = edge(k0), b = edge(k1);
+                    const bool ok = b > a && !refused && reg(a, b);
+                    if (!ok && b > a) refused = true;
+                    if (k0 > e0 && across(k0)) {   // (expert k0 - 1: pinned only where both of its pieces are)
+                        Ly.pin_edge[k0 - 1] = 1;
+                        bool both = prev && ok;
+#ifdef _WIN32
+                        both = both && own_copy(l, k0 - 1);
+#endif
+                        if (both) pinned += sb;
+                        else left_b += sb;
+                    }
+                    const int m1 = k1 < e0 + n && across(k1) ? k1 - 1 : k1;   // (the last one's with the next piece)
+                    if (ok) {
+                        map(l, a, k0, m1);
+                        pinned += (size_t) (m1 - k0) * sb;
+                    } else {
+                        left_b += (size_t) (m1 - k0) * sb;
+                    }
+                    prev = ok;
+                }
+            };
             std::vector<std::thread> th;
             for (int t = 0; t < std::max(1, threads); ++t)
                 th.emplace_back([&]() {
@@ -10844,37 +10960,14 @@ int main(int argc, char** argv) {
                                               n, exp_bytes, Ly.slot_bytes, blk + (size_t) e0 * Ly.slot_bytes + role_off);
                         });
                         if (--left[J.l]) continue;
-                        runs_of(J.l, [&](int e0, int n) {   // (the layer's reads done: its runs pinned, mapped)
-                            const auto ab = run_span(J.l, e0, n);
-                            const uintptr_t a = ab.first, b = ab.second;
-                            void* dp = nullptr;
-                            if (cudaHostRegister((void*) a, b - a, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
-                                cudaGetLastError(), ++fails;
-                                return;
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(rm);
-                                pin.runs.push_back({(void*) a, (size_t) (b - a)});
-                            }
-#ifdef _WIN32
-                            // (the run's own device address: each of its experts' in the table)
-                            if (cudaHostGetDevicePointer(&dp, (void*) a, 0) != cudaSuccess || !dp)
-                                cudaGetLastError(), ++fails;
-                            else
-                                for (int e = e0; e < e0 + n; ++e)
-                                    g_offs.htab_h[(size_t) J.l * c.E + e] =
-                                        (const uint8_t*) dp + ((uintptr_t) blk + (size_t) e * Ly.slot_bytes - a);
-#else
-                            if (cudaHostGetDevicePointer(&dp, (void*) a, 0) != cudaSuccess || dp != (void*) a)
-                                cudaGetLastError(), ++fails;
-#endif
-                            pinned += (size_t) n * Ly.slot_bytes;
-                        });
+                        // (the layer's reads done: its runs pinned, mapped)
+                        runs_of(J.l, [&](int e0, int n) { pin_run(J.l, e0, n); });
                     }
                 });
             for (auto& t : th) t.join();
-            if (fails) die("the offload path: the experts the tier does not hold could not be pinned (IK2_PIN_ALL=1: "
-                           "every expert pinned at the load)");
+            if (fails) die("the offload path: the experts the tier does not hold are not mapped for the GPU (IK2_OFF=0 "
+                           "runs the cache path)");
+            const bool part = left_b.load() > 0;   // (some of them in plain RAM: the cache path, below)
             double anon = 0;
 #ifdef _WIN32
             {   // (the process's private commit - what it takes of the RAM and the page file)
@@ -10883,9 +10976,11 @@ int main(int argc, char** argv) {
                 if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*) &pm, sizeof pm))
                     anon = pm.PrivateUsage / 1073741824.0;
             }
-            g_offs.htab_d = dalloc<const uint8_t*>(g_offs.htab_h.size());
-            CU(cudaMemcpy(g_offs.htab_d, g_offs.htab_h.data(), g_offs.htab_h.size() * sizeof(void*),
-                          cudaMemcpyHostToDevice));
+            if (!part) {
+                g_offs.htab_d = dalloc<const uint8_t*>(g_offs.htab_h.size());
+                CU(cudaMemcpy(g_offs.htab_d, g_offs.htab_h.data(), g_offs.htab_h.size() * sizeof(void*),
+                              cudaMemcpyHostToDevice));
+            }
 #else
             if (FILE* f = std::fopen("/proc/self/status", "r")) {
                 char ln[256];
@@ -10894,11 +10989,49 @@ int main(int argc, char** argv) {
                 std::fclose(f);
             }
 #endif
-            std::printf("experts in pinned memory: %.1f GiB (the %.1f GiB the tier holds not in RAM), read and pinned in "
-                        "%.1f s; the engine's RAM %.1f GiB in all\n", pinned.load() / 1073741824.0,
-                        (host_total - pinned.load()) / 1073741824.0, now() - tp0, anon);
+            if (part) {
+                // The system would not lock them all (#1378: Windows locks only part of the RAM for the GPU; or
+                // IK2_PIN_CAP_GB): the GPU cannot fetch an expert from plain RAM, so the load goes on on the cache path
+                // - every expert the tier does not hold copied in when it is picked, by DMA where it is pinned, through
+                // the driver's staging where not.  The last pinned ranges are let go again first, IK2_PIN_ROOM_MB
+                // (1024) of them, so what is pinned later in the load still can be.
+                const char* room_e = getenv("IK2_PIN_ROOM_MB");
+                const size_t room = (size_t) (std::max(0.0, room_e && *room_e ? std::atof(room_e) : 1024.0) * 1048576.0);
+                size_t freed = 0, kept = 0;
+                while (freed < room && !pin.runs.empty()) {
+                    cudaHostUnregister(pin.runs.back().first);
+                    freed += pin.runs.back().second;
+                    pin.runs.pop_back();
+                }
+                for (const auto& r : pin.runs) kept += r.second;
+                for (const auto& P : EC.pools)   // (the cache path's least: a layer's every expert in its pool at once)
+                    if (P.n_active < std::min(c.E, P.n_layers * c.E))
+                        die("the offload path: the system would not lock the experts in RAM for the GPU, and the VRAM "
+                            "tier is too small for the cache path instead (more free RAM, or a smaller --max-context)");
+                for (auto* v : {&g_offs.stage, &g_offs.wstage}) {   // (the offload path's staging: not used now)
+                    for (auto& st : *v) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
+                    v->clear();
+                }
+                g_off_draft = false;
+                off_cache = true;
+                std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for the "
+                            "GPU: %.1f of their %.1f GiB pinned, the rest in plain RAM - the cache path copies them in "
+                            "(slower than the offload path; more free RAM pins more)\n", kept / 1073741824.0,
+                            (pinned.load() + left_b.load()) / 1073741824.0);
+                std::printf("experts: %.1f GiB in RAM, read in %.1f s; the engine's RAM %.1f GiB in all\n",
+                            (pinned.load() + left_b.load()) / 1073741824.0, now() - tp0, anon);
+            } else {
+                std::printf("experts in pinned memory: %.1f GiB (the %.1f GiB the tier holds not in RAM), read and pinned "
+                            "in %.1f s; the engine's RAM %.1f GiB in all\n", pinned.load() / 1073741824.0,
+                            (host_total - pinned.load()) / 1073741824.0, now() - tp0, anon);
+                if (n_pieced.load())
+                    std::printf("experts: %d runs pinned in pieces of up to %.0f MiB (the system refused them whole)\n",
+                                n_pieced.load(), piece_b / 1048576.0);
+            }
             std::fflush(stdout);
         }
+    }
+    if (g_off_want && d == 0 && !off_cache) {
         g_offs.host.assign(c.n_layer, nullptr);
         for (int l = 0; l < c.n_layer; ++l) {
             // (pinned in runs: at their own addresses, checked above - Windows: the layer's row of the table)
