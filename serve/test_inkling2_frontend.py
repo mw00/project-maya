@@ -23,8 +23,8 @@ import urllib.request
 from pathlib import Path
 
 from serve import server
-from serve.frontend import ChatTemplate, InklingRewriter, OutputParser, effort_kwargs, inkling_messages, \
-    openai_to_messages
+from serve.frontend import ChatTemplate, InklingRewriter, OutputParser, anthropic_to_messages, effort_kwargs, \
+    inkling_messages, openai_to_messages
 from serve.server import ByteTokenizer, Service, StrataEngine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -533,6 +533,149 @@ class Http(unittest.TestCase):
         out = self.check("/v1/responses", {"model": "x", "input": "Weather in Paris?", "tool_choice": "required",
                                            "tools": [{"type": "function", **TOOLS[0]["function"]}]})
         self.assertEqual([o["name"] for o in out["output"] if o["type"] == "function_call"], ["get_weather"])
+
+
+class ToolRoundTrip(unittest.TestCase):
+    """A tool result goes back to Inkling 2 under the tool's name: its template writes `<|message_tool|>NAME` from the
+    result's own name, or looks the name up by the result's tool_call_id among the assistant's tool call ids.  The
+    adapters used to drop name, tool_call_id and the calls' ids (they kept them for GLM-5.3 only), so the result had no
+    name and the model answered the follow-up turn with nothing."""
+
+    RESULT = '{"temp":18}'
+    CALL_OPENAI = {"id": "call_1", "type": "function",
+                   "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}
+    OPENAI = {"messages": ASK + [{"role": "assistant", "content": None, "tool_calls": [CALL_OPENAI]},
+                                 {"role": "tool", "tool_call_id": "call_1", "content": RESULT}],
+              "tools": TOOLS}
+    ANTHROPIC_TOOLS = [{"name": "get_weather", "description": "Weather.", "input_schema": TOOLS[0]["function"]["parameters"]}]
+    ANTHROPIC = {"max_tokens": 100, "tools": ANTHROPIC_TOOLS, "messages": [
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather",
+                                           "input": {"city": "Paris"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": RESULT}]}]}
+    NAMED = TOOL + "get_weather" + TEXT + RESULT + END      # the result as the template writes it
+    NAMELESS = TOOL + TEXT + RESULT + END                   # ... and as it was written without the name
+
+    def render(self, msgs, tools, **kw):
+        return public().render(msgs, tools=tools, **kw)
+
+    def test_openai_ids_reach_the_template(self):
+        msgs, tools, kw = openai_to_messages(self.OPENAI, inkling=True)
+        self.assertEqual(msgs[1]["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(msgs[2]["tool_call_id"], "call_1")
+        prompt = self.render(msgs, tools, **kw)
+        self.assertIn(self.NAMED, prompt)
+        self.assertIn(call("get_weather", {"city": "Paris"}), prompt)    # (the call's own segment: as before)
+        self.assertNotIn(self.NAMELESS, prompt)
+
+    def test_openai_tool_name_is_used_as_sent(self):
+        # a client that names the result and sends no ids (OpenAI's older tool messages): the name is the header
+        req = {"messages": [dict(m, tool_calls=[{k: v for k, v in m["tool_calls"][0].items() if k != "id"}])
+                            if m.get("tool_calls") else dict(m) for m in self.OPENAI["messages"]], "tools": TOOLS}
+        req["messages"][2] = {"role": "tool", "name": "get_weather", "content": self.RESULT}
+        msgs, tools, kw = openai_to_messages(req, inkling=True)
+        self.assertEqual(msgs[2], {"role": "tool", "name": "get_weather", "content": self.RESULT})
+        self.assertIn(self.NAMED, self.render(msgs, tools, **kw))
+
+    def test_openai_parallel_results_each_get_their_own_name(self):
+        calls = [{"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Rome"}'}},
+                 {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]
+        req = {"messages": ASK + [{"role": "assistant", "content": "", "tool_calls": calls},
+                                  {"role": "tool", "tool_call_id": "call_b", "content": "noon"},      # out of order
+                                  {"role": "tool", "tool_call_id": "call_a", "content": "sunny"}]}
+        msgs, _, kw = openai_to_messages(req, inkling=True)
+        prompt = self.render(msgs, None, **kw)
+        self.assertIn(TOOL + "get_time" + TEXT + "noon" + END + TOOL + "get_weather" + TEXT + "sunny" + END, prompt)
+
+    def test_anthropic_ids_reach_the_template(self):
+        msgs, tools, kw = anthropic_to_messages(self.ANTHROPIC, inkling=True)
+        self.assertEqual(msgs[1]["tool_calls"][0]["id"], "toolu_1")
+        self.assertEqual(msgs[2], {"role": "tool", "content": self.RESULT, "tool_call_id": "toolu_1"})
+        prompt = self.render(msgs, tools, **kw)
+        self.assertIn(self.NAMED, prompt)
+        self.assertNotIn(self.NAMELESS, prompt)
+
+    def test_the_names_were_lost_before(self):   # (what inkling=False gives Inkling's template: the bug)
+        for msgs in (openai_to_messages(self.OPENAI)[0], anthropic_to_messages(self.ANTHROPIC)[0]):
+            prompt = self.render(msgs, None)
+            self.assertIn(self.NAMELESS, prompt)
+            self.assertNotIn(self.NAMED, prompt)
+
+    def test_assistant_name_is_not_forwarded(self):
+        # the template raises where an assistant's name is not its tool call's: a participant's name stays out
+        req = {"messages": [dict(m, name="Alice") if m["role"] == "assistant" else m for m in self.OPENAI["messages"]]}
+        msgs, _, kw = openai_to_messages(req, inkling=True)
+        self.assertNotIn("name", msgs[1])
+        self.assertIn(self.NAMED, self.render(msgs, None, **kw))
+
+    def test_other_models_as_before(self):
+        # no flag (every other template, GLM-5.1's and Qwen's included): a message carries what it carried before
+        oai, _, _ = openai_to_messages({"messages": [
+            {"role": "user", "content": "q"}, {"role": "assistant", "content": None, "tool_calls": [self.CALL_OPENAI]},
+            {"role": "tool", "tool_call_id": "call_1", "name": "get_weather", "content": self.RESULT}]})
+        self.assertEqual(oai, [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather",
+                                                                             "arguments": {"city": "Paris"}}}]},
+            {"role": "tool", "content": self.RESULT}])
+        ant, _, _ = anthropic_to_messages(self.ANTHROPIC)
+        self.assertEqual(ant[1:], [
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather",
+                                                                             "arguments": {"city": "Paris"}}}]},
+            {"role": "tool", "content": self.RESULT}])
+        # GLM-5.3 (glm_dsa) keeps its ids and nothing more - not the tool's name
+        glm, _, _ = openai_to_messages({"messages": [
+            {"role": "assistant", "content": None, "tool_calls": [self.CALL_OPENAI]},
+            {"role": "tool", "tool_call_id": "call_1", "name": "get_weather", "content": self.RESULT}]}, glm_dsa=True)
+        self.assertEqual(glm[0]["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(glm[1], {"role": "tool", "content": self.RESULT, "tool_call_id": "call_1"})
+        # ... and Inkling's flag is the template's own: only an Inkling template has it
+        for path in ("serve/chat_template.jinja", "serve/glm5_chat_template.jinja", "tools/mm3/chat_template.jinja"):
+            self.assertFalse(getattr(ChatTemplate(ROOT / path), "inkling"), path)
+
+    def test_deepseek_is_untouched(self):
+        # DeepSeek's branch returns before any of this: the flag changes nothing there
+        self.assertEqual(openai_to_messages(self.OPENAI, deepseek=True), openai_to_messages(self.OPENAI, deepseek=True,
+                                                                                            inkling=True))
+
+
+class ToolRoundTripHttp(unittest.TestCase):
+    """The same round trip through the server's three APIs, where the template tells the adapters (the flag is
+    ChatTemplate.inkling): the prompt the engine gets has the tool's name in the result's header."""
+
+    def setUp(self):
+        self.svc, self.eng, self.tok = service(MODEL + TEXT + "It is 18C in Paris." + END)
+        self.httpd = server.serve(self.svc, port=0)
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def post(self, path, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}{path}",
+                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+
+    def sent(self):
+        return self.tok.decode(self.eng.prompts[0])
+
+    def test_chat(self):
+        out = self.post("/v1/chat/completions", {"model": "x", **ToolRoundTrip.OPENAI})
+        self.assertEqual(out["choices"][0]["message"]["content"], "It is 18C in Paris.")
+        self.assertIn(ToolRoundTrip.NAMED, self.sent())
+
+    def test_messages(self):
+        out = self.post("/v1/messages", {"model": "x", **ToolRoundTrip.ANTHROPIC})
+        self.assertEqual([b["text"] for b in out["content"] if b["type"] == "text"], ["It is 18C in Paris."])
+        self.assertIn(ToolRoundTrip.NAMED, self.sent())
+
+    def test_responses(self):
+        out = self.post("/v1/responses", {"model": "x", "tools": [{"type": "function", **TOOLS[0]["function"]}], "input": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city":"Paris"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": ToolRoundTrip.RESULT}]})
+        self.assertIn("It is 18C in Paris.", json.dumps(out))
+        self.assertIn(ToolRoundTrip.NAMED, self.sent())
+
 
 if __name__ == "__main__":
     unittest.main()
