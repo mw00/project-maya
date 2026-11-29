@@ -558,6 +558,30 @@ experts resident (decode 90 against 62). A second card helps decode only where t
 The same pair of cards without a bridge on another PC (Xeon E5-2680 v4, 125 GB RAM) read 4K / 32K / 100K at 2190 / 2284 / 1901 with the
 no-bridge row's settings and the first kernel layout (`IK2_FLASH_TV=0`). `--drafting auto` on top: code 123 tok/s against 82 (+50%), prose about equal, 32K +8%.
 
+**Decode on two cards (opt-in settings; the defaults and their answers are unchanged).** With the split on a pair of RTX 2080 Ti with NVLink, a token's
+attention, its output head and a verify window were all on GPU 0 and the hand-offs took copies. `IK2_KV_SPLIT=1`: the full-attention visits' K / V heads are
+split between the cards (GPU 1 keeps the upper heads' cache, 4 GiB at 262K; each card reads half), `IK2_KV_SPLIT_WIN=1` the same for a drafting window's
+attention, `IK2_HEAD_SPLIT=1` the greedy token's Q8 output head (rows split, the argmax merged), `IK2_TWO_PUSH=1` (with `IK2_PF_PEER=1`) one kernel on GPU 0's stream
+stores x and the router's logits into GPU 1's buffers (and a window's rows come back by direct stores) in place of the copies, `IK2_OFF_NOPLAN=1` leaves out the
+offload path's fetch plan where every expert is on a card (nothing to fetch). They need peer copies (a pair without a bridge keeps the defaults and the engine
+says so), FP16 cache; `IK2_DPROF=1` prints a token's time by phase and the split's halves. The answers are the defaults': greedy answers byte-identical to the
+build without them (drafting off and auto), sampled ones too with drafting off. Same cards and PC as the table above, 262,144 context, FP16, `--chunk 8192`
+with the prompt settings, the five settings together, one run each, decode tok/s with that much context loaded (the harness's own text, 3,887 / 33,707 /
+107,487 / 217,387 tokens; prompts are read at the same speed as without them):
+
+| Drafting | Settings | short | 4K | 32K | 100K | ~250K |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| off | none | 81.7 | 79.7 | 69.5 | 53.2 | 39.9 |
+| off | the five | 95.2 | 93.7 | 85.6 | 71.1 | 57.2 |
+| auto | none | 81.0 | 87.6 | 92.6 | 63.6 | 48.3 |
+| auto | the five | 94.3 | 87.8 | 105.2 | 76.0 | 63.3 |
+
+With drafting auto at 4K the drafter's window no longer pays against the faster plain tokens (87.8, below 93.7 with drafting off): not investigated. On code-agent text
+(a source file as the context, asked to reproduce a function and write a variant, 400 tokens) `--drafting auto` went from 162 / 104 / 62 to 195 / 138 / 82 tok/s at
+about 25K / 100K / 190K tokens. On one card `IK2_TIER_REFRESH=1` refreshes the VRAM tier from recent misses every 100 tokens (it keeps every expert pinned in RAM,
+as `IK2_PIN_ALL=1`; on v1.1.84 one card, decode 100K / 250K 38.0 / 27.9 on `main`, 40.9 / 29.3 with the defaults, 40.5 / 29.7 with it: no gain over the defaults) and the offload lane's GPU kernels read NVFP4 rows through shared
+memory (`IK2_OFF_TILED=0`: the first kernels).
+
 To reproduce the table and to check that the settings do not change what the model says: `python tools/ik2_check.py run one one-tuned two
 two-nobridge two-nvlink` (stdlib only; it writes your config's rows over a copy of it, one engine start a row, and prints each row's speed,
 7 greedy answers' hashes and 3 long-prompt retrievals; `compare A.json B.json` says which answers are the same tokens and where the others
