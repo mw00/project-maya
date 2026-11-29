@@ -11,8 +11,17 @@ maya-vision reads Inkling's pictures without a text model (the pinned libllama h
 its GGUF with, and the encoder needs only the mmproj): the server writes the template's markers
 (<|content_image|><|unused_200054|>) itself and maya-vision keeps only the image chunks, so mtmd adds no image begin /
 end text here, a text part that is empty needs no vocabulary, and the decoder's positions are the plain ones.
+Inkling 2 Small's mmproj (mmproj-Inkling-2-Small-F16.gguf) is the same tower from another converter (llama.cpp PR
+#32187's): projector type "inkling2" under clip.projector_type, the merge as clip.vision.projector.scale_factor,
+v.class_pos_embd, mm.up / mm.down, the position grid as [n_embd, 32, 32] (inkling2v.cpp reads it as the grid), and
+CLIP's mean/std, which that converter writes when it has none: Inkling 2's image processor (processor_config.json of
+Mini and Small alike) normalizes with 0.5 / 0.5, so that file is read with those.  Mini's file takes the same path as
+before, byte for byte.
+
 Every edit is anchored on the pinned source and idempotent: a second run changes nothing, and an anchor that is
-missing (another llama.cpp) stops with the file it was looking in.
+missing (another llama.cpp) stops with the file it was looking in.  An edit that changed since an earlier Maya carries
+that earlier text: a llama.cpp folder patched by it (the setup keeps third_party/llama.cpp) is brought up to date in
+place.
 
     python inkling2v_patch.py <llama.cpp dir>
 """
@@ -25,16 +34,100 @@ import sys
 MARK = "inkling2v"
 
 
-def edit(path: pathlib.Path, pairs: list[tuple[str, str]], count: int | None = 1):
+def edit(path: pathlib.Path, pairs: list[tuple[str, ...]], count: int | None = 1):
+    """(anchor, new, *earlier): `new` in place of the pinned `anchor`, or in place of an `earlier` version of it."""
     s = path.read_text(encoding="utf-8")
-    for old, new in pairs:
+    for old, new, *earlier in pairs:
         if new in s:
             continue                                   # already applied
+        prev = [p for p in earlier if s.count(p) == 1]
+        if prev:
+            s = s.replace(prev[0], new)                # applied by an earlier Maya: brought up to date
+            continue
         n = s.count(old)
         if n == 0 or (count is not None and n != count):
             raise SystemExit(f"inkling2v patch: {path}: anchor found {n} times:\n{old}")
         s = s.replace(old, new)
     path.write_text(s, encoding="utf-8", newline="\n")
+
+
+# clip.cpp's hyperparameters for the projector, as v1.1.72-v1.1.84 wrote them (kept to bring such a folder up to date)
+HPARAMS_V1 = (
+    "                case PROJECTOR_TYPE_INKLING2V:\n"
+    "                    {\n"
+    "                        hparams.ffn_op = FFN_GELU_ERF;\n"
+    "                        log_ffn_op = \"gelu_erf\";\n"
+    "                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);\n"
+    "                        hparams.rope_theta = 10000.0f;\n"
+    "                        hparams.set_limit_image_tokens(1, 4096);\n"
+    "                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup\n"
+    "                    } break;\n"
+    "                case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
+    "                    {\n"
+    "                        hparams.n_merge = 2; // pixel-shuffle downsample after the ViT\n")
+HPARAMS = (
+    "                case PROJECTOR_TYPE_INKLING2V:\n"
+    "                    {\n"
+    "                        hparams.ffn_op = FFN_GELU_ERF;\n"
+    "                        log_ffn_op = \"gelu_erf\";\n"
+    "                        if (gguf_find_key(ctx_gguf.get(), KEY_SPATIAL_MERGE_SIZE) >= 0) {\n"
+    "                            get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);\n"
+    "                        } else {\n"
+    "                            get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge); // (Inkling 2 Small's file)\n"
+    "                        }\n"
+    "                        {\n"
+    "                            // Inkling 2 Small's file (\"inkling2\") holds CLIP's mean/std, its converter's default;\n"
+    "                            // Inkling 2's image processor normalizes with 0.5 / 0.5 (processor_config.json)\n"
+    "                            std::string type;\n"
+    "                            get_string(KEY_PROJ_TYPE, type, false);\n"
+    "                            if (type == \"inkling2\") {\n"
+    "                                for (int i = 0; i < 3; ++i) {\n"
+    "                                    hparams.image_mean[i] = 0.5f;\n"
+    "                                    hparams.image_std[i]  = 0.5f;\n"
+    "                                }\n"
+    "                            }\n"
+    "                        }\n"
+    "                        hparams.rope_theta = 10000.0f;\n"
+    "                        hparams.set_limit_image_tokens(1, 4096);\n"
+    "                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup\n"
+    "                    } break;\n"
+    "                case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
+    "                    {\n"
+    "                        hparams.n_merge = 2; // pixel-shuffle downsample after the ViT\n")
+
+# clip.cpp's tensors for the projector (class_embd, position_embd and pre_ln come from the generic path)
+TENSORS_V1 = (
+    "            case PROJECTOR_TYPE_INKLING2V:\n"
+    "                {\n"
+    "                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {\n"
+    "                        throw std::runtime_error(string_format(\"%s: missing class_embd, position_embd or pre_ln\\n\", __func__));\n"
+    "                    }\n"
+    "                    model.class_position_embedding = get_tensor(TN_CLASS_POS_EMBD);\n"
+    "                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"weight\"));\n"
+    "                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"bias\"), false);\n"
+    "                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"weight\"));\n"
+    "                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"bias\"), false);\n"
+    "                } break;\n"
+    "            case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
+    "                {\n"
+    "                    // 3-linear MLP")
+TENSORS = (
+    "            case PROJECTOR_TYPE_INKLING2V:\n"
+    "                {\n"
+    "                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {\n"
+    "                        throw std::runtime_error(string_format(\"%s: missing class_embd, position_embd or pre_ln\\n\", __func__));\n"
+    "                    }\n"
+    "                    // (Inkling 2 Small's file: v.class_pos_embd, mm.up, mm.down)\n"
+    "                    const bool ik2_small = ggml_get_tensor(ctx_meta.get(), TN_CLASS_POS_EMBD) == nullptr;\n"
+    "                    model.class_position_embedding = get_tensor(ik2_small ? \"v.class_pos_embd\" : TN_CLASS_POS_EMBD);\n"
+    "                    model.mm_1_w = get_tensor(ik2_small ? \"mm.up.weight\" : string_format(TN_LLAVA_PROJ, 1, \"weight\"));\n"
+    "                    model.mm_1_b = get_tensor(ik2_small ? \"mm.up.bias\" : string_format(TN_LLAVA_PROJ, 1, \"bias\"), false);\n"
+    "                    model.mm_2_w = get_tensor(ik2_small ? \"mm.down.weight\" : string_format(TN_LLAVA_PROJ, 2, \"weight\"));\n"
+    "                    model.mm_2_b = get_tensor(ik2_small ? \"mm.down.bias\" : string_format(TN_LLAVA_PROJ, 2, \"bias\"), false);\n"
+    "                } break;\n"
+    "            case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
+    "                {\n"
+    "                    // 3-linear MLP")
 
 
 def main():
@@ -86,40 +179,22 @@ def main():
          "            {\n"
          "                builder = std::make_unique<clip_graph_inkling2v>(ctx, img);\n"
          "            } break;\n"),
+        # Inkling 2 Small's file names the projector "inkling2" (clip.projector_type): the same tower
+        ("            model.proj_type = clip_projector_type_from_string(proj_type);\n",
+         "            if (proj_type == \"inkling2\") {\n"
+         "                proj_type = \"inkling2v\"; // (Inkling 2 Small's mmproj: the same tower, another converter)\n"
+         "            }\n"
+         "            model.proj_type = clip_projector_type_from_string(proj_type);\n"),
         # hyperparameters
         ("                case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
          "                    {\n"
          "                        hparams.n_merge = 2; // pixel-shuffle downsample after the ViT\n",
-         "                case PROJECTOR_TYPE_INKLING2V:\n"
-         "                    {\n"
-         "                        hparams.ffn_op = FFN_GELU_ERF;\n"
-         "                        log_ffn_op = \"gelu_erf\";\n"
-         "                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);\n"
-         "                        hparams.rope_theta = 10000.0f;\n"
-         "                        hparams.set_limit_image_tokens(1, 4096);\n"
-         "                        hparams.set_warmup_n_tokens(32*32); // avoid OOM on warmup\n"
-         "                    } break;\n"
-         "                case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
-         "                    {\n"
-         "                        hparams.n_merge = 2; // pixel-shuffle downsample after the ViT\n"),
+         HPARAMS, HPARAMS_V1),
         # tensors (class_embd, position_embd and pre_ln come from the generic path, where they are optional)
         ("            case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
          "                {\n"
          "                    // 3-linear MLP",
-         "            case PROJECTOR_TYPE_INKLING2V:\n"
-         "                {\n"
-         "                    if (!model.class_embedding || !model.position_embeddings || !model.pre_ln_w || !model.pre_ln_b) {\n"
-         "                        throw std::runtime_error(string_format(\"%s: missing class_embd, position_embd or pre_ln\\n\", __func__));\n"
-         "                    }\n"
-         "                    model.class_position_embedding = get_tensor(TN_CLASS_POS_EMBD);\n"
-         "                    model.mm_1_w = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"weight\"));\n"
-         "                    model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 1, \"bias\"), false);\n"
-         "                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"weight\"));\n"
-         "                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, \"bias\"), false);\n"
-         "                } break;\n"
-         "            case PROJECTOR_TYPE_MUSE_GLIMMER:\n"
-         "                {\n"
-         "                    // 3-linear MLP"),
+         TENSORS, TENSORS_V1),
         # output grid width and height
         ("        case PROJECTOR_TYPE_STEP3VL:\n"
          "            return img->nx() / (params.patch_size * params.n_merge);\n",

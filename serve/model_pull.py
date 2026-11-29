@@ -40,6 +40,8 @@ QWEN_OTHER = (("qwen-ud-iq2_xs", "qwen", "ud-iq2_xs", "unsloth"),)
 #  v1.1.82 - here; the setup ids: maya_quants.IK2_FILE_IDS)
 IK2_MAYA = ("inkling-2-mini-maya-l", "ik2", Q.IK2_QUANT, "Maya")
 IK2_OTHER = (("inkling-2-mini-ud-q4_k_xl", "ik2", Q.IK2_UNSLOTH, "unsloth"),)
+# (Inkling-2-Small on the same engine: its GGUF, peasantsmith/Inkling-2-Small-GGUF - the setup id maya_quants.IK2_SMALL_IDS[0])
+IK2_SMALL = (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "peasantsmith")
 OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
 GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
@@ -58,6 +60,9 @@ def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
     if fam == "qwen" and backend != "hip" and ccs:                     # (unsloth's Qwen GGUF: the setup's check_pc)
         return max(ccs) >= QWEN_MIN_CC
+    if fam == "ik2" and Q.ik2_small_key(key):          # (Inkling-2-Small: NVIDIA, Linux / Windows; AMD, Linux)
+        return (backend == "hip" and sys.platform.startswith("linux")) or backend == "cuda" and \
+            (sys.platform.startswith("linux") or sys.platform == "win32") and (not ccs or max(ccs) >= IK2_MIN_CC)
     if fam == "ik2":                                   # (Inkling-2-Mini: NVIDIA, Linux / Windows - check_pc)
         return backend == "cuda" and (sys.platform.startswith("linux") or sys.platform == "win32") and \
             (not ccs or max(ccs) >= IK2_MIN_CC)
@@ -68,7 +73,10 @@ def _note(fam: str, key: str, backend: str) -> str:
     out = []
     if key in GATED:
         out.append("gated repo: needs your Hugging Face token (HF_TOKEN or `hf auth login`)")
-    if fam == "ik2":
+    if fam == "ik2" and Q.ik2_small_key(key):
+        out.append("reads pictures; about 150 GB of VRAM and RAM together: one or more NVIDIA GPUs of 12 GB or more "
+                   "(Linux; one on Windows), an AMD one (Linux) or a Ryzen AI Max with 192 GB")
+    elif fam == "ik2":
         out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
     return "; ".join(out)
 
@@ -146,6 +154,10 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     if _offered(fam, key, backend, ccs):
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
                     "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
+    ident, fam, key, by = IK2_SMALL                    # (Inkling-2-Small: the owner's GGUF, beside CYBER-FROST's kind)
+    if _offered(fam, key, backend, ccs):
+        out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
+                    "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
     for ident, fam, key, by in OTHER:
         if not _offered(fam, key, backend, ccs):
             continue
@@ -219,7 +231,7 @@ def _other_sizes() -> dict:
         import maya                                    # (the setup's own tables; nothing runs on import)
     except Exception:  # noqa: BLE001 - a size is a nicety
         return {}
-    for ident, fam, key, _by in (*OTHER, IK2_MAYA):
+    for ident, fam, key, _by in (*OTHER, IK2_MAYA, IK2_SMALL):
         try:
             if fam == "deepseek" and key == "exl3":
                 gb = 414                               # (the setup's own figure for it)
@@ -236,7 +248,8 @@ def _other_sizes() -> dict:
                 vision = maya.qwen_vision_model()
                 gb = maya.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
             elif fam == "ik2":                         # (the GGUF, the vision tower and the drafter the setup fetches)
-                vision, drafter = maya.ik2_vision_model(), maya.ik2_drafter_model()
+                small = Q.ik2_small_key(key)
+                vision, drafter = maya.ik2_vision_model(small), maya.ik2_drafter_model(small=small)
                 gb = maya.ik2_entry(key)["download_gb"] + sum(x["download_gb"] for x in (vision, drafter) if x)
             else:
                 continue                               # (GLM's: the MODELS table, as Maya's own)

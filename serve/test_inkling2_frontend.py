@@ -12,8 +12,10 @@ marks as single tokens, the engine a scripted one.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -373,6 +375,103 @@ class Serving(unittest.TestCase):
             svc.check_request({"messages": ASK, "logit_bias": {"65": 5}})
 
 
+class PicTok(InkTok):
+    """InkTok with the picture's placeholder as one token (the GGUF's)."""
+    SPECIALS = InkTok.SPECIALS + ["<|unused_200054|>"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {"eos": special_tokens[EOS]}
+
+
+class PicturesThinkingOff(unittest.TestCase):
+    """Thinking off with a picture (v1.1.85 pre-release check): at that level the model still reasons first, and with
+    the prompt opening its text segment it wrote that reasoning as the answer ("The user is asking ... I should answer
+    directly.The word written is ...").  The prompt now opens its thinking segment, and the reasoning stays out of the
+    answer.  Text requests, and pictures with thinking on, are as before."""
+
+    PIC_FIRST = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                                             {"type": "text", "text": "What word is written?"}]}
+
+    def service(self, script, small=True):
+        tok = PicTok()
+        eng = Scripted(tok, script)
+        svc = Service(eng, tok, public())
+        if small:
+            svc.ik2_hidden_think = True                   # (main(): Inkling 2 Small's config)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        class Vision:
+            dir, owed = Path(tmp.name), False
+
+            def active(self):
+                return contextlib.nullcontext()
+
+            def encode(self, source):
+                path = self.dir / "pic.sve"
+                path.write_bytes(b"rows")
+                return path, 3
+
+        svc.vision = Vision()
+        svc.ensure_engine = lambda *a, **k: None
+        svc.engine_for = lambda *a, **k: None
+        return svc, eng, tok
+
+    def test_reasoning_stays_out_of_the_answer(self):
+        script = "The user is asking what word is written. I should answer directly." + END + MODEL + TEXT + \
+            "The word is SATURN." + END
+        for off in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}}):
+            for pic in (self.PIC_FIRST, PICTURE):
+                with self.subTest(off=off, picture_first=pic is self.PIC_FIRST):
+                    svc, eng, tok = self.service(script)
+                    got = answer(svc, {"messages": [pic], **off})
+                    self.assertEqual((got["content"], got["reasoning"]), ("The word is SATURN.", ""))
+                    prompt = tok.decode(eng.prompts[0])
+                    self.assertTrue(prompt.endswith(END + MODEL + THINK), prompt[-80:])
+                    self.assertIn(EFFORT + "0" + END, prompt)          # (still the template's lowest level)
+                    self.assertEqual(eng.prompts[0].count(tok.special_tokens["<|unused_200054|>"]), 3)
+
+    def test_mini_as_before(self):
+        """Inkling 2 Mini answers a picture plainly with thinking off: its prompt and answer as in v1.1.84 (off unless
+        main() reads a Small config)."""
+        self.assertFalse(Service.ik2_hidden_think)
+        svc, eng, tok = self.service("SATURN" + END, small=False)
+        got = answer(svc, {"messages": [self.PIC_FIRST], "reasoning_effort": "none"})
+        self.assertEqual((got["content"], got["reasoning"]), ("SATURN", ""))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith(END + MODEL + TEXT))
+
+    def test_which_configs_get_it(self):   # (main(): not maya_quants.is_ik2_mini(cfg))
+        Q = server.maya_quants
+        self.assertFalse(Q.is_ik2_mini(Defaults.CFG))                                    # Small: on
+        self.assertTrue(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}))   # Mini: off
+
+    def test_text_requests_as_before(self):
+        svc, eng, tok = self.service("Paris" + END)
+        got = answer(svc, {"messages": ASK, "reasoning_effort": "none"})
+        self.assertEqual((got["content"], got["reasoning"]), ("Paris", ""))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith(END + MODEL + TEXT))
+
+    def test_pictures_with_thinking_on_as_before(self):
+        svc, eng, tok = self.service(MODEL + THINK + "A word." + END + MODEL + TEXT + "SATURN." + END)
+        got = answer(svc, {"messages": [self.PIC_FIRST], "reasoning_effort": "high"})
+        self.assertEqual((got["content"], got["reasoning"]), ("SATURN.", "A word."))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith(USER + TEXT + "What word is written?" + END))   # (no prefill)
+
+    def test_only_the_hidden_thinking_is_filtered(self):
+        evs = [("event", server.Event("reasoning", "r")), ("event", server.Event("content", "c")), ("done", {})]
+        closed = []
+
+        def gen():
+            try:
+                yield from evs
+            finally:
+                closed.append(True)
+        self.assertEqual(list(server.without_reasoning(gen())), evs[1:])
+        g = server.without_reasoning(gen())
+        next(g)
+        g.close()
+        self.assertEqual(closed, [True, True])                     # (closing it closes the answer)
+
+
 class Defaults(unittest.TestCase):
     CFG = {"exe": "/opt/maya/build/maya-ik2", "args": ["--model", "/models/Inkling-2-Small-UD-Q3_K_XL-00001-of-00005.gguf",
                                                        "--max-context", "32768"], "model_name": "inkling-2-small"}
@@ -380,11 +479,11 @@ class Defaults(unittest.TestCase):
     def test_models_own(self):
         Q = server.maya_quants
         self.assertEqual(Q.family_of(self.CFG), "ik2")
-        self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "auto"))
+        self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "high"))   # (its template's 0.9)
 
     def test_config_effort(self):
         cfg = server.checked_config_effort(dict(self.CFG), public(), True)
-        self.assertEqual(cfg["reasoning_effort"], "auto")
+        self.assertEqual(cfg["reasoning_effort"], "high")
 
 
 

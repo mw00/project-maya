@@ -2,7 +2,8 @@
 // GPU, so an answer does not depend on where an expert ran (the offload path's lane-parity mode, IK2_LANE).
 //
 //   * a weight decoded to an exact F32 (NVFP4: a code times its sub-block's E4M3 scale; Q8_0: q times the block's
-//     FP16 d - both products exact in F32);
+//     FP16 d; IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M (Inkling 2 Small): a small integer q - a grid value with its sign, or
+//     IQ1's 8 (g + delta) - times the sub-block's exact scale - every product exact in F32);
 //   * a row's dot product as fused multiply-adds in one fixed order: the row in sub-blocks of 16 values, sub-block s
 //     summed into chain s % 4 lane by lane (16 lanes, value j of a sub-block in lane j), the four chains added as
 //     (c0 + c1) + (c2 + c3), then the 16 lanes as a tree (j + j+8, j + j+4, j + j+2, j + j+1);
@@ -19,6 +20,8 @@
 #include <cmath>
 #endif
 
+#include "ik2_iq_tables.h"   // (ggml's IQ grids: the device's copy read with __ldg, the host's plainly)
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define IK2X_HD __host__ __device__ __forceinline__
 #else
@@ -32,7 +35,11 @@
 
 namespace ik2::x {
 
-constexpr int kNVFP4 = 40, kQ8_0 = 8;   // (ik2_kernels.cuh's type ids)
+constexpr int kNVFP4 = 40, kQ8_0 = 8, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ1_S = 19, kIQ1_M = 29;   // (ik2_kernels.cuh's ids)
+/// an IQ type of the exact lane (256 values a block)
+IK2X_HD bool iq_type(int ty) { return ty == kIQ2_XXS || ty == kIQ2_XS || ty == kIQ1_S || ty == kIQ1_M; }
+/// a type the exact lane has
+IK2X_HD bool lane_type(int ty) { return ty == kNVFP4 || ty == kQ8_0 || iq_type(ty); }
 
 IK2X_HD float add(float a, float b) {
 #if IK2X_DEVICE
@@ -164,9 +171,109 @@ IK2X_HD float ue4m3(uint8_t v) {
     const float f = e == 0u ? mul((float) m, 0x1.0p-10f) : u2f(((e + 119u) << 23) | (m << 20));
     return v == 0x7Fu ? 0.0f : f;
 }
-/// the 16 weights of sub-block s of a row (exact F32): NVFP4 (36-byte blocks of 64) or Q8_0 (34-byte blocks of 32)
+// ---- the IQ types (ggml's blocks of 256 values: IQ2_XXS 66 bytes, IQ2_XS 74, IQ1_S 50, IQ1_M 56)
+IK2X_HD uint32_t rd16(const uint8_t* p) { return (uint32_t) p[0] | ((uint32_t) p[1] << 8); }
+IK2X_HD uint32_t rd32(const uint8_t* p) { return rd16(p) | (rd16(p + 2) << 16); }
+/// grid entry i: 8 int8 values, value j in byte j (IQ2_XXS / IQ2_XS: 8, 25 or 43; IQ1: -1, 0 or 1)
+IK2X_HD uint64_t iq2xxs_g(uint32_t i) {
+#if IK2X_DEVICE
+    return __ldg(ik2_iq::dev::iq2xxs_grid + i);
+#else
+    return ik2_iq::host::iq2xxs_grid[i];
+#endif
+}
+IK2X_HD uint64_t iq2xs_g(uint32_t i) {
+#if IK2X_DEVICE
+    return __ldg(ik2_iq::dev::iq2xs_grid + i);
+#else
+    return ik2_iq::host::iq2xs_grid[i];
+#endif
+}
+IK2X_HD uint64_t iq1_g(uint32_t i) {
+#if IK2X_DEVICE   // (the device's iq1s_grid_gpu: nibbles g + 1, values 0..3 low in its 4 bytes, 4..7 high)
+    const uint32_t w = __ldg(ik2_iq::dev::iq1s_grid_gpu + i);
+    const uint64_t n = (uint64_t) (w & 0x0F0F0F0Fu) | ((uint64_t) ((w >> 4) & 0x0F0F0F0Fu) << 32);
+    return ((n | 0x8080808080808080ull) - 0x0101010101010101ull) ^ 0x8080808080808080ull;   // (each byte minus 1)
+#else
+    return ik2_iq::host::iq1s_grid[i];
+#endif
+}
+/// ggml's ksigns_iq2xs[s7]: the 7 sign bits and an 8th that makes the count of set bits even
+IK2X_HD uint32_t iq_signs8(uint32_t s7) {
+#if IK2X_DEVICE
+    return s7 | ((uint32_t) (__popc(s7) & 1) << 7);
+#else
+    return ik2_iq::host::ksigns_iq2xs[s7];
+#endif
+}
+/// Sub-block s (16 values) of an IQ row as its parts: the grid entries g[0] (values 0-7) and g[1] (8-15); neg: bit j
+/// set - value j negated (IQ2); dsg[e]: IQ1's delta sign of entry e (+1 / -1; IQ2: 0); d: the sub-block's exact
+/// scale.  Value j = q d with q = +-g (IQ2) or 8 g + dsg (IQ1, its 1/8 in d) - a product exact in F32 (d: an FP16
+/// times at most 31 / 2, a 2^-k; q at most 6 bits).  The CPU's SIMD rows build their weights from these parts.
+IK2X_HD void iq_parts(int ty, const uint8_t* row, int s, uint64_t* g, uint32_t& neg, int* dsg, float& d) {
+    const int ib = (s & 15) >> 1, h = s & 1;   // (the 32-value group, its half)
+    if (ty == kIQ2_XXS) {
+        const uint8_t* b = row + (size_t) (s >> 4) * 66;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t aux = rd32(q + 4);
+        d = mul(mul(h2f((uint16_t) rd16(b)), add(0.5f, (float) (aux >> 28))), 0.25f);
+        g[0] = iq2xxs_g(q[2 * h]), g[1] = iq2xxs_g(q[2 * h + 1]);
+        neg = iq_signs8((aux >> (14 * h)) & 127u) | (iq_signs8((aux >> (14 * h + 7)) & 127u) << 8);
+        dsg[0] = dsg[1] = 0;
+    } else if (ty == kIQ2_XS) {
+        const uint8_t* b = row + (size_t) (s >> 4) * 74;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t sc = b[66 + ib], q0 = rd16(q + 4 * h), q1 = rd16(q + 4 * h + 2);
+        d = mul(mul(h2f((uint16_t) rd16(b)), add(0.5f, (float) (h ? sc >> 4 : sc & 15u))), 0.25f);
+        g[0] = iq2xs_g(q0 & 511u), g[1] = iq2xs_g(q1 & 511u);
+        neg = iq_signs8(q0 >> 9) | (iq_signs8(q1 >> 9) << 8);
+        dsg[0] = dsg[1] = 0;
+    } else if (ty == kIQ1_S) {
+        const uint8_t* b = row + (size_t) (s >> 4) * 50;
+        const uint8_t* q = b + 2 + 4 * ib;
+        const uint32_t qh = rd16(b + 34 + 2 * ib);
+        d = mul(mul(h2f((uint16_t) rd16(b)), (float) (2 * ((qh >> 12) & 7u) + 1)), 0.125f);
+        g[0] = iq1_g(q[2 * h] | (((qh >> (6 * h)) & 7u) << 8));
+        g[1] = iq1_g(q[2 * h + 1] | (((qh >> (6 * h + 3)) & 7u) << 8));
+        dsg[0] = dsg[1] = (qh & 0x8000u) ? -1 : 1;
+        neg = 0;
+    } else {   // IQ1_M
+        const uint8_t* b = row + (size_t) (s >> 4) * 56;
+        const uint8_t *q = b + 4 * ib, *sc = b + 48;
+        const uint32_t qh = b[32 + 2 * ib + h];   // (entries 2h, 2h + 1: its low and high nibble)
+        const float df = h2f((uint16_t) ((uint32_t) (sc[1] >> 4) | (uint32_t) (sc[3] & 0xF0u) |
+                                         ((uint32_t) (sc[5] & 0xF0u) << 4) | ((uint32_t) (sc[7] & 0xF0u) << 8)));
+        const uint32_t k = (rd16(sc + 2 * (ib >> 1)) >> (6 * (ib & 1) + 3 * h)) & 7u;
+        d = mul(mul(df, (float) (2 * k + 1)), 0.125f);
+        g[0] = iq1_g(q[2 * h] | ((qh << 8) & 0x700u));
+        g[1] = iq1_g(q[2 * h + 1] | ((qh << 4) & 0x700u));
+        dsg[0] = (qh & 0x08u) ? -1 : 1, dsg[1] = (qh & 0x80u) ? -1 : 1;
+        neg = 0;
+    }
+}
+/// the 16 exact weights of sub-block s of an IQ row
+IK2X_HD void iq_sub_weights(int ty, const uint8_t* row, int s, float* w) {
+    uint64_t g[2];
+    uint32_t neg;
+    int dsg[2];
+    float d;
+    iq_parts(ty, row, s, g, neg, dsg, d);
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#pragma unroll
+#endif
+    for (int j = 0; j < 16; ++j) {
+        const int v = (int) (int8_t) (uint8_t) (g[j >> 3] >> (8 * (j & 7)));
+        const int q = dsg[j >> 3] ? 8 * v + dsg[j >> 3] : ((neg >> j) & 1u) ? -v : v;
+        w[j] = mul((float) q, d);
+    }
+}
+
+/// the 16 weights of sub-block s of a row (exact F32): NVFP4 (36-byte blocks of 64), Q8_0 (34-byte blocks of 32) or
+/// an IQ type
 IK2X_HD void sub_weights(int ty, const uint8_t* row, int s, float* w) {
-    if (ty == kNVFP4) {
+    if (iq_type(ty)) {
+        iq_sub_weights(ty, row, s, w);
+    } else if (ty == kNVFP4) {
         const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint8_t* b = row + (size_t) (s >> 2) * 36;
         const int c = s & 3;
@@ -184,7 +291,16 @@ IK2X_HD void sub_weights(int ty, const uint8_t* row, int s, float* w) {
     }
 }
 /// bytes of a row of K values
-IK2X_HD size_t row_bytes(int ty, int K) { return ty == kNVFP4 ? (size_t) K / 64 * 36 : (size_t) K / 32 * 34; }
+IK2X_HD size_t row_bytes(int ty, int K) {
+    return ty == kNVFP4     ? (size_t) K / 64 * 36
+           : ty == kQ8_0    ? (size_t) K / 32 * 34
+           : ty == kIQ2_XXS ? (size_t) K / 256 * 66
+           : ty == kIQ2_XS  ? (size_t) K / 256 * 74
+           : ty == kIQ1_S   ? (size_t) K / 256 * 50
+                            : (size_t) K / 256 * 56;
+}
+/// values a block (a row's K: a multiple of it)
+IK2X_HD int block_values(int ty) { return ty == kNVFP4 ? 64 : ty == kQ8_0 ? 32 : 256; }
 /// 16 lanes to one sum: j + j+8, j + j+4, j + j+2, j + j+1 (l is overwritten)
 IK2X_HD float tree16(float* l) {
     for (int j = 0; j < 8; ++j) l[j] = add(l[j], l[j + 8]);

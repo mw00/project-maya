@@ -395,6 +395,11 @@ struct Drafter {
     float* ctx_tmp = nullptr;   // write_context's K and V rows before an FP16 cache, [2][kMixRows][KV * 128]
     float eps = 1e-6f, theta = 1e6f;
     bool q8 = false;   // the layers' matrices Q8_0 (a GGUF's): their inputs FP16, else BF16
+    // (a GGUF's BF16 layer matrices on an NVIDIA card before sm_80 - no BF16 arithmetic there, the BLAS's BF16 product
+    //  ~8x slower than its FP16 one: Inkling-2-Small's drafter 40 ms a step on a V100 - as FP16 (every BF16 value of
+    //  FP16's range the same value), their inputs FP16: the drafts only, never an answer.  Q8_0 GGUFs and
+    //  mtp.safetensors keep their path.)
+    bool h16 = false;
     bool kv8 = false;  // the layer without a window's context rows FP8 E4M3, K times k_scale, V times v_scale
     // (K is RMS-normed a head - |k| <= sqrt(128) x its norm's weight, 12.4 at most measured - V not: 17.7 at most
     //  measured; 448 is E4M3's largest value - powers of two, so the scaling itself rounds nothing)
@@ -551,11 +556,17 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 // Y [T][N] (ldy) = X [T][K] . W^T, X as act() made it: BF16 for a BF16 matrix, FP16 for a Q8_0 one
 void gemm(Drafter* d, const DMat& W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
     if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
+    else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
     else gemm_bf(d, W.bf, N, K, X, T, Y, ldy);
 }
 void act(Drafter* d, const float* x, size_t n, uint16_t* y) {
-    if (d->q8) k::to_f16(x, n, y, d->s);
+    if (d->q8 || d->h16) k::to_f16(x, n, y, d->s);
     else k::to_bf16(x, n, y, d->s);
+}
+// (h16: a BF16 matrix's values as FP16, in place)
+__global__ void bf16_to_f16_kernel(uint16_t* p, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) p[i] << 16)));
 }
 
 // y [N] = W [N][K] . x [K], both BF16, F32 sums - the Markov head's projection as a kernel of ours (a warp a row, a
@@ -624,7 +635,7 @@ void layer_mlp(Drafter* d, DLayer& l, float* out) {
     const int T = kBlock;
     act(d, d->h, (size_t) T * d->C, d->hb);
     gemm(d, l.wgu, 2 * d->F, d->C, d->hb, T, d->gu, 2 * d->F);
-    if (d->q8) k::silu_mul_f16(d->gu, T, d->F, d->hb2, d->s);
+    if (d->q8 || d->h16) k::silu_mul_f16(d->gu, T, d->F, d->hb2, d->s);
     else k::silu_mul_bf16(d->gu, T, d->F, d->hb2, d->s);
     gemm(d, l.wd, d->C, d->F, d->hb2, T, out, d->C);
 }
@@ -662,6 +673,10 @@ DMat load_mat(Drafter* d, const Src& s, const std::vector<std::string>& names, c
         v.insert(v.end(), part.begin(), part.end());
     }
     m.bf = up16(d, v);
+    if (d->h16) {
+        bf16_to_f16_kernel<<<(unsigned) ((v.size() + 255) / 256), 256, 0, d->s>>>(m.bf, v.size());
+        cu(cudaStreamSynchronize(d->s), "the drafter's FP16 matrices");
+    }
     return m;
 }
 
@@ -712,10 +727,13 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         check_gguf(*f.g, C, layers, d->H, d->KV, d->F, d->taps, local);
         // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile, sm_75 on; else their
         //  values in BF16, as mtp.safetensors' are read)
-        bool all_q8 = true;
+        bool all_q8 = true, all_bf = true;
         for (const auto& t : f.g->tensors())
-            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8;
+            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8, all_bf = all_bf && t.type == 30;
         d->q8 = all_q8 && !f.verbatim && k::arch_class() >= 75;
+#if !defined(MAYA_USE_HIP)
+        d->h16 = !d->q8 && all_bf && k::arch_class() < 80;
+#endif
     }
     d->V = (int) src_dim0(f, "markov_head.markov_w1.weight");
     // fuse_weight [layers + 1][taps] -> softmax over each row
@@ -976,7 +994,7 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
     const int rk = 2 * d->R + 2 * C;
     for (int t = 0; t < proposals; ++t) {
         k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
-        if (dyn)
+        if (dyn || (d->h16 && rk % 256 == 0))   // (h16: the BLAS's BF16 product is the slow one there)
             rnn_proj_bf_kernel<<<(unsigned) ((3 * d->R + 3) / 4), 128, 0, d->s>>>(d->rnn_w, d->rnn_in, 3 * d->R, rk,
                                                                                   d->proj);
         else
