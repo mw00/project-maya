@@ -1,5 +1,6 @@
 // src/ds4/ds4_gguf_cpu.cpp - a GGUF's MXFP4 experts on the CPU lane (see ds4_gguf_cpu.hpp).
 #include "ds4_gguf_cpu.hpp"
+#include "ds4_fma_ro.hpp"
 #include "ds4_mx_fma.hpp"
 
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -131,6 +132,10 @@ MX_AVX2 void rows_avx2(const uint8_t* w, size_t rb, int k, int r0, int r1, const
 }
 
 // ---- the int8 path's vector tiers (ds4_mx_kern.inc)
+#define MXK_NS mx_avx1
+#define MXK_ATTR MX_TARGET("avx,sse4.1,ssse3")
+#define MXK_AVX1 1
+#include "ds4_mx_kern.inc"
 #define MXK_NS mx_avx2
 #define MXK_ATTR MX_TARGET("avx2,fma")
 #define MXK_256 1
@@ -222,7 +227,8 @@ void rows_q_scalar(const uint8_t* w, size_t rb, int k, int r0, int r1, const voi
 
 // ---- which tiers this CPU runs
 struct Cpu {
-    bool ssse3 = false, avx2 = false, vnni256 = false, avx512 = false, vnni512 = false, vbmi = false, bmi2 = false;
+    bool ssse3 = false, avx1 = false, avx2 = false, vnni256 = false, avx512 = false, vnni512 = false, vbmi = false,
+         bmi2 = false;
 };
 Cpu detect() {
     Cpu c;
@@ -242,8 +248,9 @@ Cpu detect() {
     if (max_leaf < 1) return c;
     cpuid(1, 0);
     c.ssse3 = (r[2] >> 9) & 1u;   // XMM only: no AVX, OSXSAVE or hardware FMA required
+    const bool sse41 = (r[2] >> 19) & 1u;
     const bool fma = (r[2] >> 12) & 1u, osxsave = (r[2] >> 27) & 1u, avx = (r[2] >> 28) & 1u;
-    if (max_leaf < 7 || !fma || !osxsave || !avx) return c;
+    if (!osxsave || !avx) return c;
 #if defined(_MSC_VER)
     const unsigned long long xcr0 = _xgetbv(0);
 #else
@@ -252,6 +259,8 @@ Cpu detect() {
     const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
 #endif
     if ((xcr0 & 0x6) != 0x6) return c;   // the OS saves the YMM state
+    c.avx1 = c.ssse3 && sse41;           // the AVX1 tier (Sandy / Ivy Bridge and up): no hardware FMA required
+    if (max_leaf < 7 || !fma) return c;  // the AVX2 and up tiers are built with FMA
     cpuid(7, 0);
     const unsigned b7 = r[1], c7 = r[2];
     c.avx2 = (b7 >> 5) & 1u;
@@ -289,13 +298,13 @@ int pick_tier() {
             }
     std::vector<int> cand;
     for (int t = 1; t < kMxTiers; ++t) {
-        // Preserve the AVX2+ auto-selection; SSSE3 is available there by explicit request.
-        if (t == kMxSsse3 && cpu().avx2) continue;
+        // Preserve the AVX2+ auto-selection; SSSE3 and AVX1 are available there by explicit request.
+        if ((t == kMxSsse3 || t == kMxAvx1) && cpu().avx2) continue;
         if (mx_tier_ok(t)) cand.push_back(t);
     }
     if (cand.empty()) return kMxScalar;
-    // On pre-AVX2 CPUs measure scalar too instead of assuming SSSE3 always wins.
-    if (cand.size() == 1 && cand[0] == kMxSsse3) cand.insert(cand.begin(), kMxScalar);
+    // On pre-AVX2 CPUs measure scalar too instead of assuming SSSE3 / AVX1 always win.
+    if (!cpu().avx2) cand.insert(cand.begin(), kMxScalar);
     if (cand.size() == 1) return cand[0];
     return measure_tier(cand);
 }
@@ -371,6 +380,7 @@ bool mx_tier_ok(int t) {
     switch (t) {
         case kMxScalar: return true;
         case kMxSsse3: return cpu().ssse3 && mx_ssse3_enabled();
+        case kMxAvx1: return cpu().avx1;
         case kMxAvx2: return cpu().avx2;
 #if defined(MX_AVXVNNI)
         case kMxAvxVnni: return cpu().vnni256;
@@ -384,6 +394,7 @@ const char* mx_tier_name(int t) {
     switch (t) {
         case kMxScalar: return "scalar";
         case kMxSsse3: return "ssse3";
+        case kMxAvx1: return "avx1";
         case kMxAvx2: return "avx2";
         case kMxAvxVnni: return "avxvnni";
         case kMxAvx512: return "avx512";
@@ -497,6 +508,13 @@ void mx_rows_tier(int t, const uint8_t* w, size_t rb, int k, int r0, int r1, con
             else
                 rows_ssse3<FmaMode::reference>(w, rb, k, r0, r1, act, n, y, tb, pf);
             if (mode != FmaMode::reference && verify_fma()) check_fma(w, rb, k, r0, r1, act, n, y);
+            return;
+        case kMxAvx1:
+            // Its fma is std::fma's result in software (ds4_fma_ro.hpp), which needs the same environment as the
+            // fast FMA: elsewhere the scalar tier's std::fma. DS4_MX_FAST_FMA / DS4_MX_FMA_UNGUARDED do not apply.
+            if (!detail::fast_fma_environment_ok()) break;
+            mx_avx1::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
+            if (verify_fma()) check_fma(w, rb, k, r0, r1, act, n, y);
             return;
         case kMxAvx2: return mx_avx2::rows(w, rb, k, r0, r1, act, n, y, tb, pf);
 #if defined(MX_AVXVNNI)

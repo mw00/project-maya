@@ -1,5 +1,6 @@
 // Bit parity with unchanged scalar: all codes/scales, int8 extrema, tail groups, strides, row ranges, 1..17 tokens,
 // rounding/FTZ modes and a complete real-shape expert on a worker pool. No model or GPU required.
+// The same cases for the AVX1 tier where the CPU has AVX (its widths that are not a multiple of 256 take the scalar tier).
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_pool.hpp"
 #include <algorithm>
@@ -113,14 +114,14 @@ std::vector<float> expert(int tier, int nt, int threads, const std::vector<uint8
     pool.run((E + RB - 1) / RB, down);
     return out;
 }
-void expert_cases() {
+void expert_cases(int tier) {
     constexpr size_t bytes = size_t(3) * 5120 * 2304 / 32 * 17;
     std::mt19937 rng(991); std::vector<uint8_t> w(bytes);
     for (size_t b = 0; b < bytes; b += 17) { w[b] = uint8_t(114 + rng() % 9); for (int j = 1; j < 17; ++j) w[b+j] = uint8_t(rng()); }
     std::vector<float> x(size_t(9) * 5120); for (auto& v : x) v = float(int(rng()%65536)-32768) / 32768.0f;
     for (int nt : {1, 4, 9}) {
         auto ref = expert(-2, nt, 1, w, x);
-        for (int threads : {1, 12, 24}) equal(ref, expert(gg::kMxSsse3, nt, threads, w, x), "complete expert / threads");
+        for (int threads : {1, 12, 24}) equal(ref, expert(tier, nt, threads, w, x), "complete expert / threads");
     }
 }
 }  // namespace
@@ -136,23 +137,31 @@ int main(int argc, char** argv) {
         }
         if (!gg::mx_tier_ok(gg::kMxSsse3)) { std::puts("SKIP CPU has no SSSE3"); return 77; }
         require(std::string(gg::mx_tier_name(gg::kMxSsse3)) == "ssse3", "tier name");
+        require(std::string(gg::mx_tier_name(gg::kMxAvx1)) == "avx1", "tier name");
+        std::vector<int> tiers = {gg::kMxSsse3};
+        if (gg::mx_tier_ok(gg::kMxAvx1)) tiers.push_back(gg::kMxAvx1);
         const std::vector<int> widths = smoke ? std::vector<int>{32,256,288} : std::vector<int>{0,32,64,96,224,256,288,512,2304,5120};
         const std::vector<int> ns = smoke ? std::vector<int>{1,3,9} : std::vector<int>{0,1,2,3,4,5,6,7,8,9,16,17};
-        for (int k : widths) for (int n : ns) for (int pattern = 0; pattern < 7; ++pattern)
-            for (int offset : {0,1}) row_case(k,n,pattern,offset,37 + k + n + pattern,gg::kMxSsse3);
-        if (!smoke) {
-            for (int mode : {FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO}) { require(std::fesetround(mode) == 0,"rounding mode"); for(int k:{96,2304,5120}) for(int n:{1,4,9}) row_case(k,n,4,1,123,gg::kMxSsse3); }
-            require(std::fesetround(FE_TONEAREST) == 0,"restore rounding");
+        for (int tier : tiers) {
+            for (int k : widths) for (int n : ns) for (int pattern = 0; pattern < 7; ++pattern)
+                for (int offset : {0,1}) row_case(k,n,pattern,offset,37 + k + n + pattern,tier);
+            if (!smoke) {
+                for (int mode : {FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO}) { require(std::fesetround(mode) == 0,"rounding mode"); for(int k:{96,256,2304,5120}) for(int n:{1,4,9}) row_case(k,n,4,1,123,tier); }
+                require(std::fesetround(FE_TONEAREST) == 0,"restore rounding");
 #if defined(__x86_64__) || defined(_M_X64)
-            const unsigned old = _mm_getcsr(); _mm_setcsr(old | 0x8040u);
-            for(int k:{96,2304,5120}) row_case(k,3,4,1,0,gg::kMxSsse3);
-            _mm_setcsr(old);
+                const unsigned old = _mm_getcsr(); _mm_setcsr(old | 0x8040u);
+                for(int k:{96,256,2304,5120}) row_case(k,3,4,1,0,tier);
+                _mm_setcsr(old);
 #endif
+                expert_cases(tier);
+            }
+        }
+        if (!smoke) {
             row_case(256,3,4,1,123,-1);  // unsupported enum -> scalar
             if(!gg::mx_tier_ok(gg::kMxAvx2)) row_case(256,3,4,1,123,gg::kMxAvx2);
-            expert_cases();
+            if(!gg::mx_tier_ok(gg::kMxAvx1)) row_case(256,3,4,1,123,gg::kMxAvx1);
         }
-        std::printf("PASS %zu comparisons, %zu float values bit-identical; selected=%s (%s)\n",checked_cases,checked_values,gg::mx_tier_name(gg::mx_tier()),gg::mx_tier_report());
+        std::printf("PASS %zu comparisons, %zu float values bit-identical; tiers=ssse3%s; selected=%s (%s)\n",checked_cases,checked_values,tiers.size() > 1 ? ",avx1" : "",gg::mx_tier_name(gg::mx_tier()),gg::mx_tier_report());
         return 0;
     } catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
 }
