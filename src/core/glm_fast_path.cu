@@ -674,12 +674,8 @@ constexpr size_t kPinRoom = (size_t) 512 << 20;   // what a tier leaves pinnable
 // Measured at a pinning cap's first refusal, it sizes the tier's classes from there on: the steps down (3%, then 12%)
 // landed up to a step under the cap, and the slots left under it held experts the disk then served (a Windows PC with
 // 128 GB: the tier 2.5 GB under its cap, 6-13 disk reads a token instead of 0.5-1, decode 11-18 tok/s instead of
-// 18-23 - #129).  Windows with an NVIDIA card: no further than the process's pinning budget left (glmfast::
-// pin_probe_limit) - the cap the refusal would find, without the refusal that left a device unusable (#1366)
-static int64_t pin_room(int64_t limit, int device) {
-    uint64_t budget = 0, usage = 0;
-    const bool have = glm_pin_budget(device, budget, usage);
-    limit = glmfast::pin_probe_limit(limit, have, budget, usage);
+// 18-23 - #129)
+static int64_t pin_room(int64_t limit) {
     std::vector<std::pair<void*, size_t>> probes;
     int64_t got = 0;
     for (const size_t probe : {(size_t) 1 << 30, (size_t) 256 << 20})
@@ -1407,7 +1403,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 want += glmfast::pin_cap_room(true, want, rm != nullptr ? std::atoll(rm) : -1) + pre_small;
                 const auto t0 = std::chrono::steady_clock::now();
                 pre_held = g_pin_held;
-                pre_more = pin_room(want, dev_);
+                pre_more = pin_room(want);
                 std::fprintf(stderr, "glm fast: CUDA%d pinning measured before the expert pool: %.2f GB more pin%s (%.1f s)\n",
                              dev_, (double) pre_more / 1073741824.0,
                              pre_more + ((int64_t) 256 << 20) <= want ? ", Windows' limit" : ", all the RAM tier can take",
@@ -2202,29 +2198,6 @@ bool Glm5Model::fast_setup(std::string& err) {
             // Do not retry below mandatory lending/spare capacity in balanced resident mode.
             const int64_t least = balanced_ram ? cls_required[c] : std::min<int64_t>(16, cap);
             if (!balanced_ram && pin_left >= 0) n = std::max(least, std::min(n, share(c)));
-#if defined(_WIN32) && !defined(MAYA_USE_HIP)
-            // Windows with an NVIDIA card: a class (and the room kept above it) past the process's pinning budget has
-            // the cap measured now, under that budget, instead of after its pin is refused - on an RTX 3090 under
-            // Windows 10 that refusal left the device unusable, and the start failed at any tier but a fixed one under
-            // the cap (#1366).  The same search as after a refusal (below), so the tier comes out the same; a class
-            // under the budget pins as before
-            if (!balanced_ram && pin_left < 0 && pre_more < 0) {
-                uint64_t wb = 0, wu = 0;   // (the WDDM budget and what of it is in use)
-                const bool have = glm_pin_budget(dev_, wb, wu);
-                if (glmfast::pin_plan_over_budget(n * (int64_t) R.stride + pin_keep(), have, wb, wu)) {
-                    int64_t planned = 0;
-                    for (size_t k = c; k < cls_n.size(); ++k) planned += cls_n[k] * (int64_t) cls_stride[k];
-                    pin_left = pin_room(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb), dev_);
-                    pin_cap = g_pin_held + pin_left;
-                    std::fprintf(stderr, "glm fast: CUDA%d a pinning cap: %.2f GB more pin (Windows' budget for this "
-                                         "process %.2f GB, %.2f GB of it in use), the RAM tier sized to it (%.2f GB "
-                                         "kept free above it)\n",
-                                 dev_, (double) pin_left / 1073741824.0, (double) wb / 1073741824.0,
-                                 (double) wu / 1073741824.0, (double) pin_keep() / 1073741824.0);
-                    n = std::max(least, std::min(n, share(c)));
-                }
-            }
-#endif
             void* p = nullptr;
             // a refusal near a pinning cap: the size measured (above), and should that be refused too, 1/32 less a
             // try for the first four (a tier just over a cap loses ~3%, not the 12% of a 7/8 step), then 1/8 less
@@ -2262,7 +2235,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                     // will not pin: a step less.  (A larger room is probed in pieces, pin_room.)
                     const int64_t keep = pin_keep();
                     if (keep != (int64_t) kPinRoom) {
-                        if (pin_room(keep, dev_) >= keep) break;
+                        if (pin_room(keep) >= keep) break;
                     } else if (void* room = nullptr; pin_alloc(&room, kPinRoom, cudaHostAllocDefault) == cudaSuccess) {
                         pin_free(room, kPinRoom);
                         break;
@@ -2283,7 +2256,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 if (pin_left < 0) {
                     int64_t planned = 0;
                     for (size_t k = c; k < cls_n.size(); ++k) planned += cls_n[k] * (int64_t) cls_stride[k];
-                    pin_left = pin_room(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb), dev_);
+                    pin_left = pin_room(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb));
                     pin_cap = g_pin_held + pin_left;
                     std::fprintf(stderr, "glm fast: CUDA%d a pinning cap: %.2f GB more pin, %s (%.2f GB kept free "
                                          "above it)\n",
