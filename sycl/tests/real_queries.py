@@ -8,14 +8,16 @@ instruction, a needle in a document of at least 8K tokens, one streaming request
 after its first pieces followed by a look at /health and another request, and a malformed request (an empty prompt).
 
     python3 sycl/tests/real_queries.py --pack ~/models/glm-maya-xs/pack --engine sycl=<config>.json --out <dir> \
-        [--port 8097] [--needle-tokens 8192] [--context-tokens 8192]
+        [--port 8097] [--needle-tokens 8192] [--context-tokens N]
 
 It passes when every verifiable answer is right, the code compiles and passes its test, the JSON parses, the needle is
 found, the streamed answer arrives in pieces, the malformed request gets a 4xx status, and after the cancel /health
 answers 200 and the next request is answered. The transcript and the verdict are in <dir>/real-queries.json, written
 after every check; a request that fails or runs into its time limit is a failed check that keeps the error's text. The
 exit code is 0 when it passes, 1 when it does not, 2 when the server did not come up or the needle needs more tokens
-than the context given has room for (the port runs a prompt token by token: 8K tokens take about half an hour).
+than the context has room for (the port runs a prompt token by token: 8K tokens take about half an hour). The needle
+must leave room for 600 more tokens; the context is the engine's `--max-context` in its config unless --context-tokens
+is given.
 """
 import argparse
 import http.client
@@ -130,6 +132,12 @@ def save(path: pathlib.Path, checks: list[dict[str, Any]]) -> None:
                     encoding="utf-8")
 
 
+def context_tokens(config: pathlib.Path) -> int:
+    """The context the engine of `config` has room for: its `--max-context` argument; 0 when the config names none."""
+    args = json.loads(config.read_text(encoding="utf-8-sig"))["args"]
+    return int(args[args.index("--max-context") + 1]) if "--max-context" in args else 0
+
+
 def verdict(checks: list[dict[str, Any]]) -> dict[str, Any]:
     failed = [c["id"] for c in checks if not c["pass"]]
     return {"pass": not failed and bool(checks), "failed": failed, "total": len(checks),
@@ -144,7 +152,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--load-seconds", type=int, default=1500)
     ap.add_argument("--needle-tokens", type=int, default=8192)
-    ap.add_argument("--context-tokens", type=int, default=8192)
+    ap.add_argument("--context-tokens", type=int, default=None,
+                    help="the context the engine has room for (default: its --max-context in the config)")
     ap.add_argument("--only", default="", help="comma-separated check ids (default: all)")
     a = ap.parse_args()
     tok, _ = ga.tokenizer_and_template(a.pack)
@@ -157,13 +166,13 @@ def main() -> int:
         checks.append(result)
         save(a.out / "real-queries.json", checks)
 
-    if a.needle_tokens + 600 > a.context_tokens:
-        print(f"glm queries: the needle needs {a.needle_tokens} tokens and the context given has "
-              f"{a.context_tokens}", file=sys.stderr)
-        return kp.ENGINE_EXIT
-
     for item in a.engine:
         name, _, config = item.partition("=")
+        context = a.context_tokens if a.context_tokens is not None else context_tokens(pathlib.Path(config))
+        if (not wanted or "needle-8k" in wanted) and a.needle_tokens + 600 > context:
+            print(f"glm queries: {name}: the needle needs {a.needle_tokens} tokens and 600 more of room, and the "
+                  f"context has {context}", file=sys.stderr)
+            return kp.ENGINE_EXIT
         with kp.Server(pathlib.Path(config), a.port, a.out / f"{name}.server.log", a.load_seconds):
             def ask(body: dict[str, Any], limit: float) -> tuple[int, Any]:
                 return kp.call(a.port, "POST", "/v1/chat/completions", body, timeout=limit)

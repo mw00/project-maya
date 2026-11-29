@@ -98,6 +98,16 @@ class Checks(unittest.TestCase):
         self.assertEqual((first["verdict"]["pass"], len(second["checks"]), second["verdict"]["failed"]),
                          (True, 2, ["needle-8k"]))
 
+    def test_the_context_is_read_from_the_engine_config(self):
+        """The needle's fit check takes the engine's context from the config: with a fixed default of 8192 the documented
+        command line refused its own default needle (8192 tokens and 600 more of room), found by the first real run."""
+        with tempfile.TemporaryDirectory() as d:
+            with_context = pathlib.Path(d) / "a.json"
+            with_context.write_text(json.dumps({"exe": "maya", "args": ["--glm-pack", "p", "--max-context", "32768"]}))
+            without = pathlib.Path(d) / "b.json"
+            without.write_text(json.dumps({"exe": "maya", "args": ["--glm-pack", "p"]}))
+            self.assertEqual((rq.context_tokens(with_context), rq.context_tokens(without)), (32768, 0))
+
 
 class CommandLine(unittest.TestCase):
     def test_the_documented_command_starts(self):
