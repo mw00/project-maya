@@ -464,6 +464,54 @@ A conversation taken up gives the same tokens as one that never left: 200 greedy
 the 24 GB card, and without it on `IK2_VRAM_GB=8`'s offload path, where the K / V rows lent to experts are given back
 first.
 
+#### Disk-backed sessions
+
+Set `IK2_SESSION_CACHE_DISK_GB` to a positive size in GiB and `IK2_SESSION_CACHE_DIR` to a private directory on
+an SSD or NVMe volume. These are environment variables of the `maya-ik2` process. For example, on Linux:
+
+```sh
+IK2_SESSION_CACHE_DISK_GB=4 IK2_SESSION_CACHE_DIR=/path/to/private/inkling-cache \
+  maya-ik2 --model /path/to/model.gguf --serve
+```
+
+For the Maya HTTP server, add these two variables to the existing model config's `env` object. In a container,
+put the cache directory on a writable volume that survives replacement of the container.
+
+Set `IK2_SESSION_CACHE_TTL_HOURS` to expire an entry that has gone unused for that many hours (for example,
+`48` for two days or `96` for four days). Its age starts over after a successful save or restore. The default
+`0` disables expiry. The byte cap also evicts the least recently used entries when space is needed.
+For an engine that stops between requests, periodically run `maya-ik2 --prune-session-cache`
+with the same directory and TTL to remove expired entries while it is stopped. This command skips the cache
+if its live engine holds the lock.
+
+This selects disk storage in place of the RAM session cache. The active conversation uses the usual GPU cache.
+Parked state is transferred through a reusable 1 MiB buffer, plus prompt metadata and the engine's existing
+sliding-window snapshots. The operating system can still use its reclaimable file cache. Linux is asked to drop the
+file's cached pages after the transfer.
+
+When a checkpoint extends a saved prefix, Maya appends only the new full-context K / V rows to its `.kv` file,
+including full-context DSpark rows where present. It writes changed 64 KiB blocks of convolution state and sliding
+windows to the `.roll` file, including capped drafter rings. For example, going from 100K to 110K tokens appends
+10K tokens of full-context K / V and updates the changed rolling blocks. The `.ik2` file records prompt metadata
+and selects the committed block for each rolling slot. A diverged prompt starts its own files if no complete saved
+prefix matches. The engine log reports logical file bytes written, rolling bytes written, and K / V tokens reused
+for each successful checkpoint.
+
+A matching request resumes from the longest saved token and image prefix that leaves at least one new token to
+process. When a DSpark ring would overwrite a saved prefix's rows, Maya parks the state before the write. Files
+survive ordinary restarts, and a clean shutdown also tries to save the active session. An unreadable
+snapshot is skipped or discarded so the prompt can be read again. The disk store shares `IK2_SESSION_CACHE_MIN` with
+the RAM cache. The budget covers all three files, with space for two versions of each rolling block so a failed
+update leaves the previous checkpoint readable. A write also needs temporary free space for the manifest and K / V
+append. Startup discards any K / V tail and ignores staged rolling blocks beyond the last committed checkpoint.
+A file is only reused by the same engine build, model files and compatible settings. Older entries in the same
+disk format count toward the budget and age out normally. On-disk format upgrades clear incompatible checkpoints.
+Give each running engine its own directory.
+
+The files contain prompt token IDs and model state. Maya creates a private subdirectory for them and locks it
+against concurrent writers. To clear saved sessions, stop the engine and remove the `maya-ik2` subdirectory of your
+cache path. The disk store is available for single-conversation serving with K / V in VRAM, without an ablation vector.
+
 **Smaller cards: the offload path.** Where the experts do not all fit (an 8, 12 or 16 GB card, or a 24 GB one past
 its context), tokens still take the resident path's launches, one CUDA graph a token, with a tier of the experts in
 VRAM - the ones Maya's profile (`data/expert-profile-ik2mini.bin`, prompts and answers over code, docs and a tool

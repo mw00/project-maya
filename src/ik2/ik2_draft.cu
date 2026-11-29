@@ -1086,17 +1086,32 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
 namespace {
 // save_context / load_context: each layer's K then V rows of positions pos - w .. pos - 1 (w = min(pos, cap)), in
 // ring order from the oldest - the two pieces either side of the ring's end
+int snapshot_rows(const DLayer& layer, int pos, bool attended_only) {
+    // Local attention reads 1023 earlier positions (layer_attn); its ring has room for another window.
+    const int span = attended_only && layer.local ? std::min(layer.cap, 1023) : layer.cap;
+    return std::min(pos, span);
+}
+
+struct ContextBuffers {
+    uint8_t* k;
+    uint8_t* v;
+    size_t row;
+};
+
+ContextBuffers context_buffers(const Drafter* d, const DLayer& layer) {
+    const size_t kd = (size_t) d->KV * 128;
+    if (layer.kc8) return {layer.kc8, layer.vc8, kd};
+    if (layer.kc16) return {(uint8_t*) layer.kc16, (uint8_t*) layer.vc16, kd * 2};
+    return {(uint8_t*) layer.kc, (uint8_t*) layer.vc, kd * 4};
+}
+
 template <class F>
 void ctx_rows(const Drafter* d, int pos, F&& copy) {
-    const size_t KD = (size_t) d->KV * 128;
     for (const auto& l : d->L) {
-        const int w = std::min(pos, l.cap);
+        const int w = snapshot_rows(l, pos, false);
         if (w <= 0) continue;
         const int s0 = (pos - w) % l.cap, n1 = std::min(w, l.cap - s0), n2 = w - n1;
-        // (rows FP8, FP16 or F32: load's kv8, the whole-context layer's FP16, a window's F32)
-        const size_t row = KD * (l.kc8 ? 1 : l.kc16 ? 2 : 4);
-        uint8_t* kc = l.kc8 ? l.kc8 : l.kc16 ? (uint8_t*) l.kc16 : (uint8_t*) l.kc;
-        uint8_t* vc = l.kc8 ? l.vc8 : l.kc16 ? (uint8_t*) l.vc16 : (uint8_t*) l.vc;
+        const auto [kc, vc, row] = context_buffers(d, l);
         for (uint8_t* c : {kc, vc}) {
             copy(c + (size_t) s0 * row, (size_t) n1 * row);
             if (n2 > 0) copy(c, (size_t) n2 * row);
@@ -1125,6 +1140,49 @@ void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
         at += b;
     });
     cu(cudaStreamSynchronize(d->s), "load_context");
+}
+
+cudaStream_t context_spans(const Drafter* d, int pos, int context, std::vector<std::pair<uint8_t*, size_t>>& spans) {
+    for (const auto& layer : d->L) {
+        if (!layer.local && layer.cap >= context) continue;
+        const int window = snapshot_rows(layer, layer.cap, true);
+        const int n = std::min(pos, window), begin = pos - n;
+        const int high = std::min(n, window - begin % window);
+        const auto [k, v, row] = context_buffers(d, layer);
+        for (uint8_t* data : {k, v}) {
+            const auto append = [&](int absolute, int count) {
+                while (count > 0) {
+                    const int slot = absolute % layer.cap, batch = std::min(count, layer.cap - slot);
+                    spans.emplace_back(data + (size_t) slot * row, (size_t) batch * row);
+                    absolute += batch;
+                    count -= batch;
+                }
+            };
+            // Rotate by the attended window's size even when the physical GPU ring is larger.
+            append(begin + high, n - high);
+            append(begin, high);
+            if (n < window) spans.emplace_back(nullptr, (size_t) (window - n) * row);
+        }
+    }
+    return d->s;
+}
+
+cudaStream_t context_append_spans(const Drafter* d, int begin, int end, int context,
+                                 std::vector<std::pair<uint8_t*, size_t>>& spans) {
+    for (const auto& layer : d->L) {
+        if (layer.local || layer.cap < context) continue;
+        const auto [k, v, row] = context_buffers(d, layer);
+        spans.emplace_back(k + (size_t) begin * row, (size_t) (end - begin) * row);
+        spans.emplace_back(v + (size_t) begin * row, (size_t) (end - begin) * row);
+    }
+    return d->s;
+}
+
+int context_write_margin(const Drafter* d, int pos) {
+    int margin = d->cap;
+    for (const auto& layer : d->L)
+        margin = std::min(margin, layer.cap - snapshot_rows(layer, pos, true));
+    return margin;
 }
 
 }  // namespace ik2::draft

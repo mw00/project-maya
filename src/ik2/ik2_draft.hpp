@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ik2::draft {
@@ -76,5 +77,12 @@ size_t bytes(const Drafter* d);
 /// cache).  Synchronous.
 void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out);
 void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in);
+/// Fixed-size attended windows in logical ring order, with null spans for unfilled rows.
+cudaStream_t context_spans(const Drafter* d, int pos, int context, std::vector<std::pair<uint8_t*, size_t>>& spans);
+/// The rows [begin, end) of the drafter layers with space for the entire engine context.
+cudaStream_t context_append_spans(const Drafter* d, int begin, int end, int context,
+                                 std::vector<std::pair<uint8_t*, size_t>>& spans);
+/// How many rows may be written after this position before one of those spans is overwritten.
+int context_write_margin(const Drafter* d, int pos);
 
 }  // namespace ik2::draft
