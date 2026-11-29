@@ -6044,17 +6044,34 @@ struct Model::Impl {
         std::vector<char> spec_k;
         bool spec(int k) const { return k >= 0 && (size_t) k < spec_k.size() && spec_k[(size_t) k]; }
         std::vector<int> routed_bounds;
+        // (DS4_READAHEAD_PICKED) batch q's experts read_ahead advises - its routed layer's picked ones that are read
+        // from the files - written by the device's thread (ra_publish), then ra_routed past q (release)
+        std::vector<std::vector<int>> ra_pick;
+        std::atomic<size_t> ra_routed{0};
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
     };
     // in place (file_experts): the batches' file regions read ahead of their copies - POSIX_FADV_WILLNEED, the kernel
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
-    // at most DS4_READAHEAD_MB (2048) beyond the batch being copied; each region by its layer's first member alone
+    // at most DS4_READAHEAD_MB (2048) beyond the batch being copied; each region by its layer's first member alone.
+    // A chunk that copies only its picks (S.skips) with DS4_READAHEAD_PICKED: each batch once its layer is routed,
+    // only the experts the copies will read (ra_publish) - not every streamed expert, most of which no row picks
     void read_ahead(const Streamer& S, int di, const std::atomic<bool>& stop) const {
         static const double cap = (std::getenv("DS4_READAHEAD_MB") ? std::atof(std::getenv("DS4_READAHEAD_MB")) : 2048.0) *
                                   1048576.0;
         std::deque<std::pair<size_t, double>> issued;   // (batch, bytes) not yet copied
         double ahead = 0;
+        const auto advise = [&](const Layer& l0, int e) -> double {   // (expert e's file region, its bytes)
+            if (l0.lay.fmt == gg::kFmtMXFP4) {
+                if (copy_mode && l0.ram[(size_t) e] >= 0) return 0;   // (in RAM: nothing to read)
+                for (int r = 0; r < 3; ++r)
+                    os::advise(pk.fds[(size_t) l0.mx_file[r]], (l0.mx_off[r] + (uint64_t) e * l0.mx_stride[r]), mx_part_bytes(l0, r), true);
+                return (double) l0.blob;
+            }
+            if (x3_pool(l0, e) != nullptr) return 0;   // (DS4_FLOW_HELPER: out of the pool, nothing to read)
+            os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
+            return (double) l0.region_bytes[(size_t) e];
+        };
         for (size_t q = 0; q < S.b.size() && !stop.load(std::memory_order_relaxed);) {
             const size_t done = S.done.load(std::memory_order_relaxed);
             while (!issued.empty() && issued.front().first < done) {
@@ -6067,24 +6084,52 @@ struct Model::Impl {
             }
             const Batch& bt = S.b[q];
             const Layer& l0 = L[(size_t) bt.il];
+            const bool picked = !S.ra_pick.empty() && S.skips(bt.k) && !S.spec(bt.k);
+            if (picked && l0.dev == di && S.ra_routed.load(std::memory_order_acquire) <= q) {   // (not routed yet)
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                continue;
+            }
             double nb = 0;
-            if (l0.dev == di)
-                for (int i = 0; i < bt.n; ++i) {
-                    const int e = l0.host_list[(size_t) (bt.j0 + i)];
-                    if (l0.lay.fmt == gg::kFmtMXFP4) {
-                        if (copy_mode && l0.ram[(size_t) e] >= 0) continue;   // (in RAM: nothing to read)
-                        for (int r = 0; r < 3; ++r)
-                            os::advise(pk.fds[(size_t) l0.mx_file[r]], (l0.mx_off[r] + (uint64_t) e * l0.mx_stride[r]), mx_part_bytes(l0, r), true);
-                        nb += (double) l0.blob;
-                        continue;
-                    }
-                    if (x3_pool(l0, e) != nullptr) continue;   // (DS4_FLOW_HELPER: out of the pool, nothing to read)
-                    os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
-                    nb += (double) l0.region_bytes[(size_t) e];
-                }
+            if (l0.dev == di) {
+                if (picked)
+                    for (const int e : S.ra_pick[q]) nb += advise(l0, e);
+                else
+                    for (int i = 0; i < bt.n; ++i) nb += advise(l0, l0.host_list[(size_t) (bt.j0 + i)]);
+            }
             issued.push_back({q++, nb});
             ahead += nb;
         }
+    }
+    // DS4_READAHEAD_PICKED=1 (opt-in; unset / 0: as before): where a chunk copies only the streamed experts its rows
+    // picked (DS4_SKIP_UNPICKED: on HIP whenever experts are read from the files), read_ahead waits for each layer's
+    // routing and advises only those - not, as before, every streamed expert of the layer from the files, picked or
+    // not.  2x RX 7900 XTX + the 8060S helper, EXL3 2.68 bpw (~39 GB of experts read from a USB4 SSD, 3.8 GB/s): a
+    // 513-token read copied ~630 of them (~7.4 GB) while the disk read 11-13 GB.  The same copies: the same answers
+    static bool ra_picked() {
+        static const bool on = [] {
+            const char* e = ds4_env("DS4_READAHEAD_PICKED");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return on;
+    }
+    // (DS4_READAHEAD_PICKED, the device's thread) chunk k's layer L0 routed: its batches' experts that copy_ahead will
+    // read - picked (bounds b), stream slots as copy_ahead's - for read_ahead, published
+    void ra_publish(Streamer& S, const Layer& L0, int k, const std::vector<int>& b) const {
+        if (S.ra_pick.empty()) return;
+        size_t q = S.kp;
+        while (q < S.b.size() && !(S.b[q].il == L0.il && S.b[q].k == k)) ++q;
+        if (q == S.b.size()) return;   // (no batch of this layer here)
+        for (; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == k; ++q) {
+            const Batch& bt = S.b[q];
+            std::vector<int>& v = S.ra_pick[q];
+            v.clear();
+            for (int i = 0; i < bt.n; ++i) {
+                const size_t sv = (size_t) L0.pv_n + bt.j0 + i;
+                if (b[sv + 1] <= b[sv]) continue;
+                v.push_back(L0.host_list[(size_t) (bt.j0 + i)]);
+            }
+        }
+        if (q > S.ra_routed.load(std::memory_order_relaxed)) S.ra_routed.store(q, std::memory_order_release);
     }
     // copy_ahead's two steps for streamed expert e of l (the group's first member) to the device of member mi: what the
     // readers stage into its slot si, then the copies into the ring.  A GGUF's expert with a pinned copy (cp_dma) DMA'd
@@ -18960,6 +19005,7 @@ struct Model::Impl {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
             S.routed_bounds = b;
+            ra_publish(S, L0, wp.k, b);
             if (!copy_ahead(d, c, S, di, err)) return false;
         }
         int nb = 0;
@@ -19499,6 +19545,7 @@ struct Model::Impl {
                 for (int j0 = 0; j0 < (int) L0.host_list.size(); j0 += B)
                     S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
             }
+        if (ra_picked() && file_experts) S.ra_pick.assign(S.b.size(), {});   // (before read_ahead's thread starts)
         if (!S.b.empty() && c.ring == nullptr) {
             err = "no slots to stream experts into on CUDA" + std::to_string(d.id);
             return false;
