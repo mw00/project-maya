@@ -9011,6 +9011,15 @@ void mv_blocks_rows(int type, const uint8_t* W, int N, int K, const float* x, in
         q6k_cols(W, N, K, x, x_ld, T, y, y_ld, s);
         return;
     }
+    // (IK2_ROWS_ONE, 1: every token's rows through mv_blocks' own kernel, a launch a token - the kernel below, built
+    //  for the window alone, is not that one's to the bit over IQ4_XS (IK2_WINDOW_CHECK on GSQ-RCO IQ3_S: a row of
+    //  some windows off by a few 1e-2 of a logit); the rows' blocks come back from the cache between the launches, as
+    //  they did inside it.  A type's number: that type only, the others the kernel below; 0: the kernel below)
+    static const int one = getenv("IK2_ROWS_ONE") ? atoi(getenv("IK2_ROWS_ONE")) : 1;
+    if (one == 1 || one == type) {
+        for (int t = 0; t < T; ++t) mv_blocks(type, W, N, K, x + (size_t) t * x_ld, y + (size_t) t * y_ld, s);
+        return;
+    }
     // (a block's rows are read once from the memory and T - 1 times from the cache: two rows a block at most)
     static const int rr = getenv("IK2_ROWS_R") ? atoi(getenv("IK2_ROWS_R")) : 1;
 #define IK2_ROWS(WW, RR)     mv_blocks_rows_kernel<WW, RR><<<(unsigned) ((N + WW * RR - 1) / (WW * RR)), WW * 32, xp_floats(K) * 4, s>>>(         type, W, N, K, mv_row_bytes(type, K), x, x_ld, T, y, y_ld)
