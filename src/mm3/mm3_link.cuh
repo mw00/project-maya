@@ -196,7 +196,10 @@ struct Links {
         const char* pick_env = std::getenv("MAYA_LINK_PICK");
         if (!pick_env || (std::strcmp(pick_env, "driver") != 0 && std::strcmp(pick_env, "off") != 0 &&
                           std::strcmp(pick_env, "0") != 0))
-            if (!pick_by_time(used, tbuf, std::min(piece_bytes, tbytes), st, err)) return false;
+            if (!pick_by_time(used, tbuf, std::min(piece_bytes, tbytes), st, err)) {
+                std::fprintf(stderr, "INFO %s; keeping the driver's copy\n", err.c_str());
+                err.clear();
+            }
         all_peer = true;
         for (size_t a = 0; a < N; ++a)
             for (size_t b = 0; b < N; ++b) {
