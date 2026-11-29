@@ -2517,8 +2517,11 @@ struct Model::Impl {
     std::vector<std::pair<void*, size_t>> host_maps;
     bool host_pinned = false;   // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
 
+    enum class DeviceInit { zero, uninitialized };
+
     template <class T>
-    bool dalloc(Dev& d, T*& p, size_t n, std::string& err, size_t* acct = nullptr) {
+    bool dalloc(Dev& d, T*& p, size_t n, std::string& err, size_t* acct = nullptr,
+                DeviceInit init = DeviceInit::zero) {
         void* v = nullptr;
         cudaSetDevice(d.id);
         const size_t b = align256(n * sizeof(T));
@@ -2537,18 +2540,20 @@ struct Model::Impl {
                   ")";
             return false;
         }
-        // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
-        // does not order against - a zeroing still queued there could wipe the weights just copied
-        cudaError_t ze = cudaMemsetAsync(v, 0, b, d.st);
-        if (ze == cudaSuccess) ze = cudaStreamSynchronize(d.st);
-        if (ze != cudaSuccess) {
-            // (the driver's reason too: a small zeroing that fails is an earlier error surfacing on this stream's wait,
-            //  not this buffer - #805 read only "zeroing 0 MiB on CUDA0 failed")
-            (void) cudaGetLastError();
-            cudaFree(v);
-            err = "zeroing " + (b < (1u << 20) ? std::to_string(b >> 10) + " KiB" : std::to_string(b >> 20) + " MiB") +
-                  " on CUDA" + std::to_string(d.id) + " failed (" + cudaGetErrorString(ze) + ")";
-            return false;
+        if (init == DeviceInit::zero) {
+            // zeroed before anything lands in it: the loads copy in on the default stream, which the non-blocking d.st
+            // does not order against - a zeroing still queued there could wipe the weights just copied
+            cudaError_t ze = cudaMemsetAsync(v, 0, b, d.st);
+            if (ze == cudaSuccess) ze = cudaStreamSynchronize(d.st);
+            if (ze != cudaSuccess) {
+                // (the driver's reason too: a small zeroing that fails is an earlier error surfacing on this stream's wait,
+                //  not this buffer - #805 read only "zeroing 0 MiB on CUDA0 failed")
+                (void) cudaGetLastError();
+                cudaFree(v);
+                err = "zeroing " + (b < (1u << 20) ? std::to_string(b >> 10) + " KiB" : std::to_string(b >> 20) + " MiB") +
+                      " on CUDA" + std::to_string(d.id) + " failed (" + cudaGetErrorString(ze) + ")";
+                return false;
+            }
         }
         d.allocs.push_back(v);
         if (acct) *acct += b;
@@ -5039,7 +5044,9 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm; ++m) {   // (each member its own: the flow's members decide them each)
                     Layer& x = member(l, m);
                     if (!halloc(x.vs_pin, (size_t) l.n_exp, err)) return false;
-                    if (!dalloc(devs[(size_t) x.dev], x.vs_dev, (size_t) l.n_exp, err)) return false;
+                    // Prefill copies the whole routing table on the same stream before moe_sort reads it.
+                    if (!dalloc(devs[(size_t) x.dev], x.vs_dev, (size_t) l.n_exp, err, nullptr,
+                                DeviceInit::uninitialized)) return false;
                 }
             }
         }
