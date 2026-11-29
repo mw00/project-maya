@@ -2142,19 +2142,30 @@ def setup_title(cfg: dict) -> str:
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
-# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark)
+# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
+# resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
+# parallel_ok)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax")
 
 
+def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
+    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, and Inkling 2 Mini (from the
+    config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
+    every expert stays on one GPU, which Maya has not run Small on."""
+    if family == "ik2":
+        return Q.is_ik2_mini(cfg) if cfg is not None else not ik2_small(a)
+    return family in PARALLEL_FAMILIES
+
+
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
-    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2: Mini or Small,
-    from the config when there is one, else from the setup's options)."""
-    if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
+    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2 Small, from the
+    config when there is one, else from the setup's options)."""
+    if getattr(a, "parallel", None) is not None and not parallel_ok(a, family, cfg):
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash; {model} serves "
-             "one request at a time",
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and {IK2_SHOWN}; "
+             f"{model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -12105,7 +12116,12 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
     how = ik2_drafting(a)
     args += (["--draft", str(drafter)] if drafter and how != "off" else []) + ["--drafting", how]
-    kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb"))
+    # (--parallel: Answers at once - given now, written; else the config before's, the Models page's or an earlier
+    #  setup's, kept)
+    par = getattr(a, "parallel", None)
+    kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb") + (() if par else ("--parallel",)))
+    if par:
+        set_arg(args, "--parallel", par)
     key = getattr(a, "ik2_quant", None) or Q.IK2_QUANT   # (ik2_quant_pick's)
     inst = {"family": "ik2", "quant": Q.OTHERS[("ik2", key)], "ik2_quant": key, "drafting": how}
     if pc["gpus"][0].get("ik2_vram_gb"):              # (Windows: the card as CUDA gets it, measured - the Models page)
@@ -12275,6 +12291,22 @@ def set_up_ik2(a, prev: dict) -> Path | None:
                 if IK2F.plan(vram, rec, kv, apu, size)["resident"] else "")
         warn(f"at {context_label(ctx)} the model and its cache do not all fit in this card's {vram:.0f} GB: "
              f"{line}{keep}" + (" - it may not start" if word == "tight" else ""))
+    # (--parallel: given now, else the config before's - maya-ik2 runs it on the resident path on one GPU, the
+    #  context shared out between the conversations, at least 4096 positions each; elsewhere one at a time, a NOTE)
+    par = int(getattr(a, "parallel", None) or (None if other else flag_value(prev_args, "--parallel")) or 1)
+    if par > 1:
+        one = len(vrams) == 1 or (len(vrams) == 2 and IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 1)
+        why = ("the model is split across two GPUs" if not one else
+               "not every expert fits in VRAM" if not fit["resident"] else
+               "the cache is streamed from RAM" if fit.get("kv_streamed") else
+               f"{ctx // par:,} positions a conversation is under 4,096" if ctx // par < 4096 else "")
+        if why:
+            warn(f"--parallel {par}: {ik2_shown(a)} answers several requests at once where every expert stays in "
+                 f"VRAM on one GPU, with at least 4,096 positions each; here {why}, so it answers one at a time "
+                 f"(the config keeps --parallel {par})")
+        else:
+            ok(f"answers at once: {par} (--parallel): each conversation up to {ctx // par:,} tokens of the "
+               f"{context_label(ctx)} context; no drafting while it is above 1")
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
@@ -12883,11 +12915,13 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: answer up to N requests at once "
-                         "(1-8, default 1), kept in the config: they are decoded together, more tokens per second in "
-                         "all; each extra conversation keeps its own context in VRAM, which the expert cache gives "
-                         "up (MiniMax: no KV streaming and no DSpark while N is above 1); Qwen-3.8-Flash-Next and "
-                         "Hy4-Flash serve one request at a time")
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
+                         "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
+                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
+                         "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
+                         "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
+                         "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
+                         "one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "

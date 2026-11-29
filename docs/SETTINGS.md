@@ -611,8 +611,14 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 
 ## Several requests at once
 
-This is a setting of **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** ([DeepSeek's below](#deepseek-v41-flash-several-requests-at-once))
-and **MiniMax-M3.1-Flash** (not of Hy4-Flash, which answers one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
+This is a setting of **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** ([DeepSeek's below](#deepseek-v41-flash-several-requests-at-once)),
+**MiniMax-M3.1-Flash** and **Inkling 2 Mini** (not of Hy4-Flash or Inkling 2 Small, which answer one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
+
+**Inkling 2 Mini:** `maya-ik2 --parallel N` (the setup and `./maya.sh --parallel 4` write it into the config) runs
+where every expert stays in VRAM on one GPU: the context is shared out between the N conversations (at least 4,096
+positions each), drafting and the session cache are off while N is above 1, and each conversation gets the tokens
+it would get alone. Elsewhere (the offload path, two GPUs, a streamed cache) the engine answers one at a time, with a
+NOTE ([docs/INKLING2.md](INKLING2.md), section 8).
 
 **MiniMax-M3.1-Flash:** `maya-mm3 --parallel N` (the setup and `START-MAYA.bat --parallel 4` write it into the config)
 gives every conversation its own KV cache, always in VRAM: KV streaming and the DSpark drafter are off while N is above

@@ -464,6 +464,16 @@ A conversation taken up gives the same tokens as one that never left: 200 greedy
 the 24 GB card, and without it on `IK2_VRAM_GB=8`'s offload path, where the K / V rows lent to experts are given back
 first.
 
+**Several conversations at once: `--parallel N`** (1-8; Inkling 2 Mini). `./maya.sh --setup --model inkling-2-mini
+--parallel 4`, or `./maya.sh --parallel 4` on a start (Windows: `START-MAYA.bat`), writes it into the config's `"args"`,
+and a setup again keeps it (the dashboard's Models page: Answers at once). The engine then decodes up to N
+conversations together, each in a slot of its own: the context is shared out between them (256K with `--parallel 4`:
+64K each), a sliding window and short-convolution states each, the dense weights read once for all of them, and every
+conversation gets the tokens it would get alone. It runs where every expert stays in VRAM on one GPU and each slot
+has at least 4,096 positions; elsewhere (the offload path, two GPUs, a streamed cache) the engine says so with a NOTE
+and answers one at a time, and the setup says which before it writes the config. Drafting and the session cache are
+off while N is above 1. Inkling 2 Small answers one request at a time.
+
 **Smaller cards: the offload path.** Where the experts do not all fit (an 8, 12 or 16 GB card, or a 24 GB one past
 its context), tokens still take the resident path's launches, one CUDA graph a token, with a tier of the experts in
 VRAM - the ones Maya's profile (`data/expert-profile-ik2mini.bin`, prompts and answers over code, docs and a tool
