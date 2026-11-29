@@ -2553,8 +2553,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
                 st += " active=" + std::to_string(acts.size());
                 std::printf("%s\n", st.c_str());
+                std::fflush(stdout);   // (the line's own flush - a step without one did not pay the write)
             }
-            std::fflush(stdout);
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;
             for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
@@ -2761,12 +2761,32 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     }
                     if (!m.step_multi(sv.data(), tv.data(), nn, err)) cancel_all();
                     else {
+                        // the round's picks one sampler launch and one read back where every request is greedy on
+                        // the same settings (the serve traffic's common case); a mixed round a row its own, as before
+                        bool one = true;
+                        for (int i = 0; i < nn && one; ++i) {
+                            const Req &f = need[(size_t) 0]->r, &r = need[(size_t) i]->r;
+                            one = r.temperature <= 0.0f && r.logprobs < 0 && r.pen_n == f.pen_n &&
+                                  r.pen_repeat == f.pen_repeat && r.pen_freq == f.pen_freq &&
+                                  r.pen_present == f.pen_present && r.bias == f.bias;
+                        }
+                        std::vector<int> win;
+                        if (one) {
+                            penalties(need[(size_t) 0]->r);   // (every request's the same: the round's one setting)
+                            win = m.sample_multi_window(nn);
+                            one = (int) win.size() == nn;
+                            for (int i = 0; i < nn && one; ++i) one = win[(size_t) i] >= 0;
+                        }
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
-                            penalties(a.r);
+                            if (!one) penalties(a.r);
                             m.set_logprobs(a.r.logprobs, closing[(size_t) i] ? a.r.think_end : -1);
-                            a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
-                                                   a.counter++);
+                            if (one) {
+                                a.tok = win[(size_t) i];
+                                ++a.counter;   // (the window's picks the per-row calls' greedy ones: the same tokens)
+                            } else
+                                a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                                       a.counter++);
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
                             a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
@@ -2785,15 +2805,30 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         sv[(size_t) i] = need[(size_t) i]->seq;
                     }
                     if (!m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err)) cancel_all();
-                    else
+                    else {
+                        // the windows' greedy picks one sampler launch and one read back where every request is
+                        // greedy on the same settings (the serve traffic's common case); a mixed round a window
+                        // its own, as before
+                        std::vector<int> pre;
+                        bool pre_all = true;
+                        for (int i = 0; i < nn && pre_all; ++i) {
+                            const Req &f = need[(size_t) 0]->r, &r = need[(size_t) i]->r;
+                            pre_all = r.temperature <= 0.0f && r.pen_n == f.pen_n && r.pen_repeat == f.pen_repeat &&
+                                      r.pen_freq == f.pen_freq && r.pen_present == f.pen_present && r.bias == f.bias;
+                        }
+                        if (pre_all) {
+                            penalties(need[(size_t) 0]->r);   // (every request's the same: the round's one setting)
+                            pre_all = m.verify_multi_sample_all(pre, err);
+                            if (!pre_all) std::fprintf(stderr, "ds4: %s (the windows sample their own)\n", err.c_str());
+                        }
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
                             const std::vector<int>& d = drafts[(size_t) i];
-                            penalties(a.r);
+                            if (!pre_all) penalties(a.r);   // (its own settings: the round's one did not cover it)
                             m.set_logprobs(a.r.logprobs, closing[(size_t) i] ? a.r.think_end : -1);
                             int acc = 0, next = -1;
                             if (!m.verify_multi(i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
-                                                a.counter, acc, next, err)) {
+                                                a.counter, acc, next, err, pre_all ? &pre : nullptr)) {
                                 cancel_all();
                                 break;
                             }
@@ -2810,6 +2845,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
                             next_tok(a);
                         }
+                    }
                 }
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
