@@ -68,6 +68,23 @@ class KernelLogTests(unittest.TestCase):
                  "xe 0000:12:00.0: [drm] PCI error: detected state = 3",
                  "xe 0000:12:00.0: Runtime PM usage count underflow!"]
         self.assertEqual(cold_starts.trouble(lines), lines)
+
+    def test_what_the_driver_says_of_a_card_the_runtime_did_not_list_is_kept_apart(self):
+        dump = " " * 44
+        lines = ["xe 0000:03:00.0: [drm] Tile0: GT0: ", dump + "ASID: 521",
+                 "xe 0000:12:00.0: Runtime PM usage count underflow!", "xe 0000:12:00.0: [drm] Tile0: GT0: ",
+                 dump + "Faulted Address: 0x00007fce793b8000", "xe 0000:12:00.0: Runtime PM usage count underflow!",
+                 "xe 0000:03:00.0: [drm] *ERROR* GT0: engine reset on ccs0",
+                 "xe 0000:13:00.0: [drm] GT0: hung on ccs1, resetting"]
+        self.assertEqual(cold_starts.attributed(lines, {"0000:03:00.0"}), (
+            [dump + "ASID: 521", "xe 0000:03:00.0: [drm] *ERROR* GT0: engine reset on ccs0"],
+            {"0000:12:00.0": ["xe 0000:12:00.0: Runtime PM usage count underflow!",
+                              dump + "Faulted Address: 0x00007fce793b8000",
+                              "xe 0000:12:00.0: Runtime PM usage count underflow!"],
+             "0000:13:00.0": ["xe 0000:13:00.0: [drm] GT0: hung on ccs1, resetting"]}))
+        self.assertEqual(cold_starts.attributed(lines, {"0000:03:00.0", "0000:12:00.0", "0000:13:00.0"}),
+                         (cold_starts.trouble(lines), {}))
+        self.assertEqual(cold_starts.attributed(lines, set()), (cold_starts.trouble(lines), {}))
         self.assertEqual(cold_starts.trouble(["xe 0000:03:00.0: [drm] ATM: MOC index 29 not supported for",
                                               "pcieport 0000:0f:08.0: Unable to change power state from D3cold to D0"]),
                          [])
@@ -210,6 +227,32 @@ class MainTests(unittest.TestCase):
                 "FAIL: the card at 0000:12:00.0 fell asleep after the last stop and did not come back when read"),
                 report[-300:])
 
+    def test_a_card_the_runtime_did_not_list_is_reported_and_does_not_fail_the_run(self):
+        dead = ["xe 0000:12:00.0: Runtime PM usage count underflow!", "xe 0000:12:00.0: Runtime PM usage count underflow!",
+                "xe 0000:12:00.0: [drm] PCI error: detected state = 3",
+                "pcieport 0000:00:01.0: PCIe Bus Error: severity=Correctable"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            code, facts = self.run_main(root, ["--starts", "1"], [start()], [[], dead])
+            self.assertEqual(code, 0)
+            assert facts is not None
+            self.assertEqual((facts["pass"], facts["driver_lines"]), (True, []))
+            self.assertEqual(facts["not_listed"], {"0000:12:00.0": {"lines": 3, "said": {
+                "xe 0000:12:00.0: Runtime PM usage count underflow!": 2,
+                "xe 0000:12:00.0: [drm] PCI error: detected state = 3": 1}}})
+            report = (root / "out" / "restart.log").read_text()
+            self.assertIn("the kernel log gained 4 line(s); the driver's lines of fault, error, reset or hang: 0", report)
+            self.assertIn("the card at 0000:12:00.0, which the runtime did not list in this run (dead or gone before it "
+                          "began): 3 of the driver's lines of trouble name it; not counted against the run:", report)
+            self.assertIn("   2 x xe 0000:12:00.0: Runtime PM usage count underflow!", report)
+            self.assertTrue(report.endswith("PASS\n"), report)
+            same_card_listed = start()
+            same_card_listed["free_gib"] = {"0000:03:00.0": 1.25, "0000:12:00.0": 20.0}
+            code, facts = self.run_main(root, ["--starts", "1"], [same_card_listed], [[], dead])
+            self.assertEqual(code, 1)
+            assert facts is not None
+            self.assertEqual((facts["pass"], facts["driver_lines"], facts["not_listed"]), (False, dead[:3], {}))
+
     def test_a_server_that_did_not_come_up_exits_2_and_says_so(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = pathlib.Path(tmp) / "out"
@@ -279,6 +322,13 @@ class ReportLines(unittest.TestCase):
                          "did not fall asleep within 60 s of the last stop (its power state: active); not read again")
         back = cold_starts.after_the_last_stop(Held.BACK)
         self.assertTrue("14 s after the last stop" in back and "22.31 GiB free" in back, back)
+
+    def test_the_lines_of_a_card_the_runtime_did_not_list(self):
+        lines = cold_starts.not_listed_lines({"0000:12:00.0": ["underflow"] * 3 + ["PCI error"]})
+        self.assertEqual(lines, ["the card at 0000:12:00.0, which the runtime did not list in this run (dead or gone "
+                                 "before it began): 4 of the driver's lines of trouble name it; not counted against the run:",
+                                 "   3 x underflow", "   1 x PCI error"])
+        self.assertEqual(cold_starts.not_listed_lines({}), [])
 
 
 if __name__ == "__main__":

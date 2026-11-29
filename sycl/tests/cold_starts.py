@@ -16,7 +16,10 @@ is what the second reading has beyond the first.
 
 It passes when every start answered, each engine ended at its server's stop, after each answer every card has at
 least --free-gib free, every card that fell asleep came back, and no line of the delta has the graphics driver (xe)
-telling of a fault, an error, a reset, a hang or a card it could not wake. <dir>/restart.log says each start and the
+telling of a fault, an error, a reset, a hang or a card it could not wake, of a card the runtime listed in the run.
+What the kernel says of a card the runtime did not list in the run (dead or gone before it began) is written with its
+count and not counted: on 2026-11-29 the kernel reported a card whose wake-up had failed ten lines a second, whatever
+ran. <dir>/restart.log says each start and the
 verdict, <dir>/dmesg-delta.log holds the delta, and
 <dir>/cold-starts.json the facts. Exit 0 when it passes, 1 when it does not, 2 when a server did not come up.
 """
@@ -38,6 +41,7 @@ Server, call, engine_gone = known_patterns.Server, known_patterns.call, known_pa
 QUESTION = "What is 17 multiplied by 23? Answer with the number alone."
 STAMP = re.compile(r"\[\s*[\d.]+\] \S+ kernel: (.*)")
 DRIVER_LINE = re.compile(r"xe \S+: (.*)")
+NAMED = re.compile(r"xe ([0-9a-f:.]+): ")
 DUMP_LINE = re.compile(r"\s{10,}(?:ASID|Faulted Address|FaultType|AccessType|FaultLevel|EngineClass|EngineInstance"
                        r"|ClientType|SourceType|Physical Address|Aux Data):")
 TROUBLE = re.compile(r"Fault|ERROR|reset|hung|hang|wedged|timed?\s?out|CAT error|underflow|device inaccessible|giving up",
@@ -66,15 +70,37 @@ def delta(before: list[str], after: list[str]) -> list[str]:
     return out
 
 
+def is_trouble(line: str) -> bool:
+    driver = DRIVER_LINE.search(line)
+    return bool(driver and TROUBLE.search(driver.group(1))) or bool(DUMP_LINE.match(line))
+
+
 def trouble(lines: list[str]) -> list[str]:
     """The lines in which the graphics driver (xe) tells of a fault, an error, a reset or a hang: its own lines with
     such a word, and the indented lines of its fault dumps, which carry no prefix of their own."""
-    out: list[str] = []
+    return [line for line in lines if is_trouble(line)]
+
+
+def attributed(lines: list[str], listed: set[str]) -> tuple[list[str], dict[str, list[str]]]:
+    """The driver's lines of trouble (`trouble`) in two: those that fail the run, and by address those of a card the
+    runtime did not list in it. A run is failed by what the driver says of a listed card, by a fault dump (which belongs
+    to the card of the line before it) and by a line that names no card. What it says of a card that is not among
+    `listed` is kept apart: that card was dead or gone before the run began, and the kernel keeps reporting it while
+    nothing of the run can reach it. With no card listed nothing is known to be gone, and every line fails the run."""
+    failing: list[str] = []
+    gone: dict[str, list[str]] = {}
+    owner = ""
     for line in lines:
-        driver = DRIVER_LINE.search(line)
-        if (driver and TROUBLE.search(driver.group(1))) or DUMP_LINE.match(line):
-            out.append(line)
-    return out
+        named = NAMED.match(line)
+        if named:
+            owner = named.group(1)
+        if not is_trouble(line):
+            continue
+        if listed and owner and owner not in listed:
+            gone.setdefault(owner, []).append(line)
+        else:
+            failing.append(line)
+    return failing, gone
 
 
 def free_memory(probe: pathlib.Path) -> dict[str, float]:
@@ -127,6 +153,17 @@ def after_the_last_stop(card: dict[str, Any]) -> str:
         return f"fell asleep {card['after']:.0f} s after the last stop and DID NOT come back when read"
     return (f"fell asleep {card['after']:.0f} s after the last stop and came back when read, with "
             f"{card['free_gib_after_wake']:.2f} GiB free")
+
+
+def not_listed_lines(gone: dict[str, list[str]]) -> list[str]:
+    """The report's lines on the cards the runtime did not list in the run: how many of the driver's lines of trouble
+    name each, and what they say, each distinct line once with its count."""
+    out: list[str] = []
+    for pci, lines in sorted(gone.items()):
+        out.append(f"the card at {pci}, which the runtime did not list in this run (dead or gone before it began): "
+                   f"{len(lines)} of the driver's lines of trouble name it; not counted against the run:")
+        out += [f"   {count} x {line}" for line, count in collections.Counter(lines).most_common(6)]
+    return out
 
 
 def cold_start(config: pathlib.Path, exe: pathlib.Path, port: int, log: pathlib.Path, load_seconds: int,
@@ -199,14 +236,16 @@ def main() -> int:
         args.out.joinpath("restart.log").write_text(f"a server did not come up: {exc}\n", encoding="utf-8")
         print(f"cold starts: a server did not come up: {exc}", file=sys.stderr)
         return ENGINE_EXIT
-    idle = [idle_and_wake(pci, pathlib.Path(args.probe), args.sleep_seconds)
-            for pci in sorted({pci for start in starts for pci in start["free_gib"]})]
+    listed = {pci for start in starts for pci in start["free_gib"]}
+    idle = [idle_and_wake(pci, pathlib.Path(args.probe), args.sleep_seconds) for pci in sorted(listed)]
     gained = delta(before, kernel_log())
-    bad = trouble(gained)
+    bad, gone = attributed(gained, listed)
     passed, why = judge(starts, bad, args.free_gib, idle)
     args.out.joinpath("dmesg-delta.log").write_text("".join(line + "\n" for line in gained), encoding="utf-8")
     args.out.joinpath("cold-starts.json").write_text(json.dumps(
-        {"pass": passed, "starts": starts, "free_gib": args.free_gib, "idle": idle, "driver_lines": bad, "why": why},
+        {"pass": passed, "starts": starts, "free_gib": args.free_gib, "idle": idle, "driver_lines": bad, "why": why,
+         "not_listed": {pci: {"lines": len(lines), "said": dict(collections.Counter(lines))}
+                        for pci, lines in gone.items()}},
         indent=1), encoding="utf-8")
     lines = [f"start {i + 1}: HTTP {s['status']}, answered {'yes' if s['text'].strip() else 'nothing'} in "
              f"{s['seconds']} s; free after the answer "
@@ -218,6 +257,7 @@ def main() -> int:
     lines.append(f"the kernel log gained {len(gained)} line(s); the driver's lines of fault, error, reset or hang: "
                  f"{len(bad)}")
     lines += [f"   {line}" for line in bad]
+    lines += not_listed_lines(gone)
     lines.append("PASS" if passed else "FAIL: " + "; ".join(why))
     args.out.joinpath("restart.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
