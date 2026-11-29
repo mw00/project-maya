@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -131,6 +132,29 @@ static void run(int gpu) {
             ++cases;
         }
     }
+    // The opt-in path must handle exhausted candidates and keep the host-free profile on native picks.
+    std::fill(gl.begin(), gl.begin() + N, std::numeric_limits<float>::quiet_NaN());
+    gl[3] = 100.0f;
+    gl[8] = 400.0f;
+    CK(cudaMemcpy(logits, gl.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    auto route_count = device<unsigned>(N);
+    std::vector<unsigned> counts(N);
+    for (int k : {1, 6}) {
+        CK(cudaMemsetAsync(route_count, 0, N * sizeof(unsigned), stream));
+        CacheSub sub;
+        sub.ratio = 0.1f;
+        sub.original = original;
+        route_publish(logits, bias, N, k, 1, 1.5f, table, input, D, idx, weights, plan, nullptr, 0, stream,
+                      nullptr, 0, 0, 0, nullptr, nullptr, nullptr, route_count, &sub);
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(counts.data(), route_count, N * sizeof(unsigned), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(actual.data(), idx, k * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(w.data(), weights, k * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(counts[3] == 1u && counts[8] == (k == 1 ? 0u : 1u));
+        CHECK(std::accumulate(counts.begin(), counts.end(), 0u) == counts[3] + counts[8]);
+        for (int i = 2; i < k; ++i) CHECK(actual[i] == 0 && w[i] == 0.0f && original->ids[0][i] == -1);
+    }
+    CK(cudaFree(route_count));
     for (void* p : {(void*)logits, (void*)bias, (void*)picture_bias, (void*)input, (void*)table, (void*)helper,
                    (void*)idx, (void*)weights, (void*)plan, (void*)cpu_any}) CK(cudaFree(p));
     for (void* p : {(void*)req, (void*)resp, (void*)original, (void*)host_done}) CK(cudaFreeHost(p));
@@ -140,9 +164,9 @@ static void run(int gpu) {
 
 int main() {
 #ifdef _WIN32
-    _putenv_s("STRATA_DS4_RESIDENT_SKIP_W", ""); _putenv_s("STRATA_DS4_RESIDENT_TOPK", "");
+    _putenv_s("MAYA_DS4_RESIDENT_SKIP_W", ""); _putenv_s("MAYA_DS4_RESIDENT_TOPK", "");
 #else
-    unsetenv("STRATA_DS4_RESIDENT_SKIP_W"); unsetenv("STRATA_DS4_RESIDENT_TOPK");
+    unsetenv("MAYA_DS4_RESIDENT_SKIP_W"); unsetenv("MAYA_DS4_RESIDENT_TOPK");
 #endif
     int count = 0;
     CK(cudaGetDeviceCount(&count));

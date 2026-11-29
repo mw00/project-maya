@@ -3092,7 +3092,7 @@ __global__ void __launch_bounds__(512) route_publish_sub_kernel(const float* __r
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
         for (int i = threadIdx.x; i < n; i += blockDim.x)
-            if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+            if (bs[i] > -FLT_MAX && (bs[i] > best || (bs[i] == best && i < bix))) best = bs[i], bix = i;
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, best, o);
             const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
