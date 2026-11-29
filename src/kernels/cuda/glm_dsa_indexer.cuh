@@ -9,6 +9,7 @@
 //                         holds bounds, not scores (no caller reads it after the select).
 // One Plan per stream: its histogram and counters are left zeroed by every call.
 #pragma once
+#if !defined(MAYA_USE_HIP)   // (CUDA only: glm_fast.cu includes it outside the AMD build)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -940,3 +941,4 @@ inline cudaError_t score_only(const Plan& pl, const float* iq, const float* pool
 }
 
 }  // namespace dsa_idx
+#endif  // !MAYA_USE_HIP

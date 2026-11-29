@@ -8,6 +8,7 @@
 //           sorted as (key, ~pool) = dsa_select's order.  Mass ties: an exact slow path, then select_top_pools.
 // cp.async, __reduce_add_sync and mma.sync need sm_80: older targets compile traps, and dsa_indexer never runs there.
 #pragma once
+#if !defined(MAYA_USE_HIP)   // (CUDA only: glm_batch.cu includes it outside the AMD build)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -774,3 +775,4 @@ inline cudaError_t score_select(const Plan& pl, const float* iq, const float* po
 }
 
 }  // namespace pdsa
+#endif  // !MAYA_USE_HIP
