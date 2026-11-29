@@ -13,7 +13,9 @@
 #include <sstream>
 #include <string>
 
+#if !defined(HY4_TP_HOST_ONLY)
 #include <cuda_runtime.h>
+#endif
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -115,7 +117,7 @@ Summer::Summer(int helpers, const std::vector<int>& cpus) {
     for (int h = 1; h <= helpers; ++h)
         th_.emplace_back([this, h, cpus] {
             pin_to(cpus);
-            unsigned seen = gen_.load();
+            unsigned seen = 0;
             auto last = std::chrono::steady_clock::now();
             for (;;) {
                 const unsigned gg = gen_.load(std::memory_order_acquire);
@@ -418,7 +420,7 @@ void Summer::go(size_t n) {
 
 // ---------------------------------------------------------------- NUMA
 int gpu_numa_node(int dev) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(HY4_TP_HOST_ONLY)
     char bus[64] = {0};
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) {
         cudaGetLastError();
