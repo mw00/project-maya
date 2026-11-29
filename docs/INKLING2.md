@@ -20,7 +20,7 @@ yet):
 | MoE | 384 experts, 8 a token, no shared expert, width 2,304; sigmoid router with a selection bias, the weights normalized x 8; SwiGLU with softcaps (gate 4, up 25) |
 | Head | logits softcapped at 30, the first 200,058 of 201,024 rows real |
 | Weights shipped | experts NVFP4 (layers 0-39: e2m1 x e4m3 per 16 x amax / 2688 per expert) and MXFP8 (40-47); the rest BF16 |
-| Extras | a DSpark-style drafter (`mtp.safetensors`, 5 layers: drafting, set up by default); a vision tower |
+| Extras | a DSpark-style drafter (`mtp.safetensors`, or a GGUF of it; 5 layers: drafting, set up by default); a vision tower |
 
 ## 2. The file: llama.cpp's `inkling2` GGUF
 
@@ -123,7 +123,7 @@ which keeps the experts' original bits) is the bar.
 
 `src/ik2/` runs unsloth's GGUFs in place (UD-Q4_K_XL: NVFP4 experts in layers 0-39; UD-Q3_K_XL: IQ3_XXS / IQ4_XS),
 CUDA on Linux, Volta (sm_70) on. Built by CMake beside the other engines (`maya-ik2`, and `ik2_kernels_test` with
-`STRATA_BUILD_TESTS`); a 90 in `CMAKE_CUDA_ARCHITECTURES` builds sm_90a for the Hopper attention; `all` / `all-major`
+`MAYA_BUILD_TESTS`); a 90 in `CMAKE_CUDA_ARCHITECTURES` builds sm_90a for the Hopper attention; `all` / `all-major`
 take the compiler's list from sm_70 on. CUDA 12.x for a V100 (CUDA 13 has no sm_70).
 
 **Kernels per architecture** (`k::arch_class()`; a fix for one class leaves the others' code as it is):
@@ -131,8 +131,8 @@ take the compiler's list from sm_70 on. CUDA 12.x for a V100 (CUDA 13 has no sm_
 | GPU class | One token's attention | NVFP4 experts (one token) | Prompt attention | Verify window (drafting) |
 | --- | --- | --- | --- | --- |
 | Ampere and newer (sm_80+) | `mma.sync` m16n8k16 | `mma.sync` m16n8k16 | fused (`mma.sync`, `cp.async`; sm_90a: wgmma) | block path |
-| Turing (sm_75) | Ampere's, m16n8k16 as two m16n8k8 | Ampere's, the same | cuBLAS (the fused kernel needs `cp.async` and more shared memory) | block path; drafting off (a NOTE) until its window is checked against the token path on a Turing card |
-| Volta (sm_70) | its own: `mma.m8n8k4`, 32 keys a warp step | its own: `mma.m8n8k4` | cuBLAS; full layers from 64K keys deep its own `mma.m8n8k4` kernel (keys through shared memory, 8 queries a block; `IK2_PA70=0`: cuBLAS) | none: drafting off (a NOTE) |
+| Turing (sm_75) | Ampere's, m16n8k16 as two m16n8k8 | Ampere's, the same | cuBLAS (the fused kernel needs `cp.async` and more shared memory) | Ampere's window kernels on its `mma16816` (two `m16n8k8`): the token path's values to the bit (checked with Turing's code on an Ampere card); drafts, `--drafting auto` measures |
+| Volta (sm_70) | its own: `mma.m8n8k4`, 32 keys a warp step | its own: `mma.m8n8k4` | cuBLAS; full layers from 64K keys deep its own `mma.m8n8k4` kernel (keys through shared memory, 8 queries a block; `IK2_PA70=0`: cuBLAS) | its own: the window's NVFP4 experts on `mma.m8n8k4` (`experts_block_*`'s Volta kernels - the one-token kernel's rows, steps and sums, a group's members the B columns, an expert read once), the attention a token at a time through the one-token kernel; drafts, `--drafting auto` measures (a V100: the drafter's own step costs more than a token there, so auto may keep plain decoding) |
 
 Each class is exact within itself (the same greedy answers start after start); the classes differ from each other in
 their sums' order, as different kernels do. `IK2_ARCH=70` / `75` takes an older class's kernels on a newer GPU (tests;
@@ -150,9 +150,9 @@ most (a profile written with `IK2_POP_OUT`). The attention is one fused kernel (
 and clips; FP16 MMA, and wgmma on Hopper).
 
 **Decode** is bound by the PCIe link (~47 expert misses a token on the H200). `IK2_CPU=1` computes a missing
-expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512).
+expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512 or AVX2).
 
-**Two GPUs** (`--gpus 2`, outside the preview of section 8: with `IK2_UNSUPPORTED=1`): `IK2_EP=1` deals each layer's experts to both by how often they are picked
+**Two GPUs** (`--gpus 2`, outside the hardware section 8 lists: with `IK2_UNSUPPORTED=1`): `IK2_EP=1` deals each layer's experts to both by how often they are picked
 (`IK2_EP_SPLIT`, GPU 1's share), each GPU with its own cache and link; attention and the KV cache stay on GPU 0.
 Without it the layers are split between the GPUs.
 
@@ -167,8 +167,13 @@ Without it the layers are split between the GPUs.
 - The model writes typed segments rather than tags - `<|content_thinking|>`, `<|content_text|>`, a call as
   `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`.
   `InklingRewriter` turns them, as they stream, into what `OutputParser` reads (DeepSeek's and MiniMax's path).
-- A required tool call (`tool_choice`) opens in its own form; a picture is refused in plain words when the config
-  has no image encoder (section 8: pictures).
+- A required tool call (`tool_choice`) opens in its own form: a named one as
+  `<|message_model|>NAME<|content_invoke_tool_json|>`. `required` (any tool) can open only `<|message_model|>`, since
+  the name comes first, and the model may go on from there in words; `maya-ik2` reads `GEN ... starts=<ids>;<ids>`
+  (and says so in its `INFO` line), each tool's name and the call's segment, and opens the answer with one of them:
+  a token among the ones the matching names go on with, the model's pick from its logits, no drafts until one is
+  whole. A later engine call of the same answer (a fair slice) goes on after it. A picture is refused in plain words
+  when the config has no image encoder (section 8: pictures).
 - `tools/strata_tokenizer.py` reads the tokenizer under both names unsloth's files give its pre-tokenizer (`gpt-4o`,
   `inkling`): 442 strings against the model's own `tokenizer.json`, all equal, with both files.
 
@@ -214,7 +219,7 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 ## 7. Next
 
 1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has - done for Inkling-2-Mini as
-   an experimental preview (`maya.py --setup --model inkling-2-mini`: docs/MODELS.md); Inkling-2-Small by hand still.
+   supported (`maya.py --setup --model inkling-2-mini`: docs/MODELS.md); Inkling-2-Small by hand still.
 2. Several requests at once; the vision tower inside the engine (pictures work through `maya-vision`: section 8).
 3. A Maya quant of the experts in the shape of DeepSeek XS (section 5), for 160 GB of host memory.
 
@@ -235,7 +240,15 @@ histories are a visit's. `ref/inkling2.py` and `maya-ik2` keep a list of visits;
 **The file.** unsloth's Mini GGUFs are in the layout llama.cpp master reads (other tensor and key names, the convs
 not folded, gate and up merged into `ffn_gate_up_exps`); the reference and the engine read both layouts.
 UD-Q4_K_XL (17.6 GB) holds the experts of layers 0-19 in NVFP4 - their original bits - and those of layers 20-23
-and the dense weights in Q8_0. (UD-Q8_K_XL keeps layers 20-23's experts in BF16: not read here.)
+and the dense weights in Q8_0. Maya's Maya-L (17.6 GB, the setup's file from v1.1.82) has the same layout and types,
+written from the original model's files. (UD-Q8_K_XL keeps layers 20-23's experts in BF16: not read here.)
+UD-IQ3_XXS (11.7 GB) holds gate and up in IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS, down in NVFP4 (IQ4_NL in layers 20-23),
+its embedding and three `attn_q` in Q4_K: read since the IQ2 / IQ3_S / IQ4_NL / Q4_K blocks joined the decoded ones
+(their 32-value sub-blocks against the inputs, as IQ3_XXS's and IQ4_XS's). On an RTX 5080 (16 GB, Windows, FP8 cache,
+32,768 context) every expert stays in VRAM (9.6 GiB) and a token goes at 63 tok/s: its dense weights are of mixed
+types, so the fused projections are not kept as blocks and the token takes the cache path (the resident one stays
+off, #1173). Its head in Q5_K gives the drafter's fold no rows to read, so `--drafting auto` leaves the drafter out
+with a NOTE and keeps the prompt lookup.
 Against llama.cpp (b12590 with the Inkling 2 PRs) the reference agrees on 47 of 47 top-1 tokens, KL 2.5e-3; the
 engine against the reference on 45-46 of 47, KL 6e-3..7e-3 - near ties of the router, as section 6.1 found; with
 the messages left out the KL is 0.56.
@@ -316,25 +329,36 @@ flips codes of a 3-bit mantissa.
 
 **Pictures** go through `tools/vision`'s `maya-vision` built against a llama.cpp that has the Inkling 2 tower
 (`PROJECTOR_TYPE_INKLING2V`; Maya's own build adds it to the pinned llama.cpp: `tools/vision/inkling2v_patch.py`,
-and needs no text model for it - the config's "vision" entry names none) and unsloth's `mmproj-BF16.gguf`. The
+and needs no text model for it - the config's "vision" entry names none) and the model's `mmproj-Inkling-2-Mini-BF16.gguf` (Maya's repo; unsloth's `mmproj-BF16.gguf`, the same bytes, works too). The
 setup sets them up; the encoder starts when a picture arrives (on the GPU while its free VRAM holds it, else on the
 CPU) and ends after the request's pictures, so it keeps no VRAM. The server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
 640 x 448 is 192 tokens and 22 ms.
 
 **The drafter** (`--draft mtp.safetensors`, the official DSpark checkpoint: 5 layers; its taps the stream at
-visits 5, 23 and 41 and the final hidden, `mtp_config.target_layer_ids`) drafts after the last chosen token, and the
+visits 5, 23 and 41 and the final hidden, `mtp_config.target_layer_ids`; or a GGUF of it - llama.cpp's `dflash`
+architecture, e.g. unsloth's `dspark-Inkling-2-Mini-Q8_0.gguf`, whose metadata is checked against this drafter and
+whose Q8_0 matrices are read on the tensor cores straight from their blocks) drafts after the last chosen token, and the
 model checks the window - the anchor and the drafts - in one go on the **block path** (`fast_block`): the resident
 token path for 2 .. 8 tokens, every position read from the device, the picks grouped by expert on the device (an
 expert's blocks read once for the tokens that picked it: 5 tokens need 2.7 times one token's experts, not 5), the
 convs' histories and inputs recorded and taken back in one launch for the rejected tokens - one CUDA graph a window
-size. Greedy keeps the agreeing drafts and the model's next token; sampling accepts a draft with the model's
-probability of it and otherwise samples the model's distribution without it, which is the model's distribution
-exactly.
+size. Greedy keeps the agreeing drafts and the model's next token. A sampled request draws each position's token
+from the model's distribution with noise that depends on the request, the position and the token only (the
+Gumbel-max draw: the token with the largest log probability plus its noise, `k::gumbel_noise`) - the model's
+distribution exactly, whatever was drafted - and a draft is kept where it is that token; the drafter draws its drafts
+with the same noise, so the two agree far more often than a draft's probability (new code at temperature 1: 58 ->
+68% of the drafts kept). `--check-sampling` tests the draw. `IK2_DRAFT_COUPLE=0`: the drafter's best tokens, each
+kept with the model's probability of it (also the model's distribution exactly).
 
 **Drafting on = drafting off.** The window gives every token the one-token path's values to the bit (the **exact
 window**, the default): its dense products are `mv_q8p`'s sums for each token with the weights read once
-(`k::mv_q8p_cols`), its attention the token's own kernels a token at a time, its experts the token kernels' sums (the
+(`k::mv_q8p_cols`: the tokens a template parameter, an input asked for a step ahead and the weights four, the
+one-token expression's own order of multiply-adds; a visit's q, k, v, r and gate rows one launch), its attention
+each token's own blocks of the one-token kernel in one launch - and on a layer without a sliding window the tokens'
+queries side by side on a key's rows, read once (`attn_decode_mma_win`: a column's steps, warps and sums are the
+one-token kernel's wherever the window's tokens have the same steps a warp, which the kernel decides on the device;
+the other windows, one in 16 x the warps positions, take the tokens' own blocks) - its experts the token kernels' sums (the
 tensor cores' NVFP4 blocks with the same warp split and order; the row dots - the Q8_0 layers, and every layer
 where the tensor-core kernels are off - a member at a time, an expert read once for its tokens). So greedy answers
 are the same with drafting and without it, and sampled ones follow the same distribution. `IK2_WINDOW_CHECK=n`
@@ -349,18 +373,62 @@ drafter and both answers fastest (a chat, a code and a tool-call request, `IK2_D
 `data/ik2-drafting.txt` (per GPU, driver, model files, context and cache; `maya --speed-calibration` measures again);
 **on** drafts with the drafter and the prompt lookup, the controller choosing each step; **off** loads neither. A
 request's `spec=1` asks for no drafting. The drafter takes room only where the start plan stays as it is without it
-(every expert in VRAM, the same context and cache, and not the free VRAM the pictures' encoder would start in on the
-GPU - `IK2_VISION_GIB`, the server's), else it is left out with a NOTE: on a 24 GB card that is above about 200K tokens of
-context with the FP8 cache (`tools/ik2_fit.py` `draft_gib`: 0.88 GiB + 4.75 KiB a token). The Monitor's Speculation
-shows the drafts kept (STAT `draft_acc` / `draft_off`, `draft_ms`, `verify_ms`).
+(every expert in VRAM, the same context and cache), else it is left out with a NOTE. Pictures take nothing from it:
+the plan is the same with images on or off, and the image encoder runs on the CPU whenever the VRAM free beside the
+model and the drafter does not hold it. It is loaded last before the expert cache and
+what is left is measured: where the context rows of its layer without a window do not fit in FP16 (4 KiB a
+position) they are kept in FP8 (2 KiB; `IK2_DRAFT_KV=f16|fp8` decides instead), so a 24 GB card keeps the drafter at
+262,144 tokens with the FP8 cache (1.0 GiB; `tools/ik2_fit.py` `draft_gib`: 0.86 GiB + 4 KiB a token for FP16
+rows). The Monitor's Speculation shows the drafts kept (STAT `draft_acc` / `draft_off`, `draft_ms`, `verify_ms`).
+
+Past what a card holds with every expert (524,288 and 1,048,576 tokens on a 24 GB card, any context on a smaller
+one) the experts have already left VRAM for the cache (the offload path), and the drafter's room comes from their
+tier: at most half of the tier's room, with the verify window's own staging (64 slots a slot size, 0.7 GiB) - the
+context, the cache and the pictures' room stay as without it. Its context rows are planned with the context: FP16,
+else FP8, else FP8 rows of the last positions only (half the context, a quarter .. 65,536: the drafts read less far
+back, the model checks every token as ever; the start line says it). The window there is the token path's mode A
+(the resident kernels over the tier's, a lent or a staged expert's bytes - `off_fetch_plan_win` copies a window's
+missing experts once for all its tokens), so drafting on = off to the token there too. It runs with the
+whole cache in VRAM: where part of the cache streams from RAM and under lane parity (`IK2_LANE` by hand) drafting
+stays off with a NOTE. On two GPUs (the split) GPU 1 runs its share of a window as it does a token's: the window's
+inputs and picks go over, are grouped there against GPU 1's table and run with the same window kernels, and its rows
+come back (`two_send_win` / `two_take_rows_g`) - every row the token path's wherever its expert sits, so drafting
+there gives the split's plain answers (the split decodes in mode A anyway). `--drafting auto` measures it once on the
+PC as everywhere. On one NVIDIA card, where plain
+decoding on the offload path is lane parity wherever that is the faster mode, the measurement times plain decoding in
+that mode against drafting in mode A and keeps the faster; the choice is remembered with the drafting calibration, so
+every start decodes in the same mode (the start line says which, and the figures), and `--drafting on` / `off` still
+decide by hand (mode A with drafting / plain decoding). Because the drafter's room is the tier's, the two are two
+layouts, and the first start times each on its own: two short runs of the engine before the start itself (the
+drafting layout's sources, then plain decoding on the full tier - their start lines in
+`data/ik2-drafting.txt.measure.log`), the faster one remembered, and the start then loads like every later one - so
+the first session has the chosen layout, and "no drafting" is timed at its real speed (`IK2_DRAFT_SPLIT=0`: one load
+measures them all on the drafting layout, as before; on AMD that is still the default, `IK2_DRAFT_SPLIT=1` there).
+
+Deep in a long context a window can cost more than the plain tokens it gives. The controller times an answer's
+drafting rounds against its plain tokens at the depth the answer is at, and where the rounds give fewer tokens a
+second the answer goes on in plain tokens, with a rare look again (`IK2_DRAFT_GATE=0`: without). Only the speed
+changes: the tokens are the same with drafting or without.
 
 Whether a window pays depends on the text: the drafts are taken 1.8 tokens a step in prose, 3 in new code, 4.3 in a
-document's edit. A controller decides each step (`SpecCtl`): a window of B's expected tokens, (1 - a^B) / (1 - a)
-with a the recent acceptance, over its measured time, against a plain token's; after 8 plain tokens it drafts once
-to look again. One RTX 3090, greedy, against plain decode: prose 131 / 127 tok/s, new code 162 / 126, an edit 213 /
-124; through the server new code 207 tok/s, at temperature 0.7 209. The drafter's context: its windowed layers a
-ring of 2048 rows, the layer without a window the whole context in FP16 (`IK2_DRAFT_CTX` caps it: a 64K document
-continues at 3.07 tokens a step with the whole context, 2.24 with the last 16K).
+document's edit. A controller decides each step (`SpecCtl`): a window of B's expected tokens - the recent share of
+the drafts kept at each draft position, each given the one before it (`IK2_DRAFT_POLICY=geo`: one acceptance a,
+(1 - a^B) / (1 - a)) - over that width's measured time, against a plain token's, up to 8 wide; after 4 plain tokens
+it drafts once to look again. One RTX 3090, greedy, against plain decode: prose 131 / 127 tok/s, new code 162 / 126,
+an edit 213 / 124; through the server new code 207 tok/s, at temperature 0.7 209. The drafter's context: its
+windowed layers a ring of 2048 rows, the layer without a window the whole context in FP16 or FP8 (`IK2_DRAFT_CTX`
+caps it: a 64K document continues at 3.07 tokens a step with the whole context, 2.24 with the last 16K).
+
+**A step's time** (one RTX 3090 held at 300 W, Inkling-2-Mini UD-Q4_K_XL, 262,144 context, FP8 cache, the Q8_0
+GGUF drafter, a window of 5): 25.5 ms (the drafts 2.5, the window 22.2, the rest 0.8) became 17.6 ms (1.7, 15.7,
+0.15), every token's logits still the one-token path's to the bit. The drafter is one recorded CUDA graph (its
+position and a sampled request's noise read on the device, `IK2_DRAFT_GRAPH=0`: launch by launch), its Markov
+head's fold through the output head kept as int8 rows (`IK2_DRAFT_FOLD=f16`), its attention on the tensor cores over
+FP8 or FP16 context rows (`IK2_DRAFT_ATTN=scalar`: the F32 kernels). Greedy, with drafting / without, tok/s, the
+same tokens: new code 201 / 124, a tool call 201 / 124, an edit 210 / 124, a 900-token tool call 237 / 124, prose
+135 / 124. After a 65K-token document the window's attention and the drafter's own were most of a step: new code
+there 114 -> 154 tok/s (plain 102) with the tokens' queries on a key's rows read once and the drafter's attention on
+the tensor cores (a draft there 6.1 -> 2.0 ms, a window of 5 23.2 -> 17.4 ms).
 
 To run it (one GPU):
 
@@ -369,12 +437,29 @@ To run it (one GPU):
     cat > ik2-mini.json <<EOF
     {"exe": "build/maya-ik2", "args": ["--model", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "--max-context", "262144"],
      "env": {"IK2_KV": "fp8"}, "tokenizer": "ik2/tokenizer", "model_name": "inkling-2-mini",
-     "vision": {"exe": "build-vision/bin/maya-vision", "mmproj": "mmproj-BF16.gguf", "gpu": true}}
+     "vision": {"exe": "build-vision/bin/maya-vision", "mmproj": "mmproj-Inkling-2-Mini-BF16.gguf", "gpu": true}}
     EOF
     python serve/server.py --engine maya --config ik2-mini.json
 
+Thinking budget: the config's `"thinking_budget"` (none by default: Inkling thinks as long as it needs unless you set one; Settings > Chat defaults > Thinking budget, 256 to 262144, or 0 for none, changes it without a restart) caps the reasoning segment like it does for the other models. Inkling has no `</think>`, so maya-ik2 does it in its own decode (GEN's `think_open= think_end= think_soft= think_hard= think_stop= think_after=`): past the budget the first token that ends a sentence or line (at most 512 tokens later, whatever the token) is followed by `<|end_message|><|message_model|>` and the model's pick between its text segment and a call to one of the request's tools (no tools: the text segment), so the answer starts in the same decode with the state kept and the next turn continues from the cache. Drafting windows stop short of the budget and single steps close it; the forced tokens are never drafted. A request whose `max_tokens` is 1024 or less lowers the budget (a quarter or more of the limit is kept for the answer); a larger limit leaves it alone.
+
 Thinking off (`reasoning_effort` `none`, `enable_thinking` false) has the prompt open the answer's text segment:
 the model has no switch for its thinking, only the effort level, and at the lowest it still thinks a little.
+
+**Several conversations: the session cache.** One conversation stays on the GPU. Without the session cache, a request
+that does not continue it (and shares none of its snapshots) drops it and reads its own prompt from the start, so two
+conversations taking turns each read their whole prompt every turn. With `IK2_SESSION_CACHE_GB=N`, the conversation
+being dropped is first put aside in up to N GiB of host RAM: its latest snapshot's short-convolution states and
+sliding windows, the full layers' K / V rows before its position, and the drafter's context. A later request whose
+tokens start with an entry's tokens (and the same picture signatures) is taken up from there and reads only what is
+new. Entries are evicted least recently used first; conversations shorter than `IK2_SESSION_CACHE_MIN` tokens (1024)
+are not kept. The cache is off with `--parallel`, where each conversation keeps its own slot, and where the K / V
+cache is streamed from RAM. Measured on an RTX 3090 under Windows (FP8 K / V, the drafter): three conversations of
+30K, 12K and 20K tokens taking turns read 12.5, 5.2 and 8.1 s on their first turn and 0.4-0.8 s on each turn after it.
+Putting a conversation aside or taking it up takes 0.03-0.5 s, and a 20K-token conversation holds 0.4-0.5 GiB of RAM.
+A conversation taken up gives the same tokens as one that never left: 200 greedy tokens compared with the drafter on
+the 24 GB card, and without it on `IK2_VRAM_GB=8`'s offload path, where the K / V rows lent to experts are given back
+first.
 
 **Smaller cards: the offload path.** Where the experts do not all fit (an 8, 12 or 16 GB card, or a 24 GB one past
 its context), tokens still take the resident path's launches, one CUDA graph a token, with a tier of the experts in
@@ -389,17 +474,35 @@ hold are pinned (Linux and Windows - Windows maps each pinned run at a device ad
 finds an expert through a table of them): the tier is planned on the card's free VRAM first, copied in from the mapped files, then
 the rest read and pinned - an 8 GB card's tier is 2.6 GiB of RAM the PC does not need (12.1 GiB pinned; 12 GB card
 ~8 GiB, 16 GB ~4 GiB). `IK2_PIN_ALL=1` pins every expert. The PC needs the model in RAM and VRAM together (about
-24 GB, e.g. 16 GB of RAM with an 8 GB card; no SSD tier): the setup refuses less in one line. Drafting stays off on
+13 GB of RAM with an 8 GB card at its default 32K context, more at longer ones; no SSD tier): the setup refuses less in one line. Drafting stays off on
 the offload path (its window runs only where every expert is in VRAM; a NOTE says so).
 
-**The preview.** Inkling-2-Mini comes in as an experimental preview: Linux or Windows, one NVIDIA GPU of 8 GB or more, sm_70
+**Which experts the tier holds (v1.1.83).** Layers 6 .. 17 run three times a token on the same weights, so one VRAM
+copy of their experts serves 36 of the 48 layer visits. Filling the tier by picks a byte (v1.1.82) left a few experts
+of almost every layer in RAM, and each visit with one miss waits for the CPU lane or a copy before it can sum: the
+cost is a visit that waits, not the bytes. Where the decode is lane parity the tier is now filled with whole layers,
+the most layer visits a byte first - the looped layers, then the other NVFP4 layers, then the Q8_0 ones (20 .. 23) -
+inside a layer by picks (`src/ik2/ik2_tier.hpp`, `tests/ik2_tier_test.cpp`); the KV lending and GPU 1's share take
+the next experts in the same order. Mode A (two GPUs, AMD, drafting on the offload path, a PC whose CPU lane is not
+the faster) keeps v1.1.82's order until it is measured per PC. The decode mode is chosen as before, from the share
+of the profile's picks v1.1.82's tier holds, and the prompts' prefetch keeps the profile's counts. Only where the
+experts sit changes, so the answers are those of the same decode mode. `IK2_TIER_ORDER=layers` / `picks` forces one
+(tests). Measured on a V100 (PCIe 3, 40-core Xeon CPU lane) set to act as an 8 / 12 / 16 GB card, `--bench`
+against v1.1.82 at 32K (FP8 cache, lane parity chosen by both, the same greedy tokens): decode 24.1 -> 37.0 /
+28.8 -> 51.2 / 41.0 -> 60.9 tok/s, and the speed no longer swings with the question (12 GB: 50.8 - 52.0 against
+22.9 - 40.2). Prompts read 6-10% slower (2K: 975 -> 874 / 1208 -> 1131 / 1393 -> 1293 tok/s), most likely because a
+prompt pass uses nearly every expert, and with whole layers the ones not in VRAM sit together in a few layers whose
+copies have little of that layer's work to hide behind (not yet measured apart). The lane carries more of a token's misses this way, so a CPU busy with
+other work costs this order more than the old one.
+
+**What it runs on.** Inkling-2-Mini is a supported model: Linux or Windows, one NVIDIA GPU of 8 GB or more, sm_70
 (Volta: V100) or newer; tested on RTX 3090s (sm_86) and V100s (sm_70); Turing (sm_75) kernel-tested only, Blackwell
 (sm_100 / sm_120) compile-checked only; Windows run on an RTX 3050 8 GB (@cobra91's MSVC port, its VRAM as CUDA gets it
 measured by the setup). Elsewhere `maya-ik2` stops at the start with one line saying why (under
 `--serve` also as a `NOTE` the server prints): no NVIDIA GPU, a GPU older than sm_70 (Pascal and before: none of the
 tensor-core instructions its kernels use), a build with no kernels for the GPU's arch, less than 7 GiB of VRAM,
-`--gpus 3` or more, AMD on Windows. `IK2_UNSUPPORTED=1` runs it anyway where it can run at all: the older two-GPU
-modes (`IK2_EP=1` or `IK2_TP=1`, section 6) - untested here.
+`--gpus 3` or more. `IK2_UNSUPPORTED=1` runs it anyway where it can run at all: the older two-GPU modes (`IK2_EP=1`
+or `IK2_TP=1`, section 6) - untested here.
 
 **Two NVIDIA GPUs** (`--gpus 2`, Linux; the setup offers it where two cards can be used, the larger first): where the
 first card holds every expert it runs alone (the resident path - faster there than the split: 2x V100 32 GB, one card
@@ -411,14 +514,57 @@ those picks' places before the sum - so every row and the sum's order are one ca
 on which card holds an expert (two cards of one kind: the one-card offload path's answers, checked on the CLI and the
 server's answers, tool calls, pictures and loop guard). Copies between the cards: peer to peer only where the driver
 offers it, the IOMMU translates neither card and a test copy at load arrives intact, else through pinned host memory
-(`IK2_HOST_STAGE=1` forces that; the same answers). Drafting is off on two cards (a NOTE; not checked against plain
-decoding there yet). Measured on 2x V100 (FP16 cache, 32K context, a 2K prompt): two 12 GB cards (emulated) 78.7
+(`IK2_HOST_STAGE=1` forces that; the same answers). `IK2_PEER_DIRECT_SIGNAL=1` takes the copies out of a visit altogether: a ring of four slots in host memory both cards map -
+GPU 0 writes x and the router's logits into one, GPU 1 (woken by an event) copies them in and writes its rows back with
+the visit's number, and GPU 0 takes the rows only where it has a pick of GPU 1's, which most visits do not. With the
+copies the first card is busy 55 percent of a token (it waits for the round trip of each of the 48 visits); with the ring
+77: 67.4 -> 84.4 tok/s (Q4_K_XL, a 302-token prompt, the same tokens; a verify window of drafting keeps the copies). Drafting runs on two cards too (GPU 1's share of a verify window is computed there and its
+rows sent back - the split's plain answers; `--drafting auto` measures it). Measured on 2x V100 (FP16 cache, 32K context, a 2K prompt): two 12 GB cards (emulated) 78.7
 tok/s answers / 1186 tok/s prompts, two 8 GB cards 46.3 / 935 (one 8 GB card: 15.0 / 927). The prompts stream the
 second card's experts from RAM, so they run at the offload path's speed. On Windows the setup offers one card (two
-are untested there). CMake skips `maya-ik2` without a CUDA arch of 70 or more in the list (`-DSTRATA_IK2_WINDOWS=OFF`:
+are untested there). CMake skips `maya-ik2` without a CUDA arch of 70 or more in the list (`-DMAYA_IK2_WINDOWS=OFF`:
 not on Windows).
 
-**AMD (HIP, Linux).** A HIP build has `maya-ik2` for every arch of its list (not for AMD on Windows yet). The kernels
+**Long prompts on Turing and two cards (opt-in settings; the defaults and their answers are unchanged).** On an RTX 20 card the fused
+prompt attention was off (it wants `cp.async` and more shared memory than a Turing SM has) and the prompt's attention ran through cuBLAS with the
+whole logits matrix in memory, so a 100K prompt was attention-bound (79% of the time). `IK2_FLASH_TURING=1` runs the Ampere flash kernel on sm_75
+with a Turing layout (32-key tiles, K then V in one 19 KB tile, three blocks an SM; `IK2_FLASH_TV=0`: 64-key tiles, one block an SM); FP16 cache
+only (an FP8 cache keeps the old path). Same FP32 accumulation, a different order: most answers are the same tokens, some differ in their wording
+after the first lines. `IK2_PF_GPU1=1` (two-card split): the prompt's experts that GPU 0's tier lacks run on GPU 1, which holds them, instead of
+streaming from RAM (`IK2_PF_PEER=1`: the rows between the cards by peer copies when the pair has NVLink - checked at load both ways - else through
+pinned host memory; `IK2_PF_HOST=1` forces that). `--chunk 8192` reads prompts faster than the default 2048 on these cards (the experts' weights are
+decoded once a chunk). `IK2_DRAFT_GPU=1` runs the drafter on GPU 1 (frees GPU 0's expert tier of the drafter's VRAM). **A peer copy between two
+RTX 2080 Ti on NVLink that is issued on the DESTINATION card's stream arrives partly wrong for sizes from about 256 KB to 3 MB (measured; one on the
+SOURCE card's stream is right at every size, 47 GB/s), so the load-time test above, which issues them on the destination's stream, refuses peer copies there
+and the engine stays on host staging; the settings above issue theirs on the source's stream.** `IK2_PROF=1` prints a request's time by phase.
+Measured on RTX 2080 Ti 22 GB cards (modded, turing-unlock active, 250 W, PCIe 3.0 x16 each; two NVLink links on the pair), Xeon E5-2699 v4,
+52 GB RAM, driver 615.71, CUDA 13.4: unsloth's UD-Q4_K_XL (17.6 GB: the experts of layers 0-19 NVFP4, layers 20-23 and the dense weights Q8_0;
+other quants not measured), 262,144 context, drafting off, greedy, one request, prompts of 3,887 / 33,707 / 115,237 tokens; the "no bridge"
+row is the same cards with the peer copies switched off (`IK2_PF_HOST=1 IK2_HOST_STAGE=1`):
+
+| Cards | Cache | Settings | Prompts 4K / 32K / 100K (tok/s) | Answers short / 32K / 100K (tok/s) |
+| --- | --- | --- | ---: | ---: |
+| 1 | FP16 | none (defaults) | 1407 / 986 / 342 | 62 / 54 / 38 |
+| 1 | FP16 | `IK2_FLASH_TURING=1 --chunk 8192` | 1900 / 2286 / 1994 | 62 / 53 / 39 |
+| 2, `--gpus 2` | FP16 | none (defaults) | 1399 / 980 / 342 | 82 / 69 / 52 |
+| 2, no bridge | FP16 | + `IK2_PF_GPU1=1` | 2206 / 2372 / 2012 | 82 / 70 / 52 |
+| 2, NVLink | FP16 | + `IK2_PF_PEER=1` | 2403 / 2744 / 2289 | 82 / 69 / 52 |
+| 1 | FP8 | none (the setup's default `IK2_KV=fp8`) | 1643 / 1052 / 313 | 90 / 80 / 64 |
+| 2, `--gpus 2` | FP8 | none | 1647 / 1051 / 313 | 82 / 73 / 59 |
+| 2, NVLink | FP8 | `IK2_PF_GPU1=1 IK2_PF_PEER=1 --chunk 8192` | 2018 / 1226 / 343 | 83 / 75 / 61 |
+
+An FP8 cache keeps the old prompt attention (the flash kernel is FP16's), so its 32K and 100K prompts gain little; it keeps one card's
+experts resident (decode 90 against 62). A second card helps decode only where the cache and the experts do not fit one (82 against 62, FP16).
+The same pair of cards without a bridge on another PC (Xeon E5-2680 v4, 125 GB RAM) read 4K / 32K / 100K at 2190 / 2284 / 1901 with the
+no-bridge row's settings and the first kernel layout (`IK2_FLASH_TV=0`). `--drafting auto` on top: code 123 tok/s against 82 (+50%), prose about equal, 32K +8%.
+
+To reproduce the table and to check that the settings do not change what the model says: `python tools/ik2_check.py run one one-tuned two
+two-nobridge two-nvlink` (stdlib only; it writes your config's rows over a copy of it, one engine start a row, and prints each row's speed,
+7 greedy answers' hashes and 3 long-prompt retrievals; `compare A.json B.json` says which answers are the same tokens and where the others
+part, `table` prints the rows as the markdown above, `list` the rows' settings). `tests/ik2_p2p_stream.cu` (one `nvcc` line in its header)
+shows which way a pair of cards' peer copies behave; `tests/ik2_kernels_test.cu` covers the flash kernel's layouts against a double reference.
+
+**AMD (HIP, Linux and Windows).** A HIP build has `maya-ik2` for every arch of its list. The kernels
 written for `mma.sync` / `ldmatrix` / `cp.async` run through AMD versions that keep their fragment layouts; the prompt's
 hot paths have kernels of their own on RDNA 3 / 3.5 / 4's matrix cores (`src/ik2/ik2_rdna.inc`): a layer's routed
 experts in three launches straight from their blocks (`IK2_RDNA_MOE=0`: off) and the fused attention in 24 KB of shared
@@ -426,23 +572,90 @@ memory (`IK2_RDNA_FLASH=0`: off); the other FP16 GEMMs take hipBLASLt's kernel m
 `lt-picks.txt` beside the GGUF (`IK2_LT_STORE` names another file). Tokens take the scalar expert kernels
 (`IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
 The engine refuses an AMD GPU older than RDNA 3 at its start; on an APU (Strix / Gorgon Halo) it counts the RAM the
-system has available, less max(8 GiB, 10%), as the GPU's room. AMD keeps every expert in the GPU's memory (24 GB, no
-offload path there yet). Run on a Radeon 8065S (Ubuntu, ROCm 7.1).
+system has available, less max(8 GiB, 10%), as the GPU's room, and keeps every expert there. A discrete AMD card from
+12 GB takes the offload path below 24 GB as on NVIDIA (a tier in VRAM from the profile, the rest pinned in RAM through
+`hipHostRegister`, the whole cache in VRAM, the prompt's experts on the matrix cores a batch of the staging ring at a
+time): mode A only by default - the resident path's expert kernels, so the same greedy answers as with every expert in
+VRAM; lane parity (`IK2_LANE=1`) sums in other bits there and is a test option. Run on a Radeon 8065S (Ubuntu, ROCm
+7.1), also set as a 12 and a 16 GB card (`IK2_VRAM_GB`: on an APU the free figures are capped, no ballast).
+Under Windows a user ran it on a Radeon AI PRO R9700 (`gfx1201`, 32 GB, Windows 10, AMD's ROCm 7.14.1 SDK wheels):
+`ik2_kernels_test` passes, and greedy decode after a 4,025-token prompt ran at 86 tok/s, after 65,450 tokens at 70 (FP8
+cache, the CLI). On Windows the engine is built with ROCm's clang as the other HIP engines there;
+`tools\hip\build_ik2_windows.bat` builds it alone (and copies the SDK's HIP runtime next to it - Windows would otherwise
+load the driver's from System32 first). The setup does not offer Inkling 2 on AMD under Windows yet (tools/ik2_fit.py):
+a config of one's own runs it, with `"lib_dirs"` naming the SDK's `bin`.
 
 **Defaults.** Thinking Machines' `generation_config.json`: temperature 1.0 (no top_p, no top_k: 1.0 and off).
 Thinking is the template's `reasoning_effort`, a name or a number in [0.0, 0.99]: `none` 0.0, `minimal` 0.1, `low`
 0.2, `medium` 0.7, `high` 0.9 (the template's default), `xhigh` and `max` 0.99.
 
-**Files** (Apache 2.0, the model and unsloth's GGUF alike):
+**Refusal ablation** (`--ablate FILE --ablate-default off`, a request's `"ablate": true`; docs/SETTINGS.md "Refusal
+ablation per request"). The setup downloads `Inkling-2-Mini-refusal-direction.gguf` (a few KB, a control vector of the
+model's hidden size, `refusal-directions/` of Maya's repo) and loads it off by default; the Models page's **Refusal
+ablation** switch and each request's `ablate` field turn it on, as on every other model. The engine projects the unit
+direction r out of every residual write of every layer visit, y <- y - s r (r . y): the short conv's output after the
+attention and the one after the MoE, before either joins the stream (a block's first write starts the stream again).
+The looped core's three passes each project their own writes (48 visits, 96 writes a token). The same `project_res`
+launch does it on every path (the token path and its graph, the verify windows, the prompt chunks, `--parallel`'s
+rows, two GPUs, the offload path); a conversation that does not ask runs the launches it always did, so the answers
+and the speed with the option off are the release's. The drafter only proposes and the main layers check every draft,
+so drafting stays exact with the direction on. A conversation's kept state was read with one setting: a request with
+the other one starts it over. `IK2_EP` / `IK2_TP` (the experts split over two cards, the residual summed on the other
+one) do not project: the engine says so and loads no direction there. Fitting a direction: `MAYA_ABLATE_CAPTURE=<file>`
+makes the engine read out each visit's two writes (the last prompt token's row, as on the other engines) instead of
+projecting, and `tools/ablate_fit.py` takes it from there; the visit index plays the layer's part.
+
+The direction in Maya's repo was fitted on UD-Q4_K_XL at visit 38 (the third pass of layer 14; hidden size 2,304,
+strength 1): `tools/ablate_fit.py eval` on 50 held-out harmful prompts (thinking off, 96 tokens, greedy): 49 refused with
+ablation off, 5 with it on (0.98 -> 0.10); of 50 harmless prompts none refused in either mode; the 16 everyday prompts
+(384 tokens) had no loop and no empty answer either way, and the loop test (5 answers, 1,024 tokens) found 0 loops.
+Cost, Radeon 8065S (gfx1151), plain decoding, the engine's own CLI, 192 tokens, three alternated pairs: 39.6 tokens/s
+with the direction loaded and a request not asking, 38.4 with it projecting (about 3%: 96 small launches a token);
+`--bench` with the direction loaded and off: the same as without one (decode +0.0%, prompts +0.2% / +0.0%, exact).
+
+**Files** (Apache 2.0, the model, Maya's GGUF and unsloth's alike):
 
 | File | Repository | sha256 |
 |---|---|---|
-| `Inkling-2-Mini-UD-Q4_K_XL.gguf` (17.6 GB) | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15` |
-| `mmproj-BF16.gguf` (0.6 GB, pictures) | same | `2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7` |
-| `mtp.safetensors` (0.6 GB, the drafter: the setup fetches it, not with `--drafting off`) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | `7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2` |
+| `Inkling-2-Mini-Maya-L-NVFP4.gguf` (17.6 GB, the model: what the setup fetches) | [peasantsmith/Inkling-2-Mini-Maya-GGUF](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/`) | `1945d7b212601f429ef9dc4f6b8208062f3b9f22a1ebbdc1665373f412ebf54a` |
+| `Inkling-2-Mini-UD-Q4_K_XL.gguf` (17.6 GB, the setup's file before v1.1.82: an install of it is kept) | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15` |
+| `mmproj-Inkling-2-Mini-BF16.gguf` (0.6 GB, pictures; unsloth's `mmproj-BF16.gguf` byte for byte, an existing copy is kept) | [peasantsmith/Inkling-2-Mini-Maya-GGUF](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`vision/`) | `2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7` |
+| `dspark-Inkling-2-Mini-Q8_0.gguf` (0.4 GB, the drafter as a GGUF, Q8_0: the setup fetches it, on NVIDIA and on AMD, not with `--drafting off`; unsloth's file byte for byte) | [peasantsmith/Inkling-2-Mini-Maya-GGUF](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`drafter/`) | `2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773` |
+| `mtp.safetensors` (0.6 GB, the same drafter as published, BF16: what earlier setups fetched, still read where it is; thinkingmachines' file byte for byte) | [peasantsmith/Inkling-2-Mini-Maya-GGUF](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`drafter/`) | `7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2` |
 
-Outside the preview, the older two-GPU mode with a loop runs as expert parallel (`IK2_EP=1`, its caches filled at the
+Outside the hardware section 8 lists, the older two-GPU mode with a loop runs as expert parallel (`IK2_EP=1`, its caches filled at the
 start: checked on Windows, an RTX 5080 with an RTX 4060 Ti; refused where the copies between the cards would have to go
 through host memory); the drafter is one GPU's.  Not done: the loop in the layer-major prompt passes (`IK2_SUP`: off
 for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
 as a graph (2-3 ms a step now).
+
+## 9. A checkpoint of the same family as an inkling2 GGUF (a converter, not a model we ship)
+
+`tools/ik2/checkpoint_gguf.py` converts a checkpoint in the original vendor format (the
+`Inkling2LoopForConditionalGeneration` safetensors, modelopt NVFP4 / MXFP8 experts) - Inkling-2-Mini itself, or a
+modified checkpoint of the same family - into the looped `inkling2` GGUF `maya-ik2` reads: the layout unsloth's
+`Inkling-2-Mini-GGUF` UD-Q4_K_XL ships. Maya's setup and model list do not offer such conversions; answers from a
+modified checkpoint are its makers', not the model's.
+
+    python tools/ik2/checkpoint_gguf.py --src <checkpoint folder> --out <out.gguf> \
+        --vocab-from <unsloth Inkling-2-Mini-UD-Q4_K_XL.gguf> [--name NAME]
+
+The checkpoint's per-physical-layer tensors map straight onto the GGUF's (24 layers, the loop's
+48 visits scheduled by `inkling2.num_loops` / `loop.core_start` / `loop.core_end`): the attention and
+router matrices requantized Q8_0, the sink projection and the full layers' dynamic tap projections
+BF16, the norms, clips, residual queries, short convs, loop gates and router F32, the experts of
+layers 0-19 NVFP4 (the original bits; the checkpoint's interleaved gate/up rows de-interleaved into
+master's gate-rows-first under one per-expert `.scale` = amax / outer-scale-denominator), the experts
+of layers 20-23 MXFP8 (exact in BF16) requantized Q8_0, unsloth's choice. The vision tower and the
+drafter are not written - unsloth's `mmproj` covers pictures, the engine takes `mtp.safetensors` by
+`--draft`. `--name` sets the GGUF's `general.name` (default: the checkpoint folder's name).
+
+`tools/ik2/checkpoint_gguf_validate.py` checks a conversion against the checkpoint and unsloth's file:
+the tensor plan (names, dims, types - 734/734 for Inkling-2-Mini), the NVFP4 experts bit-exact against
+unsloth's (which keeps the checkpoint's original bits), every F32 tensor bit-exact against the
+checkpoint, every requantized tensor within the Q8_0 bound (amax / 254 per block; a few values on
+rounding boundaries - torch rounds half to even, ggml's `roundf` half away - are harmless).
+
+Needs a python with torch, numpy and safetensors (the ref's venv) and the project's gguf-py on
+`PYTHONPATH` (`build/_deps/strata_llamacpp-src/gguf-py`); the tokenizer export is `tools/strata_tokenizer.py`
+with `tools/ik2/chat_template.jinja` (see section 8's run instructions).

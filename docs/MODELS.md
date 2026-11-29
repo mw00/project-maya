@@ -9,7 +9,7 @@ special about it. Back to the [README](../README.md).
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
 - [Hy4-Flash](#hy4-flash)
-- [Inkling-2-Mini (experimental preview)](#inkling-2-mini-experimental-preview)
+- [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small (by hand, for now)](#inkling-2-small-by-hand-for-now)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
@@ -251,7 +251,7 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 Not available for Hy4-Flash yet (the dashboard offers no switch for them):
 
 - **Several requests at once:** no `--parallel`; one request at a time for now.
-- **AMD and Mac:** NVIDIA only.
+- **Mac:** no Mac engine yet (it runs on NVIDIA, and on AMD under Linux: see above).
 
 ### Tencent's own Q4_K_M (AngelSlim), with drafting
 
@@ -296,30 +296,38 @@ Other GGUF sets of the model are not offered by the setup; `tools/hy4/pack_gguf.
 
 Its engine settings: [SETTINGS.md](SETTINGS.md#hy4-flash).
 
-## Inkling-2-Mini (experimental preview)
+## Inkling-2-Mini
 
 **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (thinkingmachines; 26 B, a looped model:
-layers 6-17 run three times, 8 of 128 experts a token; Apache 2.0) runs on its own engine, `maya-ik2`, from unsloth's
-GGUF as it is. An **experimental preview**: `maya.py --setup --model inkling-2-mini`, or the Models page's list.
+layers 6-17 run three times, 8 of 128 experts a token; Apache 2.0) runs on its own engine, `maya-ik2`, from Maya's own
+GGUF, Maya-L: `maya.py --setup --model inkling-2-mini`, or the Models page's list. An install of unsloth's UD-Q4_K_XL
+(the setup's file before v1.1.82) keeps it - a setup again checks it and downloads nothing; `--model
+inkling-2-mini-maya-l` switches it to Maya-L, `--model inkling-2-mini-ud-q4_k_xl` sets up unsloth's file by name.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (NVFP4 experts in layers 0-19, Q8_0 elsewhere) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD or a Halo / APU with 24 GB (every expert in memory); Windows is not supported yet |
+| [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf`; NVFP4 experts in layers 0-19, their original bits, Q8_0 elsewhere; made from the original model) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); NVIDIA on Linux and Windows, AMD on Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU with 24 GB (every expert in memory) |
+| [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (the same layout; the setup's file before v1.1.82) | 17.6 GB | the same |
 
-- **Where it runs:** the whole model sits on one GPU. The setup says so in one line and stops on a Mac, Windows, two
-  GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3 and GPUs under 24 GB.
+- **Where it runs:** the whole model sits on one GPU, or two on Linux. The setup says so in one line and stops on a Mac, an AMD GPU on Windows,
+  two GPUs on Windows, three GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3, NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB.
 - **AMD (`--backend hip`):** run by Maya's team on a Radeon 8065S (Gorgon Halo, Linux); Radeon RX 7000 / 9000 cards
   build the same engine but have not been run here yet - tell us how it goes.
 - **Context:** up to 256K (the setup offers 32K to 256K and recommends the largest that keeps every expert in VRAM on
   the card); the cache in FP8 by default (F16 on the Models page).
-- **Drafting:** not offered by the setup in this preview (the engine's `--draft` with the model's drafter is
-  by hand: docs/INKLING2.md).
+- **Drafting:** on by default where it runs (NVIDIA RTX 30 and newer with every expert in VRAM, and AMD) - the setup
+  fetches the model's own drafter from Maya's repo (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB;
+  `--drafting off` skips it). The model checks every
+  drafted token, so the answers are the same with drafting or without.
 - **Thinking and tools:** thinkingmachines' own template; its effort levels Off, Low, Medium, High (its default) and
   Max. Tool calls through Maya's OpenAI-compatible server.
-- **Pictures:** on by default - the setup fetches the model's vision tower (unsloth's `mmproj-BF16.gguf`, 0.6 GB, from the
-  same repo; `--no-vision` skips it) and builds Maya's image encoder; the encoder starts only when a picture arrives
+- **Pictures:** on by default - the setup fetches the model's vision tower (`mmproj-Inkling-2-Mini-BF16.gguf`, 0.6 GB, from Maya's repo - unsloth's file byte for byte, a copy you already have is kept; `--no-vision` skips it) and builds Maya's image encoder; the encoder starts only when a picture arrives
   (on the GPU where its free VRAM holds it, else on the CPU), so the context's fit is the same. Images on the Models
   page turns them off and on.
+- **Refusal ablation:** as on the other models - the setup fetches the model's direction file from Maya's repo
+  (`Inkling-2-Mini-refusal-direction.gguf`, a few KB, `refusal-directions/`; `--ablation off` skips it), loaded and off
+  by default; the Models page's **Refusal ablation** switch and a request's `"ablate": true` turn it on
+  ([docs/SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). Drafting stays exact with it on.
 - One request at a time for now.
 
 ## Inkling-2-Small (by hand, for now)
