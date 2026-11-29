@@ -422,6 +422,9 @@ uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
 size_t g_stage_bytes = 0;
 
 bool g_dense_q8 = false;
+bool g_planar_q8 = false;   // IK2_PLANAR_Q8=1: the dense weights of the other block types planar Q8_0 too (load_mat)
+static int g_planar_q8_mats = 0;   // (the matrices IK2_PLANAR_Q8 converted at load, and the bytes the planar form added)
+static long long g_planar_q8_more = 0;
 // The KV cache in FP16 (IK2_KV=fp8: E4M3, half the bytes).  Against ref/inkling2.py over 48 tokens FP16 kept every
 // top-1 token (KL mean 8.5e-4) and FP8 changed 5 (KL 8.3e-3): Inkling's router is full of near-ties, so FP8's 1.5% in
 // layer 0's attention output already moves 7 of 48 tokens' experts.  The full layers' cache is 32 KB a token in FP16.
@@ -491,15 +494,118 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
     return true;
 }
 
+// IK2_PLANAR_Q8=1: a dense matrix the GGUF keeps in Q4_K, Q5_K, Q6_K, Q4_0, IQ4 or BF16, read once here and kept as
+// planar Q8_0 (an int8 and a scale a 32 values, the form mv_q8p reads) - a token's product over the planar form is the
+// shorter one.  The 32 values are re-quantized the plain way: their scale is the largest absolute value over 127 and
+// each value is rounded to its nearest integer, under 0.4 % of it; the answers change slightly, so the setting is opt-in.
+// With it a layer's attention projections of different block types load as one planar matrix (try_load_fused_raw): the
+// resident path then runs on a file whose projections were not fusable as their blocks.
+static const size_t nth = 8;   // the threads a matrix is read by
+// a value's bytes on the host: BF16 is read here (the kernels' decoders have it only where the file needs it)
+static size_t planar_q8_bv(int type) { return type == 30 ? 1 : (size_t) k::block_values(type); }
+static size_t planar_q8_bb(int type) { return type == 30 ? 2 : k::block_bytes(type); }
+static void planar_q8_decode(int type, const uint8_t* src, size_t n, float* out) {
+    if (type != 30) {
+        k::decode_host(type, src, n, out);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t bits = ((uint32_t) src[2 * i] | ((uint32_t) src[2 * i + 1] << 8)) << 16;
+        std::memcpy(&out[i], &bits, 4);
+    }
+}
+// the values of parts of one block type as Q8_0 blocks (34 bytes a 32 values); false where it does not apply
+static bool planar_q8_blocks(int type, const std::vector<std::pair<const uint8_t*, size_t>>& parts, std::vector<uint8_t>& q8,
+                            long long& more) {
+    if (type == k::kQ8_0) return false;
+    size_t n = 0;
+    for (const auto& pt : parts) n += pt.second;
+    if (n % 32) return false;
+    std::vector<float> v(n);
+    const size_t bv = planar_q8_bv(type);
+    std::vector<std::thread> th;
+    size_t off = 0;
+    for (const auto& pt : parts) {   // (a part's blocks start on a block: its values are a multiple of the block's)
+        if (pt.second % bv) return false;
+        const size_t per = (pt.second / nth) / bv * bv;
+        for (size_t i = 0; i < nth; ++i) {
+            const size_t a = i * per, e = (i + 1 == nth) ? pt.second : (i + 1) * per;
+            const uint8_t* src = pt.first + a / bv * planar_q8_bb(type);
+            th.emplace_back([src, a, e, &v, off, type] { planar_q8_decode(type, src, e - a, v.data() + off + a); });
+        }
+        off += pt.second;
+    }
+    for (auto& t : th) t.join();
+    q8.resize(n / 32 * 34);
+    for (size_t b = 0; b < n / 32; ++b) {
+        const float* x = v.data() + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(x[j]));
+        if (!(amax > 0.0f)) continue;
+        const float id = 127.0f / amax;
+        const __half h = __float2half_rn(amax / 127.0f);
+        std::memcpy(&q8[b * 34], &h, 2);
+        for (int j = 0; j < 32; ++j) {
+            const int q = (int) std::lround(x[j] * id);
+            q8[b * 34 + 2 + j] = (uint8_t) (int8_t) (q < -127 ? -127 : q > 127 ? 127 : q);
+        }
+    }
+    more = (long long) (n + n / 32 * 2) - (long long) (n / bv * planar_q8_bb(type));
+    return true;
+}
+static bool planar_q8_from_parts(Mat& m, const std::vector<std::pair<const uint8_t*, size_t>>& parts, int type) {
+    std::vector<uint8_t> q8;
+    long long more = 0;
+    if (!planar_q8_blocks(type, parts, q8, more)) return false;
+    size_t n = 0;
+    for (const auto& pt : parts) n += pt.second;
+    const int was = m.type;
+    m.type = k::kQ8_0;
+    if (!upload_planar(m, {q8.data()}, {n})) {
+        m.type = was;
+        return false;
+    }
+    ++g_planar_q8_mats;
+    g_planar_q8_more += more;
+    return true;
+}
+static bool planar_q8_from_blocks(Mat& m, const uint8_t* blocks, int type, size_t n) {
+    return planar_q8_from_parts(m, {{blocks, n}}, type);
+}
+// A layer's attention projections of different block types as one planar Q8_0 matrix: a Q8_0 part keeps its own
+// blocks, each other is re-quantized as above - every row the one a matrix each would have kept.
+static bool planar_q8_from_mixed(Mat& m, const std::vector<const uint8_t*>& ps, const std::vector<size_t>& vs,
+                                 const std::vector<int>& types) {
+    std::vector<std::vector<uint8_t>> bufs(types.size());
+    std::vector<const uint8_t*> qs = ps;
+    long long more = 0;
+    for (size_t i = 0; i < types.size(); ++i) {
+        if (types[i] == k::kQ8_0) continue;
+        if (!planar_q8_blocks(types[i], {{ps[i], vs[i]}}, bufs[i], more)) return false;
+        g_planar_q8_more += more;
+        qs[i] = bufs[i].data();
+    }
+    const int was = m.type;
+    m.type = k::kQ8_0;
+    if (!upload_planar(m, qs, vs)) {
+        m.type = was;
+        return false;
+    }
+    ++g_planar_q8_mats;
+    return true;
+}
 Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
     const auto* t = S.info(n);
     if (!t) die("no tensor " + n);
     if (t->elements() != (uint64_t) N * Kd) die(n + ": " + std::to_string(t->elements()) + " values");
-    if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
+    const bool bf16 = (int) t->type == 30;
+    if (!bf16 && (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type)))
         die(n + ": type " + t->type_name() + " not read here");
     Mat m;
     m.type = (int) t->type, m.N = N, m.K = Kd;
     const size_t nb = tensor_bytes(*t);
+    if (g_dense_q8 && g_planar_q8 && m.K % 128 == 0 && planar_q8_from_blocks(m, S.data(n), m.type, (size_t) N * Kd)) return m;
+    if (bf16) die(n + ": BF16 is read here with IK2_DENSE=q8 and IK2_PLANAR_Q8=1 only");
     if (g_dense_q8) {
         if (upload_planar(m, {S.data(n)}, {(size_t) N * Kd})) return m;
         m.raw = dalloc<uint8_t>(nb);
@@ -618,20 +724,28 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
 }
 
 bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int Kd, Mat& out) {
+    // (IK2_PLANAR_Q8=1: as planar Q8_0 also where the types differ or one is BF16 - one matrix, the rows as a matrix
+    //  each would keep them; else as their blocks only where their types are one)
+    const bool planar = g_dense_q8 && g_planar_q8 && Kd % 128 == 0;
     int ty = -1, N_tot = 0;
     size_t nb_tot = 0;
+    bool mixed = false;
+    std::vector<int> types;
     for (const auto& pt : parts) {
         if (!pt.f32.empty()) return false;
         const auto* t = S.info(pt.name);
         if (!t) die("no tensor " + pt.name);
         if (t->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": " + std::to_string(t->elements()) + " values");
-        if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
+        if ((int) t->type != 30 && (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type)))
             die(pt.name + ": type " + t->type_name() + " not read here");
         if (ty < 0) ty = (int) t->type;
-        else if (ty != (int) t->type) return false;
+        else if (ty != (int) t->type) mixed = true;
+        if ((int) t->type == 30) mixed = true;   // BF16
+        types.push_back((int) t->type);
         N_tot += pt.N;
         nb_tot += tensor_bytes(*t);
     }
+    if (mixed && !planar) return false;
     out = Mat{};
     out.type = ty;
     out.N = N_tot;
@@ -640,7 +754,15 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int 
         std::vector<const uint8_t*> ps;
         std::vector<size_t> vs;
         for (const auto& pt : parts) ps.push_back(S.data(pt.name)), vs.push_back((size_t) pt.N * Kd);
+        if (mixed) return planar_q8_from_mixed(out, ps, vs, types);
         if (upload_planar(out, ps, vs)) return true;
+        if (planar) {
+            std::vector<std::pair<const uint8_t*, size_t>> parts;
+            for (size_t i = 0; i < ps.size(); ++i) parts.emplace_back(ps[i], vs[i]);
+            out.type = k::kQ8_0;
+            if (planar_q8_from_parts(out, parts, ty)) return true;
+            out.type = ty;
+        }
     }
     out.raw = dalloc<uint8_t>(nb_tot);
     size_t off = 0;
@@ -9055,6 +9177,7 @@ int main(int argc, char** argv) {
         g_group_exp = v == 1 || v >= 3, g_group_attn = v >= 2;
     }
     g_dense_q8 = getenv("IK2_DENSE") && std::string(getenv("IK2_DENSE")) == "q8";
+    g_planar_q8 = getenv("IK2_PLANAR_Q8") && *getenv("IK2_PLANAR_Q8") && getenv("IK2_PLANAR_Q8")[0] != '0';
     if (getenv("IK2_KV")) {
         const std::string kv = getenv("IK2_KV");
         if (kv == "f16" || kv == "fp16") g_kv_fp8 = false;
@@ -9999,6 +10122,9 @@ int main(int argc, char** argv) {
                     fr / 1073741824.0, tot / 1073741824.0);
         std::fflush(stdout);
     }
+    if (g_planar_q8_mats)
+        std::printf("IK2_PLANAR_Q8: %d dense matrices kept as planar Q8_0, %.0f MiB more than their blocks\n",
+                    g_planar_q8_mats, g_planar_q8_more / 1048576.0);
 
     // the experts into pinned host memory: the allocations, then the reads, several files at once.  IK2_HOST=mmap:
     // read where the files are mapped instead (pageable: slower copies, no 323 GiB of host memory - for several
