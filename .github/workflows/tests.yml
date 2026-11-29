@@ -66,6 +66,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
           "$RUNNER_TEMP/hy4_tp_summer_test"
+      - name: Hy4 CPU lane small-batch dispatch plan (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_plan_test.cpp -o "$RUNNER_TEMP/hy4_lane_plan_test"
+          "$RUNNER_TEMP/hy4_lane_plan_test"
       - name: Server tests
         # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
         # step at 14 minutes instead of the job's 20 with nothing to read
