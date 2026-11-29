@@ -7052,7 +7052,7 @@ struct Model::Impl {
         for (int i = 0; i < T * g.n_used; ++i) ++c[shost().h_ids[i]];
     }
 
-    // HY4_KV_GROW (on unless HY4_KV_GROW=0; one GPU, the latent cache in VRAM - no KV streaming -, no GPU fetch): an
+    // HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -, no GPU fetch): an
     // indexed layer's latent cache is allocated for the whole context (--max-context), but a conversation uses its first
     // `end` positions.  The rest lends its room to more of the layer's routed experts: the cache and the VRAM experts
     // are one allocation, the cache first, and grow_k slots just below the experts' own live in the cache's tail - the
@@ -7067,7 +7067,7 @@ struct Model::Impl {
     int grow_said = 0;
     bool grow_wanted() const {
         const char* e = std::getenv("HY4_KV_GROW");
-        return !(e && *e && std::atoi(e) == 0) && G.size() == 1 && tp <= 1 && kv_res() == 0 && !o.trial;
+        return e && *e && std::atoi(e) != 0 && G.size() == 1 && tp <= 1 && kv_res() == 0 && !o.trial;
     }
     bool grow_any() const {
         for (const Layer& l : L)
@@ -7097,7 +7097,7 @@ struct Model::Impl {
                 l.grow_k = want;
                 grow_back += d;
                 CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
-            } else if (want > l.grow_k && h_stage != nullptr) {   // (the lane's most routed ones into new lowest slots)
+            } else if (want > l.grow_k && sh[0].h_stage != nullptr) {   // (the lane's most routed ones into new lowest slots)
                 const float* sc = hot.score.size() >= (size_t) (l.il + 1) * g.n_expert
                                       ? hot.score.data() + (size_t) l.il * g.n_expert : nullptr;
                 std::vector<int> cand;
@@ -7113,7 +7113,7 @@ struct Model::Impl {
                     auto gather = [&](int it) {
                         const int i = it / 3, role = it % 3;
                         const size_t e = (size_t) cand[(size_t) (b0 + i)];
-                        uint8_t* dst = h_stage + (size_t) i * stage_blob + l.tr[role];
+                        uint8_t* dst = sh[0].h_stage + (size_t) i * stage_blob + l.tr[role];
                         const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
                         std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
                     };
@@ -7121,7 +7121,7 @@ struct Model::Impl {
                     else
                         for (int it = 0; it < nb * 3; ++it) gather(it);
                     for (int i = 0; i < nb; ++i)
-                        CK(cudaMemcpyAsync(base + (size_t) (b0 + i) * l.blob, h_stage + (size_t) i * stage_blob,
+                        CK(cudaMemcpyAsync(base + (size_t) (b0 + i) * l.blob, sh[0].h_stage + (size_t) i * stage_blob,
                                            l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s));
                     CK(cudaStreamSynchronize(gp.s));   // (the staging blobs taken before they are reused)
                 }
