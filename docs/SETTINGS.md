@@ -2912,6 +2912,7 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `MAYA_IQ_MV_RW` | on with AMD gfx1100, off with other GPUs | the attention heads' short Q8_0 / Q6_K rows (16 sub-blocks or fewer, as Hy4-Flash's `k_b` and `v_b`) packed 2 or 4 to a warp instead of one, so a warp's lanes all work (the same sums); `0`: one row a warp, as before; `1`: on with any GPU |
 | `HY4_TP_PROF` | off | debugging: the host's waits and sums a token window |
 | `HY4_TP_LATENT_SUM` | off | tensor parallel: the FFN's partials summed in the latent space, projected up after the sum (a third more to send) |
+| `HY4_TP_FFN0_FAST` | off (`1` or `2`) | tensor parallel with the CPU lane (model-space sum, token windows): `1` skips empty CPU-lane dispatch + zero H2D/add on 0-miss layers and overlaps shared-expert `swiglu`/`sh_down` beside the CPU lane; `2` also forks `rdown` and the shared-expert chain onto the side stream (`s4`) on partial layers; same kernels and output bits |
 | `HY4_TP_EV`, `HY4_TP_EV_M` | off | debugging: a member's GPU time by part of each layer (events), member 0 or the one named; `HY4_TP_EV=all`: every member's, by window size |
 | `HY4_DRAFT_PROF` | off | debugging: a draft step's launches and its time to the token on the host |
 | `HY4_TP_F32` | off | tensor parallel: a prompt chunk's sums in F32 (twice the bytes; the earlier numbers) |

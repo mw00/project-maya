@@ -17,6 +17,7 @@
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_tp.hpp"
+#include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
 #include "hy4_pstream.hpp"
@@ -459,7 +460,7 @@ struct Gpu {
     // (a token window's indexer - its query, its pooled keys' scores, the picks - on a stream of its own beside the
     //  attention's query: evf the two chains' common input ready, evj the picks made; its GEMVs' int8 rows apart)
     cudaStream_t s4 = nullptr;
-    cudaEvent_t evf = nullptr, evj = nullptr;
+    cudaEvent_t evf = nullptr, evj = nullptr, evf2 = nullptr;
     // (an Engram layer's lookup rows and their GEMV on the side stream, behind the layer before's FFN partial -
     //  Impl::eg_early: evg that partial out, eve the GEMV done, eg_armed the layer evg was recorded for)
     cudaEvent_t evg = nullptr, eve = nullptr;
@@ -1178,6 +1179,7 @@ struct Model::Impl {
             if (gp.ev) cudaEventDestroy(gp.ev);
             if (gp.evf) cudaEventDestroy(gp.evf);
             if (gp.evj) cudaEventDestroy(gp.evj);
+            if (gp.evf2) cudaEventDestroy(gp.evf2);
             if (gp.evg) cudaEventDestroy(gp.evg);
             if (gp.eve) cudaEventDestroy(gp.eve);
             if (gp.s4) cudaStreamDestroy(gp.s4);
@@ -3459,6 +3461,12 @@ struct Model::Impl {
         return ffn_fork_on && q8f(T) && l.tpm >= 0 && !l.dense && model_sum && gp.s4 != nullptr && gp.evf != nullptr &&
                !l.partial() && fx.mode == 0 && o.profile_out.empty() && !check_tp;
     }
+    const int tp_ffn0_fast = parse_tp_ffn0_fast(std::getenv("HY4_TP_FFN0_FAST"));
+    bool ffn_partial_forks(const Layer& l, const Gpu& gp, int T) const {
+        return tp_ffn0_partial_fork(tp_ffn0_fast, ffn_fork_on, q8f(T), l.tpm >= 0, l.dense, model_sum, l.partial(),
+                                    gp.s4 != nullptr && gp.evf != nullptr && gp.evf2 != nullptr, fx.mode == 0,
+                                    o.profile_out.empty(), !check_tp);
+    }
     const bool logit_hash = std::getenv("HY4_LOGIT_HASH") != nullptr;
     uint64_t lh_sum = 1469598103934665603ull;
     long lh_rows = 0;
@@ -3897,6 +3905,7 @@ struct Model::Impl {
             CK(cudaStreamCreateWithFlags(&gp.s4, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&gp.evf, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.evj, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&gp.evf2, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.evg, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.eve, cudaEventDisableTiming));
         }
@@ -4661,6 +4670,9 @@ struct Model::Impl {
                     CK(cudaMallocHost(&gm.hs_stage, blob * kStage));
                     CK(cudaMallocHost(&gm.hs_pmap, sizeof(int) * g.n_expert));
                 }
+            if (tp_ffn0_fast > 0)
+                info.push_back("INFO HY4_TP_FFN0_FAST=" + std::to_string(tp_ffn0_fast) +
+                               ": 0-miss CPU lane bypass + TP partial-layer FFN overlap enabled");
             char buf[240];
             std::snprintf(buf, sizeof buf, "INFO CPU lane: %d of %d routed experts in VRAM (%.0f%%), the rest on %d CPU "
                           "threads from the model's file%s", n_res, n_all, 100.0 * n_res / std::max(1, n_all),
@@ -7689,7 +7701,7 @@ struct Model::Impl {
     bool ffn(Layer& l, Gpu& gp, int T, std::string& err, int tpm = -1, unsigned v = 0) {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
-        const bool ff8 = ffn_forks(l, gp, T);
+        const bool ff8 = ffn_forks(l, gp, T) || ffn_partial_forks(l, gp, T);
         const bool xf_pre = k::hc_pre(gp.x, T, g.hc, E, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gp.xf,
                                       gp.post, s, l.ffn_norm, g.eps, hc_el(),
                                       q8o(q8f(T), gp.xq, gp.xd, ff8 ? gp.xq4 : nullptr, ff8 ? gp.xd4 : nullptr));
@@ -7733,6 +7745,7 @@ struct Model::Impl {
             const bool lead = l.tpm <= 0;   // (the stats and the profile: one member's count)
             const int sf0 = l.sh_gate.n;
             const bool forked = xf_pre && ffn_forks(l, gp, T);
+            const bool pforked = !forked && xf_pre && ffn_partial_forks(l, gp, T);
             if (forked) {   // (the side chain, queued first: it starts when the mix is done)
                 Gpu gi = gp;
                 gi.s = gp.s4;
@@ -7749,6 +7762,20 @@ struct Model::Impl {
                                               q8o(l.sh_down.k == sf0, gp.xq4, gp.xd4));
                 ok = ok && mm(gi, l.sh_down, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
                 CK(cudaEventRecord(gp.evj, gp.s4));
+            } else if (pforked) {
+                Gpu gi = gp;
+                gi.s = gp.s4;
+                gi.xq = gp.xq4;
+                gi.xd = gp.xd4;
+                CK(cudaEventRecord(gp.evf, s));
+                CK(cudaStreamWaitEvent(gp.s4, gp.evf, 0));
+                ok = mm_multi(gi, {{&l.rdown, gp.lat, (size_t) lat}, {&l.sh_gate, gp.gu, (size_t) sf0},
+                                   {&l.sh_up, gp.gu + (size_t) T * sf0, (size_t) sf0}}, gp.xf, E, T, true);
+                CK(cudaEventRecord(gp.evj, gp.s4));   // (gp.lat is ready for D2H + routed_token)
+                const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
+                                              q8o(f8 && l.sh_down.k == sf0, gp.xq4, gp.xd4));
+                ok = ok && mm(gi, l.sh_down, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
+                CK(cudaEventRecord(gp.evf2, gp.s4));  // (gp.cur is ready for all_reduce / add)
             }
             ok = ok && mm(gp, l.router, gp.xf, E, T, gp.rl, g.n_expert, 1.0f, xf_pre);
             dbg("ffn_moe_logits", l.il, gp, gp.rl, T, g.n_expert);
@@ -7784,7 +7811,7 @@ struct Model::Impl {
             const bool hand = l.tpm >= 0 && !hel.empty() && l.tpm == (hand_rot ? l.il % tp : 0);
             // (xf's int8 rows stay in gp.xq / gp.xd until the experts: the router's, the down's and the shared gate /
             //  up's GEMVs all read them - nothing between them writes those buffers)
-            if (forked) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the side chain's rows: before the routing goes out)
+            if (forked || pforked) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the side chain's rows: before the routing goes out)
             else if ((lane_on || hand) && T <= W) ok = ok && mm(gp, l.rdown, gp.xf, E, T, gp.lat, lat, 1.0f, xf_pre);
             else
                 ok = ok && mm_multi(gp, {{&l.rdown, gp.lat, (size_t) lat}, {&l.sh_gate, gp.gu, (size_t) sf},
@@ -7802,7 +7829,7 @@ struct Model::Impl {
                 } else {
                     k::publish(rt, trt, (size_t) T * (lat + 32), gp.cnt2, tfr, v, s);
                 }
-                if (T <= W && !forked)
+                if (T <= W && !forked && !pforked)
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) T * sf,
                                                                             (size_t) sf}}, gp.xf, E, T, xf_pre);
             }
@@ -7815,10 +7842,10 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
                 if (fxl) CK(cudaMemcpyAsync(h_who, gp.fxs.who, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
                 CK(cudaEventRecord(gp.ev, s));
-                if (T <= W && !forked)
+                if (T <= W && !forked && !pforked)
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) T * sf,
                                                                                 (size_t) sf}}, gp.xf, E, T, xf_pre);
-                if (T <= W && l.tpm < 0 && !forked) {   // (its down as well, beside the lane: off the GPU's path after the lane's
+                if (tp_ffn0_sh_early(tp_ffn0_fast, T <= W, forked, pforked, l.tpm >= 0, model_sum)) {   // (its down as well, beside the lane: off the GPU's path after the lane's
                     //  sum - the same kernels on the same rows, gp.cur added after the up-projection as before)
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
@@ -7925,32 +7952,39 @@ struct Model::Impl {
                         if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
                             S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
-                const double tc = now_s();
-                {
-                    std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                    if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
-                    cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
+                if (tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
+                    if (T > W && S.route_side == 0) route_add(l, 0, 0.0, 0.0);
+                    S.route_side = -1;
+                    q4x_trial();
+                } else {
+                    const double tc = now_s();
+                    {
+                        std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
+                        if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+                        cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
+                    }
+                    const double ms = (now_s() - tc) * 1e3;
+                    sst().cpu_ms += ms;
+                    if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
+                    if (T > W && S.route_side == 0) route_add(l, 0, ms * 1e-3, S.route_amount);   // (the route's turns)
+                    S.route_side = -1;
+                    sst().cpu_experts += (int64_t) S.lane_entries.size();
+                    q4x_trial();
+                    CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
+                    k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
                 }
-                const double ms = (now_s() - tc) * 1e3;
-                sst().cpu_ms += ms;
-                if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
-                if (T > W && S.route_side == 0) route_add(l, 0, ms * 1e-3, S.route_amount);   // (the route's turns)
-                S.route_side = -1;
-                sst().cpu_experts += (int64_t) S.lane_entries.size();
-                q4x_trial();
-                CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
-                k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
             }
             if (lead) sst().experts += (int64_t) T * nu;
             dbg("ffn_moe_out", l.il, gp, gp.latout, T, lat);
             if (inject) ref_cmp("ffn_moe_out", l.il, gp, gp.latout, (size_t) T * lat, T);
             if (l.tpm >= 0 && model_sum) {   // (HY4_TP_MODEL_SUM=1: each member's own up-projection, summed after)
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
-                if (!forked) {   // (forked: the shared expert is the side chain's, done before the experts)
+                if (!forked && !pforked && !sh_early) {   // (shared expert already done on s4 or before routed)
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                 }
+                if (pforked) CK(cudaStreamWaitEvent(s, gp.evf2, 0));
                 // (the token path, q8f: the shared expert's part goes out added to the routed one's - the sum that
                 //  comes back replaces gp.y, so the add needs no launch of its own)
                 const bool plus = f8 && !check_tp;
