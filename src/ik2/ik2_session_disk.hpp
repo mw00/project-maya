@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +30,7 @@
 #include <aclapi.h>
 #include <io.h>
 #include <sddl.h>
+#include <share.h>
 #include <winioctl.h>
 #else
 #include <fcntl.h>
@@ -49,8 +52,21 @@ inline uint64_t session_disk_budget(const char* value) {
     return static_cast<uint64_t>(gb * 1073741824.0);
 }
 
+inline std::chrono::hours session_disk_ttl(const char* value) {
+    if (!value || !*value) return {};
+    int hours = 0;
+    const char* end = value + std::strlen(value);
+    const auto parsed = std::from_chars(value, end, hours);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || hours < 0 || hours > 24 * 365 * 10) {
+        std::fprintf(stderr, "session cache: invalid IK2_SESSION_CACHE_TTL_HOURS\n");
+        return {};
+    }
+    return std::chrono::hours(hours);
+}
+
 class SessionDisk {
     using Path = std::filesystem::path;
+    using FileTime = std::filesystem::file_time_type;
 public:
     static constexpr size_t chunk_bytes = 1 << 20;
     static constexpr size_t rolling_block_bytes = 64 << 10;
@@ -262,7 +278,35 @@ private:
 
 public:
 
-    bool start(const Path& root, uint64_t key, uint64_t budget, int min_pos, int context) {
+    enum class PruneResult { ok, busy, error };
+
+    static PruneResult prune_expired(const Path& root, std::chrono::hours ttl) {
+        if (root.empty()) return PruneResult::error;
+        if (!ttl.count()) return PruneResult::ok;
+        const Path dir = root / "maya-ik2";
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec)) return ec ? PruneResult::error : PruneResult::ok;
+        if (!private_directory(dir)) return PruneResult::error;
+        File lock = file(dir / ".lock", true, true);
+        if (!lock) return PruneResult::error;
+        if (!lock_file(lock.get())) return PruneResult::busy;
+        const auto cutoff = FileTime::clock::now() - ttl;
+        std::vector<Path> stale;
+        for (std::filesystem::directory_iterator it(dir, ec), last; !ec && it != last; it.increment(ec)) {
+            if (it->path().extension() != ".ik2" || !owned_cache_file(*it, ec)) continue;
+            const auto used = it->last_write_time(ec);
+            if (!ec && used <= cutoff) stale.push_back(it->path());
+        }
+        if (ec) return PruneResult::error;
+        for (const auto& path : stale) {
+            bool unlinked = false;
+            if (!remove_checkpoint(path, unlinked)) return PruneResult::error;
+        }
+        return PruneResult::ok;
+    }
+
+    bool start(const Path& root, uint64_t key, uint64_t budget, int min_pos, int context,
+               std::chrono::hours ttl = {}) {
         if (root.empty() || budget == 0) return false;
         std::error_code ec;
         std::filesystem::create_directories(root, ec);
@@ -270,20 +314,19 @@ public:
         key_ = key;
         context_ = context;
         budget_ = budget;
+        ttl_ = ttl;
         dir_ = root / "maya-ik2";
         if (!private_directory(dir_)) return false;
         lock_ = file(dir_ / ".lock", true, true);
         if (!lock_ || !lock_file(lock_.get())) return false;
         std::filesystem::remove(dir_ / ".tmp", ec);
         std::vector<Path> state_files;
+        const auto cutoff = FileTime::clock::now() - ttl_;
         for (std::filesystem::directory_iterator it(dir_, ec), last; !ec && it != last; it.increment(ec)) {
             const auto& path = it->path();
             const auto ext = path.extension();
             if (ext != ".ik2" && ext != ".kv" && ext != ".roll") continue;
-            const auto stem = path.stem().u8string();
-            if (stem.empty() || !std::all_of(stem.begin(), stem.end(), [](auto ch) { return ch >= '0' && ch <= '9'; }) ||
-                !std::filesystem::is_regular_file(it->symlink_status(ec)))
-                continue;
+            if (!owned_cache_file(*it, ec)) continue;
             if (ext != ".ik2") {
                 state_files.push_back(path);
                 continue;
@@ -292,6 +335,10 @@ public:
             if (ec) continue;
             const auto used = it->last_write_time(ec);
             if (ec) continue;
+            if (ttl_.count() && used <= cutoff) {
+                std::filesystem::remove(path, ec);
+                continue;
+            }
             File f(file(path, false));
             Header h{};
             if (!f || !read_header(f.get(), h, size) || !fits(size, h, 0) ||
@@ -318,6 +365,16 @@ public:
             }
         }
         return trim(0, end(), end());
+    }
+
+    // Call between requests, when the engine holds no iterators into the store.
+    void expire(FileTime now = FileTime::clock::now()) {
+        if (!ttl_.count()) return;
+        const auto cutoff = now - ttl_;
+        for (auto it = entries_.begin(); it != end();) {
+            auto current = it++;
+            if (current->used <= cutoff) (void) erase(current);
+        }
     }
 
     Iterator end() { return entries_.end(); }
@@ -453,6 +510,13 @@ private:
     File lock_;
     uint64_t key_ = 0, budget_ = 0, used_ = 0, serial_ = 0;
     int context_ = 0;
+    std::chrono::hours ttl_{};
+
+    static bool owned_cache_file(const std::filesystem::directory_entry& entry, std::error_code& ec) {
+        const auto stem = entry.path().stem().u8string();
+        return !stem.empty() && std::all_of(stem.begin(), stem.end(), [](auto ch) { return ch >= '0' && ch <= '9'; }) &&
+               std::filesystem::is_regular_file(entry.symlink_status(ec));
+    }
 
     static bool private_directory(const Path& path) {
 #ifdef _WIN32
@@ -511,7 +575,10 @@ private:
     static File file(const Path& path, bool save, bool lock = false, bool update = false) {
         std::FILE* f = nullptr;
 #ifdef _WIN32
-        (void) _wfopen_s(&f, path.c_str(), lock ? L"ab+" : update ? L"rb+" : save ? L"wb" : L"rb");
+        if (lock)
+            f = _wfsopen(path.c_str(), L"ab+", _SH_DENYNO);
+        else
+            (void) _wfopen_s(&f, path.c_str(), update ? L"rb+" : save ? L"wb" : L"rb");
 #else
         const int mode = lock ? O_RDWR | O_CREAT : update ? O_RDWR : save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
         const int fd = ::open(path.c_str(), mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
@@ -787,16 +854,25 @@ private:
         std::filesystem::last_write_time(entry.path, entry.used, ec);
     }
 
-    bool erase(Iterator it) {
+    static bool remove_checkpoint(const Path& path, bool& unlinked) {
         std::error_code ec;
-        std::filesystem::remove(it->path, ec);
+        std::filesystem::remove(path, ec);
         if (ec) return false;
+        unlinked = true;
         std::error_code roll_ec;
-        std::filesystem::remove(log_path(it->path), ec);
-        std::filesystem::remove(roll_path(it->path), roll_ec);
-        used_ -= it->bytes;
-        entries_.erase(it);
+        std::filesystem::remove(log_path(path), ec);
+        std::filesystem::remove(roll_path(path), roll_ec);
         return !ec && !roll_ec;
+    }
+
+    bool erase(Iterator it) {
+        bool unlinked = false;
+        const bool ok = remove_checkpoint(it->path, unlinked);
+        if (unlinked) {
+            used_ -= it->bytes;
+            entries_.erase(it);
+        }
+        return ok;
     }
 
     bool trim(uint64_t incoming, Iterator keep, Iterator replaced) {

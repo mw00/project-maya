@@ -477,6 +477,13 @@ IK2_SESSION_CACHE_DISK_GB=4 IK2_SESSION_CACHE_DIR=/path/to/private/inkling-cache
 For the Maya HTTP server, add these two variables to the existing model config's `env` object. In a container,
 put the cache directory on a writable volume that survives replacement of the container.
 
+Set `IK2_SESSION_CACHE_TTL_HOURS` to expire an entry that has gone unused for that many hours (for example,
+`48` for two days or `96` for four days). Its age starts over after a successful save or restore. The default
+`0` disables expiry. The byte cap also evicts the least recently used entries when space is needed.
+For an engine that stops between requests, periodically run `maya-ik2 --prune-session-cache`
+with the same directory and TTL to remove expired entries while it is stopped. This command skips the cache
+if its live engine holds the lock.
+
 This selects disk storage in place of the RAM session cache. The active conversation uses the usual GPU cache.
 Parked state is transferred through a reusable 1 MiB buffer, plus prompt metadata and the engine's existing
 sliding-window snapshots. The operating system can still use its reclaimable file cache. Linux is asked to drop the

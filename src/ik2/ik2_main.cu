@@ -8933,6 +8933,18 @@ void hot_idle(Model& M, Stop&& stop) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--prune-session-cache") == 0) {
+        const char* dir = std::getenv("IK2_SESSION_CACHE_DIR");
+        const auto ttl = ik2::session_disk_ttl(std::getenv("IK2_SESSION_CACHE_TTL_HOURS"));
+        const auto status = ik2::SessionDisk::prune_expired(dir ? dir : "", ttl);
+        if (status == ik2::SessionDisk::PruneResult::error) {
+            std::fprintf(stderr, "session cache: could not prune expired checkpoints\n");
+            return 1;
+        }
+        if (status == ik2::SessionDisk::PruneResult::busy)
+            std::fprintf(stderr, "session cache: live engine owns the cache and handles expiry\n");
+        return 0;
+    }
     std::string model, toks, dump, draft_path, drafting;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
@@ -11570,11 +11582,12 @@ int main(int argc, char** argv) {
             in_eof = true;
             in_cv.notify_one();
         }).detach();
-        auto next_line = [&](std::string& l) {
+        auto next_line = [&](std::string& l, ik2::SessionDisk* expiring_cache = nullptr) {
             std::unique_lock<std::mutex> lk(in_m);
+            const auto ready = [&] { return !in_q.empty() || in_eof; };
             if (g_hot.on && g_par == 1) {   // (IK2_HOT: the last line's picks counted, swaps until the next one comes)
                 if (g_hot.t_line > 0) g_hot.last_req_s = now() - g_hot.t_line, g_hot.fresh = true;
-                if (!in_eof) {   // (a line waiting already: the minimum's swaps, then that line)
+                if (!ready()) {   // (a line waiting already: the minimum's swaps, then that line)
                     lk.unlock();
                     hot_idle(M, [&] {
                         std::lock_guard<std::mutex> g(in_m);
@@ -11583,7 +11596,15 @@ int main(int argc, char** argv) {
                     lk.lock();
                 }
             }
-            in_cv.wait(lk, [&] { return !in_q.empty() || in_eof; });
+            if (expiring_cache) {   // (a minute at a time: expired checkpoints go while the engine waits)
+                while (!in_cv.wait_for(lk, std::chrono::minutes(1), ready)) {
+                    lk.unlock();
+                    expiring_cache->expire();
+                    lk.lock();
+                }
+            } else {
+                in_cv.wait(lk, ready);
+            }
             if (in_q.empty()) return false;
             l = std::move(in_q.front());
             in_q.pop_front();
@@ -12054,6 +12075,8 @@ int main(int argc, char** argv) {
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         ik2::SessionDisk disk;
         bool disk_on = false;
+        const auto disk_ttl = disk_budget ? ik2::session_disk_ttl(std::getenv("IK2_SESSION_CACHE_TTL_HOURS"))
+                                          : std::chrono::hours{};
         if (disk_budget) {
             if (g_kv_streaming || g_kv_swing >= 0 || abl::loaded || g_depth || g_part) {
                 std::fprintf(stderr, "session cache: disk off with streamed K / V, ablation or a measurement run\n");
@@ -12079,7 +12102,7 @@ int main(int argc, char** argv) {
                 bool valid = true;
                 for (const auto& path : S.paths) valid = valid && ik2::SessionDisk::identify_model_file(path, key);
                 if (drafter) valid = valid && ik2::SessionDisk::identify_model_file(draft_path, key);
-                disk_on = valid && disk.start(dir, key, disk_budget, sc_min, ctx);
+                disk_on = valid && disk.start(dir, key, disk_budget, sc_min, ctx, disk_ttl);
                 if (disk_on)
                     std::fprintf(stderr, "session cache: up to %.3f GiB on disk, sessions of %d tokens or more; "
                                  "%zu sessions found\n", disk_budget / 1073741824.0, sc_min, disk.count());
@@ -12242,7 +12265,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "session cache: took up %d tokens from disk in %.0f ms\n", pos, (now() - t) * 1e3);
             return pos;
         };
-        while (next_line(line)) {
+        auto* expiring_cache = disk_on && disk_ttl.count() ? &disk : nullptr;
+        while (next_line(line, expiring_cache)) {
+            if (expiring_cache) expiring_cache->expire();
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
             int max_new = 0, top_k = 0, spec_key = 0, abl_key = -1;   // (abl_key: GEN ablate=0|1, -1 as started)

@@ -85,6 +85,7 @@ static void flip_last_byte(const fs::path& path) {
 
 int main() try {
     using ik2::SessionDisk;
+    using std::chrono::hours;
     Scratch scratch;
     constexpr uint64_t budget = 9 << 20;
     constexpr int kv_bytes_per_token = 64;
@@ -100,6 +101,9 @@ int main() try {
     const auto state_file = scratch.path / "model";
     check(ik2::session_disk_budget(nullptr) == 0 && ik2::session_disk_budget("0") == 0 &&
           ik2::session_disk_budget("0.25") == (256ull << 20), "parse disk budget");
+    check(ik2::session_disk_ttl(nullptr) == hours(0) && ik2::session_disk_ttl("0") == hours(0) &&
+          ik2::session_disk_ttl("48") == hours(48) && ik2::session_disk_ttl("96") == hours(96) &&
+          ik2::session_disk_ttl("48.5") == hours(0), "parse disk cache expiry");
     fs::create_directories(scratch.path);
     std::ofstream(state_file) << "old model";
     const auto mtime = fs::last_write_time(state_file);
@@ -395,6 +399,60 @@ int main() try {
               "restore the 110,000-token line");
         check(restored.kv == extended_payload.kv && restored.rolling == extended_payload.rolling,
               "long-sequence restart data matches the saved payload");
+    }
+
+    // An expiry sweep deletes a whole checkpoint, ignores other files, and yields to a live engine.
+    {
+        const auto root = scratch.path / "expiry-cache";
+        const auto dir = root / "maya-ik2";
+        const std::vector<int> first{1, 2, 3}, second{4, 5, 6}, third{7, 8, 9};
+        const std::vector<uint64_t> sig;
+        Payload first_data(128, first, kv_bytes_per_token, 7);
+        Payload second_data(128, second, kv_bytes_per_token, 8);
+        Payload third_data(128, third, kv_bytes_per_token, 9);
+        fs::path stale, recent, offline;
+        {
+            SessionDisk disk;
+            check(disk.start(root, 31, budget, 1, 32, hours(96)), "start expiry-test cache");
+            check(put(disk, first, sig, 3, first_data, disk.end()).ok &&
+                  put(disk, second, sig, 3, second_data, disk.end()).ok &&
+                  put(disk, third, sig, 3, third_data, disk.end()).ok, "populate expiry-test cache");
+            stale = disk.find(first, sig, 0, 3)->path;
+            recent = disk.find(second, sig, 0, 3)->path;
+            offline = disk.find(third, sig, 0, 3)->path;
+            check(SessionDisk::prune_expired(root, hours(96)) == SessionDisk::PruneResult::busy,
+                  "offline sweep cannot evict from a live cache");
+        }
+        const auto now = fs::file_time_type::clock::now();
+        fs::last_write_time(stale, now - hours(100));
+        fs::last_write_time(offline, now - hours(100));
+        fs::last_write_time(recent, now - hours(90));
+        std::ofstream(dir / "other.ik2") << "untouched";
+        fs::last_write_time(dir / "other.ik2", now - hours(100));
+        const auto removed = [](const fs::path& p) {
+            return !fs::exists(p) && !fs::exists(fs::path(p).replace_extension(".kv")) &&
+                   !fs::exists(fs::path(p).replace_extension(".roll"));
+        };
+        {
+            SessionDisk disk;
+            check(disk.start(root, 31, budget, 1, 32, hours(96)) && disk.count() == 1,
+                  "startup expires inactive checkpoints");
+            check(removed(stale) && removed(offline), "startup deletes all stale data files");
+            auto hit = disk.find(second, sig, 0, 3);
+            check(hit != disk.end() && take(disk, hit, second, sig, second_data), "restore refreshes expiry");
+            disk.expire(now + hours(10));
+            check(disk.count() == 1, "recently restored checkpoint survives");
+            disk.expire(now + hours(100));
+            check(disk.count() == 0 && removed(recent), "running engine prunes idle checkpoints");
+            check(put(disk, third, sig, 3, third_data, disk.end()).ok, "seed the offline-prune case");
+            offline = disk.find(third, sig, 0, 3)->path;
+        }
+        fs::last_write_time(offline, now - hours(50));
+        check(SessionDisk::prune_expired(root, hours(96)) == SessionDisk::PruneResult::ok && fs::exists(offline),
+              "four-day offline policy keeps a two-day-old checkpoint");
+        check(SessionDisk::prune_expired(root, hours(48)) == SessionDisk::PruneResult::ok && removed(offline),
+              "two-day offline policy removes all files");
+        check(fs::exists(dir / "other.ik2"), "offline expiry preserves non-cache files");
     }
 
     // The ordinary LRU path still evicts the coldest unprotected line.
