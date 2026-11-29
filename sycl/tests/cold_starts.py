@@ -11,8 +11,11 @@ the next start. What the engine itself says of its card's free memory (with ever
 is kept from the lines it wrote to its log during that start. After the last stop the harness waits up to
 --sleep-seconds for each card to fall asleep on its own and, when one has, reads it again, which wakes it: a card
 that does not come back fails the run, and one that stays awake (a desktop holds it) is said so. The kernel log
-(journalctl -k) is read before the first start and after that last reading, as lines without their stamps; the delta
-is what the second reading has beyond the first.
+(journalctl -k) is read once before the first start (its last lines are kept in <dir>/dmesg-before.log), and what the
+kernel said during the run is read by time after that last reading, as lines without their stamps: journalctl --since
+the run's start. Not as the difference of two counts: a journal that keeps only its newest minutes (one that a dead
+card's flood fills holds about twenty on this machine) has as many copies of a repeated line at the end of a run as at
+its start, and a difference of counts shows none of them (2026-11-29).
 
 It passes when every start answered, each engine ended at its server's stop, after each answer every card has at
 least --free-gib free, every card that fell asleep came back, and no line of the delta has the graphics driver (xe)
@@ -52,22 +55,14 @@ PROMPT_READ = re.compile(r"VRAM free CUDA\d [\d.]+ of [\d.]+ GB before, ([\d.]+)
 ENGINE_EXIT, FAILED_EXIT = 2, 1
 
 
-def kernel_log() -> list[str]:
-    run = subprocess.run(["journalctl", "-k", "--no-pager", "-o", "short-monotonic"], capture_output=True,
-                         text=True, timeout=120)
+def kernel_log(since: str | None = None) -> list[str]:
+    """The kernel's own lines without their stamps and hosts: the whole boot's, or those since `since`, a wall-clock
+    time as journalctl takes it. Read by time, not as the difference of two readings: a journal that keeps only its
+    newest minutes has as many copies of a repeated line at the end of a run as at its start, and a difference of
+    counts shows none of them (2026-11-29: a card the kernel reported ten times a second went unseen that way)."""
+    command = ["journalctl", "-k", "--no-pager", "-o", "short-monotonic"] + ([] if since is None else ["--since", since])
+    run = subprocess.run(command, capture_output=True, text=True, timeout=120)
     return [m.group(1) for line in run.stdout.splitlines() if (m := STAMP.match(line))]
-
-
-def delta(before: list[str], after: list[str]) -> list[str]:
-    """What `after` has beyond `before`, a line kept as often as it occurs more there, in `after`'s order."""
-    seen: collections.Counter[str] = collections.Counter(before)
-    out: list[str] = []
-    for line in after:
-        if seen[line] > 0:
-            seen[line] -= 1
-        else:
-            out.append(line)
-    return out
 
 
 def is_trouble(line: str) -> bool:
@@ -223,7 +218,11 @@ def main() -> int:
     cfg = json.loads(config.read_text(encoding="utf-8-sig"))
     exe, engine_log = pathlib.Path(cfg["exe"]), pathlib.Path(cfg["log"]) if cfg.get("log") else None
     args.out.mkdir(parents=True, exist_ok=True)
+    started = time.strftime("%Y-%m-%d %H:%M:%S")
     before = kernel_log()
+    args.out.joinpath("dmesg-before.log").write_text(
+        f"{len(before)} lines of the kernel's at the start; the last 200 of them, newest last:\n"
+        + "".join(line + "\n" for line in before[-200:]), encoding="utf-8")
     starts: list[dict[str, Any]] = []
     try:
         for i in range(args.starts):
@@ -238,7 +237,7 @@ def main() -> int:
         return ENGINE_EXIT
     listed = {pci for start in starts for pci in start["free_gib"]}
     idle = [idle_and_wake(pci, pathlib.Path(args.probe), args.sleep_seconds) for pci in sorted(listed)]
-    gained = delta(before, kernel_log())
+    gained = kernel_log(since=started)
     bad, gone = attributed(gained, listed)
     passed, why = judge(starts, bad, args.free_gib, idle)
     args.out.joinpath("dmesg-delta.log").write_text("".join(line + "\n" for line in gained), encoding="utf-8")

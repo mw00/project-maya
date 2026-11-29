@@ -42,12 +42,10 @@ class KernelLogTests(unittest.TestCase):
             self.assertEqual(cold_starts.kernel_log(), bodies(KERNEL))
         run.assert_called_once_with(["journalctl", "-k", "--no-pager", "-o", "short-monotonic"], capture_output=True,
                                     text=True, timeout=120)
-
-    def test_the_delta_is_what_came_counted_line_for_line_in_the_later_order(self):
-        self.assertEqual(cold_starts.delta(["a", "a", "pcie", "gone"], ["a", "pcie", "pcie", "new", "a", "a", "a"]),
-                         ["pcie", "new", "a", "a"])
-        self.assertEqual(cold_starts.delta(["x"], ["x"]), [])
-        self.assertEqual(cold_starts.delta([], ["x"]), ["x"])
+        with patch.object(cold_starts.subprocess, "run", return_value=done) as run:
+            self.assertEqual(cold_starts.kernel_log(since="2026-11-29 19:15:37"), bodies(KERNEL))
+        run.assert_called_once_with(["journalctl", "-k", "--no-pager", "-o", "short-monotonic", "--since",
+                                     "2026-11-29 19:15:37"], capture_output=True, text=True, timeout=120)
 
     def test_trouble_is_the_driver_s_faults_errors_resets_and_hangs_and_its_dumps(self):
         trouble = cold_starts.trouble(bodies(KERNEL))
@@ -68,6 +66,9 @@ class KernelLogTests(unittest.TestCase):
                  "xe 0000:12:00.0: [drm] PCI error: detected state = 3",
                  "xe 0000:12:00.0: Runtime PM usage count underflow!"]
         self.assertEqual(cold_starts.trouble(lines), lines)
+        self.assertEqual(cold_starts.trouble(["xe 0000:03:00.0: [drm] ATM: MOC index 29 not supported for",
+                                              "pcieport 0000:0f:08.0: Unable to change power state from D3cold to D0"]),
+                         [])
 
     def test_what_the_driver_says_of_a_card_the_runtime_did_not_list_is_kept_apart(self):
         dump = " " * 44
@@ -85,9 +86,6 @@ class KernelLogTests(unittest.TestCase):
         self.assertEqual(cold_starts.attributed(lines, {"0000:03:00.0", "0000:12:00.0", "0000:13:00.0"}),
                          (cold_starts.trouble(lines), {}))
         self.assertEqual(cold_starts.attributed(lines, set()), (cold_starts.trouble(lines), {}))
-        self.assertEqual(cold_starts.trouble(["xe 0000:03:00.0: [drm] ATM: MOC index 29 not supported for",
-                                              "pcieport 0000:0f:08.0: Unable to change power state from D3cold to D0"]),
-                         [])
 
 
 class FreeMemoryTests(unittest.TestCase):
@@ -147,8 +145,9 @@ class MainTests(unittest.TestCase):
     def run_main(self, root: pathlib.Path, argv: list[str], starts: list[dict[str, Any]], logs: list[list[str]],
                  error: Exception | None = None,
                  idle: list[dict[str, Any]] | None = None) -> tuple[int, dict[str, Any] | None]:
-        """Runs main() in `root` on two kernel-log readings; each cold start answers the next of `starts` or raises
-        `error`; the step after the last stop answers the first of `idle` or a card held awake."""
+        """Runs main() in `root` on two kernel-log readings: the one before the first start, then what the kernel said
+        during the run (read by time); each cold start answers the next of `starts` or raises `error`; the step after
+        the last stop answers the first of `idle` or a card held awake."""
         readings: list[int] = []
         made: list[int] = []
 
@@ -159,7 +158,7 @@ class MainTests(unittest.TestCase):
             made.append(1)
             return starts[index]
 
-        def fake_log() -> list[str]:
+        def fake_log(*_: Any, **__: Any) -> list[str]:
             readings.append(1)
             return logs[min(len(readings) - 1, len(logs) - 1)]
 
@@ -181,17 +180,29 @@ class MainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = pathlib.Path(tmp) / "out"
             code, facts = self.run_main(pathlib.Path(tmp), [], [start(), start(free=1.62)],
-                                        [bodies(KERNEL[:1]), bodies(KERNEL[:1]) + clean])
+                                        [bodies(KERNEL[:1]), clean])
             self.assertEqual(code, 0)
             assert facts is not None
             self.assertEqual((facts["pass"], len(facts["starts"]), facts["driver_lines"]), (True, 2, []))
             self.assertEqual((out / "dmesg-delta.log").read_text(), "".join(line + "\n" for line in clean))
+            self.assertEqual((out / "dmesg-before.log").read_text(),
+                             "1 lines of the kernel's at the start; the last 200 of them, newest last:\n"
+                             + "".join(line + "\n" for line in bodies(KERNEL[:1])))
             report = (out / "restart.log").read_text()
             self.assertIn("start 1: HTTP 200, answered yes in 70 s; free after the answer 0000:03:00.0 1.25 GiB; the "
                           "engine ended: yes; the answer: '391'", report)
             self.assertIn("start 2: HTTP 200, answered yes in 70 s; free after the answer 0000:03:00.0 1.62 GiB", report)
             self.assertIn("the kernel log gained 3 line(s); the driver's lines of fault, error, reset or hang: 0", report)
             self.assertTrue(report.endswith("PASS\n"), report)
+
+    def test_what_the_kernel_said_during_a_run_is_read_by_time_so_a_repeated_line_is_not_lost(self):
+        flood = ["xe 0000:12:00.0: Runtime PM usage count underflow!"] * 300
+        with tempfile.TemporaryDirectory() as tmp:
+            code, facts = self.run_main(pathlib.Path(tmp), ["--starts", "1"], [start()], [flood + ["older"], flood])
+            self.assertEqual(code, 0)
+            assert facts is not None
+            self.assertEqual(facts["not_listed"], {"0000:12:00.0": {"lines": 300, "said": {flood[0]: 300}}})
+            self.assertEqual((pathlib.Path(tmp) / "out" / "dmesg-delta.log").read_text().splitlines(), flood)
 
     def test_a_fault_line_in_the_delta_fails_with_it_named(self):
         with tempfile.TemporaryDirectory() as tmp:
