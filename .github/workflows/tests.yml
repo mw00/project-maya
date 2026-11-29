@@ -64,6 +64,12 @@ jobs:
           grep -q ssse3 /proc/cpuinfo
           "$RUNNER_TEMP/ds4_mx_ssse3_test"
           DS4_MX_SSSE3=1 DS4_MX_FAST_FMA=1 "$RUNNER_TEMP/ds4_mx_ssse3_test"
+          # the AVX1 tier (the runner's CPU has AVX: the SSSE3 test above covers its rows too); a 77 must fail here as well
+          grep -qw avx /proc/cpuinfo
+          DS4_MX_TIER=avx1 "$RUNNER_TEMP/ds4_mx_fma_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off tests/ds4_mx_ro_test.cpp \
+            -o "$RUNNER_TEMP/ds4_mx_ro_test"
+          "$RUNNER_TEMP/ds4_mx_ro_test" 4000000
       - name: Server tests
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s serve -p "test_*.py" -t .'
       - name: Installer and tools tests
