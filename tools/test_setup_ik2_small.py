@@ -54,14 +54,15 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.config_label(cfg), "Inkling 2 Small · IQ2_XXS-mix")
 
     def test_parallel_refusal_names_the_model(self):
-        """--parallel on Inkling 2: the refusal names the model the config (or the setup's options) runs."""
+        """--parallel on Inkling 2: Inkling 2 Mini takes it; on Small the refusal names Small - the model the config
+        (or the setup's options) runs."""
         small_cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_QUANT}}
         mini_cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
-        for a, cfg, name in ((args(parallel=2), small_cfg, "Inkling 2 Small"), (args(parallel=2), mini_cfg, "Inkling 2 Mini"),
-                             (small(parallel=2), None, "Inkling 2 Small"), (args(parallel=2), None, "Inkling 2 Mini")):
+        for a, cfg in ((args(parallel=2), small_cfg), (small(parallel=2), None)):
             said = refusal(lambda: maya.check_parallel(a, "ik2", cfg))
-            self.assertIn(f"{name} serves one request at a time", said)
-            self.assertNotIn("Inkling 2 Small" if name.endswith("Mini") else "Inkling 2 Mini", said)
+            self.assertIn("Inkling 2 Small serves one request at a time", said)
+        for a, cfg in ((args(parallel=2), mini_cfg), (args(parallel=2), None)):   # (Mini: taken)
+            maya.check_parallel(a, "ik2", cfg)
         maya.check_parallel(args(), "ik2", small_cfg)                     # (not asked: nothing)
 
 

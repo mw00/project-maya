@@ -6320,40 +6320,58 @@ void bind_slot(Model& M, int s) {
     }
     g_slot_cur = s;
 }
-// the slots: n of them, ctx_s positions each (slot 0 the visits' buffers as loaded) -> extra bytes on the device
-size_t slots_init(Model& M, int n, int ctx, int ctx_s) {
+// a slot's parts: each at a 256-byte boundary of the slot's one allocation
+constexpr size_t slot_align(size_t b) { return (b + 255) & ~(size_t) 255; }
+
+// one extra slot's bytes as slots_init allocates them: its sliding layers' rings (a K and a V each) and every visit's
+// short-conv histories, in ONE allocation - not 50 or so small ones, each rounded up by the allocator (a 3090 at 256K:
+// ~340 MB a conversation as separate allocations, 255 MB in one)
+size_t slot_bytes(const Model& M) {
     const Config& c = M.c;
     const size_t KD = (size_t) c.KV * c.D, eb = g_kv_fp8 ? 1 : 2;
-    size_t extra = 0;
+    size_t b = 0;
+    for (const Visit& Vi : M.V) {
+        if (M.L[Vi.l].sliding) b += 2 * slot_align((size_t) Vi.kv_cap * KD * eb);
+        b += 2 * slot_align(3 * KD * 4) + 2 * slot_align(3 * (size_t) c.C * 4);
+    }
+    return b;
+}
+
+// the slots: n of them, ctx_s positions each (slot 0 the visits' buffers as loaded) -> extra bytes on the device.
+// --parallel runs on one GPU (the resident path): each extra slot is one allocation there, zeroed.
+size_t slots_init(Model& M, int n, int ctx, int ctx_s) {
+    const Config& c = M.c;
+    const size_t KD = (size_t) c.KV * c.D, eb = g_kv_fp8 ? 1 : 2, per = slot_bytes(M);
     g_slots.assign(n, std::vector<SlotVisit>(M.V.size()));
     for (size_t v = 0; v < M.V.size(); ++v) {
         Visit& Vi = M.V[v];
         g_slots[0][v] = {Vi.kc8, Vi.vc8, Vi.kc, Vi.vc, Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
-        const bool ring = M.L[Vi.l].sliding;   // (a sliding layer reads its ring modulo kv_cap: a ring a slot)
-        use_dev(M.L[Vi.l].dev);
-        for (int s = 1; s < n; ++s) {
+    }
+    use_dev(0);
+    for (int s = 1; s < n; ++s) {
+        uint8_t* base = dalloc<uint8_t>(per);
+        CU(cudaMemset(base, 0, per));
+        size_t o = 0;
+        auto take = [&](size_t b) { uint8_t* p = base + o; o += slot_align(b); return p; };
+        for (size_t v = 0; v < M.V.size(); ++v) {
+            Visit& Vi = M.V[v];
             SlotVisit& x = g_slots[s][v];
-            if (ring) {
-                if (g_kv_fp8) x.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD), x.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
-                else x.kc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD), x.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
-                extra += 2 * (size_t) Vi.kv_cap * KD * eb;
-            } else {
+            if (M.L[Vi.l].sliding) {   // (a sliding layer reads its ring modulo kv_cap: a ring a slot)
+                const size_t rb = (size_t) Vi.kv_cap * KD * eb;
+                if (g_kv_fp8) x.kc8 = take(rb), x.vc8 = take(rb);
+                else x.kc = (uint16_t*) take(rb), x.vc = (uint16_t*) take(rb);
+            } else {                   // (a full layer: positions [s ctx_s, (s + 1) ctx_s) of the one buffer)
                 const size_t off = (size_t) s * ctx_s * KD;
                 if (g_kv_fp8) x.kc8 = Vi.kc8 + off, x.vc8 = Vi.vc8 + off;
                 else x.kc = Vi.kc + off, x.vc = Vi.vc + off;
             }
-            x.h_k = dalloc<float>(3 * KD), x.h_v = dalloc<float>(3 * KD);
-            x.h_attn = dalloc<float>(3 * (size_t) c.C), x.h_mlp = dalloc<float>(3 * (size_t) c.C);
-            CU(cudaMemset(x.h_k, 0, 3 * KD * 4));
-            CU(cudaMemset(x.h_v, 0, 3 * KD * 4));
-            CU(cudaMemset(x.h_attn, 0, 3 * (size_t) c.C * 4));
-            CU(cudaMemset(x.h_mlp, 0, 3 * (size_t) c.C * 4));
-            extra += (6 * KD + 6 * (size_t) c.C) * 4;
+            x.h_k = (float*) take(3 * KD * 4), x.h_v = (float*) take(3 * KD * 4);
+            x.h_attn = (float*) take(3 * (size_t) c.C * 4), x.h_mlp = (float*) take(3 * (size_t) c.C * 4);
         }
+        if (o != per) die("slots_init: a slot's parts do not add up to slot_bytes");
     }
     (void) ctx;
-    use_dev(0);
-    return extra;
+    return (size_t) (n - 1) * per;
 }
 
 struct ParBufs {
@@ -11490,6 +11508,22 @@ int main(int argc, char** argv) {
                         "stays in VRAM on one GPU (the resident path), with at least 4096 positions each; one at a time\n",
                         g_par);
             g_par = 1;
+        }
+        if (g_par > 1) {
+            // (the extra slots come out of what every expert, the cache and the work buffers leave: as many
+            //  conversations as that holds with kParKeep to spare - a NOTE where it is fewer than asked, not an out of
+            //  memory at the start; a 3090 at 256K holds 7)
+            constexpr size_t kParKeep = (size_t) 128 << 20;
+            size_t fr = 0, tot = 0;
+            CU(mem_info(&fr, &tot));
+            const size_t per = slot_bytes(M);
+            const int fit = 1 + (int) std::min<size_t>(kParMax - 1, fr > kParKeep ? (fr - kParKeep) / per : 0);
+            if (fit < g_par) {
+                std::printf("NOTE maya-ik2: --parallel %d: the VRAM left beside the model holds %d conversations at once "
+                            "(%.2f GiB free, %.2f GiB a conversation)%s\n", g_par, fit, fr / 1073741824.0,
+                            per / 1073741824.0, fit > 1 ? "" : " - one at a time");
+                g_par = fit;
+            }
         }
         if (g_par > 1) {
             ctx_s = ctx / g_par;

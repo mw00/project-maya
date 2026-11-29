@@ -647,8 +647,9 @@ class Steps(unittest.TestCase):
         self.assertIn("streams", F.drafting_off_reason(None, 16, 1048576, "fp8", hip=True))
         self.assertIsNone(F.drafting_off_reason(None, 0, 65536, "fp8"))      # (not known)
 
-    def run_setup(self, gpu, ram=64.0, backend="cuda", **kw):
-        """set_up_ik2 with its steps stubbed: what it hands the drafter step and the config (drafting, drafter)."""
+    def run_setup(self, gpu, ram=64.0, backend="cuda", warns=None, **kw):
+        """set_up_ik2 with its steps stubbed: what it hands the drafter step and the config (drafting, drafter);
+        `warns`: a list its warnings go to."""
         d, gguf = self.files()
         pc = {"gpus": [gpu], "backend": backend}
         seen = {}
@@ -657,7 +658,7 @@ class Steps(unittest.TestCase):
                                lambda *a, **k: seen.update(amd=a[-1]) or seen.setdefault("drafter", d / "mtp.safetensors"))
         cfg = patch.object(maya, "write_config_ik2", lambda a, *r: seen.update(drafting=a.drafting, drafter=r[-1]))
         said = []
-        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(ram, 10.0)),                 patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536),                 stub("ik2_dir", d), stub("tools_step", d), stub("build_step", {}), stub("ik2_model_step", gguf),                 stub("ik2_tokenizer_step", d), stub("ik2_vision_step", None), stub("ablate_step", None), drafter, cfg,                 patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True),                 patch.object(maya, "ok", said.append), patch.object(maya, "warn", lambda *a: None),                 patch.object(maya, "step", lambda *a: None), patch.object(maya, "hip_unified_memory", lambda g: False), patch.object(maya, "WIN", False):
+        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(ram, 10.0)),                 patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536),                 stub("ik2_dir", d), stub("tools_step", d), stub("build_step", {}), stub("ik2_model_step", gguf),                 stub("ik2_tokenizer_step", d), stub("ik2_vision_step", None), stub("ablate_step", None), drafter, cfg,                 patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True),                 patch.object(maya, "ok", said.append), patch.object(maya, "warn", (warns.append if warns is not None else lambda *a: None)),                 patch.object(maya, "step", lambda *a: None), patch.object(maya, "hip_unified_memory", lambda g: False), patch.object(maya, "WIN", False):
             maya.set_up_ik2(self.va(**kw), {})
         return seen, " ".join(said)
 
@@ -686,6 +687,48 @@ class Steps(unittest.TestCase):
             self.assertEqual(seen["drafter"].name, "mtp.safetensors", gpu)
             self.assertEqual(seen["amd"], backend == "hip", gpu)        # (the drafter step picks the form by it)
             self.assertNotIn("drafting off", said)
+
+    def test_setup_parallel_said_where_it_runs(self):
+        """--parallel N: where every expert stays in VRAM on one GPU, each conversation's share of the context said;
+        elsewhere (the offload path, a share under 4096 positions) the warning that it answers one at a time."""
+        warns = []
+        _, said = self.run_setup(card(24), warns=warns, parallel=2)
+        self.assertIn("answers at once: 2 (--parallel): each conversation up to 32,768 tokens", said)
+        self.assertFalse([w for w in warns if "--parallel" in w], warns)
+        for gpu, n, why in ((card(16), 2, "not every expert fits in VRAM"),
+                            (card(24), 32, "2,048 positions a conversation is under 4,096")):
+            warns.clear()
+            _, said = self.run_setup(gpu, warns=warns, parallel=n)
+            self.assertNotIn("answers at once", said)
+            self.assertTrue(any(why in w and "answers one at a time" in w for w in warns), (gpu, warns))
+        warns.clear()
+        _, said = self.run_setup(card(24), warns=warns)               # (not asked: nothing said)
+        self.assertNotIn("parallel", said + " ".join(warns))
+
+    def test_the_config_with_parallel(self):
+        """--parallel N written into the config's args once; a setup again without it keeps it (the Models page's
+        Answers at once too); a new N replaces it."""
+        d, gguf = self.files()
+        tok = d / "maya-ik2" / "tokenizer"
+        tok.mkdir(parents=True)
+        (tok / "vocab.json").write_text("{}", encoding="utf-8")
+        pc = {"gpus": [card(24)], "backend": "cuda"}
+        write = lambda a: maya.write_config_ik2(a, pc, {}, gguf, tok, 262144, self.root / "models", d)   # noqa: E731
+        said = []
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "ok", said.append), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = write(args(parallel=4))
+            self.assertEqual(maya.read_json(path)["args"][-2:], ["--parallel", "4"])
+            said.clear()
+            write(args())
+            self.assertEqual(maya.read_json(path)["args"][-2:], ["--parallel", "4"])
+            self.assertIn("kept from the config before: --parallel 4", said)
+            said.clear()
+            write(args(parallel=2))
+            cfg_args = maya.read_json(path)["args"]
+            self.assertEqual((cfg_args.count("--parallel"), cfg_args[-1]), (1, "2"))
+            self.assertFalse(any("--parallel" in s for s in said if s.startswith("kept")), said)
+        self.assertEqual(maya.parallel_of(maya.read_json(path)), 2)
 
     def va(self, **kw):
         return args(**dict(dict(rebuild=False, download_model=False, yes=False), **kw))
@@ -786,6 +829,12 @@ class Steps(unittest.TestCase):
             cmd, env, info = maya.server_command(path, a)
         self.assertIn("serve", " ".join(cmd))
         self.assertEqual((info["model"], info["label"]), ("inkling-2-mini", "Inkling 2 Mini · Maya-L"))
+        for n in (4, 2):                                       # (--parallel at a start: kept in the config, once)
+            a.parallel = n
+            maya.server_command(path, a)
+            cfg_args = maya.read_json(path)["args"]
+            self.assertEqual((cfg_args.count("--parallel"), cfg_args[-1]), (1, str(n)))
+        a.parallel = None
         gguf.unlink()                                          # (its GGUF gone: said, not started)
         out = refusal(lambda: maya.server_command(path, a))
         self.assertIn("the model's GGUF file is missing", out)

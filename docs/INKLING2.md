@@ -464,6 +464,28 @@ A conversation taken up gives the same tokens as one that never left: 200 greedy
 the 24 GB card, and without it on `IK2_VRAM_GB=8`'s offload path, where the K / V rows lent to experts are given back
 first.
 
+**Several conversations at once: `--parallel N`** (1-8; Inkling 2 Mini). `./maya.sh --setup --model inkling-2-mini
+--parallel 4`, or `./maya.sh --parallel 4` on a start (Windows: `START-MAYA.bat`), writes it into the config's `"args"`,
+and a setup again keeps it (the dashboard's Models page: Answers at once). The engine then decodes up to N
+conversations together, each in a slot of its own: the context is shared out between them (256K with `--parallel 4`:
+64K each), a sliding window and short-convolution states each, the dense weights read once for all of them, and every
+conversation gets the tokens it would get alone. It runs where every expert stays in VRAM on one GPU and each slot
+has at least 4,096 positions; elsewhere (the offload path, two GPUs, a streamed cache) the engine says so with a NOTE
+and answers one at a time, and the setup says which before it writes the config. Each conversation after the first
+takes one allocation for its sliding windows' rings and short-convolution states (0.24 GiB with FP8 K / V), made
+after every expert is in VRAM: the engine starts as many as the VRAM left then holds with 128 MiB to spare, and says
+so with a NOTE where that is fewer than N (an RTX 3090 at 256K, FP8: 7). Drafting and the session cache are off while
+N is above 1. Inkling 2 Small answers one request at a time.
+
+Measured on an RTX 3090 (300 W cap, 256K, FP8 K / V, unsloth UD-Q4_K_XL, greedy, the same eight chats - code, prose,
+a tool call, thinking): every answer the same tokens as alone on `--parallel 1` (drafting off and on), at 2, 4, 6 and
+7 at once. One chat alone 124 tok/s on `--parallel 1` without drafting (about 155 with DSpark), 110 on `--parallel 4`;
+2 at once 137 tok/s in all, 4 at once 154, 7 at once 160 (each 25-31). More chats than slots wait their turn; a
+conversation's next turn takes its slot's cache up; a client that goes away mid-answer frees its slot. A long prompt
+read in one slot holds the others to one token a prompt pass (a 30K-token prompt: two short chats at 10-13 tok/s for
+16 s); `IK2_PAR_DECODE_PCT=50` gives them half of that time (the same short chats done in 5 s at 44-49 tok/s, the long
+prompt's first token 17.4 s instead of 16.1; the same tokens).
+
 **Smaller cards: the offload path.** Where the experts do not all fit (an 8, 12 or 16 GB card, or a 24 GB one past
 its context), tokens still take the resident path's launches, one CUDA graph a token, with a tier of the experts in
 VRAM - the ones Maya's profile (`data/expert-profile-ik2mini.bin`, prompts and answers over code, docs and a tool
