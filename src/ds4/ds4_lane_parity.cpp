@@ -501,7 +501,6 @@ void pick_form() {
     if ((f != nullptr && std::atoi(f) != 0) || !cpu_avx2()) return;
     std::mt19937 rng(0x644u);
     bool same = true;
-    static constexpr int ks_mx[] = {256, 1056, 1152, 1248, 2304, 5120}, ks_iq[] = {256, 2304, 5120};
 #ifdef MAYA_LING_SWIGLU   // (maya-ling only: the k lists live in a vector; every other engine takes the #else)
     for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4}) {
         // (MXFP4 too in the band sizes a tensor-parallel member's FFN takes: 32-value blocks, not a multiple of 256 -
@@ -510,6 +509,7 @@ void pick_form() {
                                                      : std::vector<int>{256, 2304, 5120};
         for (int k : ks) {
 #else
+    static constexpr int ks_mx[] = {256, 1056, 1152, 1248, 2304, 5120}, ks_iq[] = {256, 2304, 5120};
     for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4})
         // (the lists named: a range-for over a ternary of initializer_list keeps the lists' object but not their
         //  backing arrays - a pre-C++23 dangle that left k garbage on gcc 13, a std::length_error at load - so the
