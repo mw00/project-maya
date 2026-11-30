@@ -11903,11 +11903,11 @@ int main(int argc, char** argv) {
             const char* wd = getenv("IK2_WATCHDOG_S");
             // (starts=1: GEN's starts= is read - the server's required tool call, Service.prepare)
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s starts=1 think=1\n",
+                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s starts=1 think=1 lane=%d\n",
                         g_kv_fp8 ? "fp8" : "f16", ctx,
                         g_two.on ? 1 + g_n_peer : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
-                        g_fast ? "resident" : g_off ? "offload" : "cache");
+                        g_fast ? "resident" : g_off ? "offload" : "cache", g_off && g_lane ? 1 : 0);
             // what fills each GPU (the Monitor's map): the dense weights, the experts' pool, the K / V cache
             // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes; more: each one's)
             for (int d = 0; d < (g_two.on ? 1 + g_n_peer : n_gpu); ++d) {
@@ -11994,6 +11994,27 @@ int main(int argc, char** argv) {
         // STAT's expert tiers and K / V figures (the Monitor's "Where the experts live", Throughput and Context): the
         // experts in VRAM and in RAM (count, GB), the share of the picks VRAM held and those a token fetched from RAM or
         // ran on the CPU lane since the last reading; the positions held, the cache's size
+        // GPU 0's offload counters with the split's own fetches folded in: GPU 0 counts every pick, and a pick another
+        // GPU took from RAM (IK2_SPLIT_FETCH's peers, IK2_PART's parts - kHeldElsewhere / kFetchHere in its table)
+        // as held - those picks (theirs less the ones found in their staging) move from held to fetched
+        auto off_now = [&]() -> k::OffCount {
+            k::OffCount oc{};
+            CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            auto fold = [&](const k::OffCount* d, int dev) {
+                if (!d) return;
+                k::OffCount a{};
+                CU(cudaSetDevice(dev));
+                CU(cudaMemcpy(&a, d, sizeof a, cudaMemcpyDeviceToHost));
+                const unsigned long long took = a.picks > a.stage ? a.picks - a.stage : 0;
+                oc.tier -= std::min(oc.tier, took);
+                oc.fetched += a.fetched, oc.bytes += a.bytes;
+            };
+            if (g_mpart.on) fold(g_mpart.g0.cnt, 0);
+            for (int q = 0; g_pfetch && q < g_n_peer; ++q) fold(g_peer[q].cnt, g_peer[q].dev);
+            CU(cudaSetDevice(g_cur));
+            return oc;
+        };
         k::OffCount oc_prev{};
         double ec_h_prev = ec_sum([](ExpertCache& e) { return e.hits; });
         double ec_m_prev = ec_sum([](ExpertCache& e) { return e.misses; });
@@ -12008,11 +12029,11 @@ int main(int argc, char** argv) {
             nv = std::min(nv, c.n_layer * c.E);
             double hit = 1, fetch = 0, cpu = 0;
             if (g_off) {
-                k::OffCount oc{};
-                CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
-                CU(cudaStreamSynchronize(g_s));
+                const k::OffCount oc = off_now();
                 const double p = (double) (oc.picks - oc_prev.picks);
-                if (p > 0) hit = (double) (oc.tier - oc_prev.tier + oc.stage - oc_prev.stage) / p;
+                if (p > 0)
+                    hit = std::min(1.0, std::max(0.0, ((double) oc.tier - (double) oc_prev.tier + (double) oc.stage -
+                                                       (double) oc_prev.stage) / p));
                 if (toks > 0) fetch = (double) (oc.fetched - oc_prev.fetched) / toks, cpu = (double) (oc.cpu - oc_prev.cpu) / toks;
                 oc_prev = oc;
             } else if (!g_fast) {
@@ -12031,9 +12052,7 @@ int main(int argc, char** argv) {
         // a request's expert picks found in VRAM and all of them, as counters (DONE's last two fields: the differences)
         auto pick_counts = [&](int decoded, unsigned long long& h, unsigned long long& n) {
             if (g_off) {
-                k::OffCount oc{};
-                CU(cudaMemcpyAsync(&oc, g_offs.cnt, sizeof oc, cudaMemcpyDeviceToHost, g_s));
-                CU(cudaStreamSynchronize(g_s));
+                const k::OffCount oc = off_now();
                 h = oc.tier + oc.stage, n = oc.picks;
             } else if (g_fast) {
                 h = n = (unsigned long long) decoded * c.n_visit * c.K;
@@ -12547,7 +12566,7 @@ int main(int argc, char** argv) {
                 sctl.begin((int) ids.size());
             }
             int stat_n = 0;      // (the tokens and the time at the last STAT: its rate the interval's)
-            double stat_t = 0;
+            double stat_t = 0, stat_t0 = 0;   // (stat_t0: the first answer token's time)
             auto stat_line = [&](int made, double t_now) {
                 const double dt = t_now - stat_t;
                 const int dn = made - stat_n;
@@ -12560,8 +12579,12 @@ int main(int argc, char** argv) {
                                   req_draft_s * 1e3, req_verify_s * 1e3);
                     dr = b;
                 }
-                std::printf("STAT tok_s=%.1f ms_tok=%.2f active=1 %s%s\n", dt > 0 && dn > 0 ? dn / dt : 0.0,
-                            dn > 0 ? dt * 1e3 / dn : 0.0, tier_kv(dn, (long long) hist.size()).c_str(), dr.c_str());
+                // (a reading right after the last - the answer's stop token just after a window's STAT: one token in
+                //  microseconds - says nothing of the rate: the answer's own since its first token instead)
+                const bool brief = dt < 0.25 && made > 0 && t_now > stat_t0;
+                const double rt = brief ? made / (t_now - stat_t0) : dt > 0 && dn > 0 ? dn / dt : 0.0;
+                std::printf("STAT tok_s=%.1f ms_tok=%.2f active=1 %s%s\n", rt, rt > 0 ? 1e3 / rt : 0.0,
+                            tier_kv(dn, (long long) hist.size()).c_str(), dr.c_str());
                 stat_n = made, stat_t = t_now;
             };
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -12762,7 +12785,7 @@ int main(int argc, char** argv) {
                 return pick_among(o, cd, temp, [&](std::vector<std::pair<float, int>>& x) { return pick_top(x); });
             };
             int greedy_tok = temp <= 0 && !last.empty() ? (starts.on() ? among(last.data()) : pick(last.data())) : -1;
-            stat_t = t1;
+            stat_t = stat_t0 = t1;
             unsigned long long ph0 = 0, pn0 = 0;
             pick_counts(0, ph0, pn0);
             for (int i = 0; i < max_new; ++i) {
@@ -12771,7 +12794,9 @@ int main(int argc, char** argv) {
                     reason = "cancelled";
                     break;
                 }
-                if (serve_maya && !req_spec && n_out && n_out % 32 == 0) stat_line(n_out, now());
+                // (a STAT every 32 tokens - drafting or not: with drafting on, the plain steps between its windows
+                //  printed none, and an answer that drafted little left the Monitor's tiers a minute stale)
+                if (serve_maya && n_out - stat_n >= 32) stat_line(n_out, now());
                 const int tok = temp <= 0             ? greedy_tok
                                 : pending_sample >= 0 ? pending_sample
                                 : starts.on()         ? among(last.data())
@@ -12821,7 +12846,7 @@ int main(int argc, char** argv) {
                         hist.push_back(next[j]);
                         lk.append(next[j]);
                     }
-                    if (serve_maya && req_rounds % 8 == 0) stat_line(n_out + (int) next.size() - 1, now());
+                    if (serve_maya && n_out + (int) next.size() - 1 - stat_n >= 32) stat_line(n_out + (int) next.size() - 1, now());
                     std::fflush(stdout);
                     n_out += (int) next.size() - 1;
                     i += (int) next.size() - 1;

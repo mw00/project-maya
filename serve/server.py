@@ -1200,7 +1200,9 @@ class StrataEngine:
                 print("[maya] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
+                    k, eq, v = kv.partition("=")
+                    if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
+                        continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
