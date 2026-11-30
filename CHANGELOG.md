@@ -6,7 +6,18 @@ only what changed and starts; the model is not downloaded again.
 
 ## v1.1.87 - 2026-11-30
 
-PLACEHOLDER: the release notes of v1.1.87 go here (not final).
+The dashboard no longer keeps offering an update you already have; Inkling 2 Small starts short prompts sooner on several GPUs and its Monitor page shows the right numbers; a Q8_0 drafter stays in 8 bits on every NVIDIA card; and five community fixes.
+
+- **Fix: the dashboard kept offering v1.1.86 after you had updated to it**, and each click on Update loaded the model again. The update check now skips a release the folder already holds (#1411).
+- **Inkling 2 Small on several GPUs: short prompts start sooner.** A prompt of up to 64 tokens now reads its experts through every GPU, as longer prompts already did, with the same answers.
+- **Inkling 2 Small on several GPUs: the Monitor page shows the right numbers.** Experts in VRAM are counted on every card, GPU 0's memory is listed part by part with the drafter named, and VRAM hit, From RAM and the decode figure with drafting are now true (#1415's first commit, and ours).
+- **Inkling 2: a Q8_0 drafter stays in 8 bits on older NVIDIA cards too** (it was expanded to 16 bits there), so it takes less VRAM and more experts fit, with the same answers. A Q8_0 drafter for Inkling 2 Small is in peasantsmith/Inkling-2-Small-GGUF (`dspark-Inkling-2-Small-Q8_0.gguf`); point `--draft` at it.
+- **Inkling 2: `--drafting auto` measures again after each update**, once, so a choice made by an older release is not reused.
+- **Fix: Inkling 2 tool results keep the tool's name and call id**, as the model's own template expects (#1395).
+- **Fix: a crash at load on builds made with gcc 13** (#1416).
+- **Fix: GLM answers that quote a `</think>` tag** keep it in the reasoning (#1407).
+- **Docs:** per-service GPU allowlisting with ROCm (#1408), and `MAYA_DS4_ARENA_THP=1` for systems where THP defrag is `defer` or `never` (#1391).
+- **Credits.** @needmorevram (#1415), @eddiefleurent (#1395), @yeze (#1416), @jorphex (#1407), @LostVector (#1408), @linus-aegu (#1391).
 
 ## v1.1.86 - 2026-11-29
 
