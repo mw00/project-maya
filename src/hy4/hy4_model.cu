@@ -8153,9 +8153,9 @@ struct Model::Impl {
                 std::fill(l.lend_e.begin(), l.lend_e.end(), -1);
                 std::fill(l.lend_h.begin(), l.lend_h.end(), 0ull);
                 l.n_lend = 0;
-                (void) cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * NE, cudaMemcpyHostToDevice);
-                (void) cudaMemcpy(l.lend_d, l.lend_h.data(), sizeof(unsigned long long) * l.lend_h.size(),
-                                  cudaMemcpyHostToDevice);
+                (void) cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * NE, cudaMemcpyHostToDevice, gp.s);
+                (void) cudaMemcpyAsync(l.lend_d, l.lend_h.data(), sizeof(unsigned long long) * l.lend_h.size(),
+                                       cudaMemcpyHostToDevice, gp.s);
             }
             std::fill(lg.rec_st.begin(), lg.rec_st.end(), 0);
             std::fill(lg.rec_il.begin(), lg.rec_il.end(), -1);
@@ -8166,7 +8166,8 @@ struct Model::Impl {
             lg.pub_lo = 0;
             lg.susp = false;
             lend_carve(gp, (size_t) Tc, true);
-            (void) cudaMemset(gp.arena, 0, gp.full_b);   // (no record's bytes left in the prompt's buffers)
+            (void) cudaMemsetAsync(gp.arena, 0, gp.full_b, gp.s);   // (no record's bytes left in the prompt's buffers)
+            (void) cudaStreamSynchronize(gp.s);   // (the maps and the zeroes before the GPU's next kernels, as vis_encode)
         }
         std::fill(lend_busy.begin(), lend_busy.end(), 0);
         lend_on = false;
