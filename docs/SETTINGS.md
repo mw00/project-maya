@@ -3368,6 +3368,23 @@ inconclusive because the controls drifted. These are limited model measurements,
 a general speed guarantee. Full-vocabulary diagnostic dumps matched across settings and repeats on the tested
 states; other GPU architectures and broader workloads remain unvalidated.
 
+## HIP EXL3 nontemporal weight loads (opt-in)
+
+`DS4_EXL3_NT` makes the EXL3 decode kernels of a device read their weight tiles as nontemporal loads. On gfx11 these
+are `slc dlc` loads: hit-evict in L0 and L1, stream in L2, and no allocation in the MALL (Infinity Cache), so weights a
+decode step reads once do not displace what the device reads again. The values are the same, so outputs are identical.
+
+| Value | Kernels |
+|---|---|
+| `0` (default) | none |
+| `1` | expert windows (`win_gu`, `win_down` and their mixed-K forms) |
+| `2` | dense matrix-vector jobs (`mv_kernel`) |
+| `3` | both |
+
+`DS4_EXL3_NT<dev>` (for example `DS4_EXL3_NT2=1`) sets it for one device and takes precedence over `DS4_EXL3_NT`. A
+window whose groups take more than one pass of eight entries reads its tiles again and keeps the cached loads. Each
+name also works as `MAYA_DS4_EXL3_NT` / `MAYA_DS4_EXL3_NT<dev>`, which wins over the bare one.
+
 ## AMD: setting up with a ROCm older than 7
 
 The HIP setup takes ROCm 7 or newer. A distribution's own ROCm 6.x packages (Debian's 6.4 under `/usr`, hipBLAS 2.x) are
