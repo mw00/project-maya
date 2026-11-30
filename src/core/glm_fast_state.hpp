@@ -930,6 +930,10 @@ struct Glm5Model::FastState {
         float* wh = nullptr;                // EXL3: [tmax * 8][n_ff] each entry's h (F32)
         unsigned long long* grp_ptr = nullptr;
         int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
+        unsigned long long* grp_ptr2 = nullptr;
+        int *grp_start2 = nullptr, *grp_ent2 = nullptr, *n_groups2 = nullptr;
+        cudaStream_t fetch_s = nullptr;
+        cudaEvent_t ev_routed = nullptr, ev_fetched = nullptr;
         float* hc_part = nullptr;           // [tmax][hc_part_n]: each token's own hc partials (win_hc_rows: the
         size_t hc_part_n = 0;               // window's tokens' hyper-connections in one launch, gf::hc_rows)
         uint8_t* hc_ctr = nullptr;          // [tmax] barrier counters 64 bytes apart, zeroed once

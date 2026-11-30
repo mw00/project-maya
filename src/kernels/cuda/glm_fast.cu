@@ -4020,7 +4020,13 @@ struct RouteArgs {
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
+    int* scr_eid = nullptr;             // optional [kWinScrSlots]: expert id in each active scratch slot for window dedup
 };
+
+// Matches F->md.scratch[8] and Wm.scr_h own-slot mask (bits 8..15) on main;
+// widen to 16 when paired with #1402.
+static constexpr int kWinScrSlots = 8;
+static constexpr unsigned int kWinScrMask = (1u << kWinScrSlots) - 1u;
 
 // kExt: the glm-dsa additions to the route - the HF weight normalisation (norm_mode, B5.1) and the bench mode's random
 // ids (rand_seed, B15.7) - are compiled into their own instance only.  moe_route launches kExt = false for Maya's
@@ -4162,7 +4168,21 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     if (tid < a.k && tid < 8) {
         const int e = s_ids[tid];
         const size_t key = (size_t) a.layer * E + (size_t) (e >= 0 && e < E ? e : 0);
-        s_tab[tid] = a.d.tab[key];
+        unsigned long long tab_p = a.d.tab[key];
+        if (tab_p == 0ull && e >= 0 && a.scr_used != nullptr && a.scr_eid != nullptr) {
+            const unsigned int u = *a.scr_used;
+            const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
+            const unsigned int active = own ? (u & own) : (u & kWinScrMask);
+            if (active != 0u) {
+                for (int j = 0; j < kWinScrSlots; ++j) {
+                    if (((active >> j) & 1u) && a.scr_eid[j] == e) {
+                        tab_p = a.d.scratch[j];
+                        break;
+                    }
+                }
+            }
+        }
+        s_tab[tid] = tab_p;
         s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
     }
     __syncthreads();
@@ -4371,22 +4391,23 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         // a verify window: a scratch slot no earlier token of the layer took
                         const unsigned int u = *a.scr_used;
                         int j = 0;
-                        while (j < 8 && ((u >> j) & 1u)) ++j;
-                        if (j < 8) {
+                        while (j < kWinScrSlots && ((u >> j) & 1u)) ++j;
+                        if (j < kWinScrSlots) {
                             *a.scr_used = u | (1u << j);
+                            if (a.scr_eid != nullptr) a.scr_eid[j] = src != 0ull ? s_ids[i] : -1;
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
-                            // a staggered group (bits 8-15 of the word: its own slots) reuses one of ITS slots: the
+                            // a staggered group (own-slot bits of the word: its own slots) reuses one of ITS slots: the
                             // other group's still hold the experts of a layer it has yet to compute - maybe of another
                             // type, whose garbage can be non-finite, and after a non-finite route every later one is
                             // refused (the redo too)
-                            const unsigned int own = (u >> 8) & 0xFFu;
+                            const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
                             int f = i;
                             if (own != 0u) {
                                 const int n = i % __popc(own);
                                 f = 0;
-                                for (int c = 0; f < 8; ++f)
+                                for (int c = 0; f < kWinScrSlots; ++f)
                                     if (((own >> f) & 1u) && c++ == n) break;
                             }
                             ptr = a.d.scratch[f];
@@ -4564,6 +4585,730 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
 #undef ROUTE_MARK
 }
 
+struct RouteWinArgs {
+    const float* logits;
+    const float* bias;
+    int n_expert, k;
+    float w_scale;
+    int norm_w;
+    int layer;
+    const float* x;
+    int n_embd;
+    MoeDev md;
+    unsigned long long* mplan_ptr;
+    float* mplan_w;
+    int* mplan_id;
+    unsigned long long* mfetch;
+    int* mcpu_flag;
+    unsigned int* cpu_seq_w;
+    const float* sh_gate;
+    const float* sh_up;
+    float sh_limit;
+    int n_ff_sh;
+    uint8_t* sh_hq;
+    size_t sh_hq_stride;
+    int skip_from;
+    unsigned long long cpu_plan;
+    int promote_min;
+    unsigned int* scr_used;
+    int* scr_eid;
+    int reset_scr;
+    int t0, T;
+    int rank_sel;
+    int sh_blocks;
+    int global_route;
+    int pcie_cap;
+    int pcie_promo_only;
+    int pcie_scratch_min_freq;
+    int pcie_pct;
+    int pcie_promo_cap;
+};
+
+__global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(const MAYA_GRID_CONSTANT RouteWinArgs a) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (blockIdx.x > 0) {
+        const int idx = (int) blockIdx.x - 1;
+        const int ti = idx / a.sh_blocks;
+        const int bi = idx % a.sh_blocks;
+        if (ti >= a.T) return;
+        const int i = bi * ROUTE_THREADS + tid;
+        if (i >= a.n_ff_sh) return;
+        const int t = a.t0 + ti;
+        const float* sg = a.sh_gate + (size_t) t * a.n_ff_sh;
+        const float* su = a.sh_up + (size_t) t * a.n_ff_sh;
+        block_q8_1* hq = (block_q8_1*) (a.sh_hq + (size_t) t * a.sh_hq_stride);
+        const float g = fminf(sg[i], a.sh_limit);
+        const float u = fminf(fmaxf(su[i], -a.sh_limit), a.sh_limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + i / 32, lane);
+        return;
+    }
+
+    const int E = a.n_expert;
+    __shared__ float s_p[512];
+    __shared__ __align__(16) float s_sel[512];
+    __shared__ float s_bv[32];
+    __shared__ int s_bi[32];
+    __shared__ int s_ids_t[8];
+    __shared__ int s_w_ids[16][8];
+    __shared__ float s_w_w[16][8];
+    __shared__ unsigned long long s_w_tab[16][8], s_w_rtab[16][8];
+    __shared__ unsigned int s_w_cnt[16][8];
+    __shared__ uint8_t s_w_ho[16][8];
+    __shared__ int s_w_bad[16];
+    __shared__ int s_w_umap[16][8];
+    __shared__ int s_u_eid[128];
+    __shared__ uint8_t s_u_freq[128], s_u_promo[128], s_u_claimed[128];
+    __shared__ unsigned int s_u_rc[128];
+    __shared__ unsigned long long s_u_rtab[128], s_u_ptr[128];
+    __shared__ unsigned long long s_sp[kSpares];
+    __shared__ int s_scr_eid[kWinScrSlots];
+    __shared__ unsigned int s_u, s_seq_base;
+    __shared__ unsigned long long s_plan[8], s_fsrc[8], s_pp[8], s_cs[8];
+    __shared__ unsigned int s_mask, s_fetch, s_promo, s_cpu;
+    __shared__ int s_bad;
+    __shared__ MoeRequest* s_pub_rq[16];
+    __shared__ unsigned int s_pub_seq[16];
+    constexpr int kHeadWords = (int) (offsetof(MoeRequest, x) / 8);
+    __shared__ unsigned long long s_rq[kHeadWords];
+
+    unsigned long long* const spares = a.md.tab + 2 * (size_t) a.md.n_keys + (size_t) a.layer * kSpares;
+    if (tid == 0) {
+        s_bad = a.md.route_err_d != nullptr ? (*a.md.route_err_d != 0 ? 1 : 0)
+                                            : (a.md.route_error != nullptr && *a.md.route_error != 0 ? 1 : 0);
+        s_seq_base = *a.md.seq;
+        s_u = a.scr_used != nullptr ? (a.reset_scr ? 0u : *a.scr_used) : 0u;
+    }
+    if (tid < kSpares) s_sp[tid] = spares[tid];
+    if (tid >= 32 && tid < 32 + kWinScrSlots)
+        s_scr_eid[tid - 32] = a.scr_eid != nullptr ? a.scr_eid[tid - 32] : -1;
+    __syncthreads();
+
+    const size_t lk = (size_t) a.layer * E;
+    const int win_n = a.t0 + a.T;
+
+    // Pass 1: top-k selection, weight normalization, VRAM/RAM table lookup & dcnt updates for all T tokens
+    for (int ti = 0; ti < a.T; ++ti) {
+        const int t = a.t0 + ti;
+        const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
+        if (a.md.dcnt != nullptr && (seq_t & 4095u) == 0u) {
+            for (int i = tid; i < a.md.n_keys; i += ROUTE_THREADS) a.md.dcnt[i] >>= 1;
+            __syncthreads();
+        }
+        const float* const lg = a.logits + (size_t) t * E;
+        for (int e = tid; e < E; e += ROUTE_THREADS) {
+            const float p = 1.0f / (1.0f + expf(-lg[e]));
+            s_p[e] = p;
+            s_sel[e] = a.bias ? p + a.bias[e] : p;
+            if (!isfinite(lg[e]) || !isfinite(s_sel[e])) atomicMax(&s_bad, 1);
+        }
+        __syncthreads();
+        if (a.rank_sel) topk_rank(s_sel, E, a.k, s_ids_t);
+        else if (E <= 512) topk_warp(s_sel, E, a.k, s_ids_t);
+        else topk_argmax(s_sel, E, a.k, s_ids_t, s_bv, s_bi);
+        if (tid == 0) {
+            for (int i = 0; i < a.k; ++i)
+                if (s_ids_t[i] < 0 || s_ids_t[i] >= E) atomicMax(&s_bad, 1);
+            s_w_bad[ti] = s_bad;
+        }
+        __syncthreads();
+        if (s_w_bad[ti] != 0) continue;
+
+        if (tid < 32) {
+            const float pv = tid < a.k ? s_p[s_ids_t[tid]] : 0.0f;
+            double sum = 0.0;
+            for (int i = 0; i < a.k; ++i) sum += (double) __shfl_sync(0xffffffffu, pv, i);
+            const float inv_w = (float) (!a.norm_w ? 1.0 : 1.0 / fmax(sum, 6.103515625e-5));
+            if (tid < a.k && tid < 8) {
+                const int e = s_ids_t[tid];
+                const size_t key = lk + (size_t) e;
+                s_w_ids[ti][tid] = e;
+                s_w_w[ti][tid] = (float) ((double) pv * inv_w * a.w_scale);
+                unsigned long long tab_p = a.md.tab[key];
+                if (tab_p == 0ull && e >= 0 && a.scr_used != nullptr && a.scr_eid != nullptr) {
+                    const unsigned int u = s_u;
+                    const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
+                    const unsigned int active = own ? (u & own) : (u & kWinScrMask);
+                    if (active != 0u) {
+                        for (int j = 0; j < kWinScrSlots; ++j) {
+                            if (((active >> j) & 1u) && s_scr_eid[j] == e) {
+                                tab_p = a.md.scratch[j];
+                                break;
+                            }
+                        }
+                    }
+                }
+                s_w_tab[ti][tid] = tab_p;
+                s_w_rtab[ti][tid] = a.md.tab[(size_t) a.md.n_keys + key];
+                const unsigned int c = a.md.dcnt != nullptr ? ++a.md.dcnt[key] : 0u;
+                s_w_cnt[ti][tid] = c;
+                s_w_ho[ti][tid] = a.md.helper_owned ? a.md.helper_owned[key] : (uint8_t) 0;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Pass 1.5: Window-global deduplication & PCIe/CPU assignment (ZERO CPU/PCIe duplicates!)
+    if (tid == 0) {
+        int nu = 0;
+        for (int ti = 0; ti < a.T; ++ti) {
+            if (s_w_bad[ti] != 0) continue;
+            for (int i = 0; i < a.k; ++i) {
+                s_w_umap[ti][i] = -1;
+                if (i >= a.skip_from || s_w_tab[ti][i] != 0ull || s_w_rtab[ti][i] == 0ull || s_w_ho[ti][i] != 0)
+                    continue;
+                const int e = s_w_ids[ti][i];
+                int u = 0;
+                while (u < nu && s_u_eid[u] != e) ++u;
+                if (u == nu) {
+                    s_u_eid[nu] = e;
+                    s_u_freq[nu] = 0;
+                    s_u_rc[nu] = 0u;
+                    s_u_rtab[nu] = s_w_rtab[ti][i];
+                    s_u_ptr[nu] = 0ull;
+                    s_u_promo[nu] = 0;
+                    s_u_claimed[nu] = 0;
+                    ++nu;
+                }
+                ++s_u_freq[u];
+                if (s_w_cnt[ti][i] > s_u_rc[u]) s_u_rc[u] = s_w_cnt[ti][i];
+                s_w_umap[ti][i] = u;
+            }
+        }
+        int next_spare = 0;
+        int budget = a.pcie_cap >= 0 ? a.pcie_cap : kWinScrSlots;
+        if (a.pcie_pct > 0) {
+            int n_promo_cand = 0;
+            for (int u = 0; u < nu; ++u)
+                if (a.promote_min <= 1 || s_u_rc[u] >= (unsigned int) a.promote_min) ++n_promo_cand;
+            const int bal = (nu * a.pcie_pct + 50) / 100;
+            const int pf = n_promo_cand < a.pcie_promo_cap ? n_promo_cand : a.pcie_promo_cap;
+            int want = bal > pf ? bal : pf;
+            if (want < budget) budget = want;
+        }
+        for (int pick = 0; pick < budget && pick < nu; ++pick) {
+            while (next_spare < kSpares && s_sp[next_spare] == 0ull) ++next_spare;
+            const bool have_spare = next_spare < kSpares;
+            int best_u = -1;
+            unsigned int best_sc = 0u;
+            for (int u = 0; u < nu; ++u) {
+                if (s_u_ptr[u] != 0ull) continue;
+                const bool can_promo = have_spare && (a.promote_min <= 1 || s_u_rc[u] >= (unsigned int) a.promote_min);
+                const bool can_scratch = (a.scr_used != nullptr) &&
+                                         (!a.pcie_promo_only || ((int) s_u_freq[u] >= a.pcie_scratch_min_freq));
+                if (!can_promo && !can_scratch) continue;
+                const unsigned int sc = (can_promo ? 1000000u : 0u) + (unsigned int) s_u_freq[u] * 10000u +
+                                        (s_u_rc[u] < 9999u ? s_u_rc[u] : 9999u) + 1u;
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_u = u;
+                }
+            }
+            if (best_u < 0) break;
+            const bool do_promo = have_spare && (a.promote_min <= 1 || s_u_rc[best_u] >= (unsigned int) a.promote_min);
+            if (do_promo) {
+                const unsigned long long ptr = s_sp[next_spare];
+                s_sp[next_spare] = 0ull;
+                spares[next_spare] = 0ull;
+                a.md.tab[lk + (size_t) s_u_eid[best_u]] = ptr;
+                s_u_ptr[best_u] = ptr;
+                s_u_promo[best_u] = 1;
+            } else if (a.scr_used != nullptr) {
+                const unsigned int u_bits = s_u;
+                int j = 0;
+                while (j < kWinScrSlots && ((u_bits >> j) & 1u)) ++j;
+                if (j < kWinScrSlots) {
+                    s_u = u_bits | (1u << j);
+                    if (a.scr_eid != nullptr) s_scr_eid[j] = s_u_eid[best_u];
+                    s_u_ptr[best_u] = a.md.scratch[j];
+                    s_u_promo[best_u] = 0;
+                } else {
+                    break;   // scratch full -> leave remaining misses on CPU (0 clashes!)
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: emit per-token plans, fetch lists (deduplicated), and host ring requests
+    for (int ti = 0; ti < a.T; ++ti) {
+        const int t = a.t0 + ti;
+        const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
+        MoeRequest* const rq = ring_entry(a.md.ring, seq_t, a.md.ring_n, a.md.ring_stride);
+        unsigned int* const cseq_t = (t == 0) ? a.md.cpu_seq : (a.cpu_seq_w + 16 * t);
+        if (s_w_bad[ti] != 0) {
+            if (tid == 0) {
+                if (a.md.route_error != nullptr && *a.md.route_error == 0) *a.md.route_error = 4 * a.layer + s_w_bad[ti];
+                if (a.md.route_err_d != nullptr && *a.md.route_err_d == 0) *a.md.route_err_d = 4 * a.layer + s_w_bad[ti];
+                *a.md.wait_seq = 0u;
+                if (cseq_t != nullptr) *cseq_t = 0u;
+                a.mcpu_flag[t] = 0;
+                *a.md.pf_n = 0;
+                for (int i = 0; i < a.k; ++i) {
+                    a.mplan_ptr[8 * t + i] = a.mfetch[8 * t + i] = 0ull;
+                    a.mplan_w[8 * t + i] = 0.0f;
+                    a.mplan_id[8 * t + i] = -1;
+                }
+                rq->layer = a.layer;
+                rq->error = s_w_bad[ti];
+                rq->win = t;
+                rq->win_n = win_n;
+                rq->win_rows = 0;
+                s_pub_rq[ti] = rq;
+                s_pub_seq[ti] = seq_t;
+            }
+            __syncthreads();
+            continue;
+        }
+        if (tid == 0) {
+            unsigned int mask = 0, fetch = 0, promo = 0, cpu = 0;
+            int next_spare = 0;
+            for (int i = 0; i < a.k; ++i) {
+                unsigned long long ptr = s_w_tab[ti][i];
+                unsigned long long src = 0ull;
+                s_pp[i] = 0ull;
+                s_cs[i] = 0ull;
+                if (ptr == 0ull && i >= a.skip_from) {
+                } else if (ptr == 0ull && s_w_ho[ti][i] != 0) {
+                    cpu |= 1u << i;
+                } else if (ptr == 0ull) {
+                    const int u = s_w_umap[ti][i];
+                    if (u >= 0) {
+                        if (s_u_ptr[u] != 0ull) {
+                            ptr = s_u_ptr[u];
+                            if (!s_u_claimed[u]) {
+                                s_u_claimed[u] = 1;
+                                src = s_u_rtab[u];
+                                fetch |= 1u << i;
+                                if (s_u_promo[u]) {
+                                    promo |= 1u << i;
+                                    s_pp[i] = ptr;
+                                }
+                            }
+                        } else {
+                            cpu |= 1u << i;
+                            s_cs[i] = s_u_rtab[u];
+                        }
+                    } else {
+                        // Disk miss fallback (inactive in RAM-resident mode)
+                        while (next_spare < kSpares && s_sp[next_spare] == 0ull) ++next_spare;
+                        if (next_spare < kSpares && (a.promote_min <= 1 || s_w_cnt[ti][i] >= (unsigned int) a.promote_min)) {
+                            ptr = s_sp[next_spare];
+                            s_sp[next_spare] = 0ull;
+                            spares[next_spare] = 0ull;
+                            a.md.tab[lk + (size_t) s_w_ids[ti][i]] = ptr;
+                            promo |= 1u << i;
+                            s_pp[i] = ptr;
+                        } else if (a.scr_used != nullptr) {
+                            const unsigned int u_bits = s_u;
+                            int j = 0;
+                            while (j < kWinScrSlots && ((u_bits >> j) & 1u)) ++j;
+                            if (j < kWinScrSlots) {
+                                s_u = u_bits | (1u << j);
+                                if (a.scr_eid != nullptr) s_scr_eid[j] = -1;
+                                ptr = a.md.scratch[j];
+                            } else {
+                                a.scr_used[1] |= 0x80000000u;
+                                const unsigned int own = (u_bits >> kWinScrSlots) & kWinScrMask;
+                                int f = i;
+                                if (own != 0u) {
+                                    const int n = i % __popc(own);
+                                    f = 0;
+                                    for (int c = 0; f < kWinScrSlots; ++f)
+                                        if (((own >> f) & 1u) && c++ == n) break;
+                                }
+                                ptr = a.md.scratch[f];
+                            }
+                        } else {
+                            ptr = a.md.scratch[i];
+                        }
+                        mask |= 1u << i;
+                    }
+                }
+                s_plan[i] = ptr;
+                s_fsrc[i] = src;
+            }
+            s_mask = mask;
+            s_fetch = fetch;
+            s_promo = promo;
+            s_cpu = cpu;
+            *a.md.pf_n = 0;
+            *a.md.wait_seq = mask ? seq_t : 0u;
+            if (cseq_t != nullptr) *cseq_t = cpu ? seq_t : 0u;
+            a.mcpu_flag[t] = 0;
+        }
+        __syncthreads();
+
+        if (tid < 8) {
+            const bool on = tid < a.k;
+            if (on) {
+                a.mplan_ptr[8 * t + tid] = s_plan[tid];
+                a.mplan_w[8 * t + tid] = s_w_w[ti][tid];
+                a.mplan_id[8 * t + tid] = s_w_ids[ti][tid];
+            }
+            a.mfetch[8 * t + tid] = on ? s_fsrc[tid] : 0ull;
+        }
+        if (s_cpu != 0u) {
+            const float* const xt = a.x + (size_t) t * a.n_embd;
+            if ((((uintptr_t) rq->x | (uintptr_t) xt) & 15u) == 0u && (a.n_embd & 3) == 0) {
+                float4* const d4 = (float4*) rq->x;
+                const float4* const s4 = (const float4*) xt;
+                const int n4 = a.n_embd >> 2;
+                for (int e = tid; e < n4; e += ROUTE_THREADS) d4[e] = s4[e];
+            } else {
+                for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = xt[e];
+            }
+        }
+        MoeRequest* const q = (MoeRequest*) s_rq;
+        if (tid == 0) {
+            q->layer = a.layer;
+            q->error = 0;
+            q->miss_mask = s_mask;
+            q->fetch_mask = s_fetch;
+            q->promo_mask = s_promo;
+            q->cpu_mask = s_cpu;
+            q->win = t;
+            q->win_n = win_n;
+            q->win_rows = 0;
+            q->pad_ = 0;
+            q->skip_mask = 0;
+            q->pf_n = 0;
+            rq->layer = a.layer;
+            s_pub_rq[ti] = rq;
+            s_pub_seq[ti] = seq_t;
+        } else if (tid >= 32 && tid < 40) {
+            const int i = tid - 32;
+            const bool on = i < a.k;
+            q->ids[i] = on ? s_w_ids[ti][i] : 0;
+            q->w[i] = on ? s_w_w[ti][i] : 0.0f;
+            q->promo_ptr[i] = on ? s_pp[i] : 0ull;
+            q->pred[i] = 0;
+            q->cpu_src[i] = on ? s_cs[i] : 0ull;
+            q->pf_ids[i] = 0;
+            q->pf_ptr[i] = 0ull;
+        } else if (tid >= 64 && tid < 64 + kAhead * 8) {
+            const int d2 = (tid - 64) / 8, i = (tid - 64) % 8;
+            q->ahead[d2][i] = (short) -1;
+        } else if (tid >= 128 && tid < 144) {
+            q->near_ids[tid - 128] = (short) -1;
+        }
+        __syncthreads();
+        for (int w8 = 1 + tid; w8 < kHeadWords; w8 += ROUTE_THREADS) ((unsigned long long*) rq)[w8] = s_rq[w8];
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        *a.md.seq = s_seq_base + (unsigned int) a.T;
+        if (a.scr_used != nullptr) *a.scr_used = s_u;
+    }
+    if (tid < kWinScrSlots && a.scr_eid != nullptr) a.scr_eid[tid] = s_scr_eid[tid];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        for (int ti = 0; ti < a.T; ++ti) s_pub_rq[ti]->seq = s_pub_seq[ti];
+#if defined(__HIPCC__)
+        __threadfence_system();
+#endif
+    }
+}
+
+__global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_kernel(const MAYA_GRID_CONSTANT RouteWinArgs a) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (blockIdx.x > 0) {
+        const int idx = (int) blockIdx.x - 1;
+        const int ti = idx / a.sh_blocks;
+        const int bi = idx % a.sh_blocks;
+        if (ti >= a.T) return;
+        const int i = bi * ROUTE_THREADS + tid;
+        if (i >= a.n_ff_sh) return;
+        const int t = a.t0 + ti;
+        const float* sg = a.sh_gate + (size_t) t * a.n_ff_sh;
+        const float* su = a.sh_up + (size_t) t * a.n_ff_sh;
+        block_q8_1* hq = (block_q8_1*) (a.sh_hq + (size_t) t * a.sh_hq_stride);
+        const float g = fminf(sg[i], a.sh_limit);
+        const float u = fminf(fmaxf(su[i], -a.sh_limit), a.sh_limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + i / 32, lane);
+        return;
+    }
+
+    const int E = a.n_expert;
+    __shared__ float s_p[512];
+    __shared__ __align__(16) float s_sel[512];
+    __shared__ int s_ids[8];
+    __shared__ float s_w[8];
+    __shared__ float s_bv[32];
+    __shared__ int s_bi[32];
+    __shared__ unsigned long long s_tab[8], s_rtab[8], s_plan[8], s_fsrc[8], s_pp[8], s_cs[8];
+    __shared__ unsigned int s_cnt[8], s_rc[8];
+    __shared__ uint8_t s_ho[8];
+    __shared__ unsigned long long s_sp[kSpares];
+    __shared__ int s_scr_eid[kWinScrSlots];
+    __shared__ unsigned int s_u, s_seq_base;
+    __shared__ unsigned int s_mask, s_fetch, s_promo, s_cpu;
+    __shared__ int s_bad;
+    __shared__ MoeRequest* s_pub_rq[16];
+    __shared__ unsigned int s_pub_seq[16];
+    constexpr int kHeadWords = (int) (offsetof(MoeRequest, x) / 8);
+    __shared__ unsigned long long s_rq[kHeadWords];
+
+    unsigned long long* const spares = a.md.tab + 2 * (size_t) a.md.n_keys + (size_t) a.layer * kSpares;
+    if (tid == 0) {
+        s_bad = a.md.route_err_d != nullptr ? (*a.md.route_err_d != 0 ? 1 : 0)
+                                            : (a.md.route_error != nullptr && *a.md.route_error != 0 ? 1 : 0);
+        s_seq_base = *a.md.seq;
+        s_u = a.scr_used != nullptr ? (a.reset_scr ? 0u : *a.scr_used) : 0u;
+    }
+    if (tid < kSpares) s_sp[tid] = spares[tid];
+    if (tid >= 32 && tid < 32 + kWinScrSlots)
+        s_scr_eid[tid - 32] = a.scr_eid != nullptr ? a.scr_eid[tid - 32] : -1;
+    __syncthreads();
+
+    const bool lane_plan = a.cpu_plan != 0ull && a.skip_from > 0;
+    const size_t lk = (size_t) a.layer * E;
+    const int win_n = a.t0 + a.T;
+
+    for (int ti = 0; ti < a.T; ++ti) {
+        const int t = a.t0 + ti;
+        const unsigned int seq_t = s_seq_base + (unsigned int) (ti + 1);
+        MoeRequest* const rq = ring_entry(a.md.ring, seq_t, a.md.ring_n, a.md.ring_stride);
+        if (a.cpu_plan != 0ull && a.md.dcnt != nullptr && (seq_t & 4095u) == 0u) {
+            for (int i = tid; i < a.md.n_keys; i += ROUTE_THREADS) a.md.dcnt[i] >>= 1;
+            __syncthreads();
+        }
+        const float* const lg = a.logits + (size_t) t * E;
+        for (int e = tid; e < E; e += ROUTE_THREADS) {
+            const float p = 1.0f / (1.0f + expf(-lg[e]));
+            s_p[e] = p;
+            s_sel[e] = a.bias ? p + a.bias[e] : p;
+            if (!isfinite(lg[e]) || !isfinite(s_sel[e])) atomicMax(&s_bad, 1);
+        }
+        __syncthreads();
+        if (a.rank_sel) topk_rank(s_sel, E, a.k, s_ids);
+        else if (E <= 512) topk_warp(s_sel, E, a.k, s_ids);
+        else topk_argmax(s_sel, E, a.k, s_ids, s_bv, s_bi);
+        if (tid == 0) {
+            for (int i = 0; i < a.k; ++i)
+                if (s_ids[i] < 0 || s_ids[i] >= E) atomicMax(&s_bad, 1);
+        }
+        __syncthreads();
+
+        unsigned int* const cseq_t = (t == 0) ? a.md.cpu_seq : (a.cpu_seq_w + 16 * t);
+        if (s_bad != 0) {
+            if (tid == 0) {
+                if (a.md.route_error != nullptr && *a.md.route_error == 0) *a.md.route_error = 4 * a.layer + s_bad;
+                if (a.md.route_err_d != nullptr && *a.md.route_err_d == 0) *a.md.route_err_d = 4 * a.layer + s_bad;
+                *a.md.wait_seq = 0u;
+                if (cseq_t != nullptr) *cseq_t = 0u;
+                a.mcpu_flag[t] = 0;
+                *a.md.pf_n = 0;
+                for (int i = 0; i < a.k; ++i) {
+                    a.mplan_ptr[8 * t + i] = a.mfetch[8 * t + i] = 0ull;
+                    a.mplan_w[8 * t + i] = 0.0f;
+                    a.mplan_id[8 * t + i] = -1;
+                }
+                rq->layer = a.layer;
+                rq->error = s_bad;
+                rq->win = t;
+                rq->win_n = win_n;
+                rq->win_rows = 0;
+                s_pub_rq[ti] = rq;
+                s_pub_seq[ti] = seq_t;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        if (tid < a.k && tid < 8) {
+            const int e = s_ids[tid];
+            const size_t key = lk + (size_t) e;
+            unsigned long long tab_p = a.md.tab[key];
+            if (tab_p == 0ull && e >= 0 && a.scr_used != nullptr && a.scr_eid != nullptr) {
+                const unsigned int u = s_u;
+                const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
+                const unsigned int active = own ? (u & own) : (u & kWinScrMask);
+                if (active != 0u) {
+                    for (int j = 0; j < kWinScrSlots; ++j) {
+                        if (((active >> j) & 1u) && s_scr_eid[j] == e) {
+                            tab_p = a.md.scratch[j];
+                            break;
+                        }
+                    }
+                }
+            }
+            s_tab[tid] = tab_p;
+            s_rtab[tid] = a.md.tab[(size_t) a.md.n_keys + key];
+            const unsigned int c = lane_plan && a.md.dcnt != nullptr ? ++a.md.dcnt[key] : 0u;
+            s_cnt[tid] = c;
+            s_rc[tid] = a.md.dcnt == nullptr ? 0u : lane_plan ? c : a.md.dcnt[key];
+            s_ho[tid] = a.md.helper_owned ? a.md.helper_owned[key] : (uint8_t) 0;
+        }
+        __syncthreads();
+
+        float inv_w = 1.0f;
+        unsigned int host_w = 0u;
+        if (tid < 32) {
+            const float pv = tid < a.k ? s_p[s_ids[tid]] : 0.0f;
+            double sum = 0.0;
+            for (int i = 0; i < a.k; ++i) sum += (double) __shfl_sync(0xffffffffu, pv, i);
+            inv_w = (float) (!a.norm_w ? 1.0 : 1.0 / fmax(sum, 6.103515625e-5));
+            if (lane_plan) {
+                const bool ram = tid < a.k && tid < a.skip_from && s_tab[tid] == 0ull && s_rtab[tid] != 0ull && s_ho[tid] == 0;
+                const unsigned int rm = __ballot_sync(0xffffffffu, ram);
+                const int to_cpu = (int) ((a.cpu_plan >> (4 * __popc(rm))) & 15ull);
+                const unsigned int c = ram ? s_cnt[tid] : 0u;
+                int rank = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const unsigned int cj = __shfl_sync(0xffffffffu, c, j);
+                    if (((rm >> j) & 1u) && (cj < c || (cj == c && j > tid))) ++rank;
+                }
+                host_w = __ballot_sync(0xffffffffu, ram && rank < to_cpu);
+            }
+        }
+
+        if (tid == 0) {
+            unsigned int mask = 0, fetch = 0, promo = 0, cpu = 0;
+            int next_spare = 0;
+            for (int i = 0; i < a.k; ++i) {
+                s_w[i] = (float) ((double) s_p[s_ids[i]] * inv_w * a.w_scale);
+                const size_t key = lk + (size_t) s_ids[i];
+                unsigned long long ptr = s_tab[i];
+                unsigned long long src = 0ull;
+                s_pp[i] = 0ull;
+                s_cs[i] = 0ull;
+                if (ptr == 0ull && i >= a.skip_from) {
+                } else if (ptr == 0ull && s_ho[i] != 0) {
+                    cpu |= 1u << i;
+                } else if (ptr == 0ull) {
+                    src = s_rtab[i];
+                    if (src != 0ull && ((host_w >> i) & 1u)) {
+                        cpu |= 1u << i;
+                        s_cs[i] = src;
+                        src = 0ull;
+                    } else {
+                        const unsigned int rc = s_rc[i];
+                        while (next_spare < kSpares && s_sp[next_spare] == 0ull) ++next_spare;
+                        if (next_spare < kSpares && (a.promote_min <= 1 || rc >= (unsigned int) a.promote_min)) {
+                            ptr = s_sp[next_spare];
+                            s_sp[next_spare] = 0ull;
+                            spares[next_spare] = 0ull;
+                            a.md.tab[key] = ptr;
+                            promo |= 1u << i;
+                            s_pp[i] = ptr;
+                        } else if (a.scr_used != nullptr) {
+                            const unsigned int u = s_u;
+                            int j = 0;
+                            while (j < kWinScrSlots && ((u >> j) & 1u)) ++j;
+                            if (j < kWinScrSlots) {
+                                s_u = u | (1u << j);
+                                if (a.scr_eid != nullptr) s_scr_eid[j] = src != 0ull ? s_ids[i] : -1;
+                                ptr = a.md.scratch[j];
+                            } else {
+                                a.scr_used[1] |= 0x80000000u;
+                                const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
+                                int f = i;
+                                if (own != 0u) {
+                                    const int n = i % __popc(own);
+                                    f = 0;
+                                    for (int c = 0; f < kWinScrSlots; ++f)
+                                        if (((own >> f) & 1u) && c++ == n) break;
+                                }
+                                ptr = a.md.scratch[f];
+                            }
+                        } else {
+                            ptr = a.md.scratch[i];
+                        }
+                        if (src != 0ull) fetch |= 1u << i;
+                        else mask |= 1u << i;
+                    }
+                }
+                s_plan[i] = ptr;
+                s_fsrc[i] = src;
+            }
+            s_mask = mask;
+            s_fetch = fetch;
+            s_promo = promo;
+            s_cpu = cpu;
+            *a.md.pf_n = 0;
+            *a.md.wait_seq = mask ? seq_t : 0u;
+            if (cseq_t != nullptr) *cseq_t = cpu ? seq_t : 0u;
+            a.mcpu_flag[t] = 0;
+        }
+        __syncthreads();
+
+        if (tid < 8) {
+            const bool on = tid < a.k;
+            if (on) {
+                a.mplan_ptr[8 * t + tid] = s_plan[tid];
+                a.mplan_w[8 * t + tid] = s_w[tid];
+                a.mplan_id[8 * t + tid] = s_ids[tid];
+            }
+            a.mfetch[8 * t + tid] = on ? s_fsrc[tid] : 0ull;
+        }
+        // Only write rq->x[n_embd] over PCIe when this token actually sends experts to the CPU lane!
+        if (s_cpu != 0u) {
+            const float* const xt = a.x + (size_t) t * a.n_embd;
+            if ((((uintptr_t) rq->x | (uintptr_t) xt) & 15u) == 0u && (a.n_embd & 3) == 0) {
+                float4* const d4 = (float4*) rq->x;
+                const float4* const s4 = (const float4*) xt;
+                const int n4 = a.n_embd >> 2;
+                for (int e = tid; e < n4; e += ROUTE_THREADS) d4[e] = s4[e];
+            } else {
+                for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = xt[e];
+            }
+        }
+        MoeRequest* const q = (MoeRequest*) s_rq;
+        if (tid == 0) {
+            q->layer = a.layer;
+            q->error = 0;
+            q->miss_mask = s_mask;
+            q->fetch_mask = s_fetch;
+            q->promo_mask = s_promo;
+            q->cpu_mask = s_cpu;
+            q->win = t;
+            q->win_n = win_n;
+            q->win_rows = 0;
+            q->pad_ = 0;
+            q->skip_mask = 0;
+            q->pf_n = 0;
+            rq->layer = a.layer;
+            s_pub_rq[ti] = rq;
+            s_pub_seq[ti] = seq_t;
+        } else if (tid >= 32 && tid < 40) {
+            const int i = tid - 32;
+            const bool on = i < a.k;
+            q->ids[i] = on ? s_ids[i] : 0;
+            q->w[i] = on ? s_w[i] : 0.0f;
+            q->promo_ptr[i] = on ? s_pp[i] : 0ull;
+            q->pred[i] = 0;
+            q->cpu_src[i] = on ? s_cs[i] : 0ull;
+            q->pf_ids[i] = 0;
+            q->pf_ptr[i] = 0ull;
+        } else if (tid >= 64 && tid < 64 + kAhead * 8) {
+            const int d2 = (tid - 64) / 8, i = (tid - 64) % 8;
+            q->ahead[d2][i] = (short) -1;
+        } else if (tid >= 128 && tid < 144) {
+            q->near_ids[tid - 128] = (short) -1;
+        }
+        __syncthreads();
+        for (int w8 = 1 + tid; w8 < kHeadWords; w8 += ROUTE_THREADS) ((unsigned long long*) rq)[w8] = s_rq[w8];
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        *a.md.seq = s_seq_base + (unsigned int) a.T;
+        if (a.scr_used != nullptr) *a.scr_used = s_u;
+    }
+    if (tid < kWinScrSlots && a.scr_eid != nullptr) a.scr_eid[tid] = s_scr_eid[tid];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        for (int ti = 0; ti < a.T; ++ti) s_pub_rq[ti]->seq = s_pub_seq[ti];
+#if defined(__HIPCC__)
+        __threadfence_system();
+#endif
+    }
+}
+
 // a bounded wait for the host's answer gave up (MoeDev::wait_diag, read by the host's stall report): one thread
 __device__ inline void wait_gave_up(unsigned int* diag, unsigned int kind, unsigned int need, unsigned int saw) {
     if (diag == nullptr) return;
@@ -4733,6 +5478,36 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
         uint4* t = (uint4*) d.plan_ptr[i];
         for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
+    }
+}
+
+__global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
+                                                            const unsigned long long* plan_ptr,
+                                                            int n_ent, size_t n16) {
+    __shared__ unsigned long long s_src[128], s_dst[128];
+    __shared__ int s_nf;
+    if (threadIdx.x == 0) {
+        int nf = 0;
+        const int lim = n_ent < 128 ? n_ent : 128;
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = fetch_src[i];
+            if (src != 0ull) {
+                s_src[nf] = src;
+                s_dst[nf] = plan_ptr[i];
+                ++nf;
+            }
+        }
+        s_nf = nf;
+    }
+    __syncthreads();
+    const int nf = s_nf;
+    if (nf == 0) return;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int idx = 0; idx < nf; ++idx) {
+        const uint4* s = (const uint4*) s_src[idx];
+        uint4* t = (uint4*) s_dst[idx];
+        for (size_t j = start; j < n16; j += stride) t[j] = s[j];
     }
 }
 
@@ -7094,7 +7869,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int norm_mode) {
+               int win_rows, bool resident_ok, int norm_mode, int* scr_eid) {
     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -7118,6 +7893,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     a.affinity = affinity;
     a.norm_mode = norm_mode;   // glm-dsa B5.1
     a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
+    a.scr_eid = scr_eid;
     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
     static const float res_w = [] {
         const char* v = getenv("MAYA_GLM_RESIDENT_SKIP_W");
@@ -7178,6 +7954,88 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     if (a.norm_mode != kRouteNormClamp || a.rand_seed != 0ull) moe_route_kernel<true><<<blocks, ROUTE_THREADS, 0, s>>>(a);
     else moe_route_kernel<false><<<blocks, ROUTE_THREADS, 0, s>>>(a);
     launch_check("moe_route");
+}
+
+void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
+    if (in.T <= 0 || in.T > 16) return;
+    if (const char* why = moe_limits_error(in.n_embd, in.k, in.n_expert)) {
+        std::fprintf(stderr, "glm_fast moe_route_win: refused: %s\n", why);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    static const bool rank_on = [] {
+        const char* v = getenv("MAYA_GLM_ROUTE_RANK");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    static const bool global_route_on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ROUTE_GLOBAL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const int pcie_cap_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PCIE_CAP");
+        return v != nullptr ? std::atoi(v) : kWinScrSlots;
+    }();
+    static const int pcie_promo_only_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PCIE_PROMO_ONLY");
+        return v == nullptr ? 1 : std::atoi(v);
+    }();
+    static const int pcie_scratch_min_freq_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PCIE_SCRATCH_MIN_FREQ");
+        return v != nullptr ? std::atoi(v) : 99;
+    }();
+    static const int pcie_pct_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PCIE_PCT");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int pcie_promo_cap_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PCIE_PROMO_CAP");
+        return v != nullptr ? std::atoi(v) : 2;
+    }();
+    const int sh_blocks = (in.n_ff_sh + ROUTE_THREADS - 1) / ROUTE_THREADS;
+    RouteWinArgs a{};
+    a.logits = in.logits;
+    a.bias = in.bias;
+    a.n_expert = in.n_expert;
+    a.k = in.k;
+    a.w_scale = in.w_scale;
+    a.norm_w = in.norm_w ? 1 : 0;
+    a.layer = in.layer;
+    a.x = in.x;
+    a.n_embd = in.n_embd;
+    a.md = in.md;
+    a.mplan_ptr = in.mplan_ptr;
+    a.mplan_w = in.mplan_w;
+    a.mplan_id = in.mplan_id;
+    a.mfetch = in.mfetch;
+    a.mcpu_flag = in.mcpu_flag;
+    a.cpu_seq_w = in.cpu_seq_w;
+    a.sh_gate = in.sh_gate;
+    a.sh_up = in.sh_up;
+    a.sh_limit = in.sh_limit;
+    a.n_ff_sh = in.n_ff_sh;
+    a.sh_hq = (uint8_t*) in.sh_hq;
+    a.sh_hq_stride = in.sh_hq_stride;
+    a.skip_from = in.skip_from;
+    a.cpu_plan = in.md.cpu_seq != nullptr ? in.cpu_plan : 0ull;
+    a.promote_min = in.promote_min;
+    a.scr_used = in.scr_used;
+    a.scr_eid = in.scr_eid;
+    a.reset_scr = in.reset_scr ? 1 : 0;
+    a.t0 = in.t0;
+    a.T = in.T;
+    a.rank_sel = rank_on && in.n_expert % 32 == 0 && in.n_expert <= ROUTE_THREADS && in.k <= 8 ? 1 : 0;
+    a.sh_blocks = sh_blocks;
+    a.global_route = (global_route_on && a.cpu_plan != 0ull && a.skip_from > 0 && in.T > 1) ? 1 : 0;
+    a.pcie_cap = pcie_cap_env;
+    a.pcie_promo_only = pcie_promo_only_env;
+    a.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
+    a.pcie_pct = pcie_pct_env;
+    a.pcie_promo_cap = pcie_promo_cap_env;
+    if (a.global_route)
+        moe_route_win_global_kernel<<<1 + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
+    else
+        moe_route_win_kernel<<<1 + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
+    launch_check("moe_route_win");
 }
 
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s) {
@@ -7260,6 +8118,21 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
     }
     moe_fetch_kernel<<<sms, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
+}
+
+void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                   size_t blob_bytes, cudaStream_t s, int max_blocks) {
+    if (blob_bytes == 0 || n_ent <= 0) return;
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 80;
+    }
+    const int blocks = (max_blocks > 0 && max_blocks < sms) ? max_blocks : sms;
+    moe_fetch_win_kernel<<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, (blob_bytes + 15) / 16);
+    launch_check("moe_fetch_win");
 }
 
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {
@@ -7842,6 +8715,79 @@ void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
     if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     launch_check("moe_win_group");
+}
+
+__global__ void moe_win_group_split_kernel(const MAYA_GRID_CONSTANT MoeWinSplit w) {
+    __shared__ unsigned long long pp[kWinEnt], fs[kWinEnt];
+    __shared__ unsigned long long gp_r[kWinEnt], gp_f[kWinEnt], fptr[kWinEnt];
+    __shared__ int cnt_r[kWinEnt], gof_r[kWinEnt], fill_r[kWinEnt + 1];
+    __shared__ int cnt_f[kWinEnt], gof_f[kWinEnt], fill_f[kWinEnt + 1];
+    const int ne = w.T * 8;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const bool on = (e & 7) < w.k;
+        pp[e] = on ? w.plan_ptr[e] : 0ull;
+        fs[e] = on ? w.fetch_src[e] : 0ull;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    int nf = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (fs[e] != 0ull && pp[e] != 0ull) {
+            const unsigned long long p = pp[e];
+            int j = 0;
+            while (j < nf && fptr[j] != p) ++j;
+            if (j == nf) fptr[nf++] = p;
+        }
+    }
+    int ng_r = 0, ng_f = 0;
+    for (int e = 0; e < ne; ++e) {
+        gof_r[e] = -1;
+        gof_f[e] = -1;
+        const unsigned long long p = pp[e];
+        if (p == 0ull) continue;
+        bool is_fet = false;
+        for (int j = 0; j < nf; ++j)
+            if (fptr[j] == p) { is_fet = true; break; }
+        if (is_fet) {
+            int g = 0;
+            while (g < ng_f && gp_f[g] != p) ++g;
+            if (g == ng_f) { gp_f[ng_f] = p; cnt_f[ng_f++] = 0; }
+            ++cnt_f[g];
+            gof_f[e] = g;
+        } else {
+            int g = 0;
+            while (g < ng_r && gp_r[g] != p) ++g;
+            if (g == ng_r) { gp_r[ng_r] = p; cnt_r[ng_r++] = 0; }
+            ++cnt_r[g];
+            gof_r[e] = g;
+        }
+    }
+    fill_r[0] = 0;
+    for (int g = 0; g < ng_r; ++g) {
+        w.grp_ptr_res[g] = gp_r[g];
+        w.grp_start_res[g] = fill_r[g];
+        fill_r[g + 1] = fill_r[g] + cnt_r[g];
+    }
+    w.grp_start_res[ng_r] = fill_r[ng_r];
+    for (int e = 0; e < ne; ++e)
+        if (gof_r[e] >= 0) w.grp_ent_res[fill_r[gof_r[e]]++] = e;
+    *w.n_groups_res = ng_r;
+
+    fill_f[0] = 0;
+    for (int g = 0; g < ng_f; ++g) {
+        w.grp_ptr_fet[g] = gp_f[g];
+        w.grp_start_fet[g] = fill_f[g];
+        fill_f[g + 1] = fill_f[g] + cnt_f[g];
+    }
+    w.grp_start_fet[ng_f] = fill_f[ng_f];
+    for (int e = 0; e < ne; ++e)
+        if (gof_f[e] >= 0) w.grp_ent_fet[fill_f[gof_f[e]]++] = e;
+    *w.n_groups_fet = ng_f;
+}
+
+void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s) {
+    moe_win_group_split_kernel<<<1, 32, 0, s>>>(w);
+    launch_check("moe_win_group_split");
 }
 
 namespace {

@@ -3373,19 +3373,23 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
     if (!xsplit_set(a.T * 8, a.n_embd, a.n_ff, sc->xp, w.xp, w.gS, w.gkr, w.dS, w.dkr)) return false;
 #endif
-    if (a.mix.n > 0) {
-        const KMix k = kmix(a.mix);
-        mix_launch(a.mix, [&](auto cb) {
-            win_gu_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u), kThreads, 0, s>>>(w, k);
-            EXL3_WIN_SWIGLU(w, groups, s);
-            win_down_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), kThreads, 0, s>>>(w, k);
-        });
-    } else if (!dispatch<RunWin>(a.lay.k2[0], a.lay.cb, w, groups, s) ||
-               !dispatch<RunWinDown>(a.lay.k2[2], a.lay.cb, w, groups, s)) {
-        return false;
+    if (a.do_experts) {
+        if (a.mix.n > 0) {
+            const KMix k = kmix(a.mix);
+            mix_launch(a.mix, [&](auto cb) {
+                win_gu_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u), kThreads, 0, s>>>(w, k);
+                EXL3_WIN_SWIGLU(w, groups, s);
+                win_down_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), kThreads, 0, s>>>(w, k);
+            });
+        } else if (!dispatch<RunWin>(a.lay.k2[0], a.lay.cb, w, groups, s) ||
+                   !dispatch<RunWinDown>(a.lay.k2[2], a.lay.cb, w, groups, s)) {
+            return false;
+        }
     }
-    if (a.wait_ptr != nullptr) win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);
-    win_combine_kernel<<<dim3((unsigned) (a.n_embd / kCols), (unsigned) a.T), kCols, 0, s>>>(w);
+    if (a.do_combine) {
+        if (a.wait_ptr != nullptr) win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);
+        win_combine_kernel<<<dim3((unsigned) (a.n_embd / kCols), (unsigned) a.T), kCols, 0, s>>>(w);
+    }
     launch_check("win_experts");
     return true;
 }
