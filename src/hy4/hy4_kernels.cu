@@ -1885,8 +1885,7 @@ __global__ void __launch_bounds__(512) router_bitonic_kernel(const float* __rest
 __global__ void group_kernel(const int* __restrict__ ids, int T, int n_used, int n_exp, const uint8_t* base,
                              size_t stride, unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups,
                              const int* __restrict__ slot, float* __restrict__ w,
-                             const unsigned long long* __restrict__ eptr, const int* __restrict__ who,
-                             const unsigned long long* __restrict__ lend, int n1) {
+                             const unsigned long long* __restrict__ eptr, const int* __restrict__ who) {
     __shared__ int cnt[1024], at[1024];
     // (an entry left out: the CPU lane's - who's flag, else no blob in eptr, else no slot)
     auto out_of = [&](int i, int e) { return who ? who[i] != 0 : eptr ? eptr[e] == 0ull : slot && slot[e] < 0; };
@@ -1903,7 +1902,7 @@ __global__ void group_kernel(const int* __restrict__ ids, int T, int n_used, int
     for (int e = 0; e < n_exp; ++e) {
         at[e] = off;
         if (cnt[e]) {
-            grp_ptr[g] = eptr ? eptr[e] : slot_addr(base, stride, slot ? slot[e] : e, lend, n1);
+            grp_ptr[g] = eptr ? eptr[e] : (unsigned long long) (base + (size_t) (slot ? slot[e] : e) * stride);
             grp_start[g] = off;
             ++g;
             off += cnt[e];
@@ -1926,8 +1925,7 @@ __global__ void __launch_bounds__(1024) group_par_kernel(const int* __restrict__
                                                          int* n_groups, const int* __restrict__ slot,
                                                          float* __restrict__ w,
                                                          const unsigned long long* __restrict__ eptr,
-                                                         const int* __restrict__ who,
-                                                         const unsigned long long* __restrict__ lend, int n1) {
+                                                         const int* __restrict__ who) {
     __shared__ int ent[16 * 16];
     __shared__ int sc[1024], sg[1024];
     const int e = threadIdx.x, n_ent = T * n_used;
@@ -1954,7 +1952,7 @@ __global__ void __launch_bounds__(1024) group_par_kernel(const int* __restrict__
     }
     const int off = sc[e] - c, gi = sg[e] - (c > 0);
     if (e < n_exp && c > 0) {
-        grp_ptr[gi] = eptr ? eptr[e] : slot_addr(base, stride, slot ? slot[e] : e, lend, n1);
+        grp_ptr[gi] = eptr ? eptr[e] : (unsigned long long) (base + (size_t) (slot ? slot[e] : e) * stride);
         grp_start[gi] = off;
         int k = off;
         for (int i = 0; i < n_ent; ++i)
@@ -1977,8 +1975,7 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
                                                           int* n_groups, const int* __restrict__ slot,
                                                           float* __restrict__ w,
                                                           const unsigned long long* __restrict__ eptr,
-                                                          const int* __restrict__ who,
-                                                          const unsigned long long* __restrict__ lend, int n1) {
+                                                          const int* __restrict__ who) {
     __shared__ int ent[16 * 16];
     __shared__ int sc[1024];
     __shared__ int wt[32], wf[32], wo[32], wg[32];
@@ -2028,7 +2025,7 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
     const int Sc = v + wo[warp], Sg = f + wg[warp];
     const int off = Sc - c, gi = Sg - (c > 0 ? 1 : 0);
     if (e < n_exp && c > 0) {
-        grp_ptr[gi] = eptr ? eptr[e] : slot_addr(base, stride, slot ? slot[e] : e, lend, n1);
+        grp_ptr[gi] = eptr ? eptr[e] : (unsigned long long) (base + (size_t) (slot ? slot[e] : e) * stride);
         grp_start[gi] = off;
         int k = off;
         for (int i = 0; i < n_ent; ++i)
@@ -2041,8 +2038,7 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
 }
 __global__ void plan_kernel(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
                             const int* __restrict__ slot, float* __restrict__ w,
-                            const unsigned long long* __restrict__ eptr, const int* __restrict__ who,
-                            const unsigned long long* __restrict__ lend, int n1) {
+                            const unsigned long long* __restrict__ eptr, const int* __restrict__ who) {
     const int j = threadIdx.x;
     if (j >= n_used) return;
     if (eptr) {   // (the GPU fetch: the blob where it lies, or the CPU lane's)
@@ -2052,8 +2048,29 @@ __global__ void plan_kernel(const int* ids, int n_used, const uint8_t* base, siz
         return;
     }
     const int s = slot ? slot[ids[j]] : ids[j];
-    plan[j] = s >= 0 ? slot_addr(base, stride, s, lend, n1) : 0ull;   // (0: the CPU lane's)
+    plan[j] = s >= 0 ? (unsigned long long) (base + (size_t) s * stride) : 0ull;   // (0: the CPU lane's)
     if (s < 0) w[j] = 0.0f;
+}
+// HY4_LEND: after group_experts' kernel (launched as without lending), each group whose expert has a lent slot (s >= n1)
+// takes its blob's address from the lend table (slot_addr) - the group's expert is its first entry's.  One thread a
+// group (a window has 256 entries at most)
+__global__ void group_lend_kernel(const int* __restrict__ ids, int n_used, const uint8_t* base, size_t stride,
+                                  unsigned long long* grp_ptr, const int* __restrict__ grp_start,
+                                  const int* __restrict__ grp_ent, const int* __restrict__ n_groups,
+                                  const int* __restrict__ slot, const unsigned long long* __restrict__ lend, int n1) {
+    const int g = threadIdx.x;
+    if (g >= *n_groups) return;
+    const int i0 = grp_ent[grp_start[g]];   // (t 16 + j)
+    const int e = ids[(i0 / 16) * n_used + i0 % 16], s = slot ? slot[e] : e;
+    if (s >= n1) grp_ptr[g] = slot_addr(base, stride, s, lend, n1);
+}
+// ... plan_experts' plan: a lent slot's entry from the lend table
+__global__ void plan_lend_kernel(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
+                                 const int* __restrict__ slot, const unsigned long long* __restrict__ lend, int n1) {
+    const int j = threadIdx.x;
+    if (j >= n_used) return;
+    const int s = slot ? slot[ids[j]] : ids[j];
+    if (s >= 0 && s >= n1) plan[j] = slot_addr(base, stride, s, lend, n1);
 }
 __global__ void moe_sum_kernel(const float* __restrict__ part, int n_used, int n, const float* __restrict__ w,
                                float* __restrict__ out, int stride16, const Q8Out q8) {
@@ -3392,19 +3409,24 @@ void group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* 
     static const bool par2 = !(std::getenv("HY4_GROUP_PAR2") && std::getenv("HY4_GROUP_PAR2")[0] == '0');   // (=0: group_par_kernel)
     if (!serial && par2 && n_exp <= 1024 && T * n_used <= 16 * 16)
         group_par2_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
-                                             slot, w, eptr, who, lend, n1);
+                                             slot, w, eptr, who);
     else if (!serial && n_exp <= 1024)
         group_par_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
-                                            slot, w, eptr, who, lend, n1);
+                                            slot, w, eptr, who);
     else
         group_kernel<<<1, 256, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups, slot, w,
-                                       eptr, who, lend, n1);
+                                       eptr, who);
+    // (HY4_LEND: the lent slots' groups through the lend table - the GPU fetch's eptr wins; no table: nothing more)
+    if (lend != nullptr && eptr == nullptr)
+        group_lend_kernel<<<1, 256, 0, s>>>(ids, n_used, base, stride, grp_ptr, grp_start, grp_ent, n_groups, slot, lend,
+                                            n1);
     check("group_experts");
 }
 void plan_experts(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
                   cudaStream_t s, const int* slot, float* w, const unsigned long long* eptr, const int* who,
                   const unsigned long long* lend, int n1) {
-    plan_kernel<<<1, 32, 0, s>>>(ids, n_used, base, stride, plan, slot, w, eptr, who, lend, n1);
+    plan_kernel<<<1, 32, 0, s>>>(ids, n_used, base, stride, plan, slot, w, eptr, who);
+    if (lend != nullptr && eptr == nullptr) plan_lend_kernel<<<1, 32, 0, s>>>(ids, n_used, base, stride, plan, slot, lend, n1);
     check("plan_experts");
 }
 // One block of 1024 threads (n_exp <= 1024, T n_used <= 256): see fetch_resolve.  Every choice is a function of the

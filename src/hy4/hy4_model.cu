@@ -5791,7 +5791,7 @@ struct Model::Impl {
         a.act = iq::kActSwiglu;
         int groups, ne_max;
         // (HY4_LEND: the layer's own map's slots past n_res are lent experts, their blobs where its lend table says)
-        const unsigned long long* lend = slot != nullptr && slot == l.slot_d ? l.lend_d : nullptr;
+        const unsigned long long* lend = slot != nullptr && slot == l.slot_d && l.n_lend > 0 ? l.lend_d : nullptr;
         if (T == 1) {
             k::plan_experts(gp.ids, nu, l.experts, l.blob, gp.plan, s, slot, gp.rw, eptr, who, lend, l.n_res);
             a.plan_ptr = gp.plan;
