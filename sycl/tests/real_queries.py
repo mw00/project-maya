@@ -9,7 +9,8 @@ after its first pieces followed by a look at /health and another request, and a 
 not JSON); an empty prompt is asked as well, which maya's server answers rather than rejects.
 
     python3 sycl/tests/real_queries.py --pack ~/models/glm-maya-xs/pack --engine sycl=<config>.json --out <dir> \
-        [--port 8097] [--needle-tokens 8192] [--context-tokens N] [--only id,id] [--repeat N]
+        [--port 8097] [--needle-tokens 8192] [--context-tokens N] [--only id,id] [--repeat N] \
+        [--seconds-per-prompt-token S]
 
 The seven verifiable checks that take seconds (the questions, the code and the JSON requests) are asked --repeat times
 (default 1) in one run of the server: with the processor lane on, the model's answer to a question whose two best
@@ -30,7 +31,8 @@ after every check; a request that fails or runs into its time limit is a failed 
 exit code is 0 when it passes, 1 when it does not, 2 when the server did not come up or the needle needs more tokens
 than the context has room for (the port runs a prompt token by token: 8K tokens take about half an hour). The needle
 must leave room for 600 more tokens; the context is the engine's `--max-context` in its config unless --context-tokens
-is given.
+is given. The needle's time limit is 0.4 seconds a prompt token plus 600 by default; --seconds-per-prompt-token
+changes the rate for an engine that reads a prompt slower than that.
 """
 import argparse
 import http.client
@@ -233,6 +235,9 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--load-seconds", type=int, default=1500)
     ap.add_argument("--needle-tokens", type=int, default=8192)
+    ap.add_argument("--seconds-per-prompt-token", type=float, default=0.4,
+                    help="the needle's time limit is this many seconds a prompt token plus 600 (the default leaves room over "
+                         "the 0.1 seconds a token of a prompt read token by token; an engine that reads slower needs more)")
     ap.add_argument("--context-tokens", type=int, default=None,
                     help="the context the engine has room for (default: its --max-context in the config)")
     ap.add_argument("--only", default="", help="comma-separated check ids (default: all)")
@@ -328,7 +333,7 @@ def main() -> int:
             needle_prompt = ("Read the following inventory record and answer the question at the end.\n\n" + document +
                              "\n\nQuestion: what is the secret phrase written in the record above? "
                              "Reply with the phrase only.")
-            long = float(tokens) * 0.4 + 600.0
+            long = float(tokens) * a.seconds_per_prompt_token + 600.0
             run("needle-8k", chat_body(user(needle_prompt), 100), long,
                 lambda status, reply: {"id": "needle-8k", "prompt_tokens": tokens,
                                        "pass": status == 200 and NEEDLE_SECRET in answer_text(reply),

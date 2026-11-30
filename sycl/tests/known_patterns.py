@@ -4,10 +4,13 @@ programmatic checker, against this port's engine and against maya's HIP build, t
 
 known_patterns_glm.json holds GLM's set and known_patterns_ds4.json DeepSeek's (`--patterns` names the one to run):
 the kinds the criterion names (arithmetic, counting, an exact format, code
-that must pass its unit test, a tool call, a needle in a long context, non-English). A server is started from each
+that must pass its unit test, a tool call, a needle in a long context, non-English); DeepSeek's set has one kind
+more, conformance: the model's prompt format end to end (a system turn, an earlier turn, a tool's result, thinking
+on). A server is started from each
 config given (`serve/server.py --engine maya --config <file>`, as a run-maya-<model>.sh starts it) and stopped
 after its patterns. Each is asked over HTTP at /v1/chat/completions, non-streaming, greedy (temperature 0) and with
-the model's thinking off (`chat_template_kwargs.enable_thinking` false), and its answer goes to its checker.
+the model's thinking off (`chat_template_kwargs.enable_thinking` false; a pattern's own `chat_template_kwargs` add
+to them), and its answer, with the reasoning that came beside it, goes to its checker.
 
     python3 sycl/tests/known_patterns.py --pack ~/models/glm-maya-xs/pack \
         --engine reference=<config of the HIP build>.json --engine sycl=<config of the port>.json --out <dir> \
@@ -164,6 +167,8 @@ def request_for(pattern: dict[str, Any], defaults: dict[str, Any],
             "temperature": defaults["temperature"], "stream": False, "chat_template_kwargs": {"enable_thinking": False}}
     if "tools" in pattern:
         body["tools"] = pattern["tools"]
+    if "chat_template_kwargs" in pattern:
+        body["chat_template_kwargs"] = {**body["chat_template_kwargs"], **pattern["chat_template_kwargs"]}
     return body, tokens
 
 
@@ -195,6 +200,8 @@ def check(expect: dict[str, Any], answer: dict[str, Any], workdir: pathlib.Path)
     if kind == "number":
         value = decimal.Decimal(str(expect["value"]))
         seen = [n for n in numbers_in(text)]
+        if expect.get("thinking") and not answer.get("reasoning"):
+            return False, f"no reasoning came with the answer; the answer: {text[:300]!r}"
         return value in seen, f"numbers in the answer: {sorted({str(n) for n in seen})}; wanted {value}"
     if kind == "json":
         try:
@@ -254,12 +261,14 @@ def run_engine(name: str, config: pathlib.Path, patterns: list[dict[str, Any]], 
             seconds = time.monotonic() - t0
             choice = (reply.get("choices") or [{}])[0]
             message = choice.get("message") or {}
-            answer = {"text": message.get("content") or "", "tool_calls": message.get("tool_calls") or []}
+            answer = {"text": message.get("content") or "", "tool_calls": message.get("tool_calls") or [],
+                      "reasoning": message.get("reasoning_content") or ""}
             passed, detail = check(pattern["expect"], answer, pathlib.Path(workdir))
             results[pattern["id"]] = {
                 "kind": pattern["kind"], "prompt_tokens": tokens, "seconds": round(seconds, 1),
                 "finish_reason": choice.get("finish_reason"), "usage": reply.get("usage"),
-                "text": answer["text"][:4000], "tool_calls": answer["tool_calls"], "pass": passed, "detail": detail}
+                "text": answer["text"][:4000], "tool_calls": answer["tool_calls"],
+                "reasoning_chars": len(answer["reasoning"]), "pass": passed, "detail": detail}
             say(f"{name} {pattern['id']}: {'pass' if passed else 'FAIL'} in {seconds:.0f} s ({detail})")
     return results
 

@@ -1,7 +1,7 @@
 """sycl/tests/known_patterns.py's parts that need no server: the number reader, every checker, the needle document,
 the request for a pattern, the verdict, and one engine's whole run against a stand-in `ask` that answers from the
 patterns file's own expectations. Both sets are checked too, the GLM one and the DeepSeek one: ids unique, the seven
-kinds present, every checker one the runner knows.
+kinds present (the DeepSeek one has conformance beside them), every checker one the runner knows.
 
     python3 -m unittest sycl.tests.known_patterns_test
 """
@@ -21,6 +21,9 @@ SETS = {name: json.loads((HERE / f"known_patterns_{name}.json").read_text()) for
 SET = SETS["glm"]
 BY_ID = {p["id"]: p for p in SET["patterns"]}
 KINDS = {"arithmetic", "counting", "format", "code", "tool_call", "needle", "non_english"}
+CONFORMANCE = "conformance"          # DeepSeek's set alone: the model's prompt format end to end
+CONFORMANCE_IDS = ["conformance-system-role", "conformance-earlier-turn", "conformance-tool-result",
+                   "conformance-thinking"]
 
 IS_BALANCED = ("def is_balanced(s):\n"
                "    pairs = {')': '(', ']': '[', '}': '{'}\n"
@@ -40,6 +43,14 @@ TOP3 = ("def top3(text):\n"
         "    return ranked[:3]\n")
 
 
+SECOND_LARGEST = ("def second_largest(nums):\n"
+                  "    values = sorted(set(nums), reverse=True)\n"
+                  "    return values[1] if len(values) > 1 else None\n")
+FIZZBUZZ = ("def fizzbuzz(n):\n"
+            "    return [\"FizzBuzz\" if i % 15 == 0 else \"Fizz\" if i % 3 == 0 else \"Buzz\" if i % 5 == 0 else str(i)\n"
+            "            for i in range(1, n + 1)]\n")
+
+
 def words(text: str) -> list[str]:
     return text.split()
 
@@ -47,13 +58,19 @@ def words(text: str) -> list[str]:
 def right_answer(pattern: dict[str, Any]) -> dict[str, Any]:
     kind, want = pattern["expect"]["type"], pattern["expect"]
     if kind == "number":
-        return {"text": f"The answer is {want['value']}."}
+        thought = {"reasoning": "The thought that led to it."} if want.get("thinking") else {}
+        return {"text": f"The answer is {want['value']}.", **thought}
     if kind == "json":
         return {"text": json.dumps(want["value"])}
     if kind in ("text", "contains"):
         return {"text": want["value"]}
     if kind == "python":
-        return {"text": IS_BALANCED if "is_balanced" in pattern["messages"][0]["content"] else TOP3}
+        asked = pattern["messages"][0]["content"]
+        if "second_largest" in asked:
+            return {"text": SECOND_LARGEST}
+        if "fizzbuzz" in asked:
+            return {"text": FIZZBUZZ}
+        return {"text": IS_BALANCED if "is_balanced" in asked else TOP3}
     if kind == "tool_call":
         return {"text": "", "tool_calls": [{"type": "function", "function": {
             "name": want["name"], "arguments": json.dumps(want["arguments"])}}]}
@@ -65,7 +82,8 @@ def weather(name: str = "get_weather", arguments: str = '{"city": "Lisbon"}') ->
 
 
 def reply(answer: dict[str, Any], finish: str = "stop") -> dict[str, Any]:
-    message = {"role": "assistant", "content": answer["text"], "tool_calls": answer.get("tool_calls") or []}
+    message = {"role": "assistant", "content": answer["text"], "tool_calls": answer.get("tool_calls") or [],
+               **({"reasoning_content": answer["reasoning"]} if answer.get("reasoning") else {})}
     return {"choices": [{"message": message, "finish_reason": finish}], "usage": {"completion_tokens": 3}}
 
 
@@ -74,13 +92,15 @@ class TheSet(unittest.TestCase):
         for name, set_ in SETS.items():
             ids = [p["id"] for p in set_["patterns"]]
             self.assertEqual(len(ids), len(set(ids)), name)
-            self.assertEqual({p["kind"] for p in set_["patterns"]}, KINDS, name)
+            self.assertEqual({p["kind"] for p in set_["patterns"]}, KINDS | ({CONFORMANCE} if name == "ds4" else set()),
+                             name)
 
     def test_every_pattern_has_a_user_message_and_a_checker_the_runner_knows(self):
         for name, set_ in SETS.items():
             needle = [p for p in set_["patterns"] if p["kind"] == "needle"]
             for p in set_["patterns"]:
-                self.assertEqual(p["messages"][-1]["role"], "user", (name, p["id"]))
+                # the last turn is the user's, or the result of a tool the model has to answer (a conformance case)
+                self.assertIn(p["messages"][-1]["role"], ("user", "tool"), (name, p["id"]))
                 self.assertIn(p["expect"]["type"], {"number", "json", "text", "contains", "python", "tool_call"},
                               (name, p["id"]))
                 self.assertGreater(p.get("max_tokens", set_["request"]["max_tokens"]), 0, (name, p["id"]))
@@ -88,6 +108,22 @@ class TheSet(unittest.TestCase):
             self.assertEqual(len(needle), 1, name)
             self.assertIn("{document}", needle[0]["messages"][0]["content"], name)
             self.assertGreaterEqual(needle[0]["needle"]["tokens"], 2000, name)
+
+    def test_the_deepseek_sets_conformance_patterns_send_the_models_prompt_format(self):
+        # the criterion asks for the model's prompt-format conformance cases end to end: what maya's offline
+        # conformance suite proves of the server's rendering (serve/test_ds41_conformance.py), asked of the engine
+        by_id = {p["id"]: p for p in SETS["ds4"]["patterns"]}
+        self.assertEqual([p["id"] for p in SETS["ds4"]["patterns"] if p["kind"] == CONFORMANCE], CONFORMANCE_IDS)
+        self.assertEqual(by_id["conformance-system-role"]["messages"][0]["role"], "system")
+        self.assertEqual([m["role"] for m in by_id["conformance-earlier-turn"]["messages"]],
+                         ["user", "assistant", "user"])
+        tool = by_id["conformance-tool-result"]["messages"]
+        self.assertEqual([m["role"] for m in tool], ["user", "assistant", "tool"])
+        self.assertEqual(tool[2]["tool_call_id"], tool[1]["tool_calls"][0]["id"])
+        self.assertEqual(by_id["conformance-thinking"]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertTrue(by_id["conformance-thinking"]["expect"]["thinking"])
+        for pid in CONFORMANCE_IDS[:-1]:
+            self.assertNotIn("chat_template_kwargs", by_id[pid], pid)
 
 
 class Numbers(unittest.TestCase):
@@ -168,6 +204,17 @@ class Checkers(unittest.TestCase):
         self.assertFalse(self.checked(expect, weather(arguments="not json"))[0])
         self.assertFalse(self.checked(expect, {"text": "It is sunny."})[0])
 
+    def test_the_number_checker_can_demand_the_thought_with_the_answer(self):
+        expect = {"type": "number", "value": 2812, "thinking": True}
+        passed, detail = self.checked(expect, {"text": "2812", "reasoning": "38 times 74 is 2812."})
+        self.assertTrue(passed, detail)
+        passed, detail = self.checked(expect, {"text": "2812"})
+        self.assertFalse(passed)
+        self.assertIn("no reasoning", detail)
+        self.assertFalse(self.checked(expect, {"text": "2811", "reasoning": "a thought"})[0])
+        # without the demand nothing is looked at beside the number: the answer of any other number pattern
+        self.assertTrue(self.checked({"type": "number", "value": 2812}, {"text": "2812"})[0])
+
     def test_a_checker_nobody_wrote_is_refused(self):
         with self.assertRaises(KeyError):
             self.checked({"type": "vibes"}, {"text": "good"})
@@ -198,6 +245,13 @@ class NeedleAndRequest(unittest.TestCase):
         body, _ = kp.request_for(BY_ID["tool-call-weather"], SET["request"], words)
         self.assertEqual(body["tools"], BY_ID["tool-call-weather"]["tools"])
         self.assertEqual(body["max_tokens"], 200)
+
+    def test_a_pattern_may_ask_for_thinking(self):
+        asked = dict(BY_ID["mul-47-86"], chat_template_kwargs={"enable_thinking": True})
+        self.assertEqual(kp.request_for(asked, SET["request"], words)[0]["chat_template_kwargs"],
+                         {"enable_thinking": True})
+        self.assertEqual(kp.request_for(BY_ID["mul-47-86"], SET["request"])[0]["chat_template_kwargs"],
+                         {"enable_thinking": False})
 
     def test_the_needle_pattern_gets_its_document(self):
         pattern = BY_ID["needle-2k"]
@@ -245,6 +299,21 @@ class VerdictAndRun(unittest.TestCase):
         self.assertEqual(right["tool-call-weather"]["tool_calls"][0]["function"]["name"], "get_weather")
         self.assertGreaterEqual(right["needle-2k"]["prompt_tokens"], 2000)
         self.assertEqual(len(said), 2 * len(BY_ID))
+
+    def test_the_deepseek_set_runs_through_the_runner_against_a_stand_in(self):
+        set_ = SETS["ds4"]
+        needle = next(p for p in set_["patterns"] if p["kind"] == "needle")
+        by_messages = {json.dumps(p["messages"], sort_keys=True): p for p in set_["patterns"]}
+
+        def pattern_of(body: dict[str, Any]) -> dict[str, Any]:
+            return by_messages.get(json.dumps(body["messages"], sort_keys=True), needle)
+
+        with tempfile.TemporaryDirectory() as d:
+            right = kp.run_engine("sycl", pathlib.Path(d), set_["patterns"], set_["request"], pathlib.Path(d),
+                                  lambda body: reply(right_answer(pattern_of(body))), words, lambda _: None)
+        self.assertEqual([pid for pid, r in right.items() if not r["pass"]], [])
+        self.assertGreater(right["conformance-thinking"]["reasoning_chars"], 0)
+        self.assertEqual(right["conformance-system-role"]["reasoning_chars"], 0)
 
 
 class CommandLine(unittest.TestCase):
