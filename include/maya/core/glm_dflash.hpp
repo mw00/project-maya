@@ -61,6 +61,7 @@ public:
     float* stage_row(int64_t p, int k) const;
     size_t stage_pitch() const;                    // bytes from a position's row of layer k to the next position's
     int ring_size() const;                         // the staging's and the ring's positions (p goes to p % ring)
+    bool stage_on_device() const;
     void staged(int64_t p, int k);
     /// Positions [lo, hi) - staged, their passes done - into the K/V ring (on `s`, the drafter's device's stream).
     /// Positions already there or not staged are skipped.  Returns false on a CUDA error.
