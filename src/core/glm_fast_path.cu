@@ -3492,8 +3492,8 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         const char* v = getenv("MAYA_GLM_WIN_X3_POOLS");
         return v != nullptr && std::atoi(v) == 1 ? 1 : 2;
     }();
-    // a batched rows group (win_rows): every expert on this part's own pool - the other part's pool computes its group
-    const bool own = rq[0]->win_rows != 0;
+    // a batched rows group (win_rows) or 1-socket merged window (MAYA_GLM_WIN_CPU_MERGE): every expert on F->cpu_pool
+    const bool own = rq[0]->win_rows != 0 || F->win_lane[0] == nullptr || F->win_lane[1] == nullptr;
     for (int k = 0; k < nu; ++k) {
         const int h = own || (Ly.exl3 && x3_pools == 1) || load[0] <= load[1] ? 0 : 1;
         half[h][nh[h]++] = order[k];
@@ -4301,6 +4301,18 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                 std::fprintf(stderr, "glm fast: CUDA%d a verify window's tokens on two CPU lanes of %d and %d threads, "
                                      "unpinned\n", dev_, F->cpu_pool->active(), tb);
         }
+    }
+    // H18: on 1-socket hosts with DFlash, allocate cpu_win so win_cpu_merged deduplicates verify-window CPU experts
+    // on F->cpu_pool (MAYA_GLM_WIN_CPU_MERGE=1).
+    static const bool win_cpu_merge_1s_setup = [] {
+        const char* v = getenv("MAYA_GLM_WIN_CPU_MERGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (win_cpu_merge_1s_setup && dflash_on_ && F->cpu_pool != nullptr && F->helper.device() < 0 &&
+        F->cpu_win.dn.empty()) {
+        cpu_win_alloc(F, g, exl3_);
+        std::fprintf(stderr, "glm fast: CUDA%d verify-window CPU merge enabled on 1-socket pool "
+                             "(MAYA_GLM_WIN_CPU_MERGE=1)\n", dev_);
     }
     // MAYA_GLM_CPU_CAL=<file>: reuse the timed values across starts and builds, keyed by the PC's CPU, model, layer,
     // card and pool (cal_pc)
@@ -5749,11 +5761,16 @@ void Glm5Model::fast_service() {
         const bool mheld = (m_ok && m_open && m_cur) || (w_held > 0 && w_multi);   // (a layer begun held ends held)
         const bool m_last = m_open && rq->win >= rq->win_n - 1;   // (a call a token: the layer ends at this route)
         if (m_last) m_t1 = std::chrono::steady_clock::now();
+        static const bool win_cpu_merge_1s = [] {
+            const char* v = getenv("MAYA_GLM_WIN_CPU_MERGE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         const bool held = lheld || mheld ||
                           (win_merge && rq->win_n > 0 && F->cpu_ans_h != nullptr && !F->cpu_win.dn.empty() &&
                            (!exl3_ || !F->cpu_win.x3.empty()) &&
-                           (rq->win_rows != 0 ? F->cpu_pool != nullptr && F->helper.device() < 0
-                                              : F->win_lane[0] != nullptr && F->win_lane[1] != nullptr));
+                           (rq->win_rows != 0 || win_cpu_merge_1s
+                                ? F->cpu_pool != nullptr && F->helper.device() < 0
+                                : F->win_lane[0] != nullptr && F->win_lane[1] != nullptr));
         if (held && w_held == 0) w_link = lheld, w_multi = mheld;
         if (rq->error != 0) {
             if (held) {   // a window token's invalid route: nothing to compute, but it may be the layer's last
@@ -6819,8 +6836,12 @@ bool Glm5Model::fast_boundary(std::string& err) {
             const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        if (!lane_all && win_all_cpu && dflash_on_ && F->cpu_plan != 0ull && F->win_lane[0] != nullptr &&
-            F->win_lane[1] != nullptr)
+        static const int win_allcpu_max_t_bg = [] {
+            const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (!lane_all && dflash_on_ && F->cpu_plan != 0ull &&
+            ((win_all_cpu && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) || win_allcpu_max_t_bg > 0))
             lane_all = true;
         // (the refill into FREE slots runs whatever the plan: a slot a prompt's lending gave back holds nothing - a
         // split whose cards send one of 7-8 RAM-tier experts over PCIe left ~13% of VRAM empty after a long prompt;
