@@ -3063,6 +3063,22 @@ path; unset it or use `1` to restore automatic single-row selection. Use this ex
 The input-split planner stays unchanged, preserving the order of partial sums. This does not expand weights, reserve
 another expert cache, or change model quantization. It affects native EXL3 matrix jobs; GGUF jobs use their own path.
 
+## HIP EXL3 nontemporal weight loads (opt-in)
+
+`DS4_EXL3_NT` makes the EXL3 decode kernels of a device read their weight tiles as nontemporal loads. On gfx11 these
+are `slc dlc` loads: hit-evict in L0 and L1, stream in L2, and no allocation in the MALL (Infinity Cache), so weights a
+decode step reads once do not displace what the device reads again. The values are the same, so outputs are identical.
+
+| Value | Kernels |
+|---|---|
+| `0` (default) | none |
+| `1` | expert windows (`win_gu`, `win_down` and their mixed-K forms) |
+| `2` | dense matrix-vector jobs (`mv_kernel`) |
+| `3` | both |
+
+`DS4_EXL3_NT<dev>` (for example `DS4_EXL3_NT2=1`) sets it for one device and takes precedence over `DS4_EXL3_NT`. A
+window whose groups take more than one pass of eight entries reads its tiles again and keeps the cached loads.
+
 Validation command after building `exl3_test` on an idle GPU:
 
 ```sh

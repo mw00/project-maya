@@ -459,8 +459,10 @@ struct Words {
     static constexpr int W = 4 * K2, R = (W + 31) / 32;
 };
 
-// the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride)
-template <int K2>
+// the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride).  NT (DS4_EXL3_NT, AMD): the words as
+// nontemporal loads - on gfx11 slc + dlc: L0 / L1 hit-evict, L2 stream and no allocation in the MALL (Infinity
+// Cache) - for weights a decode step reads once; the same words, so the same bits
+template <int K2, bool NT = false>
 __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
                                            uint32_t (&w)[8][Words<K2>::R]) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -472,7 +474,9 @@ __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, s
 #if defined(MAYA_USE_HIP)
             // (AMD: every lane loads - a lane past the tile's words its last word again, a value no path reads - so no
             //  exec mask around each load and no select after it)
-            w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
+            const uint32_t* p = tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1);
+            if constexpr (NT) w[s][r] = __builtin_nontemporal_load(p);
+            else w[s][r] = __ldg(p);
 #else
             w[s][r] = (W % 32 == 0 || i < W) ? __ldg(tile0 + (size_t) s * sstride + i) : 0u;
 #endif
@@ -614,7 +618,7 @@ struct BlockSmem<8, Tokens> {
 // no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
-template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, bool NT = false>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
                            const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -634,7 +638,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     if constexpr (!kDeferX) {
         if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     }
-    load_tiles<K2>(tile, sstride, lane, wc);
+    load_tiles<K2, NT>(tile, sstride, lane, wc);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
@@ -658,7 +662,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
             if constexpr (!kDeferX) {
                 if (rot) chunk_load(x, suh, k0 + (q + 1) * kCols, lane, xv, xs4);
             }
-            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            load_tiles<K2, NT>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -796,7 +800,7 @@ struct KBatch {
 // a launch's blocks: its jobs' (output block, input split) pairs, each for all of the job's nc activations at once
 // (block_gemv).  S > 1: the partial sums go to the scratch and the last block of an output block adds them up in split
 // order (deterministic) and runs the epilogue
-template <int K2, int cb, bool Single = false>
+template <int K2, int cb, bool Single = false, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
     __shared__ __align__(16) BlockSmem<K2, Single ? 1 : kTok> sm;
     __shared__ int last;
@@ -816,7 +820,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
         if (J.xf != nullptr) x.f = J.xf + warp * J.xf_cs;
         else x.q = (const Q81*) ((const uint8_t*) J.xq + warp * J.xq_cs);
     }
-    EXL3_DECODE_INLINE block_gemv<K2, cb>(J.tr, J.ld, g * 8, k0, k1, x, J.suh, nc, sm);
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Single ? 1 : kTok, NT>(J.tr, J.ld, g * 8, k0, k1, x, J.suh, nc, sm);
     const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
     if (J.S == 1) {
         if (warp < nc)
@@ -1109,7 +1113,7 @@ struct KWin {
 
 // grid (n_ff / 128, groups at most, 2): group blockIdx.y's gate (z 0, into h) or up (z 1, into u) for 128 h values of
 // each of its entries, kTok entries a pass; the pair's second block to finish turns them into the clamped swiglu
-template <int K2, int cb, int Tok = kTok>
+template <int K2, int cb, int Tok = kTok, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     __shared__ int last;
@@ -1128,7 +1132,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
         Xin x;
         if (warp < nc) x.f = a.x + (size_t) (a.grp_ent[mm + warp] >> 3) * a.x_stride;
 #if defined(EXL3_SEP_DEV)
-        block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
+        block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
                           min(a.n_embd, (sp + 1) * a.gkr), x, (const uint16_t*) (blob + a.suh[r]), nc, sm);
         if (a.gS > 1)   // (win_gu_red_kernel)
             split_store(sm.out, nc, [&](int c) {
@@ -1136,7 +1140,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
                                              (const uint16_t*) (blob + a.suh[r]), nc, sm);
         if (warp < nc)
 #endif
@@ -1153,7 +1157,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
 }
 
 // grid (n_embd / 128, groups at most): group blockIdx.y's down rows for 128 outputs of each entry into its part rows
-template <int K2, int cb, int Tok = kTok>
+template <int K2, int cb, int Tok = kTok, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     const int grp = blockIdx.y, g = blockIdx.x;
@@ -1169,7 +1173,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
         Xin x;
         if (warp < nc) x.f = a.h + (size_t) a.grp_ent[mm + warp] * a.n_ff;
 #if defined(EXL3_SEP_DEV)
-        block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
+        block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
                           min(a.n_ff, (sp + 1) * a.dkr), x, (const uint16_t*) (blob + a.suh[2]), nc, sm);
         if (a.dS > 1)   // (win_down_red_kernel)
             split_store(sm.out, nc, [&](int c) {
@@ -1177,7 +1181,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
                                              (const uint16_t*) (blob + a.suh[2]), nc, sm);
         if (warp < nc)
 #endif
@@ -1363,14 +1367,14 @@ __device__ __forceinline__ float* mix_out(int k2, MixSmem& u) {
 }
 // (the token and the window kernels inline it each their own way: their bits agree because the HIP build fuses
 // multiply-adds only where the source writes them - CMakeLists.txt, -ffp-contract=on for this file)
-template <int cb, class Input>
+template <int cb, class Input, bool NT = false>
 __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int tc0, int k0, int k1, const Input& x,
                                          const uint16_t* suh, int nc, MixSmem& u) {
     switch (k2) {
-    case 2: block_gemv<2, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k1); break;
-    case 4: block_gemv<4, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k2); break;
-    case 6: block_gemv<6, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k3); break;
-    default: block_gemv<8, cb, Input, 1>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
+    case 2: block_gemv<2, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k1); break;
+    case 4: block_gemv<4, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k2); break;
+    case 6: block_gemv<6, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k3); break;
+    default: block_gemv<8, cb, Input, 1, kTok, NT>(tr, ld, tc0, k0, k1, x, suh, nc, u.k4); break;
     }
 }
 
@@ -1439,7 +1443,7 @@ __global__ void EXL3_BOUNDS(2) moe_down_mix_kernel(const KMoe a, const KMix mx) 
 }
 
 // win_gu_kernel / win_down_kernel, each group's expert at its class's K
-template <int cb>
+template <int cb, bool NT = false>
 __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
     __shared__ __align__(16) MixSmem sm;
     __shared__ int last;
@@ -1455,8 +1459,8 @@ __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
         const int nc = min(kTok, m1 - mm);
         Xin x;
         if (warp < nc) x.f = a.x + (size_t) (a.grp_ent[mm + warp] >> 3) * a.x_stride;
-        mix_gemv<cb>(k2, (const uint32_t*) (blob + mx.tr[c][r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
-                     (const uint16_t*) (blob + mx.suh[c][r]), nc, sm);
+        mix_gemv<cb, Xin, NT>(k2, (const uint32_t*) (blob + mx.tr[c][r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+                              (const uint16_t*) (blob + mx.suh[c][r]), nc, sm);
         if (warp < nc)
             block_out(mix_out(k2, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][r]) + g * kCols,
                       dst + (size_t) a.grp_ent[mm + warp] * a.n_ff + g * kCols);
@@ -1469,7 +1473,7 @@ __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
             a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit);
         }
 }
-template <int cb>
+template <int cb, bool NT = false>
 __global__ void EXL3_BOUNDS(2) win_down_mix_kernel(const KWin a, const KMix mx) {
     __shared__ __align__(16) MixSmem sm;
     const int grp = blockIdx.y, g = blockIdx.x;
@@ -1483,8 +1487,8 @@ __global__ void EXL3_BOUNDS(2) win_down_mix_kernel(const KWin a, const KMix mx) 
         const int nc = min(kTok, m1 - mm);
         Xin x;
         if (warp < nc) x.f = a.h + (size_t) a.grp_ent[mm + warp] * a.n_ff;
-        mix_gemv<cb>(k2, (const uint32_t*) (blob + mx.tr[c][2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
-                     (const uint16_t*) (blob + mx.suh[c][2]), nc, sm);
+        mix_gemv<cb, Xin, NT>(k2, (const uint32_t*) (blob + mx.tr[c][2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                              (const uint16_t*) (blob + mx.suh[c][2]), nc, sm);
         if (warp < nc)
             block_out(mix_out(k2, sm) + warp * kCols, (const uint16_t*) (blob + mx.svh[c][2]) + g * kCols,
                       a.part + (size_t) a.grp_ent[mm + warp] * a.n_embd + g * kCols);
@@ -2768,6 +2772,25 @@ bool dispatch(int K2, int cb, A&&... args) {
 #undef EXL3_CASE
 }
 
+#if defined(MAYA_USE_HIP)
+// DS4_EXL3_NT<dev>, else DS4_EXL3_NT (opt-in, AMD): which decode kernels of the current device read their weight tiles
+// as nontemporal loads (load_tiles' NT) - 1 the expert windows (win_gu / win_down, their mixed forms; a window whose
+// groups take more than one pass of kTok entries reads its tiles again and keeps the cached loads), 2 the dense GEMVs
+// (mv_kernel); 3 both.  Off (0) by default
+static int exl3_nt() {
+    thread_local int known[64] = {};   // the mask + 1 once read
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (known[dev] == 0) {
+        const char* v = std::getenv(("DS4_EXL3_NT" + std::to_string(dev)).c_str());
+        if (v == nullptr) v = std::getenv("DS4_EXL3_NT");
+        known[dev] = 1 + (v != nullptr ? (std::atoi(v) & 3) : 0);
+    }
+    return known[dev] - 1;
+}
+static bool exl3_nt_win(int T) { return (exl3_nt() & 1) != 0 && T <= kTok; }   // (T: a window's most entries a group)
+#endif
+
 template <int K2, int cb> struct RunMv {
     static void run(const KBatch& b, int blocks, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
@@ -2777,7 +2800,10 @@ template <int K2, int cb> struct RunMv {
         static const bool enabled = [] { const char* v = std::getenv("DS4_EXL3_MV1"); return !v || std::atoi(v) != 0; }();
         bool single = enabled;
         for (int i = 0; i < b.n && single; ++i) single = b.j[i].nc == 1;
+        const bool nt = (exl3_nt() & 2) != 0;
+        if (single && nt) { mv_kernel<K2, cb, true, true><<<blocks, kThreads, 0, s>>>(b); return; }
         if (single) { mv_kernel<K2, cb, true><<<blocks, kThreads, 0, s>>>(b); return; }
+        if (nt) { mv_kernel<K2, cb, false, true><<<blocks, kThreads, 0, s>>>(b); return; }
 #endif
         mv_kernel<K2, cb><<<blocks, kThreads, 0, s>>>(b);
     }
@@ -2812,9 +2838,16 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 }
 template <int K2, int cb> struct RunWin {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(groups / a.k, [&](auto tk) {
-            win_gu_kernel<K2, cb, decltype(tk)::value>
-                <<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * EXL3_XS(a.gS)), kThreads, 0, s>>>(a);
+        const int T = groups / a.k;
+        win_tok<K2, cb>(T, [&](auto tk) {
+            const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u * EXL3_XS(a.gS));
+#if defined(MAYA_USE_HIP)
+            if (exl3_nt_win(T)) {
+                win_gu_kernel<K2, cb, decltype(tk)::value, true><<<grid, kThreads, 0, s>>>(a);
+                return;
+            }
+#endif
+            win_gu_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
         });
         EXL3_XS_RED(a.gS > 1, win_gu_red_kernel, dim3((unsigned) (a.n_ff / kCols), (unsigned) groups), a, s);
         EXL3_WIN_SWIGLU(a, groups, s);
@@ -2822,9 +2855,16 @@ template <int K2, int cb> struct RunWin {
 };
 template <int K2, int cb> struct RunWinDown {
     static void run(const KWin& a, int groups, cudaStream_t s) {
-        win_tok<K2, cb>(groups / a.k, [&](auto tk) {
-            win_down_kernel<K2, cb, decltype(tk)::value>
-                <<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS)), kThreads, 0, s>>>(a);
+        const int T = groups / a.k;
+        win_tok<K2, cb>(T, [&](auto tk) {
+            const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS));
+#if defined(MAYA_USE_HIP)
+            if (exl3_nt_win(T)) {
+                win_down_kernel<K2, cb, decltype(tk)::value, true><<<grid, kThreads, 0, s>>>(a);
+                return;
+            }
+#endif
+            win_down_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
         });
         EXL3_XS_RED(a.dS > 1, win_down_red_kernel, dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), a, s);
     }
@@ -3422,9 +3462,18 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     if (a.mix.n > 0) {
         const KMix k = kmix(a.mix);
         mix_launch(a.mix, [&](auto cb) {
-            win_gu_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u), kThreads, 0, s>>>(w, k);
+            const dim3 gu((unsigned) (a.n_ff / kCols), (unsigned) groups, 2u), dn((unsigned) (a.n_embd / kCols), (unsigned) groups);
+#if defined(MAYA_USE_HIP)
+            if (exl3_nt_win(groups / a.k)) {
+                win_gu_mix_kernel<decltype(cb)::value, true><<<gu, kThreads, 0, s>>>(w, k);
+                EXL3_WIN_SWIGLU(w, groups, s);
+                win_down_mix_kernel<decltype(cb)::value, true><<<dn, kThreads, 0, s>>>(w, k);
+                return;
+            }
+#endif
+            win_gu_mix_kernel<decltype(cb)::value><<<gu, kThreads, 0, s>>>(w, k);
             EXL3_WIN_SWIGLU(w, groups, s);
-            win_down_mix_kernel<decltype(cb)::value><<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), kThreads, 0, s>>>(w, k);
+            win_down_mix_kernel<decltype(cb)::value><<<dn, kThreads, 0, s>>>(w, k);
         });
     } else if (!dispatch<RunWin>(a.lay.k2[0], a.lay.cb, w, groups, s) ||
                !dispatch<RunWinDown>(a.lay.k2[2], a.lay.cb, w, groups, s)) {
