@@ -220,6 +220,24 @@ std::vector<int> cpu_list(const std::string& s) {   // "0-3,8,10-11"
     }
     return v;
 }
+// the NUMA node a GPU hangs off (sysfs, by its PCI address), -1 when unknown (a VM, no NUMA, not Linux)
+static int gpu_numa_node(int dev) {
+#if defined(__linux__)
+    char bus[32] = {0};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    std::string b(bus);
+    for (char& ch : b) ch = (char) std::tolower((unsigned char) ch);
+    int node = -1;
+    std::ifstream("/sys/bus/pci/devices/" + b + "/numa_node") >> node;
+    return node;
+#else
+    (void) dev;
+    return -1;
+#endif
+}
 // each NUMA node's physical cores, each with its logical CPUs (the first one first) and efficiency class, in order -
 // only the CPUs this process may run on (its affinity: taskset, a container's cpuset), so no worker is pinned to a
 // CPU it cannot use
@@ -5026,7 +5044,14 @@ struct Model::Impl {
                         cp->stage_stride = std::max(cp->stage_stride, flow_stride());
                     cp->S = cp->ring_n;
                     if (!halloc(cp->stage, (size_t) cp->S * cp->stage_stride, err)) return false;
-                    cp->readers = std::make_unique<Pool>(n_readers - 1, std::vector<int>{}, 50);
+                    // the flow's readers pinned on the GPU's own node (a host of two nodes or more: left where the OS
+                    // put them before, they drifted across sockets - the staged bytes and the arena part they feed on
+                    // the GPU's node.  The decode lanes have their own per-node pools; this is the prompt path's)
+                    std::vector<int> reader_cpus;
+                    if (core_threads.size() > 1)
+                        if (const int gn = gpu_numa_node(devs[di].id); gn >= 0 && (size_t) gn < core_threads.size())
+                            for (const os::Core& c : core_threads[(size_t) gn]) reader_cpus.push_back(c.cpus[0]);
+                    cp->readers = std::make_unique<Pool>(n_readers - 1, reader_cpus, 50);
                     if (!fl) continue;
                     cudaSetDevice(devs[di].id);
                     cp->flow = true;
