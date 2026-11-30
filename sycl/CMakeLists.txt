@@ -141,7 +141,7 @@ execute_process(
           --read cmake/glm_dsa.cmake --read cmake/glm_dsa.d
           --skip "cmake/hip_backend.cmake=the HIP build's own file" --skip "cmake/metal_backend.cmake=the Metal build's own file"
           --skip "cmake/maya_old_names.cmake=renames the programs older releases compiled: no sources"
-          --other-target "maya_mmq=llama.cpp's MMQ prompt kernels: not ported, native/mmq_absent.cpp answers the interface"
+          --other-target "maya_mmq=llama.cpp's MMQ prompt kernels: the port has a kernel of its own behind the interface, native/mmq.cpp"
           --other-target "glmd_fast_cpu_test=a CPU test program of the family: this project registers its own tests"
           --other-target "maya_kernels_cpu=its sources are this project's own list below: maya's CPU files, compiled as they are"
           --target maya_core --target maya_kernels --target maya_engine --target maya_prefill --target maya_spec
@@ -320,15 +320,18 @@ if(MAYA_SYCL_ENGINE)
 
   maya_sycl_resolve(_prefill ${_maya_prefill_src} ${_maya_sycl_added_maya_prefill})
   add_library(maya_sycl_prefill STATIC ${_prefill})
+  target_compile_definitions(maya_sycl_prefill PRIVATE MAYA_PREFILL_MMQ=1)   # as maya's build defines it for maya_prefill
   target_link_libraries(maya_sycl_prefill PUBLIC maya_sycl_engine)
 
-  # --- maya_mmq: llama.cpp's MMQ prompt kernels, which this port does not have ----------------------------------
-  # A CUDA or HIP build compiles them (ggml-cuda's mmq.cuh for the packs' types, from a patched copy of ggml's
-  # sources) into maya_mmq; maya_engine and maya_prefill link it.  None of that is ported: native/mmq_absent.cpp, the
-  # port's own, answers the interface with "not built", and the engine takes the branch it has for a build without
-  # them (glm prefill: "this build has no MMQ kernels - the prompt runs token by token").
-  add_library(maya_sycl_mmq STATIC native/mmq_absent.cpp)
-  target_link_libraries(maya_sycl_mmq PUBLIC maya_sycl_includes ggml-base)
+  # --- maya_mmq: the batched prompt path's expert products ---------------------------------------------------
+  # A CUDA or HIP build compiles llama.cpp's MMQ kernels (ggml-cuda's mmq.cuh for the packs' types, from a patched copy
+  # of ggml's sources) into maya_mmq; maya_engine and maya_prefill link it.  The port has a kernel of its own behind the
+  # same interface for the packs' types (IQ1_S, IQ2_XXS), native/mmq.cpp: the GLM engine reads a prompt in batches with
+  # it (glm prefill names the batched path in its startup lines) instead of token by token.  MAYA_PREFILL_MMQ is defined
+  # above for the prompt path's own library, where maya's build defines it: src/prefill/prefill.cpp answers the calls it
+  # makes itself only without it.
+  add_library(maya_sycl_mmq STATIC native/mmq.cpp)
+  target_link_libraries(maya_sycl_mmq PUBLIC maya_sycl_includes maya_sycl_build ggml-base)
   target_link_libraries(maya_sycl_engine PUBLIC maya_sycl_mmq)
 
   maya_sycl_resolve(_spec ${_maya_spec_src} ${_maya_sycl_added_maya_spec})
@@ -466,5 +469,14 @@ if(MAYA_SYCL_PARITY)
     target_link_libraries(ds4_multi_attn_test PRIVATE maya_sycl_ds4)
     add_test(NAME ds4_multi_attn_test COMMAND ds4_multi_attn_test)
     set_tests_properties(ds4_multi_attn_test PROPERTIES LABELS sycl_ds4 TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    # --- the batched prompt path's kernels (the labels sycl_parity and sycl_glm) ---------------------------------
+    # maya's own test of the path (tests/hip/prefill_mmq_parity.cpp) has instances for Q2_0 only: this is the port's, on
+    # the port's kernels (native/mmq.cpp) for the packs' types, with maya's screen.  It needs a GPU and no model.
+    maya_sycl_resolve(_twin tests/mmq_parity.dp.cpp)
+    add_executable(mmq_parity ${_twin})
+    target_link_libraries(mmq_parity PRIVATE maya_sycl_mmq ggml-cpu)
+    add_test(NAME mmq_parity COMMAND mmq_parity)
+    set_tests_properties(mmq_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
   endif()
 endif()

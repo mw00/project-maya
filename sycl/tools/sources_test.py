@@ -21,7 +21,7 @@ SKIP = [("cmake/hip_backend.cmake", "the HIP build's own file"), ("cmake/metal_b
 READ = ["cmake/glm_dsa.cmake", "cmake/glm_dsa.d"]
 
 
-OTHERS = [("maya_mmq", "llama.cpp's MMQ prompt kernels: not ported; sycl/native/mmq_absent.cpp answers the interface"),
+OTHERS = [("maya_mmq", "llama.cpp's MMQ prompt kernels: the port has a kernel of its own behind the interface, native/mmq.cpp"),
           ("glmd_fast_cpu_test", "a CPU test program of the family: this project registers its own tests"),
           ("maya_kernels_cpu", "its sources are this project's own list: maya's CPU files, compiled as they are")]
 

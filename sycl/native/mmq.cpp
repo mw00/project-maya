@@ -1,0 +1,647 @@
+// sycl/native/mmq.cpp - the port's answer to include/maya/prefill/moe_mmq.hpp and moe_mmq_strata.hpp: the batched prompt
+// path's expert products, for the types the packs' experts have (IQ1_S, IQ2_XXS).
+//
+// A CUDA or HIP build compiles llama.cpp's MMQ kernels (ggml-cuda's mmq.cuh, around the matrix instructions of those
+// GPUs) into maya_mmq. None of that is translated here. This is a kernel of the port's, on the model of Strata's own
+// Intel kernel for the same path (Strata/sycl/src/prefill/esimd_moe.dp.cpp): the weights stay in their blocks and every
+// sub-block of 32 is decoded to integer values in registers; the activations are llama.cpp's q8_1 blocks as
+// ggml-cuda's quantize_mmq_q8_1 rounds them; the 32-wide dot products are exact in int32; the scales are applied per
+// sub-block and the sub-blocks are accumulated in ascending order of the columns.  An output value never depends on
+// which other rows or experts are in its launch, which is what maya's whole tiles are for (moe_mmq.hpp,
+// set_whole_tiles).
+//
+// The weights, as ggml-quants.c decodes them:
+//   IQ1_S    dl * (g + delta):  g one of {-1, 0, 1}^8 from a table of 2048 entries, delta +0.125 or -0.125 a 32
+//   IQ2_XXS  db * grid[j] * sign:  grid 8 unsigned bytes (at most 43), one sign bit a value
+// With the activations of a 32 as x ~ dx * q and `sum` the sum of their floats (quantize below), a 32 of IQ1_S gives
+//   sum_i x_i * (g_i + delta)  =  dx * (q . g) + delta * sum      the dot exact, as ggml's MMQ uses its summs
+// and one of IQ2_XXS gives dx * (q . w).
+//
+// Two kernels give the product, an output the same bits from either: MulMatQ, one work-item a weight row of one expert
+// over 4 of the expert's rows a step (the reference, plain SIMD arithmetic: about 340 G products a second on the B60);
+// and MulMatXmx on the matrix units (sub-groups of 16, tiles of 8 rows by 16 weight rows by 32), launched unless
+// MAYA_SYCL_MMQ_SIMD=1 says otherwise or the device does not answer the layout probe.
+//
+// The fused gate/up product with the SwiGLU in its write-back (Context::run_glu) is not here: glu_supported answers no,
+// and a caller takes the plain product followed by maya's own SwiGLU kernel.
+
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "ggml.h"
+
+#include "maya/prefill/failure.hpp"
+#include "maya/prefill/moe_mmq.hpp"
+#include "maya/prefill/moe_mmq_strata.hpp"
+#include "maya/sycl_queue.hpp"
+
+#define GGML_COMMON_DECL_SYCL
+#define GGML_COMMON_IMPL_SYCL
+#include "ggml-common.h"
+
+namespace maya_sycl_mmq {
+
+using maya::gpuport::q_of;
+
+constexpr int QK8_1_MMQ = 4 * QK8_1;
+constexpr int SUBS = 8;
+
+// ggml-cuda's block_q8_1_mmq, ds4 layout: (scale, sum) of each 32 as a pair of halves, then the 128 int8.
+struct Q8Block {
+    sycl::half ds[2 * 4];
+    int8_t qs[QK8_1_MMQ];
+};
+static_assert(sizeof(Q8Block) == 144);
+static_assert(sizeof(block_iq1_s) == 50 && sizeof(block_iq2_xxs) == 66);
+
+constexpr int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
+
+using I16x8 = sycl::vec<int16_t, 8>;
+using I32x8 = sycl::vec<int32_t, 8>;
+
+inline I16x8 as_int16(const void* p) {
+    return (*reinterpret_cast<const sycl::vec<int8_t, 8>*>(p)).convert<int16_t>();
+}
+
+inline I32x8 widen(const I16x8& v) { return v.convert<int32_t>(); }
+
+// ggml-common.h keeps the IQ1_S grid for SYCL as iq1s_grid_gpu: an entry is its 8 values as nibbles n = g + 1, the
+// low nibble of each byte one of the first four and the high nibble one of the last four (ggml-sycl dequantize.hpp).
+inline I16x8 grid_iq1s(uint32_t packed) {
+    const int16_t n[8] = {(int16_t)(packed & 15),       (int16_t)((packed >> 8) & 15),  (int16_t)((packed >> 16) & 15),
+                          (int16_t)((packed >> 24) & 15), (int16_t)((packed >> 4) & 15),  (int16_t)((packed >> 12) & 15),
+                          (int16_t)((packed >> 20) & 15), (int16_t)((packed >> 28) & 15)};
+    return I16x8(n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]) - I16x8((int16_t)1);
+}
+
+inline int32_t sum8(const I32x8& v) {
+    return ((((((v.s0() + v.s1()) + v.s2()) + v.s3()) + v.s4()) + v.s5()) + v.s6()) + v.s7();
+}
+
+// ggml-cuda's quantize_mmq_q8_1, one block of one row a work-item: per 32 the scale from the largest magnitude
+// (d = 1 / (127 / amax), as ggml rounds it), the int8 rounded half away from zero, and the sum of the floats added as
+// its eight threads add theirs (four apart, then two, then one).  A 32 of zeros has d = 0.  The columns past `cols`
+// up to the 512 multiple are zeros.
+struct Quantize {
+    const float* x;
+    const int32_t* ids;
+    Q8Block* xq;
+    int64_t cols, ld, rows, cblks;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t i = it.get_global_linear_id();
+        if (i >= cblks * rows) return;  // the launch is rounded up to a work-group
+        const int64_t cb = i / rows, r = i - cb * rows;
+        const float* src = x + (int64_t)(ids ? ids[r] : r) * ld;
+        Q8Block& b = xq[i];  // column block by column block: row r + 1 follows row r by one block
+        for (int k = 0; k < 4; ++k) {
+            float v[QK8_1], t[8] = {}, amax = 0.0f;
+            for (int j = 0; j < QK8_1; ++j) {
+                const int64_t col = cb * QK8_1_MMQ + k * QK8_1 + j;
+                v[j] = col < cols ? src[col] : 0.0f;
+                t[j / 4] += v[j];
+                amax = sycl::fmax(amax, sycl::fabs(v[j]));
+            }
+            const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+            b.ds[2 * k] = sycl::half(amax == 0.0f ? 0.0f : 1.0f / d_inv);
+            b.ds[2 * k + 1] = sycl::half(((t[0] + t[4]) + (t[2] + t[6])) + ((t[1] + t[5]) + (t[3] + t[7])));
+            for (int j = 0; j < QK8_1; ++j) b.qs[k * QK8_1 + j] = (int8_t)(int)sycl::round(v[j] * d_inv);
+        }
+    }
+};
+
+// The decoded weights of one type: a sub-block is 32 weights as four 8-vectors of integers, with its scale.
+//   sub(blk, d, s)                     the sub-block s of the weight block at blk, whose half d is passed as a float
+//   scales(k, scale, offset)           the sub-block's scale and offset, as the matrix kernel keeps them a row
+//   term2(scale, offset, dx, sum, dot) what a 32 adds to an output: of the activation scale, the sum of its floats and
+//                                      the int32 dot (one expression a type: both product kernels below give an
+//                                      output the same bits)
+//   term(k, dx, sum, dot)              the same through a decoded sub-block
+//   value(k, l, j)                     one weight as a float (the dequantizer to FP16)
+struct IQ1S {
+    static constexpr int BYTES = sizeof(block_iq1_s);
+    struct Sub {
+        I16x8 w[4];
+        float dl, delta;
+    };
+    static Sub sub(const uint8_t* blk, float d, int s) {
+        const block_iq1_s* b = reinterpret_cast<const block_iq1_s*>(blk);
+        const uint16_t h = b->qh[s];
+        Sub r;
+        r.dl = d * (2.0f * (float)((h >> 12) & 7) + 1.0f);
+        r.delta = (h & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
+        for (int l = 0; l < 4; ++l) r.w[l] = grid_iq1s(iq1s_grid_gpu[b->qs[4 * s + l] | (((h >> (3 * l)) & 7) << 8)]);
+        return r;
+    }
+    static void scales(const Sub& k, float& scale, float& offset) {
+        scale = k.dl;
+        offset = k.delta;
+    }
+    static float term2(float scale, float offset, float dx, float sum, int32_t dot) {
+        return scale * (dx * (float)dot + offset * sum);
+    }
+    static float term(const Sub& k, float dx, float sum, int32_t dot) {
+        float scale, offset;
+        scales(k, scale, offset);
+        return term2(scale, offset, dx, sum, dot);
+    }
+    static float value(const Sub& k, int l, int j) { return k.dl * ((float)k.w[l][j] + k.delta); }
+};
+
+struct IQ2XXS {
+    static constexpr int BYTES = sizeof(block_iq2_xxs);
+    struct Sub {
+        I16x8 w[4];
+        float db;
+    };
+    static Sub sub(const uint8_t* blk, float d, int s) {
+        const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(blk);
+        const uint32_t lo = b->qs[4 * s] | ((uint32_t)b->qs[4 * s + 1] << 16);
+        const uint32_t hi = b->qs[4 * s + 2] | ((uint32_t)b->qs[4 * s + 3] << 16);
+        Sub r;
+        r.db = d * (0.5f + (float)(hi >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xxs_grid + ((lo >> (8 * l)) & 255));
+            const I16x8 neg = (I16x8((int16_t)ksigns_iq2xs[(hi >> (7 * l)) & 127]) >> I16x8(0, 1, 2, 3, 4, 5, 6, 7)) &
+                              I16x8((int16_t)1);
+            r.w[l] = as_int16(grid) * (I16x8((int16_t)1) - neg - neg);
+        }
+        return r;
+    }
+    static void scales(const Sub& k, float& scale, float& offset) {
+        scale = k.db;
+        offset = 0.0f;
+    }
+    static float term2(float scale, float, float dx, float, int32_t dot) { return (scale * dx) * (float)dot; }
+    static float term(const Sub& k, float dx, float sum, int32_t dot) {
+        float scale, offset;
+        scales(k, scale, offset);
+        return term2(scale, offset, dx, sum, dot);
+    }
+    static float value(const Sub& k, int l, int j) { return k.db * (float)k.w[l][j]; }
+};
+
+// One work-item: one weight row j of one expert, over that expert's rows R at a time (a decoded sub-block serves R
+// rows).  A work-group of 256 takes 256 / R weight rows; an expert's rows are walked in order, so the work-groups of
+// an expert with many rows run longer than the rest.
+template <typename T>
+struct MulMatQ {
+    static constexpr int R = 4;
+    static constexpr int J = 256 / R;
+
+    const uint8_t* w;
+    const Q8Block* xq;
+    const int32_t* bounds;
+    const int32_t* ids;
+    float* dst;
+    int64_t w_rows, bpr, stride_blocks, total_rows, ld_dst, gpe;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t g = it.get_group_linear_id();
+        const int j = (int)((g % gpe) * J) + (int)it.get_local_linear_id();
+        if (j >= w_rows) return;
+        const int64_t e = g / gpe;
+        const int32_t lo = bounds[e], hi = bounds[e + 1];
+        if (hi <= lo) return;
+        const uint8_t* wrow = w + (e * stride_blocks + j * bpr) * T::BYTES;
+        int64_t r0 = lo;
+        for (; r0 + R <= hi; r0 += R) multiply<R>(wrow, j, r0, R);
+        if (r0 < hi) multiply<0>(wrow, j, r0, hi - r0);
+    }
+
+    // NR > 0: R full rows; NR == 0: nr rows (the last group of an expert)
+    template <int NR>
+    void multiply(const uint8_t* wrow, int j, int64_t r0, int64_t nr) const {
+        const int rows = NR > 0 ? NR : (int)nr;
+        float acc[R] = {};
+        float* out[R];
+        const Q8Block* x0[R];
+        for (int t = 0; t < R; ++t) {
+            if (NR == 0 && t >= rows) break;
+            out[t] = dst + (int64_t)ids[r0 + t] * ld_dst + j;
+            x0[t] = xq + (r0 + t);
+        }
+        for (int64_t ib = 0; ib < bpr; ++ib) {
+            const uint8_t* blk = wrow + ib * T::BYTES;
+            const float d = *reinterpret_cast<const sycl::half*>(blk);
+            for (int s = 0; s < SUBS; ++s) {
+                const typename T::Sub k = T::sub(blk, d, s);
+                const int q = s % 4;
+                for (int t = 0; t < R; ++t) {
+                    if (NR == 0 && t >= rows) break;
+                    const Q8Block& x = x0[t][(ib * 2 + s / 4) * total_rows];
+                    I32x8 v(0);
+                    for (int l = 0; l < 4; ++l) v += widen(as_int16(x.qs + 32 * q + 8 * l) * k.w[l]);
+                    acc[t] += T::term(k, (float)x.ds[2 * q], (float)x.ds[2 * q + 1], sum8(v));
+                }
+            }
+        }
+        for (int t = 0; t < R; ++t) {
+            if (NR == 0 && t >= rows) break;
+            *out[t] = acc[t];
+        }
+    }
+};
+
+// ---- the product on the matrix units --------------------------------------------------------------------------
+// A sub-group of 16 work-items takes 16 weight rows of one expert (N) against the expert's rows 8 at a time (M), a
+// weight sub-block of 32 (K) a step: the one int8 shape this card's matrix units take (8 x 32 by 32 x 16; the
+// documentation's 8 x 32 by 32 x 8 is refused).  Each work-item decodes its row's sub-block to int8 into the work-
+// group's local memory and keeps the sub-block's scale and offset; the sub-group reads the tile into one B fragment;
+// kTiles A fragments in a row are read from the rows' q8_1 blocks (a row of 32 int8, 144 bytes apart) and multiplied
+// with it one after the other.  An 8 x 16 product falls to the work-items as its columns: work-item n holds column n
+// and its 8 elements are the 8 rows, which is asked of the device once a process (LayoutProbe); another layout leaves
+// the product to MulMatQ.  So a work-item scales the 8 products of its own weight row: each with its row's activation
+// scale and offset sum and the weight row's scale and offset.  The sub-blocks are accumulated in ascending order of the
+// columns with T::term2, as MulMatQ does, so an output has the bits MulMatQ gives it (sycl/tests/mmq_parity.dp.cpp
+// holds the two kernels against each other).  MAYA_SYCL_MMQ_SIMD=1 keeps MulMatQ.
+constexpr int kXm = 8, kXk = 32, kXn = 16, kSg = 16, kEle = kXm * kXn / kSg, kTiles = 4;
+constexpr int kSlm = kXn * kXk + kXm * kXk;  // a sub-group's: the B tile, an A tile staged for rows a pass lacks
+static_assert(kEle == kXm && kXn == kSg, "a work-item's elements are the rows of its column");
+
+namespace matrix = sycl::ext::oneapi::experimental::matrix;
+using Fa = matrix::joint_matrix<sycl::sub_group, int8_t, matrix::use::a, kXm, kXk, matrix::layout::row_major>;
+using Fb = matrix::joint_matrix<sycl::sub_group, int8_t, matrix::use::b, kXk, kXn, matrix::layout::col_major>;
+using Fc = matrix::joint_matrix<sycl::sub_group, int32_t, matrix::use::accumulator, kXm, kXn, matrix::layout::dynamic>;
+
+template <typename T>
+struct MulMatXmx {
+    const uint8_t* w;
+    const Q8Block* xq;
+    const int32_t* bounds;
+    const int32_t* ids;
+    float* dst;
+    int64_t w_rows, bpr, stride_blocks, total_rows, ld_dst, gpe;
+
+    // One sub-block of one pass: the 8 products of the work-item's weight row with each tile's rows, scaled and folded
+    // into the accumulators.  The loops are unrolled and all they index is registers: a rolled loop left the
+    // accumulators, the fragments and the scales in memory, a load and a store an element.
+    template <bool Whole>
+    void tiles(sycl::sub_group sg, int64_t xbase, int q, int64_t nr, float sc, float of, const Fb& fb, Fa (&fa)[kTiles],
+               float (&acc)[kTiles][kEle], auto staged) const {
+        const int lane = (int)sg.get_local_linear_id();
+        Fc fc, fzero;
+        matrix::joint_matrix_fill(sg, fzero, 0);
+#pragma unroll
+        for (int t = 0; t < kTiles; ++t) {
+            const int64_t last = Whole ? kXm - 1 : std::max<int64_t>(std::min<int64_t>(nr - kXm * t, kXm), 1) - 1;
+            if (last == kXm - 1) {
+                const int8_t* src = reinterpret_cast<const int8_t*>(xq + xbase + kXm * t) + 16 + kXk * q;
+                matrix::joint_matrix_load(sg, fa[t], sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                               sycl::access::decorated::no, const int8_t>(src),
+                                         sizeof(Q8Block));
+            } else {  // the tile lacks rows: read for them the tile's last row (they add nothing: a 0 scale), through
+                const int sm = lane >> 1, sh = 16 * (lane & 1);  // the work-group's memory, as the load takes whole tiles
+                const sycl::vec<int8_t, 16> v = *reinterpret_cast<const sycl::vec<int8_t, 16>*>(
+                    reinterpret_cast<const int8_t*>(xq + xbase + kXm * t + (sm < last ? sm : last)) + 16 + kXk * q + sh);
+                *reinterpret_cast<sycl::vec<int8_t, 16>*>(staged.get() + kXk * sm + sh) = v;
+                sycl::group_barrier(sg);
+                matrix::joint_matrix_load(sg, fa[t], staged, kXk);
+                sycl::group_barrier(sg);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kTiles; ++t) {
+            const int64_t last = Whole ? kXm - 1 : std::max<int64_t>(std::min<int64_t>(nr - kXm * t, kXm), 1) - 1;
+            float dx[kXm], sum[kXm];
+#pragma unroll
+            for (int m = 0; m < kXm; ++m) {
+                const sycl::half2 both =
+                    *reinterpret_cast<const sycl::half2*>(xq[xbase + kXm * t + (m < last ? m : last)].ds + 2 * q);
+                const sycl::float2 f = both.convert<float, sycl::rounding_mode::automatic>();
+                dx[m] = m <= last ? f[0] : 0.0f;
+                sum[m] = m <= last ? f[1] : 0.0f;
+            }
+            matrix::joint_matrix_mad(sg, fc, fa[t], fb, fzero);
+            auto vals = sycl::ext::oneapi::detail::get_wi_data(sg, fc);
+#pragma unroll
+            for (int i = 0; i < kEle; ++i) acc[t][i] += T::term2(sc, of, dx[i], sum[i], (int32_t)vals[i]);
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it, const sycl::local_accessor<int8_t, 1>& slm) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int)sg.get_local_linear_id(), sub = (int)sg.get_group_linear_id();
+        const int64_t g = it.get_group_linear_id(), e = g / gpe;
+        const int j0 = (int)((g % gpe) * (kSg * kXn)) + sub * kXn;
+        const int32_t lo = bounds[e], hi = bounds[e + 1];
+        if (j0 >= w_rows || hi <= lo) return;
+        const int rows_w = (int)std::min<int64_t>(kXn, w_rows - j0);  // the weight rows this sub-group has
+        const auto tile = slm.get_pointer() + sub * kSlm;
+        const auto staged = tile + kXn * kXk;
+        const uint8_t* const wrow = lane < rows_w ? w + (e * stride_blocks + (j0 + lane) * bpr) * T::BYTES : w;
+        Fa fa[kTiles];
+        Fb fb;
+        for (int64_t r0 = lo; r0 < hi; r0 += kXm * kTiles) {
+            const int64_t nr = std::min<int64_t>(kXm * kTiles, hi - r0);  // the rows of this pass
+            float acc[kTiles][kEle] = {};
+            for (int64_t ib = 0; ib < bpr; ++ib) {
+                for (int s = 0; s < SUBS; ++s) {
+                    float sc = 0.0f, of = 0.0f;  // a work-item without a weight row scales by 0 and stores nothing
+                    if (lane < rows_w) {
+                        const uint8_t* blk = wrow + ib * T::BYTES;
+                        const typename T::Sub k = T::sub(blk, *reinterpret_cast<const sycl::half*>(blk), s);
+                        for (int l = 0; l < 4; ++l)
+                            *reinterpret_cast<sycl::vec<int8_t, 8>*>(tile.get() + kXk * lane + 8 * l) =
+                                k.w[l].template convert<int8_t>();
+                        T::scales(k, sc, of);
+                    }
+                    sycl::group_barrier(sg);
+                    matrix::joint_matrix_load(sg, fb, tile, kXk);
+                    const int64_t xbase = (ib * 2 + s / 4) * total_rows + r0;
+                    if (nr == kXm * kTiles)
+                        tiles<true>(sg, xbase, s % 4, nr, sc, of, fb, fa, acc, staged);
+                    else
+                        tiles<false>(sg, xbase, s % 4, nr, sc, of, fb, fa, acc, staged);
+                    sycl::group_barrier(sg);
+                }
+            }
+            for (int t = 0; t < kTiles; ++t)
+                for (int i = 0; i < kEle; ++i)
+                    if (lane < rows_w && kXm * t + i < nr)
+                        dst[(int64_t)ids[r0 + kXm * t + i] * ld_dst + j0 + lane] = acc[t][i];
+        }
+    }
+};
+
+// Which (row, column) of an 8 x 16 product each work-item's 8 elements are: A the identity and
+// B[k][n] = 16 k + n - 112 (k < 8) give 16 m + n - 112 at (m, n).  One sub-group.
+struct LayoutProbe {
+    int32_t* out;
+
+    void operator()(sycl::nd_item<1> it, const sycl::local_accessor<int8_t, 1>& slm) const {
+        if (it.get_global_linear_id() >= kSg) return;
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int)sg.get_local_linear_id();
+        int8_t* tile = slm.get_pointer().get();
+        for (int i = lane; i < kXm * kXk; i += kSg) tile[i] = (int8_t)(i / kXk == i % kXk);
+        for (int i = lane; i < kXk * kXn; i += kSg) {
+            const int n = i / kXk, k = i % kXk;
+            tile[kXm * kXk + i] = (int8_t)(k < kXm ? kXn * k + n - kXn * (kXm - 1) : 0);
+        }
+        sycl::group_barrier(sg);
+        Fa fa;
+        Fb fb;
+        Fc fc, fzero;
+        matrix::joint_matrix_load(sg, fa, slm.get_pointer(), kXk);
+        matrix::joint_matrix_load(sg, fb, slm.get_pointer() + kXm * kXk, kXk);
+        matrix::joint_matrix_fill(sg, fzero, 0);
+        matrix::joint_matrix_mad(sg, fc, fa, fb, fzero);
+        auto vals = sycl::ext::oneapi::detail::get_wi_data(sg, fc);
+        for (int i = 0; i < kEle; ++i) out[kEle * lane + i] = (int32_t)vals[i];
+    }
+};
+
+// ggml-cuda's dequantizer to FP16 (convert.cu) for the same types: 32 work-items a weight block, 8 values each.
+template <typename T>
+struct ToF16 {
+    const uint8_t* w;
+    sycl::half* y;
+    int64_t blocks;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t i = it.get_global_linear_id();
+        if (i >= blocks * 32) return;
+        const uint8_t* blk = w + (i / 32) * T::BYTES;
+        const typename T::Sub k = T::sub(blk, *reinterpret_cast<const sycl::half*>(blk), (int)((i / 4) % SUBS));
+        const int l = (int)(i % 4);
+        for (int j = 0; j < 8; ++j) y[8 * i + j] = sycl::half(T::value(k, l, j));
+    }
+};
+
+struct Swiglu {
+    const float* gu;
+    float* h;
+    int64_t rows, n_ff;
+    bool interleaved;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t i = it.get_global_linear_id();
+        if (i >= rows * n_ff) return;
+        const int64_t r = i / n_ff, k = i - r * n_ff;
+        const float* row = gu + r * 2 * n_ff;
+        const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
+        h[i] = g / (1.0f + sycl::exp(-g)) * u;
+    }
+};
+
+struct Iota {
+    int32_t* dst;
+    int64_t n;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t i = it.get_global_linear_id();
+        if (i < n) dst[i] = (int32_t)i;
+    }
+};
+
+// One launch of `items` work-items on the stream's queue; an error of it goes to the prompt path as maya's CUDA one
+// does (include/maya/prefill/failure.hpp).
+template <typename F>
+void launch(void* stream, int64_t items, const char* what, F&& kernel) {
+    sycl::queue& q = *q_of(stream);
+    const size_t global = (size_t)((items + 255) / 256) * 256;
+    try {
+        q.submit([&](sycl::handler& h) {
+            kernel(h, sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(256)));
+        });
+    } catch (const sycl::exception& x) {
+        std::fprintf(stderr, "prefill mmq: %s: %s\n", what, x.what());
+        maya::prefill::fail(std::string("prefill mmq: ") + what + ": " + x.what());
+    }
+}
+
+}  // namespace maya_sycl_mmq
+
+namespace maya::prefill::mmq {
+
+using namespace maya_sycl_mmq;
+
+bool built() { return true; }
+
+bool supported(int t) { return t == GGML_TYPE_IQ1_S || t == GGML_TYPE_IQ2_XXS; }
+
+size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
+    return (size_t)rows * (size_t)(cols / ggml_blck_size((ggml_type)t)) * ggml_type_size((ggml_type)t);
+}
+
+size_t q8_bytes(int64_t rows, int64_t cols) {
+    return (size_t)rows * (size_t)pad512(cols) * sizeof(Q8Block) / QK8_1_MMQ + 128 * sizeof(Q8Block);
+}
+
+void pool_slab(int, void*, size_t) {}  // the kernels here have no scratch to lend it to
+
+size_t q8_block_bytes() { return sizeof(Q8Block); }
+
+void quantize(const float* x, const int32_t* ids, void* xq, int, int64_t cols, int64_t ld, int64_t rows, void* stream) {
+    if (rows <= 0) return;
+    const int64_t cblks = pad512(cols) / QK8_1_MMQ;
+    launch(stream, rows * cblks, "quantize", [&](sycl::handler& h, sycl::nd_range<1> r) {
+        h.parallel_for(r, Quantize{x, ids, (Q8Block*)xq, cols, ld, rows, cblks});
+    });
+}
+
+Context::Context() {}
+Context::~Context() {}
+
+// MMQ finds an expert at a whole number of blocks: a stride that is not one is refused without a launch.
+static std::atomic<int> g_refused{0};
+
+int launch_errors() { return g_refused.load(std::memory_order_relaxed); }
+
+static bool stride_refused(const Product& p) {
+    const ggml_type t = (ggml_type)p.type;
+    if (!supported(p.type) || p.expert_bytes % ggml_type_size(t) == 0) return false;
+    if (g_refused.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "prefill mmq: type %d: expert stride %zu B is not whole %zu-B blocks (refused)\n", (int)t,
+                     p.expert_bytes, ggml_type_size(t));
+    return true;
+}
+
+// The matrix units' product is launched in the layout MulMatXmx is written for (a work-item's 8 elements: the rows of
+// its column), asked of the device once a process: 0 not yet, 1 had, -1 another (MulMatQ is launched then, and the
+// line says so).
+static int g_xmx = 0;
+
+static void ask_layout(sycl::queue& q) {
+    g_xmx = -1;
+    int32_t* out = sycl::malloc_device<int32_t>(kEle * kSg, q);
+    if (out) {
+        try {
+            launch(&q, kSg, "layout_probe", [&](sycl::handler& h, sycl::nd_range<1> r) {
+                sycl::local_accessor<int8_t, 1> slm(kXm * kXk + kXk * kXn, h);
+                h.parallel_for(r, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] { LayoutProbe{out}(it, slm); });
+            });
+            q.wait_and_throw();
+            int32_t host[kEle * kSg];
+            q.memcpy(host, out, sizeof host).wait();
+            g_xmx = 1;
+            for (int i = 0; i < kEle * kSg; ++i)  // out[kEle * work-item + element]: 16 row + column - 112
+                if (host[i] != kXn * (i % kEle) + (i / kEle) - kXn * (kXm - 1)) {
+                    std::fprintf(stderr, "prefill mmq: the matrix units' product does not fall to the work-items as the kernel is written"
+                                     " (the rows of a column)\n");
+                    g_xmx = -1;
+                }
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, "prefill mmq: the matrix units' product is not had of the device (%s)\n", x.what());
+            g_xmx = -1;
+        }
+        sycl::free(out, q);
+    }
+    if (g_xmx < 0) std::fprintf(stderr, "prefill mmq: the SIMD product is used\n");
+}
+
+void Context::run(const Product& p, void* stream) {
+    if (p.n <= 0 || p.max_rows <= 0) return;
+    if (stride_refused(p)) return;
+    if (!supported(p.type)) {
+        std::fprintf(stderr, "prefill mmq: type %d is not covered\n", p.type);
+        std::exit(1);
+    }
+    sycl::queue& q = *q_of(stream);
+    if (g_xmx == 0) ask_layout(q);
+    const char* simd = std::getenv("MAYA_SYCL_MMQ_SIMD");
+    const bool units = g_xmx > 0 && !(simd && simd[0] == '1');
+    const int64_t bpr = p.w_cols / ggml_blck_size((ggml_type)p.type);
+    const int64_t per = units ? (p.w_rows + kSg * kXn - 1) / (kSg * kXn) : (p.w_rows + MulMatQ<IQ1S>::J - 1) / MulMatQ<IQ1S>::J;
+    const auto go = [&](auto type) {
+        using T = decltype(type);
+        const uint8_t* w = (const uint8_t*)p.w;
+        const Q8Block* xq = (const Q8Block*)p.xq;
+        const int64_t stride = (int64_t)(p.expert_bytes / T::BYTES);
+        if (units) {
+            launch(stream, (int64_t)p.n * per * 256, "mul_mat_q", [&](sycl::handler& h, sycl::nd_range<1> r) {
+                sycl::local_accessor<int8_t, 1> slm(16 * kSlm, h);
+                h.parallel_for(r, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                    MulMatXmx<T>{w, xq, p.bounds, p.ids, p.dst, p.w_rows, bpr, stride, p.total_rows, p.ld_dst, per}(it, slm);
+                });
+            });
+        } else {
+            launch(stream, (int64_t)p.n * per * 256, "mul_mat_q", [&](sycl::handler& h, sycl::nd_range<1> r) {
+                h.parallel_for(r, MulMatQ<T>{w, xq, p.bounds, p.ids, p.dst, p.w_rows, bpr, stride, p.total_rows, p.ld_dst, per});
+            });
+        }
+    };
+    if (p.type == GGML_TYPE_IQ1_S) go(IQ1S{});
+    else go(IQ2XXS{});
+}
+
+void Context::run_glu(const Product&, float, void*) {
+    std::fprintf(stderr, "prefill mmq: this build has no fused gate/up product\n");
+    std::exit(1);
+}
+
+bool glu_supported(int, int64_t) { return false; }
+
+static std::atomic<bool> g_whole_tiles{true};
+
+bool set_whole_tiles(bool on) { return g_whole_tiles.exchange(on); }
+bool whole_tiles() { return g_whole_tiles.load(); }
+
+void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes, void* gu_dst,
+                   void* d_dst, void* stream) {
+    sycl::queue& q = *q_of(stream);
+    if (gu_half_bytes) {
+        q.memcpy(gu_dst, gate, gu_half_bytes);
+        q.memcpy((uint8_t*)gu_dst + gu_half_bytes, up, gu_half_bytes);
+    }
+    if (d_bytes) q.memcpy(d_dst, down, d_bytes);
+}
+
+void gather_strata_q2(const uint8_t*, void*, void*, void*) {
+    std::fprintf(stderr, "prefill mmq: this build has no MMQ product for Q2_0, so no Strata blob to gather for it\n");
+    std::exit(1);
+}
+
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
+    if (rows <= 0) return;
+    launch(stream, rows * n_ff, "swiglu",
+           [&](sycl::handler& hd, sycl::nd_range<1> r) { hd.parallel_for(r, Swiglu{gu, h, rows, n_ff, interleaved}); });
+}
+
+void iota(int32_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    launch(stream, n, "iota", [&](sycl::handler& hd, sycl::nd_range<1> r) { hd.parallel_for(r, Iota{dst, n}); });
+}
+
+bool to_f16_supported(int t) { return supported(t); }
+
+bool to_f16(int t, const void* w, uint16_t* dst, int64_t n, void* stream) {
+    if (!supported(t)) return false;
+    const auto go = [&](auto type) {
+        launch(stream, n / 256 * 32, "to_f16", [&](sycl::handler& h, sycl::nd_range<1> r) {
+            h.parallel_for(r, ToF16<decltype(type)>{(const uint8_t*)w, (sycl::half*)dst, n / 256});
+        });
+    };
+    if (t == GGML_TYPE_IQ1_S) go(IQ1S{});
+    else go(IQ2XXS{});
+    return true;
+}
+
+}  // namespace maya::prefill::mmq
+
+namespace maya::prefill::mmq_strata {
+
+using namespace maya_sycl_mmq;
+using maya::prefill::mmq::supported;
+
+int block_bytes() { return sizeof(Q8Block); }
+
+int64_t blocks(int64_t rows, int64_t cols) { return rows * pad512(cols) / QK8_1_MMQ; }
+
+// the blocks quantize writes carry the 8 halves of the ds4 layout for the types this build covers
+int ds_halves(int t) { return supported(t) ? 8 : 0; }
+
+bool sm70_check(int, int, int64_t, int, std::string& why) {
+    why = "this build has no MMQ kernels of CUDA's (no sm_70 instance to check)";
+    return false;
+}
+
+}  // namespace maya::prefill::mmq_strata
