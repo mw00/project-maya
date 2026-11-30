@@ -7107,8 +7107,7 @@ struct Model::Impl {
             vals += v;
         }
         std::lock_guard<std::mutex> lk(ln_put_mu);
-        pcie::cal_put(lane_file(), pc_key, vals,
-                      [](const std::string& a, const std::string& b) { return os::replace_file(a, b); });
+        lane_cal_put(lane_file(), pc_key, vals);
     }
     // (the lane's scratch, c_xh / c_yd / the pools: one caller at a time - the devices run chunks side by side, and a
     // prompt's CPU share holds it from its first call to its last outputs read; cpu_experts takes it too)
@@ -16769,11 +16768,21 @@ struct Model::Impl {
                prop.name;
     }
     std::mutex ln_put_mu;   // (one writer of the times file at a time: decode's lane_put, a prompt's pcpu_save)
+    bool ln_put_warned = false;   // (a failed write of the times file: logged once a start; under ln_put_mu)
+    void lane_cal_put(const std::string& file, const std::string& key, const std::string& vals) {
+        if (pcie::cal_put(file, key, vals,
+                          [](const std::string& a, const std::string& b) { return os::replace_file(a, b); }) ||
+            ln_put_warned)
+            return;
+        ln_put_warned = true;
+        std::fprintf(stderr, "ds4: WARNING - the lane's times file %s could not be written (a read-only pack? "
+                             "DS4_LANE_CAL=<a writable file> keeps them): what this start timed and learned is taken "
+                             "again at the next start\n", file.c_str());
+    }
     void lane_put(const std::string& key, const std::string& vals) {
         if (ln_file.empty()) return;
         std::lock_guard<std::mutex> lk(ln_put_mu);
-        pcie::cal_put(ln_file, key, vals,
-                      [](const std::string& a, const std::string& b) { return os::replace_file(a, b); });
+        lane_cal_put(ln_file, key, vals);
     }
 
     // the staging slots on each GPU whose layers may stream, before place_experts - its VRAM experts take what they

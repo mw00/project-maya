@@ -1014,7 +1014,9 @@ the lane's own time with the plan's, and after 64 of them both times are scaled 
 `DS4_PREFILL_CPU: the CPU lane took ...x` line). That result and each GPU's link go into the pack's `lane-times.txt`
 (`DS4_LANE_CAL`), a `cpu share` line keyed by the CPU, the lane's threads, the layer, how the stream reads the copies
 and the GPUs, not by the build: every later start - after an update too - plans the same shares, so a prompt's answer
-no longer moves with each start's own timing. Delete the line (or the file) to time and learn again. On the box
+no longer moves with each start's own timing. Delete the line (or the file) to time and learn again. Where the pack
+is read-only (a container's read-only mount), the log warns that the file could not be written and every start
+learns again - point `DS4_LANE_CAL` at a writable file. On the box
 below, prompts of 40-8,300 tokens: 0.31 ms a token alone planned 15-46% more than the lane took; timed and learned
 (0.32 ms a call + 0.12 a token, 1.06x the load's timing) the lane took 0.86-1.13 of the plan's time. With each GPU's
 link (no `MAYA_DS4_PREFILL_CPU_EXPERT_MS`) against the hand-set 1.2 with the row time alone, three rounds each: fresh
