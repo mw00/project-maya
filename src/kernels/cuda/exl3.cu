@@ -544,14 +544,20 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
 // the routed experts four at K <= 4 (a token's 8 experts, 256 blocks, are one wave on 82 SMs), two at wider codes;
 // mv two, three at K > 4 on sm_80 .. sm_90 (sm_120 spills at the 80 registers that takes).  Before sm_80 (the CUDA
 // cores' product, more registers) two; HIP reads the second bound differently and keeps its default.  (K2 = 2 K.)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <int K2>
+constexpr int kMinBlocksX = K2 == 8 ? 6 : K2 < 8 ? 4 : 2;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template <int K2>
 constexpr int kMinBlocksX = K2 <= 8 ? 4 : 2;
 #else
 template <int K2>
 constexpr int kMinBlocksX = 2;
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <int K2>
+constexpr int kMinBlocksMv = K2 == 8 ? 6 : K2 < 8 ? 4 : 2;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
 template <int K2>
 constexpr int kMinBlocksMv = K2 <= 8 ? 2 : 3;
 #else
@@ -574,11 +580,24 @@ constexpr int kMinBlocksMv = 2;
 #endif
 
 // the shared memory of a block_gemv block
+// xb (+ stage when K2!=8) and out are never live at the same time; aliasing them cuts K2==8 smem from 9216 B -> 4096 B.
 template <int K2, int Tokens = kTok>
 struct BlockSmem {
-    __half xb[2 * Tokens * kCols];       // two chunk buffers, kTok activations each
-    uint32_t stage[kWarps * 4 * K2];   // a tile per warp (K != 4)
-    float out[Tokens * kCols];
+    union {
+        struct {
+            __half xb[2 * Tokens * kCols];       // two chunk buffers, kTok activations each
+            uint32_t stage[kWarps * 4 * K2];     // a tile per warp (K != 4)
+        };
+        float out[Tokens * kCols];
+    };
+};
+template <int Tokens>
+struct BlockSmem<8, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 8 (__shfl_sync)
 };
 
 // the block's warp index - on AMD with 32-lane waves the wave's, read into a scalar register: block_gemv's tile
@@ -602,12 +621,19 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     const int lane = threadIdx.x & 31, warp = EXL3_WARP(), g = lane >> 2, t = lane & 3;
     const size_t sstride = (size_t) ld * W;
     const uint32_t* tile = tr + ((size_t) (k0 / 16) * ld + tc0 + warp) * W;
-    uint32_t* st = sm.stage + warp * W;
+    uint32_t* st = K2 == 8 ? nullptr : (sm.stage + warp * W);
     const bool rot = warp < nc;
     const int nq = (k1 - k0) / kCols;
     uint32_t wc[8][R], wn[8][R];
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr bool kDeferX = (K2 == 8);
+#else
+    constexpr bool kDeferX = false;
+#endif
     float xv[4], xs4[4];
-    if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
+    if constexpr (!kDeferX) {
+        if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
+    }
     load_tiles<K2>(tile, sstride, lane, wc);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -618,10 +644,20 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
 #endif
     for (int q = 0; q < nq; ++q) {
         __half* xq = sm.xb + (q & 1) * (Tokens * kCols);
-        if (rot) chunk_store(xv, xs4, lane, xq + warp * kCols);
+        if constexpr (kDeferX) {
+            if (rot) {
+                float xvl[4], xsl[4];
+                chunk_load(x, suh, k0 + q * kCols, lane, xvl, xsl);
+                chunk_store(xvl, xsl, lane, xq + warp * kCols);
+            }
+        } else {
+            if (rot) chunk_store(xv, xs4, lane, xq + warp * kCols);
+        }
         __syncthreads();
         if (q + 1 < nq) {
-            if (rot) chunk_load(x, suh, k0 + (q + 1) * kCols, lane, xv, xs4);
+            if constexpr (!kDeferX) {
+                if (rot) chunk_load(x, suh, k0 + (q + 1) * kCols, lane, xv, xs4);
+            }
             load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
         }
 #pragma unroll
@@ -680,6 +716,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
 #pragma unroll
             for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
     }
+    __syncthreads();   // sm.out aliases sm.xb: ensure every warp finished reading sm.xb
     const int o = warp * 16 + g;
 #if defined(EXL3_TC)
     // c: the tile's outputs g (c[0], c[1]) and g + 8 (c[2], c[3]) for activations 2t (c[0], c[2]) and 2t + 1
@@ -2760,6 +2797,15 @@ template <int K2, int cb, class F> void win_tok(int T, F&& f) {
 #if defined(MAYA_USE_HIP)
     if (T <= 2) return f(std::integral_constant<int, 2>{});
     if (T <= 4) return f(std::integral_constant<int, 4>{});
+#else
+    static const bool wt = [] {
+        const char* v = std::getenv("MAYA_EXL3_WIN_TOK");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (wt) {
+        if (T <= 2) return f(std::integral_constant<int, 2>{});
+        if (T <= 4) return f(std::integral_constant<int, 4>{});
+    }
 #endif
     (void) T;
     f(std::integral_constant<int, kTok>{});
