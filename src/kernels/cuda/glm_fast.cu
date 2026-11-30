@@ -2923,6 +2923,142 @@ __global__ void __launch_bounds__(256) kda_rec_layers_kernel(const MAYA_GRID_CON
     kda_rec_block(r.q, r.k, r.v, r.g1, r.beta_raw, r.state, r.g2, r.norm_w, b.eps, (block_q8_1*) r.out, blockIdx.x);
 }
 
+// Multi-token fused KDA prep: processes n_tok consecutive tokens (1..8) in one launch,
+// reading conv_state and f_b/g_b weights ONCE instead of n_tok times (bit-identical math).
+__global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a, int n_tok) {
+    const int h = blockIdx.x, role = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hd = a.head_dim;
+    const int d_inner = a.n_head * hd;
+    __shared__ float sred[32];
+    __shared__ float sv[8][128];
+    if (role < 3) {
+        const int c = h * hd + tid;
+        const int hist = a.d_conv - 1;
+        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
+        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
+        float st_r[4];
+        float w_r[5];
+        for (int tap = 0; tap < hist; ++tap) { st_r[tap] = st[tap]; w_r[tap] = w[tap]; }
+        w_r[hist] = w[hist];
+        for (int tok = 0; tok < n_tok; ++tok) {
+            const float xp = a.proj[role][(size_t) tok * d_inner + c];
+            float acc = 0.0f;
+            for (int tap = 0; tap < hist; ++tap) acc += w_r[tap] * st_r[tap];
+            acc += w_r[hist] * xp;
+            float y = acc / (1.0f + __expf(-acc));
+            for (int j = 0; j + 1 < hist; ++j) st_r[j] = st_r[j + 1];
+            st_r[hist - 1] = xp;
+            if (role < 2) {
+                const float ss = block_sum(y * y, sred);
+                y = y * rsqrtf(ss + 1e-6f);
+            }
+            a.out[role][(size_t) tok * d_inner + c] = y;
+        }
+        for (int j = 0; j < hist; ++j) st[j] = st_r[j];
+        return;
+    }
+    const bool is_g1 = role < 7;
+    const int quarter = (role - 3) & 3;
+    const float* in = is_g1 ? a.fa : a.ga;
+    const uint16_t* W = is_g1 ? a.f_b : a.g_b;
+    for (int tok = 0; tok < n_tok; ++tok) sv[tok][tid] = in[(size_t) tok * hd + tid];
+    __syncthreads();
+    const int rbase = quarter * (hd / 4) + warp * (hd / 16);
+    for (int r = rbase; r < rbase + hd / 16; ++r) {
+        const int c = h * hd + r;
+        const uint16_t* wr = W + (size_t) c * hd;
+        float acc[8];
+#pragma unroll
+        for (int tok = 0; tok < 8; ++tok) acc[tok] = 0.0f;
+        for (int j = lane; j < hd; j += 32) {
+            const float wv = bf(wr[j]);
+            for (int tok = 0; tok < n_tok; ++tok) acc[tok] += wv * sv[tok][j];
+        }
+        for (int tok = 0; tok < n_tok; ++tok) {
+            const float sum = warp_sum(acc[tok]);
+            if (lane == 0) {
+                if (is_g1) {
+                    const float v = sum + a.dt_bias[c];
+                    a.g1[(size_t) tok * d_inner + c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
+                } else {
+                    a.g2[(size_t) tok * d_inner + c] = sum;
+                }
+            }
+        }
+    }
+}
+
+// Multi-token register-resident KDA recurrence: loads state Sh ONCE into reg[64], steps all n_tok
+// tokens purely in registers, and stores Sh ONCE at the end (bit-identical math, up to 4-8x less S traffic).
+__global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                                          const float* __restrict__ v, const float* __restrict__ g1,
+                                                          const float* __restrict__ beta_raw, float* __restrict__ state,
+                                                          const float* __restrict__ g2, const float* __restrict__ norm_w,
+                                                          float eps, int n_head, uint8_t* __restrict__ out_bytes,
+                                                          size_t out_stride_bytes, int n_tok) {
+    constexpr int HD = 128;
+    const int h = blockIdx.x;
+    const int t = threadIdx.x, j = t & (HD - 1), half = t >> 7, lane = t & 31;
+    const size_t d_inner = (size_t) n_head * HD;
+    __shared__ float sq[HD], sk[HD], sdec[HD], sdel[HD];
+    __shared__ float sacc[2][HD];
+    __shared__ float sred[32];
+    float* Sh = state + (size_t) h * HD * HD;
+    float reg[64];
+#pragma unroll
+    for (int ii = 0; ii < 64; ++ii) reg[ii] = Sh[(half * 64 + ii) * HD + j];
+    const float nw = half == 0 ? norm_w[j] : 0.0f;
+
+    for (int tok = 0; tok < n_tok; ++tok) {
+        const size_t off = (size_t) tok * d_inner + (size_t) h * HD;
+        if (t < HD) {
+            sq[t] = q[off + t];
+            sk[t] = k[off + t];
+            sdec[t] = __expf(g1[off + t]);
+        }
+        const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
+        __syncthreads();
+        float A = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s = reg[ii] * sdec[i];
+            reg[ii] = s;
+            A += s * sk[i];
+        }
+        sacc[half][j] = A;
+        __syncthreads();
+        if (half == 0) sdel[j] = b * (v[off + j] - (sacc[0][j] + sacc[1][j]));
+        __syncthreads();
+        const float dl = sdel[j];
+        float O = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s2 = reg[ii] + sk[i] * dl;
+            reg[ii] = s2;
+            O += s2 * sq[i];
+        }
+        __syncthreads();
+        sacc[half][j] = O;
+        __syncthreads();
+        const float o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
+        float ss = half == 0 ? o * o : 0.0f;
+        ss = block_sum(ss, sred);
+        const float inv = rsqrtf(ss / (float) HD + eps);
+        if (half == 0) {
+            const float gv = o * inv * nw * dsigmoid(g2[off + j]);
+            auto* out_q8 = (block_q8_1*) (out_bytes + (size_t) tok * out_stride_bytes);
+            q8_1_store_warp(gv, out_q8 + h * (HD / 32) + (j >> 5), lane);
+        }
+        if (tok + 1 < n_tok) __syncthreads();
+    }
+#pragma unroll
+    for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
+}
+
+
 // the DSA latent cache is FP16 (uint16_t bits): read / written in F32
 __device__ __forceinline__ float lat_f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
 __device__ __forceinline__ uint16_t lat_h(float v) { return __half_as_ushort(__float2half(v)); }
@@ -6496,6 +6632,46 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1, co
     kda_rec_kernel<<<n_head, 256, 0, s>>>(q, k, v, g1, beta_raw, state, g2, norm_w, eps, n_head,
                                           (block_q8_1*) out_q8_1);
     launch_check("kda_rec");
+}
+
+void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
+             void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s) {
+    if (n_tok < 1 || n_tok > 8 || a.head_dim != 128 || a.d_conv > 5) {
+        std::fprintf(stderr, "glm_fast kda_win: unsupported n_tok=%d head_dim=%d d_conv=%d\n", n_tok, a.head_dim, a.d_conv);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) {
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    static float* kda_tmp[64] = {};
+    static size_t kda_tmp_cap[64] = {};
+    const size_t di = (size_t) a.n_head * a.head_dim;
+    const size_t need = (size_t) 5 * 8 * di;
+    if (kda_tmp[dev] == nullptr || kda_tmp_cap[dev] < need) {
+        if (kda_tmp[dev] != nullptr) cudaFree(kda_tmp[dev]);
+        if (cudaMalloc(&kda_tmp[dev], need * sizeof(float)) != cudaSuccess) {
+            kda_tmp[dev] = nullptr;
+            kda_tmp_cap[dev] = 0;
+            g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        kda_tmp_cap[dev] = need;
+    }
+    KdaPrepArgs pa = a;
+    float* base = kda_tmp[dev];
+    pa.out[0] = base;
+    pa.out[1] = base + 8 * di;
+    pa.out[2] = base + 16 * di;
+    pa.g1 = base + 24 * di;
+    pa.g2 = base + 32 * di;
+    kda_prep_win_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(pa, n_tok);
+    kda_rec_win_kernel<<<a.n_head, 256, 0, s>>>(pa.out[0], pa.out[1], pa.out[2], pa.g1, beta_raw, state, pa.g2,
+                                                norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes, n_tok);
+    launch_check("kda_win");
 }
 
 void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps, cudaStream_t s) {

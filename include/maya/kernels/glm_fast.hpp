@@ -152,6 +152,9 @@ void kda_prep(const KdaPrepArgs& a, cudaStream_t s);
 void kda_rec(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
              float* state, const float* g2, const float* norm_w, float eps, int n_head, int head_dim,
              void* out_q8_1, cudaStream_t s);
+/// Fused multi-token KDA prep + register-resident recurrence for n_tok consecutive window tokens (1..8, head_dim=128).
+void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
+             void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s);
 /// kda_prep then kda_rec of one token through n <= kKdaLayers recurrent layers at once (two launches; each layer's
 /// arithmetic the one-layer kernels' bit for bit), the states only unless rec[i].out (a window commit's replay) - or of
 /// n rows' tokens through one layer (the batched rows, each row its own scratch and output; the same block

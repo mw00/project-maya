@@ -1083,9 +1083,27 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             for (int i = 0; i < 6; ++i) cols(j[i], n, (int64_t) W.xq_s, E, ys[i]);
             if (!gf::mv(j, 6, s)) { err = "glm window: kda projections"; return false; }
             mark("kda_proj_mv");
-            for (int t = t0; t < t0 + n; ++t)
-                kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
-                          state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
+            static const bool kda_fused = [] {
+                const char* v = getenv("MAYA_GLM_WIN_KDA_FUSED");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            if (kda_fused && n > 1 && n <= 8 && g.kda_head_dim == 128 && g.d_conv <= 5) {
+                const KdaIn in0 = kda_in(g, base, W.tmax, t0);
+                gf::KdaPrepArgs kp;
+                for (int i = 0; i < 3; ++i) { kp.proj[i] = in0.proj[i]; kp.conv_w[i] = Ly.conv[i]; }
+                kp.conv_state = state_ + kda_conv_[(size_t) il];
+                kp.fa = in0.fa; kp.ga = in0.ga;
+                kp.f_b = Ly.f_b; kp.g_b = Ly.g_b;
+                kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
+                kp.lower_bound = g.kda_lb;
+                kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
+                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps,
+                            (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
+            } else {
+                for (int t = t0; t < t0 + n; ++t)
+                    kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
+                              state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
+            }
             mark("kda_tokens");
             gf::MvJob o = {Ly.out.q, (const uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, nullptr, W.mixer + (size_t) t0 * E,
                            nullptr, 1.0f, Ly.out.type, DI, E};
