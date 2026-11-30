@@ -15,9 +15,12 @@ on this port.
   twin stops the configure, naming all of them and the command that makes them. Every source of the port's targets,
   twin or not, is written to `<build>/sycl-units.txt`: the list of the one tool run that makes the twins.
 - `include/dpct/` - Intel's SYCLomatic 2025.3 helper headers, vendored (Apache 2.0 with LLVM exceptions,
-  `LICENSE.TXT`). `tools/fixups.py` changes three places in them: the capability the helpers assume (`dpct.hpp`),
-  and in `device.hpp` the capability a device reports at run time and the lifetime of the one device manager. The
-  tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
+  `LICENSE.TXT`). `tools/fixups.py` changes four places in them: the capability the helpers assume (`dpct.hpp`),
+  and in `device.hpp` the capability a device reports at run time, the lifetime of the one device manager, and the event
+  `sync_barrier` records again on a stream (pass 2e: the one recorded before is kept by the thread that recorded it,
+  the newest 512, because this runtime hands a released event to the next command at once while a stream's wait for
+  the old record may still be queued on the device; maya-ds4's prompt in chunks stopped for good on it, see "What the
+  port assumes about the device"). The tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
   links `maya_sycl_engine` does so with `-qmkl=sequential`.
 - `include/maya/` - the port's own headers, and the project headers the tool had to change. First on the include
   path, so a header here shadows its `../include/maya` namesake.
@@ -193,7 +196,7 @@ python3 sycl/tools/coverage.py
 ```
 
 - `build-sycl/sycl-units.txt` is the configure's: every source of the port's targets, by maya's name (166 on
-  2026-11-26), a host unit whether it has a twin or not. A host unit the tool changed has a twin (`X.cpp.dp.cpp`
+  2026-11-26; 186 with `src/ds4` and its three GPU tests, 2026-11-30), a host unit whether it has a twin or not. A host unit the tool changed has a twin (`X.cpp.dp.cpp`
   in its output, `sycl/src/X.cpp` in the tree); one it had nothing to change is compiled from maya's tree, and a twin
   an earlier run left of it is removed. The exception is a unit that reaches a migrated header lying under its
   own directory (`src/core/glm_req_knobs.cpp` includes `src/core/glm_layer_graphs.hpp`, CUDA runtime throughout):
@@ -205,10 +208,17 @@ python3 sycl/tools/coverage.py
   different remnant of a guard, and the units call those names. So twins are never mixed from two runs, and a kept
   output is not reused for a unit it did not cover: the script records a run's units in the kept output (`.units`)
   and stops on one that is not in them.
+- **A rule changed after a stopped run is read on the tree of a new complete run.** Pass 21 recognises the access it
+  wrote (`dev_load`, `sys_load`) and leaves it as it is, so on a tree that a stopped run left half fixed a new table
+  entry never reaches its site: `mx_wait_kernel` kept a device read for one such round on 2026-11-30. Take the kept
+  output over again (`MAYA_SYCL_OUT_DIR`) and read the sites in what that leaves.
 - `MAYA_SYCL_KEEP_OUT=<dir>` keeps the tool's raw output tree, as it was before `fixups.py` touched it.
 - `MAYA_SYCL_OUT_DIR=<a tree MAYA_SYCL_KEEP_OUT saved>` takes that tree over instead of running the tool: for a
   repair of `tools/fixups.py` or of its fragments, where the tool's output is the same again for the same sources and
-  the same units. The tool's output of an earlier run is no proof for sources changed since.
+  the same units. The tool's output of an earlier run is no proof for sources changed since. The takeover writes a
+  twin or a shadow only where its text differs from what is there, so a build after a repair compiles only what a
+  rule changed; and a link in its way is replaced, never written through: through a link to maya's header the tool's
+  text would have landed in maya's own tree (found by a test on 2026-11-30, before it ever fired).
 - `MAYA_SYCL_GGML_INC=<dir>` names the directory holding `ggml.h`, for a file that includes it; by default the
   checkout a root build fetched is used, and without any the script stops.
 - `fixups.py <twin path under sycl/>...` works on those twins only. A path it does not know is an error, not a skip.
@@ -222,7 +232,11 @@ python3 sycl/tools/coverage.py
   - `unchanged, a link to maya's file: ...` - the headers the tool did not change: a symlink to maya's file, so a
     change there is the port's too. A same-directory include is looked up in the including file's directory first,
     so from the port's tree it always lands in the port's tree: a header the tool changed is never also read as
-    the original beside its shadow (`glm_tier_plan.hpp`, included both ways: 14 redefinitions).
+    the original beside its shadow (`glm_tier_plan.hpp`, included both ways: 14 redefinitions). A link whose entry
+    is a migrated name (`X.dp.hpp`) is on the rules' list with the shadows': a rule that changes it replaces the link
+    with the port's copy, and maya's file stays as it is. ds4's `ds4_peer_cuda_compat.cuh` is the first that needs
+    one (`cudaEventDisableTiming`, a name the tool's event API has no longer). A header the tool migrated under its
+    own name beside the twins (`ds4_par_exp.h`) is on that list too: it is the tool's text as much as a twin is.
   - `no longer differing from the original, now a link: ...`, `never shadowed, removed: ...` (`ggml-common.h`),
     `seen from no CUDA unit this run, shadow kept as it is: ...`, `link removed, maya's file is gone: ...`.
 - `sycl/src` is nothing but what these two make of the CUDA sources. When the tool or a rule changes, delete it and
@@ -251,7 +265,10 @@ nothing, and maya's own alternative takes the work; their port, with the argumen
 work still to do. The window path's wait kernel captured a 4144-byte block to read two members of it: the fragment
 names the two beside the launch, so that is all the kernel takes. And `glmf::hc_rows`' batched launch captured
 sixteen `HcArgs` by value (2304 bytes; `glm_fast.dp.py`): the rows go one launch a row, maya's own other way, which
-every width but 4096 takes already, so GLM-5.3-Flash (6144 wide) loses nothing.
+every width but 4096 takes already, so GLM-5.3-Flash (6144 wide) loses nothing. DeepSeek's
+`comp_restore_batch_kernel` takes a batch of 64 elements by value (2840 bytes) where a block reads only its own
+element: the kernel takes an element's five pointers and its ratio, and the wrapper launches it once an element
+(`ds4_kernels.dp.py`), on the compressor's restore path, which runs per context restore and not per token.
 
 Two more things the tool's replacements hide or undo. It wrote 0 for four `cudaPeekAtLastError()` checks of a launch
 (`src/core/layer.cpp`, `glm_prefill_dsa.dp.cpp`, `native_head.cpp`, `kernels/cuda/cvec.dp.cpp`) and left one in a host
@@ -279,8 +296,16 @@ hangs alone on `level_zero:0` passed in 6 of 6 runs with a second program submit
 250 ms, which is what the desktop's compositor does on `level_zero:1` all along. The same poll with a device-scope
 fence inside the loop passed on both cards, so the load was reading a cached line. An atomic load passed 18 of 18, on
 both cards. What replaces the `volatile` follows the memory (pass 21): device memory takes an atomic, host-mapped memory the uncached read hint of
-pass 9, and the two do not swap: a device poll on the hint hung on both cards, 9 of 9. Nothing in the port polls
-through a `volatile` now, and the tool stops on one it cannot place.
+pass 9, and the two do not swap: a device poll on the hint hung on both cards, 9 of 9. Nothing in the GLM engine polls
+through a `volatile` now, and the tool stops on one it cannot place. The tables are per kernel, by name:
+`MAPPED_POINTERS` for a pointer the source declares `volatile`, `MAPPED_CASTS` for a cast by the name it is applied
+to, `MAPPED_TYPES` for a struct type that is host-mapped memory, and `DEVICE_POINTERS` for a `volatile` pointer into
+device memory (ds4's `stream_fetch_kernel` alone polls the host and copies what it saw into a device flag for the
+other blocks; its `Pull` is a request of the host's, in host-mapped memory). Where an entry's memory is, the host code
+that allocates it says. ds4 keeps `volatile` reads the pass cannot place: its `ld_fresh` family, which is neither
+device code nor host code by the pass's test, and the peer kernels' flags through `reinterpret_cast`, which it does
+not read. Those stay as they are: ds4's three test programs pass with them (2026-11-30, an Arc Pro B60), and so
+does its first prompt in chunks since pass 2e.
 
 A read of host-mapped memory that a loop polls goes through `sys_load`, with its acquire fence. Through
 `sys_load_mapped`, which has none, the compiler hoists the load out of the loop and the poll never sees a store the
@@ -290,6 +315,20 @@ uncached host memory alike, while the same spin on `sys_load` saw the store as s
 read). GLM-5.3-Flash's first real run stood on one for 25 minutes: the service thread had answered the first route,
 and the card's wait for that answer never saw it. And maya bounds these waits on `clock64()`, which reads zero here,
 so nothing ended them.
+
+The fourth assumption is that an event can be recorded again on its stream at once. In CUDA it can: a stream's wait
+on the event takes its state at the call. Here the event is a counter the runtime's Level Zero adapter gives back
+to the next command the moment its last reference is dropped, and a wait still queued on the device for the old
+record then waits for that command's signal as well. maya-ds4's prompt in chunks stopped for good on it
+(2026-11-30, oneAPI 2026.2, an Arc Pro B60): the first bounds copy of a streamed batch after the first layers with
+many rows, with the kernel before it finished, the copy queue's next copy waiting for a ring slot that only the
+batches behind that copy free, and the worker waiting for that copy. Not the copy's doing: the same command
+stopped when it was padded to 64 bytes and when its bytes were taken through a page-aligned buffer first. Every
+start of the day that let the adapter have those events back stopped, and every start that kept the events
+`sync_barrier` records out of its pool ran the prompt through (seven of seven: no event released, twice; the last
+256 released events held, twice; the last 16, once; the barrier events alone kept, twice). So pass 2e keeps the
+event recorded before by the thread that recorded it, the newest 512. In the stalled state a question for an
+event's status does not return either, and a start with one inside every release stopped in its start-up instead.
 
 ## A card that does not come back from sleep
 
@@ -319,13 +358,51 @@ port's.
 Each pass in `tools/fixups.py` says what it met and why its fix is right; this is the index.
 
 - Streams: a null `cudaStream_t` is the default stream, not a null queue (pass 4); `cudaMemcpy` and `cudaMemset`
-  are synchronous (5, 5b).
+  are synchronous (5, 5b); a queue query keeps its answer, in `cudaStreamQuery`'s own codes, wherever the answer is
+  used - assigned, compared, or the value of a conditional - and a queue reached through one of its members is a
+  queue too (23; the last two shapes and the member since 2026-11-30, from ds4's health probe, its flow pump and
+  its waits that fall back to the stream).
 - The capability, at compile time (2) and at run time (2c).
 - Arithmetic the tool spells the CUDA way or rewrites loosely: the rounded intrinsics (3, 15), `__ldg` through a
   cast, where it drops a cast to float and reads one byte (20: the CUDA source decides, and a shape the pass does not
-  read stops the tool).
+  read stops the tool). A cast with an offset after the name, `__ldg((const float4 *) x + q)`, it reads since
+  2026-11-30: the tool keeps that cast, and the twin must have it at as many sites as the source has. Its scalar
+  conversion is `sycl::vec<double, 1>{x}.convert<...>()[0]`: a comma inside a template's list is not the next
+  argument's. The call rules' splitting of arguments learned that on 2026-11-30, after one of `__fadd_rn`'s
+  arguments came out as `sycl::vec<double`.
+- The card's compiler on a lane sum, where the tool's text is faithful (26): a floating-point sum over an
+  exclusive-or tree of lane exchanges that lies inside one 16-lane half of the sub-group is compiled as a tree of
+  neighbours - another association, so other last bits - where maya's CPU lane reproduces the written order (ds4's
+  `lanes_sum<2>`, a down row of the IQ experts: 12 of `ds4_gguf_test`'s lane-parity checks differed, by 1e-6 to
+  6e-5). A tree that starts across the two halves (`lane ^ 16` first) keeps the written order, and no build option
+  of the compiler changes the other (eight tried: the kernel comes out byte for byte the same). After every
+  addition of the two sums but the last, the value passes
+  through `maya::gpuport::opaque()` in `include/maya/sycl_math.hpp`, an empty inline assembly on an integer copy of
+  the value: each exchange is then lowered on its own, in registers and in the written order. The 32-lane sum is
+  pinned too: its written order is as much a part of what the CPU lane checks, and this compiler's keeping it is no
+  promise for the next one (alone on the card the barrier adds 0.2 ns to a sum). It has to
+  sit after
+  the addition: on an exchange's operand the sum is no sum of the row (measured: neither tree's value in any of 1600
+  groups).
+- Memory freed by the other allocator (27): the tool frees the ds4 engine's host allocations (`host_allocs`) with
+  the C library's `free` where maya says `cudaFreeHost`, and the port allocates every one of them with
+  `sycl::malloc_host`. The runtime's allocator owns them: the C library's `free` on one ended every run of the engine
+  with `free(): invalid size` on its way out (its first start on the real pack, 2026-11-30; maya's own HIP build
+  leaves the same early exit with code 1). The pass writes `sycl::free(p, dpct::get_in_order_queue())`, and sits
+  before 14 so that the cast 14 gives `sycl::free` lands in the same run.
 - ggml's IQ tables (11, 17), see below.
-- Kernel names and launches (16, 18, 19); the fetch kernel's launch, plain again as the source's (22). The tool
+- Kernel names and launches (16, 18, 19); the fetch kernel's launch, plain again as the source's (22); a kernel the
+  tool gave one wrapper template for all its template arguments, named with those arguments as the tool names a
+  launch written in maya's own code, so that no two instantiations answer to one name (24). A kernel whose live
+  code loads a joint matrix A operand is launched with a 16-thread sub-group (25): the card's backend compiler
+  lowers that load in no kernel built for the port's 32 - the device compile ends in an undefined reference to
+  `__builtin_spriv_OpJointMatrixLoadINTEL_PackedA_...`, with a row-major and a column-major operand and a generic and
+  a local address alike (measured 2026-11-30) - while the B loads, the multiply-add, the stores and the accumulator
+  loads go through at either size. The port's other kernels are written for 32-lane warps: a kernel that loads an A
+  operand and also uses a sub-group collective, or whose launch names another size, stops the tool and is named.
+  The tool's own tensor-core branches sit behind compute capability 7.0, which the port sets to 6.1 (pass 2), so
+  they are built with empty bodies: ds4's two expert kernels are the port's first matrix kernels, and the two halves
+  of each of their 32-lane warps compute the same fragments (a tuning item). The tool
   gives every launch whose kernel has a work-group barrier `use_root_sync`, which the Level Zero adapter passes on as
   a cooperative launch, one the card may start only with the whole grid resident (160 work-groups on an Arc Pro B60).
   That kernel has no grid-wide barrier. Its launch's form is not what stops the engine: with the plain launch it
@@ -334,7 +411,9 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
 - On the device: the doorbell loads and stores that reach host-mapped memory (9), every other `volatile` access
   and every device read of the host-written response structs (21), a read of host-mapped memory that a loop polls,
   which takes the fenced reader (21b), the native router's synchronization rows (12), `%globaltimer`, which reads zero
-  here (13).
+  here, in every twin that reads it (13). A loop that walks with its counter and indexes through names it sets from
+  that counter (`const int t = j / kPicks, i = j % kPicks;`) is no poll: its reads stay payload reads (21b,
+  2026-11-30, after ds4's router had a float read handed to a reader that takes 32-bit integers only).
 - At exit: the device manager (2d) and the tool's static memory objects (10) outlive what frees through them.
 - Errors and exits: `cudaGetErrorString` (6), a `check()` left empty (7), a program without a GPU (8),
   `sycl::free` takes `void*` (14).
@@ -343,10 +422,21 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
     `cudaDeviceSynchronize()` as `nullptr->wait()` (4c), a device attribute with no SYCL counterpart (4d), an
     instantiated graph's upload (4e), `cudaLaunchHostFunc`'s callback (4g), a stream maya holds as `void*` (4h), the
     flag of `cudaEventCreateWithFlags` (4j), `cudaDeviceGetPCIBusId` (4k), `cudaHostRegister` (4l), `cudaHostAlloc`
-    of the cast form (4m), a `cudaGetLastError()` left as a statement (4n), a two-line `cudaDeviceGetAttribute` (4o).
+    of the cast form (4m), a `cudaGetLastError()` left as a statement (4n), a two-line `cudaDeviceGetAttribute` (4o),
+    ds4's shapes of the two questions on registered memory and the registration flags it names (4p).
   - cuBLAS calls left under their CUDA name (4i): through the tool's BLAS wrappers and oneMKL.
   - A kernel body that calls a host lambda of its function (4f), and every spin maya bounds on `clock64()`, eight,
     bounded by reads instead (9c).
+  - DeepSeek's engine (`src/ds4`), taken in after the GLM engine: its programmatic dependent launch is a plain
+    launch, as maya's own rule for a card without it says (`ds4_pdl.dp.hpp.py`: the two calls left empty, and the
+    tool's line for the launch, which held the argument pack eighteen times unexpanded, written to the launcher's
+    contract in dpct/kernel.hpp); `pdl_on()` answers no, and the driver's stream wait on a memory flag is `nullptr`,
+    maya's answer where a driver has none (`ds4_kernels.dp.py`); a `#pragma unroll` the tool set inside a struct and
+    an event status it compared with a number (`ds4_model.dp.py`); arithmetic on a `void *` (`ds4_rhelper.inc.py`);
+    the hand-off it reads from host-mapped memory, through the uncached read (`ds4_kernels.dp.py`: the tool made
+    maya's uncached load a plain one); its fp8 conversions by maya's arithmetic for HIP, which is what the HIP build
+    computes (`ds4_numerics.dp.hpp.py`: the tool cannot migrate CUDA's); a matrix load whose cast names its type
+    without the `const` of the pointer it is given (`ds4_iq.dp.py`).
   - Text the tool left out of place: a block maya writes for CUDA and for HIP apart, where HIP's branch is the
     port's too (1c); the profiling define it opens a migrated file with (2b); a definition left with its CUDA
     specifiers (3b); a `SYCL_EXTERNAL` the compiler refuses (3c).
@@ -394,6 +484,13 @@ the tables are plain `const` arrays that device code can index.
   synthetic model within 2.7e-06 of its oracle, streaming identical to batched), `glmd_ref_parity` and
   `glmd_width_gpu_test`. Ahead of time a test program's link runs the kernels it pulls through `ocloc` one at a time:
   19 s for `glmd_ref_parity`, 660 s for `glm_layer_graph_test`, 913 s for `glm_model_test`.
+- The DeepSeek engine (2026-11-30): the 15 CUDA units of `src/ds4` as twins beside their own headers, and its three
+  GPU test programs as twins, `maya-ds4`, compiled ahead of time for the Arc Pro B60 (4,772 kernels in the program
+  and its three test programs; the program's device link is the long step, 24 to 28 minutes with 14 jobs). The three
+  test programs are registered with the label `sycl_ds4` and pass on the working card: `ds4_gguf_test` (28.8 s),
+  `ds4_route_count` and `ds4_multi_attn_test`; the gguf test's lanes by hand pass too (a plain run, `--parity`,
+  `--mx-lane`, `--lane`, `--trims`, `--kv`, `--persist`, `--q8k`, `--rows`); `--ar` and `--devices` need the second
+  card. Two rules of the tool exist for this engine, 25 and 26 under "What the tool gets wrong".
 - Not yet: a fast path for the prompt (`native/mmq_absent.cpp`: the prompt runs token by token until llama.cpp's MMQ
-  prompt kernels are ported), exl3's multi-token expert kernels (a 4 KB argument block by value), `ds4` (the DeepSeek
-  engine), the tensor-core paths, and any tuning for the card.
+  prompt kernels are ported), exl3's multi-token expert kernels (a 4 KB argument block by value), the tensor-core
+  paths, and any tuning for the card.
