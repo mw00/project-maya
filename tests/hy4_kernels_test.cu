@@ -1,13 +1,17 @@
 // tests/hy4_kernels_test.cu - maya-hy4's own kernels (src/hy4/hy4_kernels.cu) against double-precision references on the
 // host (no model): the hyper-connections' pre-mix (with its norm folded in), post-mix and head; RoPE and the latent
 // cache rows; the MLA attention with sinks over a window ring and over a key list; the router; the indexer's pooled
-// keys, scores and picks (ties included); Engram's rows and mix; a row's top token (row_top).
+// keys, scores and picks (ties included); Engram's rows and mix; a row's top token (row_top); HY4_LEND's lent slots in
+// group_experts / plan_experts (`hy4_kernels_test lend`: those alone).
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include <cuda_fp16.h>
@@ -1055,11 +1059,454 @@ void test_dfly_expand_keys() {
     for (int* p : {dsnap, dsnap_nk, dkeys, dnk}) cudaFree(p);
 }
 
-int main() {
+// HY4_LEND's lent slots: group_experts / plan_experts with a lend table - a slot below n1 (the layer's n_res) is
+// base + slot * stride, a lent one (>= n1) its table's entry lend[slot - n1] - against a host walk, through whichever
+// of group_par2_kernel / group_par_kernel / group_kernel group_experts picks (HY4_GROUP_PAR2=0, HY4_GROUP_SERIAL: the
+// ctest entries hy4_kernels_test_lend_par / _lend_serial); lend == nullptr byte for byte as the arguments left out
+// (v1.1.86); eptr (the GPU fetch) over the table; who's entries left out; no slot map (slot = expert); 64-bit offsets
+namespace lend {
+
+using u64 = unsigned long long;
+
+// group_experts' own choice: n_exp <= 1024 and T n_used <= 256 in every case here, so the environment alone decides
+const char* group_kernel_name() {
+    if (std::getenv("HY4_GROUP_SERIAL") != nullptr) return "group_kernel";
+    const char* p = std::getenv("HY4_GROUP_PAR2");
+    if (p != nullptr && p[0] == '0') return "group_par_kernel";
+    return "group_par2_kernel";
+}
+
+// the address of slot s: the contract's slot_addr, written out here (not the header's)
+u64 addr_of(u64 base, size_t stride, int s, const std::vector<u64>* lend, int n1) {
+    if (lend != nullptr && s >= n1) return (*lend)[(size_t) (s - n1)];
+    return base + (u64) s * (u64) stride;
+}
+
+struct Groups {
+    int n = 0;
+    std::vector<u64> ptr;
+    std::vector<int> start, ent;
+    std::vector<float> w;
+};
+
+// the host walk: entries by expert (ascending), then t 16 + j; left out: who's flag, else no blob in eptr, else no slot
+Groups group_ref(const std::vector<int>& ids, int T, int n_used, int n_exp, u64 base, size_t stride,
+                 const std::vector<int>* slot, std::vector<float> w, const std::vector<u64>* eptr,
+                 const std::vector<int>* who, const std::vector<u64>* lend, int n1) {
+    auto out_of = [&](int i, int e) {
+        return who ? (*who)[(size_t) i] != 0 : eptr ? (*eptr)[(size_t) e] == 0ull : slot && (*slot)[(size_t) e] < 0;
+    };
+    std::vector<std::vector<int>> by((size_t) n_exp);
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < n_used; ++j) {
+            const int i = t * n_used + j, e = ids[(size_t) i];
+            if (out_of(i, e)) w[(size_t) i] = 0.0f;
+            else by[(size_t) e].push_back(t * 16 + j);
+        }
+    Groups g;
+    int off = 0;
+    for (int e = 0; e < n_exp; ++e) {
+        if (by[(size_t) e].empty()) continue;
+        const int s = slot ? (*slot)[(size_t) e] : e;
+        g.ptr.push_back(eptr ? (*eptr)[(size_t) e] : addr_of(base, stride, s, lend, n1));
+        g.start.push_back(off);
+        for (int x : by[(size_t) e]) g.ent.push_back(x);
+        off += (int) by[(size_t) e].size();
+    }
+    g.start.push_back(off);
+    g.n = (int) g.ptr.size();
+    g.w = std::move(w);
+    return g;
+}
+
+// a layer: n1 resident slots (0 .. n1 - 1) and n_lent lent ones (n1 .. n1 + n_lent - 1) shuffled over the experts,
+// the rest the CPU lane's (-1); each lent slot's blob its own allocation (the table's entries, not base-relative)
+struct Layer {
+    int n_exp = 0, n1 = 0, n_lent = 0;
+    size_t stride = 0;
+    bool real = false;
+    std::vector<int> slot;                          // expert -> slot
+    std::vector<u64> table;                         // lent slot k -> its blob
+    std::vector<int> resident, lent, outside;       // experts by kind
+    int at_last_res = -1, at_first_lent = -1;       // the experts in slots n1 - 1 and n1 (the boundary)
+    uint8_t* base = nullptr;                        // (null where only the arithmetic matters: a 30 GB span)
+    std::vector<void*> blobs;
+    int* d_slot = nullptr;
+    u64* d_table = nullptr;
+};
+
+Layer make_layer(int n_exp, int n1, int n_lent, size_t stride, bool real) {
+    Layer L;
+    L.n_exp = n_exp;
+    L.n1 = n1;
+    L.n_lent = n_lent;
+    L.stride = stride;
+    L.real = real;
+    std::vector<int> perm((size_t) n_exp);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+    L.slot.assign((size_t) n_exp, -1);
+    for (int s = 0; s < n1 + n_lent; ++s) L.slot[(size_t) perm[(size_t) s]] = s;
+    for (int e = 0; e < n_exp; ++e) {
+        const int s = L.slot[(size_t) e];
+        (s < 0 ? L.outside : s < n1 ? L.resident : L.lent).push_back(e);
+        if (n1 > 0 && s == n1 - 1) L.at_last_res = e;
+        if (s == n1) L.at_first_lent = e;
+    }
+    if (real) {
+        cudaMalloc((void**) &L.base, std::max<size_t>(1, (size_t) n1) * stride);
+        for (int k = 0; k < n_lent; ++k) {
+            void* p = nullptr;
+            cudaMalloc(&p, stride);
+            L.blobs.push_back(p);
+            L.table.push_back((u64) (uintptr_t) p);
+        }
+    } else {
+        L.base = reinterpret_cast<uint8_t*>((uintptr_t) 0x7f0000000000ull);   // (never read: addresses only)
+        for (int k = 0; k < n_lent; ++k) L.table.push_back(0x7e0000000000ull + (u64) (n_lent - k) * 0x10000ull);
+    }
+    L.d_slot = dev(L.slot);
+    L.d_table = dev(L.table);
+    return L;
+}
+void free_layer(Layer& L) {
+    if (L.real) cudaFree(L.base);
+    for (void* p : L.blobs) cudaFree(p);
+    cudaFree(L.d_slot);
+    cudaFree(L.d_table);
+}
+
+// T tokens' n_used distinct experts each: every token one resident and one lent at least, token 0 the two at the
+// boundary (slots n1 - 1 and n1), the rest from every kind
+std::vector<int> make_ids(const Layer& L, int T, int n_used) {
+    std::vector<int> ids((size_t) T * n_used);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> pick;
+        auto add = [&](int e) {
+            if (e >= 0 && (int) pick.size() < n_used && std::find(pick.begin(), pick.end(), e) == pick.end())
+                pick.push_back(e);
+        };
+        if (t == 0) {
+            add(L.at_last_res);
+            add(L.at_first_lent);
+        }
+        if (!L.resident.empty()) add(L.resident[rng() % L.resident.size()]);
+        if (!L.lent.empty()) add(L.lent[rng() % L.lent.size()]);
+        if (!L.outside.empty()) add(L.outside[rng() % L.outside.size()]);
+        while ((int) pick.size() < n_used) add((int) (rng() % (unsigned) L.n_exp));
+        std::shuffle(pick.begin(), pick.end(), rng);
+        for (int j = 0; j < n_used; ++j) ids[(size_t) t * n_used + j] = pick[(size_t) j];
+    }
+    return ids;
+}
+
+// the device outputs of one call, every byte of the buffers (a fill first, so stray writes show)
+struct GroupOut {
+    std::vector<u64> ptr;
+    std::vector<int> start, ent, n;
+    std::vector<float> w;
+};
+struct GroupBufs {
+    u64* ptr = nullptr;
+    int *start = nullptr, *ent = nullptr, *n = nullptr;
+    float* w = nullptr;
+    int n_exp = 0, n_ent = 0;
+};
+GroupBufs group_bufs(int n_exp, int n_ent) {
+    GroupBufs b;
+    b.n_exp = n_exp;
+    b.n_ent = n_ent;
+    cudaMalloc(&b.ptr, sizeof(u64) * (n_exp + 1));
+    cudaMalloc(&b.start, sizeof(int) * (n_exp + 2));
+    cudaMalloc(&b.ent, sizeof(int) * (n_ent + 1));
+    cudaMalloc(&b.n, sizeof(int));
+    cudaMalloc(&b.w, sizeof(float) * n_ent);
+    return b;
+}
+void free_bufs(GroupBufs& b) {
+    for (void* p : {(void*) b.ptr, (void*) b.start, (void*) b.ent, (void*) b.n, (void*) b.w}) cudaFree(p);
+}
+void group_fill(const GroupBufs& b, const std::vector<float>& w) {
+    cudaMemset(b.ptr, 0xab, sizeof(u64) * (b.n_exp + 1));
+    cudaMemset(b.start, 0xab, sizeof(int) * (b.n_exp + 2));
+    cudaMemset(b.ent, 0xab, sizeof(int) * (b.n_ent + 1));
+    cudaMemset(b.n, 0xab, sizeof(int));
+    cudaMemcpy(b.w, w.data(), sizeof(float) * w.size(), cudaMemcpyHostToDevice);
+}
+GroupOut group_read(const GroupBufs& b) {
+    GroupOut o;
+    o.ptr = host(b.ptr, (size_t) b.n_exp + 1);
+    o.start = host(b.start, (size_t) b.n_exp + 2);
+    o.ent = host(b.ent, (size_t) b.n_ent + 1);
+    o.n = host(b.n, 1);
+    o.w = host(b.w, (size_t) b.n_ent);
+    return o;
+}
+bool same_bytes(const GroupOut& a, const GroupOut& b) {
+    return a.ptr == b.ptr && a.start == b.start && a.ent == b.ent && a.n == b.n &&
+           std::memcmp(a.w.data(), b.w.data(), sizeof(float) * a.w.size()) == 0;
+}
+// the call's groups as the walk's: count, addresses, starts, entries, weights (bit for bit)
+int group_diff(const GroupOut& o, const Groups& r, const char* what) {
+    int bad = 0;
+    if (o.n[0] != r.n) {
+        std::fprintf(stderr, "  %s: %d groups, the walk %d\n", what, o.n[0], r.n);
+        return 1;
+    }
+    for (int g = 0; g < r.n; ++g)
+        if (o.ptr[(size_t) g] != r.ptr[(size_t) g]) {
+            if (bad < 4)
+                std::fprintf(stderr, "  %s: group %d at %#llx, the walk %#llx\n", what, g, o.ptr[(size_t) g],
+                             r.ptr[(size_t) g]);
+            ++bad;
+        }
+    for (int g = 0; g <= r.n; ++g) bad += o.start[(size_t) g] != r.start[(size_t) g];
+    for (size_t i = 0; i < r.ent.size(); ++i) bad += o.ent[i] != r.ent[i];
+    bad += std::memcmp(o.w.data(), r.w.data(), sizeof(float) * r.w.size()) != 0;
+    if (bad) std::fprintf(stderr, "  %s: %d differences from the walk\n", what, bad);
+    return bad;
+}
+
+struct Case {
+    int T, n_used, n_exp, n1, n_lent;
+    size_t stride;
+    bool real;   // (real allocations; else a fake base and table: a 50 MB stride, slots past 600)
+};
+
+int run_group_case(const Case& c) {
+    Layer L = make_layer(c.n_exp, c.n1, c.n_lent, c.stride, c.real);
+    const int n_ent = c.T * c.n_used;
+    const std::vector<int> ids = make_ids(L, c.T, c.n_used);
+    std::vector<float> w((size_t) n_ent);
+    for (float& x : w) x = 0.25f + (float) (rng() % 1000) / 1000.0f;
+    int* d_ids = dev(ids);
+    GroupBufs b = group_bufs(c.n_exp, n_ent);
+    const u64 base = (u64) (uintptr_t) L.base;
+    int bad = 0;
+    char what[160];
+    std::snprintf(what, sizeof what, "group_experts T %d n_used %d n_exp %d n1 %d lent %d stride %zu", c.T, c.n_used,
+                  c.n_exp, c.n1, c.n_lent, c.stride);
+    // the lend table: slots >= n1 through it
+    group_fill(b, w);
+    hy4::k::group_experts(d_ids, c.T, c.n_used, c.n_exp, L.base, c.stride, b.ptr, b.start, b.ent, b.n, 0, L.d_slot,
+                          b.w, nullptr, nullptr, L.d_table, c.n1);
+    const GroupOut lent = group_read(b);
+    bad += group_diff(lent, group_ref(ids, c.T, c.n_used, c.n_exp, base, c.stride, &L.slot, w, nullptr, nullptr,
+                                      &L.table, c.n1), what);
+    {   // every group's address: a resident slot's inside the base's span, a lent one's its blob
+        int wrong = 0, n_res = 0, n_lent = 0;
+        for (int g = 0; g < lent.n[0]; ++g) {
+            const int e0 = lent.ent[(size_t) lent.start[(size_t) g]];
+            const int e = ids[(size_t) (e0 / 16) * c.n_used + e0 % 16];
+            const int s = L.slot[(size_t) e];
+            if (s < c.n1) {
+                ++n_res;
+                wrong += lent.ptr[(size_t) g] != base + (u64) s * c.stride;
+            } else {
+                ++n_lent;
+                wrong += lent.ptr[(size_t) g] != L.table[(size_t) (s - c.n1)];
+            }
+        }
+        bad += wrong;
+        if (n_lent == 0 || (c.n1 > 0 && n_res == 0)) {
+            std::fprintf(stderr, "  %s: %d resident and %d lent groups (both wanted)\n", what, n_res, n_lent);
+            ++bad;
+        }
+    }
+    // lend == nullptr (any n1): byte for byte the call without the two arguments, and v1.1.86's addresses
+    group_fill(b, w);
+    hy4::k::group_experts(d_ids, c.T, c.n_used, c.n_exp, L.base, c.stride, b.ptr, b.start, b.ent, b.n, 0, L.d_slot,
+                          b.w, nullptr, nullptr);
+    const GroupOut v86 = group_read(b);
+    for (int n1 : {0, c.n1}) {
+        group_fill(b, w);
+        hy4::k::group_experts(d_ids, c.T, c.n_used, c.n_exp, L.base, c.stride, b.ptr, b.start, b.ent, b.n, 0, L.d_slot,
+                              b.w, nullptr, nullptr, nullptr, n1);
+        if (!same_bytes(group_read(b), v86)) {
+            std::fprintf(stderr, "  %s: lend nullptr (n1 %d) not the call without it\n", what, n1);
+            ++bad;
+        }
+    }
+    bad += group_diff(v86, group_ref(ids, c.T, c.n_used, c.n_exp, base, c.stride, &L.slot, w, nullptr, nullptr,
+                                     nullptr, 0), what);
+    // eptr (the GPU fetch) wins over the table: every group at eptr[e], an expert without a blob left out
+    {
+        std::vector<u64> eptr((size_t) c.n_exp);
+        for (int e = 0; e < c.n_exp; ++e) eptr[(size_t) e] = rng() % 5 == 0 ? 0ull : 0x6d0000000000ull + (u64) e * 64;
+        u64* d_eptr = dev(eptr);
+        group_fill(b, w);
+        hy4::k::group_experts(d_ids, c.T, c.n_used, c.n_exp, L.base, c.stride, b.ptr, b.start, b.ent, b.n, 0, L.d_slot,
+                              b.w, d_eptr, nullptr, L.d_table, c.n1);
+        bad += group_diff(group_read(b), group_ref(ids, c.T, c.n_used, c.n_exp, base, c.stride, &L.slot, w, &eptr,
+                                                   nullptr, &L.table, c.n1), what);
+        cudaFree(d_eptr);
+    }
+    // who (the CPU lane's entries by token): those left out, the rest through the slot map and the table
+    {
+        std::vector<int> who((size_t) n_ent);
+        for (int& x : who) x = rng() % 4 == 0;
+        int* d_who = dev(who);
+        group_fill(b, w);
+        hy4::k::group_experts(d_ids, c.T, c.n_used, c.n_exp, L.base, c.stride, b.ptr, b.start, b.ent, b.n, 0, L.d_slot,
+                              b.w, nullptr, d_who, L.d_table, c.n1);
+        bad += group_diff(group_read(b), group_ref(ids, c.T, c.n_used, c.n_exp, base, c.stride, &L.slot, w, nullptr,
+                                                   &who, &L.table, c.n1), what);
+        cudaFree(d_who);
+    }
+    // no slot map (slot = expert): experts >= n1 through the table too
+    if (c.real) {
+        std::vector<u64> table((size_t) (c.n_exp - c.n1));
+        for (size_t k = 0; k < table.size(); ++k) table[k] = 0x7c0000000000ull + (u64) k * 0x2000ull;
+        u64* d_t = dev(table);
+        group_fill(b, w);
+        hy4::k::group_experts(d_ids, c.T, c.n_used, c.n_exp, L.base, c.stride, b.ptr, b.start, b.ent, b.n, 0, nullptr,
+                              b.w, nullptr, nullptr, d_t, c.n1);
+        bad += group_diff(group_read(b), group_ref(ids, c.T, c.n_used, c.n_exp, base, c.stride, nullptr, w, nullptr,
+                                                   nullptr, &table, c.n1), what);
+        cudaFree(d_t);
+    }
+    free_bufs(b);
+    cudaFree(d_ids);
+    free_layer(L);
+    return bad;
+}
+
+// plan_experts (a token's own): plan[j] = the slot's address, 0 and its weight zeroed for the CPU lane's
+int run_plan_case(const Case& c) {
+    Layer L = make_layer(c.n_exp, c.n1, c.n_lent, c.stride, c.real);
+    const std::vector<int> ids = make_ids(L, 1, c.n_used);
+    std::vector<float> w((size_t) c.n_used);
+    for (float& x : w) x = 0.25f + (float) (rng() % 1000) / 1000.0f;
+    int* d_ids = dev(ids);
+    u64* d_plan = nullptr;
+    float* d_w = nullptr;
+    cudaMalloc(&d_plan, sizeof(u64) * 32);
+    cudaMalloc(&d_w, sizeof(float) * c.n_used);
+    const u64 base = (u64) (uintptr_t) L.base;
+    auto run = [&](const int* slot, const u64* eptr, const int* who, const u64* table, int n1, bool args) {
+        cudaMemset(d_plan, 0xab, sizeof(u64) * 32);
+        cudaMemcpy(d_w, w.data(), sizeof(float) * w.size(), cudaMemcpyHostToDevice);
+        if (args)
+            hy4::k::plan_experts(d_ids, c.n_used, L.base, c.stride, d_plan, 0, slot, d_w, eptr, who, table, n1);
+        else
+            hy4::k::plan_experts(d_ids, c.n_used, L.base, c.stride, d_plan, 0, slot, d_w, eptr, who);
+        return std::make_pair(host(d_plan, 32), host(d_w, (size_t) c.n_used));
+    };
+    // the walk: eptr first (who's flag or no blob: 0), else the slot (slot map or the expert itself) through the table
+    auto ref = [&](const std::vector<int>* slot, const std::vector<u64>* eptr, const std::vector<int>* who,
+                   const std::vector<u64>* table, int n1) {
+        std::vector<u64> plan((size_t) 32, 0xababababababababull);
+        std::vector<float> rw = w;
+        for (int j = 0; j < c.n_used; ++j) {
+            const int e = ids[(size_t) j];
+            if (eptr) {
+                plan[(size_t) j] = who && (*who)[(size_t) j] != 0 ? 0ull : (*eptr)[(size_t) e];
+                if (plan[(size_t) j] == 0ull) rw[(size_t) j] = 0.0f;
+                continue;
+            }
+            const int s = slot ? (*slot)[(size_t) e] : e;
+            plan[(size_t) j] = s >= 0 ? addr_of(base, c.stride, s, table, n1) : 0ull;
+            if (s < 0) rw[(size_t) j] = 0.0f;
+        }
+        return std::make_pair(plan, rw);
+    };
+    auto same = [&](const std::pair<std::vector<u64>, std::vector<float>>& a,
+                    const std::pair<std::vector<u64>, std::vector<float>>& b) {
+        return a.first == b.first && std::memcmp(a.second.data(), b.second.data(), sizeof(float) * w.size()) == 0;
+    };
+    int bad = 0;
+    // the table
+    const auto lent = run(L.d_slot, nullptr, nullptr, L.d_table, c.n1, true);
+    bad += !same(lent, ref(&L.slot, nullptr, nullptr, &L.table, c.n1));
+    {   // the boundary pair (token 0's first picks): slot n1 - 1 at base + (n1 - 1) stride, slot n1 at lend[0]
+        for (int j = 0; j < c.n_used; ++j) {
+            const int s = L.slot[(size_t) ids[(size_t) j]];
+            if (c.n1 > 0 && s == c.n1 - 1) bad += lent.first[(size_t) j] != base + (u64) (c.n1 - 1) * c.stride;
+            if (s == c.n1) bad += lent.first[(size_t) j] != L.table[0];
+        }
+    }
+    // lend == nullptr: the call without the arguments, byte for byte, and v1.1.86's addresses
+    const auto v86 = run(L.d_slot, nullptr, nullptr, nullptr, 0, false);
+    bad += !same(run(L.d_slot, nullptr, nullptr, nullptr, c.n1, true), v86);
+    bad += !same(run(L.d_slot, nullptr, nullptr, nullptr, 0, true), v86);
+    bad += !same(v86, ref(&L.slot, nullptr, nullptr, nullptr, 0));
+    {   // eptr wins (who's flags: 0)
+        std::vector<u64> eptr((size_t) c.n_exp);
+        for (int e = 0; e < c.n_exp; ++e) eptr[(size_t) e] = rng() % 5 == 0 ? 0ull : 0x6d0000000000ull + (u64) e * 64;
+        std::vector<int> who((size_t) c.n_used);
+        for (int& x : who) x = rng() % 4 == 0;
+        u64* d_eptr = dev(eptr);
+        int* d_who = dev(who);
+        bad += !same(run(L.d_slot, d_eptr, nullptr, L.d_table, c.n1, true),
+                     ref(&L.slot, &eptr, nullptr, &L.table, c.n1));
+        bad += !same(run(L.d_slot, d_eptr, d_who, L.d_table, c.n1, true), ref(&L.slot, &eptr, &who, &L.table, c.n1));
+        cudaFree(d_eptr);
+        cudaFree(d_who);
+    }
+    if (c.real) {   // no slot map: experts >= n1 through the table
+        std::vector<u64> table((size_t) (c.n_exp - c.n1));
+        for (size_t k = 0; k < table.size(); ++k) table[k] = 0x7c0000000000ull + (u64) k * 0x2000ull;
+        u64* d_t = dev(table);
+        bad += !same(run(nullptr, nullptr, nullptr, d_t, c.n1, true), ref(nullptr, nullptr, nullptr, &table, c.n1));
+        cudaFree(d_t);
+    }
+    if (bad)
+        std::fprintf(stderr, "  plan_experts n_used %d n_exp %d n1 %d lent %d stride %zu: %d differences\n", c.n_used,
+                     c.n_exp, c.n1, c.n_lent, c.stride, bad);
+    cudaFree(d_ids);
+    cudaFree(d_plan);
+    cudaFree(d_w);
+    free_layer(L);
+    return bad;
+}
+
+}  // namespace lend
+
+void test_lend_slots() {
+    const size_t big = 50ull * 1024 * 1024 + 4096;   // (a ~50 MB expert: slot 600 is 30 GB past the base)
+    const lend::Case cases[] = {
+        {1, 8, 256, 96, 40, 4352, true},     // a decode token
+        {5, 8, 384, 200, 64, 4352, true},    // a short window
+        {16, 16, 1024, 512, 300, 4352, true},   // the largest window (256 entries, 1024 experts)
+        {4, 16, 64, 1, 30, 640, true},       // one resident slot
+        {3, 6, 128, 0, 100, 640, true},      // every slot lent (n1 0)
+        {8, 8, 1024, 650, 120, big, false},  // 64-bit: resident slots past 600 at a 50 MB stride
+    };
+    int bad = 0, n = 0;
+    for (const lend::Case& c : cases) {
+        for (int r = 0; r < 3; ++r) {   // (three draws of the slot map and the picks)
+            bad += lend::run_group_case(c);
+            ++n;
+        }
+    }
+    const lend::Case plans[] = {
+        {1, 8, 256, 96, 40, 4352, true},
+        {1, 16, 1024, 512, 300, 4352, true},
+        {1, 32, 384, 100, 150, 640, true},   // (plan_kernel's whole block)
+        {1, 6, 128, 0, 100, 640, true},
+        {1, 8, 1024, 650, 120, big, false},
+    };
+    for (const lend::Case& c : plans)
+        for (int r = 0; r < 3; ++r) {
+            bad += lend::run_plan_case(c);
+            ++n;
+        }
+    std::printf("  lent slots: %d differences over %d draws (group_experts -> %s, plan_experts -> plan_kernel)\n", bad,
+                n, lend::group_kernel_name());
+    CHECK(bad == 0);
+}
+
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("hy4_kernels_test: no GPU, skipped\n");
         return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "lend") == 0) {   // (the lent slots alone: the ctest entries per group kernel)
+        test_lend_slots();
+        CHECK(hy4::k::errors() == 0);
+        std::printf("hy4_kernels_test lend: %s\n", fails ? "FAILED" : "ok");
+        return fails ? 1 : 0;
     }
     test_hc();
     test_attention();
@@ -1069,6 +1516,7 @@ int main() {
     test_engram();
     test_row_top();
     test_dfly_expand_keys();
+    test_lend_slots();
     CHECK(hy4::k::errors() == 0);
     std::printf("hy4_kernels_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
