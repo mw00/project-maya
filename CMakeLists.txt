@@ -246,6 +246,10 @@ if(MAYA_BUILD_TESTS)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+  # maya-hy4's HY4_LEND: a lent slot's address, why lending is off, the prompt carve's staging slots, which lent
+  # records a prompt carve keeps (src/hy4/hy4_lend.hpp; no GPU)
+  add_executable(hy4_lend_test tests/hy4_lend_test.cpp)
+  add_test(NAME hy4_lend_test COMMAND hy4_lend_test)
   # maya-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's estimate
   # (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
