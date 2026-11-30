@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import contextlib, os, pathlib, runpy, shutil, subprocess, sys, tempfile, unittest
+import contextlib, os, pathlib, runpy, shutil, subprocess, sys, tempfile, unittest, warnings
 from typing import Any, Iterator
 
 TOOLS = pathlib.Path(__file__).resolve().parent
@@ -54,6 +54,14 @@ class LiveCodeSpans(unittest.TestCase):
             self.assertIn(name, code)
         for name in ("other_os;", "windows_only;", "hip_too;"):
             self.assertNotIn(name, code)
+
+    def test_a_condition_that_calls_a_macro_is_undecided_without_a_warning(self):
+        # ds4_main's `#if __has_include("maya_build_id.h")` reached the evaluation as a call on a number, which Python
+        # warns about before it fails: nine warning lines in the repair's record of 2026-11-30
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertIsNone(helpers["condition_value"]('__has_include("maya_build_id.h")'))
+            self.assertIsNone(helpers["condition_value"]('defined(A) && SOME_MACRO(1, 2)'))
 
 
 class StripSyclExternal(unittest.TestCase):
@@ -140,8 +148,18 @@ class QOf(unittest.TestCase):
 
 class VendoredDeviceHeader(unittest.TestCase):
     SIGNATURE = "static void get_version(const sycl::device &dev, int &major, int &minor) {\n"
+    SYNC_BARRIER = (
+        "\n"
+        "inline void sync_barrier(sycl::event *event_ptr,\n"
+        "                         sycl::queue *queue = &get_default_queue()) {\n"
+        "#ifdef DPCT_PROFILING_ENABLED\n"
+        "  *event_ptr = queue->ext_oneapi_submit_barrier();\n"
+        "#else\n"
+        "  *event_ptr = queue->single_task([=]() {});\n"
+        "#endif\n"
+        "}\n")
     HEADER = (
-        "#include <sycl/sycl.hpp>\n#include <string>\nnamespace dpct {\nnamespace detail {\n" + SIGNATURE +
+        "#include <sycl/sycl.hpp>\n#include <cstdlib>\n#include <string>\nnamespace dpct {\nnamespace detail {\n" + SIGNATURE +
         "  // Version string has the following format:\n"
         "  // a. OpenCL<space><major.minor><space><vendor-specific-information>\n"
         "  // b. <major.minor>\n"
@@ -173,7 +191,7 @@ class VendoredDeviceHeader(unittest.TestCase):
         "    static dev_mgr d_m;\n"
         "    return d_m;\n"
         "  }\n"
-        "};\n} // namespace dpct\n")
+        "};\n" + SYNC_BARRIER + "} // namespace dpct\n")
 
     def test_a_device_reports_the_capability_the_port_compiles_for(self):
         with scratch_sycl("int x;\n", self.HEADER) as root:
@@ -198,6 +216,33 @@ class VendoredDeviceHeader(unittest.TestCase):
             self.assertEqual(text.count("static dev_mgr &instance() {"), 1)
             self.assertIn("static dev_mgr *d_m = new dev_mgr;\n    return *d_m;\n", text)
             self.assertNotIn("static dev_mgr d_m;", text)
+
+    def test_an_event_recorded_again_is_kept_a_while(self):
+        # A stream's wait for the old record may still be queued when the event is recorded again (pass 2e): the
+        # event recorded before goes to the thread's list of kept events instead of being released there.
+        with scratch_sycl("int x;\n", self.HEADER) as root:
+            first = run_fixups(root, "src/x.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            text = (root / "include/dpct/device.hpp").read_text()
+            self.assertIn("#include <cstdlib>\n#include <deque>\n", text)
+            self.assertEqual(text.count("inline void keep_recorded_event(sycl::event &&recorded) {"), 1)
+            self.assertLess(text.index("inline void keep_recorded_event("), text.index("inline void sync_barrier("))
+            self.assertIn(
+                "#ifdef DPCT_PROFILING_ENABLED\n"
+                "  sycl::event recorded = queue->ext_oneapi_submit_barrier();\n"
+                "#else\n"
+                "  sycl::event recorded = queue->single_task([=]() {});\n"
+                "#endif\n"
+                "  dpct::detail::keep_recorded_event(std::move(*event_ptr));\n"
+                "  *event_ptr = std::move(recorded);\n"
+                "}\n", text)
+            self.assertNotIn("*event_ptr = queue->", text)
+            self.assertIn("  if (recorded == sycl::event{})\n    return;\n", text)
+            self.assertNotIn("if (!recorded)", text)
+            self.assertIn("if (kept.size() > 512)\n    kept.pop_front();\n", text)
+            again = run_fixups(root, "src/x.cpp")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
 
 
 class LdgThroughCast(unittest.TestCase):
@@ -247,6 +292,151 @@ class LdgThroughCast(unittest.TestCase):
             r = run_fixups(root, self.PATH)
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("x.cu has 1 __ldg(...) of a parenthesized operand in a shape pass 20 does not read", r.stderr)
+
+    OFFSET_CUDA = "__device__ float4 g(const float *x) { return __ldg((const float4*) x + q); }\n"
+
+    def test_leaves_the_cast_the_tool_kept_where_an_offset_follows_the_name(self):
+        output = self.TOOL_OUTPUT + "__dpct_inline__ sycl::float4 g(const float *x) {\n" + self.NOTE + \
+            "    return *((const sycl::float4 *)x + q);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=self.CUDA + self.OFFSET_CUDA) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((root / self.PATH).read_text().count("return *((const sycl::float4 *)x + q);"), 1)
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+    def test_stops_on_a_cast_with_an_offset_that_the_twin_does_not_keep(self):
+        output = self.TOOL_OUTPUT + "__dpct_inline__ sycl::float4 g(const float *x) {\n" + self.NOTE + \
+            "    return *(x + q);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=self.CUDA + self.OFFSET_CUDA) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("x.dp.cpp: __ldg((const float4 *) x + q) of x.cu is kept at 0 of 1 sites", r.stderr)
+
+    def test_counts_a_kept_cast_and_a_kept_cast_with_an_offset_of_one_name_apart(self):
+        cuda = self.CUDA + "__device__ int h(const uint8_t *xb) { return __ldg((const unsigned short*) xb + 2); }\n"
+        output = self.TOOL_OUTPUT + "__dpct_inline__ int h(const uint8_t *xb) {\n" + self.NOTE + \
+            "    return *((const uint16_t *)xb + 2);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=cuda) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            once = (root / self.PATH).read_text()
+            self.assertEqual(once.count("*(const uint16_t *)xb * x[1]"), 1)
+            self.assertEqual(once.count("*((const uint16_t *)xb + 2)"), 1)
+
+
+class DeviceClock(unittest.TestCase):
+    def test_a_read_of_the_globaltimer_in_any_twin_reads_zeros(self):
+        body = ("__dpct_inline__ unsigned long long pull_clock() {\n"
+                "    unsigned long long t;\n"
+                "    /* DPCT1053: Migration of device assembly code is not supported. */\n"
+                "    asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t));\n"
+                "    return t;\n"
+                "}\n")
+        twin = "src/ds4/pcie.dp.hpp"
+        with scratch_sycl("#include <dpct/dpct.hpp>\n" + body, twin_path=twin) as root:
+            first = run_fixups(root, twin)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            once = (root / twin).read_text()
+            self.assertIn("    t = maya::gpuport::dev_clock64();\n", once)
+            self.assertNotIn("%%globaltimer;", once)
+            self.assertTrue(once.startswith('#include <dpct/dpct.hpp>\n#include "maya/sycl_math.hpp"\n'), once[:120])
+            again = run_fixups(root, twin)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+
+class TemplateListInAnArgument(unittest.TestCase):
+    CONVERSION = ("sycl::vec<double, 1>{((double)acc64[i] * 2.3283064365386962890625e-10)}\n"
+                  "            .convert<float, sycl::rounding_mode::rte>()[0]")
+
+    def test_a_templates_list_inside_an_argument_is_not_cut(self):
+        # The tool's scalar conversion is sycl::vec<double, 1>{x}.convert<...>()[0]. Its comma was taken for the next
+        # argument's, and ds4's __fadd_rn lost all of its second argument but "sycl::vec<double".
+        add = "    acc[i] = __fadd_rn(\n        acc[i],\n        " + self.CONVERSION + ");\n"
+        with scratch_sycl("__dpct_inline__ void k(float* acc, const long long* acc64, int i) {\n" + add + "}\n",
+                          twin_path="src/ds4/x.dp.cpp") as root:
+            first = run_fixups(root, "src/ds4/x.dp.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            fixed = (root / "src/ds4/x.dp.cpp").read_text()
+        self.assertEqual(fixed.count("acc[i] = maya::gpuport::fadd_rn(acc[i], " + self.CONVERSION + ");"), 1)
+        self.assertNotIn("sycl::vec<double)", fixed)
+
+
+class MigratedHeaderUnderItsOwnName(unittest.TestCase):
+    HEADER = "src/ds4/par.h"
+
+    def test_a_header_the_tool_migrated_under_its_own_name_gets_the_rules(self):
+        # ds4_par_exp.h: a .h, so neither a .dp.hpp shadow nor a link, and its device branch names CUDA's rounded
+        # operations, which only the rules rewrite
+        with scratch_sycl("#define DPCT_PROFILING_ENABLED\n#include <sycl/sycl.hpp>\n#include <dpct/dpct.hpp>\n"
+                          "namespace p {\n"
+                          "inline float fma(float a, float b, float c) { return __fmaf_rn(a, b, c); }\n"
+                          "inline float mul(float a, float b) { return __fmul_rn(a, b); }\n"
+                          "}\n", twin_path=self.HEADER) as root:
+            first = run_fixups(root, self.HEADER)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            once = (root / self.HEADER).read_text()
+            self.assertIn("return maya::gpuport::fmaf_rn(a, b, c);", once)
+            self.assertIn("return maya::gpuport::fmul_rn(a, b);", once)
+            self.assertIn('#include <dpct/dpct.hpp>\n#include "maya/sycl_math.hpp"\n', once)
+            self.assertNotIn("__fm", once)
+            again = run_fixups(root, self.HEADER)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+
+class LinkedHeader(unittest.TestCase):
+    HEADER = "src/ds4/compat.dp.hpp"
+    MAYA = "#define hipEventDisableTiming cudaEventDisableTiming\n"
+
+    def test_a_rule_that_changes_a_linked_header_gives_the_twin_its_own_copy(self):
+        with scratch_sycl(self.MAYA, twin_path=self.HEADER) as root:
+            maya = root.parent / "src/ds4/compat.cuh"
+            maya.parent.mkdir(parents=True)
+            maya.write_text(self.MAYA)
+            twin = root / self.HEADER
+            twin.unlink()
+            twin.symlink_to(maya)
+            r = run_fixups(root, self.HEADER)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(maya.read_text(), self.MAYA)
+            self.assertFalse(twin.is_symlink())
+            self.assertEqual(twin.read_text(), "#define hipEventDisableTiming 0\n")
+            again = run_fixups(root, self.HEADER)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+
+class HostRegistrationFlags(unittest.TestCase):
+    BODY = ("void f(Dev& d) {\n"
+            "    const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);\n"
+            "    bool ok = true;\n"
+            "    if (cudaDeviceGetAttribute(\n"
+            "            &ok, cudaDevAttrCanUseHostPointerForRegisteredMem, d.id) !=\n"
+            "        0) ok = 0;\n"
+            "    int v = 0;\n"
+            "    if (cudaDeviceGetAttribute(\n"
+            "            &v, cudaDevAttrHostRegisterReadOnlySupported, d.id) != 0)\n"
+            "        (void)0;\n"
+            "    if (all) return pin_fl | cudaHostRegisterReadOnly;\n"
+            "}\n")
+
+    def test_each_flag_is_zero_and_each_question_has_the_ports_answer(self):
+        # ds4's copy_pin_flags and its two questions on registered memory (ds4_model.cu)
+        with scratch_sycl(self.BODY, twin_path="src/ds4/x.cpp") as root:
+            first = run_fixups(root, "src/ds4/x.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            fixed = (root / "src/ds4/x.cpp").read_text()
+            again = run_fixups(root, "src/ds4/x.cpp")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+        self.assertIn("copy_pin_flags(0u | 0u)", fixed)
+        self.assertIn("ok = maya::gpuport::can_register_host_memory();", fixed)
+        self.assertIn("v = 0;", fixed)
+        self.assertIn("return pin_fl | 0u;", fixed)
+        self.assertNotIn("cuda", fixed)
 
 
 class HelperHeaders(unittest.TestCase):
@@ -429,6 +619,22 @@ class VolatileAccesses(unittest.TestCase):
                       "out[e] += maya::gpuport::sys_load_mapped(&((const CpuAnswer *)r)->part[e]);\n", fixed)
         self.assertNotIn("sys_load(", fixed)
 
+    def test_a_walk_indexed_through_names_set_from_its_counter_is_no_poll(self):
+        # ds4's router reads a request's picks: `const int t = j / kPicks, i = j % kPicks;` walks with j
+        fixed = self.fixed(
+            "__dpct_inline__ void picks(const CpuAnswer *r, float *w, int *ids) {\n"
+            "    for (int j = item_ct1.get_local_id(2); j < 32 * 8; j += item_ct1.get_local_range(2)) {\n"
+            "        const int t = j / 8, i = j % 8;\n"
+            "        if (((volatile const CpuAnswer*) r)->seq != 0u) break;\n"
+            "        ids[j] = ((volatile const CpuAnswer*) r)->ids[t][i];\n"
+            "        w[j] = ((volatile const CpuAnswer*) r)->w[t][i];\n"
+            "    }\n"
+            "}\n" + self.LAUNCH % "picks(r, w, ids)")
+        self.assertIn("        if (maya::gpuport::sys_load(&((const CpuAnswer *)r)->seq) != 0u) break;\n", fixed)
+        self.assertIn("        ids[j] = maya::gpuport::sys_load_mapped(&((const CpuAnswer *)r)->ids[t][i]);\n", fixed)
+        self.assertIn("        w[j] = maya::gpuport::sys_load_mapped(&((const CpuAnswer *)r)->w[t][i]);\n", fixed)
+        self.assertEqual(fixed.count("sys_load("), 1)
+
     def test_a_fixed_address_read_in_a_loop_over_something_else_is_a_poll(self):
         fixed = self.fixed(
             "__dpct_inline__ void skip_gate_kernel(const volatile int *host_from, int t, int *out) {\n"
@@ -603,6 +809,34 @@ class VolatileAccesses(unittest.TestCase):
             r = run_fixups(root, "src/core/x.cpp")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual((root / "src/core/x.cpp").read_text(), self.HEAD + body)
+
+    def test_reads_through_a_volatile_pointer_into_device_memory_atomically(self):
+        # ds4's stream_fetch_kernel: block 0 alone polls the host's pull and copies what it saw into a device flag
+        # (dalloc'd) the other blocks wait on
+        fixed = self.fixed(
+            "__dpct_inline__ void stream_fetch_kernel(Pull *p, unsigned int seq, unsigned int *dflag, int tid) {\n"
+            "    const volatile Pull *vp = (const volatile Pull *)p;\n"
+            "    volatile unsigned int *df = dflag;\n"
+            "    if (tid == 0) {\n"
+            "        while (vp->seq != seq) { }\n"
+            "        ((volatile Pull *)p)->t_beg = 0ull;\n"
+            "        df[0] = seq;\n"
+            "    } else {\n"
+            "        while (df[0] != seq) { }\n"
+            "    }\n"
+            "    df[1] = vp->bad[0] != 0u ? ~seq : seq;\n"
+            "}\n" + self.LAUNCH % "stream_fetch_kernel(p, 3u, dflag, tid)")
+        self.assertIn("while (maya::gpuport::sys_load(&vp->seq) != seq)", fixed)
+        self.assertIn("maya::gpuport::sys_store_mapped(&((Pull *)p)->t_beg, 0ull);", fixed)
+        self.assertIn("maya::gpuport::dev_store((unsigned int *)&df[0], seq);", fixed)
+        self.assertIn("while (maya::gpuport::dev_load((const unsigned int *)&df[0]) != seq)", fixed)
+        self.assertIn("maya::gpuport::dev_store((unsigned int *)&df[1], "
+                      "maya::gpuport::sys_load_mapped(&vp->bad[0]) != 0u ? ~seq : seq);", fixed)
+        # The declarations keep their word; no access through them does.
+        self.assertIn("    const volatile Pull *vp = (const volatile Pull *)p;\n"
+                      "    volatile unsigned int *df = dflag;\n", fixed)
+        self.assertEqual(fixed.count("volatile"), 3)
+        self.assertNotIn("sys_load((const unsigned int *)&df", fixed)
 
 
 class TensorParallelThroughHostMemory(unittest.TestCase):
@@ -1585,10 +1819,285 @@ class StreamQueryCodes(unittest.TestCase):
         fixed = self.fixed(self.WINDOW)
         self.assertIn("bool idle = ((fast_cs)->ext_oneapi_empty() ? 0 : 1) == 0;", fixed)
 
+    MEMBER = ("int m(Dev d) {\n"
+              "    dpct::err0 e = 0;\n"
+              "    if (e == 0) e = DPCT_CHECK_ERROR(((d.st)->ext_oneapi_empty()));\n"
+              "    return e;\n"
+              "}\n")
+    PUMP = ("int p(dpct::queue_ptr s, Chunk c) {\n"
+            "    while (DPCT_CHECK_ERROR((s->ext_oneapi_empty())) == 1) { pump(c); }\n"
+            "    DPCT_CHECK_ERROR(s->wait());\n"
+            "    return 0;\n"
+            "}\n")
+    FALLBACK = ("int w(dpct::queue_ptr s, bool rec, dpct::event_ptr ev) {\n"
+                "    dpct::err0 q;\n"
+                "    while ((q = rec ? dpct::sycl_event_query(ev)\n"
+                "                    : DPCT_CHECK_ERROR((s->ext_oneapi_empty()))) == 1 && ticks() < 100)\n"
+                "        nap();\n"
+                "    return q;\n"
+                "}\n")
+
+    def test_a_queue_through_a_member_a_comparison_and_a_fallback_wait_get_the_codes(self):
+        # ds4: its health probe (`e = cudaStreamQuery(d.st)`), the flow pump's loop, and the waits that fall back to the stream
+        fixed = self.fixed(self.MEMBER + self.PUMP + self.FALLBACK)
+        self.assertIn("if (e == 0) e = ((d.st)->ext_oneapi_empty() ? 0 : 1);", fixed)
+        self.assertIn("while ((s->ext_oneapi_empty() ? 0 : 1) == 1) { pump(c); }", fixed)
+        self.assertIn(": (s->ext_oneapi_empty() ? 0 : 1)) == 1 && ticks() < 100)", fixed)
+        self.assertEqual(fixed.count("DPCT_CHECK_ERROR("), 1)       # the wait on the stream itself keeps the macro
+        self.assertIn("DPCT_CHECK_ERROR(s->wait());", fixed)
+
     def test_a_query_thrown_away_stays(self):
         fixed = self.fixed(self.FLUSH)
         self.assertIn(self.FLUSH, fixed)
         self.assertNotIn("? 0 : 1", fixed)
+
+
+class WrapperKernelNames(unittest.TestCase):
+    """Pass 24: a wrapper template names its kernel with the template arguments of the call in its lambda, a type as
+    it is and a scalar through the tool's dpct_kernel_scalar, so that no two instantiations answer to one name (the
+    ahead-of-time compile refuses the second); a tag that lists them already is left; a call with an argument that is
+    not a parameter of the wrapper stops the rules and names it."""
+    PATH = "src/ds4/x.dp.cpp"
+    KERNEL = "__dpct_inline__ void mx_mv_kernel(float *x) { (void) x; }\n"
+
+    @staticmethod
+    def wrapper(params: str, tag: str, call: str) -> str:
+        return ("// Auto generated SYCL kernel wrapper used to migration kernel function pointer.\n"
+                f"template <{params}> void mx_mv_kernel_wrapper(float *x) {{\n"
+                "    sycl::queue queue = *dpct::kernel_launcher::_que;\n"
+                "    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;\n"
+                f"    queue.parallel_for<{tag}>(\n"
+                "        nr, [=](sycl::nd_item<3> item_ct1) {\n"
+                f"            {call};\n"
+                "        });\n"
+                "}\n"
+                "void launch(float *x, sycl::queue &q) {\n"
+                "    dpct::kernel_launcher::launch(mx_mv_kernel_wrapper<4, true, float>, 1, 1, 0, &q, x);\n"
+                "}\n")
+
+    def fixed(self, twin: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        with scratch_sycl(PlainFetchLaunch.HEAD + self.KERNEL + twin, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            text = (root / self.PATH).read_text()
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+        return first, text
+
+    def test_the_bare_tag_takes_the_calls_arguments(self):
+        # ds4's 29 wrappers: `template <int NC, bool VEC, class TW> ... mx_mv_kernel<NC, VEC, TW>(x)` under one name
+        first, fixed = self.fixed(self.wrapper("int NC, bool VEC, class TW = float", "dpct_kernel_name<class mx_mv_kernel_>",
+                                               "mx_mv_kernel<NC, VEC, TW>(x)"))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("queue.parallel_for<dpct_kernel_name<class mx_mv_kernel_, dpct_kernel_scalar<NC>, "
+                      "dpct_kernel_scalar<VEC>, TW>>(\n", fixed)
+        self.assertNotIn("dpct_kernel_name<class mx_mv_kernel_>", fixed)
+
+    def test_a_tag_that_lists_its_arguments_already_is_left(self):
+        first, fixed = self.fixed(self.wrapper("int QT", "dpct_kernel_name<class index_score_kernel_fae51e, dpct_kernel_scalar<QT>>",
+                                               "index_score_kernel<QT>(x)"))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("dpct_kernel_name<class index_score_kernel_fae51e, dpct_kernel_scalar<QT>>>(", fixed)
+
+    def test_an_argument_that_is_no_parameter_of_the_wrapper_stops_the_rules(self):
+        with scratch_sycl(PlainFetchLaunch.HEAD + self.KERNEL + self.wrapper("int NC", "dpct_kernel_name<class mx_mv_kernel_>",
+                                                                            "mx_mv_kernel<NC, sizeof(int)>(x)"),
+                          twin_path=self.PATH) as root:
+            r = run_fixups(root, self.PATH)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mx_mv_kernel_wrapper calls mx_mv_kernel with NC, sizeof(int)", r.stderr)
+
+
+class MatrixAKernelsSubGroup(unittest.TestCase):
+    """Pass 25: a kernel whose live code loads a joint matrix A operand is launched with a 16-thread sub-group (the
+    card's backend compiler lowers such a load in no kernel built for the port's 32); a launch that names 16 already
+    is left, and so is a kernel that loads one behind a branch the port never compiles; a kernel that also uses a
+    sub-group collective, or whose launch names another size, stops the rules and names it."""
+    PATH = "src/ds4/x.dp.cpp"
+    LOAD = ("    dpct::experimental::matrix::joint_matrix<dpct::experimental::matrix::%s, 16, 16, 16, sycl::half,\n"
+            "        dpct::experimental::matrix::%s> f;\n"
+            "    sycl::ext::oneapi::experimental::matrix::joint_matrix_load(\n"
+            "        sycl::ext::oneapi::this_work_item::get_sub_group(), f.get(),\n"
+            "        sycl::address_space_cast<sycl::access::address_space::generic_space,\n"
+            "                             sycl::access::decorated::no, const sycl::half>(x), 40);\n")
+    KERNEL_A = "__dpct_inline__ void mx_set_tc_kernel(sycl::half *x) {\n" + (LOAD % ("a", "row_major")) + "}\n"
+    KERNEL_B = "__dpct_inline__ void mx_mv_kernel(sycl::half *x) {\n" + (LOAD % ("b", "col_major")) + "}\n"
+    ATTRIBUTE = "[[sycl::reqd_sub_group_size(16)]]"
+
+    @staticmethod
+    def wrapper(name: str, attribute: str = "") -> str:
+        return ("// Auto generated SYCL kernel wrapper used to migration kernel function pointer.\n"
+                f"void {name}_wrapper(sycl::half *x) {{\n"
+                "    sycl::queue queue = *dpct::kernel_launcher::_que;\n"
+                "    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;\n"
+                f"    queue.parallel_for<dpct_kernel_name<class {name}_ab12cd>>(\n"
+                f"        nr, [=](sycl::nd_item<3> item_ct1){attribute} {{\n"
+                f"            {name}(x);\n"
+                "        });\n"
+                "}\n")
+
+    def fixed(self, twin: str) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        with scratch_sycl(PlainFetchLaunch.HEAD + twin, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            text = (root / self.PATH).read_text()
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            twice = (root / self.PATH).read_text()
+        return first, text, twice
+
+    def stopped(self, twin: str) -> subprocess.CompletedProcess[str]:
+        with scratch_sycl(PlainFetchLaunch.HEAD + twin, twin_path=self.PATH) as root:
+            return run_fixups(root, self.PATH)
+
+    def test_a_kernel_that_loads_an_a_operand_names_a_16_thread_sub_group(self):
+        # ds4's two tensor-core kernels (set_tc_kernel's 207 instantiations and mx_set_tc_kernel's two): the device
+        # compile of the port's build ends on them in the undefined reference pass 25 is written for
+        first, fixed, twice = self.fixed(self.KERNEL_A + self.KERNEL_B + self.wrapper("mx_set_tc_kernel")
+                                        + self.wrapper("mx_mv_kernel"))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(fixed.count(self.ATTRIBUTE), 1)
+        self.assertIn("item_ct1) " + self.ATTRIBUTE + " {\n            mx_set_tc_kernel(x);", fixed)
+        self.assertIn("item_ct1) {\n            mx_mv_kernel(x);", fixed)
+        self.assertEqual(twice, fixed)
+
+    def test_a_bracket_quoted_in_a_comment_inside_the_launch_does_not_count(self):
+        # maya's comments sit inside a launch: one quotes an opening bracket, which took the search for the body's end
+        # past the end of a twin on 2026-11-30, before the pass read the launch through its comments blanked out
+        twin = self.KERNEL_A + self.wrapper("mx_set_tc_kernel").replace(
+            "            mx_set_tc_kernel(x);\n",
+            "            // the warp's rows { 0 .. 15\n            mx_set_tc_kernel(x);\n")
+        first, fixed, twice = self.fixed(twin)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("item_ct1) " + self.ATTRIBUTE + " {\n            // the warp's rows { 0 .. 15", fixed)
+        self.assertEqual(twice, fixed)
+
+    def test_a_launch_that_names_16_already_is_left(self):
+        first, fixed, _ = self.fixed(self.KERNEL_A + self.wrapper("mx_set_tc_kernel", " " + self.ATTRIBUTE))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(fixed.count(self.ATTRIBUTE), 1)
+
+    def test_a_load_behind_a_branch_the_port_never_compiles_is_left(self):
+        # GLM's tensor-core kernels: the tool put their matrix code behind compute capability 7.0, which the port
+        # sets to 6.1, so they are built with empty bodies and their launches are none of this pass's business
+        dead = ("__dpct_inline__ void dsa_score_tc_kernel(sycl::half *x) {\n"
+                "#if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP >= 700\n" + self.LOAD % ("a", "row_major")
+                + "#endif\n}\n")
+        first, fixed, _ = self.fixed(dead + self.wrapper("dsa_score_tc_kernel"))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotIn("reqd_sub_group_size", fixed)
+
+    def test_a_launch_that_names_32_threads_stops_the_rules(self):
+        r = self.stopped(self.KERNEL_A + self.wrapper("mx_set_tc_kernel", " [[sycl::reqd_sub_group_size(32)]]"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mx_set_tc_kernel loads a matrix A operand and its launch names another sub-group size", r.stderr)
+
+    def test_a_kernel_that_also_uses_a_sub_group_collective_stops_the_rules(self):
+        # written for 32-lane warps as the port's other kernels are: 16 lanes would change what the collective does
+        both = ("__dpct_inline__ void gemm_kernel(sycl::half *x) {\n"
+                "    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();\n"
+                + self.LOAD % ("a", "row_major")
+                + "    (void) sycl::shift_sub_group<int>(item_ct1.get_sub_group(), 1, 1);\n}\n")
+        r = self.stopped(both + self.wrapper("gemm_kernel"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("gemm_kernel loads a matrix A operand and also uses shift_sub_group", r.stderr)
+
+
+class LaneSumsInOrder(unittest.TestCase):
+    """Pass 26: after every addition of a lane sum over the port's exchange but the last, the value goes through
+    maya::gpuport::opaque(), so that the card's compiler lowers each exchange in the written order. The last addition is
+    left, and so are the branches the port never compiles (maya's HIP, its strict switch)."""
+    PATH = "src/ds4/x.dp.cpp"
+    OPAQUE = ", v = maya::gpuport::opaque(v);"
+    WARP_SUM = ("__dpct_inline__ float warp_sum(float v) {\n"
+                "    v += maya_lane_xor<16>(v);\n"
+                "    v += maya_lane_xor<8>(v);\n"
+                "    v += maya_lane_xor<4>(v);\n"
+                "    v += maya_lane_xor<2>(v);\n"
+                "    v += maya_lane_xor<1>(v);\n"
+                "    return v;\n}\n")
+    LANES_SUM = ("template <int RW>\n__dpct_inline__ float lanes_sum(float v) {\n"
+                 "#if defined(MAYA_USE_HIP) && defined(__gfx906__)\n"
+                 "    v += hip_xor16(v);\n"
+                 "#else\n"
+                 "    if constexpr (RW <= 1) v += maya_lane_xor<16>(v);\n"
+                 "    if constexpr (RW <= 2) v += maya_lane_xor<8>(v);\n"
+                 "    if constexpr (RW <= 4) v += maya_lane_xor<4>(v);\n"
+                 "    if constexpr (RW <= 8) v += maya_lane_xor<2>(v);\n"
+                 "    if constexpr (RW <= 16) v += maya_lane_xor<1>(v);\n"
+                 "#endif\n"
+                 "    return v;\n}\n")
+
+    def fixed(self, twin: str) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        with scratch_sycl(PlainFetchLaunch.HEAD + twin, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            text = (root / self.PATH).read_text()
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            return first, text, (root / self.PATH).read_text()
+
+    def test_every_sum_but_its_last_addition_passes_through_the_opaque_copy(self):
+        # ds4's lanes_sum<2>, a down row of the IQ experts: the card's compiler rewrote its tree of exchanges into a tree
+        # of neighbours, and maya's CPU lane, which reproduces the written order, differed from the card (2026-11-30)
+        first, fixed, twice = self.fixed(self.WARP_SUM + self.LANES_SUM)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(fixed.count(self.OPAQUE + "\n"), 8)
+        for distance in (16, 8, 4, 2):
+            self.assertIn(f"    v += maya_lane_xor<{distance}>(v){self.OPAQUE}\n", fixed)
+            self.assertIn(f"    if constexpr (RW <= {16 // distance}) v += maya_lane_xor<{distance}>(v){self.OPAQUE}\n", fixed)
+        self.assertIn("    v += maya_lane_xor<1>(v);\n", fixed)
+        self.assertIn("    if constexpr (RW <= 16) v += maya_lane_xor<1>(v);\n", fixed)
+        self.assertEqual(twice, fixed)
+
+    def test_an_exchange_in_a_branch_the_port_never_compiles_is_left(self):
+        # the same line on both sides of a branch: only the side the port compiles is a sum the card lowers
+        both = ("__dpct_inline__ float warp_sum(float v) {\n"
+                "#if defined(MAYA_USE_HIP) && defined(__gfx906__)\n"
+                "    v += maya_lane_xor<16>(v);\n"
+                "#else\n"
+                "    v += maya_lane_xor<16>(v);\n"
+                "#endif\n"
+                "    return v;\n}\n")
+        first, fixed, twice = self.fixed(both)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(fixed.count(self.OPAQUE), 1)
+        self.assertIn("#if defined(MAYA_USE_HIP) && defined(__gfx906__)\n    v += maya_lane_xor<16>(v);\n#else\n"
+                      "    v += maya_lane_xor<16>(v)" + self.OPAQUE + "\n#endif\n", fixed)
+        self.assertEqual(twice, fixed)
+
+    def test_the_helper_is_an_empty_assembly_on_an_integer_copy_of_the_value(self):
+        # on the exchange's operand instead the sum is no sum of the row: neither tree's value in 1600 of 1600 groups
+        header = (TOOLS.parent / "include/maya/sycl_math.hpp").read_text()
+        self.assertIn("inline float opaque(float v) {\n"
+                      "    int u = sycl::bit_cast<int>(v);\n"
+                      "    asm volatile(\"\" : \"+r\"(u));\n"
+                      "    return sycl::bit_cast<float>(u);\n"
+                      "}\n", header)
+
+
+class HostMemoryFreedByRuntime(unittest.TestCase):
+    """Pass 27: a runtime allocation the migration frees with glibc's free is freed with sycl::free on the port's
+    queue, with pass 14's void * in the same run. maya's host_allocs are the port's sycl::malloc_host memory: glibc's
+    free on one ended the engine's every run with "free(): invalid size". Memory that is glibc's own is left."""
+    PATH = "src/ds4/x.dp.cpp"
+    DESTRUCTOR = ("Model::Impl::~Impl() try {\n"
+                  "    for (auto& w : workers) w->stop();\n"
+                  "    if (stage) std::free(stage);\n"
+                  "    for (void *p : host_allocs) DPCT_CHECK_ERROR(free(p));\n"
+                  "}\n")
+    FREED = "    for (void *p : host_allocs) sycl::free((void *) p, dpct::get_in_order_queue());\n"
+
+    def test_the_host_allocations_are_freed_by_the_runtime_and_glibc_s_own_is_left(self):
+        # the first start of the engine on the real pack (2026-11-30): it said its error, and its destructor aborted
+        with scratch_sycl(PlainFetchLaunch.HEAD + self.DESTRUCTOR, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            fixed = (root / self.PATH).read_text()
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            twice = (root / self.PATH).read_text()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(fixed.count(self.FREED), 1)
+        self.assertNotIn("free(p)", fixed.replace(self.FREED, ""))
+        self.assertIn("    if (stage) std::free(stage);\n", fixed)
+        self.assertEqual(twice, fixed)
 
 
 if __name__ == "__main__":

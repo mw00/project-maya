@@ -61,7 +61,7 @@ GLMD_ROPE_HD inline void rope_cs(int pos, float inv_freq, float& c, float& s) {
     s = sycl::sin(angle);
     c = sycl::cos(angle);
 }
-inline GLMD_ROPE_HD inline void rope_cs_host_ct0(int pos, float inv_freq, float& c, float& s) {
+inline GLMD_ROPE_HD inline void rope_cs_host_ct1(int pos, float inv_freq, float& c, float& s) {
     rope_cs(pos, inv_freq, c, s);
 }
 
@@ -72,7 +72,7 @@ GLMD_ROPE_HD inline void rope_pair(float& x0, float& x1, float c, float s) {
     x0 = y0;
     x1 = y1;
 }
-inline GLMD_ROPE_HD inline void rope_pair_host_ct1(float& x0, float& x1, float c, float s) {
+inline GLMD_ROPE_HD inline void rope_pair_host_ct0(float& x0, float& x1, float c, float s) {
     rope_pair(x0, x1, c, s);
 }
 

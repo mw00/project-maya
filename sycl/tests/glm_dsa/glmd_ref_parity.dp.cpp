@@ -26,9 +26,9 @@ namespace {
 int g_fail = 0;
 
 /*
-DPCT1009: SYCL reports errors using exceptions and does not use error codes.
-Please replace the "get_error_string_dummy(...)" with a real error-handling
-function.
+DPCT1009: SYCL reports errors using exceptions and does not use error
+codes. Please replace the "get_error_string_dummy(...)" with a real
+error-handling function.
 */
 #define CK(x)                                                                  \
     do {                                                                       \
@@ -152,8 +152,8 @@ int main() {
             Dev<float> d_x(x);
             glmd::ref_rope_norm(d_x.p, sh.row_len, sh.rows, T, sh.off, rope, d_pos.p, d_inv.p, nullptr);
             /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
+            DPCT1010: SYCL uses exceptions to report errors and does not
+            use the error codes. The cudaGetLastError function call was replaced
             with 0. You need to rewrite this code.
             */
             CK(0);

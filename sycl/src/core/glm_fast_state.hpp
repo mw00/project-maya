@@ -6,6 +6,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "maya/sycl_queue.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/core/remote_experts.hpp"
 #include "maya/kernels/glm_fast.hpp"
@@ -43,12 +44,8 @@ namespace maya::core {
 namespace glmfast {
 inline bool cuda_ok(dpct::err0 e, const char *what, std::string &err) {
     if (e == 0) return true;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    err = std::string(what) + ": " + dpct::get_error_string_dummy(e);
+    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+    err = std::string(what) + ": " + maya::gpuport::error_name(e);
     return false;
 }
 inline bool wait_event(dpct::event_ptr ev, const char *what,
@@ -142,16 +139,10 @@ inline void argmax_nonfinite_note(int dev, const char* who) {
     if (said.load(std::memory_order_relaxed)) return;
     int cur = 0;
     cur = dpct::get_current_device_id();
-    /*
-    DPCT1093: The "dev" device may be not the one intended for use. Adjust
-    the selected device if needed.
-    */
+    /* DPCT1093: The "dev" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(dev);
     const unsigned n = gf::argmax_nonfinite();
-    /*
-    DPCT1093: The "cur" device may be not the one intended for use. Adjust
-    the selected device if needed.
-    */
+    /* DPCT1093: The "cur" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(cur);
     if (n > 0 && !said.exchange(true))
         std::fprintf(stderr, "%s: CUDA%d %u argmax pick(s) found no finite logit and took token 0 instead - the model's "
@@ -176,7 +167,7 @@ inline void submit_queued(dpct::queue_ptr s) {
 #if defined(_WIN32) && defined(MAYA_USE_HIP)
     if (cudaPeekAtLastError() != cudaSuccess) return;
     const cudaError_t e = cudaStreamQuery(s);
-    if (e == cudaErrorNotReady || e == cudaSuccess) (void) cudaGetLastError();
+    if (e == cudaErrorNotReady || e == cudaSuccess) (void) (void)0;
 #else
     (void) s;
 #endif

@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -122,6 +123,57 @@ class RepairMode(unittest.TestCase):
         self.assertEqual((taken / LOCAL).read_text(), MIGRATED_LOCAL)
         self.assertTrue((taken / HEADER).is_symlink())
 
+    def test_a_file_the_takeover_writes_again_unchanged_keeps_its_time(self):
+        # a repair rewrites every twin, and a build then compiles all of them again: 20 minutes for one rule's change
+        tree = Checkout()
+        self.addCleanup(tree.tmp.cleanup)
+        self.assertEqual(tree.repair(PLAIN, BESIDE, CHANGED).returncode, 0)
+        taken = tree.root / "sycl"
+        old = 1_000_000_000
+        for rel in (CHANGED, LOCAL, BESIDE, HEADER):          # a twin, a shadow, a copy beside a shadow, a link
+            os.utime(taken / rel, (old, old))
+        self.assertEqual(tree.repair(PLAIN, BESIDE, CHANGED).returncode, 0)
+        self.assertEqual([int((taken / rel).stat().st_mtime) for rel in (CHANGED, LOCAL, BESIDE, HEADER)], [old] * 4)
+
+    def test_a_twin_the_rules_leave_as_it_was_gets_its_time_back(self):
+        # the takeover writes the tool's text over the fixed one and the rules write the fixed one again: a file whose
+        # text is then what it was keeps its time, or a build after a repair compiles every twin
+        wrapped = "int f() {\n    /*\n    DPCT1009:12: a note\n    over two lines\n    */\n    return 1;\n}\n"
+        one_line = "int f() {\n    /* DPCT1009: a note over two lines */\n    return 1;\n}\n"
+        tree = Checkout()
+        self.addCleanup(tree.tmp.cleanup)
+        (tree.out / (CHANGED + ".dp.cpp")).write_text(wrapped)
+        run = tree.repair(PLAIN, BESIDE, CHANGED)
+        self.assertEqual((run.returncode, run.stderr.strip()), (0, ""), run.stdout)
+        twin = tree.root / "sycl" / CHANGED
+        self.assertEqual(twin.read_text(), one_line)
+        old = 1_000_000_000
+        os.utime(twin, (old, old))
+        run = tree.repair(PLAIN, BESIDE, CHANGED)
+        self.assertEqual((run.returncode, run.stderr.strip()), (0, ""), run.stdout)
+        self.assertEqual(twin.read_text(), one_line)
+        self.assertEqual(int(twin.stat().st_mtime), old)
+        self.assertIn("the rules left 1 file(s) as they were: their time is given back", lines(run))
+        (tree.out / (CHANGED + ".dp.cpp")).write_text(wrapped.replace("return 1;", "return 2;"))
+        self.assertEqual(tree.repair(PLAIN, BESIDE, CHANGED).returncode, 0)
+        self.assertNotEqual(int(twin.stat().st_mtime), old)            # a rule's change reaches the build
+        self.assertIn("return 2;", twin.read_text())
+
+    def test_a_header_that_turns_changed_is_written_as_a_file_never_through_the_link(self):
+        # an earlier run left a link to maya's header (the tool had not changed it) and the tool's text now differs:
+        # written through the link, it would land in maya's own tree
+        mayas = "#pragma once\nstruct Local { int a; };\n"
+        tree = Checkout()
+        self.addCleanup(tree.tmp.cleanup)
+        (tree.out / LOCAL).write_text(mayas)                 # as maya's, when the earlier run was made
+        self.assertEqual(tree.repair(PLAIN, BESIDE, CHANGED).returncode, 0)
+        self.assertTrue((tree.root / "sycl" / LOCAL).is_symlink())
+        (tree.out / LOCAL).write_text(MIGRATED_LOCAL)
+        self.assertEqual(tree.repair(PLAIN, BESIDE, CHANGED).returncode, 0)
+        self.assertEqual((tree.root / LOCAL).read_text(), mayas)
+        self.assertFalse((tree.root / "sycl" / LOCAL).is_symlink())
+        self.assertEqual((tree.root / "sycl" / LOCAL).read_text(), MIGRATED_LOCAL)
+
 
 class MigrateTakeOver(unittest.TestCase):
     """sycl/tools/migrate.sh's take-over (MAYA_SYCL_OUT_DIR: an output tree the tool made): the twins into sycl/src,
@@ -168,6 +220,51 @@ class MigrateTakeOver(unittest.TestCase):
             self.assertNotIn("a link to maya's file", again.stdout)                          # the link is already right
             self.assertIn("fixups: 0 file(s) changed", again.stdout)
             self.assertTrue(shadow.is_file() and link.is_symlink())
+
+    def test_a_linked_header_a_rule_changes_becomes_the_ports_copy_and_mayas_file_stays(self):
+        # ds4's peer compat header: the tool left it as it is, so its entry is a link, and a rule rewrites a token in it
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d)
+            root, out = repo / "sycl", repo / "out"
+            (root / "tools").mkdir(parents=True)
+            for name in ("migrate.sh", "fixups.py"):
+                shutil.copy(TOOLS / name, root / "tools" / name)
+            (root / "include" / "dpct").mkdir(parents=True)
+            (root / "include" / "dpct" / "dpct.hpp").write_text("#define DPCT_COMPATIBILITY_TEMP (900)\n")
+            (repo / "src" / "core").mkdir(parents=True)
+            maya = "#define hipEventDisableTiming cudaEventDisableTiming\n"
+            (repo / "src" / "core" / "compat.cuh").write_text(maya)
+            (out / "src" / "core").mkdir(parents=True)
+            (out / ".units").write_text("src/core/a.cu\n")
+            twin = '#include <dpct/dpct.hpp>\n#include "compat.dp.hpp"\nvoid k(float* p) { p[0] = 1.f; }\n'
+            (out / "src" / "core" / "a.dp.cpp").write_text(twin)      # no file for compat.cuh: the tool changed none of it
+            rounded = ("#define DPCT_PROFILING_ENABLED\n#include <sycl/sycl.hpp>\n#include <dpct/dpct.hpp>\n"
+                       "namespace p {\ninline float fma(float a, float b, float c) { return __fmaf_rn(a, b, c); }\n}\n")
+            (repo / "src" / "core" / "r.h").write_text(
+                "namespace p {\n__host__ __device__ inline float fma(float a, float b, float c) "
+                "{ return __fmaf_rn(a, b, c); }\n}\n")
+            (out / "src" / "core" / "r.h").write_text(rounded)      # a header the tool migrated under its own name
+            (repo / "src" / "core" / "a.cu").write_text(
+                '#include "compat.cuh"\n#include "r.h"\n__global__ void k(float* p) { p[0] = p::fma(p[0], p[0], p[0]); }\n')
+            (out / "src" / "core" / "a.dp.cpp").write_text(twin.replace("#include \"compat.dp.hpp\"\n",
+                                                                           "#include \"compat.dp.hpp\"\n#include \"r.h\"\n"))
+            env = {**os.environ, "MAYA_SYCL_OUT_DIR": str(out)}
+            run = subprocess.run(["bash", str(root / "tools" / "migrate.sh"), "src/core/a.cu"], capture_output=True,
+                                 text=True, env=env)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            entry = root / "src" / "core" / "compat.dp.hpp"
+            self.assertIn("unchanged, a link to maya's file: sycl/src/core/compat.dp.hpp\n", run.stdout)
+            self.assertFalse(entry.is_symlink(), run.stdout)
+            self.assertEqual(entry.read_text(), "#define hipEventDisableTiming 0\n")
+            self.assertEqual((repo / "src" / "core" / "compat.cuh").read_text(), maya)
+            self.assertEqual((root / "src" / "core" / "r.h").read_text(),
+                             rounded.replace("__fmaf_rn(a, b, c)", "maya::gpuport::fmaf_rn(a, b, c)")
+                             .replace("#include <dpct/dpct.hpp>\n", '#include <dpct/dpct.hpp>\n#include "maya/sycl_math.hpp"\n'))
+            self.assertEqual((root / "src" / "core" / "a.dp.cpp").read_text(),
+                             twin.replace("#include \"compat.dp.hpp\"\n", "#include \"compat.dp.hpp\"\n#include \"r.h\"\n"))
+            more = subprocess.run([sys.executable, str(root / "tools" / "fixups.py")], capture_output=True, text=True)
+            self.assertEqual((more.returncode, more.stderr.strip()), (0, ""), more.stdout)
+            self.assertIn("fixups: 0 file(s) changed", more.stdout)
 
 
 if __name__ == "__main__":

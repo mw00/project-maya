@@ -13,6 +13,7 @@
 #include <array>
 #include <climits>
 #include <cstdlib>
+#include <deque>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -43,6 +44,16 @@ static void get_version(const sycl::device &, int &major, int &minor) {
   // own version string is its driver's ('20.1.0' on an Arc Pro B60), not a compute capability.
   major = 6;
   minor = 1;
+}
+// An event a stream's wait was told of stays out of the runtime's hands for a while after it is recorded again
+// (tools/fixups.py, pass 2e; sync_barrier is where a twin records an event on a stream).
+inline void keep_recorded_event(sycl::event &&recorded) {
+  if (recorded == sycl::event{})
+    return;
+  static thread_local std::deque<sycl::event> kept;
+  kept.push_back(std::move(recorded));
+  if (kept.size() > 512)
+    kept.pop_front();
 }
 } // namespace detail
 
@@ -978,10 +989,12 @@ inline void sync_barrier(sycl::event *event_ptr,
 #endif
 
 #ifdef DPCT_PROFILING_ENABLED
-  *event_ptr = queue->ext_oneapi_submit_barrier();
+  sycl::event recorded = queue->ext_oneapi_submit_barrier();
 #else
-  *event_ptr = queue->single_task([=]() {});
+  sycl::event recorded = queue->single_task([=]() {});
 #endif
+  dpct::detail::keep_recorded_event(std::move(*event_ptr));
+  *event_ptr = std::move(recorded);
 }
 
 static inline unsigned int push_device_for_curr_thread(unsigned int id) {

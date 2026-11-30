@@ -148,12 +148,30 @@ fi
 
 # the twins into sycl/src: dpct's serial numbers go (they renumber on every run and would defeat a byte comparison)
 python3 - "$repo" "$out" "$tmp/headers" "$@" <<'PY'
-import os, re, sys
+import os, re, shutil, sys
 repo, out, listed, files = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+prev = os.path.join(os.path.dirname(listed), "prev")   # what the takeover overwrites, as it was (put, and the step after the rules)
 def text(p):
     return re.sub(r"(DPCT\d{4}):\d+:", r"\1:", open(p, encoding="utf-8", errors="surrogateescape").read())
 def read(p):
     return open(p, encoding="utf-8", errors="replace").read()
+
+
+def put(dst, content):
+    """the file is written unless the one there holds this text already, and what it held is kept beside (a file the
+    rules leave as it was gets its time back, so a build after a repair compiles only what changed); a link is
+    replaced, never written through: it would land in maya's own tree."""
+    if os.path.islink(dst):
+        os.remove(dst)
+    elif os.path.isfile(dst):
+        if open(dst, encoding="utf-8", errors="surrogateescape").read() == content:
+            return
+        keep = os.path.join(prev, os.path.relpath(dst, os.path.join(repo, "sycl")))
+        if not os.path.exists(keep):            # a file the takeover writes twice keeps the text from before it
+            os.makedirs(os.path.dirname(keep), exist_ok=True)
+            shutil.copy2(dst, keep)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    open(dst, "w", encoding="utf-8", errors="surrogateescape").write(content)
 # ggml's ggml-common.h is never shadowed: its own SYCL declaration mode is what the twins name (tools/fixups.py, pass
 # 17), and maya's CPU reference kernels read the original's plain mode.
 NEVER = {"third_party/ggml/ggml-common.h"}
@@ -222,8 +240,7 @@ for f in files:
             beside = [rel for rel in sorted(reach(f)) if rel.startswith(os.path.dirname(f) + os.sep) and migrated(rel)]
             if beside:
                 dst = os.path.join(repo, "sycl", f)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                open(dst, "w", encoding="utf-8", errors="surrogateescape").write(text(os.path.join(repo, f)))
+                put(dst, text(os.path.join(repo, f)))
                 print("unchanged, beside its migrated header:", f, "(" + " ".join(beside) + ")")
             else:
                 # any other such unit stays in maya's tree: a twin an earlier run left of it would be compiled in its
@@ -235,10 +252,9 @@ for f in files:
                 print("unchanged, compiled as it is:", f)
         continue
     dst = os.path.join(repo, "sycl", t if f.endswith(".cu") else f)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    open(dst, "w", encoding="utf-8", errors="surrogateescape").write(text(src))
+    put(dst, text(src))
     print("sycl/" + (t if f.endswith(".cu") else f))
-shadows, links, dropped, kept, never = [], [], [], [], []
+shadows, links, linked, dropped, kept, never = [], [], [], [], [], []
 for rel in sorted(reached):
     if rel in NEVER:
         if os.path.lexists(os.path.join(repo, "sycl", rel)):
@@ -252,13 +268,13 @@ for rel in sorted(reached):
         kept.append("sycl/" + entry)
         continue
     if os.path.isfile(mig) and text(mig) != text(orig):
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        open(dst, "w", encoding="utf-8", errors="surrogateescape").write(text(mig))
+        put(dst, text(mig))
         shadows.append("sycl/" + entry)
         continue
     link = os.path.relpath(orig, os.path.dirname(dst))
     shadow = os.path.isfile(dst) and not os.path.islink(dst)
     if not shadow and os.path.islink(dst) and os.readlink(dst) == link:
+        linked.append(entry)
         continue
     if os.path.lexists(dst):
         os.remove(dst)
@@ -268,6 +284,7 @@ for rel in sorted(reached):
     if shadow:
         dropped.append("sycl/" + entry)                          # it no longer differs from the original
     links.append("sycl/" + entry)
+    linked.append(entry)
 for dp, _, fs in os.walk(os.path.join(repo, "sycl")):   # maya's file gone: its link would stop the build
     for name in fs:
         p = os.path.join(dp, name)
@@ -275,7 +292,8 @@ for dp, _, fs in os.walk(os.path.join(repo, "sycl")):   # maya's file gone: its 
             os.remove(p)
             print("link removed, maya's file is gone:", os.path.relpath(p, repo))
 print("migrated headers:", " ".join(shadows) if shadows else "none")
-open(listed, "w").write("".join(e[len("sycl/"):] + "\n" for e in shadows if e.endswith(".dp.hpp")))
+open(listed, "w").write("".join(e[len("sycl/"):] + "\n" for e in shadows if e.endswith(".dp.hpp") or e.startswith("sycl/src/"))
+                        + "".join(e + "\n" for e in sorted(set(linked)) if e.endswith(".dp.hpp")))
 if links:
     print("unchanged, a link to maya's file:", " ".join(links))
 if dropped:
@@ -297,7 +315,32 @@ for f in "$@"; do
     esac
     [ -f "$repo/sycl/$t" ] && twins_for_fixups="$twins_for_fixups $t"
 done
-# with them the kernel-local headers the tool changed (X.dp.hpp), written above: the rules' source list counts them
+# with them the headers a twin includes under a migrated name (X.dp.hpp), written above, and the ones the tool migrated
+# under their own name beside the twins, which the rules see too: the rules' source list counts them. A linked one
+# is maya's text as it is, and a rule may change it (ds4's peer compat header): the rule then makes the port's copy
+# of it, and maya's file stays as it is.
 twins_for_fixups="$twins_for_fixups $(cat "$tmp/headers" 2>/dev/null)"
 python3 "$repo/sycl/tools/fixups.py" ${twins_for_fixups:-}   # just the files that were migrated, never the whole tree at once
+# A file the takeover rewrote and the rules left as it was gets its time back: the takeover has to write the tool's
+# text over the fixed one, and the rules write the fixed one again; with the time moved, a build compiled them all.
+python3 - "$repo" "$tmp" <<'PY'
+import os, sys
+repo, tmp = sys.argv[1], sys.argv[2]
+prev = os.path.join(tmp, "prev")
+
+
+def text(p):
+    return open(p, encoding="utf-8", errors="surrogateescape").read()
+
+
+given = 0
+for dp, _, fs in os.walk(prev):
+    for name in fs:
+        old = os.path.join(dp, name)
+        now = os.path.join(repo, "sycl", os.path.relpath(old, prev))
+        if os.path.isfile(now) and not os.path.islink(now) and text(now) == text(old):
+            os.utime(now, ns=(os.stat(old).st_atime_ns, os.stat(old).st_mtime_ns))
+            given += 1
+print(f"the rules left {given} file(s) as they were: their time is given back")
+PY
 exit $rc

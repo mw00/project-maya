@@ -4,6 +4,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "maya/sycl_queue.hpp"
 #include "maya/core/graph.hpp"
 
 #include <cstdint>
@@ -83,53 +84,32 @@ public:
         Entry entry;
         entry.key = key;
         if (!entry.graph.begin(stream, err)) {
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
             (void)0;
             capture_failed = true;
             return false;
         }
         const bool ok = body();
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
+        /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
         const dpct::err0 launch_error = 0;
         if (!ok || launch_error != 0 || expected != before + requests) {
             dpct::experimental::command_graph_ptr abandoned = nullptr;
             dpct::experimental::end_recording(stream, &abandoned);
             if (abandoned) delete (abandoned);
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
             (void)0;
             expected = before;   // none of the captured work was executed
             if (err.empty()) err =
                 launch_error != 0
-                    /*
-                    DPCT1009: SYCL reports errors using exceptions and does
-                    not use error codes. Please replace the
-                    "get_error_string_dummy(...)" with a real error-handling
-                    function.
-                    */
+                    /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
                     ? std::string("GLM graph capture: ") +
-                          dpct::get_error_string_dummy(launch_error)
+                          maya::gpuport::error_name(launch_error)
                     : "GLM graph capture: body/request accounting failed";
             capture_failed = true;
             return false;
         }
         if (!entry.graph.end(stream, err)) {
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
             (void)0;
             expected = before;
             capture_failed = true;
