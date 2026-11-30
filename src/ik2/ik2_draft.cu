@@ -725,12 +725,13 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         const auto* arch = f.g->get("general.architecture");
         f.verbatim = arch && arch->s == "inkling2-mtp";
         check_gguf(*f.g, C, layers, d->H, d->KV, d->F, d->taps, local);
-        // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile, sm_75 on; else their
-        //  values in BF16, as mtp.safetensors' are read)
+        // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile: Volta's mma.m8n8k4
+        //  too, so a Q8_0 drafter keeps its 8 bits in VRAM on every card; else their values in BF16, as
+        //  mtp.safetensors' are read)
         bool all_q8 = true, all_bf = true;
         for (const auto& t : f.g->tensors())
             if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8, all_bf = all_bf && t.type == 30;
-        d->q8 = all_q8 && !f.verbatim && k::arch_class() >= 75;
+        d->q8 = all_q8 && !f.verbatim;
 #if !defined(MAYA_USE_HIP)
         d->h16 = !d->q8 && all_bf && k::arch_class() < 80;
 #endif
@@ -994,7 +995,8 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
     const int rk = 2 * d->R + 2 * C;
     for (int t = 0; t < proposals; ++t) {
         k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
-        if (dyn || (d->h16 && rk % 256 == 0))   // (h16: the BLAS's BF16 product is the slow one there)
+        // (h16, and Q8_0 matrices on Volta: the BLAS's BF16 product is the slow one there)
+        if (dyn || ((d->h16 || (d->q8 && k::arch_class() == 70)) && rk % 256 == 0))
             rnn_proj_bf_kernel<<<(unsigned) ((3 * d->R + 3) / 4), 128, 0, d->s>>>(d->rnn_w, d->rnn_in, 3 * d->R, rk,
                                                                                   d->proj);
         else

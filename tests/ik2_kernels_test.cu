@@ -3654,8 +3654,11 @@ void test_window_launches() {
         }
         expect_true("draft_attn_dyn_fp8 (the position on the device) = draft_attn_fp8", true);
     }
-    if (k::arch_class() >= 75) {   // q8_tile against a double reference (a value times its scale rounded to FP16)
-        const int N = 1029, K = 2304, T = 5;
+    // q8_tile against a double reference (a value times its scale rounded to FP16) - Volta's kernel too (mma.m8n8k4:
+    // a Q8_0 drafter's matrices in their 8 bits there); a window's tokens = a launch a token, to the bit; 11 tokens
+    // (a second tile of tokens), a row count that is not a tile's multiple
+    for (int T : {5, 11}) {
+        const int N = 1029, K = T == 5 ? 2304 : 4608;
         std::vector<int8_t> q((size_t) N * K);
         for (auto& v : q) v = (int8_t) (rng() & 0xFF);
         std::vector<uint16_t> d((size_t) N * (K / 32));
@@ -3676,8 +3679,17 @@ void test_window_launches() {
                          h2f_host(x16[(size_t) t * K + c]);
                 want[(size_t) t * N + r] = a;
             }
-        expect("q8_tile (5 tokens, 1029 rows)", host(y, want.size()), want, 2e-4, 2e-3);
-        cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y);
+        const auto got = host(y, want.size());
+        expect(T == 5 ? "q8_tile (5 tokens, 1029 rows)" : "q8_tile (11 tokens, 1029 rows, K 4608)", got, want, 2e-4, 2e-3);
+        float* y1 = dev_n<float>((size_t) N);
+        bool same = true;
+        for (int t = 0; t < T; ++t) {
+            k::q8_tile(dq, dd, N, K, dx + (size_t) t * K, 1, y1, N, 0);
+            same &= !std::memcmp(host(y1, N).data(), got.data() + (size_t) t * N, (size_t) N * 4);
+        }
+        expect_true(T == 5 ? "q8_tile, a window's tokens = a token a launch, to the bit (5 tokens)"
+                           : "q8_tile, a window's tokens = a token a launch, to the bit (11 tokens)", same);
+        cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y), cudaFree(y1);
     }
     {   // argmax_gemv_i8: the best token of base + bias + W . xs, and with a sampled draft's noise
         const int R = 256, ld = 4104, n = 4099;

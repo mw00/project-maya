@@ -408,7 +408,8 @@ struct MvAlt {
     int r0 = 0, n = 0;
 };
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
-/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).
+/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).  Volta (sm_70):
+/// the same values on mma.m8n8k4 (K a multiple of 32, q aligned to 8 bytes, x to 16).
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,

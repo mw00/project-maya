@@ -6212,6 +6212,67 @@ __global__ void q8_mma_tile(const int8_t* q, const uint16_t* scales, int N, int 
 }
 
 
+#if !defined(MAYA_USE_HIP)
+// q8_mma_tile on Volta (sm_70): mma.m8n8k4 (mma884).  A block 8 rows and 8 tokens, SPLIT warps each every SPLIT-th
+// Q8_0 block of the rows; a quad pair qp the values 8 qp .. 8 qp + 7 of a block (two instructions, k 0 .. 3 then
+// 4 .. 7), a lane (j, hi) the A row j + 4 hi and the B column (token) j + 4 hi.  The values are q8_mma_tile's (an
+// int8 times its block's scale, rounded to FP16); the quad pairs' sums meet in two shuffles, the splits' in order.
+// The matrix stays in its 8 bits: a Q8_0 drafter on a V100 without its 16-bit copy.
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+q8_mma_tile_v70(const int8_t* __restrict__ q, const uint16_t* __restrict__ scales, int N, int K,
+                const uint16_t* __restrict__ x, int T, float* __restrict__ out, int ldy) {
+    __shared__ float part[SPLIT][8][8];   // [split][j + 4 hi][the lane's 8 sums]
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, j = lane & 3, hi = lane >> 4, qp = (lane >> 2) & 3;
+    const int rr = j + 4 * hi, r0 = 8 * blockIdx.x, t0 = 8 * blockIdx.y;
+    const int blocks = K >> 5;
+    const int8_t* qr = q + (size_t) min(r0 + rr, N - 1) * K + 8 * qp;
+    const uint16_t* sr = scales + (size_t) min(r0 + rr, N - 1) * blocks;
+    const uint16_t* xr = x + (size_t) min(t0 + rr, T - 1) * K + 8 * qp;
+    float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    struct Step {
+        uint2 a;
+        uint32_t s;
+        uint4 v;
+    };
+    auto load = [&](int i) {
+        Step r;
+        r.a = __ldg((const uint2*) (qr + (size_t) i * 32));
+        r.s = __ldg(sr + i);
+        r.v = *(const uint4*) (xr + (size_t) i * 32);
+        return r;
+    };
+    Step nx = load(min(split, blocks - 1));
+    for (int i = split; i < blocks; i += SPLIT) {
+        const Step cur = nx;
+        if (i + SPLIT < blocks) nx = load(i + SPLIT);
+        const uint32_t s = cur.s | (cur.s << 16);
+        mma884(c, q8_h2(cur.a.x, s), q8_h2(cur.a.x >> 16, s), cur.v.x, cur.v.y);
+        mma884(c, q8_h2(cur.a.y, s), q8_h2(cur.a.y >> 16, s), cur.v.z, cur.v.w);
+    }
+#pragma unroll
+    for (int sh = 4; sh <= 8; sh <<= 1) {
+#pragma unroll
+        for (int p = 0; p < 8; ++p) c[p] += __shfl_xor_sync(0xffffffffu, c[p], sh);
+    }
+    if (qp == 0) {
+#pragma unroll
+        for (int p = 0; p < 8; ++p) part[split][rr][p] = c[p];
+    }
+    __syncthreads();
+    if (split || qp) return;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        float v = part[0][rr][p];
+#pragma unroll
+        for (int i = 1; i < SPLIT; ++i) v += part[i][rr][p];
+        // c[p]: D's row (j & 1) + 2 ((p >> 1) & 1) + 4 hi, its column (token) (p & 1) + 2 (j >> 1) + 4 (p >> 2)
+        const int row = r0 + (j & 1) + 2 * ((p >> 1) & 1) + 4 * hi, tok = t0 + (p & 1) + 2 * (j >> 1) + 4 * (p >> 2);
+        if (row < N && tok < T) out[(size_t) tok * ldy + row] = v;
+    }
+}
+#endif
+
 // ---- the block path: a few tokens at once (2 .. 8, a speculative step's verify window) on the resident path
 
 // the keys of a window of T tokens at pos0 .. pos0 + T - 1: steps of 16 from the first token's k_lo to the last token
@@ -9399,7 +9460,17 @@ void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
 
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s) {
-    need_class(75, "q8_tile");
+#if !defined(MAYA_USE_HIP)
+    if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the same values - the matrix in its 8 bits there too)
+        if (N <= 0 || T <= 0 || (K & 31) || ((uintptr_t) q & 7) || ((uintptr_t) x & 15)) {
+            std::fprintf(stderr, "ik2::k::q8_tile: K %d, %d rows, %d tokens, or q / x not aligned\n", K, N, T);
+            std::abort();
+        }
+        q8_mma_tile_v70<4><<<dim3((unsigned) ((N + 7) / 8), (unsigned) ((T + 7) / 8)), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
+        check("q8_mma_tile_v70");
+        return;
+    }
+#endif
     q8_mma_tile<4><<<dim3((N + 15) / 16, (T + 7) / 8), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
     check("q8_mma_tile");
 }
