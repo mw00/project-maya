@@ -2,9 +2,11 @@
 // by visits a byte (a looped model's core first, then the other layers of its slot size, then the larger slots),
 // inside a layer by picks; the pools sized in that order; the decode mode's estimate as v1.1.82 had it.
 #include "../src/ik2/ik2_tier.hpp"
+#include "../src/ik2/ik2_draft_key.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -31,6 +33,31 @@ double picks_of(int l, int e, int visits) { return visits * 1000.0 * std::exp(-(
 
 int main() {
     using namespace ik2::tier;
+
+    // --drafting auto's key (ik2_draft_key.hpp): a choice is its build's - another build's line (v1.1.86's had no
+    // build at all) is not read, nor replaced: each build's line is its own
+    {
+        namespace dk = ik2::dkey;
+        const std::string setup = "Tesla V100-PCIE-32GB 34 GB sm_70|driver 13000|m.gguf 44|drafter 1887248768|ctx 262144 fp8";
+        const std::string other = "Tesla V100-PCIE-32GB 34 GB sm_70|driver 13000|m.gguf 44|drafter 3423427936|ctx 262144 fp8";
+        const std::string key = dk::make("1.1.87", "97ae64930000", setup);
+        CHECK(key == "ik2 drafting v2|build 1.1.87 97ae64930000|" + setup);
+        const std::string vals = "\t23.6 24.1 25.7 26.0 0 2026-11-30";
+        const std::string v1 = "ik2 drafting v1|" + setup + vals;                    // v1.1.86's line of this setup
+        const std::string old = dk::make("1.1.86", "38f1b77f0000", setup) + vals;   // another build's
+        const std::string rel = dk::make("1.1.88", "97ae64930000", setup) + vals;   // another release's
+        const std::string mine = key + vals;
+        const std::string drafter2 = dk::make("1.1.87", "97ae64930000", other) + vals;
+        CHECK(dk::own(mine, key));
+        CHECK(!dk::own(v1, key) && !dk::own(old, key) && !dk::own(rel, key) && !dk::own(drafter2, key));
+        CHECK(!dk::own(key, key) && !dk::own(key + " more" + vals, key));   // (the whole key, then the tab)
+        CHECK(!dk::own("", key) && !dk::own("# a note", key) && !dk::own(setup + vals, key));
+        CHECK(dk::own(old, dk::make("1.1.86", "38f1b77f0000", setup)));   // (the older build still finds its own)
+        // a build's name cannot break the line: no separator, no tab, never empty
+        CHECK(dk::make("1|2", "a\tb\n", "s") == "ik2 drafting v2|build 1_2 a_b_|s");
+        CHECK(dk::make("", "", "s") == "ik2 drafting v2|build ? ?|s");
+        CHECK(dk::own(dk::make("1|2", "a\tb", setup) + vals, dk::make("1|2", "a\tb", setup)));
+    }
 
     // IK2_TIER_ORDER
     CHECK(forced_order(nullptr) == -1);

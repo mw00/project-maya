@@ -24,6 +24,7 @@
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
+#include "ik2_draft_key.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -38,6 +39,16 @@
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "maya/kernels/cpu/pool.hpp"
+// the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
+#if __has_include("maya_build_id.h")
+#include "maya_build_id.h"
+#endif
+#ifndef MAYA_BUILD_ID
+#define MAYA_BUILD_ID "unknown"
+#endif
+#ifndef MAYA_RELEASE
+#define MAYA_RELEASE "?"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -8275,8 +8286,9 @@ void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, in
 
 // --drafting auto: which of no drafting, the prompt lookup, the drafter, and both decodes fastest on this PC -
 // measured once at the first start (before READY, on IK2_DRAFT_IDS's requests: the server's chat, code and tool call
-// in the model's own template) and remembered in IK2_DRAFT_FILE (the server's data folder) a line a key: the GPU, its
-// driver, the model and the drafter files, the context and the cache; IK2_DRAFT_MEASURE=1 measures again.  A line:
+// in the model's own template) and remembered in IK2_DRAFT_FILE (the server's data folder) a line a key: the engine
+// build (ik2_draft_key.hpp: another build's choice is not read - measured once by this one), the GPU, its driver, the
+// model and the drafter files, the context and the cache; IK2_DRAFT_MEASURE=1 measures again.  A line:
 // "<key>\t<none> <lookup> <drafter> <both> tok/s <date>" (-1: not measured here).
 const char* kDraftNames[4] = {"no drafting", "the prompt lookup", "the drafter", "the drafter and the prompt lookup"};
 std::string draft_key(const std::string& model, const std::string& draft_path, int ctx) {
@@ -8291,7 +8303,7 @@ std::string draft_key(const std::string& model, const std::string& draft_path, i
     };
     const std::string base = model.substr(model.find_last_of("/\\") + 1);
     char buf[640];
-    std::snprintf(buf, sizeof buf, "ik2 drafting v1|%s %.0f GB sm_%d%d|driver %d|%s %lld|drafter %lld|ctx %d %s",
+    std::snprintf(buf, sizeof buf, "%s %.0f GB sm_%d%d|driver %d|%s %lld|drafter %lld|ctx %d %s",
                   p.name, p.totalGlobalMem / 1e9, p.major, p.minor, drv, base.c_str(), fsize(model),
                   draft_path.empty() ? -1LL : fsize(draft_path), ctx, g_kv_fp8 ? "fp8" : "f16");
     std::string key = buf;
@@ -8302,7 +8314,7 @@ std::string draft_key(const std::string& model, const std::string& draft_path, i
         std::snprintf(buf, sizeof buf, "|gpu%d %s %.0f GB sm_%d%d", d, p1.name, p1.totalGlobalMem / 1e9, p1.major, p1.minor);
         key += buf;
     }
-    return key;
+    return ik2::dkey::make(MAYA_RELEASE, MAYA_BUILD_ID, key);
 }
 // the remembered choice (0 .. 3, kDraftNames), or -1; tps: its four figures
 int draft_remembered(const std::string& key, double* tps, std::string& date) {
@@ -8314,7 +8326,7 @@ int draft_remembered(const std::string& key, double* tps, std::string& date) {
     int c = -1;
     while (std::getline(in, line)) {
         const size_t tab = line.find('\t');
-        if (tab == std::string::npos || line.compare(0, tab, key) != 0) continue;
+        if (tab == std::string::npos || !ik2::dkey::own(line, key)) continue;
         char d[64] = "";
         int ch = -1;
         if (std::sscanf(line.c_str() + tab + 1, "%lf %lf %lf %lf %d %63s", &tps[0], &tps[1], &tps[2], &tps[3], &ch,
@@ -8331,7 +8343,7 @@ void draft_remember(const std::string& key, const double* tps, int c) {
         std::ifstream in(f);
         std::string line;
         while (std::getline(in, line))
-            if (line.compare(0, key.size() + 1, key + "\t") != 0) keep.push_back(line);
+            if (!ik2::dkey::own(line, key)) keep.push_back(line);   // (the other builds' lines stay)
     }
     char day[32];
     const std::time_t tt = std::time(nullptr);
