@@ -1141,7 +1141,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         at, (size_t) (2 * F->n_keys + NL * gf::kSpares) * sizeof(unsigned long long));
     F->md.tab = F->tab;
     F->md.n_keys = F->n_keys;
-    F->md.scratch = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
+    F->md.scratch = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     for (int b2 = 0; b2 < 2; ++b2) {
         F->pf_buf[b2] = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
@@ -1300,15 +1300,15 @@ bool Glm5Model::fast_setup(std::string& err) {
     if (n_moe > 0) {
         // the scratch slots: a fetched expert that found no spare lands here (8 = one per routed entry)
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
-        if (cudaMalloc(&F->scratch, 8 * sstride) != cudaSuccess) {
+        if (cudaMalloc(&F->scratch, 16 * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
-        F->scratch_bytes = 8 * sstride;
+        F->scratch_bytes = 16 * sstride;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
-            unsigned long long sp[8];
-            for (int i = 0; i < 8; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
+            unsigned long long sp[16];
+            for (int i = 0; i < 16; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
             cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a

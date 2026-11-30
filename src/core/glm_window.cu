@@ -1207,8 +1207,8 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
             if (Wm.scr_h != nullptr) {
                 // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
-                Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
-                Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
+                Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
+                Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
                 cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
                                 m->fast_->cs);
             }

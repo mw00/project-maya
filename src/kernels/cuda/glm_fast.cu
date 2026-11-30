@@ -4371,22 +4371,22 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         // a verify window: a scratch slot no earlier token of the layer took
                         const unsigned int u = *a.scr_used;
                         int j = 0;
-                        while (j < 8 && ((u >> j) & 1u)) ++j;
-                        if (j < 8) {
+                        while (j < 16 && ((u >> j) & 1u)) ++j;
+                        if (j < 16) {
                             *a.scr_used = u | (1u << j);
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
-                            // a staggered group (bits 8-15 of the word: its own slots) reuses one of ITS slots: the
+                            // a staggered group (bits 16-31 of the word: its own slots) reuses one of ITS slots: the
                             // other group's still hold the experts of a layer it has yet to compute - maybe of another
                             // type, whose garbage can be non-finite, and after a non-finite route every later one is
                             // refused (the redo too)
-                            const unsigned int own = (u >> 8) & 0xFFu;
+                            const unsigned int own = (u >> 16) & 0xFFFFu;
                             int f = i;
                             if (own != 0u) {
                                 const int n = i % __popc(own);
                                 f = 0;
-                                for (int c = 0; f < 8; ++f)
+                                for (int c = 0; f < 16; ++f)
                                     if (((own >> f) & 1u) && c++ == n) break;
                             }
                             ptr = a.d.scratch[f];
