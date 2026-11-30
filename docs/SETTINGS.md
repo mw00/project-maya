@@ -3,6 +3,8 @@
 Everything on this page is optional: the engine sizes itself for the PC it runs on. Back to the
 [README](../README.md).
 
+On Linux ROCm, see [device allowlisting](ROCM-DEVICE-ALLOWLIST.md) for running Maya on selected physical GPUs.
+
 The settings below are environment variables named `MAYA_*`: set them before a start, or keep them in the config
 with `./maya.sh --setup --env MAYA_NAME=value`.
 
