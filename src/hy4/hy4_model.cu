@@ -7478,6 +7478,22 @@ struct Model::Impl {
     int lend_active = 0;                        // (copiers at work: lend_pause waits for none)
     std::atomic<bool> lend_hold{false}, lend_fail{false};
     bool lend_threads_on = false;
+    int lend_fail_rounds = 0;                   // (requests in a row whose copiers had a copy fail)
+    std::string lend_bad;                       // (a refill that cannot go on: lend_off_if_bad at the caller's end)
+    bool lend_live = false;                     // (the load's first fill done)
+    // MAYA_HY4_LEND_FAULT=once|always (tests): the first refill copy a copier issues fails, once a process (the item
+    // goes back to the queue, Model::idle copies it in line), or every refill copy after the load's first fill fails
+    // (lending turns itself off).  Unset: one test of a constant
+    bool lend_fault(bool copier) const {
+        static const int mode = [] {
+            const char* v = std::getenv("MAYA_HY4_LEND_FAULT");
+            return v == nullptr ? 0 : std::strcmp(v, "once") == 0 ? 1 : std::strcmp(v, "always") == 0 ? 2 : 0;
+        }();
+        if (mode == 0) return false;
+        if (mode == 2) return lend_live;
+        static std::atomic<bool> fired{false};
+        return copier && !fired.exchange(true);
+    }
     bool lend_gpu(int gi) const { return lend_on && gi >= 0 && (size_t) gi < LG.size() && LG[(size_t) gi] != nullptr; }
     bool lend_busy_e(int il, int e) const {
         return !lend_busy.empty() && lend_busy[(size_t) il * (size_t) g.n_expert + (size_t) e] != 0;
@@ -7610,6 +7626,12 @@ struct Model::Impl {
             const double t0 = now_s();
             LG[(size_t) gi]->susp = true;
             if (!lend_resume(gi, true, err)) return false;
+            if (!lend_bad.empty()) {   // (the first fill's copies failed: no lending in this run)
+                lend_off_if_bad();
+                info.push_back("INFO lend: off (" + lend_bad + ")");
+                CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+                return true;
+            }
             const LendGpu& lg = *LG[(size_t) gi];
             const Gpu& gp = G[(size_t) gi];
             int n = 0;
@@ -7634,6 +7656,7 @@ struct Model::Impl {
             info.push_back(buf);
         }
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        lend_live = true;
         if (lend_async) {
             lend_threads_on = true;
             for (int gi : gis)
@@ -7682,10 +7705,11 @@ struct Model::Impl {
         uint8_t* blob[2] = {lg.ring + (size_t) (2 * t) * stage_blob, lg.ring + (size_t) (2 * t + 1) * stage_blob};
         cudaEvent_t ev[2] = {lg.tev[(size_t) (2 * t)], lg.tev[(size_t) (2 * t + 1)]};
         size_t pend[2] = {SIZE_MAX, SIZE_MAX};
+        // (an item whose copy is not known to be done goes back to the queue: lend_inline finishes it)
         auto finish = [&](int s) {
             if (pend[s] == SIZE_MAX) return true;
             const bool ok = cudaEventSynchronize(ev[s]) == cudaSuccess;
-            if (ok) lg.ist[pend[s]].store(2, std::memory_order_release);
+            lg.ist[pend[s]].store(ok ? 2 : 0, std::memory_order_release);
             pend[s] = SIZE_MAX;
             return ok;
         };
@@ -7704,11 +7728,16 @@ struct Model::Impl {
                 if (i == SIZE_MAX) break;
                 lg.ist[i].store(1);
                 const LendItem it = lg.q[i];
-                if (!(ok = finish(cur))) break;
+                if (!(ok = finish(cur))) {
+                    lg.ist[i].store(0);
+                    break;
+                }
                 for (int role = 0; role < 3; ++role) lend_role(it, blob[cur], role);
-                if (cudaMemcpyAsync(gp.arena + lg.off(it.r), blob[cur], L[(size_t) it.il].blob, cudaMemcpyHostToDevice,
+                if (lend_fault(true) ||
+                    cudaMemcpyAsync(gp.arena + lg.off(it.r), blob[cur], L[(size_t) it.il].blob, cudaMemcpyHostToDevice,
                                     lg.cs) != cudaSuccess ||
                     cudaEventRecord(ev[cur], lg.cs) != cudaSuccess) {
+                    lg.ist[i].store(0);
                     ok = false;
                     break;
                 }
@@ -7717,55 +7746,74 @@ struct Model::Impl {
             }
             ok = finish(cur) && ok;   // (the older one first)
             ok = finish(cur ^ 1) && ok;
-            if (!ok) {
-                lend_fail.store(true);
-                std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d: a refill copy failed (%s) - the rest left to Model::idle"
-                             "\n", gp.dev, cudaGetErrorString(cudaGetLastError()));
+            if (!ok) {   // (the copiers stop for this request; Model::idle copies the rest in line)
+                static std::atomic<bool> said{false};
+                const cudaError_t ce = cudaGetLastError();
+                if (!lend_fail.exchange(true) && !said.exchange(true))
+                    std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d: a refill copy failed (%s) - its item copied in "
+                                 "line between requests\n", gp.dev, ce != cudaSuccess ? cudaGetErrorString(ce) : "injected");
             }
             lk.lock();
             --lend_active;
             lend_cv.notify_all();
         }
     }
-    // GPU gi's queued items in line (the copiers held): half the ring at a time, the blobs from the file on the CPU
-    // lane's threads (idle then) while the half before crosses PCIe
+    // GPU gi's items not copied yet in line (the copiers held): every item from pub_lo that is neither copied nor
+    // published - a copier's failed one too - half the ring at a time, the blobs from the file on the CPU lane's threads
+    // (idle then) while the half before crosses PCIe.  false: a copy failed (its items queued again)
     bool lend_inline(int gi) {
         LendGpu& lg = *LG[(size_t) gi];
         Gpu& gp = G[(size_t) gi];
         if (cudaSetDevice(gp.dev) != cudaSuccess) return false;
+        // (a copier's copies that may still be in flight from the ring's blobs: done before the ring is filled again)
+        if (cudaStreamSynchronize(lg.cs) != cudaSuccess) return false;
         const size_t hb = (size_t) lg.R / 2, qn = lg.qn.load();
-        size_t pa[2] = {0, 0}, pn[2] = {0, 0}, a = lg.grab.load();
+        std::vector<size_t> todo;
+        for (size_t i = lg.pub_lo; i < qn; ++i) {
+            const int s2 = lg.ist[i].load();
+            if (s2 == 0 || s2 == 1) todo.push_back(i);
+        }
+        std::vector<size_t> part[2];
         auto finish = [&](int h) {
-            if (pn[h] == 0) return true;
-            if (cudaEventSynchronize(lg.ev[h]) != cudaSuccess) return false;
-            for (size_t i = pa[h]; i < pa[h] + pn[h]; ++i) lg.ist[i].store(2, std::memory_order_release);
-            pn[h] = 0;
-            return true;
+            if (part[h].empty()) return true;
+            const bool ok = cudaEventSynchronize(lg.ev[h]) == cudaSuccess;
+            for (size_t i : part[h]) lg.ist[i].store(ok ? 2 : 0, std::memory_order_release);
+            part[h].clear();
+            return ok;
         };
+        bool ok = true;
         int h = 0;
-        while (a < qn) {
-            const size_t n = std::min(qn - a, hb);
-            if (!finish(h)) return false;
+        for (size_t a = 0; a < todo.size() && ok; a += hb) {
+            const size_t n = std::min(todo.size() - a, hb);
+            if (!(ok = finish(h))) break;
             uint8_t* ring = lg.ring + (size_t) h * hb * stage_blob;
-            for (size_t i = 0; i < n; ++i) lg.ist[a + i].store(1);
-            auto copy = [&](int it) { lend_role(lg.q[a + (size_t) (it / 3)], ring + (size_t) (it / 3) * stage_blob, it % 3); };
+            for (size_t i = 0; i < n; ++i) lg.ist[todo[a + i]].store(1);
+            auto copy = [&](int it) {
+                lend_role(lg.q[todo[a + (size_t) (it / 3)]], ring + (size_t) (it / 3) * stage_blob, it % 3);
+            };
             if (lane) lane->parallel_for((int) n * 3, copy);
             else
                 for (int it = 0; it < (int) n * 3; ++it) copy(it);
-            for (size_t i = 0; i < n; ++i) {
-                const LendItem& q = lg.q[a + i];
-                if (cudaMemcpyAsync(gp.arena + lg.off(q.r), ring + i * stage_blob, L[(size_t) q.il].blob,
-                                    cudaMemcpyHostToDevice, lg.cs) != cudaSuccess)
-                    return false;
+            for (size_t i = 0; i < n && ok; ++i) {
+                const LendItem& q = lg.q[todo[a + i]];
+                ok = !lend_fault(false) && cudaMemcpyAsync(gp.arena + lg.off(q.r), ring + i * stage_blob,
+                                                           L[(size_t) q.il].blob, cudaMemcpyHostToDevice,
+                                                           lg.cs) == cudaSuccess;
             }
-            if (cudaEventRecord(lg.ev[h], lg.cs) != cudaSuccess) return false;
-            pa[h] = a;
-            pn[h] = n;
-            a += n;
+            ok = ok && cudaEventRecord(lg.ev[h], lg.cs) == cudaSuccess;
+            part[h].assign(todo.begin() + (std::ptrdiff_t) a, todo.begin() + (std::ptrdiff_t) (a + n));
+            if (!ok) {   // (this half's items queued again, its copies waited for: the ring is free after)
+                (void) cudaStreamSynchronize(lg.cs);
+                for (size_t i : part[h]) lg.ist[i].store(0);
+                part[h].clear();
+                break;
+            }
             h ^= 1;
         }
-        lg.grab.store(a);
-        return finish(h) && finish(h ^ 1);
+        ok = finish(h) && ok;
+        ok = finish(h ^ 1) && ok;
+        if (ok) lg.grab.store(qn);
+        return ok;
     }
     // the refill's new items (after the ones still queued): GPU gi's free records, the highest first, to the hottest
     // experts of its layers not in VRAM nor on their way (a layer's equal scores in turn with the other layers').
@@ -7899,7 +7947,7 @@ struct Model::Impl {
             const int s2 = lg.ist[qi].load();
             if (s2 == 3) continue;
             const LendItem& it = lg.q[qi];
-            if ((s2 == 0 || s2 == 2) && lg.off(it.r) >= need && lg.rec_st[(size_t) it.r] == 1) {
+            if (lg.off(it.r) >= need && lg.rec_st[(size_t) it.r] == 1) {   // (0 or 1 - a failed copy's: queued again)
                 (s2 == 2 ? done : todo).push_back(it);
                 continue;
             }
@@ -7991,8 +8039,8 @@ struct Model::Impl {
         }
         if (fill || !lend_async) {
             if (!lend_inline(gi)) {
-                err = std::string("HY4_LEND: the refill's copies: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+                lend_failed("a refill copy failed in line");
+                return true;
             }
             if (!lend_publish(gi, true, err)) return false;
         }
@@ -8024,6 +8072,7 @@ struct Model::Impl {
                 ok = lend_resume((int) gi, false, err);
             }
         }
+        lend_off_if_bad();
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
         return ok;
     }
@@ -8034,6 +8083,7 @@ struct Model::Impl {
         bool ok = true;
         for (size_t gi = 0; gi < LG.size() && ok; ++gi)
             if (LG[gi]) ok = lend_resume((int) gi, false, err);
+        lend_off_if_bad();
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
         return ok;
     }
@@ -8045,19 +8095,85 @@ struct Model::Impl {
     // Model::idle, between requests: every lending GPU's refill finished (the copiers' remaining items in line) and
     // published - the device's tables, then the slot maps - before HY4_HOT moves its experts; the copiers stay held
     // until lend_unpause, after HY4_HOT's moves (its copies go through h_stage too)
+    // (the copiers' failed items are copied here too; a copy that fails in line, or copiers that failed three requests
+    //  in a row, turn lending off - lend_off_if_bad)
     bool lend_idle(std::string& err) {
         if (!lend_on) return true;
         lend_pause();
-        for (size_t gi = 0; gi < LG.size(); ++gi) {
+        lend_fail_rounds = lend_fail.exchange(false) ? lend_fail_rounds + 1 : 0;   // (their items: in line below)
+        if (lend_fail_rounds >= 3) lend_failed("the copiers' refill copies failed three requests in a row");
+        for (size_t gi = 0; gi < LG.size() && lend_bad.empty(); ++gi) {
             if (!LG[gi] || LG[gi]->susp.load()) continue;   // (a picture's, a failed prompt's: the next forward's)
             if (!lend_inline((int) gi)) {
-                err = std::string("the refill's copies: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+                lend_failed("a refill copy failed in line");
+                break;
             }
             if (!lend_publish((int) gi, true, err)) return false;
         }
+        lend_off_if_bad();
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
         return true;
+    }
+    void lend_failed(const char* why) {
+        if (!lend_bad.empty()) return;
+        const cudaError_t ce = cudaGetLastError();
+        lend_bad = why;
+        if (ce != cudaSuccess) lend_bad += std::string(": ") + cudaGetErrorString(ce);
+        else if (std::getenv("MAYA_HY4_LEND_FAULT")) lend_bad += " (MAYA_HY4_LEND_FAULT)";
+    }
+    // a refill that cannot go on: lending off for the rest of the run, once - the copiers stopped, every lent expert
+    // out of the slot maps (the device's too), the records and the refill's items freed, each lending GPU back on the
+    // load's carve (Tc rows with the staging slots: its prompts as without HY4_LEND); one stderr line
+    void lend_off_if_bad() {
+        if (lend_bad.empty() || !lend_on) return;
+        if (lend_threads_on) {
+            {
+                std::lock_guard<std::mutex> lk(lend_mu);
+                lend_quit = true;
+                lend_hold.store(true);
+            }
+            lend_cv.notify_all();
+            for (auto& p : LG)
+                if (p)
+                    for (std::thread& t : p->th)
+                        if (t.joinable()) t.join();
+            lend_threads_on = false;
+        }
+        const size_t NE = (size_t) g.n_expert;
+        for (size_t gi = 0; gi < LG.size(); ++gi) {
+            if (!LG[gi]) continue;
+            LendGpu& lg = *LG[gi];
+            Gpu& gp = G[gi];
+            (void) cudaSetDevice(gp.dev);
+            (void) cudaDeviceSynchronize();
+            for (int il : lg.lay) {
+                Layer& l = L[(size_t) il];
+                for (size_t e = 0; e < NE; ++e)
+                    if (l.slot_of[e] >= l.n_res) l.slot_of[e] = -1;
+                std::fill(l.lend_e.begin(), l.lend_e.end(), -1);
+                std::fill(l.lend_h.begin(), l.lend_h.end(), 0ull);
+                l.n_lend = 0;
+                (void) cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * NE, cudaMemcpyHostToDevice);
+                (void) cudaMemcpy(l.lend_d, l.lend_h.data(), sizeof(unsigned long long) * l.lend_h.size(),
+                                  cudaMemcpyHostToDevice);
+            }
+            std::fill(lg.rec_st.begin(), lg.rec_st.end(), 0);
+            std::fill(lg.rec_il.begin(), lg.rec_il.end(), -1);
+            std::fill(lg.rec_k.begin(), lg.rec_k.end(), -1);
+            lg.q.clear();
+            lg.qn.store(0);
+            lg.grab.store(0);
+            lg.pub_lo = 0;
+            lg.susp = false;
+            lend_carve(gp, (size_t) Tc, true);
+            (void) cudaMemset(gp.arena, 0, gp.full_b);   // (no record's bytes left in the prompt's buffers)
+        }
+        std::fill(lend_busy.begin(), lend_busy.end(), 0);
+        lend_on = false;
+        (void) cudaGetLastError();
+        (void) cudaSetDevice(G[(size_t) head_gpu].dev);
+        std::fprintf(stderr, "maya-hy4: HY4_LEND: off for the rest of the run - %s; the lent experts are back on the "
+                     "CPU lane\n", lend_bad.c_str());
     }
     // the copiers stopped (the engine's end: before the streams, h_stage and HY4_PSTREAM's copies go), the streams
     // and events given back
