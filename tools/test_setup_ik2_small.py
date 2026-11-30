@@ -455,7 +455,9 @@ class Steps(unittest.TestCase):
         self.assertEqual(path.name, "maya-inkling-2-small.json")
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "32768", "--gpus", "2",
                                        "--draft", str(mtp), "--drafting", "auto"])
-        self.assertEqual(cfg["env"], {"IK2_KV": "fp8",                  # (FP8 cache + Small's own expert profile)
+        self.assertEqual(cfg["env"], {"IK2_KV": "fp8",                  # (FP8 cache + Small's own expert profile,
+                                      "IK2_SPLIT_TP": "auto",           #  TP where this PC measures it faster, the
+                                      "IK2_SPLIT_PIN": "0",             #  other GPUs' experts kept out of RAM)
                                       "IK2_WARM": str(maya.ROOT / "data" / "expert-profile-ik2small.bin")})
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual((cfg["model_name"], cfg["gpu"]), ("inkling-2-small", [0, 1]))

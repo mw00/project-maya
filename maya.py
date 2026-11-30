@@ -12163,6 +12163,12 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     # (its cache in FP8 - half the bytes, the faster one deep in a context; the user's own variables kept)
     env = dict(old.get("env") or {})
     env.setdefault("IK2_KV", IK2F.DEFAULT_KV)
+    # (two GPUs or more: the split tensor parallel where this PC measures it faster - the engine times both layouts
+    #  at its first start, IK2_SPLIT_TP=auto; the experts the other GPUs hold kept out of RAM, IK2_SPLIT_PIN=0 - the
+    #  RAM holds only the ones no GPU does; a value set by hand kept)
+    if ngpu >= 2:
+        env.setdefault("IK2_SPLIT_TP", "auto")
+        env.setdefault("IK2_SPLIT_PIN", "0")
     # (a card that does not hold every expert: the offload path's VRAM tier starts from Maya's profile of the
     #  experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin; where every expert fits, none)
     vram = float(pc["gpus"][0].get("vram_gb") or 0) if pc.get("gpus") else 0.0
