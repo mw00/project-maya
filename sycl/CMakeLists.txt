@@ -97,7 +97,8 @@ target_include_directories(maya_sycl_includes INTERFACE
   # whichever way it is reached (sycl/src/core/glm_tier_plan.hpp, taken by the twin and by a header under
   # sycl/include alike), and the original answers only where the tool left one as it was.
   ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/program
-  ${MAYA_ROOT}/src/core ${MAYA_ROOT}/src/prefill ${MAYA_ROOT}/src/program)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4
+  ${MAYA_ROOT}/src/core ${MAYA_ROOT}/src/prefill ${MAYA_ROOT}/src/program ${MAYA_ROOT}/src/ds4)
 
 # --- the source lists of the CUDA build, read from maya's own CMakeLists.txt ------------------------------------------------
 # A source added there is asked for by name here, and maya_sycl_resolve stops on one that has no twin yet.
@@ -199,9 +200,10 @@ maya_root_call(_maya_kernels_src "add_library(maya_kernels STATIC")
 maya_root_call(_maya_engine_src "add_library(maya_engine STATIC")
 maya_root_call(_maya_prefill_src "add_library(maya_prefill STATIC")
 maya_root_call(_maya_spec_src "add_library(maya_spec STATIC")
+maya_root_call(_maya_ds4_src "add_executable(maya-ds4 ")
 set(_units ${_maya_core_src} ${_maya_sycl_added_maya_core} ${_maya_kernels_src} ${_maya_sycl_added_maya_kernels}
            ${_maya_engine_src} ${_maya_sycl_added_maya_engine} ${_maya_prefill_src} ${_maya_sycl_added_maya_prefill}
-           ${_maya_spec_src} ${_maya_sycl_added_maya_spec} src/program/generate.cpp)
+           ${_maya_spec_src} ${_maya_sycl_added_maya_spec} ${_maya_ds4_src} src/program/generate.cpp)
 foreach(_e IN LISTS _parity)
   separate_arguments(_parts NATIVE_COMMAND "${_e}")
   list(POP_FRONT _parts _p)
@@ -213,6 +215,9 @@ list(APPEND _units src/kernels/ple_parity.cpp)
 # tests/glm_dsa/glm_dsa_tests.cmake: glmd_ref_parity and glmd_width_gpu_test).
 list(APPEND _units tests/glm_layer_graph_test.cu src/core/glm_model_test.cpp
                  tests/glm_dsa/glmd_ref_parity.cu tests/glm_dsa/glmd_width_gpu_test.cpp)
+# The DeepSeek engine's GPU test programs (the label sycl_ds4, below): three of maya's, on twins of their sources
+# (root CMakeLists.txt: ds4_gguf_test, ds4_route_count_test, ds4_multi_attn_test).
+list(APPEND _units tests/ds4_gguf_test.cu tests/ds4_route_count_test.cu tests/ds4_multi_attn_test.cu)
 list(REMOVE_DUPLICATES _units)
 list(SORT _units)
 list(LENGTH _units _n)
@@ -333,6 +338,35 @@ if(MAYA_SYCL_ENGINE)
   maya_sycl_resolve(_program src/program/generate.cpp)
   add_executable(maya ${_program})
   target_link_libraries(maya PRIVATE maya_sycl_engine maya_sycl_prefill maya_sycl_spec)
+
+  # --- maya-ds4: the DeepSeek engine, over the same libraries --------------------------------------------------
+  # The CUDA build's maya-ds4 (root CMakeLists.txt): thirteen sources, resolved like the engine's. The twelve beside
+  # its main() are a library of this project's own, so that the engine's tests below link the same objects instead of
+  # compiling them again, as maya's build does. The build id is maya's own step (cmake/build_id.cmake), run into this
+  # build's folder as maya runs it into its own.
+  maya_sycl_resolve(_ds4 ${_maya_ds4_src})
+  list(FILTER _ds4 EXCLUDE REGEX "ds4_main\\.cpp$")
+  add_library(maya_sycl_ds4 STATIC ${_ds4})
+  target_link_libraries(maya_sycl_ds4 PUBLIC maya_sycl_engine maya_sycl_prefill maya_sycl_spec)
+  set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
+  add_custom_target(maya_sycl_ds4_build_id
+    COMMAND ${CMAKE_COMMAND} -DSRC=${MAYA_ROOT}
+            -DOUT=${CMAKE_BINARY_DIR}/generated/maya_build_id.h -DID=${MAYA_BUILD_ID}
+            -P ${MAYA_ROOT}/cmake/build_id.cmake
+    BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/maya_build_id.h
+    VERBATIM)
+  add_dependencies(maya_sycl_ds4 maya_sycl_ds4_build_id)
+  target_include_directories(maya_sycl_ds4 PUBLIC ${CMAKE_BINARY_DIR}/generated ${MAYA_ROOT}/third_party/ggml)
+  maya_sycl_resolve(_ds4_main src/ds4/ds4_main.cpp)
+  add_executable(maya-ds4 ${_ds4_main})
+  target_link_libraries(maya-ds4 PRIVATE maya_sycl_ds4)
+  # DS4_LANE_PARITY's CPU rows are each float operation the one written, so no multiply-add is fused there (as in
+  # maya's build): on the twin or on maya's file, whichever of the two the resolve took.
+  foreach(_f IN LISTS _ds4)
+    if(_f MATCHES "ds4_lane_parity\\.cpp$")
+      set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+    endif()
+  endforeach()
 endif()
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
@@ -410,5 +444,27 @@ if(MAYA_SYCL_PARITY)
     target_link_libraries(glmd_width_gpu_test PRIVATE maya_sycl_engine)
     add_test(NAME glmd_width_gpu_test COMMAND glmd_width_gpu_test)
     set_tests_properties(glmd_width_gpu_test PROPERTIES LABELS sycl_glm TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    # --- the DeepSeek engine's GPU tests (the label sycl_ds4) ---------------------------------------------
+    # maya's own, on twins of their sources, as maya registers them (root CMakeLists.txt): ds4_gguf_test, which maya
+    # builds without a ctest of its own (its lanes are run by hand, docs/SETTINGS.md), ds4_route_count, and
+    # ds4_multi_attn_test, which maya builds by name. All three need a GPU and no model.
+    maya_sycl_resolve(_twin tests/ds4_gguf_test.dp.cpp)
+    add_executable(ds4_gguf_test ${_twin})
+    target_link_libraries(ds4_gguf_test PRIVATE maya_sycl_ds4)
+    add_test(NAME ds4_gguf_test COMMAND ds4_gguf_test)
+    set_tests_properties(ds4_gguf_test PROPERTIES LABELS sycl_ds4 TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    maya_sycl_resolve(_twin tests/ds4_route_count_test.dp.cpp)
+    add_executable(ds4_route_count_test ${_twin})
+    target_link_libraries(ds4_route_count_test PRIVATE maya_sycl_ds4)
+    add_test(NAME ds4_route_count COMMAND ds4_route_count_test)
+    set_tests_properties(ds4_route_count PROPERTIES LABELS sycl_ds4 TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+    maya_sycl_resolve(_twin tests/ds4_multi_attn_test.dp.cpp)
+    add_executable(ds4_multi_attn_test ${_twin})
+    target_link_libraries(ds4_multi_attn_test PRIVATE maya_sycl_ds4)
+    add_test(NAME ds4_multi_attn_test COMMAND ds4_multi_attn_test)
+    set_tests_properties(ds4_multi_attn_test PROPERTIES LABELS sycl_ds4 TIMEOUT 1500 SKIP_RETURN_CODE 77)
   endif()
 endif()
