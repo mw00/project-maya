@@ -167,14 +167,17 @@ void router(const float* logits, int T, int n_exp, const float* bias, int n_used
 /// (eptr, the GPU fetch's: each expert's blob wherever it lies - a VRAM slot, a staging slot, pinned RAM - 0 for none
 ///  of this GPU's; who [T][n_used], when given: 1 for an entry the CPU lane computes - left out, its weight zeroed -
 ///  so one expert may run here for one token and on the lane for another; slot is not read then)
+/// (lend, HY4_LEND's: the layer's lend table on the device - a slot s >= n1 (the layer's n_res) is a lent expert's,
+///  its blob at lend[s - n1] in the idle prompt arena (hy4_lend.hpp's slot_addr); null: every slot at base + s stride)
 void group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* base, size_t stride,
                    unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups, cudaStream_t s,
                    const int* slot = nullptr, float* w = nullptr, const unsigned long long* eptr = nullptr,
-                   const int* who = nullptr);
+                   const int* who = nullptr, const unsigned long long* lend = nullptr, int n1 = 0);
 /// ... a token's alone (ds4_iq's plan form): plan[j] = base + ids[j] * stride
 void plan_experts(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
                   cudaStream_t s, const int* slot = nullptr, float* w = nullptr,
-                  const unsigned long long* eptr = nullptr, const int* who = nullptr);
+                  const unsigned long long* eptr = nullptr, const int* who = nullptr,
+                  const unsigned long long* lend = nullptr, int n1 = 0);
 
 /// The GPU fetch (a token window's routed experts that VRAM does not hold, computed by this GPU from a copy of the
 /// layer's experts in pinned RAM): one layer's device state and a GPU's scratch for it
