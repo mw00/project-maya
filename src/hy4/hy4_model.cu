@@ -16,6 +16,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_lend.hpp"
 #include "hy4_tp.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
@@ -41,6 +42,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -335,6 +337,13 @@ struct Layer {
     int n_res = 0;               // (the plan) experts in VRAM; the others on the CPU lane
     std::vector<int> slot_of;    // each expert's slot (-1: the CPU lane's), and on the device
     int* slot_d = nullptr;
+    // (HY4_LEND: experts lent a record of the idle prompt arena between prompts - slot n_res + k is lend table entry k:
+    //  its blob's address in lend_h (the host's) and lend_d (the kernels', null: lending off), its expert lend_e[k]
+    //  (-1: free); n_expert - n_res entries)
+    unsigned long long* lend_d = nullptr;
+    std::vector<unsigned long long> lend_h;
+    std::vector<int> lend_e;
+    int n_lend = 0;
     CpuExperts cex;              // the CPU lane's view of the layer's experts (the file's tensors)
     // the GPU fetch (Impl::Fetch): its experts' blobs in pinned RAM as the layer's GPU addresses them, each VRAM slot's
     // expert, the experts' scores (and the start's slots and scores, put back after a trial)
@@ -424,6 +433,10 @@ struct Gpu {
     // picture is lent from its start: vis_encode)
     uint8_t* arena = nullptr;
     size_t arena_b = 0;
+    // (carve(): cT the rows the buffers are carved for now - Tc as loaded, W in HY4_LEND's decode carve; full_b the
+    //  load's carve's bytes; D_W the decode carve's (HY4_LEND); stage_b the staging slots' bytes where scratch()
+    //  carved them, 0: not in the arena)
+    size_t cT = 0, full_b = 0, D_W = 0, stage_b = 0;
     // a window's activations
     float *x = nullptr, *cur = nullptr, *post = nullptr, *xa = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr;
     float *qcat = nullptr, *kvr = nullptr, *o = nullptr, *ob = nullptr, *g = nullptr, *y = nullptr, *xf = nullptr;
@@ -1124,6 +1137,7 @@ struct Model::Impl {
     int* h_pos = nullptr;                // pinned [3][Tc]: pos, lo, nk
 
     ~Impl() {
+        lend_stop();   // (HY4_LEND: its copiers, before the streams, h_stage and HY4_PSTREAM's copies go)
         if (ps.on) {
             const char* v = std::getenv("HY4_PSTREAM_VERIFY");
             if (v && std::atoi(v) != 0) ps_verify();
@@ -3833,19 +3847,75 @@ struct Model::Impl {
         return flush();
     }
 
+    // scratch()'s buffers carved for windows of up to T rows from the arena's start, in the order they always were:
+    // assign false - the bytes alone; true - gp's pointers set.  T = Tc with the staging slots is the load's carve (the
+    // same buffers at the same addresses as before); HY4_LEND carves fewer rows (the decode carve: W rows, no staging
+    // slots).  The positions (pos / lo / nk) keep Tc rows a part in every carve, so every Tc-strided upload of h_pos fits
+    size_t carve(Gpu& gp, size_t T, size_t stage_b, bool assign) {
+        const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc, H = (size_t) gp.sH, maxk = (size_t) g.ix_top_k + g.ix_kpool;
+        const size_t lat = (size_t) g.n_lat, ff = (size_t) (gp.sFF ? gp.sFF : g.n_ff), ffe = (size_t) g.n_ff_exp,
+                     Tp = (size_t) Tc;
+        const size_t egc = (size_t) std::max(1, pk.eg.cols()) * std::max(1, pk.eg.head_dim);
+        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
+        const size_t npool = (size_t) (o.max_ctx / g.ix_kpool + 1);
+        const size_t att = dense_att_values(kSub, H, (size_t) g.n_swa, (size_t) dense_max);
+        // (the attention's, the Engram's and the lead layer's dense FFN's rows: ta() in the load's carve)
+        const size_t A = attn_sub > 0 && (size_t) attn_sub < T ? (size_t) attn_sub : T;
+        // every buffer a whole number of 256 bytes, as cudaMalloc gave them one by one
+        size_t at = 0;
+        auto take = [&](auto*& p, size_t n) {
+            const size_t b = (std::max<size_t>(n * sizeof(*p), 256) + 255) & ~(size_t) 255;
+            if (assign) p = (std::remove_reference_t<decltype(p)>) (void*) (gp.arena + at);
+            at += b;
+            return true;
+        };
+        (void) (take(gp.x, T * hc * E) && take(gp.cur, T * E) && take(gp.post, T * hc) &&
+               take(gp.xa, A * E) && take(gp.qa, A * g.q_lora) && take(gp.qr, A * g.q_lora) &&
+               take(gp.q, A * H * g.k_mla) && take(gp.qcat, A * H * g.kv_row()) &&
+               take(gp.kvr, A * g.kv_row()) && take(gp.o, A * H * g.kv_lora) &&
+               take(gp.ob, A * H * g.v_mla) && take(gp.g, A * H * g.v_mla) &&
+               take(gp.y, T * E) && take(gp.xf, T * E) && take(gp.gu, std::max(A * ff, T * ffe) * 2) &&
+               take(gp.hd, std::max(A * ff, T * ffe)) && take(gp.rl, T * g.n_expert) && take(gp.rw, T * 16) &&
+               take(gp.ids, T * 16) && take(gp.lat, T * lat) && take(gp.latout, T * (lat + (gp.sFF ? E : 0))) &&
+               take(gp.xq, W * qk) && take(gp.xd, W * qk / 32) &&
+               take(gp.xq4, W * E) && take(gp.xd4, W * E / 32) &&
+               take(gp.x2q, 2 * W * lat) && take(gp.x2d, 2 * W * lat / 32) &&
+               take(gp.eh, 16 * W * ffe) && take(gp.ehq, 16 * W * ffe) &&
+               take(gp.ehd, 16 * W * ffe / 32) && take(gp.part, 16 * W * lat) &&
+               take(gp.grp_ptr, 16 * W + 1) && take(gp.plan, 16) &&
+               take(gp.grp_start, 16 * W + 2) && take(gp.grp_ent, 16 * W) &&
+               take(gp.n_groups, 1) &&
+               take(gp.ws, k::attn_ws_floats(kSub, (int) H, g.kv_lora, (int) maxk)) &&
+               take(gp.pos, 3 * Tp) && take(gp.keys, A * maxk) && take(gp.knk, A) &&
+               take(gp.iq, A * g.ix_heads * g.ix_dim) && take(gp.ik, A * g.ix_dim) &&
+               take(gp.ivt, A * 2 * g.ix_dim) && take(gp.wt, A * g.ix_heads) &&
+               take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, A * egc) &&
+               take(gp.eg_valid, A) && take(gp.eg_r, A * egc) &&
+               (eg_scale == nullptr || take(gp.eg_sc, A * (size_t) std::max(1, pk.eg.cols()))) &&
+               take(gp.eg_kvo, A * (hc + 1) * E) && take(gp.hcur, T * E) &&
+               take(gp.xh16, std::max(A * qk, T * std::max({E, lat, ffe}))) && take(gp.wband, kBand) &&
+               take(gp.sh16, 16 * T * ffe) && (A >= T || take(gp.wcache, kWCache)) &&
+               take(gp.sy, 16 * T * lat) && take(gp.cpo, T * lat) && take(gp.bounds, 1025) && take(gp.stok, 16 * T) &&
+               take(gp.srow, 16 * T) && take(gp.sS, att) && take(gp.sP, att) &&
+               take(gp.dmask, (size_t) kSub * dense_max) &&
+               take(gp.kbuf, deq_rows() * g.kv_row()) &&
+               (!lat16_on || take(gp.lat16, T * lat)) &&
+               (stage_b == 0 || take(gp.stage, stage_b)));
+        if (assign) {
+            gp.sS_n = att;
+            gp.lo = gp.pos + Tp;
+            gp.nk = gp.pos + 2 * Tp;
+            gp.cT = T;
+            if (A >= T) gp.wcache = nullptr;   // (none in this carve: no sub-chunk reads it)
+        }
+        return at;
+    }
     // (only_bytes: nothing allocated - what the buffers come to for this GPU's sH / sFF.  stage_b: the GPU's staging
     //  slots for a prompt's streamed experts, at the allocation's end - a pass's copy, idle between prompts as the rest)
     bool scratch(Gpu& gp, std::string& err, size_t* only_bytes = nullptr, size_t stage_b = 0) {
         VPart vpart(kVPrompt);
         if (!only_bytes) CK(cudaSetDevice(gp.dev));
-        const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc, H = (size_t) gp.sH, maxk = (size_t) g.ix_top_k + g.ix_kpool;
-        const size_t lat = (size_t) g.n_lat, ff = (size_t) (gp.sFF ? gp.sFF : g.n_ff), ffe = (size_t) g.n_ff_exp,
-                     T = (size_t) Tc;
-        const size_t egc = (size_t) std::max(1, pk.eg.cols()) * std::max(1, pk.eg.head_dim);
-        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
-        const size_t npool = (size_t) (o.max_ctx / g.ix_kpool + 1);
-        const size_t att = dense_att_values(kSub, H, (size_t) g.n_swa, (size_t) dense_max);
-        const size_t A = (size_t) ta();   // (the attention's, the Engram's and the lead layer's dense FFN's rows)
+        const size_t maxk = (size_t) g.ix_top_k + g.ix_kpool;
         if (!only_bytes && (cublasCreate(&gp.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(gp.blas, gp.s) != CUBLAS_STATUS_SUCCESS)) {
             err = "GPU " + std::to_string(gp.dev) + ": cuBLAS did not start";
             return false;
@@ -3869,53 +3939,11 @@ struct Model::Impl {
             gp.pf_sink = (unsigned*) sink;
         }
         gp.wband_n = kBand;
-        // every buffer a whole number of 256 bytes, as cudaMalloc gave them one by one: pass 0 sums them, pass 1 carves
-        // the one allocation in the same order
-        size_t at = 0;
-        bool carve = false;
-        auto take = [&](auto*& p, size_t n) {
-            const size_t b = (std::max<size_t>(n * sizeof(*p), 256) + 255) & ~(size_t) 255;
-            if (carve) p = (std::remove_reference_t<decltype(p)>) (void*) (gp.arena + at);
-            at += b;
-            return true;
-        };
-        auto all = [&]() {
-            return take(gp.x, T * hc * E) && take(gp.cur, T * E) && take(gp.post, T * hc) &&
-               take(gp.xa, A * E) && take(gp.qa, A * g.q_lora) && take(gp.qr, A * g.q_lora) &&
-               take(gp.q, A * H * g.k_mla) && take(gp.qcat, A * H * g.kv_row()) &&
-               take(gp.kvr, A * g.kv_row()) && take(gp.o, A * H * g.kv_lora) &&
-               take(gp.ob, A * H * g.v_mla) && take(gp.g, A * H * g.v_mla) &&
-               take(gp.y, T * E) && take(gp.xf, T * E) && take(gp.gu, std::max(A * ff, T * ffe) * 2) &&
-               take(gp.hd, std::max(A * ff, T * ffe)) && take(gp.rl, T * g.n_expert) && take(gp.rw, T * 16) &&
-               take(gp.ids, T * 16) && take(gp.lat, T * lat) && take(gp.latout, T * (lat + (gp.sFF ? E : 0))) &&
-               take(gp.xq, W * qk) && take(gp.xd, W * qk / 32) &&
-               take(gp.xq4, W * E) && take(gp.xd4, W * E / 32) &&
-               take(gp.x2q, 2 * W * lat) && take(gp.x2d, 2 * W * lat / 32) &&
-               take(gp.eh, 16 * W * ffe) && take(gp.ehq, 16 * W * ffe) &&
-               take(gp.ehd, 16 * W * ffe / 32) && take(gp.part, 16 * W * lat) &&
-               take(gp.grp_ptr, 16 * W + 1) && take(gp.plan, 16) &&
-               take(gp.grp_start, 16 * W + 2) && take(gp.grp_ent, 16 * W) &&
-               take(gp.n_groups, 1) &&
-               take(gp.ws, k::attn_ws_floats(kSub, (int) H, g.kv_lora, (int) maxk)) &&
-               take(gp.pos, 3 * T) && take(gp.keys, A * maxk) && take(gp.knk, A) &&
-               take(gp.iq, A * g.ix_heads * g.ix_dim) && take(gp.ik, A * g.ix_dim) &&
-               take(gp.ivt, A * 2 * g.ix_dim) && take(gp.wt, A * g.ix_heads) &&
-               take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, A * egc) &&
-               take(gp.eg_valid, A) && take(gp.eg_r, A * egc) &&
-               (eg_scale == nullptr || take(gp.eg_sc, A * (size_t) std::max(1, pk.eg.cols()))) &&
-               take(gp.eg_kvo, A * (hc + 1) * E) && take(gp.hcur, T * E) &&
-               take(gp.xh16, std::max(A * qk, T * std::max({E, lat, ffe}))) && take(gp.wband, kBand) &&
-               take(gp.sh16, 16 * T * ffe) && (A >= T || take(gp.wcache, kWCache)) &&
-               take(gp.sy, 16 * T * lat) && take(gp.cpo, T * lat) && take(gp.bounds, 1025) && take(gp.stok, 16 * T) &&
-               take(gp.srow, 16 * T) && take(gp.sS, att) && take(gp.sP, att) &&
-               take(gp.dmask, (size_t) kSub * dense_max) &&
-               take(gp.kbuf, deq_rows() * g.kv_row()) &&
-               (!lat16_on || take(gp.lat16, T * lat)) &&
-               (stage_b == 0 || take(gp.stage, stage_b));
-        };
+        // every buffer a whole number of 256 bytes, as cudaMalloc gave them one by one: the first carve sums them, the
+        // second carves the one allocation in the same order
         // (the head GPU's: what its buffers lack of the largest picture's room - the plan's vis_keep - at their end)
         const size_t pad_b = !only_bytes && vis_lend_on && !G.empty() && &gp == &G[(size_t) head_gpu] ? (size_t) vis_keep : 0;
-        all();
+        const size_t at = carve(gp, (size_t) Tc, stage_b, false);
         if (only_bytes) {
             *only_bytes = at;
             return true;
@@ -3923,12 +3951,9 @@ struct Model::Impl {
         if (!gp.alloc(gp.arena, at + pad_b, err)) return false;
         gp.arena_b = at + pad_b;
         k::hc_reserve(Tc);   // (the hyper-connections' buffers for a chunk's rows: never grown inside a forward)
-        at = 0;
-        carve = true;
-        all();
-        gp.sS_n = att;
-        gp.lo = gp.pos + T;
-        gp.nk = gp.pos + 2 * T;
+        carve(gp, (size_t) Tc, stage_b, true);
+        gp.full_b = at;
+        gp.stage_b = stage_b;
         // (KV streaming: the picked rows' buffer, its starts and the union's slot table - their own allocations, out
         //  of the arena a picture borrows: the starts and the slot table (all -1) must outlive a picture)
         if (kv_res() > 0 && !(gp.alloc(gp.kpick, (size_t) kSub * maxk * kv_rb() / 2, err) &&
@@ -3960,6 +3985,13 @@ struct Model::Impl {
             CK(cudaStreamSynchronize(hg.s));
             room = hg.arena;
             cap = hg.arena_b;
+            // (HY4_LEND: the experts lent the arena out of the maps first, the records below the picture's room freed -
+            //  the tower gets that room alone; the GPU stays suspended until the next forward takes the carve it needs)
+            if (lend_gpu(head_gpu)) {
+                cap = vis->room_of(width, height);
+                if (!lend_picture(cap, err)) return false;
+                CK(cudaSetDevice(hg.dev));
+            }
         }
         const bool ok = vis->encode(rgb, width, height, rows, err, room, cap);
         if (vis->last_lent()) {
@@ -5758,8 +5790,10 @@ struct Model::Impl {
         a.td = l.td;
         a.act = iq::kActSwiglu;
         int groups, ne_max;
+        // (HY4_LEND: the layer's own map's slots past n_res are lent experts, their blobs where its lend table says)
+        const unsigned long long* lend = slot != nullptr && slot == l.slot_d ? l.lend_d : nullptr;
         if (T == 1) {
-            k::plan_experts(gp.ids, nu, l.experts, l.blob, gp.plan, s, slot, gp.rw, eptr, who);
+            k::plan_experts(gp.ids, nu, l.experts, l.blob, gp.plan, s, slot, gp.rw, eptr, who, lend, l.n_res);
             a.plan_ptr = gp.plan;
             a.xq = lat_made ? gp.x2q : gp.xq;
             a.xd = lat_made ? gp.x2d : gp.xd;
@@ -5770,7 +5804,7 @@ struct Model::Impl {
             } else if (f8) k::q8_rows_dup(gp.lat, lat, T, lat, gp.x2q, gp.x2d, s);   // (q8_rows and the copy: one launch)
             else k::dup_rows_q8(gp.xq, gp.xd, T, lat, gp.x2q, gp.x2d, s);
             k::group_experts(gp.ids, T, nu, g.n_expert, l.experts, l.blob, gp.grp_ptr, gp.grp_start, gp.grp_ent,
-                             gp.n_groups, s, slot, gp.rw, eptr, who);
+                             gp.n_groups, s, slot, gp.rw, eptr, who, lend, l.n_res);
             a.grp_ptr = gp.grp_ptr;
             a.grp_start = gp.grp_start;
             a.grp_ent = gp.grp_ent;
@@ -6522,7 +6556,7 @@ struct Model::Impl {
                 const size_t e = (size_t) l.ps_ex[(size_t) q];
                 const uint8_t* b = l.ps_mem + (size_t) q * l.blob;
                 ++n;
-                if (l.slot_of[e] >= 0 || l.ps_of[e] != q || std::memcmp(b + l.tr[0], cx.gate + e * gs, cx.g_stride) != 0 ||
+                if ((l.slot_of[e] >= 0 && l.slot_of[e] < l.n_res) || l.ps_of[e] != q || std::memcmp(b + l.tr[0], cx.gate + e * gs, cx.g_stride) != 0 ||
                     std::memcmp(b + l.tr[1], cx.up + e * gs, cx.g_stride) != 0 || std::memcmp(b + l.tr[2], cx.down + e * ds, cx.d_stride) != 0)
                     ++bad;
             }
@@ -7273,7 +7307,13 @@ struct Model::Impl {
             if (tp > 1) continue;   // (tensor parallel: an expert's GPU is the load's - the scores place the next start)
             res.clear();
             cpu.clear();
-            for (int e = 0; e < g.n_expert; ++e) (l.slot_of[(size_t) e] >= 0 ? res : cpu).push_back(e);
+            // (HY4_LEND: a lent expert - slot n_res + k - counts as one in VRAM, and one on its way into a record as
+            //  one there: neither leaves nor takes a slot of the layer's own)
+            for (int e = 0; e < g.n_expert; ++e) {
+                const int sl = l.slot_of[(size_t) e];
+                if (sl >= 0 && sl < l.n_res) res.push_back(e);
+                else if (sl < 0 && !lend_busy_e(l.il, e)) cpu.push_back(e);
+            }
             std::stable_sort(res.begin(), res.end(), [&](int a, int b) { return sc[a] < sc[b]; });
             std::stable_sort(cpu.begin(), cpu.end(), [&](int a, int b) { return sc[a] > sc[b]; });
             for (size_t i = 0; i < res.size() && i < cpu.size(); ++i) {
@@ -7384,10 +7424,685 @@ struct Model::Impl {
         }
         return true;
     }
+    // ------------------------------------------------------------ HY4_LEND: the idle prompt arena lent to experts
+    // Between prompts a GPU's prompt arena (scratch()'s one allocation) is idle but for the token window's few buffers.
+    // With HY4_LEND=1 those are carved packed at the arena's start (the decode carve, D_W bytes: carve() for W rows,
+    // no staging slots) and the rest holds more of the GPU's layers' routed experts, a blob a record - record r at
+    // top - (r + 1) rec_b (hy4_lend.hpp), the hottest at the highest addresses.  A lent expert takes slot n_res + k of
+    // its layer (k: its entry in the layer's lend table), so the token path's kernels (group_experts / plan_experts,
+    // through the table), the CPU lane and HY4_HOT see it as one in VRAM.  A forward of more than W tokens
+    // (lend_enter) first takes EVERY lent expert out of the slot maps - no slot >= n_res may reach moe_sort
+    // (experts_sets checks) - frees the records below the prompt carve's end (a short prompt: the coldest few), zeroes
+    // that room and carves the prompt's buffers there; a prompt of up to HY4_LEND_NOSTAGE rows (512) is carved without
+    // the staging slots - its experts not in VRAM on the CPU lane - unless HY4_PSTREAM streams it (lend_carve_stage).
+    // After it (lend_leave): the decode carve again, the kept records back in the maps, the free ones planned for the
+    // refill - the hottest experts not in VRAM (HY4_HOT's scores, else the profile's counts) - copied from the model's
+    // file through pinned blobs (shares of h_stage, idle between prompts) on a copy stream of lending's own:
+    // HY4_LEND_ASYNC=0 in line, before the forward returns; else HY4_LEND_THREADS copiers a GPU (2) beside the
+    // decode.  Their records join the maps between requests only (lend_idle, from Model::idle - where HY4_HOT moves
+    // its experts, just before it, the copiers held while it does): the rest of the refill finished in line there and
+    // every record published - the device's lend table, then its slot map - so an answer runs on one placement and
+    // the same requests give the same tokens.  Unset or 0: nothing made (no thread, stream, event or line).
+    struct LendItem {
+        int r = -1, il = -1, e = -1;   // (record r: layer il's expert e)
+    };
+    struct LendGpu {
+        std::atomic<bool> susp{false};            // (the lent experts out of the maps: a prompt's, or a picture's)
+        size_t rec_b = 0, top = 0;                // (a record's bytes; the lent room's end, an offset in the arena)
+        int n_rec = 0;
+        std::vector<int> rec_il, rec_k, rec_st;   // (record r's layer and table entry; 0 free, 1 filling, 2 lent)
+        std::vector<int> lay;                     // (the GPU's lending layers)
+        // the refill's items (each its own record), the hottest first; item i's state ist[i]: 0 queued, 1 taken by a
+        // copier, 2 copied, 3 published or dropped.  q and qn changed only while the copiers are held (lend_pause)
+        std::vector<LendItem> q;
+        std::unique_ptr<std::atomic<uint8_t>[]> ist;
+        std::atomic<size_t> grab{0}, qn{0};       // (the next item a copier takes; the items queued)
+        size_t pub_lo = 0;                        // (the items below it all published or dropped)
+        uint8_t* ring = nullptr;                  // (pinned: R blobs of h_stage - the in-line fill's two halves, or two
+        int R = 0;                                //  a copier)
+        cudaEvent_t ev[2] = {nullptr, nullptr};   // (the in-line fill's halves)
+        std::vector<cudaEvent_t> tev;             // (copier t's two blobs' events: 2 t, 2 t + 1)
+        std::vector<std::thread> th;
+        cudaStream_t cs = nullptr;                // (the refill's copies)
+        double t0 = 0;
+        bool reported = true;
+        size_t off(int r) const { return lend_rec_off(top, rec_b, r); }
+    };
+    std::vector<std::unique_ptr<LendGpu>> LG;   // (a GPU's: null where it lends nothing)
+    bool lend_on = false, lend_async = true, lend_log = false;
+    int lend_threads = 2, lend_nostage = 512;
+    std::vector<uint8_t> lend_busy;             // [n_layer][n_expert]: on its way into a record
+    std::mutex lend_mu;
+    std::condition_variable lend_cv;
+    bool lend_quit = false;
+    int lend_active = 0;                        // (copiers at work: lend_pause waits for none)
+    std::atomic<bool> lend_hold{false}, lend_fail{false};
+    bool lend_threads_on = false;
+    bool lend_gpu(int gi) const { return lend_on && gi >= 0 && (size_t) gi < LG.size() && LG[(size_t) gi] != nullptr; }
+    bool lend_busy_e(int il, int e) const {
+        return !lend_busy.empty() && lend_busy[(size_t) il * (size_t) g.n_expert + (size_t) e] != 0;
+    }
+    // a layer that may lend: a trunk MoE layer of the layer split whose GPU holds some of its routed experts
+    bool lend_layer(const Layer& l) const {
+        return !l.dense && !l.mtp && !l.ext && l.tpm < 0 && l.il >= 0 && l.il < g.n_layer && l.partial() &&
+               l.experts != nullptr && l.slot_d != nullptr;
+    }
+    // the carve a lending GPU's buffers take: T rows, with the staging slots or without (null where scratch() carved
+    // them - the decode carve, and a short prompt's: ffn_core streams nothing then).  HY4_PSTREAM's two buffers are
+    // the staging slots: where this carve put them (null without them - lend_carve_stage keeps them for its chunks)
+    void lend_carve(Gpu& gp, size_t T, bool stage) {
+        carve(gp, T, stage ? gp.stage_b : 0, true);
+        if (!stage && gp.stage_b) gp.stage = nullptr;
+        if (ps.on && gp.stage_b && &gp == &G[0]) {
+            ps.buf[0] = gp.stage;
+            ps.buf[1] = gp.stage ? gp.stage + (size_t) kStage * stage_blob : nullptr;
+        }
+    }
+    // expert q's role (0 gate, 1 up, 2 down) from the model's file (or HY4_PSTREAM's pinned copy) into its blob b, the
+    // gap after it zeroed
+    void lend_role(const LendItem& q, uint8_t* b, int role) const {
+        const Layer& l = L[(size_t) q.il];
+        const CpuExperts& cx = l.cex;
+        const size_t len = role == 2 ? cx.d_stride : cx.g_stride;
+        const uint8_t* src = role == 0 ? cx.G((size_t) q.e) : role == 1 ? cx.U((size_t) q.e) : cx.D((size_t) q.e);
+        std::memcpy(b + l.tr[role], src, len);
+        const size_t end = l.tr[role] + len, lim = role == 2 ? l.blob : l.tr[role + 1];
+        if (end < lim) std::memset(b + end, 0, lim - end);
+    }
+    // after the load's warm-up: whether this start lends (the INFO line's reason where not), the lending GPUs, their
+    // tables, copy streams and blobs, the first fill (in line) - then the copiers
+    bool lend_init(std::string& err) {
+        auto env_i = [](const char* n, int d) {
+            const char* v = std::getenv(n);
+            return v && *v ? std::atoi(v) : d;
+        };
+        LendGate gt;
+        gt.asked = env_i("HY4_LEND", 0) != 0;
+        if (!gt.asked) return true;   // (unset or 0: nothing made, no line)
+        gt.mtp = M.mtp;
+        gt.lend_mtp = env_i("HY4_LEND_MTP", 0) != 0;
+        gt.dfly = df.on;
+        gt.tp = tp;
+        gt.gpu_fetch = fx.mode != 0 || fetch_pending();
+        gt.kv_grow = grow_wanted() || grow_any();
+        gt.chunk = Tc;
+        gt.window = W;
+        bool outside = false;
+        for (const Layer& l : L) outside = outside || lend_layer(l);
+        gt.experts_outside = outside && lane != nullptr && sh[0].h_stage != nullptr && stage_blob > 0;
+        if (const char* why = lend_off_reason(gt)) {
+            info.push_back(std::string("INFO lend: off (") + why + ")");
+            return true;
+        }
+        lend_log = env_i("HY4_LEND_LOG", 0) != 0;
+        lend_async = env_i("HY4_LEND_ASYNC", 1) != 0;
+        lend_threads = std::max(1, env_i("HY4_LEND_THREADS", 2));
+        lend_nostage = std::max(0, env_i("HY4_LEND_NOSTAGE", 512));
+        const size_t NE = (size_t) g.n_expert;
+        LG.clear();
+        LG.resize(G.size());
+        std::vector<int> gis;
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            Gpu& gp = G[gi];
+            if (!gp.arena || gp.full_b == 0 || gp.cT != (size_t) Tc) continue;
+            auto lg = std::make_unique<LendGpu>();
+            size_t blob = 0;
+            for (const Layer& l : L)
+                if (l.gpu == (int) gi && lend_layer(l)) {
+                    lg->lay.push_back(l.il);
+                    blob = std::max(blob, l.blob);
+                }
+            if (lg->lay.empty() || blob == 0 || blob > stage_blob) continue;
+            gp.D_W = carve(gp, (size_t) W, 0, false);
+            lg->rec_b = (blob + 255) & ~(size_t) 255;
+            lg->top = gp.arena_b & ~(size_t) 255;
+            lg->n_rec = lend_n_records(gp.D_W, lg->top, lg->rec_b);
+            if (lg->n_rec <= 0) continue;
+            lg->rec_il.assign((size_t) lg->n_rec, -1);
+            lg->rec_k.assign((size_t) lg->n_rec, -1);
+            lg->rec_st.assign((size_t) lg->n_rec, 0);
+            lg->ist.reset(new std::atomic<uint8_t>[(size_t) lg->n_rec]);
+            for (int i = 0; i < lg->n_rec; ++i) lg->ist[(size_t) i].store(3);
+            LG[gi] = std::move(lg);
+            gis.push_back((int) gi);
+        }
+        if (gis.empty()) {
+            LG.clear();
+            info.push_back("INFO lend: off (no GPU with CPU-lane layers has room past its decode carve)");
+            return true;
+        }
+        lend_busy.assign((size_t) g.n_layer * NE, 0);
+        // (the pinned blobs: h_stage's shared out, an even number a GPU, 64 at most - no pinned memory of their own;
+        //  h_stage is a prompt's bounce, and HY4_HOT's at Model::idle - the copiers are held for both)
+        const int per = std::max(2, std::min(64, kStage / (int) gis.size()) & ~1);
+        lend_threads = std::min(lend_threads, per / 2);
+        for (size_t j = 0; j < gis.size(); ++j) {
+            const int gi = gis[j];
+            Gpu& gp = G[(size_t) gi];
+            LendGpu& lg = *LG[(size_t) gi];
+            CK(cudaSetDevice(gp.dev));
+            lg.ring = sh[0].h_stage + j * (size_t) per * stage_blob;
+            lg.R = per;
+            for (int h = 0; h < 2; ++h)
+                CK(cudaEventCreateWithFlags(&lg.ev[h], cudaEventDisableTiming | cudaEventBlockingSync));
+            if (lend_async) {
+                lg.tev.assign((size_t) 2 * lend_threads, nullptr);
+                for (cudaEvent_t& e : lg.tev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync));
+            }
+            CK(cudaStreamCreateWithFlags(&lg.cs, cudaStreamNonBlocking));
+            VPart vpart(kVPrompt);
+            for (int il : lg.lay) {
+                Layer& l = L[(size_t) il];
+                const size_t cap = NE - (size_t) l.n_res;
+                if (!gp.alloc(l.lend_d, cap, err)) return false;
+                l.lend_h.assign(cap, 0ull);
+                l.lend_e.assign(cap, -1);
+                l.n_lend = 0;
+                CK(cudaMemcpy(l.lend_d, l.lend_h.data(), sizeof(unsigned long long) * cap, cudaMemcpyHostToDevice));
+            }
+        }
+        lend_on = true;
+        if (M.mtp)
+            info.push_back("INFO lend: beside the MTP block (HY4_LEND_MTP=1): its passes in chunks of the head GPU's "
+                           "carve (W rows between prompts)");
+        // the first fill: each GPU from the load's carve to the decode one (as after a prompt that freed every record)
+        for (int gi : gis) {
+            const double t0 = now_s();
+            LG[(size_t) gi]->susp = true;
+            if (!lend_resume(gi, true, err)) return false;
+            const LendGpu& lg = *LG[(size_t) gi];
+            const Gpu& gp = G[(size_t) gi];
+            int n = 0;
+            for (int s2 : lg.rec_st) n += s2 == 2;
+            char buf[300];
+            std::snprintf(buf, sizeof buf, "INFO lend: CUDA%d lends %.2f GB (%d experts)", gp.dev,
+                          (double) n * (double) lg.rec_b / 1e9, n);
+            info.push_back(buf);
+            if (lend_log) {
+                std::snprintf(buf, sizeof buf, "INFO lend: CUDA%d: decode carve %.0f MB of the %.0f MB arena (prompt "
+                              "carve %.0f MB), %d records of %.2f MB, filled in %.2f s; refill %s", gp.dev,
+                              (double) gp.D_W / 1048576.0, (double) gp.arena_b / 1048576.0,
+                              (double) gp.full_b / 1048576.0, lg.n_rec, (double) lg.rec_b / 1048576.0, now_s() - t0,
+                              lend_async ? "by copier threads (HY4_LEND_ASYNC)" : "in line");
+                info.push_back(buf);
+            }
+        }
+        if (lend_log) {
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "INFO lend: %d copier threads a GPU, prompts up to %d rows carved without "
+                          "the staging slots", lend_async ? lend_threads : 0, lend_nostage);
+            info.push_back(buf);
+        }
+        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        if (lend_async) {
+            lend_threads_on = true;
+            for (int gi : gis)
+                for (int t = 0; t < lend_threads; ++t) LG[(size_t) gi]->th.emplace_back([this, gi, t] { lend_worker(gi, t); });
+        }
+        return true;
+    }
+    // ... the copiers held (each finishes the item it has, waits for its copies and stops) / let go
+    void lend_pause() {
+        if (!lend_threads_on) return;
+        std::unique_lock<std::mutex> lk(lend_mu);
+        lend_hold.store(true);
+        lend_cv.notify_all();
+        lend_cv.wait(lk, [&] { return lend_active == 0; });
+    }
+    void lend_unpause() {
+        if (!lend_threads_on) return;
+        {
+            std::lock_guard<std::mutex> lk(lend_mu);
+            lend_hold.store(false);
+        }
+        lend_cv.notify_all();
+    }
+    struct LendHold {   // (the copiers held for a scope)
+        Impl& I;
+        explicit LendHold(Impl& i) : I(i) { I.lend_pause(); }
+        ~LendHold() { I.lend_unpause(); }
+        LendHold(const LendHold&) = delete;
+        LendHold& operator=(const LendHold&) = delete;
+    };
+    // the next queued item of GPU gi's refill for a copier (SIZE_MAX: none)
+    static size_t lend_take(LendGpu& lg) {
+        size_t i = lg.grab.load();
+        do {
+            if (i >= lg.qn.load()) return SIZE_MAX;
+        } while (!lg.grab.compare_exchange_weak(i, i + 1));
+        return i;
+    }
+    // copier t of GPU gi: takes the next queued item, its blob from the file into one of its two pinned blobs (the
+    // other's copy to the GPU in flight meanwhile), its copy to the record on the copy stream; an item counts as copied
+    // when its copy's event is passed.  Between items: held (lend_pause) - its copies waited for, then asleep
+    void lend_worker(int gi, int t) {
+        LendGpu& lg = *LG[(size_t) gi];
+        Gpu& gp = G[(size_t) gi];
+        (void) cudaSetDevice(gp.dev);
+        uint8_t* blob[2] = {lg.ring + (size_t) (2 * t) * stage_blob, lg.ring + (size_t) (2 * t + 1) * stage_blob};
+        cudaEvent_t ev[2] = {lg.tev[(size_t) (2 * t)], lg.tev[(size_t) (2 * t + 1)]};
+        size_t pend[2] = {SIZE_MAX, SIZE_MAX};
+        auto finish = [&](int s) {
+            if (pend[s] == SIZE_MAX) return true;
+            const bool ok = cudaEventSynchronize(ev[s]) == cudaSuccess;
+            if (ok) lg.ist[pend[s]].store(2, std::memory_order_release);
+            pend[s] = SIZE_MAX;
+            return ok;
+        };
+        std::unique_lock<std::mutex> lk(lend_mu);
+        for (;;) {
+            lend_cv.wait(lk, [&] {
+                return lend_quit || (!lend_hold.load() && !lg.susp.load() && !lend_fail.load() && lg.grab.load() < lg.qn.load());
+            });
+            if (lend_quit) return;
+            ++lend_active;
+            lk.unlock();
+            int cur = 0;
+            bool ok = true;
+            while (ok && !lend_hold.load()) {
+                const size_t i = lend_take(lg);
+                if (i == SIZE_MAX) break;
+                lg.ist[i].store(1);
+                const LendItem it = lg.q[i];
+                if (!(ok = finish(cur))) break;
+                for (int role = 0; role < 3; ++role) lend_role(it, blob[cur], role);
+                if (cudaMemcpyAsync(gp.arena + lg.off(it.r), blob[cur], L[(size_t) it.il].blob, cudaMemcpyHostToDevice,
+                                    lg.cs) != cudaSuccess ||
+                    cudaEventRecord(ev[cur], lg.cs) != cudaSuccess) {
+                    ok = false;
+                    break;
+                }
+                pend[cur] = i;
+                cur ^= 1;
+            }
+            ok = finish(cur) && ok;   // (the older one first)
+            ok = finish(cur ^ 1) && ok;
+            if (!ok) {
+                lend_fail.store(true);
+                std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d: a refill copy failed (%s) - the rest left to Model::idle"
+                             "\n", gp.dev, cudaGetErrorString(cudaGetLastError()));
+            }
+            lk.lock();
+            --lend_active;
+            lend_cv.notify_all();
+        }
+    }
+    // GPU gi's queued items in line (the copiers held): half the ring at a time, the blobs from the file on the CPU
+    // lane's threads (idle then) while the half before crosses PCIe
+    bool lend_inline(int gi) {
+        LendGpu& lg = *LG[(size_t) gi];
+        Gpu& gp = G[(size_t) gi];
+        if (cudaSetDevice(gp.dev) != cudaSuccess) return false;
+        const size_t hb = (size_t) lg.R / 2, qn = lg.qn.load();
+        size_t pa[2] = {0, 0}, pn[2] = {0, 0}, a = lg.grab.load();
+        auto finish = [&](int h) {
+            if (pn[h] == 0) return true;
+            if (cudaEventSynchronize(lg.ev[h]) != cudaSuccess) return false;
+            for (size_t i = pa[h]; i < pa[h] + pn[h]; ++i) lg.ist[i].store(2, std::memory_order_release);
+            pn[h] = 0;
+            return true;
+        };
+        int h = 0;
+        while (a < qn) {
+            const size_t n = std::min(qn - a, hb);
+            if (!finish(h)) return false;
+            uint8_t* ring = lg.ring + (size_t) h * hb * stage_blob;
+            for (size_t i = 0; i < n; ++i) lg.ist[a + i].store(1);
+            auto copy = [&](int it) { lend_role(lg.q[a + (size_t) (it / 3)], ring + (size_t) (it / 3) * stage_blob, it % 3); };
+            if (lane) lane->parallel_for((int) n * 3, copy);
+            else
+                for (int it = 0; it < (int) n * 3; ++it) copy(it);
+            for (size_t i = 0; i < n; ++i) {
+                const LendItem& q = lg.q[a + i];
+                if (cudaMemcpyAsync(gp.arena + lg.off(q.r), ring + i * stage_blob, L[(size_t) q.il].blob,
+                                    cudaMemcpyHostToDevice, lg.cs) != cudaSuccess)
+                    return false;
+            }
+            if (cudaEventRecord(lg.ev[h], lg.cs) != cudaSuccess) return false;
+            pa[h] = a;
+            pn[h] = n;
+            a += n;
+            h ^= 1;
+        }
+        lg.grab.store(a);
+        return finish(h) && finish(h ^ 1);
+    }
+    // the refill's new items (after the ones still queued): GPU gi's free records, the highest first, to the hottest
+    // experts of its layers not in VRAM nor on their way (a layer's equal scores in turn with the other layers').
+    // Heat: HY4_HOT's scores, else the profile's counts (a layer's mean 1), else none.  The copiers held
+    void lend_plan(int gi) {
+        LendGpu& lg = *LG[(size_t) gi];
+        const size_t NE = (size_t) g.n_expert;
+        std::vector<int> fr;
+        for (int r = 0; r < lg.n_rec; ++r)
+            if (lg.rec_st[(size_t) r] == 0) fr.push_back(r);
+        if (fr.empty()) return;
+        struct Cand {
+            float key;
+            int rank, il, e;
+        };
+        std::vector<Cand> c;
+        for (int il : lg.lay) {
+            const Layer& l = L[(size_t) il];
+            const float* sc = hot.on && hot.score.size() >= (size_t) (il + 1) * NE ? hot.score.data() + (size_t) il * NE
+                                                                                   : nullptr;
+            double psum = 0;
+            if (!sc && (size_t) (il + 1) * NE <= prof_in.size())
+                for (size_t e = 0; e < NE; ++e) psum += prof_in[(size_t) il * NE + e];
+            std::vector<Cand> mine;
+            for (size_t e = 0; e < NE; ++e) {
+                const size_t i = (size_t) il * NE + e;
+                if (l.slot_of[e] >= 0 || lend_busy[i]) continue;
+                const float key = sc ? sc[e] : psum > 0 ? (float) (prof_in[i] * (double) NE / psum) : 0.0f;
+                mine.push_back({key, 0, il, (int) e});
+            }
+            std::stable_sort(mine.begin(), mine.end(), [](const Cand& x, const Cand& y) { return x.key > y.key; });
+            for (size_t i = 0; i < mine.size(); ++i) mine[i].rank = (int) i;
+            c.insert(c.end(), mine.begin(), mine.end());
+        }
+        std::stable_sort(c.begin(), c.end(), [](const Cand& x, const Cand& y) {
+            if (x.key != y.key) return x.key > y.key;
+            return x.rank < y.rank;
+        });
+        const size_t n = std::min({fr.size(), c.size(), (size_t) lg.n_rec - lg.q.size()});
+        for (size_t i = 0; i < n; ++i) {
+            const int r = fr[i];
+            lg.ist[lg.q.size()].store(0);
+            lg.q.push_back({r, c[i].il, c[i].e});
+            lg.rec_st[(size_t) r] = 1;
+            lg.rec_il[(size_t) r] = c[i].il;
+            lg.rec_k[(size_t) r] = -1;
+            lend_busy[(size_t) c[i].il * NE + (size_t) c[i].e] = 1;
+        }
+        lg.qn.store(lg.q.size());
+    }
+    // layer l's lend table, then its slot map, to the device on its GPU's stream (idle: between requests, or
+    // synchronized by the caller)
+    bool lend_upload(Layer& l, Gpu& gp, std::string& err) {
+        CK(cudaMemcpyAsync(l.lend_d, l.lend_h.data(), sizeof(unsigned long long) * l.lend_h.size(), cudaMemcpyHostToDevice,
+                           gp.s));
+        CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+        return true;
+    }
+    // every copy done since the last call: its record lent - a free table entry, the host's map (not while suspended:
+    // the entry alone, back in the maps at the resume); upload: the device's tables then the slot maps of the layers
+    // touched.  The copiers held
+    bool lend_publish(int gi, bool upload, std::string& err) {
+        LendGpu& lg = *LG[(size_t) gi];
+        Gpu& gp = G[(size_t) gi];
+        const size_t NE = (size_t) g.n_expert, qn = lg.qn.load();
+        std::vector<int> touched;
+        for (size_t qi = lg.pub_lo; qi < qn; ++qi) {
+            if (lg.ist[qi].load(std::memory_order_acquire) != 2) continue;
+            lg.ist[qi].store(3);
+            const LendItem& it = lg.q[qi];
+            Layer& l = L[(size_t) it.il];
+            lend_busy[(size_t) it.il * NE + (size_t) it.e] = 0;
+            if (lg.rec_st[(size_t) it.r] != 1) continue;
+            lg.rec_st[(size_t) it.r] = 0;
+            lg.rec_il[(size_t) it.r] = -1;
+            if (l.slot_of[(size_t) it.e] >= 0) continue;   // (in VRAM by now: not twice)
+            int k = -1;
+            for (size_t k2 = 0; k2 < l.lend_e.size() && k < 0; ++k2)
+                if (l.lend_e[k2] < 0) k = (int) k2;
+            if (k < 0) continue;
+            l.lend_e[(size_t) k] = it.e;
+            l.lend_h[(size_t) k] = (unsigned long long) (uintptr_t) (gp.arena + lg.off(it.r));
+            ++l.n_lend;
+            lg.rec_il[(size_t) it.r] = it.il;
+            lg.rec_k[(size_t) it.r] = k;
+            lg.rec_st[(size_t) it.r] = 2;
+            if (!lg.susp.load()) {
+                l.slot_of[(size_t) it.e] = l.n_res + k;
+                if (std::find(touched.begin(), touched.end(), it.il) == touched.end()) touched.push_back(it.il);
+            }
+        }
+        while (lg.pub_lo < qn && lg.ist[lg.pub_lo].load() == 3) ++lg.pub_lo;
+        if (upload && !touched.empty()) {
+            CK(cudaSetDevice(gp.dev));
+            for (int il : touched)
+                if (!lend_upload(L[(size_t) il], gp, err)) return false;
+            CK(cudaStreamSynchronize(gp.s));
+        }
+        if (lend_log && !lg.reported && qn > 0 && lg.pub_lo == qn) {
+            lg.reported = true;
+            const double s = now_s() - lg.t0;
+            std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d refill published: %zu experts, %.2f s after it was planned "
+                         "(%.2f GB/s)\n", gp.dev, qn, s, (double) qn * (double) lg.rec_b / 1e9 / std::max(1e-6, s));
+        }
+        return true;
+    }
+    // GPU gi's lent experts out of the slot maps (all of them: none may reach the prompt path), its records below
+    // `need` freed - the refill's items there dropped, the others wait (the copied ones for their publication) -
+    // [0, need) zeroed, then (T > 0) the prompt carve of T rows (stage: with the staging slots).  The copiers held; the
+    // GPU synchronized first - every stream, the copy stream and HY4_PSTREAM's among them
+    bool lend_suspend(int gi, size_t need, size_t T, bool stage, std::string& err) {
+        LendGpu& lg = *LG[(size_t) gi];
+        Gpu& gp = G[(size_t) gi];
+        const size_t NE = (size_t) g.n_expert;
+        const double t0 = now_s();
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaDeviceSynchronize());
+        need = std::min(need, gp.arena_b);
+        int dropped = 0, evicted = 0, kept = 0;
+        if (!lg.susp.load()) {
+            for (int il : lg.lay) {
+                Layer& l = L[(size_t) il];
+                for (int e : l.lend_e)
+                    if (e >= 0) l.slot_of[(size_t) e] = -1;
+                CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * NE, cudaMemcpyHostToDevice, gp.s));
+            }
+            lg.susp = true;
+        }
+        std::vector<LendItem> done, todo;
+        for (size_t qi = 0, qn = lg.qn.load(); qi < qn; ++qi) {
+            const int s2 = lg.ist[qi].load();
+            if (s2 == 3) continue;
+            const LendItem& it = lg.q[qi];
+            if ((s2 == 0 || s2 == 2) && lg.off(it.r) >= need && lg.rec_st[(size_t) it.r] == 1) {
+                (s2 == 2 ? done : todo).push_back(it);
+                continue;
+            }
+            lend_busy[(size_t) it.il * NE + (size_t) it.e] = 0;
+            if (lg.rec_st[(size_t) it.r] == 1) {
+                lg.rec_st[(size_t) it.r] = 0;
+                lg.rec_il[(size_t) it.r] = -1;
+            }
+            ++dropped;
+        }
+        const size_t n_done = done.size(), waiting = todo.size();
+        lg.q = std::move(done);
+        lg.q.insert(lg.q.end(), todo.begin(), todo.end());
+        for (size_t qi = 0; qi < lg.q.size(); ++qi) lg.ist[qi].store(qi < n_done ? 2 : 0);
+        lg.qn.store(lg.q.size());
+        lg.grab.store(n_done);
+        lg.pub_lo = 0;
+        for (int r = 0; r < lg.n_rec; ++r) {
+            if (lg.off(r) >= need) {
+                kept += lg.rec_st[(size_t) r] == 2;
+                continue;
+            }
+            if (lg.rec_st[(size_t) r] == 2) {
+                Layer& l = L[(size_t) lg.rec_il[(size_t) r]];
+                const int k = lg.rec_k[(size_t) r];
+                l.lend_e[(size_t) k] = -1;
+                l.lend_h[(size_t) k] = 0;
+                --l.n_lend;
+                ++evicted;
+            }
+            lg.rec_st[(size_t) r] = 0;
+            lg.rec_il[(size_t) r] = lg.rec_k[(size_t) r] = -1;
+        }
+        CK(cudaMemsetAsync(gp.arena, 0, need, gp.s));   // (no stale bytes in the prompt's buffers: as vis_encode)
+        if (T > 0) lend_carve(gp, T, stage);
+        CK(cudaStreamSynchronize(gp.s));
+        if (lend_log) {
+            const std::string what = T == 0 ? std::string("a picture")
+                                            : "a prompt of " + std::to_string(T) + " rows" +
+                                                  (stage ? " with the staging slots" : "");
+            std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d suspended for %s: %.0f MB of the arena (decode carve %.0f "
+                         "MB); %d lent experts kept, %d evicted, %zu refills waiting (%zu copied), %d dropped, %.1f ms\n",
+                         gp.dev, what.c_str(), (double) need / 1048576.0, (double) gp.D_W / 1048576.0, kept, evicted,
+                         waiting + n_done, n_done, dropped, (now_s() - t0) * 1e3);
+        }
+        return true;
+    }
+    // GPU gi back to the decode carve (D_W zeroed), its kept records back in the maps (the device's tables, then the
+    // slot maps), its free ones planned for the refill after the items still waiting - copied and published here
+    // (fill: the load's first, or HY4_LEND_ASYNC=0) or by the copiers, published by lend_idle.  The copiers held
+    bool lend_resume(int gi, bool fill, std::string& err) {
+        LendGpu& lg = *LG[(size_t) gi];
+        if (!lg.susp.load()) return true;
+        Gpu& gp = G[(size_t) gi];
+        const double t0 = now_s();
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemsetAsync(gp.arena, 0, gp.D_W, gp.s));
+        lend_carve(gp, (size_t) W, false);
+        int kept = 0;
+        for (int r = 0; r < lg.n_rec; ++r) {
+            if (lg.rec_st[(size_t) r] != 2) continue;
+            Layer& l = L[(size_t) lg.rec_il[(size_t) r]];
+            const int k = lg.rec_k[(size_t) r], e = l.lend_e[(size_t) k];
+            // (in VRAM another way meanwhile - HY4_HOT moved it in while the GPU was suspended: the record freed, not
+            //  the expert twice)
+            if (e < 0 || l.slot_of[(size_t) e] >= 0) {
+                if (e >= 0) --l.n_lend;
+                l.lend_e[(size_t) k] = -1;
+                l.lend_h[(size_t) k] = 0;
+                lg.rec_st[(size_t) r] = 0;
+                lg.rec_il[(size_t) r] = lg.rec_k[(size_t) r] = -1;
+                continue;
+            }
+            l.slot_of[(size_t) e] = l.n_res + k;
+            ++kept;
+        }
+        lg.susp = false;
+        lend_fail.store(false);
+        for (int il : lg.lay)
+            if (!lend_upload(L[(size_t) il], gp, err)) return false;
+        CK(cudaStreamSynchronize(gp.s));
+        const size_t waiting = lg.q.size() - lg.pub_lo;
+        lend_plan(gi);
+        const size_t n = lg.q.size() - lg.pub_lo;
+        if (n > 0 && lg.reported) {
+            lg.t0 = now_s();
+            lg.reported = false;
+        }
+        if (fill || !lend_async) {
+            if (!lend_inline(gi)) {
+                err = std::string("HY4_LEND: the refill's copies: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (!lend_publish(gi, true, err)) return false;
+        }
+        if (lend_log)
+            std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d resumed: %d lent experts kept, %zu to refill (%zu of them "
+                         "waiting since the prompt; %s), %.1f ms\n", gp.dev, kept, n, waiting,
+                         fill || !lend_async ? "copied in line" : "by the copiers, published between requests",
+                         (now_s() - t0) * 1e3);
+        return true;
+    }
+    // Model::forward's start: a forward of more than W tokens - every lending GPU suspended for its prompt carve
+    // (min(n, Tc) rows, the staging slots by lend_carve_stage: its bytes are the records it frees); a token's while a
+    // GPU is still suspended (a picture's, a failed prompt's) - resumed first
+    bool lend_enter(int n, std::string& err) {
+        if (!lend_on) return true;
+        bool any = false;
+        for (const auto& p : LG) any = any || (p && (n > W || p->susp.load()));
+        if (!any) return true;
+        LendHold hold(*this);
+        bool ok = true;
+        for (size_t gi = 0; gi < LG.size() && ok; ++gi) {
+            if (!LG[gi]) continue;
+            if (n > W) {
+                Gpu& gp = G[gi];
+                const size_t T = (size_t) std::min(n, Tc);
+                const bool stage = lend_carve_stage((long long) T, Tc, lend_nostage, ps.on && gi == 0, ps.min_T);
+                ok = lend_suspend((int) gi, carve(gp, T, stage ? gp.stage_b : 0, false), T, stage, err);
+            } else {
+                ok = lend_resume((int) gi, false, err);
+            }
+        }
+        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        return ok;
+    }
+    // ... and its end, after a forward of more than W tokens
+    bool lend_leave(std::string& err) {
+        if (!lend_on) return true;
+        LendHold hold(*this);
+        bool ok = true;
+        for (size_t gi = 0; gi < LG.size() && ok; ++gi)
+            if (LG[gi]) ok = lend_resume((int) gi, false, err);
+        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        return ok;
+    }
+    // vis_encode: the head GPU's lent experts out of the maps and its records below the picture's room freed
+    bool lend_picture(size_t room, std::string& err) {
+        LendHold hold(*this);
+        return lend_suspend(head_gpu, room, 0, false, err);
+    }
+    // Model::idle, between requests: every lending GPU's refill finished (the copiers' remaining items in line) and
+    // published - the device's tables, then the slot maps - before HY4_HOT moves its experts; the copiers stay held
+    // until lend_unpause, after HY4_HOT's moves (its copies go through h_stage too)
+    bool lend_idle(std::string& err) {
+        if (!lend_on) return true;
+        lend_pause();
+        for (size_t gi = 0; gi < LG.size(); ++gi) {
+            if (!LG[gi] || LG[gi]->susp.load()) continue;   // (a picture's, a failed prompt's: the next forward's)
+            if (!lend_inline((int) gi)) {
+                err = std::string("the refill's copies: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (!lend_publish((int) gi, true, err)) return false;
+        }
+        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        return true;
+    }
+    // the copiers stopped (the engine's end: before the streams, h_stage and HY4_PSTREAM's copies go), the streams
+    // and events given back
+    void lend_stop() {
+        if (lend_threads_on) {
+            {
+                std::lock_guard<std::mutex> lk(lend_mu);
+                lend_quit = true;
+                lend_hold.store(true);
+            }
+            lend_cv.notify_all();
+            for (auto& p : LG)
+                if (p)
+                    for (std::thread& t : p->th)
+                        if (t.joinable()) t.join();
+            lend_threads_on = false;
+        }
+        for (size_t gi = 0; gi < LG.size(); ++gi) {
+            if (!LG[gi]) continue;
+            cudaSetDevice(G[gi].dev);
+            if (LG[gi]->cs) {
+                cudaStreamSynchronize(LG[gi]->cs);
+                cudaStreamDestroy(LG[gi]->cs);
+            }
+            for (cudaEvent_t e : LG[gi]->ev)
+                if (e) cudaEventDestroy(e);
+            for (cudaEvent_t e : LG[gi]->tev)
+                if (e) cudaEventDestroy(e);
+        }
+        LG.clear();
+        lend_on = false;
+    }
     bool experts_sets(Layer& l, Gpu& gp, int T, std::string& err, const int* slot, const uint8_t* wbase = nullptr,
                       int n_slots = -1, bool accumulate = false) {
         const int lat = g.n_lat, nu = g.n_used, ne = slot ? (n_slots >= 0 ? n_slots : l.n_res) : g.n_expert;
         cudaStream_t s = gp.s;
+        // (HY4_LEND: a lent slot (n_res + k) in the layer's own map would overrun moe_sort's counts - lend_suspend takes
+        //  every one out before a prompt; the host's map is the device's, uploaded at the same points)
+        if (l.n_lend > 0 && slot == l.slot_d)
+            for (int e = 0; e < g.n_expert; ++e)
+                if (l.slot_of[(size_t) e] >= l.n_res) {
+                    err = "layer " + std::to_string(l.il) + ": lent slot " + std::to_string(l.slot_of[(size_t) e]) +
+                          " of expert " + std::to_string(e) + " on the prompt path (HY4_LEND: not suspended)";
+                    return false;
+                }
         part0(gp);
         k::moe_sort(gp.ids, T, nu, g.n_expert, gp.bounds, gp.stok, gp.srow, s, slot, nullptr, ne);
         if (ne == 0) {   // (no expert of the set here: the zeros, or nothing to add)
@@ -7862,6 +8577,9 @@ struct Model::Impl {
                         stream = side == 1;
                         if (timed && n_ent > 0) S.route_side = side, S.route_amount = side ? mb : (double) n_ent;
                     }
+                    // (HY4_LEND: a short prompt's carve has no staging slots - the CPU lane's, not one of the route's
+                    //  timed turns)
+                    if (stream && gp.stage == nullptr) stream = false, S.route_side = -1;
                     if (stream) {
                         if (S.route_side == 1) CK(cudaStreamSynchronize(s));   // (timed alone: the GPU's queue done)
                         const double ts = now_s();
@@ -8227,10 +8945,17 @@ struct Model::Impl {
                      1e3 * dp_all[0] / dp_n[0], 1e3 * dp_q[0] / dp_n[0], dp_n[1], dp_n[1] ? 1e3 * dp_all[1] / dp_n[1] : 0.0,
                      dp_n[1] ? 1e3 * dp_q[1] / dp_n[1] : 0.0);
     }
+    // the rows an MTP pass on the head's GPU may take: its buffers' carve - Tc as loaded; with HY4_LEND (and
+    // HY4_LEND_MTP) the decode carve's W between prompts, a short prompt's own rows during it
+    int mtp_rows() const {
+        const size_t c = G[(size_t) head_gpu].cT;
+        return c > 0 && c < (size_t) Tc ? (int) c : Tc;
+    }
     // the MTP rows [mtp_done, upto) from the ring's states (a prompt chunk after token windows that left theirs)
     bool mtp_catch_up(int64_t upto, std::string& err) {
         Gpu& hg = G[(size_t) head_gpu];
         mtp_settle();
+        const int C = mtp_rows();   // (chunks of the head GPU's carve)
         int64_t c0 = mtp_done;
         if (c0 < upto - (int64_t) ring + 1) c0 = std::max<int64_t>(0, upto - (int64_t) ring + 1);
         c0 = std::max<int64_t>(c0, std::min<int64_t>(upto, ring_lo + 1));   // (... or written over before a rewind)
@@ -8240,8 +8965,8 @@ struct Model::Impl {
         int* const cpos = pp_hpos ? pp.cpos : h_pos;
         std::vector<int> pos_save;
         if (!pp_hpos) pos_save.assign(h_pos, h_pos + 3 * Tc);
-        for (int64_t a = c0; a < upto; a += Tc) {
-            const int nT = (int) std::min<int64_t>(upto - a, Tc);
+        for (int64_t a = c0; a < upto; a += C) {
+            const int nT = (int) std::min<int64_t>(upto - a, C);
             for (int t = 0; t < nT; ++t) cpos[t] = (int) (a + t);
             CK(cudaMemcpyAsync(hg.pos, cpos, sizeof(int) * nT, cudaMemcpyHostToDevice, hg.s));
             for (int t = 0; t < nT; ) {
@@ -8379,8 +9104,9 @@ struct Model::Impl {
         std::vector<int> rows;
         for (int64_t q = c0; q < pos; ++q) rows.push_back(tokens[(size_t) q]);
         rows.push_back(tok);
-        for (size_t a = 0; a < rows.size(); a += (size_t) Tc) {
-            const int nT = (int) std::min(rows.size() - a, (size_t) Tc);
+        const size_t C = (size_t) mtp_rows();   // (chunks of the head GPU's carve)
+        for (size_t a = 0; a < rows.size(); a += C) {
+            const int nT = (int) std::min(rows.size() - a, C);
             const int64_t q0 = c0 + (int64_t) a;
             for (int t = 0; t < nT; ++t) h_pos[t] = (int) (q0 + t);
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * nT, cudaMemcpyHostToDevice, hg.s));
@@ -8419,7 +9145,7 @@ struct Model::Impl {
             }
             float r[2];
             if (draft_tp) {
-                const int row = i == 0 ? (int) ((rows.size() - 1) % (size_t) Tc) : 0;
+                const int row = i == 0 ? (int) ((rows.size() - 1) % C) : 0;
                 if (!draft_top_tp(mtp_out + (size_t) row * g.n_embd, r, err)) return false;
             } else {
                 k::top1(hg.logits, g.n_vocab, mtp_top, hg.s);
@@ -8440,7 +9166,7 @@ struct Model::Impl {
             if (r[1] < floor || i + 1 == n) break;
             if (base >= 0 && i + 1 >= base && *std::min_element(conf.begin(), conf.end()) < sure) break;
             cur = id;
-            const int last_row = i == 0 ? (int) ((rows.size() - 1) % (size_t) Tc) : 0;   // (the first step's last row)
+            const int last_row = i == 0 ? (int) ((rows.size() - 1) % C) : 0;   // (the first step's last row)
             CK(cudaMemcpyAsync(mtp_hin, mtp_out + (size_t) last_row * g.n_embd, rb, cudaMemcpyDeviceToDevice, hg.s));
         }
         if (k::errors()) {
@@ -10867,7 +11593,7 @@ bool Model::load(const Options& o, std::string& err) {
         return true;
     };
     // (the restore points start after the warm-up and the measuring: their forwards are not a client's sequence)
-    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->snap_setup(err);
+    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->lend_init(err) && m->snap_setup(err);
     const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const Stats keep = m->st;
     const int T = std::min<int64_t>(m->Tc, m->o.max_ctx - 8), V = m->g.n_vocab;
@@ -10918,7 +11644,8 @@ bool Model::load(const Options& o, std::string& err) {
     std::snprintf(buf, sizeof buf, "INFO warmed up in %.1f s (a prompt chunk, a token window, a draft%s)", t1 - t0,
                   m->vis ? ", a picture" : "");
     m->info.push_back(buf);
-    return measure() && measure_pc() && m->snap_setup(err) &&
+    // (HY4_LEND: its lending starts after the warm-up and the measuring - their forwards on the load's carve)
+    return measure() && measure_pc() && m->lend_init(err) && m->snap_setup(err) &&
            m->pp_init(err);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
 }
 
@@ -10993,6 +11720,7 @@ uint64_t Model::slot_save(const std::vector<int>& toks, int64_t keep, std::vecto
         err = "the rings no longer hold the window before the conversation's end";
         return 0;
     }
+    Impl::LendHold lend_hold(I);   // (HY4_LEND: its copiers quiet while the GPUs are read)
     I.mtp_settle();
     for (Gpu& gp : I.G) {
         cudaSetDevice(gp.dev);
@@ -11141,6 +11869,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     toks.assign((size_t) n, 0);
     std::memcpy(toks.data(), data + off, 4 * (size_t) n);
     off += 4 * (size_t) n;
+    Impl::LendHold lend_hold(I);   // (HY4_LEND: its copiers quiet while the caches are written)
     I.mtp_settle();
     for (Gpu& gp : I.G) {
         cudaSetDevice(gp.dev);
@@ -11324,6 +12053,12 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     m->mtp_apos = -1;
     m->tokens.insert(m->tokens.end(), ids, ids + n);
     m->end = pos0;
+    // (HY4_LEND: a prompt's carve on the lending GPUs, their lent experts out of the maps first; a token window's: the
+    //  decode carve, resumed where a picture or a failed prompt left a GPU suspended)
+    if (!m->lend_enter(n, err)) {
+        m->name_fault(err);
+        return false;
+    }
     // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
     const int Tc = m->Tc, last = std::min(n, Tc), head = n - last;
     int done = 0;
@@ -11350,6 +12085,10 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         m->end = pos0 + done;
         m->st.tokens += T;
     }
+    if (n > W && !m->lend_leave(err)) {   // (HY4_LEND: the decode carve again, the kept records back, the refill planned)
+        m->name_fault(err);
+        return false;
+    }
     m->hot.rec = false;
     if (m->inject) m->inject_report();
     return true;
@@ -11359,8 +12098,14 @@ void Model::answered(int64_t end) {
 }
 void Model::idle() {
     std::string err;
+    // (HY4_LEND: the refill finished and published first - its records join the maps here only, as HY4_HOT's moves -
+    //  and its copiers held while HY4_HOT moves experts: never an expert in two slots, nor two uploads of a slot map
+    //  at once)
+    std::string lerr;
+    if (!m->lend_idle(lerr)) std::fprintf(stderr, "maya-hy4: HY4_LEND: %s\n", lerr.c_str());
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
+    m->lend_unpause();
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
