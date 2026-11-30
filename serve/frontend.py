@@ -1414,6 +1414,9 @@ def inkling_messages(messages: list[dict]) -> list[dict]:
 INK_THINK, INK_TEXT, INK_CALL = "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>"
 INK_MODEL, INK_END, INK_EOS = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
 INK_OTHER_TEXT = ("<|content_tool_error|>", "<|content_invoke_tool_text|>")
+# Inkling 2, thinking off with the answer's text segment opened by the prompt (InklingRewriter's `note`): how much of
+# that first segment is held while it may still be the model's note of its reasoning.  A longer one is the answer's.
+IK2_NOTE_MAX = 1024
 
 
 class InklingRewriter:
@@ -1427,18 +1430,35 @@ class InklingRewriter:
     call's tool_args), any other value once it is whole - so a client sees a long file being written instead of a
     reasoning that seems to have stalled for minutes.  A body of any other shape goes out whole at its end, as before.
     What stands between segments (the tool's name after <|message_model|>, <|end_message|>) is dropped.  A mark split
-    across deltas is held until it is whole."""
+    across deltas is held until it is whole.
+
+    `note` (thinking off, the prompt opened the answer's text segment: the server's IK2_TEXT_PREFILL): at effort 0 the
+    model - the original too - may still reason first, in that text segment, then close it and answer in a message of
+    its own: "The user is asking ... Paris.<|end_message|><|message_model|><|content_text|>Paris".  The first text
+    segment is held while it may be that note.  Another model message after it makes it the reasoning, read as with
+    thinking on (open until the next segment: </think> at its text, THINK_AGAIN never twice, a call closes it).  The
+    answer's end, a line break in it or IK2_NOTE_MAX characters make it the answer's text, as it always was (release()
+    lets it go early).  The answer's text is the same either way; only when it goes out differs."""
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
-    def __init__(self, thinking: bool = True):
+    def __init__(self, thinking: bool = True, note: bool = False):
         self.buf = ""
         self.mode = "lead"           # lead (before any segment) | think | text | name | call | between
         self.open = thinking         # the parser is in its reasoning state (it starts there when thinking)
         self.name = ""
         self.body = ""
         self.streamed_calls = 0      # calls that went out as they were written (_stream)
+        self.armed = bool(note) and not thinking   # (the first segment, if it is text, is held: see the docstring)
+        self.note = None             # that segment's text while it is held, else None
+        self.noted = False           # a held segment went out as the reasoning
         self._reset_stream()
+
+    def release(self) -> str:
+        """The held segment (`note`) as the answer's text - "" when none is held; nothing is held after it."""
+        self.armed = False
+        held, self.note = self.note, None
+        return held or ""
 
     def _reset_stream(self):
         self.sp = 0                  # how much of self.body the streaming scan has consumed
@@ -1473,7 +1493,12 @@ class InklingRewriter:
             return self._stream()
         if self.mode == "lead":      # (no segment opened: a model that answers plainly)
             self.mode = "text" if s.strip() else "lead"
+            if self.mode == "text":
+                self.armed = False   # (no segment of its own to hold)
             return (self._close() + s) if self.mode == "text" else ""
+        if self.note is not None and self.mode == "text":
+            self.note += s           # (the held segment: a line break or IK2_NOTE_MAX makes it the answer's text)
+            return self.release() if "\n" in s or len(self.note) >= IK2_NOTE_MAX else ""
         return s if self.mode in ("think", "text") else ""
 
     def _close(self) -> str:
@@ -1483,6 +1508,22 @@ class InklingRewriter:
         return ""
 
     def _mark(self, m: str) -> str:
+        if self.note is not None:
+            if m == INK_END:
+                self.mode = "between"  # (still held: what comes next decides)
+                return ""
+            if m == INK_MODEL:
+                # another model message after the held segment: that segment was the model's reasoning, open until
+                # the next segment closes it (its text, a call) - as with thinking on
+                held, self.note, self.noted, self.open = self.note, None, True, True
+                self.mode, self.name = "name", ""
+                return THINK_AGAIN + held
+            return self.release() + self._mark(m)   # (any other mark: the held text is the answer's, as before)
+        if self.armed and m != INK_MODEL:
+            self.armed = False         # (the prompt's own opening: its message, then its text segment - held)
+            if m == INK_TEXT:
+                self.mode, self.note = "text", ""
+                return self._close()
         if m == INK_THINK:
             self.mode = "think"
             if self.open:
@@ -1508,7 +1549,7 @@ class InklingRewriter:
         whole (an unfinished one as its text - or, already streaming, left open for OutputParser.finish, which ends a
         call that was announced the way it ends any model's)."""
         rest, self.buf = self.buf, ""
-        out = self._text(rest)
+        out = self._text(rest) + self.release()   # (a segment still held: the answer's text, as before)
         if self.mode == "call":
             out += self._end_call(final=True)
             self.mode = "between"
@@ -1647,7 +1688,8 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
-                 token_only_end: bool = False, unions: bool = False, inkling: bool = False):
+                 token_only_end: bool = False, unions: bool = False, inkling: bool = False,
+                 inkling_note: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1659,7 +1701,7 @@ class OutputParser:
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
-            InklingRewriter(thinking) if inkling else None   # (Inkling 2: its typed segments, InklingRewriter)
+            InklingRewriter(thinking, note=inkling_note) if inkling else None   # (Inkling 2: its typed segments)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
@@ -1710,6 +1752,24 @@ class OutputParser:
             return self._in_code()
         finally:
             self.fence, self.line, self.ticks = snap
+
+    @property
+    def holding(self) -> bool:
+        """Inkling 2, thinking off: the answer's first text segment is held while it may be the model's note of its
+        reasoning (InklingRewriter's `note`)."""
+        return isinstance(self.dsml, InklingRewriter) and self.dsml.note is not None
+
+    @property
+    def noted(self) -> bool:
+        """... and a held segment went out as the reasoning (another model message followed it)."""
+        return isinstance(self.dsml, InklingRewriter) and self.dsml.noted
+
+    def release(self) -> list[Event]:
+        """A held segment (holding) goes out now, as the answer's text - where the server ends or judges the answer
+        before finish() (the loop guard's stop, an engine error).  [] when nothing is held."""
+        if self.finished or not self.holding:
+            return []
+        return self._feed(self.dsml.release())
 
     @property
     def call_opened(self) -> bool:

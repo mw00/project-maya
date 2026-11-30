@@ -906,8 +906,8 @@ def ik2_small(a) -> bool:
 
 
 def ik2_size(a) -> str:
-    """tools/ik2_fit.py's size of this setup's model: "small" or "mini"."""
-    return "small" if ik2_small(a) else "mini"
+    """tools/ik2_fit.py's size of this setup's model: "small", "small-iq1s" (Small's IQ1_S-mix) or "mini"."""
+    return Q.ik2_fit_size(getattr(a, "ik2_quant", None))
 
 
 def ik2_shown(a) -> str:
@@ -1846,7 +1846,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
     if ik2:                                            # (no card new or large enough: the one line, before the list)
-        why = IK2F.unsupported("cuda", False, 0, found, mem_gb()[0], model=ik2_size(a))
+        why = IK2F.unsupported("cuda", WIN, 0, found, mem_gb()[0], model=ik2_size(a))
         if why:
             fail(why)
     say("  NVIDIA GPUs:")
@@ -1856,7 +1856,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                                        f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"))
     chosen = choose_gpus(a, found, min_cc, family)
     if ik2:                                            # (the cards picked: 8 GB or more; two: the larger first)
-        why = IK2F.unsupported("cuda", False, len(chosen), chosen, mem_gb()[0], model=ik2_size(a))
+        why = IK2F.unsupported("cuda", WIN, len(chosen), chosen, mem_gb()[0], model=ik2_size(a))
         if why:
             fail(why)
         chosen = sorted(chosen, key=lambda g: -float(g["vram_gb"] or 0))
@@ -2265,7 +2265,7 @@ def choose_family(a, prev: dict) -> str:
         a.glm_part = "glm53" if pick == "glm53" else "flash"   # (choose_model lists that model's files only)
         return "glm"
     if pick == "ik2-small":
-        a.ik2_quant = Q.IK2_SMALL_QUANT
+        a.ik2_quant, a.ik2_small_auto = Q.IK2_SMALL_QUANT, True   # (its file set: ik2_quant_pick, by the PC)
         return "ik2"
     return pick
 
@@ -6988,7 +6988,7 @@ def server_command(cfg_path: Path, a) -> tuple:
             say("  copied into VRAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
                                                               if cfg.get("vision") else ", text only."))
         else:
-            say(f"  {IK2_SMALL_SHOWN}: loading takes about a minute (its 134 GB of experts are read into VRAM and")
+            say(f"  {IK2_SMALL_SHOWN}: loading takes about a minute (its experts, 115-134 GB, are read into VRAM and")
             say("  pinned RAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
                                                         if cfg.get("vision") else ", text only."))
     elif config_family(cfg) == "qwen":
@@ -11825,6 +11825,8 @@ def ik2_entry(key: str | None = None) -> dict:
     small = Q.ik2_small_key(key)                       # (Inkling-2-Small's file set: the table's "small")
     if small:
         man = man.get("small") or {}
+        if key != man.get("quant", Q.IK2_SMALL_QUANT):   # (its smaller GGUF: the table's "small" "sizes")
+            man = (man.get("sizes") or {}).get(key) or {}
     elif key != man.get("quant", Q.IK2_QUANT):
         man = (man.get("earlier") or {}).get(key) or {}
     if not man.get("files") or not man.get("revision") or man.get("gguf") not in (man.get("files") or {}):
@@ -11841,12 +11843,33 @@ def ik2_entry(key: str | None = None) -> dict:
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
 
 
-def ik2_quant_pick(a, d: Path, prev: dict) -> str:
+def ik2_small_pick(d: Path, prev: dict, fits: bool) -> str:
+    """Inkling-2-Small's file set where only the model is named (--model inkling-2-small, the setup's list): the config
+    before's; else one whole in the model's folder (nothing downloaded again); else the IQ2_XXS-mix (~150 GB) where it
+    fits in this PC's VRAM and RAM together (fits), else the IQ1_S-mix (129.7 GB)."""
+    if config_family(prev) == "ik2" and Q.ik2_small_key(Q.config_key(prev)):
+        return Q.config_key(prev)
+    for k in Q.IK2_SMALL_QUANTS:
+        if ik2_whole(ik2_entry(k), d):
+            return k
+    return Q.IK2_SMALL_QUANT if fits else Q.IK2_SMALL_IQ1S
+
+
+def ik2_small_fits(vrams: list, ram_gb: float, apu: bool) -> bool:
+    """Whether Inkling-2-Small's IQ2_XXS-mix fits here (tools/ik2_fit.py "small"): an APU's memory holds every expert,
+    else the cards' VRAM and the RAM together hold the model."""
+    z = IK2F.size("small")
+    return vrams[0] >= z["apu_min"] if apu else sum(vrams) + ram_gb >= z["min_total"]
+
+
+def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
     """The file set the setup uses: the one --model names (inkling-2-mini-maya-l / inkling-2-mini-ud-q4_k_xl); else
     the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL where it was set up so - nothing
     downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
     else Maya's Maya-L (Q.IK2_QUANT)."""
     asked = getattr(a, "ik2_quant", None)
+    if asked and Q.ik2_small_key(asked) and getattr(a, "ik2_small_auto", False):
+        return ik2_small_pick(d, prev, fits)               # (Inkling-2-Small by the model's name: by the PC)
     if asked:
         return asked
     if config_family(prev) == "ik2" and (prev.get("installer") or {}).get("ik2_quant"):
@@ -11869,8 +11892,11 @@ def ik2_about(small: bool = False) -> str:
     files = ik2_man(small).get("files") or {}          # (damaged: the setup says so when it is picked)
     if small:
         gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 150 GB"
+        low = ((ik2_man(True).get("sizes") or {}).get(Q.IK2_SMALL_IQ1S) or {}).get("files") or {}
+        gb1 = f"{sum(v[0] for v in low.values()) / 1e9:.1f} GB" if low else "129.7 GB"
         return ("thinkingmachines' Inkling-2-Small (594B, ~17B active: 8 of 384 experts a token) on the engine "
-                f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}); about 150 GB of VRAM and RAM together: "
+                f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}) where it fits, else its IQ1_S-mix ({gb1}; "
+                f"--model {Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one); about 150 / 130 GB of VRAM and RAM together: "
                 "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
                 "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
                 "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
@@ -12246,7 +12272,10 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = ik2_dir(a, models, prev)
-    a.ik2_quant = ik2_quant_pick(a, d, prev)          # (Maya's Maya-L; an install of unsloth's keeps it)
+    fits = ik2_small_fits([vram] + ([float(g.get("vram_gb") or 0) for g in pc["gpus"][1:]] if not amd else []),
+                          mem_gb()[0], apu) if small else True
+    a.ik2_quant = ik2_quant_pick(a, d, prev, fits)    # (Maya's Maya-L; an install of unsloth's keeps it)
+    size = ik2_size(a)                                 # (Small: its file set's own figures)
     m = ik2_entry(a.ik2_quant)
     if small:
         ok(f"model: {Q.shown('ik2', a.ik2_quant, m['download_gb'])} - thinkingmachines' Inkling-2-Small in "
@@ -12801,6 +12830,7 @@ def model_option(a) -> str | None:
             a.qwen_quant = key
         return None
     if family == "ik2":                                  # (Inkling-2-Mini; a file set by its id: ik2_quant_pick)
+        a.ik2_small_auto = a.model.strip().lower() not in Q.IK2_SMALL_FILE_IDS   # (Small by its name: by the PC)
         a.model = IK2
         if key is not None:
             a.ik2_quant = key
@@ -12857,7 +12887,8 @@ def main() -> int:
                          f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / --hy4-quant), "
                          f"cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (Maya-L; an install of unsloth's "
                          f"UD-Q4_K_XL keeps it: {Q.IK2_IDS[3]} / {Q.IK2_IDS[4]} name one), "
-                         f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN},"
+                         f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN} (IQ2_XXS-mix where it fits, else IQ1_S-mix: "
+                         f"{Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
     ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {HY4} or {QWEN_SHOWN}: their "

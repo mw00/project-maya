@@ -778,6 +778,8 @@ struct Chunk {
     // (a group's Engram rows read once, Impl::eg_src_dev: the seq of the chunk last read into each slot - the reader's
     //  - and of the chunk whose copies out of the slot this device last issued)
     std::atomic<unsigned> eg_read_seq[2] = {}, eg_copied_seq[2] = {};
+    // (DS4_EG_LATE) the seq of the chunk whose rows of Engram table i the reader last put in each slot
+    std::atomic<unsigned> eg_layer_seq[2][8] = {};
     // where this device's thread is in a run of chunks (Model::where: the serve watchdog's report of a run that stopped
     // moving, #539 / #494 - which device waits for what)
     std::atomic<int> at_k{-1}, at_il{-1};
@@ -1095,6 +1097,7 @@ struct WinPlan {
     int snap_n = 0;
     int snap_t[kSnapN] = {}, snap_ix[kSnapN] = {};
     int eg_slot = -1;       // (a run of chunks, layer-major) the Engram rows' slot (-1: k % 2)
+    bool eg_late = false;   // (DS4_EG_LATE) an Engram layer waits for its own table's rows (eg_layer_seq), not the chunk
     unsigned vl = 0;        // (a window) bit t: token t is inside a picture's span (routed with the image bias)
     // (--parallel, Impl::step_multi) rows of nrow conversations instead of a window of one: row t is conversation
     // rseq[t]'s token at position rpos[t] (0: a window of the bound conversation from p0)
@@ -9918,6 +9921,25 @@ struct Model::Impl {
         const bool leaves_none = logical == 0 || logical - std::min(logical, used) < (size_t) spare_cores + 1;
         for (size_t X = 0; X < c.cpus.size(); ++X) {
             std::vector<int> v = c.cpus[X];
+            // Opt-in: order only the CPU-lane workers without restricting the rest of the engine.
+            // The list is filtered to this part's allowed CPUs and any unlisted CPUs retain their original order.
+            if (X == 0 && c.cpus.size() == 1) {
+                const char* order = ds4_env("DS4_CPU_LANE_CPUS");
+                if (order != nullptr && *order != 0) {
+                    std::vector<int> reordered;
+                    for (int cpu : cpu_list(order))
+                        if (std::find(v.begin(), v.end(), cpu) != v.end() &&
+                            std::find(reordered.begin(), reordered.end(), cpu) == reordered.end())
+                            reordered.push_back(cpu);
+                    for (int cpu : v)
+                        if (std::find(reordered.begin(), reordered.end(), cpu) == reordered.end())
+                            reordered.push_back(cpu);
+                    if (!reordered.empty()) {
+                        v = std::move(reordered);
+                        std::fprintf(stderr, "ds4: CPU lane order: DS4_CPU_LANE_CPUS (%zu allowed CPUs)\n", v.size());
+                    }
+                }
+            }
             if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's)
             if (X == 0 && o.cpu_threads <= 0 && leaves_none && (int) v.size() > spare_cores + 1)
                 v.resize(v.size() - (size_t) spare_cores);
@@ -11059,6 +11081,17 @@ struct Model::Impl {
         return any;
     }
 
+    // DS4_EG_LATE=1 (opt-in): a run of one chunk does not wait for all its Engram rows before its first layer - each
+    // Engram layer waits for its own table's rows (the reader puts them out table by table, the first layer's first),
+    // so the layers before it run while the rest are read (a small read's start: ~35 rows a token, from the SSD when
+    // the page cache does not hold them).  The same rows in: the same bits
+    static bool eg_late_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_EG_LATE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     // ---- Engram: a window's rows of one table (Engram layer li), tokens p0 .. p0 + T - 1 into dst ([token] of [cols]
     // [hd] codes then the scales; nullptr: h_eg).  eg_issue serves the rows already fetched from the row cache (and a
     // row the window needs twice from one read) and hands the rest to the reader's threads; eg_finish waits for them,
@@ -11532,11 +11565,22 @@ struct Model::Impl {
     // ... the low-bit ones (ds4_iq's types): as above, through ggml-cpu's dots (gg::iq_cpu_*) - each token's input
     // quantized once to the weight type's activation (Q8_K) in its c_xh row's bytes, then (h whole) its h the same
     // (DS4_LANE_PARITY: the device's arithmetic instead, cpu_experts_par, where the layer's types have its rows)
+    // Rows a CPU-lane job: 64 by default, or about rows / (jobs x pool threads), rounded down to `unit`.
+    int lane_rows(int rows, int unit) const {
+        static const long jobs = [] {
+            const char* v = ds4_env("DS4_LANE_JOBS");
+            return v != nullptr ? std::max(0L, std::strtol(v, nullptr, 10)) : 0L;
+        }();
+        if (jobs == 0) return 64;
+        const int per_job = (int) ((rows / jobs) / pools[0]->size());
+        return std::clamp(per_job / unit * unit, unit, 64);
+    }
+
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
-        constexpr int RB = 64;   // rows a job
-        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
-        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RB - 1) / RB, ne = (int) ents.size();
+        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
+        const int RB = lane_rows(ne * FFh, 8), RD = lane_rows(ne * Eh, 8);   // rows a job: gate / up, down
+        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         gg::IqCpu fm;
         std::string ferr;
         if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr) ||
@@ -11601,7 +11645,7 @@ struct Model::Impl {
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+                const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
                 const void* hp[gg::kMxCpuMaxN];
                 float* yp[gg::kMxCpuMaxN];
                 for (int i = 0; i < en.n; ++i) {
@@ -11619,9 +11663,10 @@ struct Model::Impl {
     // token t's at row t, then a row a slot), both kinds' fit there.
     void cpu_experts_both(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord,
                           bool mx_gu) {
-        constexpr int RB = 64;   // rows a job
-        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
-        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RB - 1) / RB, ne = (int) ents.size();
+        const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
+        // rows a job: gate / up, down - an MXFP4 role's whole 32-row groups (mx_rows sees the groups it saw at 64)
+        const int RB = lane_rows(ne * FFh, mx_gu ? 32 : 8), RD = lane_rows(ne * Eh, mx_gu ? 8 : 32);
+        const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         const int tq = gg::expert_type(l.lay, mx_gu ? 2 : 0);   // (the low-bit role's type: its activation's)
         gg::IqCpu fm;
         std::string ferr;
@@ -11675,7 +11720,7 @@ struct Model::Impl {
                                        r0 - X * FFh, r1 - X * FFh, lim);
                     return;
                 }
-                float yg[gg::kMxCpuMaxN][RB], yu[gg::kMxCpuMaxN][RB];
+                float yg[gg::kMxCpuMaxN][64], yu[gg::kMxCpuMaxN][64];   // (RB <= 64)
                 float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
                 for (int i = 0; i < en.n; ++i) gp[i] = yg[i], up[i] = yu[i];
                 gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
@@ -11700,7 +11745,7 @@ struct Model::Impl {
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+                const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
                 const void* hp[gg::kMxCpuMaxN];
                 float* yp[gg::kMxCpuMaxN];
                 for (int i = 0; i < en.n; ++i) {
@@ -18580,7 +18625,19 @@ struct Model::Impl {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             const int slot = wp.eg_slot >= 0 ? wp.eg_slot : wp.k % 2;   // (read ahead by the run: two in flight)
-            uint8_t* host = chunks[(size_t) eg_src_dev(l.dev)]->eg_host[slot] + (size_t) l.eg * c.C * per;
+            Chunk& src = *chunks[(size_t) eg_src_dev(l.dev)];
+            if (wp.eg_late) {   // (DS4_EG_LATE) this table's rows of the chunk: the reader puts them out table by table
+                const double te = now_ms();
+                while ((int) (src.eg_layer_seq[slot][l.eg].load(std::memory_order_acquire) - wp.win) < 0) {
+                    if (eg_abort.load(std::memory_order_acquire) || halt.load(std::memory_order_acquire)) {
+                        err = "the Engram rows' reader stopped";
+                        return false;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                }
+                if (mi == 0) st.engram_ms += now_ms() - te;
+            }
+            uint8_t* host = src.eg_host[slot] + (size_t) l.eg * c.C * per;
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
             CK(cudaEventRecord(c.eg_ev[slot], s));
             for (int s0 = 0; s0 < T; s0 += 256) {
@@ -19551,6 +19608,7 @@ struct Model::Impl {
                 if (eg_pf != nullptr) eg_pf->wait_unit(li, k);
                 engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
                 if (eg_pf != nullptr) eg_pf->finish_unit(li, k);
+                if (li < 8) c.eg_layer_seq[sl][li].store(run.seq[(size_t) k], std::memory_order_release);   // (DS4_EG_LATE)
             }
             if (eg_pf != nullptr) eg_pf->finish_chunk(k);
             c.eg_read_seq[sl].store(run.seq[(size_t) k], std::memory_order_release);
@@ -19614,7 +19672,9 @@ struct Model::Impl {
             const int64_t p0 = run.p0[(size_t) k];
             const int T = run.T[(size_t) k], slot = k % 2;
             const bool last_k = k + 1 == nk;
-            if (!egs.empty()) {   // chunk k's rows ready, chunk k + 1's on their way
+            // (DS4_EG_LATE: a run of one chunk - its Engram layers wait for their own tables' rows instead)
+            const bool eg_late = !egs.empty() && eg_late_on() && nk == 1 && eg_pf == nullptr && pk.eg_layers <= 8;
+            if (!egs.empty() && !eg_late) {   // chunk k's rows ready, chunk k + 1's on their way
                 const double te = now_ms();
                 if (eg_src == di) {
                     c.at.store("reading the Engram rows", std::memory_order_relaxed);
@@ -19639,6 +19699,7 @@ struct Model::Impl {
             wp.async = true;
             wp.win = run.seq[(size_t) k];
             wp.k = k;
+            wp.eg_late = eg_late;
             run.snaps(p0, T, wp);
             bool started = false, in_back = false;
             std::vector<char> got(srcs.size(), 0);
@@ -19730,6 +19791,7 @@ struct Model::Impl {
             if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, s, err))
                 return false;
             if (trace && !c.flow && tr_ev.size() == 3 + 2 * (size_t) k) tr_rec(s);   // (DS4_RUN_TRACE: chunk k's end)
+            if (eg_late && eg_src == di) eg_next.get();   // (DS4_EG_LATE: the reader done - every table was waited for)
             // (chunk k's copies out of its Engram slot issued, their event recorded: the reader may refill it)
             if (!egs.empty()) c.eg_copied_seq[slot].store(wp.win, std::memory_order_release);
             if (di == head_dev && (size_t) k < chunk_done.size() && !(late_k == k && !late.empty())) {   // (or take_late)
