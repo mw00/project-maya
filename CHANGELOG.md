@@ -4,6 +4,10 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.87 - 2026-11-30
+
+PLACEHOLDER: the release notes of v1.1.87 go here (not final).
+
 ## v1.1.86 - 2026-11-29
 
 Inkling 2 Small gets a smaller 129.7 GB file and runs on two GPUs under Linux without first filling the RAM; Inkling 2 Mini takes `--parallel` from the setup; answers with thinking off no longer show the model's reasoning; a Windows start fix; and 12 community changes.
