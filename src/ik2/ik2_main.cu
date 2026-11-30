@@ -6346,6 +6346,15 @@ struct SlotVisit {
 std::vector<std::vector<SlotVisit>> g_slots;   // [slot][visit]; slot 0: the visits' own buffers
 int g_par = 1;                                 // --parallel
 size_t g_dense_bytes = 0, g_exp_bytes = 0;     // (the VRAM line's weights and STAT's experts, as the plan counted them)
+// the VRAM line's parts a device (d < n_gpu), as the load measured them: its free memory before and after each step
+struct VramParts { size_t weights = 0, act = 0, prompt = 0, window = 0; bool measured = false; };
+VramParts g_vparts[16];
+size_t free_on(int d) {
+    DevScope on(d);
+    size_t f = 0, t = 0;
+    CU(mem_info(&f, &t));
+    return f;
+}
 
 // --serve's watchdog (#29, #539 as maya-ds4's): a request has hung when its heartbeat - a prompt pass, a token, a step -
 // has not moved for IK2_WATCHDOG_S seconds (600; 0: off) while it runs; the engine then ends (exit 3) with a line
@@ -8884,6 +8893,8 @@ bool pin_from_file(Model& M, int key, size_t* pinned) {
         }
     }
     Ly.nopin[(size_t) e] = 0;
+    if (Ly.pin_edge.empty()) Ly.pin_edge.assign((size_t) c.E, 0);
+    Ly.pin_edge[(size_t) e] = 1;   // (its end pages may be its neighbours' pinned pieces: copy_in splits it there)
     if (pinned) *pinned = b > a ? b - a : 0;
     return true;
 #endif
@@ -9890,6 +9901,8 @@ int main(int argc, char** argv) {
 
     // the dense weights
     const double t_dense = now();
+    size_t f_dense0[16] = {};
+    for (int d = 0; d < std::min(n_gpu, 16); ++d) f_dense0[d] = free_on(d);
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
     // two layouts: llama.cpp PR #32187's (ref/inkling2.py's: the short convs folded, gate and up apart) and unsloth's
@@ -10171,10 +10184,28 @@ int main(int argc, char** argv) {
                     kv_bytes / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
     }
+    // (a device's K / V cache in VRAM, and in pinned RAM - KV streaming's visits, the swing's staging pair - in *ram)
+    auto kv_vram = [&](int d, size_t* ram) {
+        const size_t el = g_kv_fp8 ? 1 : 2;
+        size_t v = 0, h = 0;
+        for (const auto& Vi : M.V) {
+            if (M.L[Vi.l].dev != d) continue;
+            const size_t b = (size_t) Vi.kv_cap * KD * el * 2;
+            (Vi.kv_host ? h : v) += b;
+            if (g_swing_dk && (g_kv_fp8 ? (void*) Vi.kc8 : (void*) Vi.kc) == g_swing_dk) h += b;
+        }
+        if (d == 0 && g_ring_k[0]) v += (size_t) kKvRing * 2 * g_ring_rows * KD * el;
+        if (ram) *ram = h;
+        return v;
+    };
     size_t fr = 0, tot = 0;
     for (int d = 0; d < n_gpu; ++d) {
         use_dev(d);
         CU(mem_info(&fr, &tot));
+        if (d < 16) {   // (the VRAM line's weights: what this step took here, less its K / V cache)
+            const size_t took = f_dense0[d] > fr ? f_dense0[d] - fr : 0, kv = kv_vram(d, nullptr);
+            g_vparts[d].weights = took > kv ? took - kv : 0, g_vparts[d].measured = true;
+        }
         std::printf("dense weights in VRAM: %.1f s; GPU %d: %.1f GiB of %.1f free\n", now() - t_dense, d,
                     fr / 1073741824.0, tot / 1073741824.0);
         std::fflush(stdout);
@@ -10480,6 +10511,11 @@ int main(int argc, char** argv) {
                 any_q6 = any_q6 || q6(*m);
         if (any_q6) k::q6k_cols_reserve();
     }
+    {   // (the VRAM line's verify window: what the steps above took on GPU 0 beside the drafter's head copy)
+        const size_t head = g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0, f = free_on(0);
+        const size_t took = fr_plain0 > f ? fr_plain0 - f : 0;
+        g_vparts[0].window = took > head ? took - head : 0;
+    }
 
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
@@ -10623,6 +10659,12 @@ int main(int argc, char** argv) {
         W.lp_g = dalloc<float>(3 * Tm * (2 * (size_t) c.rank + 2));
         W.lp_a = dalloc<float>(3 * Tm * (size_t) c.rank);
         W.lp_f = dalloc<float>(2 * Tm * C);
+    }
+    if (d < 16) {   // (the VRAM line's work buffers: a prompt pass's - sup_bytes' - and one token's, the rest of them)
+        size_t f1 = 0, t1 = 0;
+        CU(mem_info(&f1, &t1));
+        const size_t w = fr > f1 ? fr - f1 : 0, sup = W.T_sup > 0 ? std::min(w, sup_bytes(T_buf)) : 0;
+        g_vparts[d].prompt = sup, g_vparts[d].act = w - sup;
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
@@ -11877,13 +11919,23 @@ int main(int argc, char** argv) {
                 CU(mem_info(&fr, &tot));
                 char pci[32] = "-";
                 cudaDeviceGetPCIBusId(pci, sizeof pci, pd);
-                size_t kv_d = d == 0 ? slot_extra : 0;
-                if (!peer)
-                    for (const auto& Vi : M.V)
-                        if (M.L[Vi.l].dev == d) kv_d += (size_t) Vi.kv_cap * KD * kv_elem_b * 2;
-                std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu pool=%zu\n", pd, pci, tot, fr,
-                            n_gpu == 1 && d == 0 ? g_dense_bytes : (size_t) 0, kv_d,
-                            peer ? g_peer[d - 1].bytes : g_dev[d].EC.total_bytes());
+                size_t kv_d = d == 0 ? slot_extra : 0, kv_ram = 0;
+                if (!peer) kv_d += kv_vram(d, &kv_ram);
+                // (GPU 0's: the drafter - its head's FP16 copy, its own weights and context rows, the taps it reads -
+                //  and the verify window's records and staging; the offload path's staging with one token's buffers)
+                const VramParts V = !peer && d < 16 ? g_vparts[d] : VramParts{};
+                size_t dr_b = 0, act_b = V.act, win_b = V.window;
+                if (!peer && d == 0) {
+                    dr_b = (g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0) +
+                           (drafter && g_drem.dev < 0 ? ik2::draft::bytes(drafter) : 0) +
+                           (g_taps ? (size_t) (g_final_tap + 1) * g_taps_ld * c.C * 4 : 0);
+                    for (const auto& st : g_offs.stage) act_b += (size_t) st.n * (st.sb + 8) + 4;
+                    for (const auto& st : g_offs.wstage) win_b += (size_t) st.n * (st.sb + 8) + 4;
+                }
+                std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=%zu pool=%zu act=%zu "
+                            "prompt=%zu drafter=%zu window=%zu\n", pd, pci, tot, fr,
+                            V.measured ? V.weights : n_gpu == 1 && d == 0 ? g_dense_bytes : (size_t) 0, kv_d, kv_ram,
+                            peer ? g_peer[d - 1].bytes : g_dev[d].EC.total_bytes(), act_b, V.prompt, dr_b, win_b);
             }
             use_dev(0);
             if (abl::loaded)   // (--ablate: GEN ablate=0|1 turns its projection off / on for a request)
@@ -11952,6 +12004,7 @@ int main(int argc, char** argv) {
                 for (int v : D.EC.loc) nv += v >= 0;
                 vb += (double) D.EC.total_bytes();
             }
+            for (int p = 0; g_two.on && p < g_n_peer; ++p) nv += g_peer[p].n_exp, vb += (double) g_peer[p].bytes;
             nv = std::min(nv, c.n_layer * c.E);
             double hit = 1, fetch = 0, cpu = 0;
             if (g_off) {
