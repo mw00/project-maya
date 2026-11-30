@@ -152,6 +152,22 @@ def main() -> int:
     run = logs / f"{stamp}-{re.sub(r'[^A-Za-z0-9._-]+', '-', label)}-g{''.join(map(str, gpus))}"
     family = family_of(cfg)
     if not a.keep_learned:
+        # what a start measures on this PC once and keeps (GLM's CPU-lane timing, data/glm-cpu-cal.txt) decides where
+        # experts run, and with it the answers: every build gets the box's one reference copy
+        # (<results folder>/learned/, kept from the first run that measured it)
+        ref = Path(a.results).parent / "learned"
+        ref.mkdir(parents=True, exist_ok=True)
+        for name in ("glm-cpu-cal.txt",):
+            if (ref / name).is_file():
+                shutil.copyfile(ref / name, tree / "data" / name)
+            elif (tree / "data" / name).is_file():
+                shutil.copyfile(tree / "data" / name, ref / name)
+        # ... and what a GLM pack folder learns between starts (late VRAM moves, kept conversations) is set aside
+        if "--glm-pack" in cfg["args"][:-1]:
+            pack = Path(cfg["args"][cfg["args"].index("--glm-pack") + 1])
+            for name in ("vram-late.txt", "slots"):
+                if (pack / name).exists():
+                    shutil.move(str(pack / name), str(run) + "." + name + ".aside")
         # the expert profile a start reads and rewrites: this run's own copy of the build's shipped one, so every run
         # starts from the same state and lanes side by side never share a file
         own = Path(str(run) + ".profile.bin")

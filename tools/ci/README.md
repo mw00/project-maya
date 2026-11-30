@@ -35,6 +35,14 @@ moved to `--tree`. `--gpus`, `--ctx`, `--env`, `--arg` and `--drop` change one r
 The expert profile a start reads and rewrites (GLM, DeepSeek) is each run's own copy of the build's shipped one, so
 two runs begin alike and lanes never share it (`--keep-learned`: the config's own file).
 
+What a start measures once and keeps decides where experts run - and so the answers of a layout with a RAM tier.
+T1 therefore gives every build the box's one copy of GLM's CPU-lane timing (`$MAYA_CI/learned/glm-cpu-cal.txt`, kept
+from the first run that measured it) and sets a GLM pack folder's learned files aside (`vram-late.txt`, `slots/`).
+Without that, two builds of the same source answer differently on one GPU + RAM. Compare a one-GPU run only with a
+run on the same card number (GPU 0 and GPU 1 answer differently), and run GLM lanes one at a time (`--lock cpu`):
+they share the pack folder and the CPU lane. DFlash2 drafting on a split is not steady between two runs of one build
+on V100s: its hash proves nothing there.
+
 Layout of `$MAYA_CI` (default `~/maya-ci`): `check.sh t1.py prompt2k.txt` (copies of this folder), `cmake.args`,
 `python` (a link to a venv with the server's packages), `repo` (a clone fed by bundles) with its worktrees in
 `trees/`, `cfg/` (the configs), `locks/`, `logs/`, `results.tsv`.
