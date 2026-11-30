@@ -798,8 +798,14 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
             ++F->expected;
             // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
+            // (only after the start's warm check: MAYA_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
+            // disk needs the wait's answer)
+            static const bool warm_checked = [] {
+                const char* v = getenv("MAYA_GLM_WARM");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
             const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
-            if (!F->all_resident && !(F->ram_resident && win_all_cpu_now)) {
+            if (!F->all_resident && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
                 gf::moe_wait(mt, E, s);
                 gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
             }
