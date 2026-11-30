@@ -1972,6 +1972,31 @@ class TwoSizes(unittest.TestCase):
         self.assertTrue(got[1].name.endswith("-hip.json") and got[1] != got[0])
         self.assertEqual(set(self.listed()), {"Maya-XS", "Maya-S"})
 
+    def test_the_sycl_config_names_the_card_and_keeps_the_setup_s_reserve(self):
+        """The DeepSeek engine's config on the SYCL backend: a name of its own (as the AMD one), the "backend" the
+        server reads to name the card to the SYCL runtime (through the config without it the engine saw every card the
+        runtime lists and put layers on the one with nothing free: 2026-11-30, an Arc Pro B60 hung beside the one in
+        use), and the setup's own reserve as the engine's --reserve-mib, marked as the setup's; one given by hand is the
+        user's and wins."""
+        sycl = {"gpus": [{"index": 0}], "backend": "sycl"}
+        with patch.object(maya, "nvidia_beside", return_value=False):
+            for key in ("maya-xs", "maya-s"):
+                d = self.quant(key)
+                p = maya.write_config_ds4(args(backend="sycl"), sycl, {}, d / "maya-ds4", 65536, self.models, d, key)
+                c = json.loads(p.read_text())
+                self.assertTrue(p.name.endswith("-sycl.json"), p.name)
+                self.assertEqual(c["backend"], "sycl")
+                self.assertEqual(c["gpu"], [0])
+                self.assertEqual(c["args"][c["args"].index("--reserve-mib") + 1], str(maya.sycl_reserve_mib()))
+                self.assertEqual(c["env"], {maya.VRAM_RESERVE_SETUP: str(maya.sycl_reserve_mib())})
+            d = self.quant("maya-xs")
+            p = maya.write_config_ds4(args(backend="sycl", vram_reserve_mib=3072), sycl, {}, d / "maya-ds4", 65536,
+                                      self.models, d, "maya-xs")
+            c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--reserve-mib") + 1], "3072")
+        self.assertIsNone(c.get("env"))
+        self.assertEqual(set(self.listed()), {"Maya-XS", "Maya-S"})
+
     def test_removing_one_keeps_what_the_other_reads(self):
         xs, s = self.setup("maya-xs"), self.setup("maya-s")
         plan = self.M.delete_plan(self.root, s)

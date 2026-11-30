@@ -321,8 +321,9 @@ class SyclSetupTests(unittest.TestCase):
 
     def test_other_models_and_other_systems_are_refused(self):
         m = self.machine()
-        with patch.object(maya, "say"), self.assertRaises(SystemExit):
-            maya.check_pc(m.a, "deepseek")
+        with patch.object(maya.S, "say") as refused, self.assertRaises(SystemExit):
+            maya.check_pc(m.a, "minimax")
+        self.assertIn("[X]  Maya's SYCL backend runs GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only so far", said(refused))
         with patch.object(maya.sys, "platform", "win32"), patch.object(maya, "say"), self.assertRaises(SystemExit):
             maya.check_pc(m.a)
         m.a.parallel = 2
@@ -332,6 +333,7 @@ class SyclSetupTests(unittest.TestCase):
         m.a.parallel = None
         self.oneapi_installed(m)
         self.assertEqual(maya.check_pc(m.a, "glm")["backend"], "sycl")    # GLM-5.3-Flash: the model it takes
+        self.assertEqual(maya.check_pc(m.a, "deepseek")["backend"], "sycl")    # and DeepSeek-V4.1-Flash-1017
 
     def test_check_through_the_command_line_names_the_setup(self):
         with patch.object(maya, "configs", return_value=[]), patch.dict(os.environ, MAYA_SH="1"), \

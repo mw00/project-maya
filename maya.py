@@ -1666,8 +1666,8 @@ def check_sycl_pc(a, family: str) -> dict:
     if not sys.platform.startswith("linux"):
         fail("Maya's SYCL backend runs on Linux (built and measured there, on Intel's xe driver)",
              "other PCs: --backend cuda (NVIDIA), --backend hip (AMD) or --backend metal (Apple Silicon)")
-    if family != "glm":
-        fail("Maya's SYCL backend runs GLM-5.3-Flash only so far",
+    if family not in ("glm", "deepseek"):
+        fail("Maya's SYCL backend runs GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only so far",
              "this model: --backend cuda (NVIDIA) or --backend hip (AMD)")
     if (getattr(a, "parallel", None) or 1) > 1:
         fail("--parallel: Maya's SYCL backend serves one conversation at a time so far",
@@ -1755,8 +1755,8 @@ def check_sycl_pc(a, family: str) -> dict:
             say(f"    (Maya's SYCL backend runs on one Intel GPU so far: GPU {usable[0]['index']}, the first; --gpu N picks "
                 "another)")
         chosen = usable[:1]
-    ok(f"using {gpu_label(chosen[0])} at {chosen[0]['pci']} - experimental SYCL: GLM-5.3-Flash, text only, one "
-       "conversation at a time")
+    ok(f"using {gpu_label(chosen[0])} at {chosen[0]['pci']} - experimental SYCL: GLM-5.3-Flash and "
+       "DeepSeek-V4.1-Flash-1017, text only, one conversation at a time")
     select_build_backend("sycl")
     return {"backend": "sycl", "gpus": chosen, "archs": [], "oneapi": str(oneapi)}
 
@@ -8928,12 +8928,13 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
 
 
 def ds4_config_path(pc: dict, quant: str) -> Path:
-    """The config write_config_ds4 writes for `quant` on this PC's backend: maya-ds4.json (maya-ds4-hip.json on AMD),
+    """The config write_config_ds4 writes for `quant` on this PC's backend: maya-ds4.json (maya-ds4-hip.json on AMD,
+    maya-ds4-sycl.json on Intel's SYCL backend),
     the name it always had - unless that config is another DeepSeek quant's, which stays as it is: then one of this
     quant's own (maya-deepseek-maya-s.json: maya-<its setup id>, as MiniMax's), so the quants are installed side by
     side (two used to share the one name, and the second's setup took the first off the Models page - its files then
     "files no model uses").  A quant that has a config of its own keeps it."""
-    suffix = "-hip" if pc.get("backend") == "hip" else ""
+    suffix = "-hip" if pc.get("backend") == "hip" else "-sycl" if pc.get("backend") == "sycl" else ""
     legacy = ROOT / f"maya-ds4{suffix}.json"
     own = ROOT / f"maya-{Q.setup_id('deepseek', quant) or 'deepseek-' + quant}{suffix}.json"
     if own.exists():
@@ -8952,8 +8953,10 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
+    sycl = pc.get("backend") == "sycl"   # the server names the card to the SYCL runtime by the config's "backend"
     cfg_path = ds4_config_path(pc, quant)
-    old = read_json(cfg_path if cfg_path.exists() else ROOT / ("maya-ds4-hip.json" if hip else "maya-ds4.json"))
+    old = read_json(cfg_path if cfg_path.exists() else
+                    ROOT / f"maya-ds4{'-hip' if hip else '-sycl' if sycl else ''}.json")
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
     # its layers alone).  On one GPU that group must be the GPU itself: with --tp 2 the prompt path falls
     # back to 16-token windows, and the chunked path (--threads on there) is what makes prompts fast.
@@ -8992,16 +8995,23 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         set_arg(args, "--reserve-mib", a.vram_reserve_mib)
         rmark = (mark_reserve, None, bool(hip))
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib)")
-    elif hip and "--reserve-mib" in args[:-1]:             # (kept from the config before)
-        rmark = (mark_kept_reserve, args[args.index("--reserve-mib") + 1], 1, hip_reserve_mib(pc["gpus"]))
+    elif (hip or sycl) and "--reserve-mib" in args[:-1]:     # (kept from the config before)
+        rmark = (mark_kept_reserve, args[args.index("--reserve-mib") + 1], 1,
+                 hip_reserve_mib(pc["gpus"]) if hip else sycl_reserve_mib())
     elif hip:
         mib = hip_reserve_mib(pc["gpus"])
         set_arg(args, "--reserve-mib", mib)
         rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib} MiB (the desktop and other programs on an AMD GPU allocate beside the "
            "engine; --vram-reserve-mib changes it)")
+    elif sycl:
+        mib = sycl_reserve_mib()   # (as the GLM setup's: on the xe driver a card filled to its last GiB can wedge)
+        set_arg(args, "--reserve-mib", mib)
+        rmark = (mark_reserve, mib, False)
+        ok(f"VRAM kept free on each GPU: {mib} MiB (on the xe driver a card does not refuse an allocation past its "
+           "memory - it pushes pages out instead - and one filled to its last GiB can wedge; --vram-reserve-mib changes it)")
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
-           **({"backend": "hip"} if hip else {}),
+           **({"backend": "hip"} if hip else {"backend": "sycl"} if sycl else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": dict(DS4_SAMPLING), "reasoning_effort": DS4_EFFORT,   # (the model's own, every setup)
