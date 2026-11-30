@@ -59,7 +59,7 @@ runs the reference without it.
 
     python3 sycl/tests/glm_agreement.py --pack ~/models/glm-maya-xs/pack --port <build>/maya --reference <build>/maya \
         --out <dir> [--device 0] [--cpu-lane 0|N|auto] [--run-seconds 900] [--whole-positions 600] [--decode-positions 128] \
-        [--new 64] [--max-context 4096] [--prefill auto|N|0] [--again] [--floor] [--no-heap-align] [--restarts N --probe <build>/sycl_probe]
+        [--new 64] [--max-context 4096] [--prefill auto|N|0] [--reference-prefill auto|N|0] [--again] [--floor] [--no-heap-align] [--restarts N --probe <build>/sycl_probe]
 The port's card is ONEAPI_DEVICE_SELECTOR=level_zero:<device>; the reference runs on HIP device 0. A run whose output
 is in <dir> is not made again. The verdict is <dir>/compare.json. The exit code is 0 when the port passes, 1 when it
 does not, 2 for a run that failed or a prompt too short. Without --floor the test is the argmax the same at 99.5 %
@@ -97,6 +97,12 @@ def engine_args(prefill: str) -> tuple[str, ...]:
     return ENGINE_ARGS[:at + 1] + (prefill,) + ENGINE_ARGS[at + 2:]
 TOP1_MIN = 0.995
 DLOGPROB_MAX = 0.01
+
+
+def prefill_of(build: str, prefill: str, reference_prefill: str | None) -> str:
+    """The prompt chunk the build `build` ("port" or "reference") runs with: the reference's own when one is given
+    (--reference-prefill: a build's batched prompt path against its own token-by-token one, for instance)."""
+    return reference_prefill if build == "reference" and reference_prefill is not None else prefill
 MIN_PROMPT_TOKENS = 512
 CONTINUATIONS_MIN = 3
 FLOOR_SE = 2.0
@@ -651,6 +657,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prefill", default="auto",
                     help="the engines' --prefill as both get it: auto, a chunk of tokens, or 0 (every prompt token "
                          "by token, for a reference whose prompt path cannot run)")
+    ap.add_argument("--reference-prefill", default=None,
+                    help="the reference's own --prefill when the two are to read the prompt differently (default: --prefill)")
     ap.add_argument("--new", type=int, default=64)
     ap.add_argument("--max-context", type=int, default=4096)
     ap.add_argument("--again", action="store_true", help="make every run again")
@@ -675,12 +683,14 @@ def main(argv: list[str] | None = None) -> int:
     free_at_start = free_gib(a.probe, a.device) if a.probe is not None else -1.0
     restarts_made = 0
 
+    side = {"prefill": a.prefill}  # the prompt chunk of the build the loop is on
+
     def run(exe: pathlib.Path, pack: pathlib.Path, max_context: int, env_extra: dict[str, str], args: list[str],
             log: pathlib.Path, seconds: int = RUN_SECONDS) -> tuple[int, str, float, list[str]]:
         nonlocal restarts_made
         ready = ((lambda: card_ready(a.probe, a.device, free_at_start)) if a.probe is not None else (lambda: False))
         rc, out, took, cmd, made = run_engine_restarting(a.restarts, ready, exe, pack, max_context, env_extra, args, log,
-                                                          seconds, functools.partial(run_engine, prefill=a.prefill))
+                                                          seconds, functools.partial(run_engine, prefill=side["prefill"]))
         restarts_made += made
         if made:
             print(f"glm agreement: {log.name}: restarted after {made} stall(s)", flush=True)
@@ -711,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.tokens_only:
         return 0
     for build, (exe, env_extra) in builds.items():
+        side["prefill"] = prefill_of(build, a.prefill, a.reference_prefill)
         if not exe.is_file():
             print(f"glm agreement: {exe} is not there", file=sys.stderr)
             return 2
@@ -773,7 +784,7 @@ def main(argv: list[str] | None = None) -> int:
                 path.write_text(json.dumps(ids) + "\n")
     report: dict[str, Any] = {"pack": str(a.pack), "port": str(a.port), "reference": str(a.reference), "device": a.device,
               "whole_positions": a.whole_positions, "decode_positions": a.decode_positions, "new": a.new, "cpu_lane": a.cpu_lane,
-              "prefill": a.prefill,
+              "prefill": a.prefill, "reference_prefill": a.reference_prefill,
               "run_seconds": a.run_seconds, "restarts": restarts_made, "probe": None if a.probe is None else str(a.probe),
               "reference_is_port": a.reference.resolve() == a.port.resolve(),
               "thresholds": {"top1_min": TOP1_MIN, "dlogprob_max": DLOGPROB_MAX, "min_prompt_tokens": MIN_PROMPT_TOKENS,

@@ -270,6 +270,11 @@ class OneRun(unittest.TestCase):
                                           d / "run.log", prefill="0")
         self.assertEqual((rc, cmd[7:9]), (0, ["--prefill", "0"]))
 
+    def test_the_reference_gets_its_own_prompt_setting_only_when_one_is_given(self):
+        self.assertEqual(ga.prefill_of("port", "auto", "0"), "auto")
+        self.assertEqual(ga.prefill_of("reference", "auto", "0"), "0")
+        self.assertEqual(ga.prefill_of("reference", "auto", None), "auto")
+
     def test_an_engine_on_its_stall_line_is_ended_at_once(self):
         body = ('import time\n'
                 'import sys\n'
