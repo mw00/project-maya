@@ -646,12 +646,12 @@ with the prompt settings, the five settings together, one run each, decode tok/s
 
 | Drafting | Settings | short | 4K | 32K | 100K | ~250K |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| off | none | 81.7 | 79.7 | 69.5 | 53.2 | 39.9 |
-| off | the five | 95.2 | 93.7 | 85.6 | 71.1 | 57.2 |
-| auto | none | 81.0 | 87.6 | 92.6 | 63.6 | 48.3 |
-| auto | the five | 94.3 | 87.8 | 105.2 | 76.0 | 63.3 |
+| off | none | 81.9 | 79.1 | 69.1 | 53.1 | 39.6 |
+| off | the five | 95.8 | 94.0 | 85.7 | 71.1 | 57.0 |
+| auto | none | 78.6 | 75.7 | 91.9 | 62.0 | 38.6 |
+| auto | the five | 92.9 | 87.2 | 105.0 | 76.5 | 65.5 |
 
-With drafting auto at 4K the drafter's window no longer pays against the faster plain tokens (87.8, below 93.7 with drafting off): not investigated. On code-agent text
+(v1.1.86, `main` against the branch, one run each; `main`'s auto figure at ~250K is below its own drafting-on figure, 49.2, and v1.1.84's 48.3, so that cell overstates the gain.) With drafting auto at 4K the drafter's window pays little against the faster plain tokens (87.2, below 94.0 with drafting off): not investigated. On code-agent text (measured on v1.1.84)
 (a source file as the context, asked to reproduce a function and write a variant, 400 tokens) `--drafting auto` went from 162 / 104 / 62 to 195 / 138 / 82 tok/s at
 about 25K / 100K / 190K tokens. On one card `IK2_TIER_REFRESH=1` refreshes the VRAM tier from recent misses every 100 tokens (it keeps every expert pinned in RAM,
 as `IK2_PIN_ALL=1`; on v1.1.84 one card, decode 100K / 250K 38.0 / 27.9 on `main`, 40.9 / 29.3 with the defaults, 40.5 / 29.7 with it: no gain over the defaults) and the offload lane's GPU kernels read NVFP4 rows through shared
