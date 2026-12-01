@@ -76,12 +76,12 @@ on this port.
 - `probe/sycl_probe.cpp` - each GPU's name, memory and free memory, the PCIe copy rates, the device read bandwidth, the
   card-to-card copy.
 - `native/` - what is written for this backend by hand: what a CUDA or HIP build takes from a library this port does
-  not have. `mmq_absent.cpp` answers the part of the MMQ interface (`include/maya/prefill/moe_mmq.hpp`,
-  `moe_mmq_strata.hpp`) that `src/prefill/prefill.cpp`'s own block for a build without the MMQ sources leaves open:
-  every query no, so the GLM prompt path takes its branch for that ("the prompt runs token by token"). The prompt
-  gets a fast path again once llama.cpp's MMQ prompt kernels are ported: ggml-cuda's `mmq.cuh` for the packs' types,
-  about 6500 lines with their headers, which a CUDA or HIP build compiles into `maya_mmq` from a patched copy of
-  ggml's sources.
+  not have. `mmq.cpp` is the twin of the MMQ interface (`include/maya/prefill/moe_mmq.hpp`, `moe_mmq_strata.hpp`) that
+  a CUDA or HIP build compiles into `maya_mmq` from a patched copy of ggml's sources: for the packs' four weight types
+  (IQ1_S, IQ2_XXS, IQ3_XXS, IQ2_S) the activations quantized to q8_1 as ggml-cuda's MMQ does, the expert products on the
+  card's matrix units (a SIMD product beside them gives the same bits), and the helpers the prompt path calls: the gate
+  and up products gathered, SwiGLU, the gather of the rows, an index vector. `tests/mmq_parity.dp.cpp` (`mmq_parity`,
+  the label `sycl_glm`) holds all of it against the host and the two products against each other; `--bench` times them.
 
 ## Build and test
 
@@ -491,6 +491,20 @@ the tables are plain `const` arrays that device code can index.
   `ds4_route_count` and `ds4_multi_attn_test`; the gguf test's lanes by hand pass too (a plain run, `--parity`,
   `--mx-lane`, `--lane`, `--trims`, `--kv`, `--persist`, `--q8k`, `--rows`); `--ar` and `--devices` need the second
   card. Two rules of the tool exist for this engine, 25 and 26 under "What the tool gets wrong".
-- Not yet: a fast path for the prompt (`native/mmq_absent.cpp`: the prompt runs token by token until llama.cpp's MMQ
-  prompt kernels are ported), exl3's multi-token expert kernels (a 4 KB argument block by value), the tensor-core
-  paths, and any tuning for the card.
+- The prompt's expert products (2026-12-01): `native/mmq.cpp`, the twin of the MMQ interface for the packs' four types
+  (IQ1_S, IQ2_XXS, IQ3_XXS, IQ2_S), so the GLM prompt path takes its branch for every expert layer (until then the prompt
+  ran token by token: the engine's startup named the two layers in types the twin did not read, blk.3 and blk.44). The
+  quantizer gives ggml-cuda's q8_1 blocks bit for bit (133,936 in the test); the product runs on the card's matrix units
+  (8 rows by 16 weight rows by 32 a step, a sub-group of 16) and has the same bits as the SIMD product written beside
+  it in all 384 products of `mmq_parity`. `mmq_parity --bench`, 8 experts of 256 rows: 2,081 GMAC/s for the GLM
+  gate/up product of 4096 by 4096 (the SIMD product: 337), 2,347 for the GLM down product, 2,244 and 3,035 for
+  DeepSeek's two, 1,853 for the GLM gate/up product in IQ3_XXS and 1,398 in IQ2_S (two scales a sub-block: two
+  products). Half of the product's time is the decode of the weight bytes, five small loads a work-item a step: the
+  first item of the tuning to come. `MAYA_SYCL_MMQ_SIMD=1` keeps the SIMD product.
+- The compiler and a product's elements (icpx 2026.2): two ways of reading them are miscompiled, silently, just in time
+  and ahead of time alike - copied into an array before use (every row of a tile then gets the last row's product), and
+  two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and
+  passes each element into its row's expression as it is read; `mmq_parity` holds the two products against each other
+  on every product, which is what catches a slip.
+- Not yet: the twin's grouped gate-and-up product (`run_glu`), exl3's multi-token expert kernels (a 4 KB argument
+  block by value), the tensor-core paths, and any tuning for the card.
