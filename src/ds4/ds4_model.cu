@@ -1445,6 +1445,9 @@ struct Model::Impl {
     // st2 with events cost more than it hid (+18 us a layer at T 3).  The same bytes; every row's x, not only the rows
     // with a pick off the card
     bool x_early = false;
+    // DS4_KV_ONE=1 (opt-in): attn_core's ring_to_ext, KV rows' finish and ext_to_ring in one launch (kv_rows), the same
+    // bits - two launches fewer a layer (333a-337a: 3.1 + 4.8 + 3.0 us of kernels and two ~3 us gaps at T 3)
+    bool kv_one = false;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3868,6 +3871,14 @@ struct Model::Impl {
             x_early = v[0] == '1';
             if (x_early)
                 std::fprintf(stderr, "ds4: a decode window's x into the request beside the router's dots (DS4_X_EARLY=1)\n");
+        }
+        if (const char* v = ds4_env("DS4_KV_ONE")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_KV_ONE=") + v + ": 1 or 0";
+                return false;
+            }
+            kv_one = v[0] == '1';
+            if (kv_one) std::fprintf(stderr, "ds4: the window's KV rows in one launch (DS4_KV_ONE=1)\n");
         }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
@@ -22761,7 +22772,6 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
-        ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -22771,8 +22781,15 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
-        finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        // (DS4_KV_ONE: the three in one launch where it covers the case; a DSpark block keeps its ring as it was)
+        if (!(kv_one && !l.mtp &&
+              kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk,
+                      spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr, s))) {
+            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
+            finish(kvr, T, HD, HD, fk, s);
+            if (!l.mtp)
+                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        }
         AttnRows ar;
         for (int t = 0; t < T; ++t) {
             if (l.mtp) {

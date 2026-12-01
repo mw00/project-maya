@@ -2827,6 +2827,25 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
     const int t = blockIdx.x;
     ext_row_to_ring(ext + (size_t) (n + t) * d, ring, p0, n, T, t, d, backup);
 }
+// (DS4_KV_ONE) attn_core's ring_to_ext, the window's KV rows' finish and ext_to_ring in one launch of n blocks: block r
+// reads the ring's row r into ext (ring_to_ext_kernel's), and a block r < T then finishes KV row r into ext row n + r
+// (finish_kernel<false>'s, f.dst) and writes that row into the ring at p0 + r (ext_to_ring_kernel's) - the slot it read
+// first, so a barrier between each step; the three kernels' functions on the same rows: the same bits, two launches
+// fewer
+__global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16_t* __restrict__ ext, long long p0, int n,
+                                                           int d, float* x, int len, long long stride, Finish f, int T,
+                                                           uint8_t* __restrict__ backup) {
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.x;
+    ring_row_to_ext(ring, ext + (size_t) r * d, p0 - n + r, n, d);
+    if (r >= T) return;
+    __syncthreads();   // (the ring's row r read before it is replaced)
+    finish_vec<false>(x + (long long) r * stride, len, f, f.rd > 0 ? f.pos + (r / f.vpp) * f.pos_step : 0,
+                      f.dst != nullptr ? f.dst + (long long) r * f.dst_stride : nullptr, r);
+    __syncthreads();   // (ext row n + r written before it is read)
+    ext_row_to_ring(ext + (size_t) (n + r) * d, ring, p0, n, T, r, d, backup);
+}
 // (DS4_MULTI_ATTN) block (t, k): run k's row t (past its rows: nothing)
 __global__ void __launch_bounds__(kThreads) ext_to_ring_runs_kernel(const RingRuns rr, const uint16_t* __restrict__ ext,
                                                                     int n, int d) {
@@ -5176,6 +5195,13 @@ void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cuda
     int tmax = 0;
     for (int k = 0; k < r.runs; ++k) tmax = std::max(tmax, r.T[k]);
     if (tmax > 0) pdl_launch(ext_to_ring_runs_kernel, dim3(tmax, r.runs), kThreads, 0, s, r, ext, n, d);
+}
+bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
+             const Finish& f, uint8_t* backup, cudaStream_t s) {
+    if (d % 32 != 0 || T < 1 || T > n || len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1)
+        return false;
+    pdl_launch(kv_rows_kernel, n, kThreads, 0, s, ring, ext, (long long) p0, n, d, x, len, stride, f, T, backup);
+    return true;
 }
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s, uint8_t* backup) {
     if (d % 32 != 0) {
