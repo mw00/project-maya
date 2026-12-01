@@ -14,8 +14,9 @@ static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 // Blocks 0 and 8 update the same accumulator. The second dot is
 // 12 * (127 + 127 + 87) + 5 = 4097, a double-rounding witness with the first block's addend.
 static void check_rounding_dispatch() {
-    constexpr int width = 288, row_bytes = width / 32 * 17;
-    constexpr int qbytes = 384, scale_lanes = 16;
+    // Two full groups so every vector tier can run the witness.
+    constexpr int width = 512, row_bytes = width / 32 * 17;
+    constexpr int qbytes = width, scale_lanes = width / 32;
     std::vector<uint8_t> weights(row_bytes), act(gg::mx_act_bytes(width));
     for (int offset = 0; offset < row_bytes; offset += 17) weights[offset] = 128;
     weights[1] = 1;
@@ -45,7 +46,9 @@ static void check_rounding_dispatch() {
     if (bits(reference) != bits(std::fma(a, b, c)) || bits(reference) == bits(rounded))
         throw std::runtime_error("invalid row double-rounding witness");
     const char* opt_in = std::getenv("DS4_MX_FMA_UNGUARDED");
-    const bool unguarded = opt_in && std::strcmp(opt_in, "1") == 0 && gg::mx_fast_fma_active();
+    const int tier = gg::mx_tier();
+    const bool configurable_fma = tier == gg::kMxScalar || tier == gg::kMxSsse3;
+    const bool unguarded = configurable_fma && opt_in && std::strcmp(opt_in, "1") == 0 && gg::mx_fast_fma_active();
     gg::mx_rows(weights.data(), row_bytes, width, 0, 1, activation, 1, got);
     if (bits(result) != bits(unguarded ? rounded : reference))
         throw std::runtime_error("wrong FMA mode on row double-rounding witness");
@@ -70,6 +73,16 @@ static void check_rounding_dispatch() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::strcmp(argv[1], "--require-avx1") == 0) {
+            if (!gg::mx_tier_ok(gg::kMxAvx1)) {
+                std::puts("SKIP: AVX1 tier is unavailable");
+                return 77;
+            }
+            if (gg::mx_tier() != gg::kMxAvx1)
+                throw std::runtime_error("AVX1 was supported but not selected");
+            if (!d::fast_fma_environment_ok())
+                throw std::runtime_error("AVX1 test requires round-to-nearest without FTZ/DAZ");
+        }
         const char* fast_setting = std::getenv("DS4_MX_FAST_FMA");
         const bool expected_fast = fast_setting ? std::strcmp(fast_setting, "1") == 0
                                                 : gg::mx_tier() == gg::kMxSsse3;
