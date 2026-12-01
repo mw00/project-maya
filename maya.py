@@ -7742,6 +7742,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             res = MB.summarize([run], prompts)
             drafting = MB.drafting_choice(args, cfg.get("env") or {}, run["engine_lines"], res["answers"],
                                         config_family(cfg))
+            if cfg.get("backend") == "intel" and drafting == "drafting auto":   # (auto: plain decoding there)
+                drafting = "no drafting"
             new = sorted(set(MB.learned_listing(ROOT, cfg)) - set(before))
             if new:                              # (a first start here: it measured this PC - not a speed number yet)
                 warn("this was the model's first start here: it measured this PC and wrote " +
@@ -7870,6 +7872,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     for side, root, ver in (("other", other, o_ver), ("this", ROOT, version)):
         drafting = MB.drafting_choice(args, cfg.get("env") or {}, runs[side][0]["engine_lines"], res[side]["answers"],
                                         config_family(cfg))
+        if cfg.get("backend") == "intel" and drafting == "drafting auto":   # (auto: plain decoding there)
+            drafting = "no drafting"
         records.append(MB.record_line(dict(base, config=bench_config_text(cfg, ctx, drafting),
                                            commit=MB.commit_of(root), version=ver, decode=res[side]["decode"],
                                            prompt=res[side]["prompt"], note=f"A/B {rounds} rounds")))
