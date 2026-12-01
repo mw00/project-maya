@@ -15,12 +15,14 @@ on this port.
   twin stops the configure, naming all of them and the command that makes them. Every source of the port's targets,
   twin or not, is written to `<build>/sycl-units.txt`: the list of the one tool run that makes the twins.
 - `include/dpct/` - Intel's SYCLomatic 2025.3 helper headers, vendored (Apache 2.0 with LLVM exceptions,
-  `LICENSE.TXT`). `tools/fixups.py` changes four places in them: the capability the helpers assume (`dpct.hpp`),
-  and in `device.hpp` the capability a device reports at run time, the lifetime of the one device manager, and the event
+  `LICENSE.TXT`). `tools/fixups.py` changes five places in them: the capability the helpers assume (`dpct.hpp`),
+  and in `device.hpp` the capability a device reports at run time, the lifetime of the one device manager, the event
   `sync_barrier` records again on a stream (pass 2e: the one recorded before is kept by the thread that recorded it,
   the newest 512, because this runtime hands a released event to the next command at once while a stream's wait for
   the old record may still be queued on the device; maya-ds4's prompt in chunks stopped for good on it, see "What the
-  port assumes about the device"). The tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
+  port assumes about the device"), and `destroy_queue()`, which leaves the device's own two queues alone (pass 2f: a
+  null stream is the in-order queue after the migration, and a teardown's `if (s) destroy_queue(s)` met it in every
+  stream no prompt had made; destroyed, the next use of it was a jump through freed memory). The tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
   links `maya_sycl_engine` does so with `-qmkl=sequential`.
 - `include/maya/` - the port's own headers, and the project headers the tool had to change. First on the include
   path, so a header here shadows its `../include/maya` namesake.
@@ -361,7 +363,9 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   are synchronous (5, 5b); a queue query keeps its answer, in `cudaStreamQuery`'s own codes, wherever the answer is
   used - assigned, compared, or the value of a conditional - and a queue reached through one of its members is a
   queue too (23; the last two shapes and the member since 2026-11-30, from ds4's health probe, its flow pump and
-  its waits that fall back to the stream).
+  its waits that fall back to the stream). The device's own two queues are nobody's to destroy (2f, since 2026-12-01):
+  a null stream is the in-order queue, and a teardown's `if (s) destroy_queue(s)` met it in every stream no prompt
+  had made - the engine ended with 139 on QUIT after a start that served nothing.
 - The capability, at compile time (2) and at run time (2c).
 - Arithmetic the tool spells the CUDA way or rewrites loosely: the rounded intrinsics (3, 15), `__ldg` through a
   cast, where it drops a cast to float and reads one byte (20: the CUDA source decides, and a shape the pass does not

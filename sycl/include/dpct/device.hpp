@@ -626,6 +626,11 @@ public:
 
   void destroy_queue(sycl::queue *&queue) {
     std::lock_guard<mutex_type> lock(m_mutex);
+    // The device's own two queues are nobody's to destroy (tools/fixups.py, pass 2f): a null stream is the
+    // in-order one after the migration, and a teardown's `if (s) destroy_queue(s)` met it in every s no prompt
+    // had made a stream of its own for.
+    if (queue == _q_in_order || queue == _q_out_of_order)
+      return;
     _queues.erase(std::remove_if(_queues.begin(), _queues.end(),
                                   [=](const std::shared_ptr<sycl::queue> &q) -> bool {
                                     return q.get() == queue;

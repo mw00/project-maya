@@ -538,6 +538,26 @@ edit("include/dpct/device.hpp", replaced(
     "  *event_ptr = std::move(recorded);\n"
     "}\n"))
 
+# 2f. A stream that stayed null is the in-order queue after the migration, and `if (s) cudaStreamDestroy(s)` is then
+#     `if (s) destroy_queue(s)` with that queue in s: a teardown of a state no prompt had made a stream for destroyed
+#     the device's own queue, and the next use of it was a jump through freed memory (maya ended with 139 on QUIT
+#     after a start that served no prompt, 2026-12-01: the prompt state's teardown; the model's own destructor does
+#     the same on every exit). The library's destroy_queue() erases the queue's owner from the device's list, so it
+#     is where the device's two queues are known to be nobody's to destroy: it leaves them, and the caller's pointer
+#     as it was, which is the port's word for a stream never made.
+edit("include/dpct/device.hpp", replaced(
+    "  void destroy_queue(sycl::queue *&queue) {\n"
+    "    std::lock_guard<mutex_type> lock(m_mutex);\n"
+    "    _queues.erase(",
+    "  void destroy_queue(sycl::queue *&queue) {\n"
+    "    std::lock_guard<mutex_type> lock(m_mutex);\n"
+    "    // The device's own two queues are nobody's to destroy (tools/fixups.py, pass 2f): a null stream is the\n"
+    "    // in-order one after the migration, and a teardown's `if (s) destroy_queue(s)` met it in every s no prompt\n"
+    "    // had made a stream of its own for.\n"
+    "    if (queue == _q_in_order || queue == _q_out_of_order)\n"
+    "      return;\n"
+    "    _queues.erase("))
+
 # 3. CUDA intrinsics and type spellings that dpct left in the text. The explicitly rounded ones keep their rounding
 #    (sycl/include/maya/sycl_math.hpp: a plain + could be fused with a neighbouring product into one FMA). There is
 #    no __nanosleep on SYCL: a spin stays a spin. __trap() marks a tensor-core path that is compiled but cannot be

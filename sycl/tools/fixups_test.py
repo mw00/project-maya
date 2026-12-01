@@ -158,6 +158,17 @@ class VendoredDeviceHeader(unittest.TestCase):
         "  *event_ptr = queue->single_task([=]() {});\n"
         "#endif\n"
         "}\n")
+    # The device's queues as the tool library ships them: destroy_queue() takes its owner off the device's list.
+    DESTROY_QUEUE = (
+        "  void destroy_queue(sycl::queue *&queue) {\n"
+        "    std::lock_guard<mutex_type> lock(m_mutex);\n"
+        "    _queues.erase(std::remove_if(_queues.begin(), _queues.end(),\n"
+        "                                  [=](const std::shared_ptr<sycl::queue> &q) -> bool {\n"
+        "                                    return q.get() == queue;\n"
+        "                                  }),\n"
+        "                   _queues.end());\n"
+        "    queue = nullptr;\n"
+        "  }\n")
     HEADER = (
         "#include <sycl/sycl.hpp>\n#include <cstdlib>\n#include <string>\nnamespace dpct {\nnamespace detail {\n" + SIGNATURE +
         "  // Version string has the following format:\n"
@@ -191,7 +202,7 @@ class VendoredDeviceHeader(unittest.TestCase):
         "    static dev_mgr d_m;\n"
         "    return d_m;\n"
         "  }\n"
-        "};\n" + SYNC_BARRIER + "} // namespace dpct\n")
+        "};\n" + SYNC_BARRIER + DESTROY_QUEUE + "} // namespace dpct\n")
 
     def test_a_device_reports_the_capability_the_port_compiles_for(self):
         with scratch_sycl("int x;\n", self.HEADER) as root:
@@ -237,6 +248,23 @@ class VendoredDeviceHeader(unittest.TestCase):
                 "  *event_ptr = std::move(recorded);\n"
                 "}\n", text)
             self.assertNotIn("*event_ptr = queue->", text)
+
+    def test_the_devices_own_queues_are_nobodys_to_destroy(self):
+        # A stream a null one migrates to is the device's in-order queue, and a teardown's `if (s) destroy_queue(s)`
+        # met it in every stream no prompt had made (pass 2f): destroying it left every later use of it a jump
+        # through freed memory.
+        with scratch_sycl("int x;\n", self.HEADER) as root:
+            first = run_fixups(root, "src/x.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            text = (root / "include/dpct/device.hpp").read_text()
+            at = text.index("void destroy_queue(sycl::queue *&queue) {")
+            body = text[at:text.index("_queues.erase(", at)]
+            statements = [line for line in body.splitlines() if line.strip() and not line.strip().startswith("//")]
+            self.assertEqual(statements[-2:], ["    if (queue == _q_in_order || queue == _q_out_of_order)", "      return;"])
+            self.assertEqual(text.count("queue = nullptr;"), 1)
+            again = run_fixups(root, "src/x.cpp")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
             self.assertIn("  if (recorded == sycl::event{})\n    return;\n", text)
             self.assertNotIn("if (!recorded)", text)
             self.assertIn("if (kept.size() > 512)\n    kept.pop_front();\n", text)
