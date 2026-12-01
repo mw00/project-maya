@@ -78,7 +78,8 @@ on this port.
   It reads the build's `compile_commands.json`, so configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`.
 - `tools/get-cuda-headers.sh` - the CUDA 12 headers dpct needs to parse (NVIDIA's pip wheels; dpct stops at CUDA 12.9).
 - `tools/Dockerfile` - the dev image with dpct (`docker build -t maya-sycl-dev:latest sycl/tools`).
-- `probe/sycl_probe.cpp` - each GPU's name, memory and free memory, the PCIe copy rates, the device read bandwidth, the
+- `probe/sycl_probe.cpp` - each GPU's name, memory and free memory, the PCIe copy rates, whether the RAM tier's memory
+  can be held there and at what copy rates (`include/maya/sycl_held_memory.hpp`), the device read bandwidth, the
   card-to-card copy.
 - `native/` - what is written for this backend by hand: what a CUDA or HIP build takes from a library this port does
   not have. `mmq.cpp` is the twin of the MMQ interface (`include/maya/prefill/moe_mmq.hpp`, `moe_mmq_strata.hpp`) that
@@ -98,7 +99,7 @@ bash sycl/tools/build.sh -j 12 all
 ctest --test-dir build-sycl -R 'sycl_(fixups|migrate|sources)_selftest' --output-on-failure
 ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_parity --output-on-failure
 cmake --build build-sycl --target maya                  # the engine, and its program
-cmake --build build-sycl --target glm_layer_graph_test glm_model_test glmd_ref_parity glmd_width_gpu_test
+cmake --build build-sycl --target glm_layer_graph_test glm_model_test glmd_ref_parity glmd_width_gpu_test held_memory_test
 ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_glm --output-on-failure
 ```
 
@@ -108,7 +109,9 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   `glm_kv_stream_parity`, `glm_dsa_parity`) and four of maya's own tests on twins of their sources, registered as maya
   registers them: `glm_layer_graph_test` (a layer's graph captured and replayed), `glm_model_test --selftest` (the whole
   synthetic model of `data/glm5-synth.gguf` against its oracle dumps, run from maya's root), `glmd_ref_parity` and
-  `glmd_width_gpu_test`. Each ends with 77, a skip to ctest, when no GPU is visible to it.
+  `glmd_width_gpu_test`. Each ends with 77, a skip to ctest, when no GPU is visible to it. The port's own
+  `held_memory_test` has the label too: the RAM tier's held host memory on the card (odd sizes, the card's read of a
+  pattern against the processor's sum, freed and taken again), which ends with 77 where that memory cannot be held.
 - The reference agreement on the real pack is `tests/glm_agreement.py`: four requests of 512+ tokens and four short
   ones, rendered through the pack's chat template with maya's tokenizer, run through this port's `maya` and through
   maya's HIP build with the arguments maya.py hands them, one engine at a time (a run pins 47.4 GB). Each long prompt
@@ -281,7 +284,8 @@ header as text: a failed launch throws from the launch in SYCL, so the failure e
 instead of maya's own, and nothing passes silently. And SYCL has no call to register existing host memory for the
 device: the tool wrote 0 for the two `cudaHostRegister` calls of the GLM fast path's NUMA-placed RAM tier, where pass
 4l puts a failure, so maya's own fallback takes the tier: the runtime's pinned host memory (`sycl::malloc_host`, which
-every `cudaHostAlloc` of the twins became).
+every `cudaHostAlloc` of the twins became) - and, since 2026-12-01, the tier's own pinning allocations are held memory
+where the system can hold it ("What the tool gets wrong": the RAM tier's host memory).
 
 The same 6.1 is what a device answers at run time (pass 2c). maya's launchers ask the device for its compute
 capability in 21 places and pick their kernel by the answer; they have to pick the ones that were compiled. Left to
@@ -466,6 +470,24 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   the driver's execution lock (the host expert tier is mapped from `/dev/dri/renderD128`), and a replayed layer is one
   execution that holds the lock - each layer to the spin's bound. A direct launch is one short execution, and the
   faults pass between them (the same prompt: 7.9 tok/s; 2026-12-01).
+- The RAM tier's host memory (`glm_fast_path.dp.py`, 2026-12-01): maya pins it as page-locked memory, one address
+  for the card and for the processor's lane, and the port took the runtime's host allocation for it. On an Intel card
+  under the xe driver that is a buffer object of system memory, and every such object of a process is the driver's
+  shrinker's to back up whenever the kernel reclaims for a large-page allocation - any program's - after which a
+  fault on the tier waits for the card job holding the object. The lane must fault every page of every expert: with
+  the graphs already off, two of nine starts stood at 3.7 to 8.5 s a token after a prompt read in batches. No process
+  can ask the driver for an object it may not take, and plain memory is no answer on this card (its pages move toward
+  the card once the card has read them, and the processor reading while the card first takes a page costs the card
+  its job). So the tier comes from `maya::gpuport::held_malloc()` (`include/maya/sycl_held_memory.hpp`): the pages
+  of a memory file, held by the kernel's exporter (`/dev/udmabuf`) and imported by the runtime as host memory, which
+  binds it at the processor's address as it binds its own - one address still, so no kernel, table or the helper
+  link changes. An import may not be larger than the card's largest allocation, so a tier is pinned in pieces of
+  `held_piece_mb()` (16 GiB at most). Each allocation asks the card to read back a page the processor wrote; where
+  any of it is missing the tier is the runtime's memory as before, and the engine says so once (`MAYA_HOST_HELD=0`
+  asks for that). In the engine the prompt takes 115 to 122 s and the decode 172 to 216 ms a token, as on the
+  runtime's memory, and its driver objects are 1.2 to 1.6 GiB where they were 48.7 GB; under a provoker that presses
+  until 1.5 GiB is left and stands there for 90 s, 800 tokens came in 95.7 s with the held files, the other objects
+  and the shared memory unmoved by a sample (`tests/held_memory_test` is the test; 2026-12-01).
 - A header is not a function of its source either ("Regenerating a twin"): where the tool's text for one is broken,
   the twin's file under `tools/fixups.d/` puts it right (`glmd_rope.dp.hpp.py`: the `#elif` and `#else` the tool
   leaves dangling in a device copy, and CUDA's `sincosf`).

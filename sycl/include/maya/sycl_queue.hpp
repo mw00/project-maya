@@ -241,6 +241,10 @@ inline void host_free_polled(void* p, sycl::queue& q) {
 }
 }  // namespace maya::gpuport
 
+// ---- host memory that holds still: the RAM tier's (a memory file's pages, held by the kernel's exporter and imported
+// by the runtime at the processor's address)
+#include "maya/sycl_held_memory.hpp"
+
 // The kernel driver of the Intel GPU ("xe", "i915", or "" when unknown), from sysfs.  The driver decides what the GPU
 // may read: an Arc A750 (i915) reads ordinary host memory a kernel is handed; an Arc Pro B70 (xe) page-faults on it
 // (ccs0, FaultType 0, address in the CPU's mmap range) and the card times the job out.

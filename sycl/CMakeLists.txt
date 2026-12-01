@@ -457,6 +457,13 @@ if(MAYA_SYCL_PARITY)
     add_test(NAME glmd_width_gpu_test COMMAND glmd_width_gpu_test)
     set_tests_properties(glmd_width_gpu_test PROPERTIES LABELS sycl_glm TIMEOUT 1500 SKIP_RETURN_CODE 77)
 
+    # the port's own: held host memory on the card (include/maya/sycl_held_memory.hpp), which the GLM engine's RAM tier
+    # is made of where it can be had. It needs a GPU and no model, and skips where the memory cannot be held.
+    add_executable(held_memory_test tests/held_memory.cpp)
+    target_link_libraries(held_memory_test PRIVATE maya_sycl_kernels)
+    add_test(NAME held_memory_test COMMAND held_memory_test)
+    set_tests_properties(held_memory_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # --- the DeepSeek engine's GPU tests (the label sycl_ds4) ---------------------------------------------
     # maya's own, on twins of their sources, as maya registers them (root CMakeLists.txt): ds4_gguf_test, which maya
     # builds without a ctest of its own (its lanes are run by hand, docs/SETTINGS.md), ds4_route_count, and

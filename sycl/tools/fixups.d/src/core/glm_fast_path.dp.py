@@ -41,12 +41,64 @@ def no_device_spin(s):
     return SPUN.sub("", s, count=1)
 
 
-# maya releases through cudaFreeHost what pin_alloc took through cudaHostAlloc (the twin's sycl::malloc_host). The
-# tool wrote the C allocator's free(p) for that release, and the C allocator faults on the runtime's memory: the first
-# run of the real model on the card died at the RAM tier's first probe (gdb, 2026-11-26).
-PIN_FREE = ("static void pin_free(void* p, size_t bytes) {\n    free(p);\n",
-            "static void pin_free(void* p, size_t bytes) {\n"
-            "    sycl::free((void *) p, dpct::get_in_order_queue());\n")
+# maya releases through cudaFreeHost what pin_alloc took through cudaHostAlloc. The tool wrote the C allocator's
+# free(p) for that release, and the C allocator faults on the runtime's memory: the first run of the real model on the
+# card died at the RAM tier's first probe (gdb, 2026-11-26). The runtime freed it since - and the tier's memory is held
+# since 2026-12-01 (HELD_ALLOC below), and what is held is released by the port's function, which gives the runtime's
+# own memory to the runtime. So the function takes the tool's text, the runtime's free and its own.
+PIN_FREE_TOOL = "static void pin_free(void* p, size_t bytes) {\n    free(p);\n"
+PIN_FREE_RUNTIME = "static void pin_free(void* p, size_t bytes) {\n    sycl::free((void *) p, dpct::get_in_order_queue());\n"
+PIN_FREE_HELD = "static void pin_free(void* p, size_t bytes) {\n    maya::gpuport::held_free((void *) p, dpct::get_in_order_queue());\n"
+
+
+def pin_free(s):
+    for have in (PIN_FREE_TOOL, PIN_FREE_RUNTIME):
+        if have in s:
+            return s.replace(have, PIN_FREE_HELD)
+    if PIN_FREE_HELD in s:
+        return s
+    raise SystemExit("fixups: pin_free no longer opens as it did (tools/fixups.d/src/core/glm_fast_path.dp.py)")
+
+
+# maya's RAM tier is page-locked host memory: the card copies experts out of it and the processor's lane reads them in
+# place, by one address on both sides. The port took the runtime's host allocation for it, which on an Intel card under
+# the xe driver is a buffer object that the driver's shrinker backs up whenever the kernel reclaims for a large-page
+# allocation - any program's - and from then on the lane's every page fault waits for the card job holding the object:
+# two of nine starts stood at 3.7 to 8.5 s a token after a prompt (G008, 2026-12-01). No process can ask for an object
+# the driver may not take. So the port takes the tier from maya::gpuport::held_malloc (include/maya/
+# sycl_held_memory.hpp): the pages of a memory file, held by the kernel's exporter and imported by the runtime at the
+# processor's address, nothing the shrinker sees - measured the object's equal on the card and 66 to 67 GB/s on the
+# processor, and unmoved by the provocation that backed 18 GB of the object up and took the card's job. Where it
+# cannot be had the function answers with the runtime's own memory, as before.
+HELD_ALLOC = (
+    "    const dpct::err0 e =\n"
+    "        DPCT_CHECK_ERROR(*p = (void *)sycl::malloc_host(\n"
+    "                             bytes, dpct::get_in_order_queue()));\n",
+    "    const dpct::err0 e =\n"
+    "        DPCT_CHECK_ERROR(*p = (void *)maya::gpuport::held_malloc(\n"
+    "                             bytes, dpct::get_in_order_queue()));\n")
+# One import of held memory may not be larger than the card's largest allocation (22.7 GiB on the Arc Pro B60: 22 GB
+# imports, 24 GB is refused), where the runtime's own host memory is not so bound. maya pins a tier class in pieces of
+# MAYA_GLM_PIN_PIECE_MB, 1024 on Windows (a block of many GB takes far more of Windows' per-process pinning budget than
+# its size) and in one block elsewhere: on the port the one block is the held pieces' size where memory can be held,
+# and one block as before where it cannot.
+HELD_PIECES = (
+    "#ifdef _WIN32\n"
+    "                                                                          : 1024;\n"
+    "#else\n"
+    "                                                                          : 0;\n"
+    "#endif\n",
+    "#ifdef _WIN32\n"
+    "                                                                          : 1024;\n"
+    "#else\n"
+    "                                                                          : maya::gpuport::held_piece_mb(dpct::get_in_order_queue());\n"
+    "#endif\n")
+# maya's own teardown frees each piece of the tier with cudaFree, beside the pin_free above. The port's line freed it
+# through the runtime, which releases held memory too but leaves its file and its export handle open for the rest of
+# the process, in the holder's bookkeeping: so that line goes through the port's function as well.
+HELD_TEARDOWN = (
+    "                sycl::free(R.part(i), dpct::get_in_order_queue());\n",
+    "                maya::gpuport::held_free(R.part(i), dpct::get_in_order_queue());\n")
 
 
 # The stall line names the last route and the last disk answer. On this backend a token also stood still between two
@@ -133,7 +185,10 @@ GRAPH_DEFAULT_SAID = (
 
 
 def apply(edit, sub, replaced, calls):
-    edit(replaced(*PIN_FREE))
+    edit(pin_free)
+    edit(replaced(*HELD_ALLOC))
+    edit(replaced(*HELD_PIECES))
+    edit(replaced(*HELD_TEARDOWN))
     edit(replaced(*DIRECT_LAUNCHES))
     edit(replaced(*GRAPH_DEFAULT_SAID))
     edit(replaced(*STALL))

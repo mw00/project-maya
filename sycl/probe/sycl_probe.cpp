@@ -1,6 +1,8 @@
 // probe.cpp - B60 feasibility probe: device list, PCIe bandwidth, on-device read bandwidth, card-to-card copy.
 // `--free`: the device list alone - nothing is allocated, so it can be asked while an engine runs on a card.
 #include <sycl/sycl.hpp>
+
+#include "maya/sycl_held_memory.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -66,6 +68,29 @@ int main(int argc, char** argv) {
             }
             std::printf("[%zu] H2D pinned %.2f GB/s | H2D pageable %.2f GB/s | D2H pinned %.2f GB/s\n", i,
                         n / h2d_pin / 1e6, n / h2d_page / 1e6, n / d2h_pin / 1e6);
+            // the RAM tier's memory (include/maya/sycl_held_memory.hpp): whether this card here can hold it, a GiB of
+            // it taken and timed, and its copies beside the runtime's own above
+            {
+                const auto th = clk::now();
+                char* held = static_cast<char*>(maya::gpuport::held_malloc(n, *q));
+                const double took = ms_between(th, clk::now());
+                const double piece = double(maya::gpuport::held_piece_mb(*q)) / 1024.0;
+                if (held == nullptr)
+                    std::printf("[%zu] held host memory: none given\n", i);
+                else if (!maya::gpuport::is_held(held))
+                    std::printf("[%zu] held host memory: no, the runtime's own (a piece could be %.1f GiB)\n", i, piece);
+                else {
+                    std::memset(held, 1, n);
+                    double h2d_held = 1e9, d2h_held = 1e9;
+                    for (int r = 0; r < 3; ++r) {
+                        auto t0 = clk::now(); q->memcpy(dev, held, n).wait(); h2d_held = std::min(h2d_held, ms_between(t0, clk::now()));
+                        auto t1 = clk::now(); q->memcpy(held, dev, n).wait(); d2h_held = std::min(d2h_held, ms_between(t1, clk::now()));
+                    }
+                    std::printf("[%zu] held host memory: yes, a piece of at most %.1f GiB (1 GiB in %.2f s) | H2D held %.2f GB/s | "
+                                "D2H held %.2f GB/s\n", i, piece, took / 1e3, n / h2d_held / 1e6, n / d2h_held / 1e6);
+                }
+                maya::gpuport::held_free(held, *q);
+            }
             {
                 const size_t cnt = gib / sizeof(float);
                 float* buf = malloc_device<float>(cnt, *q);

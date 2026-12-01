@@ -654,7 +654,7 @@ static dpct::err0 pin_alloc(void **p, size_t bytes, unsigned flags) try {
     static const int64_t cap = getenv("MAYA_GLM_PIN_CAP_MB") ? std::atoll(getenv("MAYA_GLM_PIN_CAP_MB")) << 20 : -1;
     if (cap >= 0 && g_pin_held + (int64_t)bytes > cap) return 2;
     const dpct::err0 e =
-        DPCT_CHECK_ERROR(*p = (void *)sycl::malloc_host(
+        DPCT_CHECK_ERROR(*p = (void *)maya::gpuport::held_malloc(
                              bytes, dpct::get_in_order_queue()));
     if (e == 0) g_pin_held += (int64_t)bytes;
     return e;
@@ -665,7 +665,7 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 static void pin_free(void* p, size_t bytes) {
-    sycl::free((void *) p, dpct::get_in_order_queue());
+    maya::gpuport::held_free((void *) p, dpct::get_in_order_queue());
     g_pin_held -= (int64_t) bytes;
 }
 constexpr size_t kPinRoom = (size_t) 512 << 20;   // what a tier leaves pinnable above it (the driver's own buffers)
@@ -2255,7 +2255,7 @@ bool Glm5Model::fast_setup(std::string &err) try {
 #ifdef _WIN32
                                                                           : 1024;
 #else
-                                                                          : 0;
+                                                                          : maya::gpuport::held_piece_mb(dpct::get_in_order_queue());
 #endif
         const auto pin_tier = [&](FastState::RamClass& R, int64_t n) -> void* {
             if (R.per_part <= 0) {
@@ -5530,7 +5530,7 @@ void Glm5Model::fast_destroy() {
         if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
         else
             for (size_t i = 0; i < R.n_parts(); ++i)
-                sycl::free(R.part(i), dpct::get_in_order_queue());
+                maya::gpuport::held_free(R.part(i), dpct::get_in_order_queue());
     for (auto &d : F->draining) DPCT_CHECK_ERROR(dpct::destroy_event(d.ev));
     for (auto &m : F->bg) DPCT_CHECK_ERROR(dpct::destroy_event(m.ev));
     for (auto e : F->ev_free) DPCT_CHECK_ERROR(dpct::destroy_event(e));

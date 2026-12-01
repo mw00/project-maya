@@ -1521,16 +1521,70 @@ class EngineHostCode(unittest.TestCase):
 
     PIN_FREE = ("static void pin_free(void* p, size_t bytes) {\n    free(p);\n"
                 "    g_pin_held -= (int64_t) bytes;\n}\n")
+    PIN_FREE_BY_THE_RUNTIME = PIN_FREE.replace("    free(p);\n",
+                                                "    sycl::free((void *) p, dpct::get_in_order_queue());\n")
+    PIN_FREE_HELD = PIN_FREE.replace("    free(p);\n",
+                                      "    maya::gpuport::held_free((void *) p, dpct::get_in_order_queue());\n")
+    PIN_ALLOC = ("static int64_t g_pin_held = 0;\n"
+                 "static dpct::err0 pin_alloc(void **p, size_t bytes, unsigned flags) try {\n"
+                 "    static const int64_t cap = getenv(\"MAYA_GLM_PIN_CAP_MB\") ? std::atoll(getenv(\"MAYA_GLM_PIN_CAP_MB\")) << 20 : -1;\n"
+                 "    if (cap >= 0 && g_pin_held + (int64_t)bytes > cap) return 2;\n"
+                 "    const dpct::err0 e =\n"
+                 "        DPCT_CHECK_ERROR(*p = (void *)sycl::malloc_host(\n"
+                 "                             bytes, dpct::get_in_order_queue()));\n"
+                 "    if (e == 0) g_pin_held += (int64_t)bytes;\n"
+                 "    return e;\n"
+                 "}\n"
+                 "catch (sycl::exception const &exc) {\n"
+                 "  std::exit(1);\n"
+                 "}\n")
+    PIN_PIECES = ("        static const int64_t piece_mb = getenv(\"MAYA_GLM_PIN_PIECE_MB\") ? std::atoll(getenv(\"MAYA_GLM_PIN_PIECE_MB\"))\n"
+                  "#ifdef _WIN32\n"
+                  "                                                                          : 1024;\n"
+                  "#else\n"
+                  "                                                                          : 0;\n"
+                  "#endif\n")
+    PIN_TEARDOWN = ("        else\n"
+                    "            for (size_t i = 0; i < R.n_parts(); ++i)\n"
+                    "                sycl::free(R.part(i), dpct::get_in_order_queue());\n")
 
-    def test_the_ram_tier_releases_through_the_runtime_that_allocated_it(self):
+    def test_the_ram_tier_is_released_through_what_holds_its_memory(self):
         # The tool wrote free(p) for maya's cudaFreeHost beside an allocation it made sycl::malloc_host: the first run
-        # of the real model on the card faulted in the C allocator at the tier's first probe.
-        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_fast_path.dp.py"))
-        rule = helpers["replaced"](*pairs["PIN_FREE"])
-        fixed = rule(self.PIN_FREE)
-        self.assertEqual(rule(fixed), fixed)
-        self.assertEqual(fixed, self.PIN_FREE.replace("    free(p);\n",
-                                                     "    sycl::free((void *) p, dpct::get_in_order_queue());\n"))
+        # of the real model on the card faulted in the C allocator at the tier's first probe. The runtime's free took it
+        # over; the tier's memory is held since 2026-12-01, and the port's function releases it, giving the runtime's
+        # own memory to the runtime. A twin the earlier rule already fixed holds the runtime's free, and is brought
+        # along; a function that opens otherwise stops the rules.
+        rule = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_fast_path.dp.py"))["pin_free"]
+        for before in (self.PIN_FREE, self.PIN_FREE_BY_THE_RUNTIME):
+            fixed = rule(before)
+            self.assertEqual(rule(fixed), fixed)
+            self.assertEqual(fixed, self.PIN_FREE_HELD)
+        self.assertEqual(rule(self.PIN_FREE_HELD), self.PIN_FREE_HELD)
+        with self.assertRaises(SystemExit) as stopped:
+            rule(self.PIN_FREE.replace("pin_free(void* p, size_t bytes)", "pin_free(void* p)"))
+        self.assertIn("pin_free no longer opens as it did", str(stopped.exception))
+
+    def test_the_ram_tier_is_taken_from_memory_that_holds_and_pinned_in_held_pieces(self):
+        # A host allocation of the runtime is a buffer object the card driver's shrinker backs up, and the processor
+        # lane's page faults on the tier then wait for the card's jobs: after a prompt read in batches two of nine
+        # starts stood at seconds a token (G008). The tier comes from the port's held_malloc, in pieces of the held
+        # size (one import may not be larger than the card's largest allocation).
+        first, again, fixed = self.with_fragment(
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN
+            + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for text in ("    maya::gpuport::held_free((void *) p, dpct::get_in_order_queue());\n",
+                     "                maya::gpuport::held_free(R.part(i), dpct::get_in_order_queue());\n",
+                     "        DPCT_CHECK_ERROR(*p = (void *)maya::gpuport::held_malloc(\n"
+                     "                             bytes, dpct::get_in_order_queue()));\n",
+                     "#else\n"
+                     "                                                                          : maya::gpuport::held_piece_mb(dpct::get_in_order_queue());\n"
+                     "#endif\n"):
+            self.assertEqual(fixed.count(text), 1, text)
+        for gone in ("free(p);", "sycl::malloc_host(\n                             bytes", "                                                                          : 0;\n",
+                    "sycl::free(R.part(i)"):
+            self.assertNotIn(gone, fixed)
 
     GRAPH_WANTED = ("static bool kda_graph_wanted() {\n"
                     "    const char* e = getenv(\"MAYA_GLM_KDA_GRAPH\");\n"
@@ -1762,7 +1816,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_the_link_is_timed_with_the_gpu_busy_on_compute_not_on_a_device_spin(self):
         first, again, fixed = self.with_fragment(
-            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for text in ("    std::jthread wake_thread;\n",
@@ -1776,7 +1830,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_a_numa_arena_nobody_can_register_for_the_device_is_not_made(self):
         first, _, fixed = self.with_fragment(
-            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("    int dev = 0;\n    dev = dpct::get_current_device_id();\n"
@@ -1850,7 +1904,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_stops_when_the_wake_up_no_longer_opens_as_it_did(self):
         first, _, _ = self.with_fragment(
-            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.STALL_LINE + self.WATCHDOG_LINES
             + self.WAKE.replace("create_queue(true)", "create_queue(false)"),
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 1, first.stdout)
