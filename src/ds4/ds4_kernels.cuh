@@ -268,7 +268,10 @@ struct AttnRows {
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
+                 const Finish* fin = nullptr, bool* fin_done = nullptr);
+/// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
+/// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows
 /// decoded into scr, then the BF16 rows' kernel.
 bool attn_few(int T, int sel_stride, const AttnScratch* scr);
@@ -290,8 +293,11 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s);
 /// (DS4_KV_ONE) ring_to_ext (n rows), finish (the T KV rows, f.dst into ext row n ..) and ext_to_ring in one launch, the
 /// same bits; false (nothing launched) where it does not cover the case (packed / int8 finish, T > n, d % 32)
+/// (DS4_FIN_FOLD) qx: q's nq vectors (len values, qstride apart) finished by fq in the same launch, past the window's
+/// blocks (finish's code, the same bits); false (nothing launched) where fq is packed / int8
 bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
-             const Finish& f, uint8_t* backup, cudaStream_t s);
+             const Finish& f, uint8_t* backup, cudaStream_t s, float* qx = nullptr, int nq = 0, long long qstride = 0,
+             const Finish* fq = nullptr);
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s,
                  uint8_t* backup = nullptr);
 
