@@ -45,6 +45,14 @@ namespace maya::core {
 
 namespace {
 
+static bool win_kda_fused_env() {
+    static const bool v = [] {
+        const char* e = getenv("MAYA_GLM_WIN_KDA_FUSED");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 float* take_f(uint8_t*& at, size_t floats) {
     float* p = (float*) at;
     at += (floats * sizeof(float) + 255u) & ~(size_t) 255u;
@@ -269,6 +277,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.kin_layer = T * (3 * DI + 2 * (size_t) g.kda_head_dim + (size_t) g.n_head);
     const size_t f4 = sizeof(float);
     const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
+    const bool need_kda_tmp = win_kda_fused_env() && n_kda > 0 && g.kda_head_dim == 128 && g.d_conv <= 5;
     const size_t need = 2 * al(T * hcE * f4) + al(T * E * f4) * 3 + al(T * 8 * f4) * 2 + al(T * 16 * f4) +
                         al(T * W.xq_s) + al(T * W.gq_s) + 2 * al(T * (size_t) g.q_lora * f4) + al(T * W.qrq_s) +
                         al(T * (size_t) g.kv_lora * f4) + 2 * al(T * (size_t) g.idx_key * f4) +
@@ -284,7 +293,8 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
                         al(T * ((size_t) FF / 32 * q8)) + al(T * E * f4) + al(T * 8 * ((size_t) g.n_ff_exp / 32 * q8)) +
                         al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(64) + al(T * 64) +
                         al(T * ((4 * E / 512) * 26 + 64) * f4) + al(T * 64) +   // each token's hc partials and counter
-                        (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0);
+                        (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0) +
+                        (need_kda_tmp ? al((size_t) 5 * 8 * DI * f4) : 0);
     if (cudaMalloc(&W.arena, need) != cudaSuccess) {
         cudaGetLastError();
         W.arena = nullptr;
@@ -323,6 +333,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.tok = (int*) take_b(at, TS * sizeof(int));
     W.emb = take_f(at, TS * E);
     W.kin = n_kda > 0 ? take_f(at, (size_t) n_kda * W.kin_layer) : nullptr;
+    W.kda_tmp = need_kda_tmp ? take_f(at, (size_t) 5 * 8 * DI) : nullptr;
     W.q_abs = take_f(at, T * (size_t) g.n_head * g.kv_lora);
     W.ctx = take_f(at, T * (size_t) g.n_head * g.kv_lora);
     W.cells = (int*) take_b(at, T * (size_t) g.n_sel_max() * sizeof(int));
@@ -1083,11 +1094,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             for (int i = 0; i < 6; ++i) cols(j[i], n, (int64_t) W.xq_s, E, ys[i]);
             if (!gf::mv(j, 6, s)) { err = "glm window: kda projections"; return false; }
             mark("kda_proj_mv");
-            static const bool kda_fused = [] {
-                const char* v = getenv("MAYA_GLM_WIN_KDA_FUSED");
-                return v != nullptr && std::atoi(v) != 0;
-            }();
-            if (kda_fused && n > 1 && n <= 8 && g.kda_head_dim == 128 && g.d_conv <= 5) {
+            if (win_kda_fused_env() && W.kda_tmp != nullptr && n > 1 && n <= 8 && g.kda_head_dim == 128 && g.d_conv <= 5) {
                 const KdaIn in0 = kda_in(g, base, W.tmax, t0);
                 gf::KdaPrepArgs kp;
                 for (int i = 0; i < 3; ++i) { kp.proj[i] = in0.proj[i]; kp.conv_w[i] = Ly.conv[i]; }
@@ -1097,7 +1104,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
                 kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
                 kp.lower_bound = g.kda_lb;
                 kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
-                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps,
+                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
                             (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
             } else {
                 for (int t = t0; t < t0 + n; ++t)

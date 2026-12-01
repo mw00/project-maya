@@ -884,6 +884,7 @@ struct Glm5Model::FastState {
         size_t xq_s = 0, gq_s = 0, qrq_s = 0, aq_s = 0, dhq_s = 0;   // q8_1 bytes per row
         // per KDA layer: its tmax tokens' projections q | k | v (d_inner each), then f_a, g_a (head_dim), beta (n_head)
         float* kin = nullptr;
+        float* kda_tmp = nullptr;           // MAYA_GLM_WIN_KDA_FUSED=1: 5 x 8 x d_inner scratch for gf::kda_win
         size_t kin_layer = 0;               // floats per layer
         std::vector<int> kin_of;            // layer -> its slot in kin (-1: not a KDA layer here)
         int* tok_h = nullptr;               // pinned

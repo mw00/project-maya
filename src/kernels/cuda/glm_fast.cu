@@ -6635,39 +6635,24 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1, co
 }
 
 void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
-             void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s) {
+             float* tmp, void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s) {
     if (n_tok < 1 || n_tok > 8 || a.head_dim != 128 || a.d_conv > 5) {
         std::fprintf(stderr, "glm_fast kda_win: unsupported n_tok=%d head_dim=%d d_conv=%d\n", n_tok, a.head_dim, a.d_conv);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) {
+    if (tmp == nullptr) {
+        std::fprintf(stderr, "glm_fast kda_win: null scratch buffer\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    static float* kda_tmp[64] = {};
-    static size_t kda_tmp_cap[64] = {};
     const size_t di = (size_t) a.n_head * a.head_dim;
-    const size_t need = (size_t) 5 * 8 * di;
-    if (kda_tmp[dev] == nullptr || kda_tmp_cap[dev] < need) {
-        if (kda_tmp[dev] != nullptr) cudaFree(kda_tmp[dev]);
-        if (cudaMalloc(&kda_tmp[dev], need * sizeof(float)) != cudaSuccess) {
-            kda_tmp[dev] = nullptr;
-            kda_tmp_cap[dev] = 0;
-            g_launch_errors.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        kda_tmp_cap[dev] = need;
-    }
     KdaPrepArgs pa = a;
-    float* base = kda_tmp[dev];
-    pa.out[0] = base;
-    pa.out[1] = base + 8 * di;
-    pa.out[2] = base + 16 * di;
-    pa.g1 = base + 24 * di;
-    pa.g2 = base + 32 * di;
+    pa.out[0] = tmp;
+    pa.out[1] = tmp + 8 * di;
+    pa.out[2] = tmp + 16 * di;
+    pa.g1 = tmp + 24 * di;
+    pa.g2 = tmp + 32 * di;
     kda_prep_win_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(pa, n_tok);
     kda_rec_win_kernel<<<a.n_head, 256, 0, s>>>(pa.out[0], pa.out[1], pa.out[2], pa.g1, beta_raw, state, pa.g2,
                                                 norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes, n_tok);
