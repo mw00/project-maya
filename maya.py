@@ -93,6 +93,7 @@ import maya_bench as MB  # noqa: E402  --bench: the speed-test standard (one ses
 import calibrate_mm3_prefill as CPF  # noqa: E402  MiniMax's: how this PC reads prompts fastest (chunk, GEMMs)
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa)
 from serve import glm_link as GL  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
+from serve import hy4_link as HL  # noqa: E402  Hy4-Flash on a card + an AMD GPU beside it ("mixed_gpus")
 from strata import maya_sync  # noqa: E402  (tools/strata/) a glm-dsa pack's expert profile and drafting
 
 WIN = S.WIN
@@ -3585,6 +3586,8 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
 def refresh_mixed_builds(cfg: dict) -> None:
     """At a start: the two-GPU mode's second engine (mixed_builds) compiled again when the source changed (a git
     pull) - only where the setup compiled it before and the config does not say "mixed_gpus": false."""
+    if mixed_family(cfg) == "hy4":                     # (its helper is the HIP build: refresh_hy4_link)
+        return refresh_hy4_link(cfg)
     if WIN or cfg.get("backend") != "hip" or cfg.get("mixed_gpus") is False or mixed_family(cfg) is None or \
             not (ROOT / "build-cuda" / "MAYA-BUILD.json").exists() or cfg.get("mixed_exe"):
         return
@@ -3595,6 +3598,133 @@ def refresh_mixed_builds(cfg: dict) -> None:
           "gpus": [{"index": i} for i in (cfg.get("gpu") or [0])]}
     mixed_builds(None, pc, Path(meta.get("llama") or ROOT / "third_party/llama.cpp"),
                  "maya-ds4" if mixed_family(cfg) == "deepseek" else "maya", quiet=True)
+
+
+def hy4_link_gpu(pc: dict) -> dict | None:
+    """Linux: the AMD GPU beside the card a Hy4-Flash setup runs on that can compute the routed experts the card does
+    not hold (serve/hy4_link.py) - one Maya's HIP build is validated on (HIP_ARCHS), not the setup's own card: a
+    unified-memory one first (a Ryzen AI Max holds every expert), else the Radeon card with the most VRAM (8 GB at
+    least).  None: no such GPU, not Linux, or a setup over several cards (one card leads)."""
+    if WIN or not sys.platform.startswith("linux") or pc.get("backend") == "metal" or len(pc.get("gpus") or []) != 1:
+        return None
+    try:
+        found = S.amd_gpus()
+    except Exception:  # noqa: BLE001 - no KFD to read: none
+        return None
+    own = {g["index"] for g in pc["gpus"]} if pc.get("backend") == "hip" else set()
+    cand = [g for g in found if g.get("arch") in HIP_ARCHS and g.get("index") not in own and
+            (hip_unified_memory(g) or float(g.get("vram_gb") or 0) >= 8)]
+    return max(cand, key=lambda g: (hip_unified_memory(g), float(g.get("vram_gb") or 0)), default=None)
+
+
+def hy4_link_rocm(a, gpu: dict) -> tuple | None:
+    """The ROCm the helper's build takes: (root, its bin folder or None) - the system's ROCm 7, else AMD's SDK wheels
+    in .venv, offered here as check_hip_pc offers them (asked first).  None: none, said in one line - the setup goes
+    on without the helper."""
+    root = linux_rocm()
+    if linux_rocm_usable(root) and (os.environ.get("ROCM_PATH") or not linux_rocm_too_old(root)):
+        if tool_version(str(root / "bin/hipcc")) < (7, 0) and os.environ.get("MAYA_HIP_ALLOW_ROCM6") != "1":
+            warn(f"both GPUs: the ROCm in {root} is older than 7 - the model runs on its card alone")
+            return None
+        return root, None
+    if os.environ.get("ROCM_PATH"):
+        warn(f"both GPUs: ROCM_PATH ({root}) has no HIP compiler and hipBLAS - the model runs on its card alone")
+        return None
+    vroot, vbin = venv_rocm()
+    if vroot is None or rocm_devices_missing([gpu["arch"]]):
+        cmd = rocm_pip([gpu["arch"]])
+        if getattr(a, "check", False) or sys.prefix == sys.base_prefix:
+            say(f"       (its engine needs ROCm 7: {cmdline(cmd)} - or a ROCm 7 of the system's, ROCM_PATH)")
+            return None
+        if ask(f"Install AMD's ROCm SDK ({THEROCK_VERSION}, with the kernels for {gpu['arch']}) into .venv now, for "
+               f"that GPU's engine (pip, from repo.amd.com)?", ["y", "n"], "y", getattr(a, "yes", False)) != "y":
+            say(f"       (not installed: the model runs on its card alone; later: {ME} --setup again)")
+            return None
+        run(cmd, check=False)
+        vroot, vbin = venv_rocm()
+    if vroot is None or not linux_rocm_usable(vroot.resolve()):
+        warn("both GPUs: AMD's ROCm SDK did not install (pip's lines above say why) - the model runs on its card alone")
+        return None
+    return vroot.resolve(), vbin
+
+
+def hy4_link_step(a, pc: dict, llama: Path) -> dict | None:
+    """(Hy4-Flash's setup, after its own engine is compiled) The helper's program for an AMD GPU beside the card:
+    the HIP build of maya-hy4 in build-hip/ - the setup's own build where its card is an AMD one.  Only where
+    hy4_link_gpu finds such a GPU and --mixed-gpus is not off: every other PC gets no line and no question.  Nothing
+    here stops the setup: no ROCm, a refusal or a build that fails leaves the model on its card alone, said.
+    Returns the helper's GPU when its program is there."""
+    global BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
+    if getattr(a, "mixed_gpus", None) == "off":
+        return None
+    gpu = hy4_link_gpu(pc)
+    if gpu is None:
+        return None
+    say(f"  This PC also has {gpu_label(gpu)}: it can compute the experts " +
+        " + ".join(gpu_label(g) for g in pc["gpus"]) + " does not hold, in place of the CPU (both GPUs; the first start "
+        "measures whether that is faster here, --mixed-gpus off skips it)")
+    if pc.get("backend") == "hip":                     # (an AMD card leads: its own build is the helper's too)
+        return gpu
+    try:
+        got = hy4_link_rocm(a, gpu)
+    except SystemExit:
+        warn("both GPUs: AMD's ROCm SDK is not usable (the reason is above) - the model runs on its card alone")
+        return None
+    if got is None:
+        return None
+    rocm, sdk_bin = got
+    src = S.source_hash(S.ENGINE_SOURCES)
+    old = (BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE)
+    select_build_backend("hip")
+    try:
+        meta = read_json(STAMP)
+        if (HY4_EXE.exists() and not getattr(a, "rebuild", False) and meta.get("backend") == "hip" and
+                meta.get("src") == src and gpu["arch"] in (meta.get("archs") or []) and
+                "maya-hy4" in (meta.get("targets") or [])):
+            ok(f"the AMD GPU's engine already compiled: {HY4_EXE}")
+            return gpu
+        hpc = {"backend": "hip", "gpus": [gpu], "archs": [gpu["arch"]], "rocm": str(rocm),
+               **({"rocm_bin": str(sdk_bin)} if sdk_bin is not None and Path(sdk_bin) != rocm / "bin" else {})}
+        BUILD.mkdir(parents=True, exist_ok=True)
+        compile_engine_hip(hpc, llama, src, target="maya-hy4")
+        return gpu
+    except SystemExit:
+        warn("the AMD GPU's engine did not compile (the reason is above): the model runs on its card alone")
+        return None
+    finally:
+        BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE = old
+
+
+def refresh_hy4_link(cfg: dict) -> None:
+    """At a start: the helper's program of a Hy4-Flash config on both GPUs compiled again when the source changed (a
+    git pull) - a lead and a helper of two versions do not link.  Only where the setup compiled it (build-hip's own
+    record names its ROCm), the config's own build is another one, and the config does not say "mixed_gpus": false."""
+    global BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
+    if WIN or cfg.get("backend") == "hip" or cfg.get("mixed_gpus") is False or cfg.get("mixed_exe"):
+        return
+    stamp = ROOT / "build-hip" / "MAYA-BUILD.json"
+    meta = read_json(stamp) if stamp.exists() else {}
+    if "maya-hy4" not in (meta.get("targets") or []) or not meta.get("archs") or not meta.get("rocm"):
+        return
+    src = S.source_hash(S.ENGINE_SOURCES)
+    if meta.get("src") == src and (ROOT / "build-hip" / "maya-hy4").exists():
+        return
+    llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+    if hip_clang(Path(meta["rocm"])) is None or not (llama / "ggml/CMakeLists.txt").exists():
+        warn("both GPUs: the AMD GPU's engine is from an older version and its ROCm is not there to compile it again - "
+             f"the model runs on its card alone ({ME} --setup builds it)")
+        return
+    say("  The AMD GPU's engine (both GPUs) is from an older version: compiling it again ...")
+    old = (BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE)
+    select_build_backend("hip")
+    try:
+        pc = {"backend": "hip", "rocm": meta["rocm"], "archs": meta["archs"],
+              "gpus": [{"index": i} for i in (meta.get("gpu_ids") or [0])]}
+        compile_engine_hip(pc, llama, src, target="maya-hy4")
+    except SystemExit:
+        warn("the AMD GPU's engine did not compile (the reason is above): the model runs on its card alone")
+    finally:
+        BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE = old
 
 
 def refresh_engine(cfg: dict) -> None:
@@ -6501,9 +6631,12 @@ def mixed_close(eng) -> None:
 
 def mixed_family(cfg: dict) -> str | None:
     """Which two-GPU layout a config takes ("mixed_gpus"): "glm" (serve/glm_link.py: the NVIDIA card leads), "deepseek"
-    (serve/mixed_gpus.py: the AMD GPU leads, the card computes experts for it), None: neither (other models)."""
+    (serve/mixed_gpus.py: the AMD GPU leads, the card computes experts for it), "hy4" (serve/hy4_link.py: the config's
+    own card leads, an AMD GPU beside it computes the experts it does not hold), None: none (other models)."""
     if GL.is_glm(cfg):
         return "glm"
+    if HL.is_hy4(cfg):
+        return "hy4"
     return "deepseek" if config_family(cfg) == "deepseek" else None
 
 
@@ -6515,7 +6648,9 @@ def mixed_why_not(cfg: dict) -> str | None:
     if fam == "deepseek":
         from serve import mixed_gpus as MG
         return MG.why_not(cfg)
-    return "a DeepSeek or GLM config only"
+    if fam == "hy4":
+        return HL.why_not(cfg)
+    return "a DeepSeek, GLM or Hy4-Flash config only"
 
 
 def mixed_start_engine(c: dict):
@@ -6539,8 +6674,31 @@ def set_mixed_gpus(cfg: dict, value: str | None) -> None:
             say(f"  (GLM has one two-GPU layout - the NVIDIA card leads: --mixed-gpus {value} is taken as on)")
             value = "on"
         set_glm_mixed_gpus(cfg, value)
+    elif mixed_family(cfg) == "hy4":
+        if value not in ("on", "off"):
+            say(f"  ({HY4} has one two-GPU layout - its card leads: --mixed-gpus {value} is taken as on)")
+            value = "on"
+        set_hy4_mixed_gpus(cfg, value)
     else:
         set_ds4_mixed_gpus(cfg, value)
+
+
+def set_hy4_mixed_gpus(cfg: dict, value: str | None) -> None:
+    """--mixed-gpus on|off into a Hy4-Flash config ("mixed_gpus": true / false; serve/hy4_link.py reads it at each
+    start).  None: unchanged."""
+    if value is None:
+        return
+    if value == "off":
+        cfg["mixed_gpus"] = False
+        ok("both GPUs: off (--mixed-gpus off: the model runs on its card alone, the experts it does not hold on the "
+           "CPU; --mixed-gpus on turns it on again)")
+        return
+    why = HL.why_not(cfg)
+    cfg["mixed_gpus"] = True
+    ok("both GPUs: on (--mixed-gpus on: the card leads, the AMD GPU beside it computes the experts its VRAM does not "
+       "hold; answers can be worded slightly differently from the card alone; --mixed-gpus off turns it off)")
+    if why:
+        warn(f"both GPUs: not possible on this PC yet ({why}) - until then the model runs on its card alone")
 
 
 def set_glm_mixed_gpus(cfg: dict, value: str | None) -> None:
@@ -6585,6 +6743,8 @@ def link_calibration(cfg_path: Path, why: str = "") -> bool:
     if busy_skip(cfg, why == "asked for", "the both-GPU measurement", "the GPU",
                  f" - {ME} --speed-calibration tries again"):
         return False
+    if mixed_family(cfg) == "hy4":
+        return hy4_link_calibration(cfg_path, cfg, why)
     glm = mixed_family(cfg) == "glm"
     alone = {**json.loads(json.dumps(cfg)), "mixed_gpus": False}
     both = GL.link_config(cfg) if glm else {**json.loads(json.dumps(cfg)), "mixed_gpus": True}
@@ -6658,6 +6818,46 @@ def link_calibration(cfg_path: Path, why: str = "") -> bool:
     ok(f"speed check: {d:.1f} tokens/s on both GPUs against {o:.1f} on the AMD GPU alone - " +
        ("Maya runs on both GPUs (--mixed-gpus off turns it off)" if cfg["mixed_gpus"] else
         "Maya stays on the AMD GPU alone (--mixed-gpus on turns both on)"))
+    return True
+
+
+def hy4_link_calibration(cfg_path: Path, cfg: dict, why: str = "") -> bool:
+    """Hy4-Flash on its card alone (the experts it does not hold on the CPU) or on both GPUs (serve/hy4_link.py: the
+    AMD GPU beside it computes them), measured on this PC: documents read and fixed answers written each way
+    (tools/calibrate_draft.py's run_phases - the helper takes prompt chunks and token windows alike), reading and
+    writing weighed alike.  "mixed_gpus" becomes true only when both GPUs win by more than LINK_TIE and write no
+    slower; the numbers are kept (installer.mixed_gpus_calibration), so it runs once - --speed-calibration measures
+    again.  False: not measured (nothing changed)."""
+    alone = {**json.loads(json.dumps(cfg)), "mixed_gpus": False}
+    both = HL.link_config({**json.loads(json.dumps(cfg)), "mixed_gpus": True})
+    gpu = (HL.helper_gpu(cfg) or {}).get("name") or "the AMD GPU"
+    say()
+    say(f"  Speed check: this PC has {gpu} beside the card - is the model faster on both?" + (f" ({why})" if why else ""))
+    say("  Maya loads the model twice (the card alone, then both GPUs); each time it reads two documents and writes a")
+    say("  fixed answer to each, and both speeds - reading and writing - are compared.")
+    try:
+        res = CD.run_phases(alone, both, say=say, other_label="the card alone", both_label="both GPUs")
+    except Exception as e:                             # never stops a start: the config stays as it was
+        warn(f"the both-GPU measurement did not finish ({e}): the model runs on its card alone; "
+             f"{ME} --speed-calibration tries again")
+        cfg.setdefault("installer", {})["mixed_gpus_calibration"] = {"date": time.strftime("%Y-%m-%d %H:%M"),
+                                                                     "failed": str(e)[:300]}
+        cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+        return False
+    o, d = res["other"]["write_tok_s"], res["both"]["write_tok_s"]
+    ro, rd = res["other"]["read_tok_s"], res["both"]["read_tok_s"]
+    faster = res["gain"] > LINK_TIE and d >= o
+    cfg["mixed_gpus"] = bool(faster)
+    cfg.setdefault("installer", {})["mixed_gpus_calibration"] = {
+        "date": time.strftime("%Y-%m-%d %H:%M"), "version": maya_version(), "both_tok_s": d, "alone_tok_s": o,
+        "both_read_tok_s": rd, "alone_read_tok_s": ro, "doc_tokens": res["other"]["doc_tokens"],
+        "gain": res["gain"], "faster": bool(faster)}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    say()
+    ok(f"speed check: on both GPUs it reads {rd:.0f} tokens/s and writes {d:.1f}, on the card alone {ro:.0f} and "
+       f"{o:.1f} ({100.0 * res['gain']:+.0f}% over both) - " +
+       ("Maya runs on both GPUs (--mixed-gpus off turns it off)" if faster else
+        "Maya stays on the card alone (--mixed-gpus on turns both on)"))
     return True
 
 
@@ -11030,7 +11230,12 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"backend": "hip"} if pc.get("backend") == "hip" else {})}
-    kept += keep_server_settings(cfg, old, a)
+    # (both GPUs, serve/hy4_link.py: the user's switch and the helper's program stay; its GPU is this setup's finding)
+    kept += keep_server_settings(cfg, old, a, ("mixed_gpus", "mixed_exe"))
+    if inst.get("link_gpu"):
+        cfg["mixed_gpu"] = int(inst["link_gpu"]["index"])
+    if getattr(a, "mixed_gpus", None):
+        set_mixed_gpus(cfg, a.mixed_gpus)
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if rmark is not None:
         rmark[0](env, *rmark[1:])
@@ -11269,6 +11474,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-hy4")        # 4
+    link_gpu = hy4_link_step(a, pc, llama)             # (an AMD GPU beside the card: its engine too - both GPUs)
     files = hy4_model_step(a, d, quant, fit["layout"], models)   # 5
     if files is None:
         return None
@@ -11433,6 +11639,9 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                    f"model itself would pick are written; about {hy4_dfly2_gib(quant):.1f} GB of the GPU's VRAM" +
                    (f" (the MTP block: {mtp_why})" if mtp_why else "") if drafting else
                    "drafting: off (--drafting on, or Drafting on the Models page, drafts with the DFly2 drafter)")
+    if link_gpu is not None:                           # (the helper's GPU, as HIP numbers it: serve/hy4_link.py)
+        extra = {**(extra or {}), "link_gpu": {"index": link_gpu["index"], "name": link_gpu.get("name"),
+                                               "arch": link_gpu.get("arch")}}
     cfg_path = write_config_hy4(a, pc, meta, pack, fit["context"], models, d, drafting, quant, fit, pictures,
                                 drafter, extra)   # 8
     if measure_now:
@@ -13028,10 +13237,12 @@ def main() -> int:
                     help="DeepSeek: fast prompt reading - long prompts read faster (the prompt skip as a per-layer "
                          "cone); answers can shift slightly, so it is off by default; kept in the config")
     ap.add_argument("--mixed-gpus", type=mixed_gpus_value, metavar="on|off|helper|split|LAYERS",
-                    help="experimental - DeepSeek or GLM on an AMD GPU with an NVIDIA card beside it (Linux): on - both "
+                    help="experimental - DeepSeek or GLM on an AMD GPU with an NVIDIA card beside it, or Hy4-Flash on a "
+                         "card with an AMD GPU beside it (Linux): on - both "
                          "GPUs, in the layout that suits the model (DeepSeek: the card computes the AMD GPU's most-used "
                          "experts, or `split`: it runs the first layers - as many as its VRAM holds, or LAYERS; GLM: "
-                         "the card leads, the AMD GPU computes the other experts); off - the AMD GPU alone; not given - "
+                         "the card leads, the AMD GPU computes the other experts; Hy4-Flash: its card leads, the AMD GPU "
+                         "computes the experts it does not hold); off - one GPU alone; not given - "
                          "the first start measures both and keeps the faster (GLM-5.3 744B: only with on); answers can be worded slightly "
                          "differently from one GPU alone; kept in the config")
     ap.add_argument("--port", type=int, help="the dashboard's and the API's port (default 8080)")
@@ -13174,7 +13385,7 @@ def main() -> int:
         if getattr(a, "mixed_gpus", None):   # (given on a start too: written into the config, which keeps it)
             cfg = read_json(pick)
             if mixed_family(cfg) is None:
-                warn("--mixed-gpus is a DeepSeek and GLM setting: this config does not use it")
+                warn("--mixed-gpus is a DeepSeek, GLM and Hy4-Flash setting: this config does not use it")
             else:
                 set_mixed_gpus(cfg, a.mixed_gpus)
                 pick.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

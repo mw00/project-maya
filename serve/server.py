@@ -62,6 +62,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
+from serve import hy4_link  # noqa: E402  Hy4-Flash on a card + an AMD GPU beside it ("mixed_gpus")
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
@@ -8417,6 +8418,11 @@ def main() -> int:
         # GLM on an AMD APU with an NVIDIA card beside it ("mixed_gpus": true): the card leads, the APU helps
         # (serve/glm_link.py; a config without the key starts as before)
         cfg, link_line = glm_link.at_start(cfg)
+        if link_line:
+            print(link_line, flush=True)
+        # Hy4-Flash with an AMD GPU beside its card ("mixed_gpus": true): the card leads, the AMD GPU computes the
+        # experts it does not hold (serve/hy4_link.py; a config without the key starts as before)
+        cfg, link_line = hy4_link.at_start(cfg)
         if link_line:
             print(link_line, flush=True)
         vision = None

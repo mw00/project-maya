@@ -233,6 +233,37 @@ text (`MAYA_GLM_MTP_DECODE`, on by default on `gfx115x` only). On the Gorgon Hal
 
 Linux limits how much of the RAM a GPU may take (by default about half). The setup reads the limit and says so when a size does not fit under it; the engine then keeps the most-routed experts on the GPU and computes the rest on the CPU, slower. To let the GPU take more, set the kernel parameter `ttm.pages_limit` (in 4 KiB pages: GiB x 262144) and restart - for example `ttm.pages_limit=14680064` (56 GiB) on a 64 GB PC. Older kernels take `amdgpu.gttsize` (in MiB). Run on a 192 GB Gorgon Halo (Radeon 8065S, Ubuntu 26.04, kernel 7.0, ROCm 7.14) with `ttm.pages_limit=46137344`; the kernel's default limit has not been run. Windows: [experimental](#hy4-flash-under-windows-experimental).
 
+### Hy4-Flash on a card with an AMD GPU beside it
+
+A card that runs Hy4-Flash holds its layers, its caches and as many routed experts as its VRAM has room for; the
+others were computed on the CPU. Where the PC also has an AMD GPU - a Ryzen AI Max's (Strix Halo / Gorgon Halo: its
+memory is the RAM, so it holds every expert the RAM has room for), or a Radeon card of 8 GB or more (what its VRAM
+holds) - that GPU can compute them instead: the card leads as before, and a second `maya-hy4`, the AMD build, is its
+helper (`HY4_LINK_EXE`, [docs/SETTINGS.md](SETTINGS.md#hy4-flash)). The card may be an NVIDIA one (its CUDA build
+leads) or a Radeon (its own AMD build leads and helps). Linux; one card leads (no layer split, no tensor parallel).
+
+The setup does it by itself: `./maya.sh --setup --model hy4-flash-maya-l` (the usual setup of the card) finds the
+AMD GPU, says so, compiles the AMD build into `build-hip/` - with the ROCm 7 of the system, else it offers AMD's ROCm
+SDK for Maya's own folder, as above - and the first attended start measures both ways on this PC: two documents read
+and a fixed answer written to each, on the card alone and on both GPUs. `"mixed_gpus": true` is written only where
+both GPUs read and wrote faster; `--mixed-gpus on|off` sets it by hand, `--speed-calibration` measures again, and
+`--mixed-gpus off` at the setup skips the AMD build altogether. A PC without such a GPU sees none of this.
+
+What to know:
+
+- **Answers** on both GPUs differ from the card alone in the last bits (the helper's GPU rounds as the card does, the
+  CPU lane its own way), so a sentence can be worded differently; they repeat from run to run.
+- **Memory.** On a Ryzen AI Max the helper takes what the RAM has available less max(8 GB, a tenth of it), after the
+  card's engine has allocated its own: Maya-L's experts are about 79 GB. Linux must let the GPU take that much
+  ([above](#hy4-flash-on-a-strix-halo--gorgon-halo): `ttm.pages_limit`). Experts that do not fit stay on the CPU.
+- **If the helper fails** - its build missing, its load stopped, no answer to a call - the engine goes on with the
+  CPU as before and its log says why; nothing else changes.
+
+Measured on an RTX 3090 (PCIe 4.0 x4) beside a Ryzen AI Max+ 395 / Radeon 8060S, 124 GB, Ubuntu, ROCm SDK 7.14.1,
+on experts of Hy4-flash's shape in Maya-L's format (`hy4_link_gpu_test --bench` against `hy4_lane_bench`, 16 experts
+a token of 512): a token's layer in 0.31 ms on the Radeon against 0.56 ms on the CPU's 16 threads, a 4096-token
+prompt chunk's layer in 68 ms against 517 ms. Not run: a Radeon card as the helper, an AMD card as the lead, Windows.
+
 ### Hy4-Flash under Windows (experimental)
 
 Hy4-Flash also sets up on an AMD GPU under Windows - a Strix Halo / Gorgon Halo, or a Radeon card - with the same command as the other models (`START-MAYA.bat --backend hip --setup --model hy4-flash-maya-xs`). It is **experimental: we have not run it on Windows ourselves** (no Windows PC with an AMD GPU here). It is the same engine that runs on Linux, built with AMD's SDK for Windows the way GLM's and DeepSeek's engines are, with the same Windows rules they follow: on a Halo the model stays within the memory Windows gives the GPU (Variable Graphics Memory, set in AMD Software) and within what Windows can still commit (the RAM and the page file), and the setup says once that the platform is experimental. With several AMD GPUs, tensor parallel is not taken by default on Windows (the layers split over the GPUs; `--tp N` in the config's `"args"` asks for it).
