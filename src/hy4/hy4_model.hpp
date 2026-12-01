@@ -98,6 +98,8 @@ struct Stats {
     int experts_vram = 0, experts_all = 0;   // the routed experts in VRAM, all of them (the trunk's)
     int64_t experts = 0, cpu_experts = 0;    // routed experts run, and how many on the CPU lane
     double cpu_ms = 0;                       // the CPU lane's time
+    int64_t link_experts = 0;                // (HY4_LINK_EXE) routed experts run by the link's helper on its GPU
+    double link_ms = 0;                      // ... the time of the calls that had some
     int64_t streamed = 0;                    // experts a prompt's chunks copied to the GPUs (not in VRAM)
     double stream_ms = 0;                    // ... their copies into the pinned bounce
 };

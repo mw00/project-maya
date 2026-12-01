@@ -246,6 +246,13 @@ if(MAYA_BUILD_TESTS)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+  # maya-hy4's link (HY4_LINK_EXE): the shared block's layout, the experts a helper holds, a call's picks split between
+  # the lead's VRAM, the helper and the CPU lane, the lead's wait (src/hy4/hy4_link.hpp; no GPU)
+  find_package(Threads REQUIRED)
+  add_executable(hy4_link_test tests/hy4_link_test.cpp)
+  target_include_directories(hy4_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hy4_link_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_link_test COMMAND hy4_link_test)
   # maya-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's estimate
   # (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
@@ -1049,7 +1056,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on maya-ds4's ggml block-type
     # kernels (src/ds4/ds4_iq) and maya-mm3's OS helpers; NVIDIA, and AMD on Linux
     if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      # (hy4_link_helper.cu: `maya-hy4 --link-helper`, the routed experts a lead engine leaves to this GPU - HY4_LINK_EXE)
       add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
+                              src/hy4/hy4_link_helper.cu
                               src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu)
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's FP16 GEMMs on AMD: ds4_lt.cu, measured)
         set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
@@ -1093,6 +1102,19 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_link_libraries(hy4_experts_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
         target_compile_definitions(hy4_experts_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
         add_test(NAME hy4_experts_test COMMAND hy4_experts_test)
+        # maya-hy4's link helper on its GPU (no model): its token, window and prompt calls against the CPU lane over
+        # the same entries, in the Maya quants' formats; --bench: a call's time in hy4_lane_bench's units
+        add_executable(hy4_link_gpu_test tests/hy4_link_gpu_test.cu src/hy4/hy4_link_helper.cu src/hy4/hy4_kernels.cu
+                                         src/hy4/hy4_lane.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
+                                         src/ds4/ds4_gguf_cpu.cpp)
+        target_include_directories(hy4_link_gpu_test PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/mm3
+                                                            third_party/ggml)
+        target_link_libraries(hy4_link_gpu_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} Threads::Threads)
+        target_compile_definitions(hy4_link_gpu_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+        add_test(NAME hy4_link_gpu_test COMMAND hy4_link_gpu_test)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")   # (the helper's program itself, started as a lead starts it)
+          add_test(NAME hy4_link_helper_test COMMAND hy4_link_gpu_test --helper $<TARGET_FILE:maya-hy4>)
+        endif()
         # maya-hy4's own kernels (no model): hyper-connections, the latent cache and MLA attention with sinks, the
         # router, the indexer's pools / scores / picks, Engram - against double-precision host references
         add_executable(hy4_kernels_test tests/hy4_kernels_test.cu src/hy4/hy4_kernels.cu)

@@ -107,6 +107,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_link.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
 #include "mm3_os.hpp"
@@ -2101,6 +2102,8 @@ int main(int argc, char** argv) {
     bool top = false, serving = false;
     int trace = 0;
     int bench_layer = -1, bench_n = 16, bench_t = 1;
+    std::string link_helper;   // (--link-helper FD:BYTES: this program is a lead's helper - hy4_link.hpp)
+    int link_bench = -1;       // (--link-bench L: layer L's experts timed on this GPU, no lead)
     std::vector<int> eos;
     std::string drafting, draft_trial;   // (--drafting; --mtp / --dfly2 by name; --draft-trial: a trial's child)
     int n_draft = -1;   // (the loaded drafter's own: 3 with the MTP block, the DFly2 drafter's count)
@@ -2153,6 +2156,8 @@ int main(int argc, char** argv) {
         else if (a == "--trace") trace = std::atoi(next().c_str());
         else if (a == "--serve") serving = true;
         else if (a == "--bench-lane") bench_layer = std::atoi(next().c_str());
+        else if (a == "--link-helper") link_helper = next();
+        else if (a == "--link-bench") link_bench = std::atoi(next().c_str());
         else if (a == "--bench-experts") bench_n = std::atoi(next().c_str());
         else if (a == "--bench-tokens") bench_t = std::atoi(next().c_str());
         else if (a == "--mtp") o.mtp = true, drafting = "mtp";
@@ -2220,6 +2225,16 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (bench_layer >= 0) return bench_lane(o.pack, bench_layer, bench_n, bench_t);
+    if (link_bench >= 0) return hy4::link::bench_main(o.pack, link_bench, bench_n, bench_t);
+    if (!link_helper.empty()) {
+        int fd = -1;
+        unsigned long long bytes = 0;
+        if (std::sscanf(link_helper.c_str(), "%d:%llu", &fd, &bytes) != 2 || fd < 0 || bytes == 0) {
+            std::fprintf(stderr, "--link-helper takes FD:BYTES (a lead engine starts this program: HY4_LINK_EXE)\n");
+            return 2;
+        }
+        return hy4::link::helper_main(o.pack, fd, (size_t) bytes);
+    }
     if (!enc_rgb.empty()) return encode_alone(o, enc_rgb, enc_size, enc_out);
     if (!images.empty()) {
         o.vision = true;
@@ -2409,6 +2424,9 @@ int main(int argc, char** argv) {
         if (st.cpu_experts > 0)
             std::fprintf(stderr, "; CPU lane %.1f%% of the experts, %.1f ms of the run", 100.0 * st.cpu_experts / st.experts,
                          st.cpu_ms);
+        if (st.link_experts > 0)   // (HY4_LINK_EXE)
+            std::fprintf(stderr, "; the link's GPU %.1f%% of the experts, %.1f ms of the run",
+                         100.0 * st.link_experts / st.experts, st.link_ms);
         std::fprintf(stderr, "\n");
     }
     return 0;

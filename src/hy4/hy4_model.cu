@@ -16,6 +16,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_link.hpp"
 #include "hy4_tp.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
@@ -34,6 +35,10 @@
 #if defined(__linux__)
 #include <unistd.h>
 #include <sys/mman.h>
+#include <signal.h>     // (HY4_LINK_EXE: the helper's program - started, watched, ended)
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
 #endif
 #include <cuda_runtime.h>
 
@@ -652,6 +657,329 @@ struct Model::Impl {
     //  lane->parallel_for and cpu_experts, which upstream otherwise calls from the one engine thread)
     std::atomic<bool> pp_live{false};
     std::mutex pp_lane_mu;
+    // ---- HY4_LINK_EXE (hy4_link.hpp; off unless set; Linux): the routed experts VRAM does not hold computed on
+    // another GPU by a second maya-hy4 (the helper: `HY4_LINK_EXE --link-helper`, e.g. the HIP build on an AMD GPU
+    // beside an NVIDIA card), in place of the CPU lane.  The lead starts it at the load and shares one block of memory
+    // with it - the routes' host buffers lie there, so the copies the lane's inputs take anyway are the helper's
+    // inputs - waits for its experts once its own memory is allocated, and then hands it each MoE layer's picks of
+    // the experts it owns (the helper's `owned` mask) that this GPU's VRAM does not hold (`vram`): a token window's,
+    // and (HY4_LINK_PROMPT, on where the helper has the scratch) a prompt chunk's.  Picks of experts it does not
+    // own stay the CPU lane's, computed beside it.  The helper's sums are the GPU kernels': they differ from the
+    // CPU lane's in the last bits, and are the same from run to run.  A call unanswered within HY4_LINK_WAIT_MS
+    // (20000), or a helper that ended: that call and every later one on the CPU lane, said once.
+    // One GPU's layers, no tensor parallel; the 4-bit lane copies, the GPU fetch and HY4_PSTREAM are off beside it
+    // (they take the RAM the helper's experts need on a unified-memory GPU).  HY4_LINK_DEVICE: the helper's GPU as its
+    // own runtime numbers it (HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES of the helper's program; default 0 beside a
+    // CUDA lead).  HY4_LINK_LIBS: its runtime's library folders (first on the helper's search path only).
+    // HY4_LINK_LOAD_S (1800): how long the lead waits for the helper's load.
+    struct Link {
+        bool started = false;      // the helper's program runs (loading, or linked)
+        bool on = false;           // linked: its experts' picks go to it
+        bool prompt = false;       // ... a prompt chunk's too
+        bool dead = false;         // it stopped answering: the CPU lane from then on
+        long child = -1;
+        int fd = -1;
+        uint8_t* base = nullptr;   // the shared block (registered with this GPU's runtime: pinned)
+        size_t bytes = 0;
+        link::Layout lay;
+        link::Hdr* h = nullptr;
+        std::vector<int> slot;     // [layer]: its place in the block's layers (-1: not a linked layer)
+        uint32_t seq = 0;
+        double wait_s = 20.0;
+        std::vector<CpuEntry> mine;   // (a call's entries the helper takes: the CPU lane's if it does not answer)
+        long long calls = 0, entries = 0, beside = 0;   // calls, the helper's entries, the CPU lane's in those calls
+        double ms = 0;             // the lead's time in those calls
+    } lnk;
+    const uint8_t* link_owned(int slot) const { return lnk.base + lnk.lay.owned + (size_t) slot * (size_t) g.n_expert; }
+    float* link_out() const { return (float*) (lnk.base + lnk.lay.out); }
+    // this layer's call of T tokens goes to the helper
+    bool link_takes(const Layer& l, int T) const {
+        return lnk.on && !lnk.dead && (size_t) l.il < lnk.slot.size() && lnk.slot[(size_t) l.il] >= 0 &&
+               (T <= W || lnk.prompt);
+    }
+    bool link_alive() {
+#if defined(__linux__)
+        if (lnk.child <= 0) return false;
+        int st = 0;
+        if (waitpid((pid_t) lnk.child, &st, WNOHANG) == (pid_t) lnk.child) {
+            lnk.child = -1;
+            return false;
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+    void link_off(const std::string& why) {
+        info.push_back("INFO link: off (" + why + ") - the experts outside VRAM on the CPU lane, as without it");
+        std::fprintf(stderr, "maya-hy4: link: off (%s)\n", why.c_str());
+        link_stop();
+    }
+    void link_stop() {
+#if defined(__linux__)
+        if (lnk.h != nullptr) lnk.h->quit.store(1, std::memory_order_release);
+        if (lnk.child > 0) {
+            for (int i = 0; i < 300 && link_alive(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (lnk.child > 0) {   // (it did not end by itself)
+                kill((pid_t) lnk.child, SIGKILL);
+                int st = 0;
+                waitpid((pid_t) lnk.child, &st, 0);
+                lnk.child = -1;
+            }
+        }
+#endif
+        lnk.on = lnk.started = false;
+    }
+    // (the block itself stays mapped until the engine ends: sh[0]'s routes lie in it)
+    void link_release() {
+        link_stop();
+        if (lnk.base != nullptr) {
+            (void) cudaHostUnregister(lnk.base);
+            (void) cudaGetLastError();
+            link::release(lnk.base, lnk.bytes, lnk.fd);
+            lnk.base = nullptr;
+            lnk.h = nullptr;
+            lnk.fd = -1;
+        }
+    }
+    // each linked layer's experts in this GPU's VRAM now; true when a mask changed (the helper is told: vram_gen)
+    bool link_masks() {
+        if (lnk.base == nullptr) return false;
+        bool changed = false;
+        for (const Layer& l : lane_layers()) {
+            if ((size_t) l.il >= lnk.slot.size() || lnk.slot[(size_t) l.il] < 0) continue;
+            uint8_t* v = lnk.base + lnk.lay.vram + (size_t) lnk.slot[(size_t) l.il] * (size_t) g.n_expert;
+            for (int e = 0; e < g.n_expert; ++e) {
+                const uint8_t in = l.slot_of[(size_t) e] >= 0 ? 1 : 0;
+                if (v[e] != in) v[e] = in, changed = true;
+            }
+        }
+        if (changed) lnk.h->vram_gen.fetch_add(1, std::memory_order_release);
+        return changed;
+    }
+    // The helper's program started (Impl::load, once the plan has every layer's experts in VRAM): the block made and
+    // filled - the layers, their experts' layout, the lead's order of them - and registered.  Whatever fails leaves
+    // the start as it is without the link, with a line that says why
+    void link_start() {
+#if defined(__linux__)
+        const char* exe = std::getenv("HY4_LINK_EXE");
+        if (exe == nullptr || *exe == 0 || o.trial) return;
+        if (G.size() != 1 || tp > 1) return link_off("it takes one GPU's layers: not a layer split, not tensor parallel");
+        std::vector<const Layer*> ls;
+        for (const Layer& l : lane_layers())
+            if (l.partial() && l.tpm < 0 && !l.ext) ls.push_back(&l);
+        if (ls.empty()) return;   // (every expert in VRAM: nothing for a helper)
+        if (ls.size() > (size_t) link::kMaxLayers) return link_off("more MoE layers than its block lists");
+        const char* dv = std::getenv("HY4_LINK_DEVICE");
+#if defined(MAYA_USE_HIP)
+        if (dv == nullptr || *dv == 0)
+            return link_off("HY4_LINK_DEVICE names the helper's GPU beside an AMD lead (as --check numbers them)");
+#endif
+        lnk.lay = link::layout((int) ls.size(), g.n_expert, g.n_lat, Tc);
+        lnk.bytes = lnk.lay.bytes;
+        lnk.base = (uint8_t*) link::create(lnk.bytes, lnk.fd);
+        if (lnk.base == nullptr) return link_off("no shared memory for its block");
+        // (pinned for this GPU's copies; the block is the helper's to map for its own GPU)
+        if (cudaHostRegister(lnk.base, lnk.bytes, cudaHostRegisterPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            link::release(lnk.base, lnk.bytes, lnk.fd);
+            lnk.base = nullptr;
+            lnk.fd = -1;
+            return link_off("its block could not be pinned");
+        }
+        link::Hdr* h = lnk.h = new (lnk.base) link::Hdr();
+        h->magic = link::kMagic;
+        h->version = link::kVersion;
+        h->n_layers = (int) ls.size();
+        h->n_expert = g.n_expert;
+        h->n_used = g.n_used;
+        h->n_lat = g.n_lat;
+        h->t_cap = Tc;
+        h->win = W;
+        link::put_layout(*h, lnk.lay);
+        lnk.slot.assign((size_t) g.n_layer + 2, -1);
+        for (size_t i = 0; i < ls.size(); ++i) {
+            const Layer& l = *ls[i];
+            lnk.slot[(size_t) l.il] = (int) i;
+            link::LayerInfo& li = h->layer[i];
+            li.il = l.il;
+            li.tg = l.tg;
+            li.td = l.td;
+            li.ffe = l.ffe;
+            li.limit = g.limit[(size_t) l.il];
+            li.n_res = (uint32_t) l.n_res;
+            li.tr[0] = l.tr[0], li.tr[1] = l.tr[1], li.tr[2] = l.tr[2];
+            li.blob = l.blob;
+            // the lead's order of the layer's experts, as its own VRAM took them: HY4_HOT's scores, else the profile's
+            // counts, else their numbers (the helper holds the first of them where it cannot hold all)
+            std::vector<int> order((size_t) g.n_expert);
+            for (int e = 0; e < g.n_expert; ++e) order[(size_t) e] = e;
+            if (hot.loaded && (size_t) (l.il + 1) * g.n_expert <= hot.score.size()) {
+                const float* c = hot.score.data() + (size_t) l.il * g.n_expert;
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
+            } else if ((size_t) (l.il + 1) * g.n_expert <= prof_in.size()) {
+                const uint32_t* c = prof_in.data() + (size_t) l.il * g.n_expert;
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
+            }
+            uint16_t* rank = (uint16_t*) (lnk.base + lnk.lay.rank) + i * (size_t) g.n_expert;
+            for (int r = 0; r < g.n_expert; ++r) rank[order[(size_t) r]] = (uint16_t) r;
+        }
+        link_masks();
+        if (const char* w = std::getenv("HY4_LINK_WAIT_MS")) lnk.wait_s = std::max(1.0, std::atof(w)) * 1e-3;
+        // the helper's program: this one's environment, its GPU named for its own runtime, and its runtime's library
+        // folders first on its own search path (HY4_LINK_LIBS: this program's path stays as it is)
+        const char* libs = std::getenv("HY4_LINK_LIBS");
+        bool libs_put = libs == nullptr || *libs == 0;
+        std::vector<std::string> env;
+        for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+            const std::string v = *e;
+            if (!libs_put && v.rfind("LD_LIBRARY_PATH=", 0) == 0) {
+                env.push_back(std::string("LD_LIBRARY_PATH=") + libs + ":" + v.substr(16));
+                libs_put = true;
+                continue;
+            }
+            if (dv != nullptr && *dv != 0 &&
+                (v.rfind("HIP_VISIBLE_DEVICES=", 0) == 0 || v.rfind("CUDA_VISIBLE_DEVICES=", 0) == 0))
+                continue;
+            if (v.rfind("HY4_LINK_EXE=", 0) == 0) continue;   // (a helper is no lead)
+#if !defined(MAYA_USE_HIP)
+            if (v.rfind("HIP_VISIBLE_DEVICES=", 0) == 0) continue;
+#endif
+            env.push_back(v);
+        }
+        if (dv != nullptr && *dv != 0) {
+            env.push_back(std::string("HIP_VISIBLE_DEVICES=") + dv);
+            env.push_back(std::string("CUDA_VISIBLE_DEVICES=") + dv);
+        } else {
+            env.push_back("HIP_VISIBLE_DEVICES=0");   // (an NVIDIA lead: the first AMD GPU, as HIP numbers them)
+        }
+        if (!libs_put) env.push_back(std::string("LD_LIBRARY_PATH=") + libs);
+        const std::string arg = std::to_string(lnk.fd) + ":" + std::to_string(lnk.bytes);
+        std::vector<char*> argv = {(char*) exe, (char*) "--link-helper", (char*) arg.c_str(), (char*) "--pack",
+                                   (char*) o.pack.c_str(), nullptr};
+        std::vector<char*> envp;
+        for (std::string& v : env) envp.push_back(v.data());
+        envp.push_back(nullptr);
+        pid_t pid = -1;
+        if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {
+            (void) cudaHostUnregister(lnk.base);
+            (void) cudaGetLastError();
+            link::release(lnk.base, lnk.bytes, lnk.fd);
+            lnk.base = nullptr;
+            lnk.h = nullptr;
+            lnk.fd = -1;
+            return link_off(std::string("its program did not start: ") + exe);
+        }
+        lnk.child = pid;
+        lnk.started = true;
+#endif
+    }
+    // The lead's own memory is allocated (Model::load, before the warm-up): the helper sizes its share of what is left
+    // and loads; the lead waits for it.  True: linked.  False: no link (said) - what the link kept off starts now
+    bool link_ready() {
+        if (!lnk.started) return false;
+        link_masks();
+        lnk.h->lead_ready.store(1, std::memory_order_release);
+        double load_s = 1800.0;
+        if (const char* v = std::getenv("HY4_LINK_LOAD_S")) load_s = std::max(1.0, std::atof(v));
+        std::fprintf(stderr, "maya-hy4: link: the helper loads its experts (HY4_LINK_EXE) ...\n");
+        const double t0 = now_s();
+        uint32_t r = 0;
+        while ((r = lnk.h->ready.load(std::memory_order_acquire)) == 0) {
+            if (!link_alive()) {
+                link_off("the helper's program ended while loading: its own lines above say why");
+                return false;
+            }
+            if (now_s() - t0 > load_s) {
+                link_off("the helper did not load within " + std::to_string((int) load_s) + " s (HY4_LINK_LOAD_S)");
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (r != 1) {
+            lnk.h->err[sizeof lnk.h->err - 1] = 0;
+            link_off(std::string("the helper: ") + lnk.h->err);
+            return false;
+        }
+        lnk.on = true;
+        const char* pv = std::getenv("HY4_LINK_PROMPT");
+        lnk.prompt = lnk.h->prompt_ok != 0 && (pv == nullptr || std::atoi(pv) != 0);
+        // what is where now: this GPU's VRAM, the helper, the CPU lane (an expert the helper does not hold)
+        long long in_vram = 0, helper = 0, cpu = 0, all = 0;
+        for (const Layer& l : lane_layers()) {
+            if ((size_t) l.il >= lnk.slot.size() || lnk.slot[(size_t) l.il] < 0) continue;
+            const uint8_t* own = link_owned(lnk.slot[(size_t) l.il]);
+            for (int e = 0; e < g.n_expert; ++e, ++all)
+                if (l.slot_of[(size_t) e] >= 0) ++in_vram;
+                else if (own[e]) ++helper;
+                else ++cpu;
+        }
+        lnk.h->gpu[sizeof lnk.h->gpu - 1] = 0;
+        char buf[640];
+        std::snprintf(buf, sizeof buf, "INFO link: %lld of %lld routed experts in VRAM, %lld computed on %s (%.1f GB of "
+                      "%s, loaded in %.0f s), %lld on the CPU lane; token windows%s through it (HY4_LINK_EXE: the "
+                      "answers differ from the CPU lane's in the last bits)", in_vram, all, helper, lnk.h->gpu,
+                      (double) lnk.h->owned_bytes / 1e9, lnk.h->integrated ? "the system's memory" : "its VRAM",
+                      lnk.h->load_s, cpu, lnk.prompt ? " and prompt chunks" : "");
+        info.push_back(buf);
+        std::fprintf(stderr, "maya-hy4: %s\n", buf + 5);
+        return true;
+    }
+    // A call's sums from the helper: the layer's picks (S.h_ids, S.h_w) and latent rows (S.h_lat) lie in the block
+    // already.  Its entries (lnk.mine) on the CPU lane instead where it does not answer; beside it the CPU lane computes
+    // the entries of experts it does not own (S.lane_entries) into S.h_cpu.  Returns the rows to add: the block's (the
+    // helper's alone), or S.h_cpu's (the lane's, with the helper's added)
+    const float* link_call(Layer& l, StageHost& S, int T) {
+        const int lat = g.n_lat;
+        const double t0 = now_s();
+        link::Hdr& h = *lnk.h;
+        h.job_slot = lnk.slot[(size_t) l.il];
+        h.job_T = T;
+        h.req.store(++lnk.seq, std::memory_order_release);   // (written last: the helper reads the call after it)
+        const bool beside = !S.lane_entries.empty();
+        if (beside) cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
+        const int r = link::wait(h, lnk.seq, lnk.wait_s, [this] { return link_alive(); }, [] { return now_s(); });
+        ++lnk.calls;
+        lnk.entries += (long long) lnk.mine.size();
+        lnk.beside += (long long) S.lane_entries.size();
+        if (r != link::kDone) {
+            // no answer: the CPU lane from here on - this call's entries too (all of them again: the lane sums a
+            // token's entries in one pass)
+            lnk.dead = true;
+            h.err[sizeof h.err - 1] = 0;
+            const std::string why = r == link::kBad ? std::string("the helper could not run a call: ") + h.err
+                                    : r == link::kGone ? "the helper's program ended"
+                                                       : "the helper did not answer within " +
+                                                             std::to_string((int) (lnk.wait_s * 1e3)) + " ms";
+            std::fprintf(stderr, "maya-hy4: link: %s - the experts outside VRAM on the CPU lane from here\n", why.c_str());
+            info.push_back("NOTE link: " + why + " - the experts outside VRAM on the CPU lane from there");
+            S.lane_entries.insert(S.lane_entries.end(), lnk.mine.begin(), lnk.mine.end());
+            cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
+            lnk.ms += (now_s() - t0) * 1e3;
+            return S.h_cpu;
+        }
+        lnk.ms += (now_s() - t0) * 1e3;
+        const float* out = link_out();
+        if (!beside) return out;
+        const size_t n = (size_t) T * (size_t) lat;
+        for (size_t i = 0; i < n; ++i) S.h_cpu[i] += out[i];
+        return S.h_cpu;
+    }
+    // (Model::load) the helper waited for.  Where none links - or it takes no prompt chunks - what the link kept off
+    // at the load starts now, as in a start without it: the lane's 4-bit copies, the prompt route
+    void link_settle() {
+        const bool was = lnk.started;
+        const bool on = link_ready();
+        if (!was) return;
+        if (!on && lane && !o.trial && fx.mode != 1 && !fetch_pending()) q4x_start();
+        if ((!on || !lnk.prompt) && lane && !fetch_pending()) route_start();
+    }
+    void link_report() const {
+        if (lnk.calls == 0) return;
+        std::fprintf(stderr, "maya-hy4: link: %lld calls, %lld expert-tokens on the helper (%lld beside them on the CPU "
+                     "lane), %.1f s waited: %.1f us an expert-token%s\n", lnk.calls, lnk.entries, lnk.beside, lnk.ms * 1e-3,
+                     lnk.entries ? 1e3 * lnk.ms / (double) lnk.entries : 0.0, lnk.dead ? "; it stopped answering" : "");
+    }
     // the expert profile: uint32 [n_layer][n_expert] routings - read (Options::profile: the most routed stay in VRAM),
     // counted where the routes reach the host (the CPU lane's layers, every layer with Options::profile_out) and
     // written back (with the read ones) by save_profile
@@ -1199,10 +1527,12 @@ struct Model::Impl {
         if (h_pos) cudaFreeHost(h_pos);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
-        if (sh[0].h_ids) cudaFreeHost(sh[0].h_ids);
+        // (HY4_LINK_EXE: the routes' three buffers are the link's block's - link_release)
+        if (sh[0].h_ids && lnk.base == nullptr) cudaFreeHost(sh[0].h_ids);
         if (h_who) cudaFreeHost(h_who);
-        if (sh[0].h_w) cudaFreeHost(sh[0].h_w);
-        if (sh[0].h_lat) cudaFreeHost(sh[0].h_lat);
+        if (sh[0].h_w && lnk.base == nullptr) cudaFreeHost(sh[0].h_w);
+        if (sh[0].h_lat && lnk.base == nullptr) cudaFreeHost(sh[0].h_lat);
+        link_release();
         if (sh[0].h_cpu) cudaFreeHost(sh[0].h_cpu);
         if (sh[0].h_stage) cudaFreeHost(sh[0].h_stage);
         if (sh[0].h_pmap) cudaFreeHost(sh[0].h_pmap);
@@ -4587,9 +4917,16 @@ struct Model::Impl {
         if (n_partial == 0 && !o.profile_out.empty()) CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
         if (n_partial > 0) {
             lane = std::make_unique<Lane>(o.cpu_threads);
-            CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
-            CK(cudaMallocHost(&sh[0].h_w, sizeof(float) * Tc * 16));
-            CK(cudaMallocHost(&sh[0].h_lat, sizeof(float) * Tc * g.n_lat));
+            link_start();   // (HY4_LINK_EXE: the helper's program, and the block it shares with this one)
+            if (lnk.base != nullptr) {   // (the routes' buffers in the block: this GPU's copies out are the helper's rows)
+                sh[0].h_ids = (int*) (lnk.base + lnk.lay.ids);
+                sh[0].h_w = (float*) (lnk.base + lnk.lay.w);
+                sh[0].h_lat = (float*) (lnk.base + lnk.lay.lat);
+            } else {
+                CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
+                CK(cudaMallocHost(&sh[0].h_w, sizeof(float) * Tc * 16));
+                CK(cudaMallocHost(&sh[0].h_lat, sizeof(float) * Tc * g.n_lat));
+            }
             CK(cudaMallocHost(&sh[0].h_cpu, sizeof(float) * Tc * g.n_lat));
             size_t blob = 0;
             for (const Layer& l : lane_layers()) blob = std::max(blob, l.blob);
@@ -4693,10 +5030,18 @@ struct Model::Impl {
         // not where every expert runs on the GPU - and the prompt route; neither before auto has measured
         // (Model::load starts them then)
         //  (a drafting trial: the lane as a start finds it before its copies are made - neither, and no files)
-        if (lane && !o.trial && !fetch_setup(err)) return false;
-        if (lane && !o.trial && !ps_init(err)) return false;
-        if (lane && !o.trial && fx.mode != 1 && !fetch_pending()) q4x_start();
-        if (lane && !fetch_pending()) route_start();
+        if (lnk.started) {
+            // (HY4_LINK_EXE: the helper takes these experts - their copies in RAM, whole or 4-bit, would take the
+            //  memory its own need on a unified-memory GPU; link_settle starts what a start without a helper needs)
+            if (!o.gpu_fetch.empty() || std::getenv("HY4_FETCH") != nullptr)
+                info.push_back("INFO GPU fetch: off beside the link (HY4_LINK_EXE)");
+            if (ps_want) info.push_back("INFO HY4_PSTREAM: off beside the link (HY4_LINK_EXE)");
+        } else {
+            if (lane && !o.trial && !fetch_setup(err)) return false;
+            if (lane && !o.trial && !ps_init(err)) return false;
+            if (lane && !o.trial && fx.mode != 1 && !fetch_pending()) q4x_start();
+            if (lane && !fetch_pending()) route_start();
+        }
         st.experts_vram = n_res;
         st.experts_all = n_all;
         // the layer split's hand-offs between GPUs: peer copies where they are safe and arrive right, else through host
@@ -7883,27 +8228,42 @@ struct Model::Impl {
                 k::submit(s);   // (AMD under Windows: they would sit in the queue until the next wait - after the lane's)
                 count_routes(l.il, T);
                 if (hot.rec) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
+                // (HY4_LINK_EXE: the picks of experts the helper owns are its own - link_call - the others the lane's)
+                const bool linked = !fxl && link_takes(l, T);
+                const uint8_t* own = linked ? link_owned(lnk.slot[(size_t) l.il]) : nullptr;
                 S.lane_entries.clear();
+                if (linked) lnk.mine.clear();
                 for (int t = 0; t < T; ++t)
                     for (int j = 0; j < nu; ++j) {
                         const int e = S.h_ids[t * nu + j];
-                        if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
-                            S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
+                        if (!(fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))) continue;
+                        if (own != nullptr && own[e]) lnk.mine.push_back({t, e, S.h_w[t * nu + j]});
+                        else S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
                 const double tc = now_s();
-                {
+                const bool called = linked && !lnk.mine.empty();
+                const float* h_sum = S.h_cpu;   // (the rows to add: the lane's, or the helper's in its block)
+                if (called) {
+                    h_sum = link_call(l, S, T);
+                } else {
                     std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
                     if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
                     cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
                 }
                 const double ms = (now_s() - tc) * 1e3;
-                sst().cpu_ms += ms;
-                if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
+                if (called) {
+                    sst().link_ms += ms;
+                    if (!lnk.dead) sst().link_experts += (int64_t) lnk.mine.size();
+                    if (prof) prof_acc[T > W ? " link: the helper's experts (prompt)" : " link: the helper's experts (token)"] += ms * 1e-3;
+                } else {
+                    sst().cpu_ms += ms;
+                    if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
+                }
                 if (T > W && S.route_side == 0) route_add(l, 0, ms * 1e-3, S.route_amount);   // (the route's turns)
                 S.route_side = -1;
                 sst().cpu_experts += (int64_t) S.lane_entries.size();
                 q4x_trial();
-                CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(gp.cpo, h_sum, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
                 k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
             }
             if (lead) sst().experts += (int64_t) T * nu;
@@ -10474,6 +10834,7 @@ Model::~Model() {
     if (m) m->lh_report();
     if (m) m->ev_report();
     if (m) m->draft_report();
+    if (m) m->link_report();
     if (m && m->prof) m->prof_report();
 }
 
@@ -10487,6 +10848,7 @@ bool Model::load(const Options& o, std::string& err) {
         m->attn_sub = !o.mtp && o.gpus.size() <= 1 && o.tp <= 1 ? std::max(0, std::atoi(as)) : 0;
     if (!m->load(o, err)) return false;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
+    m->link_settle();           // (HY4_LINK_EXE: the helper's experts loaded - or the start as without it)
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy
     // one from the BOS on the lane, untimed - it pays what only a PC's first decode of them pays (the Engram rows they
@@ -11364,6 +11726,7 @@ void Model::idle() {
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
+    m->link_masks();   // (HY4_LINK_EXE: the experts this GPU's VRAM holds now - the helper computes the others)
 }
 
 int Model::vocab() const { return m->g.n_vocab; }
