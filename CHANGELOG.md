@@ -4,6 +4,10 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.88 - 2026-12-01
+
+PLACEHOLDER: the release notes of v1.1.88 go here (not final).
+
 ## v1.1.87 - 2026-11-30
 
 The dashboard no longer keeps offering an update you already have; Inkling 2 Small starts short prompts sooner on several GPUs and its Monitor page shows the right numbers; a Q8_0 drafter stays in 8 bits on every NVIDIA card; and five community PRs.

@@ -7340,7 +7340,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     int nb_pre = 0, n_bank = 0;   // (a looped core: the blocks before it, the states of the pass before's bank)
     // (the split: a prompt's pass here - more tokens than a verify window - gives its layers' experts to every GPU as
     //  forward_prefill_sup's do (pfx_plan): a short prompt no longer streams the other GPUs' experts and the ones in
-    //  host memory through GPU 0's link alone - ~1.7 s of a 21-token prompt on 3 x V100; the same bits, pfx_take)
+    //  host memory through GPU 0's link alone; the same bits, pfx_take)
     struct PfxPass {
         bool was;
         explicit PfxPass(bool on) : was(g_pfx_pass) { g_pfx_pass = on || was; }
