@@ -5451,15 +5451,24 @@ std::string lane_calib_path() {
     return cal_path;
 }
 bool lane_iq(int t) { return t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M; }
-// the lane's NUMA placement (ik2::lane::place): Inkling 2 Small's IQ experts by default (IK2_LANE_NUMA=1: any
-// model's, =0: none)
+// the lane's NUMA placement (ik2::lane::place): every model whose experts the lane has rows for (IK2_LANE_NUMA=0:
+// none).  It runs only where the PC has two or more nodes with CPUs; NVFP4's rows are bound by the RAM there once
+// the experts sit on one node (Mini at 10 / 8 GiB on two sockets: a lane job ~1.4x faster with the placement).
 bool lane_numa_wanted(const Model& M) {
     if (const char* e = getenv("IK2_LANE_NUMA"); e && *e) return std::atoi(e) != 0;
-    for (int l = 0; l < M.c.n_layer; ++l)
-        if (lane_iq(M.L[l].ty[0]) || lane_iq(M.L[l].ty[2])) return true;
-    return false;
+    return lane_formats(M);
+}
+// IK2_LANE_ROWS=avx2 / scalar (tests): the lane's rows in a form below the CPU's best - the same bits, the speed of
+// a CPU without the better one (its own calibration: the form is in the key)
+void lane_rows_pick() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (const char* e = getenv("IK2_LANE_ROWS"); e && *e && !ik2::lane::rows_force(e))
+        std::printf("NOTE IK2_LANE_ROWS=%s not taken: this CPU does not have that form\n", e);
 }
 std::string lane_calib_key(const Model& M, int threads) {
+    lane_rows_pick();
     const Config& c = M.c;
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
@@ -5495,10 +5504,20 @@ bool lane_calib_read(const std::string& cal_path, const std::string& key, k::Lan
     return have;
 }
 
+// The lane timed for the calibration, on a thread of its own: the lane pins the thread that brings it jobs to the
+// core its workers leave free, for good.  Timed from the main thread, that one stayed on that core beside the lane's
+// feeder for the whole run - a PC's first start (no calibration kept yet) then decoded at ~0.6x of every later one.
+double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) {
+    double t = 0.0;
+    std::thread th([&] { t = g_offs.lane->time_experts(l, ex, n, x, reps); });
+    th.join();
+    return t;
+}
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
     if (!lane_formats(M)) return false;
+    lane_rows_pick();
     g_offs.fmt = lane_classes(M);
     std::vector<ik2::lane::LayerW> lw(c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
@@ -5569,7 +5588,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
                 int ex[8];
                 const int l = l4[(size_t) (call * 5) % l4.size()];
                 for (int i = 0; i < 8; ++i) ex[i] = host_ex(l, call * 8 + i);
-                t.push_back(g_offs.lane->time_experts(l, ex, 8, xr.data(), 1));
+                t.push_back(lane_time_experts(l, ex, 8, xr.data(), 1));
             }
             std::sort(t.begin(), t.end());
             if (t[1] < best_us * 0.95) best_us = t[1], best_n = n;
@@ -5602,7 +5621,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         const Layer& Ly = M.L[l];
         int ex[8];
         for (int i = 0; i < 8; ++i) ex[i] = host_ex(l, i * 37 + 5);
-        cs.cpu[f] = (float) g_offs.lane->time_experts(l, ex, 4, xr.data(), 3);
+        cs.cpu[f] = (float) lane_time_experts(l, ex, 4, xr.data(), 3);
         // the bus: 8 experts into staging, the copy kernel the decode uses
         const auto& st = g_offs.stage[g_offs.pool[l]];
         k::OffFetch fh{};
@@ -11259,8 +11278,9 @@ int main(int argc, char** argv) {
 #else
             // (the CPU lane's NUMA placement, lane_numa_wanted: each expert's gate / up / down rows split over the
             //  nodes, part q's pages first touched on node q - before the reads and the pinning, which never moves a
-            //  page; the lane's workers take a piece on its rows' node first)
-            if (const int np = ik2::lane::numa_parts(); np > 1 && lane_numa_wanted(M)) {
+            //  page; the lane's workers take a piece on its rows' node first.  Not where the load predicts the
+            //  bus-fetch mode on one GPU: no lane reads the rows there (the split decides its mode later, by its timings))
+            if (const int np = ik2::lane::numa_parts(); np > 1 && lane_numa_wanted(M) && (mode_pred != 0 || g_two.want)) {
                 std::vector<ik2::lane::Span> sp;
                 for (int l = 0; l < c.n_layer; ++l) {
                     const Layer& Ly = M.L[l];
