@@ -1655,7 +1655,7 @@ __global__ void rows_f16_kernel(const float* __restrict__ x, int ldx, const int*
 #if !defined(MAYA_USE_HIP)
 namespace tc {
 
-constexpr int BM = 32, MT = BM / 16, AP = 136;   // rows a block, its m-tiles, the A rows' pitch (halves)
+constexpr int BM = 64, MT = BM / 16, AP = 136;   // rows a block, its m-tiles, the A rows' pitch (halves)
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1674,6 +1674,19 @@ __device__ __forceinline__ void tile_frags(const uint32_t* st, int lane, uint32_
     for (int i = 0; i < 4; ++i) b[i] = f[i];
 }
 
+// K2 == 8 (K = 4, 32 words/tile): each lane loads 1 word with __ldcs and gets its neighbor via warp shuffle (zero SMEM stage)
+template <int cb>
+__device__ __forceinline__ void tile_frags_k2_8_reg(const uint32_t* src, int lane, uint32_t* b) {
+    const uint32_t w_me = __ldcs(src + lane);
+    const uint32_t w_prev = __shfl_sync(0xffffffffu, w_me, (lane + 31) & 31);
+    uint32_t s[8];
+    states4(w_prev, w_me, s);
+    uint32_t f[4];
+    decode_states<cb, false>(s, f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) b[i] = f[i];
+}
+
 // A[r][j] = FP16(H(x_r * suh)[j]), j < 128, for the block's rows (zero past nrows).  x_r: F32 row idx[r] of xf (ldx)
 // when xf is given, else FP16 row r of xh (ldx).  Every warp, BM / 8 rows each.
 __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* __restrict__ idx,
@@ -1687,19 +1700,45 @@ __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* 
             const int c = k0 + lane * 4;
             if (xf != nullptr) {
                 const float* src = xf + (size_t) idx[r] * ldx + c;
+                if (((uintptr_t) src & 15u) == 0u) {
+                    const float4 f4 = *reinterpret_cast<const float4*>(src);
+                    v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
+                } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = src[i];
+                    for (int i = 0; i < 4; ++i) v[i] = src[i];
+                }
             } else {
                 const __half* src = xh + (size_t) r * ldx + c;
+                if (((uintptr_t) src & 7u) == 0u) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(src);
+                    const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+                    const float2 f0 = __half22float2(h2[0]);
+                    const float2 f1 = __half22float2(h2[1]);
+                    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+                } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = __half2float(src[i]);
+                    for (int i = 0; i < 4; ++i) v[i] = __half2float(src[i]);
+                }
+            }
+            const uint16_t* suhp = suh + c;
+            float sc[4];
+            if (((uintptr_t) suhp & 7u) == 0u) {
+                const uint2 u = *reinterpret_cast<const uint2*>(suhp);
+                const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+                const float2 f0 = __half22float2(h2[0]);
+                const float2 f1 = __half22float2(h2[1]);
+                sc[0] = f0.x; sc[1] = f0.y; sc[2] = f1.x; sc[3] = f1.y;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sc[i] = h2f(suhp[i]);
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] *= h2f(suh[c + i]);
+            for (int i = 0; i < 4; ++i) v[i] *= sc[i];
             had128(v, lane);
         }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) A[rr * AP + lane * 4 + i] = __float2half_rn(v[i]);
+        __half2* dst = reinterpret_cast<__half2*>(&A[rr * AP + lane * 4]);
+        dst[0] = __floats2half2_rn(v[0], v[1]);
+        dst[1] = __floats2half2_rn(v[2], v[3]);
     }
 }
 
@@ -1752,8 +1791,9 @@ struct GArgs {
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     constexpr int W = 4 * K2;
+    constexpr int kStageWords = (K2 == 8) ? 1 : 64;
     __shared__ __align__(16) unsigned char sm[BM * 128 * 4];   // A (BM x AP halves), then the F32 tile
-    __shared__ uint32_t stage[kWarps][64];
+    __shared__ uint32_t stage[kWarps][kStageWords];
     __half* A = reinterpret_cast<__half*>(sm);
     float* T = reinterpret_cast<float*>(sm);
     const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
@@ -1775,11 +1815,15 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
         for (int s = 0; s < 8; ++s) {
             const int ks = k0 / 16 + s;
             const uint32_t* src = tr + ((size_t) ks * a.ld[0] + g * 8 + warp) * W;
-            __syncwarp();
-            for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
-            __syncwarp();
             uint32_t b[4];
-            tile_frags<K2, cb>(stage[warp], lane, b);
+            if constexpr (K2 == 8) {
+                tile_frags_k2_8_reg<cb>(src, lane, b);
+            } else {
+                __syncwarp();
+                for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
+                __syncwarp();
+                tile_frags<K2, cb>(stage[warp], lane, b);
+            }
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 uint32_t af[4];
@@ -1810,10 +1854,14 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     constexpr int W = 4 * K2;
-    __shared__ __align__(16) unsigned char sm[2 * BM * 128 * 4];   // A_g, A_u, then the two F32 tiles
-    __shared__ uint32_t stage[kWarps][64];
+    constexpr int kStageWords = (K2 == 8) ? 1 : 64;
+    constexpr size_t kASize = (size_t) 2 * BM * AP * sizeof(__half);
+    constexpr size_t kTSize = (size_t) BM * 128 * sizeof(float);
+    constexpr size_t kSmBytes = kASize > kTSize ? kASize : kTSize;
+    __shared__ __align__(16) unsigned char sm[kSmBytes];   // A_g, A_u, then sequential F32 T
+    __shared__ uint32_t stage[kWarps][kStageWords];
     __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BM * AP};
-    float* T[2] = {reinterpret_cast<float*>(sm), reinterpret_cast<float*>(sm) + BM * 128};
+    float* T = reinterpret_cast<float*>(sm);
     const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
     const int e0 = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
     const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
@@ -1832,11 +1880,15 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
                 const uint32_t* src = (const uint32_t*) (blob + a.tr[m]) + ((size_t) ks * a.ld[m] + g * 8 + warp) * W;
-                __syncwarp();
-                for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
-                __syncwarp();
                 uint32_t b[4];
-                tile_frags<K2, cb>(stage[warp], lane, b);
+                if constexpr (K2 == 8) {
+                    tile_frags_k2_8_reg<cb>(src, lane, b);
+                } else {
+                    __syncwarp();
+                    for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
+                    __syncwarp();
+                    tile_frags<K2, cb>(stage[warp], lane, b);
+                }
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     uint32_t af[4];
@@ -1847,30 +1899,40 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
             }
         }
     }
-    __syncthreads();
-    store_acc(acc[0], T[0]);
-    store_acc(acc[1], T[1]);
-    __syncthreads();
     const uint16_t* svg = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[0]) + g * 128;
     const uint16_t* svu = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[1]) + g * 128;
-    for (int rr = warp; rr < nrows; rr += kWarps) {
-        float vg[4], vu[4];
+    float gv_reg[BM / kWarps][4];
+    __syncthreads();
+    store_acc(acc[0], T);
+    __syncthreads();
+    for (int ri = 0, rr = warp; rr < BM; ++ri, rr += kWarps) {
+        if (rr < nrows) {
+            float vg[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            vg[i] = T[0][rr * 128 + lane * 4 + i];
-            vu[i] = T[1][rr * 128 + lane * 4 + i];
+            for (int i = 0; i < 4; ++i) vg[i] = T[rr * 128 + lane * 4 + i];
+            had128(vg, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float gv = vg[i] * h2f(svg[lane * 4 + i]);
+                if (a.limit > 0.0f) gv = fminf(gv, a.limit);
+                gv_reg[ri][i] = gv / (1.0f + expf(-gv));
+            }
         }
-        had128(vg, lane);
+    }
+    __syncthreads();
+    store_acc(acc[1], T);
+    __syncthreads();
+    for (int ri = 0, rr = warp; rr < nrows; ++ri, rr += kWarps) {
+        float vu[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) vu[i] = T[rr * 128 + lane * 4 + i];
         had128(vu, lane);
         __half* hr = a.h + (size_t) (r0 + rr) * a.ldh + g * 128 + lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float gv = vg[i] * h2f(svg[lane * 4 + i]), uv = vu[i] * h2f(svu[lane * 4 + i]);
-            if (a.limit > 0.0f) {
-                gv = fminf(gv, a.limit);
-                uv = fminf(fmaxf(uv, -a.limit), a.limit);
-            }
-            hr[i] = __float2half_rn((gv / (1.0f + expf(-gv))) * uv);
+            float uv = vu[i] * h2f(svu[lane * 4 + i]);
+            if (a.limit > 0.0f) uv = fminf(fmaxf(uv, -a.limit), a.limit);
+            hr[i] = __float2half_rn(gv_reg[ri][i] * uv);
         }
     }
 }
