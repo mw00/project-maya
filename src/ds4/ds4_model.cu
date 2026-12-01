@@ -11521,6 +11521,26 @@ struct Model::Impl {
             run_nodes(J2, f);
             return;
         }
+        // (DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; MAYA_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = ds4_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
@@ -11706,15 +11726,45 @@ struct Model::Impl {
             const int t = en.tok[i];
             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
         };
+        auto x_act_of = [&](int t) -> uint8_t* { return aq + (size_t) t * E * 4; };   // (a window row's own)
+        // (the window's rows to quantize, each once: the serial loop's own list, and the flow's head
+        //  tickets' - DS4_LANE_XQ, below)
+        int xq_tok[kWin];
+        int nq = 0;
         {
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
-                    if (t < kWin && done[t]) continue;
-                    if (t < kWin) done[t] = true;
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                    if (t < kWin && !done[t]) {
+                        done[t] = true;
+                        xq_tok[nq++] = t;
+                    }
                 }
+        }
+        // DS4_LANE_XQ / MAYA_DS4_LANE_XQ=1 (off until measured): the rows' quantization as the flow
+        //  batch's first tickets, one a row, instead of serial on the caller's thread before the batch
+        //  starts - the lane-cycle probe read 140-195 us a layer of it at 11-13 rows, against ~20 the
+        //  same work spread over the pool.  The gate / up jobs wait their entry's rows' flags; the
+        //  same quantizer on the same bytes, bit for bit.  The steps path keeps the serial loop; so
+        //  does the flow path when the gate is off, and any row past the window (none on the decode
+        //  lane - the chunk path never comes here).
+        static const bool xq_on = [] {
+            const char* v = ds4_env("DS4_LANE_XQ");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool xq_flow = [] {
+            const char* v = std::getenv("DS4_CPU_FLOW");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
+        alignas(64) std::atomic<int> xq_flag[kWin];
+        for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        if (!xq_tickets) {
+            for (int q = 0; q < nq; ++q) {
+                const int t = xq_tok[q];
+                gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+            }
         }
         static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
         static const bool flow_check = flow && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
@@ -11764,12 +11814,46 @@ struct Model::Impl {
             run_steps();
             return;
         }
+        // (DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; MAYA_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = ds4_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
+        const int xq_n = xq_tickets ? nq : 0;   // (the rows' own tickets ahead of the wave, DS4_LANE_XQ)
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
+                if (j < xq_n) {   // (a window row's activation quantized: node 0's pool alone, as the h-quants)
+                    if (X == 0) {
+                        gg::iq_cpu_quant(fm.gu_act, x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                        xq_flag[xq_tok[j]].store(1, std::memory_order_release);
+                    }
+                    return;
+                }
+                j -= xq_n;
                 if (j < J0) {
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                    if (xq_n > 0)   // (its rows' quantizations first - the serial loop ran them before the batch)
+                        for (int i = 0; i < en.n; ++i)
+                            if (en.tok[i] < kWin)
+                                flow_until(xq_flag[en.tok[i]], 1);
                     step0(X, j);
                     fc[j / GB].gu.fetch_add(1, std::memory_order_release);
                     return;
@@ -11787,7 +11871,7 @@ struct Model::Impl {
                 flow_until(fc[j / DB].q, 1);
                 step2(X, j);
             };
-        run_nodes(J0 + ne + J2, f);
+        run_nodes(xq_n + J0 + ne + J2, f);
         if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
@@ -11837,16 +11921,38 @@ struct Model::Impl {
             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
         };
         auto h_act = [&](const Ent& en, int i) -> uint8_t* { return aq + (size_t) (kWin + en.slot0 + i) * E * 4; };
+        auto x_act_of = [&](int t) -> uint8_t* { return aq + (size_t) t * E * 4; };   // (a window row's own)
+        // (as cpu_experts_iq's DS4_LANE_XQ: the rows' list, the flags, the gate)
+        int xq_tok[kWin];
+        int nq = 0;
         {
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
-                    if (t < kWin && done[t]) continue;
-                    if (t < kWin) done[t] = true;
-                    if (mx_gu) gg::mx_quant(x + (size_t) t * ldx, E, x_act(en, i));
-                    else gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                    if (t < kWin && !done[t]) {
+                        done[t] = true;
+                        xq_tok[nq++] = t;
+                    }
                 }
+        }
+        static const bool xq_on = [] {
+            const char* v = ds4_env("DS4_LANE_XQ");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool xq_flow = [] {
+            const char* v = std::getenv("DS4_CPU_FLOW");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
+        alignas(64) std::atomic<int> xq_flag[kWin];
+        for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+        if (!xq_tickets) {
+            for (int q = 0; q < nq; ++q) {
+                const int t = xq_tok[q];
+                if (mx_gu) gg::mx_quant(x + (size_t) t * ldx, E, x_act_of(t));
+                else gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+            }
         }
         const size_t gr = gg::mx_row_bytes(E), dr = gg::mx_row_bytes(FF);
         static const bool flow = std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0;
@@ -11919,12 +12025,47 @@ struct Model::Impl {
             run_steps();
             return;
         }
+        // (DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; MAYA_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = ds4_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
+        const int xq_n = xq_tickets ? nq : 0;   // (the rows' own tickets ahead of the wave, DS4_LANE_XQ)
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
+                if (j < xq_n) {   // (a window row's activation quantized: node 0's pool alone, as the h-quants)
+                    if (X == 0) {
+                        if (mx_gu) gg::mx_quant(x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                        else gg::iq_cpu_quant(fm.gu_act, x + (size_t) xq_tok[j] * ldx, E, x_act_of(xq_tok[j]));
+                        xq_flag[xq_tok[j]].store(1, std::memory_order_release);
+                    }
+                    return;
+                }
+                j -= xq_n;
                 if (j < J0) {
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                    if (xq_n > 0)   // (its rows' quantizations first - the serial loop ran them before the batch)
+                        for (int i = 0; i < en.n; ++i)
+                            if (en.tok[i] < kWin)
+                                flow_until(xq_flag[en.tok[i]], 1);
                     step0(X, j);
                     fc[j / GB].gu.fetch_add(1, std::memory_order_release);
                     return;
@@ -11942,7 +12083,7 @@ struct Model::Impl {
                 flow_until(fc[j / DB].q, 1);
                 step2(X, j);
             };
-        run_nodes(J0 + ne + J2, f);
+        run_nodes(xq_n + J0 + ne + J2, f);
         if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
