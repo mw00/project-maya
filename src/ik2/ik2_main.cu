@@ -8707,6 +8707,9 @@ void hot_save(const Model& M) {
     bool ok = std::fwrite(magic, 1, 8, o) == 8 && std::fwrite(hdr, 4, 2, o) == 2 &&
               std::fwrite(g_hot.score.data(), 4, g_hot.score.size(), o) == g_hot.score.size();
     ok = std::fclose(o) == 0 && ok;
+#ifdef _WIN32   // (Windows: rename does not replace a file - the scores were kept from a PC's first answers only)
+    if (ok) std::remove(g_hot.file.c_str());
+#endif
     if (!ok || std::rename(tmp.c_str(), g_hot.file.c_str()) != 0) std::remove(tmp.c_str());
 }
 bool hot_read(const Model& M) {
