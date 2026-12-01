@@ -19167,14 +19167,31 @@ struct Model::Impl {
         const size_t stride = (size_t) kWin * (size_t) g.dim;   // floats a slot
         int original_device = 0;
         cudaGetDevice(&original_device);
+        // MAYA_DS4_PEER_VMM=1 (CUDA): the pool's receive rows and flags granted to the partner per allocation, as
+        // init_peer_ar's - context-wide peer access fails where a GPU holds more than its BAR1 (RTX 4090 D 48 GB)
+#if !defined(MAYA_USE_HIP)
+        const bool use_vmm = vmm::wanted();
+#else
+        const bool use_vmm = false;
+#endif
         for (Group& G : groups) {
             if (G.mem.size() != 2 || G.ar.nm != 2) continue;
             std::array<PeerAr, 2> a{};
+#if !defined(MAYA_USE_HIP)
+            std::array<vmm::Buf, 2> vrecv{}, vflags{};
+#endif
             auto release = [&] {
                 for (int m = 0; m < 2; ++m) {
                     cudaSetDevice(devs[(size_t) G.mem[m]].id);
-                    if (a[m].recv) hipFree(a[m].recv);
-                    if (a[m].flags) hipFree(a[m].flags);
+                    if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                        vmm::release(vrecv[(size_t) m]);
+                        vmm::release(vflags[(size_t) m]);
+#endif
+                    } else {
+                        if (a[m].recv) hipFree(a[m].recv);
+                        if (a[m].flags) hipFree(a[m].flags);
+                    }
                     if (a[m].error) hipFree(a[m].error);
                     if (a[m].failure) hipFree(a[m].failure);
                     hipGetLastError();
@@ -19189,10 +19206,12 @@ struct Model::Impl {
                 int capable = 0;
                 ok = hipDeviceCanAccessPeer(&capable, d.id, peer) == hipSuccess && capable;
                 if (!ok) { why = "no peer access"; break; }
-                auto status = hipDeviceEnablePeerAccess(peer, 0);
-                ok = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
-                if (!ok) { why = "peer access not enabled"; break; }
-                hipGetLastError(); // consume already-enabled status, if any
+                if (!use_vmm) {   // (VMM: the partner reaches only the two buffers granted below)
+                    auto status = hipDeviceEnablePeerAccess(peer, 0);
+                    ok = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
+                    if (!ok) { why = "peer access not enabled"; break; }
+                    hipGetLastError(); // consume already-enabled status, if any
+                }
                 peer_ar_preload();  // (CUDA lazy loading: load before the first spinning launch)
                 int wall_clock_khz = 0;
                 ok = hipDeviceGetAttribute(&wall_clock_khz, hipDeviceAttributeWallClockRate, d.id) == hipSuccess &&
@@ -19214,12 +19233,25 @@ struct Model::Impl {
                     return v > 0 ? v : 60.0;
                 }();
                 a[m].timeout_ticks = uint64_t(double(wall_clock_khz) * 1000.0 * peer_timeout_s);
-                ok = hipExtMallocWithFlags((void**) &a[m].recv, 2 * a[m].stride * sizeof(float),
-                                           hipDeviceMallocUncached) == hipSuccess &&
-                     hipExtMallocWithFlags((void**) &a[m].flags,
-                                           2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
-                                           hipDeviceMallocUncached) == hipSuccess &&
-                     hipMalloc((void**) &a[m].error, sizeof(unsigned)) == hipSuccess &&
+                if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                    std::string vw;
+                    ok = vmm::alloc(d.id, {peer}, 2 * a[m].stride * sizeof(float), vrecv[(size_t) m], vw) &&
+                         vmm::alloc(d.id, {peer}, 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
+                                    vflags[(size_t) m], vw);
+                    if (!ok) { why = "MAYA_DS4_PEER_VMM: " + vw; break; }
+                    a[m].recv = (float*) vrecv[(size_t) m].ptr;
+                    a[m].flags = (unsigned*) vflags[(size_t) m].ptr;
+                    cudaSetDevice(d.id);
+#endif
+                } else {
+                    ok = hipExtMallocWithFlags((void**) &a[m].recv, 2 * a[m].stride * sizeof(float),
+                                               hipDeviceMallocUncached) == hipSuccess &&
+                         hipExtMallocWithFlags((void**) &a[m].flags,
+                                               2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
+                                               hipDeviceMallocUncached) == hipSuccess;
+                }
+                ok = ok && hipMalloc((void**) &a[m].error, sizeof(unsigned)) == hipSuccess &&
                      hipMalloc((void**) &a[m].failure, sizeof(PeerArFailure)) == hipSuccess;
                 if (ok) ok = hipMemset(a[m].flags, 0, 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned)) == hipSuccess &&
                              hipMemset(a[m].error, 0, sizeof(unsigned)) == hipSuccess &&
@@ -19237,8 +19269,15 @@ struct Model::Impl {
                 a[m].peer_recv = a[1-m].recv;
                 a[m].peer_flags = a[1-m].flags;
                 Dev& d = devs[(size_t) G.mem[m]];
-                d.allocs.push_back(a[m].recv);
-                d.allocs.push_back(a[m].flags);
+                if (use_vmm) {
+#if !defined(MAYA_USE_HIP)
+                    vmm_bufs.push_back(vrecv[(size_t) m]);   // (not cudaFree's: released with the process)
+                    vmm_bufs.push_back(vflags[(size_t) m]);
+#endif
+                } else {
+                    d.allocs.push_back(a[m].recv);
+                    d.allocs.push_back(a[m].flags);
+                }
                 d.allocs.push_back(a[m].error);
                 d.allocs.push_back(a[m].failure);
                 d.scratch += 2 * a[m].stride * sizeof(float) +
@@ -19246,9 +19285,10 @@ struct Model::Impl {
             }
             G.peer_ar = a;
             G.peer_ar_on = true;
-            std::fprintf(stderr, "ds4: exact peer decode all-reduce enabled on GPU%d/GPU%d (%zu KiB/rank%s)\n",
+            std::fprintf(stderr, "ds4: exact peer decode all-reduce enabled on GPU%d/GPU%d (%zu KiB/rank%s)%s\n",
                          devs[(size_t) G.mem[0]].id, devs[(size_t) G.mem[1]].id, (2 * a[0].stride * sizeof(float)) >> 10,
-                         peer_window_mode() >= 2 ? ", single tokens too" : "");
+                         peer_window_mode() >= 2 ? ", single tokens too" : "",
+                         use_vmm ? " - MAYA_DS4_PEER_VMM: granted per allocation" : "");
         }
         cudaSetDevice(original_device);
         return true;
