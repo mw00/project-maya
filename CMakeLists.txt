@@ -2145,6 +2145,14 @@ if(MAYA_BUILD_TESTS)
     set_tests_properties(exl3_cpu_shuf_test exl3_cpu_shuf_test_env PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     set_tests_properties(exl3_cpu_shuf_test PROPERTIES ENVIRONMENT "MAYA_FORCE_AVX2=1")
     set_tests_properties(exl3_cpu_shuf_test_env PROPERTIES ENVIRONMENT "MAYA_FORCE_AVX2=1;MAYA_EXL3_AVX2_SHUF=1")
+    # MAYA_EXL3_NO_VBMI2 (PR #1422 follow-up): AVX-512 VBMI2 K2=8 (4 bpw) rows_avx512_k8<N> for N=1..8 against generic
+    # AVX-512 VNNI and scalar, bit for bit (synthetic weights, no GPU). Exit 77 (skipped) without VBMI2 or tier 3.
+    add_executable(exl3_cpu_vbmi2_test tests/exl3_cpu_vbmi2_test.cpp)
+    target_link_libraries(exl3_cpu_vbmi2_test PRIVATE maya_kernels_cpu)
+    add_test(NAME exl3_cpu_vbmi2_test COMMAND exl3_cpu_vbmi2_test)
+    add_test(NAME exl3_cpu_vbmi2_test_env COMMAND exl3_cpu_vbmi2_test --env)
+    set_tests_properties(exl3_cpu_vbmi2_test exl3_cpu_vbmi2_test_env PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    set_tests_properties(exl3_cpu_vbmi2_test_env PROPERTIES ENVIRONMENT "MAYA_EXL3_NO_VBMI2=1")
   endif()
 
   if(WIN32)
