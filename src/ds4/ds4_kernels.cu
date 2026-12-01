@@ -3997,6 +3997,47 @@ __global__ void add_part_rows_kernel(float* out, int n4, const float* part, size
         o[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
     }
 }
+// (DS4_LATE_POST) add_part_rows_kernel's threads and loads - a float4 of row t a thread, 16-byte reads of the answer -
+// then hc_post_kernel's expression on each of the four sums (or the row's own values where the answer has none) into
+// hp.out, and the sums into out as before: the same bits, hc_post's launch gone.  (333's DS4_PART_POST read the
+// answer 4 bytes a thread and lost its launch to the slower reads)
+__global__ void late_post_kernel(float* out, int n4, const float* part, size_t stride, const int* flag, HcPost hp) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.y;
+    __shared__ int on;
+    if (threadIdx.x == 0) on = flag[t];
+    __syncthreads();
+    float4* o = reinterpret_cast<float4*>(out) + (size_t) t * n4;
+    const float4* p = reinterpret_cast<const float4*>(part + (size_t) t * stride);
+    const float* rr = hp.res + (size_t) t * hp.hc * hp.dim;
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
+        float4 v = o[q];
+        if (on != 0) {
+            const float4 b = p[q];
+            v = make_float4(__fadd_rn(v.x, b.x), __fadd_rn(v.y, b.y), __fadd_rn(v.z, b.z), __fadd_rn(v.w, b.w));
+            o[q] = v;
+        }
+        const float vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int e = 4 * q + u;
+            for (int kk = 0; kk < hp.hc; ++kk) {
+                float acc = hp.post[(size_t) t * 8 + kk] * vv[u];
+                for (int j = 0; j < hp.hc; ++j) acc += hp.comb[(size_t) t * 64 + j * hp.hc + kk] * rr[(size_t) j * hp.dim + e];
+                hp.out[(size_t) t * hp.hc * hp.dim + (size_t) kk * hp.dim + e] = acc;
+            }
+        }
+    }
+}
+bool late_post(float* out, int T, int dim, const float* part, size_t stride, const int* flag, const HcPost& hp,
+               cudaStream_t s) {
+    if (T < 1 || dim % 4 != 0 || hp.dim != dim || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr || hp.out == nullptr)
+        return false;
+    pdl_launch(late_post_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4, part, stride,
+               flag, hp);
+    return true;
+}
 void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s) {
     // (dim and stride multiples of 4, out and part 16-byte aligned: a decode row's [D] floats, Resp's part rows)
     if (T > 0) pdl_launch(add_part_rows_kernel, dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0, s, out, dim / 4,
