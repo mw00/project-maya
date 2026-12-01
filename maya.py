@@ -1226,9 +1226,11 @@ def hip_clang(root: Path) -> Path | None:
 
 
 def rocm_sdk() -> str | None:
-    """TheRock's rocm-sdk (AMD's ROCm wheels for Windows): ROCM_VENV's, this .venv's, else the one on PATH."""
+    """TheRock's rocm-sdk (AMD's ROCm wheels, for Windows and Linux): ROCM_VENV's, this .venv's, else the one on
+    PATH."""
     venv = os.environ.get("ROCM_VENV")
-    for c in (venv and str(Path(venv) / "Scripts" / "rocm-sdk.exe"), venv_tool("rocm-sdk"), shutil.which("rocm-sdk")):
+    own = venv and str(Path(venv) / ("Scripts" if WIN else "bin") / ("rocm-sdk.exe" if WIN else "rocm-sdk"))
+    for c in (own, venv_tool("rocm-sdk"), shutil.which("rocm-sdk")):
         if c and Path(c).exists():
             return c
     return None
@@ -1277,30 +1279,41 @@ def rocm_sdk_site(sdk: str) -> Path:
     return env / "Lib" / "site-packages" if WIN else next(iter(sorted(env.glob("lib/python*/site-packages"))), env)
 
 
+def venv_rocm() -> tuple:
+    """(ROCm's root, its bin folder) from TheRock's wheels (rocm_sdk: ROCM_VENV's, this .venv's, PATH's), unpacked
+    and with their GPU library links checked - or (None, None) where no rocm-sdk answers.  Windows and Linux."""
+    sdk = rocm_sdk()
+    if sdk is None:
+        return None, None
+    # the first `rocm-sdk init` unpacks the compiler, the headers and the libraries (about 3 GB, minutes) and links
+    # the device wheels in; later ones only check. Before any `rocm-sdk path`: that would unpack it too, unseen and
+    # within S.out's minute, and start over on every run (as llama.cpp's Windows CI does: init, then path)
+    say("  AMD's ROCm SDK: rocm-sdk init (the first time it unpacks about 3 GB) ...")
+    run([sdk, "init"], check=False)
+    made, absent = rocm_devel_links(rocm_sdk_site(sdk))
+    if made:
+        say(f"  AMD's ROCm SDK: linked {made} GPU library file(s) rocm-sdk init had left out (a long folder path)")
+    if absent:
+        fail(f"AMD's ROCm SDK is missing {len(absent)} GPU library file(s) after rocm-sdk init (e.g. "
+             f"{absent[0]}): rocBLAS would crash on its first call",
+             f"install Maya in a shorter folder (e.g. C:\\Maya) and run {ME} there" if WIN else
+             f"run {ME} --setup again: it installs the SDK's GPU libraries again")
+    path = lambda what: (S.out([sdk, "path", what]).strip().splitlines() or [""])[-1].strip()
+    root = path("--root")
+    if root:
+        return Path(root), Path(path("--bin") or Path(root) / "bin")
+    return None, None
+
+
 def windows_rocm() -> tuple:
     """(ROCm's root, the folder of its DLLs) on Windows, or (None, None): ROCM_PATH, else TheRock's wheels, else AMD's
     HIP SDK for Windows (HIP_PATH, which its installer sets, else the newest in C:\\Program Files\\AMD\\ROCm)."""
     if os.environ.get("ROCM_PATH"):
         root = Path(os.environ["ROCM_PATH"]).resolve()
         return root, root / "bin"
-    sdk = rocm_sdk()
-    if sdk is not None:
-        # the first `rocm-sdk init` unpacks the compiler, the headers and the libraries (about 3 GB, minutes) and links
-        # the device wheels in; later ones only check. Before any `rocm-sdk path`: that would unpack it too, unseen and
-        # within S.out's minute, and start over on every run (as llama.cpp's Windows CI does: init, then path)
-        say("  AMD's ROCm SDK: rocm-sdk init (the first time it unpacks about 3 GB) ...")
-        run([sdk, "init"], check=False)
-        made, absent = rocm_devel_links(rocm_sdk_site(sdk))
-        if made:
-            say(f"  AMD's ROCm SDK: linked {made} GPU library file(s) rocm-sdk init had left out (a long folder path)")
-        if absent:
-            fail(f"AMD's ROCm SDK is missing {len(absent)} GPU library file(s) after rocm-sdk init (e.g. "
-                 f"{absent[0]}): rocBLAS would crash on its first call",
-                 f"install Maya in a shorter folder (e.g. C:\\Maya) and run {ME} there")
-        path = lambda what: (S.out([sdk, "path", what]).strip().splitlines() or [""])[-1].strip()
-        root = path("--root")
-        if root:
-            return Path(root), Path(path("--bin") or Path(root) / "bin")
+    root, bindir = venv_rocm()
+    if root is not None:
+        return root, bindir
     base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "AMD" / "ROCm"
     sdks = sorted(base.glob("[0-9]*"), key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)], reverse=True)
     for root in ([Path(os.environ["HIP_PATH"])] if os.environ.get("HIP_PATH") else []) + sdks:
@@ -1356,7 +1369,36 @@ def first_run_backend() -> str:
     return "hip" if any(g["arch"] in takes for g in amd) else "cuda"
 
 
-THEROCK_INDEX = "https://repo.amd.com/rocm/whl-multi-arch/"   # AMD's ROCm for Windows: TheRock's pip wheels
+def linux_rocm() -> Path:
+    """Linux: the root of the ROCm installed on the system - ROCM_PATH, else /opt/rocm, else the newest
+    /opt/rocm-<version> (installs without the /opt/rocm link, e.g. /opt/rocm-7.2.2), else a distribution's own
+    packages under /usr (Fedora's: /usr/lib64/rocm/llvm, lib64) - resolved; /opt/rocm where there is none."""
+    root = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+    if not os.environ.get("ROCM_PATH") and not root.exists():
+        versions = sorted(Path("/opt").glob("rocm-[0-9]*"),
+                          key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)])
+        if versions:
+            root = versions[-1]
+        elif (Path("/usr/bin/hipcc").exists() and hip_clang(Path("/usr")) is not None):
+            root = Path("/usr")
+    return root.resolve()
+
+
+def linux_rocm_usable(root: Path) -> bool:
+    """Whether a ROCm root on Linux holds what the HIP build needs: ROCm's own clang++ (not a system clang in
+    <root>/bin) and hipBLAS (lib, lib64 or a multiarch folder)."""
+    clang = hip_clang(root)
+    return not (clang is None or clang.parent == root / "bin"
+                or not any(list((root / d).glob("libhipblas.so*"))
+                           for d in ("lib", "lib64", *(q.relative_to(root) for q in (root / "lib").glob("*-linux-gnu")))))
+
+
+def linux_rocm_too_old(root: Path) -> bool:
+    """A system ROCm older than 7 that MAYA_HIP_ALLOW_ROCM6=1 does not let through."""
+    return tool_version(str(root / "bin/hipcc")) < (7, 0) and os.environ.get("MAYA_HIP_ALLOW_ROCM6") != "1"
+
+
+THEROCK_INDEX = "https://repo.amd.com/rocm/whl-multi-arch/"   # AMD's ROCm SDK as pip wheels (TheRock): Windows, Linux
 THEROCK_VERSION = "7.14.1"                                     # 7.14: the first with Gorgon Halo (Ryzen AI Max 400)
 
 
@@ -1369,19 +1411,20 @@ def rocm_pip(archs) -> list:
 
 
 def install_rocm(a, chosen) -> None:
-    """Windows: AMD's ROCm SDK with the kernels for these GPUs into Maya's .venv (asked first; nothing goes outside
-    this folder), else the command."""
+    """AMD's ROCm SDK with the kernels for these GPUs into Maya's .venv (asked first; nothing goes outside this
+    folder), else the command.  Windows, and Linux where no ROCm 7 is installed (linux_rocm)."""
     archs = sorted({g["arch"] for g in chosen})
     cmd = rocm_pip(archs)
-    what = f"AMD's ROCm SDK for Windows with the kernels for {', '.join(archs)}"
+    what = f"AMD's ROCm SDK{' for Windows' if WIN else ''} with the kernels for {', '.join(archs)}"
     if getattr(a, "check", False) or sys.prefix == sys.base_prefix:
         fail(f"{what} is not installed", f"install it into Maya's Python environment: {cmdline(cmd)}"
              f" - then run {ME} again (or set ROCM_PATH / ROCM_VENV to a ROCm 7 that has one)")
     if ask(f"Install {what} ({THEROCK_VERSION}) into .venv now (pip, from repo.amd.com)?",
            ["y", "n"], "y", getattr(a, "yes", False)) != "y":
-        fail("Maya's HIP engine is compiled with AMD's ROCm SDK", f"install it with: {cmdline(cmd)}")
+        fail("Maya's HIP engine is compiled with AMD's ROCm SDK", f"install it with: {cmdline(cmd)}" +
+             ("" if WIN else " - or install ROCm 7 on the system (or set ROCM_PATH to its root)"))
     run(cmd)
-    if windows_rocm()[0] is None:
+    if (windows_rocm() if WIN else venv_rocm())[0] is None:
         fail("pip installed AMD's ROCm SDK, but rocm-sdk does not answer", f"run {cmdline(cmd)} again and check its "
              "messages")
 
@@ -1453,6 +1496,7 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
         if one is None:
             fail(f"GPU {a.gpu} is not a supported AMD card")
         chosen = [one]
+    sdk_bin = None                                     # (Linux: the bin folder of AMD's SDK wheels, when they are taken)
     if WIN:
         # no ROCm SDK, or Maya's without the library kernels (rocm-sdk-device-<arch>) for a chosen GPU: offered once,
         # then checked again with ROCm there (its hipInfo numbers the GPUs as HIP does)
@@ -1473,28 +1517,42 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
         if hipcc is not None and tool_version(str(hipcc)) < (7, 0):
             fail("Maya's HIP port requires ROCm 7 or newer")
     else:
-        root = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
-        if not os.environ.get("ROCM_PATH") and not root.exists():
-            # versioned installs without the /opt/rocm link (e.g. /opt/rocm-7.2.2): the newest one
-            versions = sorted(Path("/opt").glob("rocm-[0-9]*"),
-                              key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)])
-            if versions:
-                root = versions[-1]
-            elif (Path("/usr/bin/hipcc").exists() and hip_clang(Path("/usr")) is not None):
-                root = Path("/usr")   # a distribution's own ROCm packages (Fedora's: /usr/lib64/rocm/llvm, lib64)
-        root = root.resolve()
-        clang = hip_clang(root)
-        if (clang is None or clang.parent == root / "bin"
-                or not any(list((root / d).glob("libhipblas.so*"))
-                           for d in ("lib", "lib64", *(q.relative_to(root) for q in (root / "lib").glob("*-linux-gnu"))))):
-            fail("ROCm's HIP compiler and hipBLAS are required", "install ROCm 7, or set ROCM_PATH to its root")
-        if tool_version(str(root / "bin/hipcc")) < (7, 0):
-            if os.environ.get("MAYA_HIP_ALLOW_ROCM6") != "1":
-                fail("Maya's HIP port requires ROCm 7 or newer",
-                     "or set MAYA_HIP_ALLOW_ROCM6=1 to try a ROCm 6.x (untested, e.g. a distribution's packages)")
-            warn("ROCm older than 7 (MAYA_HIP_ALLOW_ROCM6=1): untested, the build or the engine may fail")
+        root = linux_rocm()                            # (the system's: as before, and taken first)
+        if not os.environ.get("ROCM_PATH") and (not linux_rocm_usable(root) or linux_rocm_too_old(root)):
+            # no ROCm 7 on the system (a stop before): AMD's ROCm SDK wheels in Maya's .venv, as on Windows - the ones
+            # a setup before put there, else offered once (asked first; --check says the command), then checked
+            # again.  A ROCM_PATH the user names is theirs: checked below as it is, never replaced
+            vroot, vbin = venv_rocm()
+            archs = sorted({g["arch"] for g in chosen})
+            missing = archs if vroot is None else rocm_devices_missing(archs)
+            if missing and not installed and (vroot is None or not getattr(a, "check", False)):
+                if vroot is None:
+                    say(f"  The ROCm in {root} is older than 7." if linux_rocm_usable(root) else
+                        "  No ROCm was found on this PC (ROCM_PATH, /opt/rocm, /usr).")
+                install_rocm(a, chosen)
+                return check_hip_pc(a, installed=True, text_only=text_only)
+            if vroot is not None:
+                root, sdk_bin = vroot.resolve(), vbin
+                if missing:
+                    warn(f"the ROCm SDK still has no library kernels for {', '.join(missing)} (rocm-sdk-device-...): "
+                         f"hipBLAS fails on that GPU - {cmdline(rocm_pip(archs))}")
+        if not linux_rocm_usable(root):
+            fail("ROCm's HIP compiler and hipBLAS are required", "install ROCm 7, or set ROCM_PATH to its root" +
+                 ("" if os.environ.get("ROCM_PATH") else f" - or run {ME} --setup: it offers AMD's ROCm SDK for "
+                  "Maya's own folder (.venv)"))
+        # (the SDK wheels: 7.x by their version; their hipcc is asked where they have one)
+        if sdk_bin is None or (root / "bin/hipcc").exists():
+            if tool_version(str(root / "bin/hipcc")) < (7, 0):
+                if os.environ.get("MAYA_HIP_ALLOW_ROCM6") != "1":
+                    fail("Maya's HIP port requires ROCm 7 or newer",
+                         "or set MAYA_HIP_ALLOW_ROCM6=1 to try a ROCm 6.x (untested, e.g. a distribution's packages)")
+                warn("ROCm older than 7 (MAYA_HIP_ALLOW_ROCM6=1): untested, the build or the engine may fail")
         if not shutil.which("c++"):
             fail("a C++ compiler is needed", "Ubuntu/Debian: sudo apt install build-essential")
+        # (AMD's wheels bring no kernel driver and no group: the engine opens the GPU through /dev/kfd)
+        if os.path.exists("/dev/kfd") and not os.access("/dev/kfd", os.R_OK | os.W_OK):
+            warn("this user cannot open the AMD GPU (/dev/kfd): the engine will not start - add the user to the "
+                 "render and video groups (sudo usermod -aG render,video $USER) and log in again")
     cpu, avx2, avx512 = S.cpu_info()
     if not avx2:
         # as on CUDA (#32): the CPU expert lane falls back to ggml's own kernels (src/kernels/cpu/expert_layout.cpp)
@@ -1542,7 +1600,8 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
     select_build_backend("hip")
     return {"backend": "hip", "gpus": chosen, "archs": sorted({g["arch"] for g in chosen}), "rocm": str(root),
             "amd_found": usable,                       # (the build's archs: every installed model's GPUs - hip_archs_in_use)
-            **({"rocm_bin": str(bindir)} if WIN else {})}
+            **({"rocm_bin": str(bindir)} if WIN else
+               {"rocm_bin": str(sdk_bin)} if sdk_bin is not None and Path(sdk_bin) != root / "bin" else {})}
 
 
 def check_metal_pc(a) -> dict:

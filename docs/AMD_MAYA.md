@@ -14,6 +14,15 @@ outside `/opt/rocm`. Versioned LLVM slots, as Gentoo's
 goes into the project or its model-data folder; setup does not install system
 packages.
 
+**No ROCm installed: the setup brings it.** Where the setup finds no ROCm 7 on the system (`ROCM_PATH`,
+`/opt/rocm`, `/opt/rocm-<version>`, a distribution's own under `/usr`), it offers AMD's ROCm SDK as pip wheels into
+Maya's own `.venv` - the compiler, the libraries and their kernels for your GPU, the same ones the Windows setup
+installs ([Windows](#windows)): `rocm[libraries,devel,device-<arch>]==7.14.1` from `repo.amd.com/rocm/whl-multi-arch`.
+It asks first, puts nothing outside Maya's folder and needs no `sudo`; `--check` prints the command instead of running
+it, and a later setup finds the SDK there. A ROCm 7 of the system is always taken first, and a `ROCM_PATH` you set is
+taken as it is. The wheels bring no kernel driver: the PC needs the `amdgpu` driver of a current kernel, and your user
+in the `render` and `video` groups (the setup says so when `/dev/kfd` cannot be opened).
+
 A distribution's own ROCm packages under `/usr` work too, including Debian's and Ubuntu's multiarch layout
 (`/usr/lib/x86_64-linux-gnu/libhipblas.so`, the compiler in `/usr/lib/llvm-<N>/bin`, the device bitcode in
 `/usr/lib/llvm-<N>/lib/clang/<N>/amdgcn/bitcode`). A ROCm older than 7 (Debian's 6.4, hipBLAS 2.x) is untested and
