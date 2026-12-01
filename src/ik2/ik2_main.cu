@@ -3402,12 +3402,8 @@ PartState g_mpart;
 // parity where the split's estimate (split_lane_us: the PC's own calibration, then the fetch and lane times measured
 // with every link copying) says it is the faster; =1 / fetch / cpu: by hand; =0: mode A.  (AMD: never.)
 bool split_lane_asked() {
-#ifdef MAYA_USE_HIP
-    return false;
-#else
     const char* le = getenv("IK2_LANE");
     return le && *le && std::string(le) != "0";
-#endif
 }
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
 // (Windows with an NVIDIA card, #1320: the split was made before the experts left in RAM were pinned - the load's
@@ -3416,15 +3412,11 @@ bool split_lane_asked() {
 bool g_split_early = false;
 #endif
 bool split_lane_ok() {   // (the split may decode in lane parity: asked, or left to the engine's choice)
-#ifdef MAYA_USE_HIP
-    return false;
-#else
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
     if (g_split_early) return false;
 #endif
     const char* le = getenv("IK2_LANE");
     return !(le && *le && std::string(le) == "0");
-#endif
 }
 bool g_split_lane_auto = false;   // (the split's mode left to split_lane_us' estimates: IK2_LANE unset)
 // A token's expected expert time on the split (us, its layers' visits summed), mode A or lane parity: in each layer
