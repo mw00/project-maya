@@ -412,10 +412,18 @@ struct Prof {
     }
 } g_pf;
 
+// (IK2_VRAM_TRACE=1: every device allocation of 1 MiB or more with its source line, as the load makes them)
 template <class T>
-T* dalloc(size_t n) {
+T* dalloc(size_t n, int line = __builtin_LINE()) {
+    static const int trace = getenv("IK2_VRAM_TRACE") ? std::atoi(getenv("IK2_VRAM_TRACE")) : 0;
     T* p = nullptr;
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
+    if (trace && (trace >= 2 || n * sizeof(T) >= ((size_t) 1 << 20))) {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        std::printf("vram trace: line %d, %.3f MiB (the card's free then %.1f MiB)\n", line, n * sizeof(T) / 1048576.0,
+                    f / 1048576.0);
+    }
     return p;
 }
 
@@ -497,8 +505,11 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
             std::memcpy(&q[b * 32], p + 2, 32);
         }
     }
-    m.q8 = dalloc<int8_t>(n);
-    m.q8d = dalloc<uint16_t>(n / 32);
+    // (the scales after the values in one allocation, on a 64-byte boundary: one rounding to the driver's granule a
+    //  matrix instead of two)
+    const size_t d_off = (n + 63) / 64 * 64;
+    m.q8 = dalloc<int8_t>(d_off + n / 32 * 2);
+    m.q8d = (uint16_t*) (m.q8 + d_off);
     CU(cudaMemcpy(m.q8, q.data(), n, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(m.q8d, d.data(), n / 32 * 2, cudaMemcpyHostToDevice));
     return true;
@@ -1992,6 +2003,10 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             const int nk_s = pos0 + ts + Tq - k0_s;
             const long long qn = (long long) Tq * nk_s;
             if (g_kv_fp8) {
+                if (!W.kv_k16) {   // (never at the load's choice of path; kept so that this path cannot read nothing)
+                    W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+                    W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+                }
                 for (int k_off = 0; k_off < nk_s; k_off += W.kv_tmp_cap) {
                     const int nk_c = std::min(W.kv_tmp_cap, nk_s - k_off);
                     k::unpack_kv_fp8_to_f16(Ly.kc8, Ly.vc8, attn_kv_cap, k0_s + k_off, nk_c, KD, k_inv, v_inv, W.kv_k16,
@@ -10262,11 +10277,15 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (g_kv_fp8) {
-            Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
+            // (a visit's K and V in one allocation, V after K: the driver rounds every allocation up to its own
+            //  granule - 2 MiB on NVIDIA - and a sliding visit's 3 MiB twice was 8 MiB of VRAM, 80 MiB a model)
+            const size_t n = (size_t) Vi.kv_cap * KD;
+            Vi.kc8 = dalloc<uint8_t>(2 * n);
+            Vi.vc8 = Vi.kc8 + n;
         } else {
-            Vi.kc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
+            const size_t n = (size_t) Vi.kv_cap * KD;
+            Vi.kc = dalloc<uint16_t>(2 * n);
+            Vi.vc = Vi.kc + n;
         }
         if (g_depth > 0 && !Vi.kv_host) {   // (IK2_DEPTH tests: the positions before the prompt read as zeros)
             const size_t b = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
@@ -10690,9 +10709,15 @@ int main(int argc, char** argv) {
         W.relb = dalloc<float>((size_t) Work::kRelbRows * c.H * W.relb_ext);
     }
     if (g_kv_fp8) {
+        // (the FP16 copies of a visit's FP8 rows: read only by the prompt attention that goes through cuBLAS - Volta,
+        //  Turing, IK2_FLASH=0, IK2_RELB=0.  Where the fused attention reads the FP8 rows themselves - every other
+        //  card - they are not allocated: 2 x 64 MiB at 32K context or more go to the experts)
         W.kv_tmp_cap = std::min(ctx, 32768);
-        W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
-        W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+        const bool fused = g_flash && !g_flash_tu && c.D == 128 && W.relb;
+        if (!fused) {
+            W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+            W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
+        }
     }
     W.pos = dalloc<int>(T_buf);
     W.rlog = dalloc<float>(T_buf * c.E), W.route_d = dalloc<int>(S_buf * 2);
@@ -10983,6 +11008,7 @@ int main(int argc, char** argv) {
     // from the share of the profile's picks v1.1.82's tier holds (worked out here, or after the warm below).
     std::vector<int> tier_order, tier_rank;
     bool tier_guess = false;   // (lane parity assumed: no calibration of this PC kept yet - its first start)
+    int mode_pred = -1;        // (the decode mode the load below will choose: 0 mode A, 1 lane parity, -1 not worked out)
     auto picks_share = [&]() {   // (v1.1.82's tier - the pools sized by picks a byte, each the most picked - its share)
         ExpertCache T;
         T.tp = EC.tp, T.tier_only = EC.tier_only;
@@ -11027,6 +11053,7 @@ int main(int argc, char** argv) {
                 } else
                     want = 1, tier_guess = true;
             }
+            mode_pred = want;
         }
         if (want == 1) {
             std::vector<int> visits(c.n_layer, 0);
@@ -11046,16 +11073,24 @@ int main(int argc, char** argv) {
     // the card holds what it held.  The same answers: an expert's bytes are the same wherever they sit.
     // How many: IK2_RECENT_PCT percent (25) of the room, at most the bytes of the experts the room does not hold -
     // nothing where every expert is in VRAM - dealt over the slot sizes by the layer visits a token makes with each.
-    // Off by default (IK2_RECENT=1: on): the tokens replace kept experts a prompt then copies again, once a prompt -
-    // 1 to 2% of a 2K / 8K prompt's time on a 10 / 8 GB card against +25 to +45% decode.  For mode A; not for lane
-    // parity (a smaller tier costs it more than the kept experts give back), never on a split, with KV streaming or
-    // with drafting on this path.  =N (2 or more): N staging slots in all (tests).
+    // The cost: the tokens replace kept experts a prompt then copies again, once a prompt - 1 to 2% of a 2K / 8K
+    // prompt's time on a 10 / 8 GB card against +25 to +45% decode.  For mode A, where it is on by itself (below);
+    // not for lane parity (a smaller tier costs it more than the kept experts give back), never on a split, with KV
+    // streaming or with drafting on this path.  IK2_RECENT=0: off, =1: on wherever it can run, =N (2 or more): N
+    // staging slots in all (tests).
     size_t tier_budget = budget;
     if (g_off_want && d == 0 && !g_offs.stage.empty() && !g_two.want && !dual() && !g_kv_streaming && !g_off_draft &&
         !g_off_measure && !M.V.empty()) {
         const char* re = getenv("IK2_RECENT");
         const int rv = re && *re ? std::atoi(re) : -1;
-        const bool on = rv >= 1;
+        // (unset: on where the load will decode in mode A - a looped model with its profile, the mode worked out above
+        //  from this PC's kept calibration as the load works it out; a first start without one assumes lane parity,
+        //  so the experts are kept from the second start on.  Linux + NVIDIA for now: Windows pins the kept experts'
+        //  RAM too and AMD's prompt path took only the ring's size - both by IK2_RECENT=1 until they are measured)
+        bool on = rv >= 1;
+#if !defined(MAYA_USE_HIP) && !defined(_WIN32)
+        if (rv < 0 && c.n_pass > 1 && !off_value.empty() && mode_pred == 0) on = true;
+#endif
         if (on) {
             const size_t n_pool = g_offs.stage.size();
             std::vector<long long> vis(n_pool, 0), have(n_pool, 0);
@@ -11532,6 +11567,9 @@ int main(int argc, char** argv) {
                         "profile's picks)\n", faster ? "lane parity" : "A (the lane is not faster here)", est.t_b,
                         est.t_a, 100.0 * h);
             if (!faster) g_lane = false, g_offs.lane.reset();
+            if (faster && g_offs.keep)   // (the plan read the same calibration: not expected)
+                std::printf("NOTE maya-ik2: the recent experts were planned for mode A and the decode is lane parity: "
+                            "the same answers, a smaller tier - IK2_RECENT=0 gives the room back\n");
             if (!faster && tier_guess)
                 std::printf("NOTE maya-ik2: the VRAM tier was filled for lane parity (whole layers, the looped ones "
                             "first: no calibration of this PC kept yet); once it is kept (the next start) the tier is "
