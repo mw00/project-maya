@@ -427,7 +427,7 @@ void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// slot); blocks 1.. meanwhile read pf's ranges in order (all of them on range 0, then range 1, ...), 8 uint4 a thread
 /// in flight, plain loads (the Infinity Cache keeps what they read for the GEMVs after the wait), and stop at the ranges'
 /// end or within one step of seeing *stop == tok.  Nothing is written but *stop
-/// (and sink, never in practice: it keeps the loads): the same results as wait_seq.  blocks: the read ahead's
+/// (and sink, never in practice: it keeps the loads): the same results as wait_seq.  blocks: the read ahead's blocks
 struct PfSet {
     static constexpr int kMax = 24;
     const uint4* p[kMax];
