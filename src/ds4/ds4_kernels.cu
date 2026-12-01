@@ -3549,6 +3549,45 @@ __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
     pdl_trigger();   // (only now: a kernel waiting behind a spin could hold the multiprocessors its flag's writer needs)
 }
 
+// (DS4_ATTN_PF) wait_seq_pf: wait_seq_kernel's wait in block 0, a read ahead in the others (ds4_kernels.cuh).  stop
+// is read with each step's loads (issued after them, waited for with them) so the step does not wait for it alone;
+// stop[1] is the sink
+__global__ void __launch_bounds__(256) wait_seq_pf_kernel(const unsigned* seq_ptr, unsigned seq, const PfSet pf,
+                                                          unsigned* stop, unsigned tok) {
+    pdl_wait();
+    if (blockIdx.x == 0) {
+        if (threadIdx.x != 0) return;
+        while (*(volatile const unsigned*) seq_ptr != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+        }
+        __threadfence_system();
+        *(volatile unsigned*) stop = tok;
+        pdl_trigger();   // (as wait_seq_kernel's)
+        return;
+    }
+    constexpr int U = 8;
+    const size_t st = (size_t) (gridDim.x - 1) * blockDim.x, t0 = (size_t) (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+    uint32_t acc = 0u;
+    if (*(volatile const unsigned*) stop == tok) return;   // (the answer was in before this block started)
+    for (int k = 0; k < pf.nr; ++k) {
+        const uint4* p = pf.p[k];
+        const size_t n = pf.n[k];
+        for (size_t i = t0; i < n; i += U * st) {
+            uint4 v[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) v[u] = i + u * st < n ? p[i + u * st] : make_uint4(0u, 0u, 0u, 0u);
+            const unsigned sv = *(volatile const unsigned*) stop;
+#pragma unroll
+            for (int u = 0; u < U; ++u) acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
+            if (sv == tok) goto done;
+        }
+    }
+done:
+    if (acc == 0x9e3779b9u) atomicAdd(stop + 1, 1u);
+}
+
 __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsigned seq, int k, int dim,
                                                           const unsigned long long* __restrict__ tab, int n,
                                                           unsigned long long* plan, float* w, float* x, unsigned* ack,
@@ -4282,6 +4321,10 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     return cudaGetLastError() == cudaSuccess;
 }
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) { pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq); }
+void wait_seq_pf(const unsigned* seq_ptr, unsigned seq, const PfSet& pf, unsigned* stop, unsigned tok, int blocks,
+                 cudaStream_t s) {
+    pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);
+}
 // DS4_MOE_LATE_PART: a row's host answer (the CPU lane's / helper's weighted sum) added after the group's all-reduce,
 // where the combine added it to the lead's partial before it - out[t] += part[t] for every row the answer flags, one
 // F32 add, so every member that runs it on the same sums keeps the same bits

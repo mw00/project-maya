@@ -622,6 +622,11 @@ struct Dev {
     int q_fin_n = 0;
     Finish q_fin;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
+    // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
+    // ahead's blocks
+    unsigned* pf_stop = nullptr;
+    unsigned pf_tok = 0;
+    int pf_blocks = 0;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (#1026) the VRAM this PC's start and requests allocate after the experts' plan (measured, kept in
     // <pack>/vram-late.txt): kept free beside the reserve, so the reserve is what stays free; late_kept: the file's
@@ -1455,6 +1460,12 @@ struct Model::Impl {
     // DS4_FIN_FOLD=1 (opt-in): q's rotation (finish) in the kv_rows launch (with DS4_KV_ONE) and the attention output's
     // finish in the few-queries sparse attention's launch - the same functions on the same vectors, two launches fewer
     bool fin_fold = false;
+    // DS4_ATTN_PF=<mask> (with DS4_MOE_LATE_PART): the late answer's wait (wait_seq_pf) reads the next layer's dense
+    // weights on the device ahead into the Infinity Cache while the card waits - mask 1 the attention's GEMVs (wq_a, wkv,
+    // wq_b, wo_a, wo_b), 2 the compressor's, the indexer's and the router's too, 4 the shared expert's; the same results
+    // (it only reads).  pf_sets[il][mi]: layer il's member mi's set (the next layer's member mi), empty: none
+    int attn_pf = 0;
+    std::vector<std::vector<PfSet>> pf_sets;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3895,6 +3906,20 @@ struct Model::Impl {
             kv_one = v[0] == '1';
             if (kv_one) std::fprintf(stderr, "ds4: the window's KV rows in one launch (DS4_KV_ONE=1)\n");
         }
+        if (const char* v = ds4_env("DS4_ATTN_PF")) {   // (MAYA_DS4_ATTN_PF)
+            char* end = nullptr;
+            const long m = std::strtol(v, &end, 10);
+            if (end == v || *end != 0 || m < 0 || m > 7) {
+                err = std::string("DS4_ATTN_PF=") + v + ": a mask 0..7 (1 attention, 2 compressor + indexer + router, "
+                                                        "4 shared expert)";
+                return false;
+            }
+            attn_pf = (int) m;
+            if (attn_pf != 0 && !moe_late_part()) {   // (the wait it reads beside is the late answer's)
+                err = "DS4_ATTN_PF needs DS4_MOE_LATE_PART=1";
+                return false;
+            }
+        }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_HC_MIX_SPLIT=") + v + ": 2, 1 or 0";
@@ -5213,6 +5238,7 @@ struct Model::Impl {
                 return false;
             if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
                 return false;   // (DS4_HC_MSN: no request yet)
+            if (attn_pf != 0 && !pf_build(err)) return false;   // (DS4_ATTN_PF)
             if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
             if (ds4_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(ds4_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
                 return false;   // (MAYA_DS4_ROUTER_CHECK=1: at load, no request yet)
@@ -18631,6 +18657,87 @@ struct Model::Impl {
     // join the all-reduce, the other member spinning there meanwhile.  The answer's read and the members' exchange stop
     // following each other, and the answer is no longer rounded with the lead's partial (DS4_AR2_DECODE=2).  Not with
     // the per-pick lane answers (lane_picks) or MAYA_MIXED_HELPER's lead (their own answer paths)
+    // (DS4_ATTN_PF) each trunk layer's read ahead per member: the next trunk layer's member on the same device, its dense
+    // weights in the order its tail reads them (attn_pf's mask) - a range a matrix, 16-byte aligned inward (a matrix's
+    // trellis is 4-byte aligned: a few bytes at either end left out); each device's stop word (0xff: no token yet) and
+    // its read ahead's blocks (DS4_ATTN_PF_BLOCKS, default one a CU)
+    bool pf_build(std::string& err) {
+        pf_sets.assign(L.size(), {});
+        int sets = 0, cut = 0;
+        size_t most = 0;
+        for (size_t il = 0; il + 1 < L.size(); ++il) {
+            const Layer& L0 = L[il];
+            const Layer& N0 = L[il + 1];
+            if (L0.mtp || N0.mtp || (int) il + 1 >= g.nl || N0.nm != L0.nm) continue;
+            pf_sets[il].resize((size_t) L0.nm);
+            for (int mi = 0; mi < L0.nm; ++mi) {
+                const Layer& l = member(L0, mi);
+                const Layer& n = member(N0, mi);
+                if (n.dev != l.dev) continue;
+                PfSet& ps = pf_sets[il][(size_t) mi];
+                size_t bytes = 0;
+                auto add = [&](const void* p, size_t b) {
+                    if (p == nullptr) return;
+                    const uintptr_t a0 = ((uintptr_t) p + 15) & ~(uintptr_t) 15, a1 = ((uintptr_t) p + b) & ~(uintptr_t) 15;
+                    if (a1 <= a0) return;
+                    if (ps.nr == PfSet::kMax) {
+                        ++cut;
+                        return;
+                    }
+                    ps.p[ps.nr] = (const uint4*) a0;
+                    ps.n[ps.nr++] = (unsigned) ((a1 - a0) / 16);
+                    bytes += a1 - a0;
+                };
+                auto mat = [&](const x3::Mat& m) {
+                    if (m.fmt == 0 && m.trellis != nullptr && (m.ld == 0 || m.ld == m.n / 16))
+                        add(m.trellis, (size_t) m.k * (size_t) m.n * (size_t) m.k2 / 16);
+                    else if (m.raw != nullptr && m.fmt == 1)   // (a GGUF's BF16 matrix: [n][ld or k])
+                        add(m.raw, (size_t) m.n * (size_t) (m.ld > 0 ? m.ld : m.k) * 2);
+                };
+                if (attn_pf & 1) {
+                    mat(n.wq_a);
+                    mat(n.wkv);
+                }
+                if (attn_pf & 2) {
+                    mat(n.c_wkv);
+                    mat(n.c_wgate);
+                    mat(n.i_wk);
+                    mat(n.i_wq_b);
+                    if (n.i_wproj != nullptr) add(n.i_wproj, (size_t) g.ix_heads * (size_t) g.dim * 2);
+                }
+                if (attn_pf & 1) {
+                    mat(n.wq_b);
+                    for (const x3::Mat& m : n.wo_a) mat(m);
+                    mat(n.wo_b);
+                }
+                if (attn_pf & 2) {
+                    if (n.gate_w.f != nullptr) add(n.gate_w.f, (size_t) n.n_exp * (size_t) g.dim * 4);
+                    else if (n.gate_w.h != nullptr) add(n.gate_w.h, (size_t) n.n_exp * (size_t) g.dim * 2);
+                }
+                if (attn_pf & 4) {
+                    mat(n.s1);
+                    mat(n.s3);
+                    mat(n.s2);
+                }
+                if (ps.nr > 0) ++sets;
+                most = std::max(most, bytes);
+            }
+        }
+        for (Dev& d : devs) {
+            if (!dalloc(d, d.pf_stop, 2, err)) return false;
+            CK(cudaMemset(d.pf_stop, 0xff, 8));
+            int cus = 0;
+            if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, d.id) != cudaSuccess) cus = 64;
+            const char* v = ds4_env("DS4_ATTN_PF_BLOCKS");
+            d.pf_blocks = v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : std::max(1, cus);
+        }
+        std::fprintf(stderr,
+                     "ds4: the late answer's wait reads the next layer's dense weights ahead (DS4_ATTN_PF=%d): %d layer "
+                     "members, up to %.1f MB a set, %d blocks on device 0%s\n",
+                     attn_pf, sets, most / 1e6, devs.empty() ? 0 : devs[0].pf_blocks,
+                     cut > 0 ? " (some matrices past a set's 24 ranges left out)" : "");
+        return true;
+    }
     static bool moe_late_part() {
         static const bool on = [] {
             const char* e = ds4_env("DS4_MOE_LATE_PART");
@@ -23434,7 +23541,14 @@ struct Model::Impl {
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
-                wait_seq(&resps[slot].seq, sq, s);
+                // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
+                const PfSet* ps = attn_pf != 0 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
+                                          (size_t) mi < pf_sets[(size_t) L0.il].size() &&
+                                          pf_sets[(size_t) L0.il][(size_t) mi].nr > 0
+                                      ? &pf_sets[(size_t) L0.il][(size_t) mi]
+                                      : nullptr;
+                if (ps != nullptr) wait_seq_pf(&resps[slot].seq, sq, *ps, d.pf_stop, ++d.pf_tok, d.pf_blocks, s);
+                else wait_seq(&resps[slot].seq, sq, s);
                 add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             }
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
