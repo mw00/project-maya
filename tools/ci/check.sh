@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
     --gpus) GPUS=$2; shift 2;;
     --ctx) CTX=$2; shift 2;;
     --label) LABEL=$2; shift 2;;
-    --env|--arg|--drop) T1ARGS+=("$1" "$2"); shift 2;;
+    --env|--arg|--drop) T1ARGS+=("$1=$2"); shift 2;;   # (one word: a value that begins with -- is no option)
     --keep-learned) T1ARGS+=("$1"); shift;;
     --lock) LOCKS+=("$2"); shift 2;;
     --target) TARGETS+=("$2"); shift 2;;
