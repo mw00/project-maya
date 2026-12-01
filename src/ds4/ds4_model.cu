@@ -18660,7 +18660,8 @@ struct Model::Impl {
     // (DS4_ATTN_PF) each trunk layer's read ahead per member: the next trunk layer's member on the same device, its dense
     // weights in the order its tail reads them (attn_pf's mask) - a range a matrix, 16-byte aligned inward (a matrix's
     // trellis is 4-byte aligned: a few bytes at either end left out); each device's stop word (0xff: no token yet) and
-    // its read ahead's blocks (DS4_ATTN_PF_BLOCKS, default one a CU)
+    // its read ahead's blocks (DS4_ATTN_PF_BLOCKS, default two a multiprocessor as HIP counts them - an XTX's 48 WGPs:
+    // 96 blocks of 8 uint4 a thread in flight, the bytes in flight of 330b's 192 x 4, which read 51 MB in 66.9 us)
     bool pf_build(std::string& err) {
         pf_sets.assign(L.size(), {});
         int sets = 0, cut = 0;
@@ -18729,7 +18730,7 @@ struct Model::Impl {
             int cus = 0;
             if (cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, d.id) != cudaSuccess) cus = 64;
             const char* v = ds4_env("DS4_ATTN_PF_BLOCKS");
-            d.pf_blocks = v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : std::max(1, cus);
+            d.pf_blocks = v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : std::max(1, 2 * cus);
         }
         std::fprintf(stderr,
                      "ds4: the late answer's wait reads the next layer's dense weights ahead (DS4_ATTN_PF=%d): %d layer "
