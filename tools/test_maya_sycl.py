@@ -253,12 +253,36 @@ class SyclSetupTests(unittest.TestCase):
         a = SimpleNamespace(vram_reserve_mib=None, env=[], parallel=None)
         quant = ("download", "GLM-5.3-Maya-XS")
         self.assertEqual(maya.sycl_reserve_mib(), 2048)
-        self.assertEqual(maya.sycl_env(), {"MAYA_GLM_RESERVE_MB": "2048", maya.VRAM_RESERVE_SETUP: "2048"})
+        self.assertEqual(maya.sycl_env(), {"MAYA_GLM_RESERVE_MB": "2048", maya.VRAM_RESERVE_SETUP: "2048",
+                                           "MAYA_GLM_RAM_HEADROOM_GB": "16"})
         self.assertEqual(maya.g53_cache_plan(a, intel, quant)["reserve_mib"], 2048)
         env = SimpleNamespace(**{**vars(a), "env": ["MAYA_GLM_RESERVE_MB=4096"]})
         self.assertEqual(maya.g53_cache_plan(env, intel, quant)["reserve_mib"], 4096)
         given = SimpleNamespace(**{**vars(a), "vram_reserve_mib": 3072})
         self.assertEqual(maya.g53_cache_plan(given, intel, quant)["reserve_mib"], 3072)
+
+    def test_the_setup_leaves_ram_free_for_the_linux_desktop(self):
+        """The engine sizes its expert tier from the free RAM less MAYA_GLM_RAM_HEADROOM_GB, 6 GB by default, and pins
+        it. On the B60's PC (62 GB) a quiet start pinned 50.2 GB and the host thrashed (3,918 major faults a second,
+        612 MB of the engine on swap). The SYCL setup writes the HIP setup's 16 GB; the user's --env still wins."""
+        m = self.machine()
+        self.oneapi_installed(m)
+        pc = maya.check_pc(m.a, "glm")
+        self.assertEqual(pc["backend"], "sycl")
+        p = maya.write_config(m.a, pc, {}, m.root / "pack", "test", 8192, m.root / "data", None)
+        env = maya.read_json(p)["env"]
+        self.assertEqual(env["MAYA_GLM_RAM_HEADROOM_GB"], "16")
+        self.assertEqual(env["MAYA_GLM_RESERVE_MB"], "2048")
+        given = SimpleNamespace(**{**vars(m.a), "env": ["MAYA_GLM_RAM_HEADROOM_GB=10"]})
+        p = maya.write_config(given, pc, {}, m.root / "pack", "test", 8192, m.root / "data", None)
+        self.assertEqual(maya.read_json(p)["env"]["MAYA_GLM_RAM_HEADROOM_GB"], "10")
+
+    def test_the_sycl_backend_is_never_given_the_cuda_tuning(self):
+        """The calibration store and the tuning that fills it are CUDA's (the setup sends HIP and Metal past both): on
+        the SYCL backend no saved tuning is looked up, so nothing asks NVIDIA for its cards to key one."""
+        with patch.object(maya, "hardware_key",
+                          side_effect=AssertionError("the SYCL backend must not look up a CUDA calibration")):
+            self.assertIsNone(maya.saved_calibration({"backend": "sycl", "gpu": [0]}, any_context=True))
 
     def test_the_engine_builds_ahead_of_time_with_oneapi_in_its_own_folder(self):
         m = self.machine()

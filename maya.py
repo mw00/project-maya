@@ -1150,9 +1150,21 @@ def sycl_reserve_mib() -> int:
     return 2048
 
 
+def sycl_ram_headroom_gb() -> int:
+    """The system RAM (GB) an engine on an Intel GPU leaves free when it sizes its expert tier.  The engine's own default
+    is 6, and a Linux desktop wants more (the tier is pinned and cannot be swapped; settings' row says the same for a
+    128 GB desktop).  Measured on the Arc Pro B60's PC (62 GB, KDE, 2026-12-01): started on a quiet machine, the GLM
+    engine pinned a 50.2 GB tier and the host thrashed - 3,918 major faults a second, 612 MB of the engine's own pages
+    on swap, and an 8,662-token prompt read in 183 s where 120 to 155 s were usual with a headroom of 10 or 16 GB.
+    16, as the HIP setup writes for the same reason."""
+    return 16
+
+
 def sycl_env() -> dict[str, str]:
-    """The engine settings the SYCL setup writes by itself: its reserve (the setup's own, #1156)."""
-    return {"MAYA_GLM_RESERVE_MB": str(sycl_reserve_mib()), VRAM_RESERVE_SETUP: str(sycl_reserve_mib())}
+    """The engine settings the SYCL setup writes by itself: its reserve (the setup's own, #1156) and the RAM tier's
+    headroom."""
+    return {"MAYA_GLM_RESERVE_MB": str(sycl_reserve_mib()), VRAM_RESERVE_SETUP: str(sycl_reserve_mib()),
+            "MAYA_GLM_RAM_HEADROOM_GB": str(sycl_ram_headroom_gb())}
 
 
 def mark_reserve(env: dict, mib: int | None, hip: bool = True) -> None:
@@ -5496,7 +5508,7 @@ def saved_calibration(cfg: dict, any_context=False) -> dict | None:
     any_context: else the ones tuned at the nearest other context, with that context in "context" - the CPU lane's
     split depends on the PC far more than on the context, and a setup for another context used to drop them (#57: the
     engine's own settings, half the speed on a two-socket DDR3 PC)."""
-    if cfg.get("backend") in ("hip", "metal"):
+    if cfg.get("backend") in ("hip", "metal", "sycl"):
         return None
     store, key = load_calibrations(), hardware_key(cfg)
     now = None
@@ -8010,7 +8022,7 @@ def _set_up(a, prev: dict) -> Path | None:
     # answers (--yes and --no-start setups are not held up by it)
     tuned = None
     cfg = read_json(cfg_path)
-    offer = (cfg.get("backend") not in ("hip", "metal") and saved_calibration(cfg, any_context=True) is None
+    offer = (cfg.get("backend") not in ("hip", "metal", "sycl") and saved_calibration(cfg, any_context=True) is None
              and not a.yes and not a.no_start)
     if metal and a.calibrate:
         warn("--calibrate does not apply to Metal: there is no CPU lane to tune")
