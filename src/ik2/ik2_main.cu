@@ -1620,8 +1620,12 @@ void drafter_set_f_rnn(ik2::draft::Drafter* d, const float* taps, int ld, int ro
     g_drem.cp_valid = true;
 }
 void drafter_propose(ik2::draft::Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
-                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr) {
-    if (g_drem.dev < 0) return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise);
+                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr,
+                     float* conf = nullptr) {
+    if (g_drem.dev < 0)
+        return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise, conf);
+    if (conf)
+        for (int j = 0; j < proposals; ++j) conf[j] = -1.0f;   // (a drafter on another GPU: none)
     if (pf1_peer()) {
         if (g_drem.cp_valid) CU(cudaStreamWaitEvent(g_s, g_drem.ev_cp, 0));   // (the drafter has finished with the anchor before)
         CU(cudaMemcpyPeerAsync(g_drem.anchor, g_drem.dev, anchor_h, 0, (size_t) g_drem.C * sizeof(float), g_s));
@@ -8007,6 +8011,12 @@ struct SpecCtl {
         if (fresh_plain > 0) {   // (a depth's first plain tokens: the gate's alone - the widths' estimate as before)
             p_now = fresh_plain == kFreshPlain ? t : std::min(p_now, t), --fresh_plain;
         } else {
+            if (!plain_meas) {   // (the first one measured: this PC's, and the widths not measured yet by its ratio)
+                plain_meas = true;
+                for (int b = 2; b <= kBlockMax; ++b)
+                    if (seen[b] < 2) c[b] = prior[b] * t / prior[1];
+                c_plain = t;
+            }
             c_plain = 0.9 * c_plain + 0.1 * t;
             p_now = p_now > 0 ? 0.7 * p_now + 0.3 * t : t;
         }
@@ -8106,6 +8116,85 @@ struct SpecCtl {
         ++l_steps, l_drafted += B - 1, l_accepted += acc;
         plain_run = 0;
     }
+    // The width from the drafter's own probability of each draft (IK2_DRAFT_CONF=0: by position alone, as before):
+    // a draft is kept about as often as the drafter was sure of it, so a step's drafts say how many are worth a
+    // window slot - the chance each is kept from the record of the drafts reached, by confidence bin and position
+    // (decayed counts; before any record the drafter's probability itself), greedy and sampled requests apart.
+    // The window then ends where the next draft's expected token no longer pays its slot's time (choose_conf).
+    static constexpr int kCB = 10;
+    bool conf_on = !(getenv("IK2_DRAFT_CONF") && !atoi(getenv("IK2_DRAFT_CONF")));
+    double qa[2][kBlockMax][kCB] = {}, qn[2][kBlockMax][kCB] = {}, QA[2][kCB] = {}, QN[2][kCB] = {};
+    double c_draft = 0;   // (a step's drafting, seconds)
+    bool plain_meas = false;
+    // (the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts
+    //  while the recent drafts lose time on balance (conf_net: the seconds a drafting step saved against plain
+    //  tokens, no window: minus its own time - decayed) it rests after one that lost: 1, 2, 4 .. plain tokens,
+    //  IK2_DRAFT_REST the most (0, the default: never - on a Radeon 8065S the rests lost more windows than they saved); a step that won halves the rest, a balance back above zero ends it.
+    //  Text the drafter follows - code, lists, a long document's words - drafts at every step as before)
+    int conf_back = 0, conf_wait = 0;
+    double conf_net = 0;
+    int conf_rest = getenv("IK2_DRAFT_REST") ? std::max(0, atoi(getenv("IK2_DRAFT_REST"))) : 0;
+    void conf_result(double net) {   // net: the seconds the step saved against plain tokens
+        conf_net = 0.9 * conf_net + 0.1 * net;
+        if (conf_net >= 0 || conf_rest == 0 || c_draft <= 0.05 * c_plain) conf_back = 0;
+        else if (net > 0) conf_back /= 2;
+        else conf_back = std::min(std::max(1, conf_back * 2), conf_rest);
+        conf_wait = conf_back;
+    }
+    uint64_t conf_steps = 0, conf_plain = 0;
+    int conf_idle = 0;   // (steps in a row whose drafts gave no window)
+    static int cbin(float cf) {
+        static const float e[kCB - 1] = {0.2f, 0.35f, 0.5f, 0.65f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
+        int b = 0;
+        while (b < kCB - 1 && cf >= e[b]) ++b;
+        return b;
+    }
+    double q(int s, int j, float cf) const {
+        const int b = cbin(cf);
+        const double all = (QA[s][b] + 4.0 * cf) / (QN[s][b] + 4.0);
+        return std::min(0.99, (qa[s][j][b] + 4.0 * all) / (qn[s][j][b] + 4.0));
+    }
+    // (the width that gives the most tokens over the answer's own recent rate L: expected tokens - L x its time -
+    //  a step is worth what it adds at the rate the answer runs at, not its own ratio alone)
+    double lam_t = 0, lam_T = 0;
+    void lam_add(double tokens, double secs) { lam_t = 0.98 * lam_t + tokens, lam_T = 0.98 * lam_T + secs; }
+    double lam() const { return lam_t > 8 && lam_T > 0 ? std::max(lam_t / lam_T, 1.0 / c_plain) : 1.0 / c_plain; }
+    void note_draft(double td) { c_draft = c_draft > 0 ? 0.9 * c_draft + 0.1 * td : td; }
+    int choose_conf(int K, const float* cf, int s) {   // K drafts with their confidences: the width (1: plain)
+        int best = 1;
+        const double L = lam();
+        double vb = 1.0 - L * c_plain, e = 1.0, reach = 1.0;
+        for (int b = 2; b <= K + 1 && b <= kBlockMax; ++b) {
+            reach *= q(s, b - 2, cf[b - 2]), e += reach;
+            const double v = e - L * c[b];
+            if (v > vb) vb = v, best = b;
+        }
+        ++conf_steps;
+        if (best == 1) ++conf_plain, ++conf_idle;
+        else conf_idle = 0;
+        return best;
+    }
+    // (drafts that keep giving no window: the drafter again only every `probe` plain tokens)
+    bool conf_skip() {
+        if (conf_wait > 0) return --conf_wait, true;
+        return false;
+    }
+    void took_conf(int B, int acc, double tw, double td, const float* cf, int s) {
+        took_width(B, tw);
+        measured(B, acc, tw + td);
+        lam_add(acc + 1, tw + td);
+        conf_result((acc + 1) * c_plain - (tw + td));
+        S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
+        for (int j = 0; j + 1 < B && j <= acc; ++j) {
+            pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
+            const int b = cbin(cf[j]);
+            const double k = j < acc ? 1.0 : 0.0;
+            qn[s][j][b] = 0.995 * qn[s][j][b] + 1.0, qa[s][j][b] = 0.995 * qa[s][j][b] + k;
+            QN[s][b] = 0.998 * QN[s][b] + 1.0, QA[s][b] = 0.998 * QA[s][b] + k;
+        }
+        ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
+        plain_run = 0;
+    }
     uint64_t offered() const { return drafted + l_drafted; }
     uint64_t kept() const { return accepted + l_accepted; }
 };
@@ -8174,6 +8263,27 @@ const bool g_draft_couple = !(getenv("IK2_DRAFT_COUPLE") && !std::atoi(getenv("I
 int g_window_check = 0;                       // IK2_WINDOW_CHECK: windows still to check against fast_token
 uint64_t g_window_rows = 0, g_window_same = 0;   // (rows checked, rows the same to the bit)
 
+FILE* g_spec_log = nullptr;   // IK2_SPEC_LOG=FILE (measurement): a line a step - see docs/SETTINGS.md
+
+// The drafter's K drafts after the anchor at position P (dr) and its probability of each (cf; -1: none given).
+void spec_drafts(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int K, const SampleCfg& sc, int* dr,
+                 float* cf, double* t_draft) {
+    const Config& c = M.c;
+    const double t0 = now();
+    static float *raw = nullptr, *anchor_h = nullptr;
+    if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
+    embed_row(M, anchor, raw, anchor_h);
+    ik2::draft::Noise nz;
+    // (the drafter is less sure than the model where the model is sure: its logits over a share of the temperature,
+    //  IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)
+    static const double couple_t = getenv("IK2_DRAFT_COUPLE_T") ? std::atof(getenv("IK2_DRAFT_COUPLE_T")) : 1.0;
+    nz.salt = sc.salt, nz.inv_temp = sc.temp > 0 ? (float) (1.0 / (sc.temp * couple_t)) : 0.0f, nz.cap = c.logit_cap;
+    drafter_propose(drafter, anchor, anchor_h, P, g_draft_head16, c.n_rows, c.n_vocab, dr, K,
+                    sc.temp > 0 && g_draft_couple ? &nz : nullptr, cf);
+    if (t_draft) *t_draft += now() - t0;
+    g_sp_draft += now() - t0;
+}
+
 // One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
 // verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
 // token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
@@ -8181,26 +8291,19 @@ uint64_t g_window_rows = 0, g_window_same = 0;   // (rows checked, rows the same
 // given: the B - 1 drafts from elsewhere (the prompt lookup's), else the drafter's.  t_draft: the drafter's seconds.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, const int* given = nullptr,
-               double* t_draft = nullptr) {
+               double* t_draft = nullptr, const float* given_cf = nullptr) {
+    // (given with given_cf: the drafter's drafts, made before the width was chosen - spec_drafts)
     const Config& c = M.c;
     int dr[kBlockMax];
+    float cf[kBlockMax];
+    for (int j = 0; j < kBlockMax; ++j) cf[j] = given_cf ? given_cf[j] : -1.0f;
     if (given) {
         for (int j = 0; j + 1 < B; ++j) dr[j] = given[j];
     } else {
-        const double t0 = now();
-        static float *raw = nullptr, *anchor_h = nullptr;
-        if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
-        embed_row(M, anchor, raw, anchor_h);
-        ik2::draft::Noise nz;
-        // (the drafter is less sure than the model where the model is sure: its logits over a share of the temperature,
-        //  IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)
-        static const double couple_t = getenv("IK2_DRAFT_COUPLE_T") ? std::atof(getenv("IK2_DRAFT_COUPLE_T")) : 1.0;
-        nz.salt = sc.salt, nz.inv_temp = sc.temp > 0 ? (float) (1.0 / (sc.temp * couple_t)) : 0.0f, nz.cap = c.logit_cap;
-        drafter_propose(drafter, anchor, anchor_h, P, g_draft_head16, c.n_rows, c.n_vocab, dr, B - 1,
-                            sc.temp > 0 && g_draft_couple ? &nz : nullptr);
-        if (t_draft) *t_draft += now() - t0;
-        g_sp_draft += now() - t0;
+        spec_drafts(M, drafter, anchor, P, B - 1, sc, dr, cf, t_draft);
     }
+    const bool looked_up = given && !given_cf;
+    std::vector<int> log_picks;
     const double t_sp0 = now();
     double t_sp1 = t_sp0;
     int tk[kBlockMax];
@@ -8232,6 +8335,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         t_sp1 = now();
         int n = 0;
         while (n < B - 1 && dr[n] == g[n]) ++n;
+        if (g_spec_log) log_picks = g;
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
@@ -8278,7 +8382,15 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     if (sp_prof) {   // (the tail waited for: the rollback and the drafter's context)
         CU(cudaStreamSynchronize(g_s));
         g_sp_block += t_sp1 - t_sp0, g_sp_tail += now() - t_sp1, ++g_sp_n;
-        g_sp_seq += std::to_string(B) + ":" + std::to_string(m - 1) + (given ? "L " : " ");
+        g_sp_seq += std::to_string(B) + ":" + std::to_string(m - 1) + (looked_up ? "L " : " ");
+    }
+    if (g_spec_log) {   // W position width source anchor kept | draft:confidence .. | the model's tokens ..
+        if (log_picks.empty()) log_picks = next;
+        std::fprintf(g_spec_log, "W %d %d %c %d %d |", P, B, looked_up ? 'L' : given ? 'C' : 'M', anchor, m - 1);
+        for (int j = 0; j + 1 < B; ++j) std::fprintf(g_spec_log, " %d:%.4f", dr[j], cf[j]);
+        std::fprintf(g_spec_log, " |");
+        for (int t : log_picks) std::fprintf(g_spec_log, " %d", t);
+        std::fprintf(g_spec_log, "\n");
     }
 }
 
@@ -11966,7 +12078,26 @@ int main(int argc, char** argv) {
                 } else {
                 dr = ik2::draft::load(draft_path, c.C, ctx, g_blas, g_s, kv8 != 0);
                 if (draft_head) {
+                {
+                    // (IK2_DRAFT_VOCAB=FILE: int32 token ids, the most frequent first - the drafts among the first
+                    //  IK2_DRAFT_VOCAB_N of them, 16384; the drafter's step then reads that many rows of the head)
+                    if (const char* vf = getenv("IK2_DRAFT_VOCAB"); vf && *vf) {
+                        std::vector<int> ids;
+                        if (FILE* f = std::fopen(vf, "rb")) {
+                            int32_t v;
+                            std::vector<char> seen((size_t) c.n_vocab, 0);
+                            while (std::fread(&v, 4, 1, f) == 1)
+                                if (v >= 0 && v < c.n_vocab && !seen[v]) seen[v] = 1, ids.push_back(v);
+                            std::fclose(f);
+                        }
+                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 16384;
+                        const int n = std::min({(int) ids.size(), want, 65504}) / 32 * 32;
+                        if (n >= 1024) ik2::draft::set_vocab(dr, ids.data(), n);
+                        std::printf("drafter: a draft vocabulary of %d tokens (%d in %s)\n", n >= 1024 ? n : 0,
+                                    (int) ids.size(), vf);
+                    }
                     ik2::draft::fold(dr, draft_head, c.n_rows);
+                }
                 } else {
                     ik2::draft::fold_q8(dr, M.out_w.q8, M.out_w.q8d, c.n_rows);
                     ik2::draft::set_head_q8(dr, M.out_w.q8, M.out_w.q8d);
@@ -13876,6 +14007,9 @@ int main(int argc, char** argv) {
         sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
         sctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
+        sctl.conf_on = sctl.conf_on && sctl.adapt && drafter && g_drem.dev < 0 && ik2::draft::gives_conf(drafter);
+        if (const char* lf = getenv("IK2_SPEC_LOG"); lf && *lf) g_spec_log = std::fopen(lf, "a");
+        if (g_spec_log) std::setvbuf(g_spec_log, nullptr, _IOLBF, 0);
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         while (next_line(line)) {
             std::istringstream in(line);
@@ -13964,6 +14098,7 @@ int main(int argc, char** argv) {
             const uint64_t kept0 = sctl.kept(), offered0 = sctl.offered();
             uint64_t req_rounds = 0;
             double req_draft_s = 0, req_verify_s = 0;
+            if (g_spec_log) std::fprintf(g_spec_log, "R temp=%g spec=%d conf=%d\n", temp, req_spec ? 1 : 0, sctl.conf_on ? 1 : 0);
             if (req_spec) {
                 lk.reset();
                 lk.append(ids.data(), ids.size());
@@ -14223,11 +14358,36 @@ int main(int argc, char** argv) {
                 // (the step: a plain token, or a window of the drafter's or the prompt lookup's drafts)
                 int B = 1, src = 0;
                 int32_t ld[kBlockMax];
+                int c_dr[kBlockMax];
+                float c_cf[kBlockMax];
+                bool c_given = false;
+                double c_td = 0;
                 if (req_spec && !starts.on()) {
                     const int room = tc.room(std::min({max_new - i - 1, ctx - (int) hist.size(), req_wmax}));
                     const int k = g_lookup && room >= 2 ? lk.propose(std::min(room, kBlockMax) - 1, ld) : 0;
                     src = sctl.pick(room, k, B);
                     if (src == 1 && !drafter) src = 0, B = 1;
+                    // (the drafter's drafts first, the width from how sure it is of each: choose_conf)
+                    if (sctl.conf_on && src != 2 && room >= 2 && !sctl.held() && !sctl.calib) {
+                      if (sctl.conf_skip()) {   // (the drafter rests: a plain token)
+                        B = 1, src = 0;
+                      } else {
+                        const int K = std::min({room, sctl.wmax, kBlockMax}) - 1;
+                        SampleCfg sc0;
+                        sc0.temp = temp, sc0.salt = req_salt;
+                        const double t0 = now();
+                        spec_drafts(M, drafter, tok, (int) hist.size(), K, sc0, c_dr, c_cf, &req_draft_s);
+                        c_td = now() - t0;
+                        sctl.note_draft(c_td);
+                        B = sctl.choose_conf(K, c_cf, temp > 0 ? 1 : 0), src = B >= 2 ? 1 : 0, c_given = true;
+                        if (B < 2) sctl.conf_result(-c_td);
+                        if (g_spec_log && B < 2) {
+                            std::fprintf(g_spec_log, "D %d %.2f |", (int) hist.size(), c_td * 1e3);
+                            for (int j = 0; j < K; ++j) std::fprintf(g_spec_log, " %d:%.4f", c_dr[j], c_cf[j]);
+                            std::fprintf(g_spec_log, "\n");
+                        }
+                      }
+                    }
                 }
                 if (B >= 2) {
                     SampleCfg sc;
@@ -14236,12 +14396,14 @@ int main(int argc, char** argv) {
                     const double ts = now();
                     int given[kBlockMax];
                     for (int j = 0; j + 1 < B; ++j) given[j] = ld[j];
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, src == 2 ? given : nullptr,
-                              &req_draft_s);
+                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next,
+                              src == 2 ? given : c_given ? c_dr : nullptr, &req_draft_s, c_given && src != 2 ? c_cf : nullptr);
                     CU(cudaStreamSynchronize(g_s));
                     const double tw = now() - ts;
                     req_verify_s += tw, ++req_rounds;
-                    if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw);
+                    if (g_spec_log) std::fprintf(g_spec_log, "t %.2f %.2f\n", c_td * 1e3, tw * 1e3);
+                    if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw), sctl.lam_add((double) next.size(), tw);
+                    else if (c_given) sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
                     else sctl.took_spec(B, (int) next.size() - 1, tw);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
@@ -14291,6 +14453,8 @@ int main(int argc, char** argv) {
                 if (req_spec) {
                     CU(cudaStreamSynchronize(g_s));
                     sctl.took_plain(now() - tp0);
+                    sctl.lam_add(1.0, now() - tp0 + c_td);
+                    if (g_spec_log) std::fprintf(g_spec_log, "P %d %d %.2f\n", (int) hist.size(), tok, (now() - tp0) * 1e3);
                 }
                 hist.push_back(tok);
             }

@@ -595,7 +595,9 @@ inline float gumbel_noise(uint64_t salt, int pos, int token) {
 /// 1 / temperature (0: none) - then the token is the argmax of cap tanh(logit / cap) / temperature + gumbel_noise(salt,
 /// par[0] + pos_off, v).
 void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
-                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f);
+                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f,
+                    float* conf = nullptr, const int* ids = nullptr);
+// (conf: the softmax probability of the token taken, written there; ids: row v is token ids[v] - its noise's key)
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} W[r * ld + v] * x[r]), where W is [R][ld] FP16,
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,

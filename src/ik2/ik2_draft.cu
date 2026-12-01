@@ -430,6 +430,15 @@ struct Drafter {
     __half* x16;
     int *pos, *ctx_pos, *toks;
     int* h_out = nullptr;   // pinned host [kBlock - 1]
+    // (IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h pinned)
+    float *conf = nullptr, *conf_h = nullptr;
+    bool want_conf = false;
+    // (IK2_DRAFT_VOCAB: the drafts chosen among sub_n tokens only - the head's rows of those tokens, the fold over
+    //  them; a draft outside them is never made, the model's own tokens are untouched.  0: the whole vocabulary)
+    int sub_n = 0;
+    int* sub_ids = nullptr;          // device [sub_n]: the token of each row
+    uint16_t* sub_head = nullptr;    // device FP16 [sub_n][C]
+    std::vector<int> sub_h;
     // a step's launches as a recorded CUDA graph, one a draft count (a GGUF drafter - no cuBLAS call in it): the
     // block's position and anchor go through par (pinned par_h copied in by the graph), the attention reads them there
     int* par = nullptr;     // device [8]: P, anchor, the noise's salt (2), the bits of 1 / temperature
@@ -463,6 +472,11 @@ __global__ void init_block_kernel(const float* anchor_h, const float* mask, floa
     if (c < C) res[(size_t) t * C + c] = (t == 0 ? anchor_h : mask)[c];
 }
 
+__global__ void gather_rows_f16_kernel(const uint16_t* src, const int* ids, int C, uint16_t* dst) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < C) dst[(size_t) blockIdx.y * C + c] = src[(size_t) ids[blockIdx.y] * C + c];
+}
+__global__ void map_id_kernel(int* tok, const int* ids) { *tok = ids[*tok]; }
 __global__ void f16_to_f32_kernel(const uint16_t* src, size_t n, float* dst) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
@@ -813,6 +827,9 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->x16 = dalloc<__half>((kBlock - 1) * (size_t) C);
     d->pos = dalloc<int>(T), d->ctx_pos = dalloc<int>(kMixRows), d->toks = dalloc<int>(kBlock);
     cu(cudaHostAlloc(&d->h_out, (kBlock - 1) * sizeof(int), cudaHostAllocDefault), "h_out");
+    d->conf = dalloc<float>(kBlock);
+    cu(cudaHostAlloc(&d->conf_h, kBlock * sizeof(float), cudaHostAllocDefault), "conf_h");
+    d->want_conf = !(getenv("IK2_DRAFT_CONF") && !atoi(getenv("IK2_DRAFT_CONF")));
     d->par = dalloc<int>(8);
     cu(cudaHostAlloc(&d->par_h, 8 * sizeof(int), cudaHostAllocDefault), "par_h");
     std::memset(d->par_h, 0, 8 * sizeof(int));
@@ -823,6 +840,18 @@ namespace {
 // the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]) or from planar Q8_0 (q8, q8d)
 void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int n_rows) {
     const int C = d->C, R = d->R;
+    if (!d->sub_h.empty() && lm_f16 && (int) d->sub_h.size() < n_rows) {   // (the draft vocabulary's rows of the head)
+        Track kept(&d->mem);
+        d->sub_n = (int) d->sub_h.size();
+        d->sub_ids = dalloc<int>(d->sub_n);
+        d->sub_head = dalloc<uint16_t>((size_t) d->sub_n * C);
+        cu(cudaMemcpy(d->sub_ids, d->sub_h.data(), (size_t) d->sub_n * sizeof(int), cudaMemcpyHostToDevice), "vocab");
+        gather_rows_f16_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) d->sub_n), 256, 0, d->s>>>(
+            lm_f16, d->sub_ids, C, d->sub_head);
+        cu(cudaStreamSynchronize(d->s), "vocab");
+        d->vram += (size_t) d->sub_n * C * 2;
+        lm_f16 = d->sub_head, n_rows = d->sub_n;
+    }
     d->n_rows = n_rows;
     if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
         const int stride = (n_rows + 31) / 32;
@@ -959,6 +988,7 @@ namespace {
 void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
                       int n_vocab, int proposals, bool dyn) {
     const int C = d->C, T = kBlock;
+    if (d->sub_n) lm_f16 = d->sub_head, n_rows = d->sub_n, n_vocab = d->sub_n;   // (the draft vocabulary)
     cu(cudaMemcpyAsync(d->par, d->par_h, 8 * sizeof(int), cudaMemcpyHostToDevice, d->s), "par");
     // Initialize the residual stream [anchor_h; mask x 7], block positions, and anchor token in one kernel.
     // Layer 0 reads d->res and overwrites d->x, so d->x does not need pre-filling.
@@ -1011,18 +1041,22 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
         } else if (d->fold_q) {
             MAYA_LAUNCH(1, 256, d->s, scale_rows_kernel)(d->latent, d->fold_sc, d->R, d->fold_xs);
             k::argmax_gemv_i8(d->fold_q, n_rows, d->fold_xs, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
-                              d->toks + t + 1, d->s, d->par, t + 1, d->noise_cap);
+                              d->toks + t + 1, d->s, d->par, t + 1, d->noise_cap, d->want_conf ? d->conf + t : nullptr,
+                              d->sub_n ? d->sub_ids : nullptr);
         } else {
             k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
                            d->toks + t + 1, d->s);
         }
+        if (d->sub_n) map_id_kernel<<<1, 1, 0, d->s>>>(d->toks + t + 1, d->sub_ids);   // (the row -> its token)
     }
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+    if (d->want_conf && d->fold_q && !d->shortlist)
+        cu(cudaMemcpyAsync(d->conf_h, d->conf, proposals * 4, cudaMemcpyDeviceToHost, d->s), "conf");
 }
 }  // namespace
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals, const Noise* noise) {
+             int* out, int proposals, const Noise* noise, float* conf_out) {
     const double t_p0 = pnow();
     {   // (the launches' parameters, read on the device: the block's position and anchor, the sampled drafts' noise)
         d->par_h[0] = P, d->par_h[1] = anchor;
@@ -1058,10 +1092,15 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     cu(cudaStreamSynchronize(d->s), "propose");
     g_prop_submit += t_p1 - t_p0, g_prop_wait += pnow() - t_p1, ++g_prop_n;
     std::memcpy(out, d->h_out, proposals * sizeof(int));
+    if (conf_out)
+        for (int j = 0; j < proposals; ++j) conf_out[j] = gives_conf(d) ? d->conf_h[j] : -1.0f;
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }
 bool matrices_q8(const Drafter* d) { return d->q8; }
+bool gives_conf(const Drafter* d) { return d->want_conf && d->fold_q && !d->shortlist; }
+void set_vocab(Drafter* d, const int* ids, int n) { d->sub_h.assign(ids, ids + n / 32 * 32); }
+int vocab_size(const Drafter* d) { return d->sub_n; }
 bool context_fp8(const Drafter* d) { return d->kv8; }
 void destroy(Drafter* d) {
     if (!d) return;
@@ -1070,6 +1109,7 @@ void destroy(Drafter* d) {
         if (g) cudaGraphExecDestroy(g);
     for (void* p : d->mem) cudaFree(p);
     if (d->h_out) cudaFreeHost(d->h_out);
+    if (d->conf_h) cudaFreeHost(d->conf_h);
     if (d->par_h) cudaFreeHost(d->par_h);
     delete d;
 }
