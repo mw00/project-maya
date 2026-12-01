@@ -1469,6 +1469,8 @@ compares every byte - a difference fails the start, so the answers are the same.
 | --- | --- | --- |
 | `MAYA_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there (a GGUF; an EXL3 pack's input stays F32); `2`: a verify window's rows too, and on a GGUF the FFN input rounded for the shared expert (the same bits, checked at load) |
 | `MAYA_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
+| `MAYA_DS4_KV_ONE` | off (0) | `1`: a decode window's attention core copies the ring's rows out, finishes the window's new KV rows (norm, rotation, rounding) and writes them back into the ring in one launch instead of three - the same bits (not a DSpark block, which keeps its ring as it was) |
+| `MAYA_DS4_FIN_FOLD` | off (0) | `1`: the attention output's finish (its inverse rotation) in the few-queries sparse attention kernel, each block its own head's vector after its output; with `MAYA_DS4_KV_ONE=1` also q's rotation, in extra blocks of that launch - two launches fewer a layer, the same functions on the same vectors, so the same bits |
 
 ## DeepSeek: the router's weights in BF16
 
