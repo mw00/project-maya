@@ -8227,29 +8227,44 @@ void two_take_rows_g(const uint8_t* const* blob, const int* n, const int* row, c
     check("two_take_rows_g");
 }
 
-#ifndef MAYA_GPU_PORTABLE
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
 // ---- the hand-off through host memory both map (two GPUs, IK2_PEER_DIRECT_SIGNAL=1: ik2_kernels.cuh, "Two GPUs, a visit's
-// hand-off").  A word another GPU writes is read with ld.cv (a line kept from a read before counts as stale) and
-// written with st.wt; a wait is one thread's, a short sleep between two reads, bounded on the card's timer.
+// hand-off").  On CUDA: ld.cv / st.wt; on HIP: fine-grained coherent host memory + system-scope atomics.
 namespace {
 
 __device__ __forceinline__ unsigned mail_word(const unsigned* p) {
+#ifdef MAYA_USE_HIP
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     unsigned v;
     asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 __device__ __forceinline__ float mail_value(const float* p) {
+#ifdef MAYA_USE_HIP
+    return __uint_as_float(__hip_atomic_load(reinterpret_cast<const unsigned*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+#else
     float v;
     asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(v) : "l"(p));
     return v;
+#endif
 }
 __device__ __forceinline__ void mail_put(unsigned* p, unsigned v) {
+#ifdef MAYA_USE_HIP
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     asm volatile("st.global.wt.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned long long mail_clock() {
+#ifdef MAYA_USE_HIP
+    return (unsigned long long) wall_clock64() * 10ull;
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 // the block's thread 0 waits for the word to read n (false out of time: err has n); the block is together again
 __device__ __forceinline__ bool mail_wait(const unsigned* p, unsigned n, unsigned* err) {
@@ -8263,7 +8278,11 @@ __device__ __forceinline__ bool mail_wait(const unsigned* p, unsigned n, unsigne
                 seen = false;
                 break;
             }
+#ifdef MAYA_USE_HIP
+            __builtin_amdgcn_s_sleep(2);
+#else
             __nanosleep(200);
+#endif
         }
     }
     __syncthreads();
