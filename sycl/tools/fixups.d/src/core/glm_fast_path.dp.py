@@ -99,9 +99,43 @@ REPORT_AGAIN = (
     "        if (std::chrono::steady_clock::now() - tw > std::chrono::seconds(10 + 60 * reports)) {\n"
     "            ++reports;\n")
 
+# maya's decode layers replay as captured graphs in a CUDA build by default, and AMD (HIP) builds keep direct launches
+# unless MAYA_GLM_KDA_GRAPH is 1. The port took the CUDA default, and after a prompt read in batches its decode stood:
+# 45 to 130 s a token, each layer's wait kernel spinning for the processor lane to its bound. The lane's threads were
+# in the driver's execution lock with no syscall of their own: page faults on the host expert tier, which this driver
+# serves (the tier is mapped from /dev/dri/renderD128), and a card execution holds that lock while it runs - a
+# replayed layer, with the kernel that waits for the lane inside it. A direct launch is one short execution, and the
+# faults pass between them: the same prompt with every graph off (MAYA_GLM_KDA_GRAPH=0) decoded at 7.9 tok/s, and
+# with the KDA layers' graphs alone it stood as with all of them (G008, 2026-12-01, a1/prof-8192-*).
+# So the port keeps direct launches as maya's HIP build does. The switch is read at every call, as maya reads it.
+DIRECT_LAUNCHES = (
+    "static bool kda_graph_wanted() {\n"
+    "    const char* e = getenv(\"MAYA_GLM_KDA_GRAPH\");\n"
+    "    if (e != nullptr && e[0] != '\\0') return std::atoi(e) != 0;\n"
+    "#if defined(MAYA_USE_HIP)\n    return false;\n#else\n    static const bool defer = [] {\n"
+    "        const char* d = getenv(\"MAYA_GLM_DEFER_CPU\");\n"
+    "        return d != nullptr && std::atoi(d) != 0;\n    }();\n    return !defer;\n#endif\n}\n",
+    "static bool kda_graph_wanted() {\n"
+    "    const char* e = getenv(\"MAYA_GLM_KDA_GRAPH\");\n"
+    "    // the port keeps direct launches unless they are asked for, as maya's HIP build does\n"
+    "    // (sycl/tools/fixups.d/src/core/glm_fast_path.dp.py), and says which it does once\n"
+    "    const bool wanted = e != nullptr && e[0] != '\\0' && std::atoi(e) != 0;\n"
+    "    static int said = -1;\n"
+    "    if (said != (int) wanted) {\n"
+    "        said = (int) wanted;\n"
+    "        std::fprintf(stderr, \"glm KDA graphs: %s (MAYA_GLM_KDA_GRAPH is %s)\\n\", wanted ? \"on, as maya's CUDA build\" :\n"
+    "                     \"off, direct launches: the port's default, as maya's HIP build\", e && e[0] ? e : \"unset\");\n"
+    "    }\n"
+    "    return wanted;\n}\n")
+GRAPH_DEFAULT_SAID = (
+    "// needs direct launches); AMD (HIP) builds keep direct launches unless it is 1.\n",
+    "// needs direct launches); AMD (HIP) builds and the SYCL port keep direct launches unless it is 1.\n")
+
 
 def apply(edit, sub, replaced, calls):
     edit(replaced(*PIN_FREE))
+    edit(replaced(*DIRECT_LAUNCHES))
+    edit(replaced(*GRAPH_DEFAULT_SAID))
     edit(replaced(*STALL))
     edit(replaced(*WATCHDOG))
     edit(replaced(*REPORT_AGAIN))

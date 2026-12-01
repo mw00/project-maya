@@ -7793,20 +7793,20 @@ catch (sycl::exception const &exc) {
 // MAYA_GLM_KDA_GRAPH: GLM-5.3-Flash's decode layers replayed as CUDA graphs - the recurrent (KDA) layers whole, the
 // DSA layers' FFN side (MAYA_GLM_DSA_FFN_GRAPH); the same kernels with the same arguments, so the same tokens, with
 // fewer launches.  1 = on, 0 = off.  Unset: on in CUDA builds, unless MAYA_GLM_DEFER_CPU asks for its deferral (which
-// needs direct launches); AMD (HIP) builds keep direct launches unless it is 1.
+// needs direct launches); AMD (HIP) builds and the SYCL port keep direct launches unless it is 1.
 // (read at every call, as before: tests/glm_pack_graph_test.cpp switches it within one process)
 static bool kda_graph_wanted() {
     const char* e = getenv("MAYA_GLM_KDA_GRAPH");
-    if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
-#if defined(MAYA_USE_HIP)
-    return false;
-#else
-    static const bool defer = [] {
-        const char* d = getenv("MAYA_GLM_DEFER_CPU");
-        return d != nullptr && std::atoi(d) != 0;
-    }();
-    return !defer;
-#endif
+    // the port keeps direct launches unless they are asked for, as maya's HIP build does
+    // (sycl/tools/fixups.d/src/core/glm_fast_path.dp.py), and says which it does once
+    const bool wanted = e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    static int said = -1;
+    if (said != (int) wanted) {
+        said = (int) wanted;
+        std::fprintf(stderr, "glm KDA graphs: %s (MAYA_GLM_KDA_GRAPH is %s)\n", wanted ? "on, as maya's CUDA build" :
+                     "off, direct launches: the port's default, as maya's HIP build", e && e[0] ? e : "unset");
+    }
+    return wanted;
 }
 
 bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string &err) try {

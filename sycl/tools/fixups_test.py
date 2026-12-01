@@ -1532,6 +1532,38 @@ class EngineHostCode(unittest.TestCase):
         self.assertEqual(fixed, self.PIN_FREE.replace("    free(p);\n",
                                                      "    sycl::free((void *) p, dpct::get_in_order_queue());\n"))
 
+    GRAPH_WANTED = ("static bool kda_graph_wanted() {\n"
+                    "    const char* e = getenv(\"MAYA_GLM_KDA_GRAPH\");\n"
+                    "    if (e != nullptr && e[0] != '\\0') return std::atoi(e) != 0;\n"
+                    "#if defined(MAYA_USE_HIP)\n    return false;\n#else\n    static const bool defer = [] {\n"
+                    "        const char* d = getenv(\"MAYA_GLM_DEFER_CPU\");\n"
+                    "        return d != nullptr && std::atoi(d) != 0;\n    }();\n    return !defer;\n#endif\n}\n")
+    GRAPH_SAID = "// needs direct launches); AMD (HIP) builds keep direct launches unless it is 1.\n"
+
+    def test_the_decode_layers_launch_directly_as_in_maya_s_hip_build(self):
+        # The port took maya's CUDA default, the decode layers replayed as captured graphs, and after a prompt read in
+        # batches its decode stood for a minute a token: the processor lane's page faults on the device-served host tier
+        # waited for a replayed layer's execution, whose wait kernel spun for that lane. So the port keeps direct
+        # launches as maya's HIP build does; the environment's word is still read at every call.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_fast_path.dp.py"))
+        rule = helpers["replaced"](*pairs["DIRECT_LAUNCHES"])
+        fixed = rule(self.GRAPH_WANTED)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed.splitlines()[:2], self.GRAPH_WANTED.splitlines()[:2])
+        self.assertEqual(fixed.splitlines()[-1], "}")
+        for gone in ("#if defined(MAYA_USE_HIP)", "MAYA_GLM_DEFER_CPU", "return false;\n"):
+            self.assertNotIn(gone, fixed)
+        for kept, n in (("const bool wanted = e != nullptr && e[0] != '\\0' && std::atoi(e) != 0;\n", 1),
+                        ("static int said = -1;\n", 1), ("if (said != (int) wanted) {\n", 1),
+                        ('"glm KDA graphs: %s (MAYA_GLM_KDA_GRAPH is %s)\\n"', 1), ("\"off, direct launches: the port's "
+                         "default, as maya's HIP build\"", 1), ("    return wanted;\n}\n", 1)):
+            self.assertEqual(fixed.count(kept), n, kept)
+        for line in fixed.splitlines():
+            self.assertLessEqual(len(line), 118, line)
+        said = helpers["replaced"](*pairs["GRAPH_DEFAULT_SAID"])
+        self.assertEqual(said(self.GRAPH_SAID), self.GRAPH_SAID.replace(
+            "AMD (HIP) builds keep", "AMD (HIP) builds and the SYCL port keep"))
+
     STALL_LINE = ("                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, "
                    "last answer %u\\n\",\n"
                    "                             (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);\n")
@@ -1729,8 +1761,9 @@ class EngineHostCode(unittest.TestCase):
         "}  // namespace maya::core\n")
 
     def test_the_link_is_timed_with_the_gpu_busy_on_compute_not_on_a_device_spin(self):
-        first, again, fixed = self.with_fragment(self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
-                                                  "src/core/glm_fast_path.dp.cpp")
+        first, again, fixed = self.with_fragment(
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            "src/core/glm_fast_path.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for text in ("    std::jthread wake_thread;\n",
                      "        wake_thread = std::jthread([wake] {\n"
@@ -1742,8 +1775,9 @@ class EngineHostCode(unittest.TestCase):
             self.assertNotIn(gone, fixed)
 
     def test_a_numa_arena_nobody_can_register_for_the_device_is_not_made(self):
-        first, _, fixed = self.with_fragment(self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
-                                              "src/core/glm_fast_path.dp.cpp")
+        first, _, fixed = self.with_fragment(
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("    int dev = 0;\n    dev = dpct::get_current_device_id();\n"
                       "    if (!maya::gpuport::can_register_host_memory()) {\n", fixed)
@@ -1816,7 +1850,8 @@ class EngineHostCode(unittest.TestCase):
 
     def test_stops_when_the_wake_up_no_longer_opens_as_it_did(self):
         first, _, _ = self.with_fragment(
-            self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE.replace("create_queue(true)", "create_queue(false)"),
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.STALL_LINE + self.WATCHDOG_LINES
+            + self.WAKE.replace("create_queue(true)", "create_queue(false)"),
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 1, first.stdout)
         self.assertIn("the link's wake-up no longer opens as it did", first.stderr)

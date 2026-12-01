@@ -459,6 +459,13 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   - Text the tool left out of place: a block maya writes for CUDA and for HIP apart, where HIP's branch is the
     port's too (1c); the profiling define it opens a migrated file with (2b); a definition left with its CUDA
     specifiers (3b); a `SYCL_EXTERNAL` the compiler refuses (3c).
+- Defaults that are CUDA's, in a build that is not HIP (`glm_fast_path.dp.py`): the decode layers replay as captured
+  graphs unless `MAYA_GLM_KDA_GRAPH` says otherwise. The port keeps direct launches, as maya's HIP build does, and says
+  once which it does. With the graphs on, the decode after a prompt read in batches stood for 45 to 130 s a token:
+  a layer's wait kernel spins on the card for the processor lane's answer, the lane's threads take page faults into
+  the driver's execution lock (the host expert tier is mapped from `/dev/dri/renderD128`), and a replayed layer is one
+  execution that holds the lock - each layer to the spin's bound. A direct launch is one short execution, and the
+  faults pass between them (the same prompt: 7.9 tok/s; 2026-12-01).
 - A header is not a function of its source either ("Regenerating a twin"): where the tool's text for one is broken,
   the twin's file under `tools/fixups.d/` puts it right (`glmd_rope.dp.hpp.py`: the `#elif` and `#else` the tool
   leaves dangling in a device copy, and CUDA's `sincosf`).
