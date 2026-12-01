@@ -142,6 +142,23 @@ __global__ void off_fetch_plan_win_kernel(const uint8_t** blob, const int* __res
     }
 }
 
+#ifdef MAYA_USE_SYCL
+// (Intel: the picks in VRAM already and the fetched ones as two lists, the plan's list where the host reads it)
+__global__ void off_fetch_split_kernel(const uint8_t* const* blob, int K, const OffFetch* __restrict__ fl,
+                                       const uint8_t** held, const uint8_t** got, OffFetch* hl) {
+    if (threadIdx.x) return;
+    const int n = fl->n;
+    for (int i = 0; i < K; ++i) {
+        bool f = false;
+        for (int j = 0; j < n; ++j) f = f || fl->dst[j] == blob[i];
+        held[i] = f ? nullptr : blob[i];
+        got[i] = f ? blob[i] : nullptr;
+    }
+    for (int j = 0; j < n; ++j) hl->src[j] = fl->src[j], hl->dst[j] = fl->dst[j];
+    hl->n = n;
+}
+#endif
+
 // 4 x 16 bytes in flight a thread: the bus's latency (a microsecond or two) hidden by many reads at once
 __global__ void off_fetch_copy_kernel(const OffFetch* __restrict__ fl, size_t n16) {
     const int n = fl->n;
@@ -748,6 +765,12 @@ void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int 
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s) {
     MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_kernel)(fl, bytes / 16);
 }
+#ifdef MAYA_USE_SYCL
+void off_fetch_split(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** held, const uint8_t** got,
+                     OffFetch* hl, cudaStream_t s) {
+    MAYA_LAUNCH(1, 32, s, off_fetch_split_kernel)(blob, K, fl, held, got, hl);
+}
+#endif
 
 void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,

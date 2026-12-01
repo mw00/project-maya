@@ -3478,8 +3478,84 @@ struct Ahead {
     k::OffFetch* fl = nullptr;
     bool pend = false;            // GPU 0: a look-ahead for this visit is on its way (the plan waits ev_d)
     int nl = -1, par = 0;         // this visit's: the next visit's layer (-1: none), the visit's parity (atop)
+#ifdef MAYA_USE_SYCL
+    // (Intel: the look-ahead's copies issued by the host on a queue of their own - the card's copy engine runs them
+    //  beside the kernels, where a copy kernel on a second queue waits its turn behind them: B580, 128 MiB beside a
+    //  kernel 9.7 ms against 13.1.  The plan's list sits in memory the host reads; the host takes it once the plan
+    //  has run (ev_p), at the next visit, with that visit's attention and router already queued.)
+    bool host = false;
+    cudaStream_t cq = nullptr;    // the copies' queue
+    cudaEvent_t ev_p = nullptr;   // the look-ahead's plan done
+    size_t sb = 0;                // its slot size
+#endif
 };
 Ahead g_ahead;
+#ifdef MAYA_USE_SYCL
+// the look-ahead's copies of the visit before (its plan's list), on the copies' queue; ev_d: all of them done
+void ahead_host_copies() {
+    CU(cudaEventSynchronize(g_ahead.ev_p));
+    const k::OffFetch& fl = *g_ahead.fl;
+    for (int j = 0; j < fl.n; ++j)
+        CU(cudaMemcpyAsync(fl.dst[j], fl.src[j], g_ahead.sb, cudaMemcpyHostToDevice, g_ahead.cq));
+    CU(cudaEventRecord(g_ahead.ev_d, g_ahead.cq));
+}
+// Intel, a token's misses copied by the host (the default on Windows, one GPU, mode A; IK2_HFETCH=0: the copy kernel as
+// before).  The card's copy engine takes a host copy beside the kernels, where a copy kernel waits its turn, so after
+// a visit's plan its picks are split in two lists (k::off_fetch_split), the experts in VRAM already run at once, the
+// host reads the plan's list, issues the copies on a queue of their own and the fetched experts run when these are
+// in.  An expert's rows are its own (W.h16 / W.y32 by pick) and the experts' kernels skip a null pick, so every row
+// is the row the one launch gave and the sums after are the same: the same tokens.
+// The look-ahead with it (IK2_AHEAD=n, 4 when not set, 0 off): a second queue's kernels only run when the main queue
+// stands still, so the predictor and its plan go on the main queue, the host takes the look-ahead's list with the
+// visit's own and issues its copies behind them; the next visit's plan waits for them (g_ahead.ev_d) as before.
+struct HFetch {
+    bool on = false;
+    bool ahead = false;                              // the look-ahead in line (hfetch_setup)
+    cudaStream_t cq = nullptr;                       // the copies' queue
+    cudaEvent_t ev_p = nullptr, ev_c = nullptr;      // the plan's lists written; a visit's copies in
+    k::OffFetch* hl = nullptr;                       // the plan's list in host memory
+    const uint8_t** held = nullptr;                  // [K] the picks in VRAM already
+    const uint8_t** got = nullptr;                   // [K] the fetched picks
+};
+HFetch g_hf;
+bool hfetch_want() {
+    const char* e = getenv("IK2_HFETCH");
+#ifdef _WIN32
+    const bool on = !(e && !std::atoi(e));
+#else   // (Linux through WSL2: the host's wait a visit costs more there than the copies save - B580, decode -11%,
+        //  the same tokens: IK2_HFETCH=1 for it, off when not set)
+    const bool on = e && std::atoi(e);
+#endif
+    return on && g_off && !g_lane && !g_mpart.on && !g_two.want && !g_two.on && !g_offs.stage.empty();
+}
+void hfetch_experts(const Config& c, const Layer& Ly, const Work& W, const uint8_t* const* blob) {
+    k::experts_gate_up_swiglu(blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, c.C, c.F, W.sg, W.su, c.gate_cap,
+                              c.up_cap, W.h16, g_s);
+    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, c.C, c.F, W.y32, g_s);
+}
+// a visit after its plan (sb_ahead: the look-ahead's plan for the next visit is queued too, its slot size)
+void hfetch_visit(const Config& c, const Layer& Ly, const Work& W, size_t sb_ahead) {
+    k::off_fetch_split(W.blob, c.K, g_offs.fl, g_hf.held, g_hf.got, g_hf.hl, g_s);
+    CU(cudaEventRecord(g_hf.ev_p, g_s));
+    hfetch_experts(c, Ly, W, g_hf.held);
+    CU(cudaEventSynchronize(g_hf.ev_p));
+    const int n = g_hf.hl->n;
+    for (int j = 0; j < n; ++j)
+        CU(cudaMemcpyAsync(g_hf.hl->dst[j], g_hf.hl->src[j], Ly.slot_bytes, cudaMemcpyHostToDevice, g_hf.cq));
+    if (n > 0) {
+        CU(cudaEventRecord(g_hf.ev_c, g_hf.cq));
+        CU(cudaStreamWaitEvent(g_s, g_hf.ev_c, 0));
+        hfetch_experts(c, Ly, W, g_hf.got);
+    }
+    const int n_ahead = sb_ahead ? g_ahead.fl->n : 0;
+    for (int j = 0; j < n_ahead; ++j)
+        CU(cudaMemcpyAsync(g_ahead.fl->dst[j], g_ahead.fl->src[j], sb_ahead, cudaMemcpyHostToDevice, g_hf.cq));
+    if (n_ahead > 0) {
+        CU(cudaEventRecord(g_ahead.ev_d, g_hf.cq));
+        g_ahead.pend = true;
+    }
+}
+#endif
 // (the slots a look-ahead may mark in a pool: 2 cap + K <= st.n keeps both plans' clocks a free slot)
 int ahead_cap(const k::OffStage& st, int K) { return std::min({g_ahead.n, k::kOffMaxK, std::max(0, (st.n - K) / 2)}); }
 
@@ -4691,6 +4767,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
                        Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        exp_tc ? (uint16_t*) W.gu32 : nullptr);
+#ifdef MAYA_USE_SYCL
+        bool xp_done = false;   // (IK2_HFETCH: the visit's experts queued with its copies)
+#endif
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
@@ -4743,11 +4822,33 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 continue;
             }
             if (g_ahead.pend) {
+#ifdef MAYA_USE_SYCL
+                if (g_ahead.host && !g_hf.ahead) ahead_host_copies();
+#endif
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
             }
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
                               g_offs.heat, g_s);
+#ifdef MAYA_USE_SYCL
+            if (g_hf.on) {
+                size_t sb_ahead = 0;
+                if (g_hf.ahead && g_ahead.nl >= 0) {   // (the look-ahead's plan in line: one list more for the host)
+                    const Layer& Ln = M.L[g_ahead.nl];
+                    const k::OffStage& sn = g_offs.stage[g_offs.pool[g_ahead.nl]];
+                    const int cap = ahead_cap(sn, c.K);
+                    if (cap > 0) {
+                        k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
+                                          g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
+                                          g_ahead.fl, g_offs.cnt, cap, g_s);
+                        sb_ahead = Ln.slot_bytes;
+                    }
+                    g_ahead.nl = -1;
+                }
+                hfetch_visit(c, Ly, W, sb_ahead);
+                xp_done = true;
+            } else
+#endif
             k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
             if (g_ahead.nl >= 0) {   // (the look-ahead: GPU 0's share of the next visit's likely misses, after its copies)
                 const int nl = g_ahead.nl;
@@ -4760,12 +4861,25 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n, nl * c.E,
                                       g_offs.host[nl], g_offs.tab ? 0 : Ln.slot_bytes, sn, g_ahead.fl, g_offs.cnt, cap,
                                       g_ahead.s);
+#ifdef MAYA_USE_SYCL
+                    if (g_ahead.host) {
+                        CU(cudaEventRecord(g_ahead.ev_p, g_ahead.s));
+                        g_ahead.sb = Ln.slot_bytes;
+                    } else {
+#endif
                     k::off_fetch_copy(g_ahead.fl, Ln.slot_bytes, g_offs.blocks, g_ahead.s);
                     CU(cudaEventRecord(g_ahead.ev_d, g_ahead.s));
+#ifdef MAYA_USE_SYCL
+                    }
+#endif
                     g_ahead.pend = true;
                 }
             }
         }
+#ifdef MAYA_USE_SYCL
+        if (xp_done) {
+        } else
+#endif
         if (exp_tc) {
             k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
@@ -5576,6 +5690,9 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
 // the look-ahead's streams, events and buffers (at load, after the split): GPU 0's, and each peer's that fetches
 void ahead_setup(const Model& M) {
     const char* e = getenv("IK2_AHEAD");
+#ifdef MAYA_USE_SYCL
+    if (!e && hfetch_want()) e = "4";   // (with the host's copies: measured, B580 - 2 and 4 the same, 8 slower)
+#endif
     const int n = e ? std::atoi(e) : 0;
     if (!g_off || g_lane || n <= 0 || g_offs.stage.empty()) return;
     // (IK2_PART: the same predictor, each GPU's parts copied on its part stream after its own - part_ahead)
@@ -5586,6 +5703,18 @@ void ahead_setup(const Model& M) {
     g_ahead.rlog = dalloc<float>((size_t) M.c.E);
     g_ahead.top = dalloc<int>(16);
     g_ahead.w = dalloc<float>(16);
+#ifdef MAYA_USE_SYCL
+    {   // (IK2_AHEAD_HOST=0: the copies by a kernel on the side stream, as on the other GPUs)
+        const char* he = getenv("IK2_AHEAD_HOST");
+        g_ahead.host = !(he && !std::atoi(he)) && !g_mpart.on;
+    }
+    if (g_ahead.host) {
+        CU(cudaHostAlloc(&g_ahead.fl, sizeof(k::OffFetch), cudaHostAllocDefault));
+        g_ahead.fl->n = 0;
+        CU(cudaStreamCreateWithFlags(&g_ahead.cq, cudaStreamNonBlocking));
+        CU(cudaEventCreateWithFlags(&g_ahead.ev_p, cudaEventDisableTiming));
+    } else
+#endif
     g_ahead.fl = dalloc<k::OffFetch>(1);
     int n_peer = 0;
     for (int p = 0; g_pfetch && p < g_n_peer; ++p) {
@@ -5606,6 +5735,25 @@ void ahead_setup(const Model& M) {
                 ahead_cap(g_offs.stage[0], M.c.K));
     std::fflush(stdout);
 }
+#ifdef MAYA_USE_SYCL
+// the host's copies of a token's misses (at load, after the split and the look-ahead's setup)
+void hfetch_setup(const Model& M) {
+    if (!hfetch_want()) return;
+    CU(cudaStreamCreateWithFlags(&g_hf.cq, cudaStreamNonBlocking));
+    CU(cudaEventCreateWithFlags(&g_hf.ev_p, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&g_hf.ev_c, cudaEventDisableTiming));
+    CU(cudaHostAlloc(&g_hf.hl, sizeof(k::OffFetch), cudaHostAllocDefault));
+    g_hf.hl->n = 0;
+    g_hf.held = dalloc<const uint8_t*>(k::kOffMaxK);
+    g_hf.got = dalloc<const uint8_t*>(k::kOffMaxK);
+    g_hf.on = true;
+    g_hf.ahead = g_ahead.on && g_ahead.host;
+    if (g_hf.ahead) g_ahead.s = g_s;   // (the predictor on the main queue)
+    std::printf("a token's misses: copied by the host beside the experts in VRAM%s (IK2_HFETCH=0: by a kernel)\n",
+                g_hf.ahead ? ", the look-ahead's with them" : "");
+    std::fflush(stdout);
+}
+#endif
 
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
@@ -12616,6 +12764,9 @@ int main(int argc, char** argv) {
         }
         split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
         ahead_setup(M);
+#ifdef MAYA_USE_SYCL
+        hfetch_setup(M);
+#endif
         if (g_two.want) pfx_init(M, EC);
         int n_tier = 0;
         for (int i = 0; i < c.n_layer * c.E; ++i) n_tier += EC.loc[i] >= 0;
