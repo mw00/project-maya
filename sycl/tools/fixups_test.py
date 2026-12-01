@@ -1561,18 +1561,46 @@ class EngineHostCode(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("dpct_kernel_name<class " + made + ">>(", fixed)
 
+    # Three pieces of glm_prefill's twin as the tool writes them, a fragment's rule for each: the tests of that
+    # fragment give it all three, since a rule that meets neither its text nor what it becomes stops the tool.
+    # The cuBLAS warm-up's first product: the oneMKL call on maya's void* scratch.
+    WARM_GEMM = (
+        "void warm(PrefillState* S) {\n"
+        "    void *wa = nullptr, *wb = nullptr, *wc = nullptr;\n"
+        "    const float one = 1.0f, zero = 0.0f;\n"
+        "    const int w1 =\n"
+        "        DPCT_CHECK_ERROR(oneapi::mkl::blas::column_major::gemm(\n"
+        "                    (S->blas)->get_queue(), oneapi::mkl::transpose::nontrans,\n"
+        "                    oneapi::mkl::transpose::nontrans, 16, 16, 16, one, wa, 16,\n"
+        "                    wb, 16, zero, wc, 16));\n"
+        "}\n")
+
+    def tool_batch(self, m, k, b, c, label):
+        # A prompt layer's attention product as the tool makes it of cublasSgemmStridedBatched: a batch of g.n_head
+        # products W (m x k, by rows) x X (k x tn), X and the product with g.n_head of a head's rows to a token
+        T = "dpct::library_data_t::real_float"
+        return ("                blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, "
+                "oneapi::mkl::transpose::nontrans, " + m + ", tn, " + k + ", &one, S->w32, " + T + ", " + k + ", "
+                "(long long)" + m + " * " + k + ", " + b + ", " + T + ", g.n_head * " + k + ", " + k + ", &zero, " + c
+                + ", " + T + ", g.n_head * " + m + ", " + m + ", g.n_head, " + T + ")),\n"
+                "                        \"" + label + "\");\n")
+
+    def port_batch(self, m, k, b, c, label):
+        return ("                blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved((S->blas)->get_queue(),\n"
+                "                                oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, " + m
+                + ", tn, " + k + ", one, S->w32,\n"
+                "                                " + k + ", (long long) " + m + " * " + k + ", " + b + ", g.n_head * " + k
+                + ", " + k + ", zero, " + c + ",\n"
+                "                                g.n_head * " + m + ", " + m + ", g.n_head)),\n"
+                "                        \"" + label + "\");\n")
+
+    PRODUCTS = (("g.kv_lora", "g.qk_nope", "B.q", "B.q_abs", "q_abs"),
+                ("g.v_head", "g.kv_lora", "B.ctx", "B.attn", "mla out"))
+
     def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
         F = "dpct::library_data_t::real_float"
         first, again, fixed = self.with_fragment(
-            "void warm(PrefillState* S) {\n"
-            "    void *wa = nullptr, *wb = nullptr, *wc = nullptr;\n"
-            "    const float one = 1.0f, zero = 0.0f;\n"
-            "    const int w1 =\n"
-            "        DPCT_CHECK_ERROR(oneapi::mkl::blas::column_major::gemm(\n"
-            "                    (S->blas)->get_queue(), oneapi::mkl::transpose::nontrans,\n"
-            "                    oneapi::mkl::transpose::nontrans, 16, 16, 16, one, wa, 16,\n"
-            "                    wb, 16, zero, wc, 16));\n"
-            "}\n", "src/core/glm_prefill.dp.cpp")
+            self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         self.assertIn(
             "    const int w1 =\n"
@@ -1582,6 +1610,19 @@ class EngineHostCode(unittest.TestCase):
             "                " + F + ", 16, wb,\n"
             "                " + F + ", 16, &zero, wc,\n"
             "                " + F + ", 16, " + F + "));\n", fixed)
+
+    def test_a_batch_over_heads_that_interleave_is_one_gemm_a_head(self):
+        # oneMKL's strided batch refuses a stride shorter than a matrix's span, and a batch over attention heads has
+        # it in every head whose rows lie inside one row of the buffer: the tool's gemm_batch of
+        # cublasSgemmStridedBatched computed nothing for a prompt of more than one token. The port's
+        # gemm_batch_interleaved is the batch, and its header comes in under the tool's own.
+        twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+        first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for p in self.PRODUCTS:
+            self.assertIn(self.port_batch(*p), fixed)
+        self.assertNotIn("gemm_batch(S->blas", fixed)
+        self.assertIn("#include <dpct/dpct.hpp>\n#include \"maya/sycl_blas.hpp\"\n", fixed)
 
     WAKE = (
         "namespace maya::core {\n"

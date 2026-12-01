@@ -971,7 +971,8 @@ for rel in all_sources():
 HEADERS = (("maya/sycl_math.hpp", r"maya::gpuport::(?:fadd_rn|fsub_rn|fmul_rn|fdiv_rn|fmaf_rn|dev_clock64|opaque)\("),
            ("maya/sycl_doorbell.hpp", r"maya::gpuport::(?:sys_load(?:_mapped)?|sys_store(?:_mapped)?|dev_load|dev_store|spin_max)\("),
            ("maya/sycl_queue.hpp", r"maya::gpuport::(?:q_of|require_gpu|error_name|destroy_queue|pci_bus_id|busy_for|host_arena[a-z_]*|can_register_host_memory)\("),
-           ("maya/sycl_compiled_out.hpp", r"maya::gpuport::compiled_out(?:<[^>]+>)?\("))
+           ("maya/sycl_compiled_out.hpp", r"maya::gpuport::compiled_out(?:<[^>]+>)?\("),
+           ("maya/sycl_blas.hpp", r"maya::gpuport::gemm_batch_interleaved\("))
 def bring_headers(s):
     # The block right after the tool's own include holds the helpers' in the table's order, whatever order they were
     # added in: a rule added later met a tree where the others stood already, and two adjacent #include lines came out

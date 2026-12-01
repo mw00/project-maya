@@ -30,6 +30,9 @@ on this port.
     `require_gpu()` (a clear message and exit 77 instead of the runtime's abort when no GPU is visible), and the
     findings about the `xe` driver and Battlemage cards that Strata's port measured: chunked fills, polled host memory,
     the alias check of a large device arena, and the registry of device allocations.
+  - `sycl_blas.hpp` - `gemm_batch_interleaved()`: a `cublasSgemmStridedBatched` over matrices that interleave (GLM's
+    prompt attention, a batch over the heads) as one GEMM a matrix, since oneMKL's strided batch refuses a stride
+    shorter than a matrix's span and computes nothing.
   - `sycl_math.hpp` - the explicitly rounded CUDA arithmetic (`__fadd_rn` and its kind, `__fmaf_rn`) as helpers the
     device compiler is told not to fuse into one FMA, and `dev_clock64()`, which reads zero: SYCL has no device-side
     wall clock here.
@@ -429,6 +432,11 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
     of the cast form (4m), a `cudaGetLastError()` left as a statement (4n), a two-line `cudaDeviceGetAttribute` (4o),
     ds4's shapes of the two questions on registered memory and the registration flags it names (4p).
   - cuBLAS calls left under their CUDA name (4i): through the tool's BLAS wrappers and oneMKL.
+  - A `cublasSgemmStridedBatched` over heads whose matrices interleave, the GLM prompt attention's `q_abs` and
+    `mla out` (`glm_prefill.dp.py`, since 2026-12-01): oneMKL's strided batch refuses a stride shorter than a
+    matrix's span ("Illegal value supplied for parameter stride_c") and computes nothing (a batch of one column is
+    legal, so a one-token test would not see it; no prompt had run this path on the port before that one).
+    The batch is one GEMM a head, `maya::gpuport::gemm_batch_interleaved()` (`include/maya/sycl_blas.hpp`).
   - A kernel body that calls a host lambda of its function (4f), and every spin maya bounds on `clock64()`, eight,
     bounded by reads instead (9c).
   - DeepSeek's engine (`src/ds4`), taken in after the GLM engine: its programmatic dependent launch is a plain

@@ -20,6 +20,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "maya/sycl_queue.hpp"
+#include "maya/sycl_blas.hpp"
 #include "glm_fast_state.hpp"
 #include "glm_tier_numa.hpp"   // glm-dsa B8.4
 #include "glm_prefill_dsa.hpp"   // glm-dsa B9: the glm-dsa prompt layer
@@ -3468,7 +3469,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 {
                 gb::bf16_to_f32(Ly.k_b, S->w32, (int64_t) g.n_head * g.kv_lora * g.qk_nope, s);
                 /* DPCT1020: Migration of cublasSgemmStridedBatched, if it is called from __global__ or __device__ function, is not supported. You may need to redesign the code to use the host-side oneapi::mkl::blas::column_major::gemm_batch instead, which submits this call to the SYCL queue automatically. */
-                blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.kv_lora, tn, g.qk_nope, &one, S->w32, dpct::library_data_t::real_float, g.qk_nope, (long long)g.kv_lora * g.qk_nope, B.q, dpct::library_data_t::real_float, g.n_head * g.qk_nope, g.qk_nope, &zero, B.q_abs, dpct::library_data_t::real_float, g.n_head * g.kv_lora, g.kv_lora, g.n_head, dpct::library_data_t::real_float)),
+                blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved((S->blas)->get_queue(),
+                                oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.kv_lora, tn, g.qk_nope, one, S->w32,
+                                g.qk_nope, (long long) g.kv_lora * g.qk_nope, B.q, g.n_head * g.qk_nope, g.qk_nope, zero, B.q_abs,
+                                g.n_head * g.kv_lora, g.kv_lora, g.n_head)),
                         "q_abs");
                 }
                 S->mark("dsa_qabs", s);
@@ -3504,7 +3508,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 {
                 gb::bf16_to_f32(Ly.v_b, S->w32, (int64_t) g.n_head * g.v_head * g.kv_lora, s);
                 /* DPCT1020: Migration of cublasSgemmStridedBatched, if it is called from __global__ or __device__ function, is not supported. You may need to redesign the code to use the host-side oneapi::mkl::blas::column_major::gemm_batch instead, which submits this call to the SYCL queue automatically. */
-                blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.v_head, tn, g.kv_lora, &one, S->w32, dpct::library_data_t::real_float, g.kv_lora, (long long)g.v_head * g.kv_lora, B.ctx, dpct::library_data_t::real_float, g.n_head * g.kv_lora, g.kv_lora, &zero, B.attn, dpct::library_data_t::real_float, g.n_head * g.v_head, g.v_head, g.n_head, dpct::library_data_t::real_float)),
+                blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved((S->blas)->get_queue(),
+                                oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.v_head, tn, g.kv_lora, one, S->w32,
+                                g.kv_lora, (long long) g.v_head * g.kv_lora, B.ctx, g.n_head * g.kv_lora, g.kv_lora, zero, B.attn,
+                                g.n_head * g.v_head, g.v_head, g.n_head)),
                         "mla out");
                 }
                 gb::f32_to_f16(B.attn, B.attn16, (int64_t) tn * g.n_head * g.v_head, s);
