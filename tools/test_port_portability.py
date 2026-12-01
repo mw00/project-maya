@@ -50,7 +50,7 @@ MSVC_SKIP_FILES = {
 }
 # taken by nvcc 12.8 (host and device code) and cl.exe 19.44 alike
 ALLOWED_BUILTINS = {"__builtin_bit_cast", "__builtin_addressof", "__builtin_offsetof", "__builtin_huge_val",
-                    "__builtin_huge_valf", "__builtin_nan", "__builtin_nanf"}
+                    "__builtin_huge_valf", "__builtin_nan", "__builtin_nanf", "__builtin_LINE"}
 # CUDA's documented hint builtins: fine in device code on Windows too, refused by cl.exe in host code
 DEVICE_BUILTINS = {"__builtin_expect", "__builtin_assume", "__builtin_assume_aligned", "__builtin_unreachable"}
 GNU_ONLY = [
