@@ -10707,8 +10707,19 @@ int main(int argc, char** argv) {
             g_offs.pool[l] = (int) (it - sizes.begin());
             if (it == sizes.end()) sizes.push_back(sb);
         }
-        const int n_st = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : 2 * c.K);
-        for (size_t sb : sizes) {
+        const int n_st0 = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : 2 * c.K);
+        // IK2_RECENT=N (off by default): N staging slots in all, dealt over the slot sizes by the layer visits a token
+        // makes with each - the staging then keeps the last tokens' misses (a token picks many of the experts the one
+        // before it picked), not the last two visits' alone.  Their bytes come out of the tier.  The same answers:
+        // an expert's bytes are the same wherever they sit.
+        const int recent = getenv("IK2_RECENT") ? std::atoi(getenv("IK2_RECENT")) : 0;
+        std::vector<int> pool_vis(sizes.size(), 0);
+        for (const auto& Vi : M.V) ++pool_vis[(size_t) g_offs.pool[Vi.l]];
+        for (size_t pi = 0; pi < sizes.size(); ++pi) {
+            const size_t sb = sizes[pi];
+            const int n_st = recent > 0 && !M.V.empty()
+                                 ? std::max(n_st0, (int) ((long long) recent * pool_vis[pi] / (long long) M.V.size()))
+                                 : n_st0;
             k::OffStage st;
             st.sb = sb, st.n = n_st;
             st.data = dalloc<uint8_t>((size_t) n_st * sb);
