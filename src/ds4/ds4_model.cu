@@ -1435,6 +1435,9 @@ struct Model::Impl {
     // input's rows rounded there for its GEMVs (PreQ8::rows); and the FFN's split rounds its input too, for the shared
     // expert's w1 / w3 - checked at load on 1 and kWin rows (hc_fuse_check's T, ffn_q8)
     bool hc_fuse_win = false;
+    // DS4_AR_POST=1 (opt-in): the attention's hc_post in its all-reduce's sums (allreduce_post, DS4_AR2's two members) -
+    // hc_post_kernel's expression on each summed value, the same bits, a launch fewer; not with hc_side or ablation
+    bool ar_post = false;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3831,6 +3834,14 @@ struct Model::Impl {
                              : hc_q8      ? "; a decode window's rows too, the FFN input rounded for the shared expert "
                                             "(DS4_HC_FUSE=2)"
                                           : "; a decode window's rows too (DS4_HC_FUSE=2)");
+        }
+        if (const char* v = ds4_env("DS4_AR_POST")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_AR_POST=") + v + ": 1 or 0";
+                return false;
+            }
+            ar_post = v[0] == '1';
+            if (ar_post) std::fprintf(stderr, "ds4: the attention's hc_post in its all-reduce (DS4_AR_POST=1)\n");
         }
         if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (MAYA_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
@@ -22948,10 +22959,23 @@ struct Model::Impl {
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
-        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+        bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
+        if (nm > 1) {
+            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+                HcPost hp;
+                hp.res = d.h;
+                hp.post = d.a_post;
+                hp.comb = d.a_comb;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = d.h2;
+                ap = allreduce_post(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+            } else
+                allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+        }
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
-        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);

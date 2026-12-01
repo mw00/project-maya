@@ -520,6 +520,18 @@ constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch
+/// (DS4_AR_POST) hc_post's arguments for allreduce_post: out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]
+struct HcPost {
+    const float* res = nullptr;
+    const float* post = nullptr;
+    const float* comb = nullptr;
+    int dim = 0, hc = 0;
+    float* out = nullptr;
+};
+/// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
+/// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
+bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+                    const HcPost& hp);
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;

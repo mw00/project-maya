@@ -3649,9 +3649,10 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
 // other member read it: its kernel for that seq ended before it put the next one, which this member's next waited for
 // (allreduce's argument).  np < 4096 (n4 < 2^31 over 64 blocks of kAr2Piece), so progress words never reach the next
 // seq
-template <bool F16>
+template <bool F16, bool kPost = false>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
-                                                      int mi, int slot, int slots, unsigned seq) {
+                                                      int mi, int slot, int slots, unsigned seq,
+                                                      HcPost hp = HcPost()) {
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = min(n4, (int) blockIdx.x * per), hi = min(n4, lo + per);
@@ -3680,7 +3681,23 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
                 const float4 b =
                     F16 ? from_h4(ld_fresh_v((const uint2*) other + q)) : ld_fresh_v((const float4*) other + q);
                 const float4 p = mi == 0 ? a : b, r = mi == 0 ? b : a;
-                x4[q] = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y), __fadd_rn(p.z, r.z), __fadd_rn(p.w, r.w));
+                const float4 v = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y), __fadd_rn(p.z, r.z),
+                                             __fadd_rn(p.w, r.w));
+                x4[q] = v;
+                if (kPost) {   // (DS4_AR_POST) hc_post_kernel's expression on each of the four sums
+                    const float vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const int idx = 4 * q + u, t = idx / hp.dim, e = idx - t * hp.dim;
+                        const float* rr = hp.res + (size_t) t * hp.hc * hp.dim;
+                        for (int kk = 0; kk < hp.hc; ++kk) {
+                            float acc = hp.post[(size_t) t * 8 + kk] * vv[u];
+                            for (int j = 0; j < hp.hc; ++j)
+                                acc += hp.comb[(size_t) t * 64 + j * hp.hc + kk] * rr[(size_t) j * hp.dim + e];
+                            hp.out[(size_t) t * hp.hc * hp.dim + (size_t) kk * hp.dim + e] = acc;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4984,6 +5001,22 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
 }
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
     if (n > 0) pdl_launch(tab_set_kernel, cdiv(n, 128), 128, 0, s, pairs, n);
+}
+bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+                    const HcPost& hp) {
+    if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr && hp.res != nullptr && hp.out != nullptr && hp.dim > 0 &&
+        hp.dim % 4 == 0 && hp.hc >= 1 && hp.hc <= 8 && n % hp.dim == 0) {
+        const int slot = (int) (seq % (unsigned) a.slots);
+        const int n4 = n / 4;
+        const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+        if (a.ar2 == 2)
+            ar2_kernel<true, true><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        else
+            ar2_kernel<false, true><<<blocks, kThreads, 0, s>>>(x, n4, a.data, a.stride, a.pflags, mi, slot, a.slots, seq, hp);
+        return true;
+    }
+    allreduce(x, n, a, mi, seq, cnt, s);
+    return false;
 }
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
     const int slot = (int) (seq % (unsigned) a.slots);
