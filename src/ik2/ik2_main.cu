@@ -11011,11 +11011,24 @@ int main(int argc, char** argv) {
         }
     }
     bool off_cache = false;   // (the experts the tier does not hold not all pinned: the cache path instead, below)
+    bool two_early_done = false;
     if (g_off_want && d == 0) {   // the offload path: the tier is what the cache holds (warmed above), tables a layer
-        if (pin_later) {   // the experts the tier does not hold: read into their blocks, then pinned a run at a time
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
+            for (int r = 0; r < 3; ++r)
+                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+        }
+        if (pin_later && g_two.want) {
+            pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+            two_setup(M, EC, off_value);
+            two_early_done = true;
+        }
+        if (pin_later) {   // the experts neither GPU 0's tier nor peer GPUs hold: read into blocks, then pinned a run at a time
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
+                for (int e = 0; e < c.E; ++e)
+                    M.L[l].nopin[e] = (EC.loc[(size_t) l * c.E + e] >= 0) || (g_two.on && g_held[(size_t) l * c.E + e]);
             g_split_unpin = split_unpin_plan(M, off_value);   // (the split's share out of RAM where it does not fit)
 #ifndef _WIN32
             {   // (the RAM for them checked first: a PC short of it told so in one line, not ended by the system)
@@ -11311,12 +11324,6 @@ int main(int argc, char** argv) {
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
         if (!raw) die("the offload path: a dense matrix is not kept as blocks");
-        for (int l = 0; l < c.n_layer; ++l) {
-            Layer& Ly = M.L[l];
-            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
-            for (int r = 0; r < 3; ++r)
-                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
-        }
         g_off = true;
         off_tables(M);
         lend_init(M);
@@ -11393,8 +11400,8 @@ int main(int argc, char** argv) {
         g_off_measure = g_off_measure && g_lane;   // (mode A is this PC's plain decoding anyway: measured as everywhere)
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
-        if (g_two.want) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
-        if (g_two.want && two_setup(M, EC, off_value)) {
+        if (g_two.want && !two_early_done) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+        if (g_two.want && (two_early_done ? g_two.on : two_setup(M, EC, off_value))) {
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
             for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
             // (IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x
