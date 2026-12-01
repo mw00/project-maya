@@ -1,5 +1,5 @@
 // sycl/tests/mmq_parity.dp.cpp - the port's MMQ kernels (sycl/native/mmq.cpp) against ggml's own CPU dequantizer and a
-// double product, for the packs' types (IQ1_S, IQ2_XXS).
+// double product, for the packs' types (IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS).
 //
 //   build-sycl-aot/sycl/tests/mmq_parity [--bench]
 //
@@ -47,7 +47,18 @@ using maya::prefill::mmq::supported;
 
 constexpr int kQ8Block = 144;
 constexpr int kQk = 256;
-const ggml_type kTypes[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS};
+const ggml_type kTypes[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS};
+constexpr int kTypeCount = (int)(sizeof(kTypes) / sizeof(kTypes[0]));
+
+const char* type_name(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S: return "IQ1_S";
+        case GGML_TYPE_IQ2_XXS: return "IQ2_XXS";
+        case GGML_TYPE_IQ2_S: return "IQ2_S";
+        case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
+        default: return "?";
+    }
+}
 
 int g_products = 0, g_blocks = 0, g_f16 = 0, g_same_bits = 0;
 
@@ -339,7 +350,7 @@ void check_products(Context& ctx, sycl::queue& q, ggml_type type, int64_t out_ro
         const int rows = (int)std::accumulate(counts.begin(), counts.end(), 0), n = (int)counts.size();
         const std::vector<float> x = make_activations(rows, cols, 1000u + (uint32_t)trial);
         const std::vector<int32_t> src = permutation(rows, trial + 1, false), dst = permutation(rows, trial + 2, true);
-        const std::string name = std::string(what) + "-" + (type == GGML_TYPE_IQ1_S ? "IQ1_S" : "IQ2_XXS") + "-pass" + std::to_string(trial);
+        const std::string name = std::string(what) + "-" + type_name(type) + "-pass" + std::to_string(trial);
         const int64_t ld = out_rows + (trial % 2 ? 5 : 0);
         const int shift = trial % 3;
         const std::vector<std::vector<uint8_t>> weights(experts.begin(), experts.begin() + n);
@@ -395,7 +406,7 @@ void check_queries() {
     if (glu_supported(GGML_TYPE_IQ1_S, 2048)) throw std::runtime_error(who + ": glu_supported is true");
     if (!whole_tiles() || !set_whole_tiles(false) || whole_tiles() || set_whole_tiles(true) || !whole_tiles())
         throw std::runtime_error(who + ": set_whole_tiles / whole_tiles");
-    std::printf("queries: built, two types covered, sizes as ggml's, whole tiles on\n");
+    std::printf("queries: built, %d types covered, sizes as ggml's, whole tiles on\n", kTypeCount);
 }
 
 // to_f16 against ggml's decode rounded to half; iota; swiglu; gather_native; a refused stride
@@ -420,7 +431,7 @@ void check_helpers(Context& ctx, sycl::queue& q) {
                                          std::to_string(got[(size_t)i]) + ", ggml's rounded to half is " + std::to_string(ref[(size_t)i]));
         g_f16 += (int)n;
     }
-    std::printf("to_f16: %d values of two types, ggml's decode rounded to half, bit for bit\n", g_f16);
+    std::printf("to_f16: %d values of %d types, ggml's decode rounded to half, bit for bit\n", g_f16, kTypeCount);
 
     const int64_t n = 1000003;
     std::vector<int32_t> iota((size_t)n);
@@ -526,6 +537,8 @@ void bench(Context& ctx, sycl::queue& q) {
                             {GGML_TYPE_IQ1_S, 4096, 2048, 8, 256, "GLM down 4096x2048"},
                             {GGML_TYPE_IQ1_S, 4608, 5120, 8, 256, "DeepSeek gate/up 4608x5120"},
                             {GGML_TYPE_IQ2_XXS, 5120, 2304, 8, 256, "DeepSeek down 5120x2304"},
+                            {GGML_TYPE_IQ2_S, 4096, 4096, 8, 256, "GLM gate/up 4096x4096, IQ2_S"},  // two scales a 32
+                            {GGML_TYPE_IQ3_XXS, 4096, 4096, 8, 256, "GLM gate/up 4096x4096, IQ3_XXS"},
                             {GGML_TYPE_IQ1_S, 4096, 4096, 1, 32, "GLM gate/up 4096x4096, one pass"}};  // the last: 256 sub-groups, nothing behind them
     for (const Shape& s : shapes) {
         const int experts = s.experts, rows_e = s.rows_e, rows = experts * rows_e;
