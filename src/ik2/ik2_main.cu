@@ -2824,7 +2824,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 return true;
             };
 #ifdef MAYA_USE_HIP
-            if (d < 0 && ring_n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
+            if (d < 0 && !px && !p1 && ring_n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
                 // (AMD matrix cores, as the resident path's prompt: the layer's experts in batches of up to half the
                 //  ring's misses - the next batch's copies in flight while one runs - each tile one expert's rows, so
                 //  the same sums as with every expert in VRAM; one combine at the end in expert order)
@@ -4191,8 +4191,8 @@ void pfx_gemm(PfxPeer& Q, const uint16_t* Wt, int N, int Kd, const uint16_t* Xm,
 
 // at load, before the split takes the other GPUs' room: each one's prompt scratch (a pass of cap tokens)
 void pfx_reserve(const Model& M, int cap) {
-#ifdef MAYA_GPU_PORTABLE
-    (void) M, (void) cap;   // (AMD: one GPU - the split is not offered there)
+#if defined(MAYA_GPU_PORTABLE) && !defined(MAYA_USE_HIP)
+    (void) M, (void) cap;   // (SYCL: one GPU - the split is not offered there)
 #else
     const char* v = getenv("IK2_PFX");
     if ((v && !std::atoi(v)) || cap <= 0 || M.c.n_pass != 1 || g_ep || g_tp || !g_off || !g_two.want) return;
@@ -12541,8 +12541,8 @@ int main(int argc, char** argv) {
     };
     if (d == 0) {
         W.T_sup = 0;
-        if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) {
-            W.T_sup = 4096;
+        if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (10ULL << 30)) {
+            W.T_sup = fr_sup >= (20ULL << 30) ? 4096 : 2048;
             while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 9 <= fr_sup) W.T_sup *= 2;
         }
         // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
@@ -13891,10 +13891,10 @@ int main(int argc, char** argv) {
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
-        if (g_two.want && !two_early_done) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+        if (g_two.want && !two_early_done) pfx_reserve(M, std::max(g_dev[0].W.T_sup, g_dev[0].W.Tm));   // (prompts on every GPU: their scratch before the split's room)
         if (g_two.want && (two_early_done ? g_two.on : two_setup(M, EC, off_value))) {
 #else
-        if (g_two.want) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+        if (g_two.want) pfx_reserve(M, std::max(g_dev[0].W.T_sup, g_dev[0].W.Tm));   // (prompts on every GPU: their scratch before the split's room)
         if (g_two.want && two_setup(M, EC, off_value)) {
 #endif
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
