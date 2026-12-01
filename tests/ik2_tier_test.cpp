@@ -79,6 +79,26 @@ int main() {
         for (int e = 0; e < E; ++e) picks[(size_t) l * E + e] = picks_of(l, e, visits[l]);
     // (layer 3 busier than its class: still after every looped layer, first of the rest)
     for (int e = 0; e < E; ++e) picks[(size_t) 3 * E + e] *= 1.5;
+    {   // the looped order: the looped layers whole as layer_order has them, then the others' experts by picks a byte
+        const auto whole = layer_order(visits, sb, picks, E);
+        const auto lo = looped_order(visits, sb, picks, E);
+        CHECK(lo.size() == whole.size() && forced_order("looped") == 2);
+        std::vector<int> seen((size_t) L * E, 0);
+        for (int k : lo) CHECK(k >= 0 && k < L * E && !seen[(size_t) k]++);
+        const int n_loop = 12 * E;
+        for (int i = 0; i < n_loop; ++i) CHECK(lo[(size_t) i] == whole[(size_t) i] && visits[(size_t) (lo[(size_t) i] / E)] == 3);
+        for (int i = n_loop; i < L * E; ++i) {
+            CHECK(visits[(size_t) (lo[(size_t) i] / E)] == 1);
+            if (i + 1 < L * E) {
+                const int a = lo[(size_t) i], b = lo[(size_t) i + 1];
+                const double va = picks[(size_t) a] / (double) sb[(size_t) (a / E)];
+                const double vb = picks[(size_t) b] / (double) sb[(size_t) (b / E)];
+                CHECK(va > vb || (va == vb && a < b));
+            }
+        }
+        // (the first of the rest: the busiest expert of layer 3, whose picks are half as many again)
+        CHECK(lo[(size_t) n_loop] / E == 3);
+    }
     const auto ord = layer_order(visits, sb, picks, E);
     CHECK((int) ord.size() == L * E);
     {

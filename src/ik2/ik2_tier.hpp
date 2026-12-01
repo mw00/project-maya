@@ -22,10 +22,11 @@
 
 namespace ik2::tier {
 
-// IK2_TIER_ORDER (tests): "layers" 1, "picks" 0; anything else (unset, "auto") -1 - by the decode mode
+// IK2_TIER_ORDER (tests): "layers" 1, "picks" 0, "looped" 2; anything else (unset, "auto") -1 - by the decode mode
 inline int forced_order(const char* s) {
     if (!s || !*s) return -1;
     if (!std::strcmp(s, "layers")) return 1;
+    if (!std::strcmp(s, "looped")) return 2;
     if (!std::strcmp(s, "picks")) return 0;
     return -1;
 }
@@ -61,6 +62,26 @@ inline std::vector<int> layer_order(const std::vector<int>& visits, const std::v
         });
         for (int e : ex) out.push_back(l * E + e);
     }
+    return out;
+}
+
+// The looped order: the layers a token runs more than once whole, as layer_order has them (every visit of theirs
+// reads its experts: the most visits a byte first), then the experts of the other layers one by one, the most picked
+// a byte first whatever their layer (ties by key) - not those layers whole: past the looped core the room goes to
+// the experts the profile says a token uses.
+inline std::vector<int> looped_order(const std::vector<int>& visits, const std::vector<size_t>& slot_bytes,
+                                     const std::vector<double>& picks, int E) {
+    const std::vector<int> whole = layer_order(visits, slot_bytes, picks, E);
+    std::vector<int> out, rest;
+    out.reserve(whole.size());
+    for (int key : whole) (visits[(size_t) (key / E)] > 1 ? out : rest).push_back(key);
+    std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) {
+        const double va = picks[(size_t) a] / (double) slot_bytes[(size_t) (a / E)];
+        const double vb = picks[(size_t) b] / (double) slot_bytes[(size_t) (b / E)];
+        if (va != vb) return va > vb;
+        return a < b;
+    });
+    out.insert(out.end(), rest.begin(), rest.end());
     return out;
 }
 

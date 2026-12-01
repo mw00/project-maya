@@ -1149,7 +1149,7 @@ def fix_config_names(cfg: dict) -> bool:
 def select_build_backend(backend: str) -> None:
     """Separate build folders and stamps prevent reusing a binary from the other backend."""
     global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
-    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(backend, "build")
+    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}.get(backend, "build")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
     MM3_EXE = BUILD / ("maya-mm3.exe" if WIN else "maya-mm3")
@@ -1353,7 +1353,14 @@ def first_run_backend() -> str:
         return "cuda"
     amd = S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()
     takes = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
-    return "hip" if any(g["arch"] in takes for g in amd) else "cuda"
+    if any(g["arch"] in takes for g in amd):
+        return "hip"
+    # (no NVIDIA card and no AMD one Maya runs on: a discrete Intel Arc card takes the Intel engine - a processor's own
+    #  Intel GPU does not, and the CUDA checks say what is missing as before)
+    try:
+        return "intel" if S.intel_verdict(S.intel_gpus())[0] else "cuda"
+    except Exception:  # noqa: BLE001 - no reading of the adapters: as before
+        return "cuda"
 
 
 THEROCK_INDEX = "https://repo.amd.com/rocm/whl-multi-arch/"   # AMD's ROCm for Windows: TheRock's pip wheels
@@ -1543,6 +1550,188 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
     return {"backend": "hip", "gpus": chosen, "archs": sorted({g["arch"] for g in chosen}), "rocm": str(root),
             "amd_found": usable,                       # (the build's archs: every installed model's GPUs - hip_archs_in_use)
             **({"rocm_bin": str(bindir)} if WIN else {})}
+
+
+INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN} only for now (a discrete Arc card, one GPU, text only): "
+                     f"set it up with --model {IK2_MODEL_NAME}")
+INTEL_ONEAPI_LINE = "2026.2"   # (the oneAPI line Maya's Intel engine is tested with: compiler 2026.2.1, oneMKL 2026.2.0)
+INTEL_ONEAPI_PAGE = "https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html"
+INTEL_ONEMKL_APT = f"intel-oneapi-mkl-sycl-devel-{INTEL_ONEAPI_LINE}"
+ONEMKL_HOW = ((f"Intel's oneAPI installer (the file the compiler came from, {INTEL_ONEAPI_PAGE}): Modify > add "
+               "'Intel oneAPI Math Kernel Library' (component intel.oneapi.win.mkl.devel), no new download") if WIN else
+              f"sudo apt-get install --no-install-recommends {INTEL_ONEMKL_APT}   (Intel's apt repository, the one "
+              "the compiler came from; about 2 GB on disk; dnf: the same package name)")
+ONEAPI_HINT = ("Intel's oneAPI DPC++/C++ compiler is needed to compile the Intel engine, and oneMKL from the same "
+               f"installer makes prompts about twice as fast (optional). Tested line: {INTEL_ONEAPI_LINE}. " +
+               (f"{INTEL_ONEAPI_PAGE} (the offline installer, default folder; choose the components 'Intel oneAPI "
+                "DPC++/C++ Compiler' and 'Intel oneAPI Math Kernel Library' - one download for both)" if WIN else
+                f"from Intel's apt / dnf repository ({INTEL_ONEAPI_PAGE}): sudo apt-get install "
+                f"--no-install-recommends intel-oneapi-compiler-dpcpp-cpp-{INTEL_ONEAPI_LINE} {INTEL_ONEMKL_APT} - "
+                "with the GPU's runtime: intel-opencl-icd, libze-intel-gpu1, libze1"))
+
+
+def intel_onemkl(env: dict) -> str | None:
+    """oneMKL's development files as the Intel build will find them (CMake: MKLROOT of oneAPI's environment, the
+    SYCL BLAS header and library): its folder, or None - the engine is then built for Maya's own kernels alone."""
+    root = next((v for k, v in env.items() if k.upper() == "MKLROOT"), "")
+    if not root:
+        return None
+    r = Path(root)
+    libs = ("mkl_sycl_blas_dll.lib", "mkl_sycl_blas.lib") if WIN else ("libmkl_sycl_blas.so",)
+    return str(r) if (r / "include" / "oneapi" / "mkl" / "blas.hpp").is_file() and \
+        any((r / "lib" / n).exists() for n in libs) else None
+
+
+def offer_intel_onemkl(pc: dict) -> bool:
+    """No oneMKL on this PC: say what that means and how to add it (Intel's own packages, the compiler's source).
+    Linux with apt and Intel's repository, asked and answered yes at the keyboard (never by --yes: the licence is
+    Intel's, the install is system-wide): installs it now.  True: installed.  Any failure: False - the build goes
+    on without it and the engine runs Maya's own kernels."""
+    warn("oneMKL is not installed: the engine will be built for Maya's own kernels - it works the same, long prompts "
+         "are read at about half the speed")
+    say(f"      to add it (optional; then run {ME} --setup again, the engine is compiled once more): {ONEMKL_HOW}")
+    try:
+        apt = None if WIN else shutil.which("apt-get")
+        if not apt or pc.get("yes") or not sys.stdin.isatty():
+            return False
+        if "Candidate: (none)" in S.out(["apt-cache", "policy", INTEL_ONEMKL_APT]) or \
+                INTEL_ONEMKL_APT not in S.out(["apt-cache", "policy", INTEL_ONEMKL_APT]):
+            return False                                # (Intel's repository does not offer it here)
+        if S.ask(f"  Install oneMKL now with apt ({INTEL_ONEMKL_APT}, Intel's licence, about 2 GB, asks for the sudo "
+                 "password)? (y/n)", ["y", "n"], "n", False) != "y":
+            return False
+        cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [apt, "install", "-y", "--no-install-recommends",
+                                                         INTEL_ONEMKL_APT]
+        if subprocess.run(cmd).returncode != 0:
+            warn("oneMKL's install did not finish - going on without it")
+            return False
+        return True
+    except Exception as e:                              # (nothing here may stop the setup)
+        warn(f"oneMKL's install was not tried ({e}) - going on without it")
+        return False
+
+
+def check_intel_pc(a) -> dict:
+    """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
+    words), one GPU, Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
+    experts outside the VRAM are kept in.  Nothing asks nvidia-smi."""
+    if not WIN and not sys.platform.startswith("linux"):
+        fail("Maya's Intel backend runs on Windows and Linux")
+    found = S.intel_gpus()
+    usable, why = S.intel_verdict(found)
+    for g in found:
+        say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else
+                                         "not supported (the processor's integrated GPU)" if not g["discrete"] else
+                                         "not supported (under %.0f GB)" % S.INTEL_MIN_VRAM_GB))
+    if not usable:
+        fail(why, "Maya's Intel engine needs a discrete Arc card (A-series or B-series) with "
+                  f"{S.INTEL_MIN_VRAM_GB:.0f} GB or more" +
+                  ("; under WSL2 the card is asked from Windows (powershell.exe must be reachable from WSL)"
+                   if S.is_wsl() and not found else ""))
+    if ik2_gpus_asked(a) > 1:
+        fail("Maya's Intel backend runs on one GPU for now: pick one (--gpu N)")
+    chosen = usable[0]
+    if a.gpu is not None:
+        chosen = next((g for g in usable if g["index"] == a.gpu), None)
+        if chosen is None:
+            fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
+                 "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
+    ok(f"using {gpu_label(chosen)}" + (f", driver {chosen['driver']}" if chosen.get("driver") else "") +
+       "; experimental Intel backend: text only, one conversation at a time")
+    vcvars = S.find_vcvars(cuda=False) if WIN else None
+    if WIN and vcvars is None:
+        fail("Visual Studio Build Tools (2022 or 2026) are needed: Intel's compiler uses their headers and linker",
+             "winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override \"--wait --passive --add "
+             "Microsoft.VisualStudio.Workload.VCTools --includeRecommended\" - or "
+             "https://visualstudio.microsoft.com/visual-cpp-build-tools/ with 'Desktop development with C++'")
+    one = S.find_oneapi()
+    if one is None:
+        fail("Intel's oneAPI DPC++ compiler was not found (" + ("icx, setvars.bat" if WIN else "icpx, setvars.sh") +
+             "; looked in ONEAPI_ROOT and the installer's default folder)", ONEAPI_HINT)
+    ok(f"oneAPI DPC++ compiler: {one['compiler']}")
+    total, avail = mem_gb()
+    if total < 23:
+        warn(f"{total:.0f} GB of RAM: the experts that do not fit on the card are kept in RAM (about 15 GB for "
+             f"{IK2_SHOWN}) - 32 GB or more is the comfortable size")
+    else:
+        ok(f"RAM: {total:.0f} GB ({avail:.0f} GB available now)")
+    select_build_backend("intel")
+    return {"backend": "intel", "gpus": [chosen], "archs": [], "oneapi": one, "intel_found": found,
+            "yes": bool(getattr(a, "yes", False) or getattr(a, "check", False))}
+
+
+def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: str = "maya-ik2") -> dict | None:
+    """The Intel build of `target` in build-sycl/: CMake + Ninja with oneAPI's DPC++ compiler (icx on Windows, inside
+    Visual Studio's environment; icpx on Linux), in the environment oneAPI's setvars gives.  The stamp keeps the
+    runtime's folders (lib_dirs: the engine starts without setvars).  soft: an update's rebuild (refresh_engine).
+
+    oneMKL (the engine's product path where its libraries are found): the engine looks first in a folder `mkl`
+    beside itself (build-sycl/mkl), then on PATH / MKLROOT (Linux: the library path, MKLROOT's lib), and runs its
+    own kernels when there is none.  Linux: the engine links no oneMKL; where the build found it, a small library
+    of ours, libmaya-onemkl.so, is built beside the engine and loaded with oneMKL's libraries.
+    oneMKL comes from Intel's own installer, like the compiler (ONEAPI_HINT: one install for both), never from
+    Maya: its calls are compiled here, on this PC, against the installed headers - no prebuilt piece of ours has to
+    match the PC's SYCL runtime.  Not installed (offer_intel_onemkl), or its part of the build fails: the engine is
+    built without it (MAYA_SYCL_ONEMKL=OFF) and runs Maya's own kernels - the setup never stops for oneMKL."""
+    cmake = pick_cmake()
+    if not cmake:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    if not ninja:
+        fail("Ninja is needed to compile the Intel engine", f"run {ME} --setup again (pip puts it into .venv)")
+    one = pc["oneapi"]
+    vcvars = S.find_vcvars(cuda=False) if WIN else None
+    env = S.oneapi_env(one, vcvars)
+    if not env:
+        fail(f"oneAPI's environment script gave nothing ({one['setvars']})", ONEAPI_HINT)
+    comp = Path(one["compiler"])
+    conf = [cmake, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}",
+            f"-DCMAKE_C_COMPILER={(comp.parent / ('icx.exe' if WIN else 'icx')).as_posix()}",
+            f"-DCMAKE_CXX_COMPILER={comp.as_posix()}", "-S", str(ROOT), "-B", str(BUILD),
+            "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_SYCL=ON", "-DMAYA_BUILD_TESTS=OFF",
+            f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+    mkl = intel_onemkl(env)
+    if not mkl and not soft and offer_intel_onemkl(pc):
+        env = S.oneapi_env(one, vcvars) or env
+        mkl = intel_onemkl(env)
+    if mkl:
+        ok(f"oneMKL: {mkl} (prompts are read through it)")
+    jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
+    say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
+        "the kernels happens once more at the first start, about a minute)")
+    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
+    #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
+    conf += ["-UMAYA_MKL_*"]
+    bad = cmake_steps(conf + [f"-DMAYA_SYCL_ONEMKL={'ON' if mkl else 'OFF'}"], build, env, "build-maya-intel.bat",
+                      vcvars=vcvars)
+    if bad and mkl:
+        # (oneMKL's part may be what failed - another release of it than the compiler's: once more without it)
+        warn("the build with oneMKL failed - compiling once more without it (Maya's own kernels; the compiler's "
+             "reason is above)")
+        mkl = None
+        bad = cmake_steps(conf + ["-DMAYA_SYCL_ONEMKL=OFF"], build, env, "build-maya-intel.bat", vcvars=vcvars)
+    if bad:
+        if soft:
+            fail("Maya's Intel engine changed with this update, and compiling it failed: the engine from before does "
+                 "not match this version, so it is not started",
+                 "the compiler's reason is above - fix it, then start Maya again (it compiles again)")
+        fail("the Intel engine build failed", "see the compiler output above")
+    # (the runtime the engine starts with: oneAPI's own folders of the build's library path, in its order)
+    key = "PATH" if WIN else "LD_LIBRARY_PATH"
+    base = str(Path(one["root"]).resolve()).lower()
+    libs = []
+    for d in next((v for k, v in env.items() if k.upper() == key), "").split(os.pathsep):
+        d = str(Path(d).resolve()) if d else ""
+        if d and d not in libs and d.lower().startswith(base) and Path(d).is_dir() and \
+                not any(part in ("debugger", "dev-utilities") for part in Path(d).parts):
+            libs.append(d)
+    meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
+            "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
+            "date": time.strftime("%Y-%m-%d %H:%M"), "targets": [target], "onemkl": bool(mkl)}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(f"engine compiled: {exe_for_target(target)}" + (" (with oneMKL)" if mkl else " (Maya's own kernels, no oneMKL)"))
+    return meta
 
 
 def check_metal_pc(a) -> dict:
@@ -1817,6 +2006,10 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         warn(f"{HY4} on an AMD GPU under Windows is experimental: Maya's team has not tested it there (it runs on "
              "Linux) - if it does not start or its answers look wrong, docs/AMD_MAYA.md says how to report it and "
              "what to use instead")
+    if a.backend == "intel":
+        if not ik2 or ik2_small(a):
+            fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
+        return check_intel_pc(a)
     if a.backend == "hip":
         # (Inkling 2, Ling: pictures on AMD too)
         return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2 or family == "ling"))
@@ -3431,6 +3624,16 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     every = engines_in_use(target) if a.rebuild else [target]
     if len(every) > 1:
         say("  --rebuild: compiling every engine this PC uses (" + ", ".join(every) + "), not only this model's")
+    if pc.get("backend") == "intel":
+        if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
+                and target in (meta.get("targets") or [])):
+            # (built without oneMKL and it is installed now: once more, to use it)
+            if meta.get("onemkl") is not False or not intel_onemkl(
+                    S.oneapi_env(pc["oneapi"], S.find_vcvars(cuda=False) if WIN else None)):
+                ok(f"Intel engine already compiled: {exe}")
+                return meta
+            say("  oneMKL is installed now: the engine is compiled once more to use it")
+        return compile_engine_intel(pc, llama, src, target=target)
     if pc.get("backend") == "hip":
         # (compiled for this model's GPUs and the other installed models' already: nothing to do - hip_archs_in_use)
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
@@ -3567,6 +3770,16 @@ def refresh_engine(cfg: dict) -> None:
         if WIN and meta.get("lib_dirs"):
             pc["rocm_bin"] = meta["lib_dirs"][0]
         compile_engine_hip(pc, llama, src, soft=True, target=target)
+        return
+    if cfg.get("backend") == "intel":
+        one = S.find_oneapi()
+        llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+        if one is None or not (llama / "ggml/CMakeLists.txt").exists():
+            fail("Maya's Intel engine changed with this update, but oneAPI's compiler or llama.cpp's source "
+                 f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
+                 "is not started", f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+        compile_engine_intel({"oneapi": one, "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}, llama, src,
+                             soft=True, target=target)
         return
     if cfg.get("backend") == "metal":
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
@@ -6960,7 +7173,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     env = dict(os.environ, MAYA_RESTART_ON_UPDATE="1")  # (the dashboard may update Maya)
     if S.UI is not None:                               # (the setup's screen shows the same in its card, and reads
         env["PYTHONUNBUFFERED"] = "1"                  # the server's output from a pipe)
-        found = S.amd_gpus() if cfg.get("backend") == "hip" else metal_gpus() if metal else S.gpus()
+        found = S.amd_gpus() if cfg.get("backend") == "hip" else metal_gpus() if metal else \
+            S.intel_gpus() if cfg.get("backend") == "intel" else S.gpus()
         info["vram"] = {g["index"]: g["vram_gb"] for g in found}   # (its load: a GPU not started yet, by its VRAM)
         return cmd, env, info
     say()
@@ -6983,7 +7197,11 @@ def server_command(cfg_path: Path, a) -> tuple:
         for line in hy4_first_start_said(cfg):
             say("  " + line)
     elif config_family(cfg) == "ik2":
-        if Q.is_ik2_mini(cfg):
+        if Q.is_ik2_mini(cfg) and cfg.get("backend") == "intel":
+            say(f"  {IK2_SHOWN} on Intel Arc: loading takes about half a minute (the experts that fit go to VRAM, the")
+            say("  others stay in RAM); the first answer after a new build waits for the GPU's own compile of the")
+            say("  kernels (about a minute, once); one answer at a time, text only.")
+        elif Q.is_ik2_mini(cfg):
             say(f"  {IK2_SHOWN}: loading takes a few seconds to a minute (every expert is")
             say("  copied into VRAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
                                                               if cfg.get("vision") else ", text only."))
@@ -7267,6 +7485,10 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
         add("ROCm", rocm_report(rocm))
     elif backend == "metal":
         add("GPUs", S.out(["system_profiler", "SPDisplaysDataType"]) or "system_profiler did not answer")
+    elif backend == "intel":
+        add("GPUs", "\n".join(f"{g['index']}: {g['name']}, {g['vram_gb']:.0f} GB, device {g['device']:04x}, driver "
+                              f"{g.get('driver') or '?'}, {'discrete' if g['discrete'] else 'integrated'}"
+                              for g in S.intel_gpus()) or "no Intel GPU found")
     else:
         add("GPUs", S.out(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version,"
                                          "pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,power.limit,"
@@ -7284,7 +7506,7 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     else:
         disks = S.out(["lsblk", "-d", "-o", "NAME,MODEL,ROTA,TRAN,SIZE"])
     add("Disks", disks)
-    keys = ("backend", "archs", "rocm", "date") if backend == "hip" else ("backend", "version", "date") if backend == "metal" else ("archs", "nvcc", "host_compiler", "date")
+    keys = ("backend", "archs", "rocm", "date") if backend == "hip" else ("backend", "version", "date") if backend == "metal" else ("backend", "oneapi", "compiler", "date") if backend == "intel" else ("archs", "nvcc", "host_compiler", "date")
     add("Engine build", json.dumps({k: stamp.get(k) for k in keys})
         if stamp else "not compiled yet")
     if not have:
@@ -7499,10 +7721,12 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
-        found = S.amd_gpus() if backend == "hip" else S.gpus()
+        found = S.amd_gpus() if backend == "hip" else S.intel_gpus() if backend == "intel" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
+        if backend == "intel":                   # (the card the engine runs on: a discrete Arc, never the processor's own)
+            found = [g for g in found if g.get("discrete")][:1] or S.intel_verdict(S.intel_gpus())[0][:1]
         gpu_text, driver = MB.gpu_summary(backend, found)
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
@@ -7808,7 +8032,12 @@ def _set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the tuning: the config written, or None when the model was not downloaded.  `prev`: the
     config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
     Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
+    intel = getattr(a, "backend", None) == "intel"
+    if intel and not a.model and not (a.model_dir or a.gguf_dir or a.draft):
+        a.model = IK2                                  # (the Intel backend's one model for now: no question)
     family = choose_family(a, prev)
+    if intel and (family != "ik2" or ik2_small(a)):
+        fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     S.model_named(FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
     check_parallel(a, family)
     if config_family(prev) != family:
@@ -12155,7 +12384,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok),
            "model_name": IK2_SMALL_MODEL_NAME if small else IK2_MODEL_NAME,
-           **({"backend": "hip"} if pc.get("backend") == "hip" else {}),
+           **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
            "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
@@ -12173,7 +12402,12 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
     #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
     apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
-    if not apu_small and IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and \
+    intel = pc.get("backend") == "intel"
+    if intel:   # (the Arc card through Level Zero, the kernels the driver compiled kept between starts, its memory read)
+        for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
+                     ("ZES_ENABLE_SYSMAN", "1")):
+            env.setdefault(k, v)
+    if not apu_small and (intel or IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident") and \
             profile.is_file():
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
@@ -12240,6 +12474,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     pc = check_pc(a, "ik2")                            # 1
     vram = float(pc["gpus"][0].get("vram_gb") or 0)
     amd = pc.get("backend") == "hip"
+    intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     apu = False
     if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, the offload path under 24; an APU's memory is the RAM)
         g = dict(pc["gpus"][0])
@@ -12259,7 +12494,10 @@ def set_up_ik2(a, prev: dict) -> Path | None:
             vram = pc["gpus"][0]["ik2_vram_gb"] = round(room, 2)
     step(2, "your choices")                            # 2
     small, size = ik2_small(a), ik2_size(a)            # (Inkling-2-Small: the same steps, its own files and figures)
-    if small:
+    if intel:
+        warn(f"{IK2_SHOWN} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet on other Arc "
+             "cards: experimental, text only - tell us how it goes in an issue")
+    elif small:
         warn(f"{IK2_SMALL_SHOWN} is run by Maya's team on V100s (Linux, one to three with the other experts in RAM) "
              "and a Radeon 8065S (Gorgon Halo, 192 GB, Linux), not yet on every card - tell us how it goes in an issue")
     else:
@@ -12343,6 +12581,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     if not IK2_EXE.exists():
         fail(f"the engine was not built ({IK2_EXE})", "the reason is in the build's messages above (maya-ik2 needs "
              + ("an RDNA 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
+                "oneAPI's DPC++ compiler and a discrete Arc card)" if intel else
                 "a V100 / RTX 20 or newer card in the build's GPU list)"))
     gguf = ik2_model_step(a, d, models)               # 5
     if gguf is None:
@@ -12350,16 +12589,24 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     off = IK2F.drafting_off_reason(None if amd else pc["gpus"][0].get("arch"), vram, ctx, kv, amd, apu,
                                    bool(vram1) and IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 2,
                                    size)
-    if off:                                            # (a streamed cache, no room: no drafter, drafting off)
+    if intel:   # (maya-ik2's --drafting auto keeps plain decoding on Intel: no drafter downloaded)
+        ok("drafting: off on Intel GPUs for now (a verify window costs more there than the tokens it saves)")
+        drafter = None
+    elif off:                                          # (a streamed cache, no room: no drafter, drafting off)
         ok(off)
         a.drafting = "off"
         drafter = None
     else:
         drafter = ik2_drafter_step(a, d, vram, ctx, kv, amd)   # (5: its drafter)
     tok = ik2_tokenizer_step(a, d, gguf)              # 6
-    vision = ik2_vision_step(a, pc, meta, llama, d)   # 7
+    if intel:
+        step(7, "pictures")
+        ok("pictures: not on Intel GPUs yet (text only)")
+        vision = None
+    else:
+        vision = ik2_vision_step(a, pc, meta, llama, d)   # 7
     cfg_path = write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, vision, drafter)   # 8
-    if not small:                                      # (Inkling-2-Small: no direction file of its own yet)
+    if not small and not intel:                        # (Inkling-2-Small: no direction file of its own yet;
         ablate_step(cfg_path, "ik2", models, a)        # (its refusal direction, loaded and off by default, when the repo has one)
     return cfg_path
 
@@ -12858,9 +13105,10 @@ def main() -> int:
     N.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["cuda", "hip", "metal"],
+    ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
                     help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: experimental, "
-                         "Apple Silicon Macs, text only; the default on a Mac)")
+                         "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
+                         "card, Inkling-2-Mini only)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--ablation", choices=["on", "off"],
                     help="GLM, DeepSeek, MiniMax and Inkling-2-Mini: the model's refusal direction loaded (on - each request still "
@@ -13083,7 +13331,7 @@ def main() -> int:
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
     elif have:
-        a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal") else "cuda"
+        a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
     else:
         # nothing set up yet (START-MAYA.bat / ./maya.sh without --backend): Metal on a Mac with Apple Silicon, HIP on
         # a PC with a supported AMD GPU and no NVIDIA one (e.g. Strix Halo)
@@ -13169,7 +13417,8 @@ def main() -> int:
     prev = read_json(have[0]) if have else {}
     if a.check:
         hy4 = a.model == HY4 or bool(getattr(a, "hy4_quant", None))
-        ik2 = a.model == IK2                           # (Inkling-2-Mini's preview: its refusals, or this PC's card)
+        ik2 = a.model == IK2 or (a.backend == "intel" and not a.model)   # (Inkling-2-Mini's preview: its refusals, or
+                                                       #  this PC's card; the Intel backend's one model)
         ds4 = not hy4 and not ik2 and (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
         quant = choose_ds4_quant(a, prev) if ds4 else None
         pc = check_pc(a, "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
@@ -13181,6 +13430,9 @@ def main() -> int:
         say()
         if a.backend == "metal":
             say(f"This Mac can run Maya on Metal (experimental). Run {ME} without --check to set it up.")
+        elif a.backend == "intel":
+            say(f"This PC can run {IK2_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
+                f"--model {IK2_MODEL_NAME} to set it up.")
         elif a.backend == "hip":
             pick = (f"--gpus {','.join(str(g['index']) for g in pc['gpus'])}" if len(pc["gpus"]) > 1
                     else f"--gpu {pc['gpus'][0]['index']}")

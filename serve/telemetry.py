@@ -1011,6 +1011,77 @@ class _WinGpu:
 WINDOWS = os.name == "nt"
 
 
+class _WinIntelGpu(_WinGpu):
+    """A discrete Intel Arc card on Windows (the Intel backend), with _Amd's interface: the name and total memory
+    from DXGI, the load and memory used from Windows' GPU performance counters.  `index` is the setup's number among
+    Windows' Intel adapters; the card is the Intel adapter with the most dedicated memory at or after it in DXGI's
+    list of discrete ones (a processor's own Intel GPU has next to no dedicated memory).  No temperature or power."""
+    VENDOR_INTEL = 0x8086
+    DISCRETE_BYTES = 3 << 30
+
+    def __init__(self, index=0, adapters=None, pdh=None):
+        seen, cards = set(), []
+        for a in (_dxgi_adapters() if adapters is None else adapters):
+            if a[1] == self.VENDOR_INTEL and a[2] >= self.DISCRETE_BYTES and (a[3], a[4]) not in seen:
+                seen.add((a[3], a[4]))
+                cards.append(a)
+        self.card = (cards[index] if 0 <= index < len(cards) else cards[0]) if cards else None
+        self.pdh = pdh if pdh is not None or self.card is None else _Pdh()
+        self.luid = "luid_0x%08x_0x%08x" % (self.card[3], self.card[4]) if self.card else None
+
+    def name(self):
+        return (self.card[0] if self.card else "") or "Intel Arc"
+
+
+class _IntelDrm:
+    """A discrete Intel Arc card on Linux (the kernel's DRM card, xe / i915): its name and memory size only - the
+    kernel gives no plain file for the memory in use or the load.  Under WSL2 there is no card: ok() False."""
+    FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))
+
+    def __init__(self, index=0, drm="/sys/class/drm"):
+        self.card = None
+        found = []
+        try:
+            names = sorted(n for n in os.listdir(drm) if n.startswith("card") and n[4:].isdigit())
+        except OSError:
+            names = []
+        for n in names:
+            dev = os.path.join(drm, n, "device")
+            try:
+                with open(os.path.join(dev, "vendor")) as f:
+                    if int(f.read().strip(), 16) != 0x8086:
+                        continue
+                with open(os.path.join(dev, "device")) as f:
+                    did = int(f.read().strip(), 16)
+                fam = next((name for (lo, hi), name in self.FAMILIES if lo <= did <= hi), None)
+                if fam is None:
+                    continue
+                with open(os.path.join(dev, "resource")) as f:
+                    lo, hi, _ = (int(x, 16) for x in f.read().splitlines()[2].split())
+                found.append(("Intel Arc (%s, %04x)" % (fam, did), hi - lo + 1 if hi > lo else 0))
+            except (OSError, ValueError, IndexError):
+                continue
+        if found:
+            self.card = found[index] if 0 <= index < len(found) else found[0]
+
+    def ok(self):
+        return self.card is not None
+
+    def name(self):
+        return self.card[0] if self.card else "Intel Arc"
+
+    def pci(self):
+        return None
+
+    def read(self):
+        return {"mem_total": self.card[1] or None} if self.card else {}
+
+
+def intel_card(index=0):
+    """A discrete Intel Arc card's reader for the Intel backend: Windows' counters, on Linux the DRM card."""
+    return _WinIntelGpu(index) if WINDOWS else _IntelDrm(index)
+
+
 def amd_card(index=0):
     """An AMD card's reader for the HIP backend: the amdgpu sysfs files (Linux), else Windows' counters (_WinGpu)."""
     g = _Amd(index)
@@ -1304,7 +1375,7 @@ class _CpuRamFallback:
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None):
+                 start=True, busy=None, intel=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1329,7 +1400,9 @@ class Telemetry:
         self.nv = None
         self.amd = None                              # [(index, _Amd / _WinGpu)]: AMD cards (sysfs / Windows counters)
         cards = []
-        if amd:
+        if intel:   # (the Intel backend: an Arc card, read as an AMD one is - no NVML asked)
+            self.amd = [(i, intel_card(i)) for i in idx]
+        elif amd:
             self.amd = [(i, amd_card(i)) for i in idx]
         else:
             self.nv = reader or _reader()

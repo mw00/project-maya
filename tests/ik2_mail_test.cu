@@ -125,7 +125,7 @@ int main() {
             CK0(cudaSetDevice(1));
             CK0(cudaStreamWaitEvent(s1, ev, 0));
             k::mail_recv((const float*) (d1 + ml.x), C, E, xq, rq, (unsigned*) (d1 + ml.freed), n, s1);
-            rows_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, 0, s1>>>(db1 + i * K, xq, rq, E, (int) (i + 1), C,
+            MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, s1, rows_kernel)(db1 + i * K, xq, rq, E, (int) (i + 1), C,
                                                                                           y1);
             k::mail_publish(db1 + i * K, y1, K, C, (float*) (d1 + ml.rows), (unsigned*) (d1 + ml.rows_word), n, s1);
             CK0(cudaSetDevice(0));

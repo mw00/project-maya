@@ -5,13 +5,16 @@
 // this before any other ggml-common.h.
 #pragma once
 #include <cstdint>
+#if defined(MAYA_USE_SYCL)
+#include <cuda_runtime.h>   // (Intel: the device tables' __device__)
+#endif
 
 #if defined(GGML_COMMON_IMPL) || defined(GGML_TABLE_BEGIN)
 #error "ik2_iq_tables.h reads ggml-common.h's tables itself: include it before another ggml-common.h"
 #endif
 
 namespace ik2_iq {
-#if defined(__CUDACC__) || defined(__HIPCC__)   // (a plain C++ file - the CPU lane's - has the host's tables only)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(MAYA_USE_SYCL)   // (a plain C++ file - the CPU lane's - has the host's tables only)
 namespace dev {
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"

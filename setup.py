@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -1074,3 +1075,144 @@ def calibrate_config(cfg_path: Path) -> bool:
 def saved_calibration(cfg: dict) -> dict | None:
     """The settings an earlier calibration found for this PC and model, if any."""
     return (load_settings().get("calibration") or {}).get(hardware_key(cfg))
+
+
+# ---- Intel GPUs (the SYCL engine, maya.py's --backend intel): which cards a PC has, and whether one can run it.
+# Discrete Arc cards only: Alchemist (A-series, PCI device 56xx) and Battlemage (B-series, e20x .. e22x).  A PC whose
+# only Intel GPU is the processor's own (UHD, Iris Xe, Arc Graphics of a Core Ultra) is told so in words.
+INTEL_ARC_FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))
+INTEL_MIN_VRAM_GB = 8.0   # (below it the dense weights and a useful share of the experts do not fit)
+
+
+def intel_family(device_id: int):
+    """The discrete Arc family of a PCI device id (vendor 8086), None for an integrated GPU or an unknown one."""
+    for (lo, hi), name in INTEL_ARC_FAMILIES:
+        if lo <= device_id <= hi:
+            return name
+    return None
+
+
+def parse_intel_adapters(txt: str) -> list:
+    """Windows' display class entries (windows_intel_adapters' JSON) as GPUs: name, device id, family, memory."""
+    try:
+        rows = json.loads(txt) if txt and txt.strip() else []
+    except ValueError:
+        return []
+    found = []
+    for r in rows if isinstance(rows, list) else [rows]:
+        m = re.search(r"ven_8086&dev_([0-9a-f]{4})", str(r.get("MatchingDeviceId") or ""), re.I)
+        if not m:
+            continue
+        dev = int(m.group(1), 16)
+        try:
+            vram = int(r.get("HardwareInformation.qwMemorySize") or 0) / 2 ** 30
+        except (TypeError, ValueError):
+            vram = 0.0
+        fam = intel_family(dev)
+        found.append({"index": len(found), "name": str(r.get("DriverDesc") or f"Intel GPU ({dev:04x})"),
+                      "vram_gb": vram, "device": dev, "family": fam, "discrete": fam is not None,
+                      "driver": str(r.get("DriverVersion") or ""), "vendor": "intel"})
+    return found
+
+
+def windows_intel_adapters(exe: str = "powershell") -> list:
+    """Windows' display adapters of vendor 8086 (the registry's display class).  exe: WSL2 asks the Windows side's
+    powershell.exe."""
+    ps = ("Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}"
+          "\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.MatchingDeviceId -match 'ven_8086' } | "
+          "Select-Object DriverDesc, MatchingDeviceId, DriverVersion, 'HardwareInformation.qwMemorySize' | "
+          "ConvertTo-Json -Compress")
+    return parse_intel_adapters(out([exe, "-NoProfile", "-Command", ps]))
+
+
+def intel_gpus(drm=None) -> list:
+    """Intel GPUs: Windows' display adapters, on Linux the kernel's DRM cards (i915 / xe; no oneAPI needed).  A
+    card's memory on Linux is the size of its memory window (PCI resource 2), which a discrete Arc card with
+    Resizable BAR on shows whole.  Under WSL2 the kernel shows no card: Windows' own list is asked there (its
+    powershell.exe, where WSL runs Windows programs), else [] - the engine still finds the card."""
+    if WIN and drm is None:
+        return windows_intel_adapters()
+    base = Path(drm or "/sys/class/drm")
+    found = []
+    if drm is None and is_wsl() and shutil.which("powershell.exe"):
+        found = windows_intel_adapters("powershell.exe")
+        if found:
+            return found
+    if not base.is_dir():
+        return found
+    for card in sorted(p for p in base.iterdir() if re.fullmatch(r"card\d+", p.name)):
+        dev = card / "device"
+        try:
+            if int((dev / "vendor").read_text().strip(), 16) != 0x8086:
+                continue
+            did = int((dev / "device").read_text().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        vram = 0.0
+        try:
+            lo, hi, _ = (int(x, 16) for x in (dev / "resource").read_text().splitlines()[2].split())
+            vram = (hi - lo + 1) / 2 ** 30 if hi > lo else 0.0
+        except (OSError, ValueError, IndexError):
+            pass
+        fam = intel_family(did)
+        found.append({"index": len(found), "name": f"Intel Arc ({fam}, {did:04x})" if fam else f"Intel GPU ({did:04x})",
+                      "vram_gb": vram if fam else 0.0, "device": did, "family": fam, "discrete": fam is not None,
+                      "driver": "", "vendor": "intel"})
+    return found
+
+
+def intel_verdict(gpus) -> tuple:
+    """(usable cards, the message for a PC without one - None when a card is there)."""
+    arc = [g for g in gpus if g["discrete"]]
+    ok = [g for g in arc if not g["vram_gb"] or g["vram_gb"] >= INTEL_MIN_VRAM_GB]
+    if ok:
+        return ok, None
+    if arc:
+        return [], (f"{arc[0]['name']} has {arc[0]['vram_gb']:.0f} GB of memory: Maya's Intel engine needs a discrete "
+                    f"Arc card with {INTEL_MIN_VRAM_GB:.0f} GB or more")
+    if gpus:
+        return [], (f"{gpus[0]['name']} is the processor's integrated GPU: not supported. Maya's Intel engine runs on "
+                    "discrete Arc cards (A-series and B-series); an NVIDIA or AMD GPU works too "
+                    "(--backend cuda / --backend hip)")
+    return [], "no Intel GPU found"
+
+
+def find_oneapi(roots=None):
+    """Intel's oneAPI DPC++ compiler for the Intel engine's build: {"root", "setvars", "compiler" (icx on Windows,
+    icpx on Linux), "lib_dirs" (the SYCL runtime the engine starts with)}, or None.  Looked for in ONEAPI_ROOT, then
+    the installer's own folders."""
+    if roots is None:
+        roots = [os.environ.get("ONEAPI_ROOT")]
+        if WIN:
+            roots += [os.path.join(os.environ.get(k) or d, "Intel", "oneAPI")
+                      for k, d in (("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("ProgramFiles", r"C:\Program Files"))]
+        else:
+            roots += ["/opt/intel/oneapi", str(Path.home() / "intel" / "oneapi")]
+    for r in [Path(x) for x in roots if x]:
+        setvars = r / ("setvars.bat" if WIN else "setvars.sh")
+        latest = r / "compiler" / "latest"
+        comp = latest / "bin" / ("icx.exe" if WIN else "icpx")
+        if setvars.is_file() and comp.is_file():
+            libs = [latest / "bin"] if WIN else [latest / "lib"]
+            return {"root": str(r), "setvars": str(setvars), "compiler": str(comp),
+                    "lib_dirs": [str(d) for d in libs if d.is_dir()]}
+    return None
+
+
+def oneapi_env(one: dict, vcvars=None) -> dict:
+    """The environment after oneAPI's setvars (on Windows after Visual Studio's vcvars64.bat first, whose linker and
+    headers icx uses): the build's.  {} when the script gave nothing."""
+    if WIN:
+        with tempfile.TemporaryDirectory() as t:
+            bat = Path(t) / "env.bat"
+            bat.write_text("@echo off\r\n" + (f'call "{vcvars}" >nul 2>&1\r\n' if vcvars else "") +
+                           f'call "{one["setvars"]}" >nul 2>&1\r\necho ==MAYA-ENV==\r\nset\r\n', encoding="utf-8")
+            txt = out(["cmd", "/c", str(bat)])
+    else:
+        txt = out(["bash", "-c", f'. "{one["setvars"]}" >/dev/null 2>&1; echo ==MAYA-ENV==; env'])
+    env = {}
+    for line in txt.split("==MAYA-ENV==", 1)[-1].splitlines() if "==MAYA-ENV==" in txt else []:
+        k, sep, v = line.partition("=")
+        if sep and k and not k.startswith("=") and re.fullmatch(r"[A-Za-z_()][A-Za-z0-9_()]*", k):
+            env[k] = v
+    return env
