@@ -1475,6 +1475,7 @@ compares every byte - a difference fails the start, so the answers are the same.
 | --- | --- | --- |
 | `MAYA_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there (a GGUF; an EXL3 pack's input stays F32); `2`: a verify window's rows too, and on a GGUF the FFN input rounded for the shared expert (the same bits, checked at load) |
 | `MAYA_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
+| `MAYA_DS4_HC_MSN` | off (0) | `1` (with `MAYA_DS4_HC_FUSE=2`): a decode window's HC mix and its HC split and pre-norm - the attention's and the FFN's, after their `hc_post` - in one launch each instead of two (1024-thread blocks: the norm block runs the split's own code, each other block four mix blocks side by side). The same bits; compared at load (1, 3 and 16 rows) against the separate launches, a difference fails the start |
 
 ## DeepSeek: the router's weights in BF16
 
