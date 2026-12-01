@@ -5469,7 +5469,7 @@ void wl_init(Model& M) {
     if (we && *we && !std::atoi(we) && !hr) return;
     if (!g_off || g_two.want || dual() || g_kv_streaming || g_par > 1 || g_off_draft || g_off_measure) return;
     bool lend = we && std::atoi(we) > 0;
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL) && !defined(_WIN32)
+#if !defined(MAYA_USE_HIP) && !defined(_WIN32)
     // (Linux + NVIDIA, the bus-fetch decode mode: on by itself - measured +8 to +10% decode there, the prompts as
     //  they were; lane parity measured within its noise, so there and elsewhere by IK2_WLEND=1)
     if (!(we && *we) && !g_lane) lend = true;
