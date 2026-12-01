@@ -15,7 +15,7 @@ A config's settings, as the page shows them (None: the engine's own default, or 
              prefill_chunk, cpu_threads, kv ("auto" | "q8": the latent cache's rows, --kv - 8-bit rows are the setup's
              opt-in faster drafting on a small card, "f16" kept where a config has it); images (the pack's mmproj
              file: --vision off when off); one answer at a time
-  Ling-3.2-air (maya-ling): kv ("f16" | "q8"), draft ("on" | "none"), parallel (MAYA_LING_SEQS), prefill_chunk,
+  Ling-3.2-air (maya-ling): kv ("f16" | "q8" | "nvfp4" | "rk4v4"), draft ("on" | "none"), parallel (MAYA_LING_SEQS), prefill_chunk,
               cpu_threads, kv_host_gib (MAYA_LING_KV_HOST_GIB), expert_vram_gib (--expert-vram-gib), paging
               ("off" | "on" -> MAYA_LING_PAGING), paging_seg/paging_dir/paging_segs (-> MAYA_LING_PAGING_SEG / _DIR /
               _SEGS); paging is opt-in and off by default
@@ -416,8 +416,8 @@ def ling_draft_of(args: list) -> str:
 
 
 def ling_paging_of(value) -> str:
-    """KV segment paging as the page shows it: on only when MAYA_LING_PAGING says 1/on (the engine reads 0 as off)."""
-    return "on" if str(value if value is not None else "").strip().lower() in ("1", "on", "true", "yes") else "off"
+    """KV segment paging as the page shows it: the engine reads it with atoi(...) == 1."""
+    return "on" if str(value if value is not None else "").strip() == "1" else "off"
 
 
 def hy4_has_vision(cfg: dict) -> bool:
@@ -517,7 +517,8 @@ def _choices(cfg: dict) -> dict:
         return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
-        return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
+        return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")),
+                "kv": ["f16", "q8", "nvfp4", "rk4v4"]}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
         # (drafting: auto - measured once on this PC; the drafter by hand where the setup downloaded it; none)
         ctx = int(flag(cfg.get("args") or [], "--max-context") or 0)
@@ -862,9 +863,9 @@ def apply(cfg: dict, settings: dict) -> dict:
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
         kv = str(s.get("kv") or LINGF.DEFAULT_KV).lower()
-        if kv not in ("q8", "fp16", "f16", "int8"):
-            raise ValueError("KV cache: f16 or q8")
-        args = set_flag(args, "--kv", "fp16" if kv in ("fp16", "f16") else "q8")
+        if kv not in ("q8", "fp16", "f16", "int8", "nvfp4", "rk4v4"):
+            raise ValueError("KV cache: f16, q8, nvfp4 or rk4v4")
+        args = set_flag(args, "--kv", {"fp16": "f16", "f16": "f16", "int8": "q8", "q8": "q8"}.get(kv, kv))
         # (drafting On or Off, written only where it changes: a setup's --drafting auto - measured once on this PC, the
         #  faster kept - shows as On and stays auto until Off or On is picked)
         if "draft" in settings and settings["draft"] != ling_draft_of(args):
@@ -919,7 +920,10 @@ def apply(cfg: dict, settings: dict) -> dict:
             if p_dir:
                 env2["MAYA_LING_PAGING_DIR"] = p_dir
         if par > 1:
-            per = max(4096, (int(ctx_n) + par - 1) // par)
+            # --max-context is the PER-conversation limit (engine: max_ctx == --max-context,
+            # seq_ctx == min(max_ctx, MAYA_LING_SEQ_CTX)), so SEQ_CTX must equal it -- not ctx/par,
+            # which silently shrank a saved 4x1M config to 4x256K.
+            per = max(4096, int(ctx_n))
             env2["MAYA_LING_SEQS"] = str(par)
             env2["MAYA_LING_SEQ_CTX"] = str(per)
             out["env"] = env2
@@ -933,7 +937,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         # Several conversations keep their own state, so by default the drafter/vision/restore-point state
         # of one conversation cannot serve another: run the plain path there.  opt-in MAYA_LING_MULTI_MTP=1
         # keeps --drafting on; the engine's multi loop then swaps the per-conversation MTP state on seq_bind.
-        multi_mtp = str(env2.get("MAYA_LING_MULTI_MTP", "0")).strip() in ("1", "true", "on")
+        multi_mtp = str(env2.get("MAYA_LING_MULTI_MTP", "0")).strip() == "1"
         if par > 1 and s.get("draft") not in (None, "none") and not multi_mtp:
             args = set_flag(args, "--drafting", "off")
     elif fam == "ik2":

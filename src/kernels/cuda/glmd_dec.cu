@@ -8,6 +8,10 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(MAYA_USE_HIP)
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -66,10 +70,93 @@ __device__ __forceinline__ void dec4(uint32_t w, __half2 sc2, uint32_t& lo, uint
     hi = *(const uint32_t*) &h1;
 }
 
+// ---- 4-bit rotated latent KV decode (NVFP4 / rk4v4, scheme A), CUDA-only --------------------
+// Mirrors src/ling/ling_kernels.cu's k4_* helpers (commit 5e12810). Scheme A: the writer applies an
+// H256 rotation to each 256-dim half; decode applies the SAME rotation (H is self-inverse) so Q,
+// output, weights and attention stay untouched.  KEPT IN SYNC with the ling copy on any codec change.
+// The 4-bit path is selected by mla_dec's kv_fmt arg; kv_fmt=0 keeps the legacy fp16/q8 path byte-for-byte.
+#if !defined(MAYA_USE_HIP)
+__device__ __forceinline__ float k4_decode_scale(std::uint8_t s) {
+    __nv_fp8_e4m3 e; e.__x = s;
+    return static_cast<float>(e);
+}
+__device__ __forceinline__ float2 k4_decode_e2m1x2(std::uint8_t b) {
+    __nv_fp4x2_e2m1 e; e.__x = b;
+    return static_cast<float2>(e);
+}
+__device__ __forceinline__ void k4_dequant16(const std::uint8_t* code8, std::uint8_t scale, float* out) {
+    const float rs = k4_decode_scale(scale);
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 v = k4_decode_e2m1x2(code8[p]);
+        out[2*p] = v.x * rs; out[2*p+1] = v.y * rs;
+    }
+}
+__device__ __forceinline__ int k4_lloyd4_code(int index) {
+    constexpr int codes[8] = {6, 18, 31, 44, 58, 75, 96, 127};
+    return (index & 8) != 0 ? -codes[index & 7] : codes[index & 7];
+}
+// 32 lanes dequantize one coded row into sbuf (natural order) — one group per lane for nvfp4,
+// 4 lanes per group for rk4v4.  No un-rotation here: the H256 shuffle below applies it.
+__device__ __forceinline__ void k4_dequant_row_warp(const std::uint8_t* coded, float* sbuf, int lane, int fmt) {
+    if (fmt == 1) {  // nvfp4: 2 halves x 16 groups x 16 values
+        const int half = lane >> 4, gin = lane & 15;
+        const std::uint8_t* codes = coded + half * 144 + gin * 8;
+        const std::uint8_t scale = coded[half * 144 + 128 + gin];
+        float tmp[16]; k4_dequant16(codes, scale, tmp);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sbuf[half * 256 + gin * 16 + j] = tmp[j];
+    } else {         // rk4v4: 2 halves x 4 groups x 64 values, 4 lanes/group
+        const int g = lane >> 2, sub = lane & 3, half = g >> 2, gin = g & 3;
+        const std::uint8_t* codes = coded + half * 136 + gin * 32 + sub * 8;
+        const float s = __half2float(*(const __half*)(coded + half * 136 + 128 + gin * 2));
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const std::uint8_t b = codes[p];
+            sbuf[half * 256 + gin * 64 + sub * 16 + 2*p]     = (float) k4_lloyd4_code(b & 0x0f) * s;
+            sbuf[half * 256 + gin * 64 + sub * 16 + 2*p + 1] = (float) k4_lloyd4_code((b >> 4) & 0x0f) * s;
+        }
+    }
+}
+// Load one 512-value 4-bit row, undo H256 via warp shuffle, write 512 halves to dst (= sL row).
+__device__ __forceinline__ void k4_load_row_warp(const std::uint8_t* rec, int fmt, float* sbuf, __half* dst, int lane) {
+    k4_dequant_row_warp(rec, sbuf, lane, fmt);
+    __syncwarp();
+    constexpr unsigned FULL = 0xffffffffu;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float v[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) v[r] = sbuf[half * 256 + lane + 32 * r];
+#pragma unroll
+        for (int stride = 1; stride <= 16; stride <<= 1) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float peer = __shfl_xor_sync(FULL, v[r], stride);
+                v[r] = (lane & stride) == 0 ? v[r] + peer : peer - v[r];
+            }
+        }
+#pragma unroll
+        for (int span = 1; span < 8; span <<= 1) {
+#pragma unroll
+            for (int base = 0; base < 8; base += 2 * span) {
+#pragma unroll
+                for (int off = 0; off < span; ++off) {
+                    const float a = v[base + off], b = v[base + off + span];
+                    v[base + off] = a + b; v[base + off + span] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) dst[half * 256 + lane + 32 * r] = __float2half_rn(v[r] * 0x1p-4f);
+    }
+}
+#endif  // !MAYA_USE_HIP
+
 // grid (s_max, n_head / (8 HPW)): block (b, g) walks tiles [b T / S, (b + 1) T / S) for heads 8 HPW g ..; warp w
 // holds heads 8 HPW g + HPW w ..  Dynamic shared memory: the tile (kTile x kStride halves), q (HPW x 8 heads x kK f32),
 // the tile's cells.
-template <int LQ8, int HPW>
+template <int LQ8, int HPW, int KFMT = 0>
 __global__ void __launch_bounds__(kThreads, 1)
     mla_dec_kernel(const float* __restrict__ q_abs, const float* __restrict__ q, int q_stride, int q_pe_off,
                    const void* __restrict__ lat, const uint16_t* __restrict__ k_pe, const int* __restrict__ cells,
@@ -77,6 +164,12 @@ __global__ void __launch_bounds__(kThreads, 1)
                    float* __restrict__ part) {
     constexpr int HB = kWarps * HPW;
     extern __shared__ __align__(16) unsigned char smem[];
+#if !defined(MAYA_USE_HIP)
+    // Static smem for the 4-bit path: per-warp 512-float dequant scratch + an all-zero coded row
+    // for padding cells.  Unreferenced when KFMT=0, so NVCC omits it from the legacy kernels.
+    __shared__ float s4[kWarps][512];
+    __shared__ std::uint8_t zero_rec[288];
+#endif
     uint16_t* sL = (uint16_t*) smem;
     float* sQ = (float*) (smem + kTile * kStride * 2);
     int* s_cell = (int*) (sQ + HB * kK);
@@ -88,6 +181,13 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int t0 = (int) ((long long) b * n_tiles / S), t1 = (int) ((long long) (b + 1) * n_tiles / S);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int h0 = blockIdx.y * HB + warp * HPW;
+    if constexpr (KFMT != 0) {
+#if !defined(MAYA_USE_HIP)
+        // Zero the padding-cell coded row once per block (all-zero codes/scales decode to zero).
+        for (int i = tid; i < 288; i += kThreads) zero_rec[i] = 0;
+        __syncthreads();
+#endif
+    }
     // the warp's heads' [q_abs | q_pe] (f32) into shared memory
 #pragma unroll
     for (int e = 0; e < HPW; ++e) {
@@ -112,8 +212,24 @@ __global__ void __launch_bounds__(kThreads, 1)
             s_cell[tid] = i < n ? cells[i] : -1;
         }
         __syncthreads();
-        // stage the tile: latents as FP16 (an INT8 record decoded as mla2 stages it), then k_pe; -1 = zeros
-        if constexpr (LQ8 == 0) {
+        // stage the tile: latents as FP16 (INT8 or 4-bit record decoded as mla2 stages it), then k_pe; -1 = zeros
+        if constexpr (KFMT != 0) {
+#if !defined(MAYA_USE_HIP)
+            // 4-bit rotated latent: warp w decodes cells [w*4, w*4+4).  k4_load_row_warp undoes
+            // H256 and writes 512 halves straight into the sL row, matching the fp16/q8 staging
+            // layout, so the score computation below is unchanged.
+            constexpr size_t rec_bytes = KFMT == 1 ? 288 : 272;  // nvfp4 / rk4v4 row bytes
+#pragma unroll
+            for (int q = 0; q < kTile / kWarps; ++q) {
+                const int s = warp * (kTile / kWarps) + q;
+                const int c = s_cell[s];
+                const std::uint8_t* rec = c >= 0
+                    ? (const std::uint8_t*) lat + (size_t) c * rec_bytes
+                    : zero_rec;
+                k4_load_row_warp(rec, KFMT, s4[warp], (__half*) (sL + (size_t) s * kStride), lane);
+            }
+#endif
+        } else if constexpr (LQ8 == 0) {
             for (int i = tid; i < kTile * (kLora / 8); i += kThreads) {
                 const int s = i >> 6, j = i & 63;
                 const int c = s_cell[s];
@@ -340,11 +456,14 @@ size_t mla_dec_part_bytes(int n_head) { return (size_t) kMaxSplits * n_head * kP
 
 bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
              const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head, int kv_lora,
-             int qk_rope, float scale, float* part, float* ctx, void* stream, bool any_device) {
+             int qk_rope, float scale, float* part, float* ctx, void* stream, int kv_fmt, bool any_device) {
     if (!mla_dec_ok(n_head, kv_lora, qk_rope, any_device) || !q_abs || !q || !lat || !k_pe || !part || !ctx ||
         n_sel < 0 || (n_sel > 0 && !cells) || q_stride % 4 || q_pe_off % 4 || ((uintptr_t) lat & 15u) ||
         ((uintptr_t) k_pe & 15u) || ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))
         return false;
+#if defined(MAYA_USE_HIP)
+    if (kv_fmt != 0) return false;   // 4-bit rotated KV is CUDA-only (needs cuda_fp4/fp8)
+#endif
     cudaStream_t s = (cudaStream_t) stream;
     const DevCfg& c = dev_cfg();
     const int hpw = eff_hpw(n_head, c.hpw);
@@ -353,21 +472,34 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
         const dim3 grid(s_max, n_head / (kWarps * hpw));
         const size_t sm = smem_bytes(hpw);
         const unsigned short* kp = k_pe;
-        if (hpw == 2) {
-            if (lat_q8)
-                mla_dec_kernel<1, 2><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
-                                                                n_sel_dev, n_head, scale, s_max, part);
-            else
-                mla_dec_kernel<0, 2><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
-                                                                n_sel_dev, n_head, scale, s_max, part);
+#define K4_LAUNCH(KF, LQ, HT) \
+        mla_dec_kernel<LQ, HT, KF><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel, \
+                                                              n_sel_dev, n_head, scale, s_max, part)
+        if (kv_fmt != 0) {
+#if !defined(MAYA_USE_HIP)
+            // The 4-bit template instances have their own dynamic-smem ceiling; dev_cfg only
+            // registered the legacy ones.  Register them here (harmless if already set).
+#define K4_ATTR(KF, HT) \
+            cudaFuncSetAttribute(mla_dec_kernel<0, HT, KF>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(HT))
+            K4_ATTR(1, 2); K4_ATTR(2, 2); K4_ATTR(1, 1); K4_ATTR(2, 1);
+#undef K4_ATTR
+            cudaGetLastError();
+            if (hpw == 2) {
+                if (kv_fmt == 1) K4_LAUNCH(1, 0, 2);
+                else             K4_LAUNCH(2, 0, 2);
+            } else {
+                if (kv_fmt == 1) K4_LAUNCH(1, 0, 1);
+                else             K4_LAUNCH(2, 0, 1);
+            }
+#endif
+        } else if (hpw == 2) {
+            if (lat_q8) K4_LAUNCH(0, 1, 2);
+            else        K4_LAUNCH(0, 0, 2);
         } else {
-            if (lat_q8)
-                mla_dec_kernel<1, 1><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
-                                                                n_sel_dev, n_head, scale, s_max, part);
-            else
-                mla_dec_kernel<0, 1><<<grid, kThreads, sm, s>>>(q_abs, q, q_stride, q_pe_off, lat, kp, cells, n_sel,
-                                                                n_sel_dev, n_head, scale, s_max, part);
+            if (lat_q8) K4_LAUNCH(0, 1, 1);
+            else        K4_LAUNCH(0, 0, 1);
         }
+#undef K4_LAUNCH
     }
     mla_dec_combine_kernel<<<n_head, kThreads, 0, s>>>(part, n_sel, n_sel_dev, n_head, s_max, ctx);
     return launch_ok("mla_dec");

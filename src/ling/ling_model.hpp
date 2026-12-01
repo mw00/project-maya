@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -51,6 +52,29 @@ enum class OffloadMode {
     kMix  = 2,   // GPU adaptive VRAM cache + up to mix_k_gpu misses on GPU + CPU lane for rest
     kCpu  = 3,   // GPU VRAM hits + CPU lane for all misses (no pinning required)
 };
+
+// MLA latent KV storage format. Legacy keeps the existing bool kv_q8 path byte-for-byte;
+// NVFP4/RK4V4 opt in to 4-bit rotated latent (288 B / 272 B per row vs q8 544 B).
+enum class KvFmt : int { Legacy = 0, NVFP4 = 1, RK4V4 = 2 };
+
+// Bytes per physical lat row. Legacy defers to the kv_q8 bool (fp16/q8) exactly as before.
+inline size_t kv_lat_row_bytes(KvFmt fmt, bool kv_q8, int kv_lora) {
+    if (fmt == KvFmt::NVFP4) return (size_t) 2 * (128 + 16);  // 288 = 2×(128 code + 16 scale)
+    if (fmt == KvFmt::RK4V4) return (size_t) 2 * (128 + 8);   // 272 = 2×(128 code + 8 scale)
+    return kv_q8 ? (size_t) kv_lora + (size_t) (kv_lora / 32) * 2
+                 : (size_t) kv_lora * sizeof(uint16_t);
+}
+inline const char* kv_fmt_name(KvFmt fmt, bool kv_q8) {
+    if (fmt == KvFmt::NVFP4) return "nvfp4";
+    if (fmt == KvFmt::RK4V4) return "rk4v4";
+    return kv_q8 ? "q8" : "f16";
+}
+// Disk-snapshot KV format code (matches sys::KvFormatCode in ling_restore.hpp).
+inline uint32_t kv_format_code(KvFmt fmt, bool kv_q8) {
+    if (fmt == KvFmt::NVFP4) return 2;
+    if (fmt == KvFmt::RK4V4) return 3;
+    return kv_q8 ? 1u : 0u;
+}
 
 struct Config {
     int n_layers = 0;        // trunk blocks (block_count - nextn)
@@ -96,6 +120,7 @@ struct Options {
     int mix_k_gpu = 1;               // in kMix mode, max misses fetched on GPU per layer
     int cpu_threads = -1;            // hy4::Lane threads (-1: physical cores in affinity mask - 2)
     bool kv_q8 = false;              // INT8 MLA latent cache (672 B/layer/tok vs 1152 B FP16)
+    KvFmt kv_fmt = KvFmt::Legacy;    // opt-in 4-bit rotated latent (--kv nvfp4|rk4v4); Legacy = kv_q8 bool path
     bool use_graph = true;           // CUDA graph for single-token / windowed decode
     bool cache_warm = true;          // warm VRAM expert cache from prompt routing frequencies
     bool no_promo = false;           // disable per-token async VRAM promotions (for isolated placement checks)
@@ -146,6 +171,7 @@ public:
     cudaStream_t output_stream() const { return o_.tp ? gpus_[0].s : gpus_.back().s; }
     bool has_mtp() const { return mtp_loaded_; }
     bool kv_q8() const { return o_.kv_q8; }
+    KvFmt kv_fmt() const { return o_.kv_fmt; }
     const float* last_h_nextn() const { return gpus_.back().hn; }
     double last_warm_s() const { return last_warm_s_; }
     int cpu_threads_used() const { return lane_ ? lane_->threads() + 1 : 0; }
@@ -196,10 +222,12 @@ public:
     const sys::RestoreExpect& restore_expect() const { return restore_expect_; }
     void save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
                            const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla = true) const;
-    void restore_kda_snapshot(const KdaSnapshot& snap);
+    void restore_kda_snapshot(const KdaSnapshot& snap, bool kda_only = false);
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                            std::vector<std::string>* skipped_logs = nullptr) const;
+    // Refresh disk-index usage for every checkpoint whose token prefix this request covers.
+    void touch_restore_usage(const std::vector<int>& tokens) const;
     bool save_profile_now(const std::string& path, std::string& err) const;
 
     // MAYA_LING_SEQS / --parallel: several conversations, each with its own KDA + MLA state.
@@ -222,7 +250,7 @@ public:
         std::vector<int> tokens;                                   // exact prefix this snapshot represents
         std::vector<std::pair<int64_t, uint64_t>> pics;            // picture sigs (empty in multi-serve)
         int rope_delta = 0;
-        bool kv_q8 = false;
+        uint32_t kv_q8 = 0;              // disk KV format code
         // [gpu][layer][logical_seg] -> physical seg id; KDA layers keep an empty inner vector.
         std::vector<std::vector<std::vector<int>>> seg;
         // KDA ONLY: states/convs filled; mla_lat/mla_kpe intentionally empty.
@@ -242,7 +270,7 @@ public:
     bool paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reused_out = nullptr);
     // Drop all segment refs held by session `d` and re-arm its private ACTIVE segments.
     // Must be called on slot recycling -- reset() alone never releases them (leak otherwise).
-    void paging_release_session(int d);
+    bool paging_release_session(int d);
     // Promote a KdaSnapshot carrying contiguous mla_lat/mla_kpe bytes (e.g. load_restore_disk
     // output) into fresh sealed pool segments; the result is importable via paging_import_prefix.
     bool paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out, std::string& err);
@@ -282,7 +310,10 @@ public:
     // Optionally outputs full draft distributions (for exact Leviathan rejection sampling when temp > 0).
     void mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::vector<int>& drafts,
                    std::vector<float>& confs, float floor0 = 0.0f, float cum_min = 0.0f,
-                   std::vector<std::vector<float>>* draft_logits_out = nullptr);
+                   std::vector<std::vector<float>>* draft_logits_out = nullptr,
+                   float temperature = 0.0f, int top_k = 0, float top_p = 1.0f,
+                   std::mt19937_64* rng = nullptr,
+                   std::vector<std::vector<std::pair<int, double>>>* draft_dists_out = nullptr);
 
     int argmax_logits(const float* logits_dev);
     void argmax_rows(const float* logits_dev, int W, int* out_ids);
@@ -621,6 +652,11 @@ private:
     std::vector<Layer> layers_;
     std::vector<SeqState> seq_;       // per-conversation state (empty when n_seq_ == 1)
     int cur_seq_ = 0;
+    // Set by restore_kda_snapshot: the next prefill must use the one-token-at-a-time path.
+    // The batched (chunked) prefill path mis-handles a restored cache at a large pos0 (the
+    // KV is already in place but the batched attention reads it wrongly -> NaN routing).
+    // Cleared by the next prefill() call; one restored request pays the slower path only.
+    bool step_prefill_once_ = false;
     int n_seq_ = 1;
     int seq_ctx_ = 0;                 // KV rows per conversation (<= o_.ctx)
     // KV segment paging metadata (host-only; device state is the page tables + segment pools).

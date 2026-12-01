@@ -1,6 +1,7 @@
 // src/ling/ling_model.cu - Ling-3.2-air (bailingmoe3) loader, decode (CUDA graph / GPU cache / CPU lane),
 // double-buffered batched prefill (KDA + MLA WMMA + grouped MoE), multi-GPU layer split, and optional MTP block.
 #include "ling_model.hpp"
+#include "ling_kv_index.hpp"
 
 #include "ling_dense.hpp"
 #include "ling_kernels.cuh"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <random>
 #include <regex>
 #include <stdexcept>
 #include <condition_variable>
@@ -274,6 +276,8 @@ static Config parse_config(const GgufSet& g) {
     c.rope_base = (float) req_num(g, a + "rope.freq_base");
     if ((int) req_num(g, a + "attention.key_length") != c.kv_lora + c.n_rot)
         throw std::runtime_error("GGUF: attention.key_length != kv_lora_rank + rope dims");
+    if (c.kv_lora != 512)
+        throw std::runtime_error("GGUF: kv_lora_rank != 512 (the MLA kernels assume D512 latent rows)");
     c.d_conv = (int) req_num(g, a + "ssm.conv_kernel");
     c.kda_head = (int) req_num(g, a + "kda.head_dim");
     c.kda_lb = (float) req_num(g, a + "kda.gate_lower_bound");
@@ -641,7 +645,7 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             expect_shape(t, {H * c.v_head, E});
             l.wom = dev_mat_slice(t, H * c.v_head, E, h0 * c.v_head, hc * c.v_head, 0, E);
         }
-        const size_t lat_row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
+        const size_t lat_row_bytes = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, KL);
         if (paging_on_ && !is_mtp) {
             // Segment pool: a flat array of SEG_TOK-row segments for this (GPU, MLA layer).  All
             // conversations share the pool; only their page tables (and CoW segments) are private.
@@ -809,9 +813,7 @@ void Model::paging_init_state(int ngpu, int n_layers) {
     if (paging_rotate_on_) {
         // n_hot = floor(per-GPU budget / (MLA layers on that GPU * bytes per segment)).
         // Use the GPU with the MOST MLA layers so no card exceeds its budget under layer-split.
-        const size_t lat_row_bytes = o_.kv_q8
-            ? (size_t) c_.kv_lora + (size_t) (c_.kv_lora / 32) * 2
-            : (size_t) c_.kv_lora * sizeof(uint16_t);
+        const size_t lat_row_bytes = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, c_.kv_lora);
         const size_t seg_bytes = (size_t) st * (lat_row_bytes + (size_t) c_.n_rot * sizeof(uint16_t));
         int max_mla = 1;
         for (int gi = 0; gi < ngpu; ++gi) {
@@ -1194,7 +1196,10 @@ void Model::paging_prepare_write(const Layer& l, int il, int logical, int count)
         const int ls = p / st;
         if (ls >= (int) map.size()) continue;
         int sid = map[(size_t) ls];
-        if (sid < 0 || sid >= (int) pool.state.size()) continue;
+        if (sid < 0)
+            throw std::runtime_error("paging: logical segment " + std::to_string(ls) +
+                                     " is unmapped (segment pool exhausted); raise MAYA_LING_PAGING_SEGS");
+        if (sid >= (int) pool.state.size()) continue;
         if (pool.state[(size_t) sid] == kPagingSegSealed) {
             // Check the source slot BEFORE allocating anything, so an inconsistent HOT segment
             // never leaks a fresh COLD id or HOT slot.
@@ -1203,8 +1208,10 @@ void Model::paging_prepare_write(const Layer& l, int il, int logical, int count)
             // Segment-level CoW: copy the whole segment (lat + k_pe) into a fresh ACTIVE one,
             // then point every logical segment of this session that referenced it at the copy.
             const int ns = pool.alloc();
-            if (ns < 0)
+            if (ns < 0) {
+                std::fprintf(stderr, "[ling] CoW exhausted: seq=%d il=%d logic=%d\n", cur_seq_, il, logical);
                 throw std::runtime_error("maya-ling: KV paging segment pool exhausted on CoW; raise MAYA_LING_PAGING_SEGS");
+            }
             int dst_slot = -1;
             if (hot) {
                 dst_slot = paging_hot_alloc(pool);
@@ -1234,7 +1241,11 @@ void Model::paging_prepare_write(const Layer& l, int il, int logical, int count)
             while (rewired-- > 0) {
                 const bool last_ref = pool.refs[(size_t) sid] <= 1;
                 pool.release(sid);
-                if (last_ref) paging_rotate_free_seg(gi, il, sid);
+                // The HOT copy of `sid` belongs to this resident session only (rotate_in refuses a
+                // segment that is already HOT elsewhere), so once its map stops referencing sid the
+                // slot must be freed even when other COLD sessions still share the segment -- that
+                // was the leak: refs > 1 kept hot_slot[sid] occupied forever.
+                if (last_ref || hot) paging_rotate_free_seg(gi, il, sid);
             }
             sid = ns;
             pt_changed = true;
@@ -1340,7 +1351,7 @@ bool Model::paging_export_prefix(int s, const std::vector<int>& tokens,
     paging_release_prefix(out);               // drop any refs from a previous use (locks internally)
     std::lock_guard<std::mutex> lk(paging_mu_);
     out.n_tok = n; out.tokens = tokens; out.pics = pics;
-    out.rope_delta = rope_delta_; out.kv_q8 = o_.kv_q8;
+    out.rope_delta = rope_delta_; out.kv_q8 = kv_format_code(o_.kv_fmt, o_.kv_q8);
     out.seg_hashes.clear();
     out.seg.assign(gpus_.size(), std::vector<std::vector<int>>((size_t) c_.n_layers + 1));
     for (size_t gi = 0; gi < gpus_.size(); ++gi) {
@@ -1355,7 +1366,11 @@ bool Model::paging_export_prefix(int s, const std::vector<int>& tokens,
             om.assign((size_t) nseg, -1);
             for (int j = 0; j < nseg; ++j) {
                 const int sid = sm[(size_t) j];
-                if (sid < 0 || sid >= (int) pool.state.size()) continue;
+                if (sid < 0) {
+                    err = "paging_export_prefix: session has an unmapped logical segment (pool exhausted)";
+                    return false;
+                }
+                if (sid >= (int) pool.state.size()) continue;
                 pool.state[(size_t) sid] = kPagingSegSealed;   // freeze even a short tail segment
                 pool.add_ref(sid);                              // the snapshot owns a ref
                 om[(size_t) j] = sid;
@@ -1366,9 +1381,10 @@ bool Model::paging_export_prefix(int s, const std::vector<int>& tokens,
     return out.refs_held > 0;
 }
 
-void Model::paging_release_session(int d) {
-    if (!paging_on_ || d < 0 || d >= n_seq_) return;
+bool Model::paging_release_session(int d) {
+    if (!paging_on_ || d < 0 || d >= n_seq_) return true;
     paging_rotate_release(d);   // write back any HOT data before dropping its segment refs
+    bool ok = true;
     std::lock_guard<std::mutex> lk(paging_mu_);
     for (size_t gi = 0; gi < gpus_.size(); ++gi) {
         Gpu& gp = gpus_[gi];
@@ -1389,9 +1405,12 @@ void Model::paging_release_session(int d) {
             auto& rs = paging_sessions_[(size_t) d].resident;
             if ((size_t) gi < rs.size() && il < (int) rs[(size_t) gi].size()) rs[(size_t) gi][(size_t) il] = 0;
             // Re-arm private ACTIVE segments so the recycled slot starts from a clean map.
+            // If the pool is exhausted, leave the rest unmapped (-1) instead of a released id:
+            // the next prefill/prepare_write then fails per request rather than writing a freed
+            // segment (the old `continue` left the stale sid in place).
             for (size_t j = 0; j < m.size(); ++j) {
                 const int sid = pool.alloc();
-                if (sid < 0) continue;
+                if (sid < 0) { m[j] = -1; ok = false; continue; }
                 m[j] = sid;
             }
             int* pt = n_seq_ > 1 ? seq_[(size_t) d].page_table[gi][(size_t) il]
@@ -1399,6 +1418,7 @@ void Model::paging_release_session(int d) {
             if (pt != nullptr) paging_sync_table((int) gi, il, d, pt);
         }
     }
+    return ok;
 }
 
 bool Model::paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reused_out) {
@@ -1465,18 +1485,33 @@ bool Model::paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out
     out.seg_hashes.clear();
     size_t lrow = restore_expect_.mla_lat_row_bytes;
     if (lrow == 0)
-        lrow = o_.kv_q8 ? (size_t) c_.kv_lora + (size_t) (c_.kv_lora / 32) * 2
-                        : (size_t) c_.kv_lora * sizeof(uint16_t);
+        lrow = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, c_.kv_lora);
     const size_t kpe_elems = (size_t) c_.n_rot;
     std::lock_guard<std::mutex> lk(paging_mu_);
     out.seg.assign(gpus_.size(), std::vector<std::vector<int>>((size_t) c_.n_layers + 1));
+    // Failure paths below run under paging_mu_, so paging_release_prefix() (which locks) cannot
+    // be used; release whatever was allocated so a failed promotion never leaks SEALED segments.
+    auto release_locked = [&]() {
+        for (size_t gi = 0; gi < out.seg.size() && gi < paging_pools_.size(); ++gi)
+            for (size_t il = 0; il < out.seg[gi].size() && il < paging_pools_[gi].size(); ++il) {
+                auto& pool = paging_pools_[gi][il];
+                for (int sid : out.seg[gi][il]) {
+                    if (sid < 0 || sid >= (int) pool.refs.size()) continue;
+                    const bool last_ref = pool.refs[(size_t) sid] <= 1;
+                    pool.release(sid);
+                    if (last_ref) paging_rotate_free_seg((int) gi, (int) il, sid);
+                }
+            }
+        out.refs_held = 0;
+        out.seg.clear();
+    };
     size_t mi = 0;
     for (int il = 0; il < c_.n_layers; ++il) {
         if (c_.kda[il]) continue;
         if (mi >= snap.mla_lat.size()) break;
         Layer& L = layer_at(0, il);
         const int gi = L.dev_idx;
-        if (gi < 0 || gi >= (int) gpus_.size()) { err = "paging_promote_prefix: bad dev_idx"; return false; }
+        if (gi < 0 || gi >= (int) gpus_.size()) { release_locked(); err = "paging_promote_prefix: bad dev_idx"; return false; }
         auto& pool = paging_pools_[(size_t) gi][(size_t) il];
         if (pool.state.empty()) continue;
         auto& om = out.seg[(size_t) gi][(size_t) il];
@@ -1493,7 +1528,7 @@ bool Model::paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out
         for (int j = 0; j < nseg; ++j) {
             const int cnt = std::min(st, n - j * st);
             const int sid = pool.alloc();
-            if (sid < 0) { err = "paging_promote_prefix: segment pool exhausted; raise MAYA_LING_PAGING_SEGS"; return false; }
+            if (sid < 0) { release_locked(); err = "paging_promote_prefix: segment pool exhausted; raise MAYA_LING_PAGING_SEGS"; return false; }
             CK(cudaMemcpyAsync((uint8_t*) dst_lat + (size_t) sid * (size_t) st * lrow,
                                snap.mla_lat[mi].data() + (size_t) j * (size_t) st * lrow,
                                (size_t) cnt * lrow, cudaMemcpyHostToDevice, gp.s));
@@ -2214,7 +2249,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
 
     // ---- Plan per-expert VRAM tier for TRUNK layers FIRST (100% invariant to --mtp) ----
-    const size_t lat_row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
+    const size_t lat_row_bytes = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, KL);
     const size_t kv_per_mla = (size_t) o_.ctx * (lat_row_bytes + (size_t) R * sizeof(uint16_t));
     std::vector<size_t> gpu_vram_used((size_t) ngpu, 0);
     std::vector<int> tp_placed_so_far((size_t) c.n_layers, 0);
@@ -2273,7 +2308,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     {
         char spb[256];
         std::snprintf(spb, sizeof spb, "ling start-plan: ctx=%d kv=%s trunk_vram_slots=%zu/%zu reserve_gb=%.2f",
-                      o_.ctx, o_.kv_q8 ? "q8" : "f16", total_vram_experts, total_experts, o_.reserve_gb);
+                      o_.ctx, kv_fmt_name(o_.kv_fmt, o_.kv_q8), total_vram_experts, total_experts, o_.reserve_gb);
         start_plan_line_ = spb;
         std::fprintf(stderr, "%s\n", start_plan_line_.c_str());
     }
@@ -2752,7 +2787,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         const std::string qtag =
             std::to_string(quant_tg) + "_" + std::to_string(quant_td) + (mix_tag.empty() ? "" : "_" + mix_tag);
-        const std::string khash = "ling-v2-" + std::to_string(o_.kv_q8 ? 1 : 0);
+        const std::string khash = "ling-v2-" + std::to_string(kv_format_code(o_.kv_fmt, o_.kv_q8));
         const std::string canon_name =
             std::filesystem::path(gf_paths.empty() ? path : gf_paths[0]).filename().string();
         cal_key_ = sys::cal_key(sys::host_name(), canon_name, qtag, o_.ctx,
@@ -2772,15 +2807,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             restore_expect_.key.gguf_fingerprint =
                 sys::mix_tensor_table(sys::compute_gguf_set_fingerprint(gf_paths), std::move(fp_tensors));
             restore_expect_.key.ctx = (uint32_t) o_.ctx;
-            restore_expect_.key.kv_q8 = o_.kv_q8 ? 1u : 0u;
+            restore_expect_.key.kv_q8 = kv_format_code(o_.kv_fmt, o_.kv_q8);
             restore_expect_.n_kda_layers = n_kda;
             restore_expect_.n_mla_layers = n_mla;
             restore_expect_.vocab = (uint32_t) c_.vocab;
             restore_expect_.kda_state_bytes = (uint64_t) c.n_head * (uint64_t) c.kda_head * (uint64_t) c.kda_head * sizeof(float);
             restore_expect_.kda_conv_bytes = (uint64_t) 3 * (uint64_t) c.d_inner() * (uint64_t) (c.d_conv - 1) * sizeof(float);
             restore_expect_.mla_lat_row_bytes =
-                o_.kv_q8 ? ((uint64_t) c.kv_lora + (uint64_t) (c.kv_lora / 32) * 2ULL)
-                         : ((uint64_t) c.kv_lora * sizeof(uint16_t));
+                (uint64_t) kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, c.kv_lora);
             restore_expect_.mla_kpe_row_bytes = (uint64_t) c.n_rot * sizeof(uint16_t);
         }
         cal_file_ = o_.cal_file.empty() ? (std::getenv("LING_CAL_FILE") ? std::string(std::getenv("LING_CAL_FILE"))
@@ -2905,7 +2939,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                   prefill_block_, total_vram_experts, total_experts,
                   total_experts > 0 ? 100.0 * (double) total_vram_experts / (double) total_experts : 0.0,
                   total_vram_gb_, ram_slots_cnt, total_ram_gb_, ssd_slots_cnt, total_ssd_gb_,
-                  o_.kv_q8 ? "q8" : "f16", o_.repeatable ? 1 : 0);
+                  kv_fmt_name(o_.kv_fmt, o_.kv_q8), o_.repeatable ? 1 : 0);
     info_ = buf;
 }
 
@@ -2995,7 +3029,7 @@ void Model::seq_bind(int s) {
             il < prev.page_table[(size_t) l.dev_idx].size())
             prev.page_table[(size_t) l.dev_idx][il] = l.page_table;
     }
-    prev.mtp_tokens = mtp_tokens_;
+    prev.mtp_tokens = std::move(mtp_tokens_);
     prev.mtp_done = mtp_done_;
     if (n_seq_ > 1 && mtp_loaded_) {
         prev.hring = mtp_.hring;
@@ -3523,12 +3557,16 @@ void Model::kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
 
 void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     const Config& c = c_;
-    const int H = (il >= c.n_layers) ? c.n_head : gp.tp_h, KL = c.kv_lora, R = c.n_rot;
+    const bool is_mtp_layer = (il >= c.n_layers);
+    const int H = is_mtp_layer ? c.n_head : gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
     iq::MvJob j[3];
     auto mk = [&](const Mat& m, float* y) {
         return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, 1, gp.xq, gp.xd, y, (size_t) m.n, nullptr, 1.0f};
     };
+    // CoW/segment sealing must happen before ANY launch: if the pool is exhausted this throws
+    // with an empty stream, so the request-level catch leaves the GPU clean (no stalled sync).
+    if (paging_on_ && il < c_.n_layers) paging_prepare_write(l, l.layer_idx, paging_write_pos_, 1);
     j[0] = mk(l.wqm, gp.qm);
     j[1] = mk(l.wkva, gp.kvall);
     j[2] = mk(l.wgate, gp.gate);
@@ -3539,29 +3577,29 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) c.qk_nope, (size_t) (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla: k_b type not supported");
 
-    // CoW/segment sealing must happen before the writer launch (host-side metadata -> device table).
-    paging_prepare_write(l, l.layer_idx, paging_write_pos_, 1);
-    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l));
+    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt);
 
-    if (paging_on_) {
+    if (paging_on_ && !is_mtp_layer) {
         // Segment page table: logical p -> physical row of a per-layer segment.  The wmma path has
         // no cells indirection, so the cells-capable glmd path is mandatory in paging mode.
+        // The MTP block has no paging page tables (it keeps its own window KV), so it uses the
+        // plain wmma path below.
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            l.page_table, o_.ctx, gp.d_step + 2, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
             throw std::runtime_error("mla: paging mla_dec refused shape");
     } else if (cells_poc_mode() == 1) {
         // The -1 cell is skipped, so attended rows are 0..n_kv-1 exactly as the iota control below.
         poc_bump_nsel_kernel<<<1, 1, 0, s>>>(gp.d_step + 2, gp.d_poc_nsel);
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            gp.d_poc_cells, o_.ctx + 1, gp.d_poc_nsel, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
             throw std::runtime_error("mla: poc mla_dec refused shape");
     } else if (cells_poc_mode() == 2) {
         // Same glmd kernel, cells=iota (identity), n=n_kv -- the fair control for the pad test.
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            gp.d_iota, o_.ctx, gp.d_step + 2, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
             throw std::runtime_error("mla: poc fallback control refused shape");
     } else if (cells_poc_mode() == 3) {
         // Physical reordering: writer stored logical p at physical page_table[p]; attention reads
@@ -3569,14 +3607,16 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
         // so f32 accumulation order differs from the identity path (long outputs differ by rounding only).
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            gp.d_page_table, o_.ctx, gp.d_step + 2, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
             throw std::runtime_error("mla: poc perm refused shape");
     } else if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
-                                gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+                                gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
+                                (int) o_.kv_fmt)) {
         // (any_device: maya-ling has no other decode attention on AMD, so it takes mla_dec on every arch it fits -
         // RX 7000 / 9000 as well as gfx1151, mla_dec's own default on HIP)
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx,
-                           gp.d_step + 2, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+                           gp.d_step + 2, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
+                           (int) o_.kv_fmt, true))
             throw std::runtime_error("mla: mla_dec refused shape");
     }
 
@@ -4176,7 +4216,8 @@ void Model::step_finish() {
 
 void Model::gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32) {
     if (!iq::f16_rows(m.type, m.p, m.k, m.n, gp.pf_w16, m.k, gp.s))
-        throw std::runtime_error("prefill: f16_rows failed for type " + std::to_string(m.type));
+        throw std::runtime_error("prefill: f16_rows failed for type " + std::to_string(m.type) + " k=" +
+                                 std::to_string(m.k) + " n=" + std::to_string(m.n));
     const float alpha = 1.0f, beta = 0.0f;
     CKBLAS(cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, m.n, T, m.k, &alpha, gp.pf_w16, CUDA_R_16F, m.k, a16,
                         CUDA_R_16F, m.k, &beta, out_f32, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -4241,7 +4282,10 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     // scratch tile first (paging_gather_kv), so it can take the same fast path.  With paging off the
     // predicate and the entire read path stay byte-for-byte unchanged.
     const bool paging_stage = paging_on_ && l.page_table != nullptr;
-    const bool use_tiled = (T >= 64 || S_total <= 2048) && (!paging_on_ || paging_stage);
+    // 4-bit formats are decoded by both paths now (the absorbed kernel is kv_fmt-aware);
+    // LING_KV4_TILED=1 forces the tiled path for an A/B or as a fallback.
+    static const bool kv4_tiled = std::getenv("LING_KV4_TILED") != nullptr;
+    const bool use_tiled = (T >= 64 || S_total <= 2048 || (o_.kv_fmt != KvFmt::Legacy && kv4_tiled)) && (!paging_on_ || paging_stage);
 
     if (!use_tiled) {
         uint8_t* curp = (uint8_t*) gp.pf_tmp;
@@ -4278,7 +4322,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
 
         paging_prepare_write(l, l.layer_idx, pos0, T);
         k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
-                          s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l));
+                          s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l), (int) o_.kv_fmt);
 
         glmd::MlaPrompt mp;
         mp.q_abs = pf_qabs;
@@ -4290,6 +4334,8 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         mp.k_pe = l.k_pe;
         mp.walk = glmd::AttnWalk::Dense;
         mp.page_table = store_page_for(gp, l);
+        mp.kv_fmt = (int) o_.kv_fmt;
+        mp.lat_row_bytes = (int) kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, KL);
         mp.p0 = pos0;
         mp.T = T;
         mp.n_head = H;
@@ -4369,7 +4415,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
 
     k::mla_q_split_rope_f16(pf_qm, T, H, c.qk_head, QN, R, pos0, c.rope_base, q_nope16, q_pe16, s, mrope_pos, mhw, mrope_stride);
     paging_prepare_write(l, l.layer_idx, pos0, T);
-    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l));
+    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l), (int) o_.kv_fmt);
 
     if (!iq::f16_rows(l.wkb.type, l.wkb.p, QN, KL * H, wkb16, QN, s))
         throw std::runtime_error("mla prefill: k_b f16_rows failed");
@@ -4396,8 +4442,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         const uint16_t* kpe_src = l.k_pe;
         int src_k0 = k0;
         if (paging_stage) {
-            const size_t src_lat_rec = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2
-                                                : (size_t) KL * sizeof(uint16_t);
+            const size_t src_lat_rec = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, KL);
             k::paging_gather_kv(l.lat, l.k_pe, l.page_table, k0, BK, R, src_lat_rec, src_lat_rec,
                                 stg_lat, stg_kpe, s);
             lat_src = stg_lat;
@@ -4413,8 +4458,8 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         }
         if (!kept || tile == l.kvr_filled) {
             const uint16_t* lat16_cur = nullptr;
-            if (o_.kv_q8) {
-                k::lat_q8_to_f16(lat_src, src_k0, BK, KL, lat16_buf, s);
+            if (o_.kv_q8 || o_.kv_fmt != KvFmt::Legacy) {
+                k::lat_q8_to_f16(lat_src, src_k0, BK, KL, lat16_buf, s, (int) o_.kv_fmt);
                 lat16_cur = lat16_buf;
             } else {
                 lat16_cur = (const uint16_t*) lat_src + (size_t) src_k0 * KL;
@@ -5141,6 +5186,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                             const std::atomic<bool>* stop_flag) {
     wait_warmup();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
+    const bool force_step = step_prefill_once_;
+    step_prefill_once_ = false;
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
     if (paging_on_) paging_write_pos_ = pos0;
     for (auto& l : layers_) {
@@ -5160,7 +5207,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         l.cpu_cache_ready = false;
     }
     last_warm_s_ = 0.0;
-    if (n == 1 || o_.prefill_chunk <= 1 || !o_.seam_dir.empty()) {
+    if (n == 1 || o_.prefill_chunk <= 1 || force_step || !o_.seam_dir.empty()) {
         const float* lg = nullptr;
         std::vector<float> row;
         if (all_logits_host != nullptr) row.resize((size_t) c_.vocab);
@@ -5975,8 +6022,8 @@ void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
 }
 
 void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
-    (void) il;
     const Config& c = c_;
+    const bool is_mtp_layer = (il >= c.n_layers);   // the MTP block has no segment page table
     const int H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
 
@@ -5987,22 +6034,25 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     };
     if (!iq::mv(j, 3, s)) throw std::runtime_error("mla_win: type not supported");
 
+    // CoW first: on pool exhaustion this throws before any kernel is launched.
+    if (paging_on_ && il < c_.n_layers) paging_prepare_write(l, l.layer_idx, paging_write_pos_, W);
     k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s, gp.d_step + 3);
     iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, gp.q8n, gp.d8n, gp.q_abs, (size_t) H * KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) W * c.qk_nope, (size_t) W * (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla_win: k_b type not supported");
 
-    paging_prepare_write(l, l.layer_idx, paging_write_pos_, W);
-    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l));
+    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt);
 
-    if (paging_on_ || !k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
-                                       gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+    if ((paging_on_ && !is_mtp_layer) ||
+        !k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+                         gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
+                         (int) o_.kv_fmt)) {
         for (int t = 0; t < W; ++t)
             if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
-                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, paging_on_ ? l.page_table : gp.d_iota, o_.ctx,
+                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, (paging_on_ && !is_mtp_layer) ? l.page_table : gp.d_iota, o_.ctx,
                                gp.d_step + k::kStepWinCounts + t, H,
                                KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s,
-                               true))
+                               (int) o_.kv_fmt, true))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
     }
 
@@ -6592,7 +6642,7 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
         hy::to_f16(gl.pf_cur, (size_t) E, T, E, gl.pf_x16, (size_t) E, gl.s);
         gemm_mat(gl, mtp_.layer.wkva, gl.pf_x16, T, gl.pf_tmp);
         k::kv_store_split(gl.pf_tmp, T, KL, R, mtp_.layer.kv_a_norm, c.eps, nullptr, pos0 + off + 1, c.rope_base,
-                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, nullptr);
+                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, nullptr, (int) o_.kv_fmt);
     }
     CK(cudaStreamSynchronize(gl.s));
     cudaFree(tmp_eh);
@@ -6604,17 +6654,102 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
     mtp_done_ = pos0 + pairs;
 }
 
+namespace {
+// Host-side temperature softmax (top_k/top_p) for the MTP draft distribution q.  Mirrors the target
+// sampler's filtering so p and q are comparable in the Leviathan acceptance test.  No penalties: MTP
+// requests fall back to plain decoding when penalties are set.
+std::vector<std::pair<int, double>> draft_dist_host(const float* lg, int V, float temp, int top_k, float top_p) {
+    if (V <= 0) return {};
+    if (!(temp > 0.0f)) {
+        int b = 0;
+        float bv = lg[0];
+        for (int i = 1; i < V; ++i)
+            if (lg[i] > bv) { bv = lg[i]; b = i; }
+        return {{b, 1.0}};
+    }
+    float best = lg[0];
+    for (int i = 1; i < V; ++i) best = std::max(best, lg[i]);
+    const float cut = best - 40.0f * temp;
+    std::vector<std::pair<int, float>> c;
+    c.reserve(256);
+    for (int i = 0; i < V; ++i)
+        if (lg[i] >= cut) c.push_back({i, lg[i]});
+    if (c.empty()) return {{0, 1.0}};
+    auto cmp = [](const std::pair<int, float>& a, const std::pair<int, float>& b) {
+        return a.second > b.second || (a.second == b.second && a.first < b.first);
+    };
+    if (top_k > 0 && (int) c.size() > top_k) {
+        std::nth_element(c.begin(), c.begin() + top_k, c.end(), cmp);
+        c.resize((size_t) top_k);
+    }
+    std::sort(c.begin(), c.end(), cmp);
+    const float inv_t = 1.0f / temp;
+    const float m = c[0].second;
+    std::vector<std::pair<int, double>> out;
+    out.reserve(c.size());
+    double sum = 0.0;
+    for (const auto& kv : c) {
+        const double p = std::exp((double) (kv.second - m) * (double) inv_t);
+        out.push_back({kv.first, p});
+        sum += p;
+    }
+    if (sum <= 0.0) return {{c[0].first, 1.0}};
+    for (auto& kv : out) kv.second /= sum;
+    if (top_p > 0.0f && top_p < 1.0f && out.size() > 1) {
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            cum += out[i].second;
+            keep = i + 1;
+            if (cum >= (double) top_p) break;
+        }
+        out.resize(std::max<size_t>(1, keep));
+    }
+    double norm = 0.0;
+    for (const auto& kv : out) norm += kv.second;
+    if (norm > 0.0)
+        for (auto& kv : out) kv.second /= norm;
+    return out;
+}
+int draft_draw(const std::vector<std::pair<int, double>>& d, std::mt19937_64& rng) {
+    if (d.empty()) return 0;
+    double total = 0.0;
+    for (const auto& kv : d) total += kv.second;
+    if (total <= 0.0) return d[0].first;
+    std::uniform_real_distribution<double> u(0.0, total);
+    double r = u(rng);
+    for (const auto& kv : d) {
+        r -= kv.second;
+        if (r <= 0.0) return kv.first;
+    }
+    return d.back().first;
+}
+double draft_prob(const std::vector<std::pair<int, double>>& d, int id) {
+    for (const auto& kv : d)
+        if (kv.first == id) return kv.second;
+    return 0.0;
+}
+}  // namespace
+
+
 void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::vector<int>& drafts,
                       std::vector<float>& confs, float floor0, float cum_min,
-                      std::vector<std::vector<float>>* draft_logits_out) {
+                      std::vector<std::vector<float>>* draft_logits_out,
+                      float temperature, int top_k, float top_p, std::mt19937_64* rng,
+                      std::vector<std::vector<std::pair<int, double>>>* draft_dists_out) {
     drafts.clear();
     confs.clear();
     if (draft_logits_out) draft_logits_out->clear();
+    if (draft_dists_out) draft_dists_out->clear();
+    // Drawn drafts (temperature > 0): x ~ q = temperature softmax of the MTP logits, so the verify can
+    // run the exact Leviathan acceptance test.  The chain's next step consumes the drawn x.
+    const bool sampled = draft_dists_out != nullptr && rng != nullptr && temperature > 0.0f;
     if (!mtp_loaded_ || max_k <= 0 || base_pos <= 0) return;
     wait_warmup();
     check_token_id(base_tok, "mtp_draft");
     Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
     const int E = c_.n_embd;
+    const int V = c_.vocab;
 
     const int lo = std::max(mtp_done_, std::max(0, base_pos - MtpWeights::kRing + 1));
     for (int p = lo; p < base_pos - 1; ++p) {
@@ -6631,25 +6766,39 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         const int p_mtp = base_pos + i;
         if (p_mtp >= o_.ctx - 1) break;
         const float* lg = mtp_step(cur_h, cur_tok, p_mtp);
-        set_dev(gl.dev);
-        k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
-        CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
-        CK(cudaStreamSynchronize(gl.s));
         int id = 0;
-        std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
-        const float prob = gl.h_top_pair[1];
+        float prob = 0.0f;
+        std::vector<float> row;                           // the step's full logits (optional output)
+        std::vector<std::pair<int, double>> d;            // the step's q (sampled branch only)
+        if (sampled) {
+            row.resize((size_t) V);
+            set_dev(gl.dev);
+            CK(cudaMemcpyAsync(row.data(), lg, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaStreamSynchronize(gl.s));
+            d = draft_dist_host(row.data(), V, temperature, top_k, top_p);
+            id = draft_draw(d, *rng);
+            prob = (float) draft_prob(d, id);
+        } else {
+            set_dev(gl.dev);
+            k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
+            CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaStreamSynchronize(gl.s));
+            std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
+            prob = gl.h_top_pair[1];
+            if (draft_logits_out) {
+                row.resize((size_t) V);
+                CK(cudaMemcpyAsync(row.data(), lg, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
+                CK(cudaStreamSynchronize(gl.s));
+            }
+        }
         if (id < 0 || id >= c_.vocab || !std::isfinite(prob)) break;
         if (i == 0 && floor0 > 0.0f && prob < floor0) break;
         cum_p *= prob;
         if (i > 0 && cum_min > 0.0f && cum_p < cum_min) break;
         drafts.push_back(id);
         confs.push_back(prob);
-        if (draft_logits_out) {
-            std::vector<float> row((size_t) c_.vocab);
-            CK(cudaMemcpyAsync(row.data(), lg, (size_t) c_.vocab * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
-            CK(cudaStreamSynchronize(gl.s));
-            draft_logits_out->push_back(std::move(row));
-        }
+        if (sampled) draft_dists_out->push_back(std::move(d));
+        if (draft_logits_out && !row.empty()) draft_logits_out->push_back(std::move(row));
         if (prob < floor || (cum_min > 0.0f && cum_p < cum_min) || i + 1 == max_k) break;
         CK(cudaMemcpyAsync(mtp_.h_tmp, gl.hn, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, gl.s));
         cur_h = mtp_.h_tmp;
@@ -6916,13 +7065,12 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
-    const size_t lat_row_b = o_.kv_q8 ? (size_t) c.kv_lora + (size_t) (c.kv_lora / 32) * 2
-                                      : (size_t) c.kv_lora * sizeof(uint16_t);
+    const size_t lat_row_b = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, c.kv_lora);
     const size_t n_tok = tokens.size();
     snap.tokens = tokens;
     snap.pics = pics;
     snap.rope_delta = rope_delta_;
-    snap.kv_q8 = o_.kv_q8;
+    snap.kv_q8 = kv_format_code(o_.kv_fmt, o_.kv_q8);
     snap.states.clear();
     snap.convs.clear();
     snap.mla_lat.clear();
@@ -6996,7 +7144,7 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
     }
 }
 
-void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
+void Model::restore_kda_snapshot(const KdaSnapshot& snap, bool kda_only) {
     // Under paging, a contiguous mla_lat/mla_kpe payload cannot be written to the pool base:
     // logical rows live in per-session physical segments.  Such snapshots must be converted
     // via paging_promote_prefix() + paging_import_prefix() instead.  KDA-only snapshots
@@ -7010,7 +7158,7 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
     const size_t max_lat_bytes = (size_t) o_.ctx * (size_t) restore_expect_.mla_lat_row_bytes;
     const size_t max_kpe_elems = (size_t) o_.ctx * (size_t) c.n_rot;
-    if (snap.kv_q8 != o_.kv_q8 || snap.states.size() != restore_expect_.n_kda_layers ||
+    if (snap.kv_q8 != kv_format_code(o_.kv_fmt, o_.kv_q8) || snap.states.size() != restore_expect_.n_kda_layers ||
         snap.convs.size() != restore_expect_.n_kda_layers) {
         throw std::runtime_error("restore_kda_snapshot: layer or KV format mismatch");
     }
@@ -7018,7 +7166,7 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
         if (snap.states[i].size() != st_elems || snap.convs[i].size() != cs_elems)
             throw std::runtime_error("restore_kda_snapshot: KDA buffer size mismatch");
     }
-    if (!snap.mla_lat.empty()) {
+    if (!kda_only && !snap.mla_lat.empty()) {
         if (snap.mla_lat.size() != restore_expect_.n_mla_layers || snap.mla_kpe.size() != restore_expect_.n_mla_layers)
             throw std::runtime_error("restore_kda_snapshot: MLA layer count mismatch");
         for (size_t i = 0; i < snap.mla_lat.size(); ++i) {
@@ -7035,7 +7183,7 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
             CK(cudaMemcpyAsync(l.state, snap.states[ki].data(), st_elems * sizeof(float), cudaMemcpyHostToDevice, gp.s));
             CK(cudaMemcpyAsync(l.conv_state, snap.convs[ki].data(), cs_elems * sizeof(float), cudaMemcpyHostToDevice, gp.s));
             ++ki;
-        } else if (mi < snap.mla_lat.size() && !snap.mla_lat[mi].empty()) {
+        } else if (!kda_only && mi < snap.mla_lat.size() && !snap.mla_lat[mi].empty()) {
             CK(cudaMemcpyAsync(l.lat, snap.mla_lat[mi].data(), snap.mla_lat[mi].size(), cudaMemcpyHostToDevice, gp.s));
             CK(cudaMemcpyAsync(l.k_pe, snap.mla_kpe[mi].data(), snap.mla_kpe[mi].size() * sizeof(uint16_t),
                                cudaMemcpyHostToDevice, gp.s));
@@ -7050,6 +7198,12 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     images_.clear();
     mtp_done_ = 0;
     mtp_tokens_ = snap.tokens;
+    {
+        // The batched prefill now reads a restored cache correctly for every KV format (the 4-bit
+        // formats take the tiled path); keep the per-token workaround only as an opt-in escape hatch.
+        const char* sp = std::getenv("LING_STEP_PREFILL_ONCE");
+        step_prefill_once_ = (sp != nullptr && sp[0] == '1');
+    }
 }
 
 bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const {
@@ -7092,14 +7246,68 @@ bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, s
             std::vector<uint8_t> payload;
             if (!paging_restore::pack_segment_payload(restore_expect_, lat, kpe, cnt, payload, err)) return false;
             const std::string h = paging_restore::segment_hash(payload);
-            if (!paging_restore::save_segment_file(root, h, restore_expect_, cnt, payload, err, cap_b)) return false;
+            if (!paging_restore::save_segment_file(root, h, restore_expect_, cnt, payload, err, /*max_dir_bytes=*/0)) return false;
             ck.segs.push_back({h, (int) cnt});
         }
-        if (!paging_restore::save_checkpoint_file(root, ck, restore_expect_, err, cap_b)) return false;
+        if (!paging_restore::save_checkpoint_file(root, ck, restore_expect_, err, /*max_dir_bytes=*/0)) return false;
+        // SQLite index: record this checkpoint (prefix tree + usage + segment refs) and evict
+        // leaf-first if the directory exceeds the cap.  Best-effort: a broken index never blocks
+        // the snapshot write itself (the plain mtime cap still applies inside save_checkpoint_file).
+        {
+            const std::string rid = paging_restore::detail::checkpoint_hash(ck, restore_expect_);
+            const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            kv_index::CkptRow row;
+            row.rid = rid;
+            row.n_tokens = (uint32_t) n_tok;
+            row.last_used_ms = now_ms;
+            row.created_ms = now_ms;
+            row.tokens.assign(ck.tokens.begin(), ck.tokens.end());
+            std::error_code fec;
+            const auto ckpt_p = std::filesystem::path(root) / "ckpt" / (rid + ".ckpt");
+            const uint64_t cb = (uint64_t) std::filesystem::file_size(ckpt_p, fec);
+            row.ckpt_bytes = fec ? 0 : cb;
+            for (const auto& sr : ck.segs) {
+                std::error_code sec;
+                const auto sp = std::filesystem::path(root) / "segments" / (sr.hash16 + ".seg");
+                const uint64_t sb = (uint64_t) std::filesystem::file_size(sp, sec);
+                row.segs.push_back({sr.hash16, sec ? 0 : sb});
+            }
+            kv_index::Db idx;
+            std::string ierr;
+            if (idx.open(root, ierr)) {
+                if (!idx.upsert_ckpt(std::move(row), ierr)) {
+                    std::fprintf(stderr, "ling kv-index: upsert skipped: %s\n", ierr.c_str());
+                } else if (!idx.evict(cap_b, 0, rid, nullptr, ierr)) {
+                    std::fprintf(stderr, "ling kv-index: evict skipped: %s\n", ierr.c_str());
+                }
+            }
+        }
         return true;
     }
 
     return sys::save_restore_file(snap, restore_expect_, dir, cap_b, err);
+}
+
+// Called when a request arrives: refresh the usage of every disk checkpoint whose token
+// prefix this request covers.  Ancestors are covered implicitly (shorter prefix), descendants
+// are not (the request ends at its own length) -- the "refresh upward, never downward" rule.
+void Model::touch_restore_usage(const std::vector<int>& tokens) const {
+    if (tokens.empty()) return;
+    // Only the paging root carries the SQLite index.  A plain --restore-dir (self-contained .lingrp
+    // files, mtime cap) has no kv_ckpt rows; opening it here used to create an empty index.db and pay
+    // a SQLite open on every request.
+    const char* pd = std::getenv("MAYA_LING_PAGING_DIR");
+    if (!pd || !*pd) return;
+    const std::string root = pd;
+    if (root.empty()) return;
+    kv_index::Db idx;
+    std::string err;
+    if (!idx.open(root, err)) return;
+    std::vector<int32_t> ids(tokens.begin(), tokens.end());
+    const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    (void) idx.touch(ids, now_ms, nullptr, err);
 }
 
 bool Model::load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
@@ -7112,8 +7320,34 @@ bool Model::load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& 
     // KV segment paging fallback: reassemble a KdaSnapshot from content-addressed segments + ckpt.
     if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) {
         const std::string root = pd;
+        // The SQLite index is the single source of truth.  If index.db is missing or
+        // unreadable, every cached checkpoint in this directory is treated as expired.
+        // GC then expires checkpoints whose segments are missing/corrupt (and, transitively,
+        // their descendants) and deletes orphan files, so a stale directory self-heals.
+        kv_index::Db idx;
+        std::string ierr;
+        if (!idx.open(root, ierr)) {
+            if (skipped_logs)
+                skipped_logs->push_back("ling paging: index.db unavailable (" + ierr + "); all cached checkpoints expired");
+            return false;
+        }
+        size_t expired = 0, gcfiles = 0;
+        if (!idx.gc(root, paging_restore::verify_segment_file, &expired, &gcfiles, ierr)) {
+            if (skipped_logs) skipped_logs->push_back("ling paging: gc failed: " + ierr);
+        } else if (expired > 0 || gcfiles > 0) {
+            std::fprintf(stderr, "ling paging: gc expired %zu ckpt(s), removed %zu file(s)\n", expired, gcfiles);
+        }
+        std::vector<kv_index::CkptRow> irows;
+        if (!idx.load_all(irows, ierr)) {
+            if (skipped_logs) skipped_logs->push_back("ling paging: index read failed: " + ierr);
+            return false;
+        }
+        std::vector<std::string> allowed;
+        allowed.reserve(irows.size());
+        for (const auto& r : irows) allowed.push_back(r.rid);
         std::vector<paging_restore::SegCheckpoint> cks;
-        if (!paging_restore::load_checkpoint_dir(root, restore_expect_, cks, skipped_logs, cap_b)) return false;
+        if (!paging_restore::load_checkpoint_dir(root, restore_expect_, cks, skipped_logs, /*max_dir_bytes=*/0,
+                                                 &allowed)) return false;
         const uint32_t n_mla = restore_expect_.n_mla_layers;
         for (auto& ck : cks) {
             KdaSnapshot snap;

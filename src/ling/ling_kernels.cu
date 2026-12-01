@@ -43,6 +43,346 @@ __device__ __forceinline__ float warp_max_f(float v) {
     return v;
 }
 
+// ---- Opt-in 4-bit rotated latent KV codec (NVFP4 / rk4v4, scheme A) -------------------------
+// Ported from ninfer (Apache-2.0) via PoC tests/ling_kv_quant_poc.cuh. Scheme A: store applies a
+// normalized H256 rotation to each 256-dim half of the D512 latent; every decode point applies the
+// same rotation again (H is self-inverse) so Q / output / weights / attention stay untouched.
+// CUDA-only (needs cuda_fp4.h / cuda_fp8.h); HIP builds keep these functions absent and the k4
+// dispatch points never select them.
+#if !defined(MAYA_USE_HIP)
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+
+__device__ __forceinline__ std::uint8_t k4_nvfp4_encode_scale(float bounded) {
+    return __nv_cvt_float_to_fp8(bounded, __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ float k4_nvfp4_decode_scale(std::uint8_t s) {
+    __nv_fp8_e4m3 e; e.__x = s;
+    return static_cast<float>(e);
+}
+__device__ __forceinline__ std::uint8_t k4_nvfp4_pack_e2m1x2(float2 p) {
+    __nv_fp4x2_e2m1 e(p);
+    return e.__x;
+}
+__device__ __forceinline__ float2 k4_nvfp4_decode_e2m1x2(std::uint8_t b) {
+    __nv_fp4x2_e2m1 e; e.__x = b;
+    return static_cast<float2>(e);
+}
+
+// Quantize 16 floats -> 8 E2M1 code bytes + 1 E4M3 scale byte (per-group, no matrix divisor).
+__device__ __forceinline__ void k4_nvfp4_quant16(const float* x, std::uint8_t* code8,
+                                                  std::uint8_t& scale) {
+    float am = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) am = fmaxf(am, fabsf(x[i]));
+    if (am == 0.0f) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) code8[i] = 0;
+        scale = 0;
+        return;
+    }
+    const float raw = __fdiv_rn(am, 6.0f);
+    const float bounded = fminf(448.0f, fmaxf(0x1p-9f, raw));
+    scale = k4_nvfp4_encode_scale(bounded);
+    const float rs = k4_nvfp4_decode_scale(scale);
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        code8[p] = k4_nvfp4_pack_e2m1x2(make_float2(__fdiv_rn(x[2*p], rs), __fdiv_rn(x[2*p+1], rs)));
+    }
+}
+__device__ __forceinline__ void k4_nvfp4_dequant16(const std::uint8_t* code8, std::uint8_t scale,
+                                                    float* out) {
+    const float rs = k4_nvfp4_decode_scale(scale);
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 v = k4_nvfp4_decode_e2m1x2(code8[p]);
+        out[2*p] = v.x * rs;
+        out[2*p+1] = v.y * rs;
+    }
+}
+
+// rk4v4: 4-bit Lloyd-Max index (sign<<3 | magnitude 0..7), G64 FP16 least-squares scale.
+__device__ __forceinline__ int k4_lloyd4_mag(float z) {
+    const float a = fabsf(z);
+    int m = 0;
+    m += a >= 0.25825f; m += a >= 0.52245f; m += a >= 0.79960f;
+    m += a >= 1.09930f; m += a >= 1.43715f; m += a >= 1.84355f; m += a >= 2.40080f;
+    return m;
+}
+__device__ __forceinline__ int k4_lloyd4_code(int index) {
+    constexpr int codes[8] = {6, 18, 31, 44, 58, 75, 96, 127};
+    return (index & 8) != 0 ? -codes[index & 7] : codes[index & 7];
+}
+__device__ __forceinline__ void k4_rk4v4_quant64(const float* x, std::uint8_t* code32,
+                                                  __half& scale) {
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 64; ++i) ss = __fadd_rn(ss, __fmul_rn(x[i], x[i]));
+    const float rms = __fsqrt_rn(__fmul_rn(ss, 1.0f / 64.0f));
+    const float inv = rms > 0.0f ? __fdiv_rn(1.0f, rms) : 0.0f;
+    float xc = 0.0f, cc = 0.0f;
+    int idx[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) {
+        const int ix = (x[i] < 0.0f ? 8 : 0) | k4_lloyd4_mag(__fmul_rn(x[i], inv));
+        idx[i] = ix;
+        const float c = (float) k4_lloyd4_code(ix);
+        xc = __fadd_rn(xc, __fmul_rn(x[i], c));
+        cc = __fadd_rn(cc, __fmul_rn(c, c));
+    }
+    scale = __float2half_rn(cc > 0.0f ? __fdiv_rn(xc, cc) : 0.0f);
+#pragma unroll
+    for (int p = 0; p < 32; ++p)
+        code32[p] = (std::uint8_t) ((idx[2*p] & 0x0f) | ((idx[2*p+1] & 0x0f) << 4));
+}
+__device__ __forceinline__ void k4_rk4v4_dequant64(const std::uint8_t* code32, __half scale,
+                                                    float* out) {
+    const float s = __half2float(scale);
+#pragma unroll
+    for (int p = 0; p < 32; ++p) {
+        out[2*p] = (float) k4_lloyd4_code(code32[p] & 0x0f) * s;
+        out[2*p+1] = (float) k4_lloyd4_code((code32[p] >> 4) & 0x0f) * s;
+    }
+}
+
+// Full-row scheme-A roundtrip helpers used by writer and prefill decoder.
+// k4_nvfp4_store_row: 512 floats in smem -> 288B coded row (writer, store-time rotation).
+__device__ __forceinline__ void k4_nvfp4_store_row(const float* srow, std::uint8_t* coded) {
+    // srow is a 512-float shared array (two halves). Rotate each half, then quantize.
+    float v[256];
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+        for (int i = 0; i < 256; ++i) v[i] = srow[half * 256 + i];
+        // H256 via registers (butterfly over the 256 values held by this thread)
+#pragma unroll
+        for (int stride = 1; stride < 256; stride <<= 1)
+#pragma unroll
+            for (int base = 0; base < 256; base += stride << 1)
+#pragma unroll
+                for (int j = 0; j < stride; ++j) {
+                    float a = v[base+j], b = v[base+j+stride];
+                    v[base+j] = a + b; v[base+j+stride] = a - b;
+                }
+#pragma unroll
+        for (int i = 0; i < 256; ++i) v[i] *= 0x1p-4f;
+        std::uint8_t* codes = coded + half * 144;
+        std::uint8_t* scales = codes + 128;
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            float tmp[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) tmp[j] = v[g*16+j];
+            std::uint8_t sc;
+            k4_nvfp4_quant16(tmp, codes + g*8, sc);
+            scales[g] = sc;
+        }
+    }
+}
+
+// k4_rk4v4_store_row: 512 floats in smem -> 272B coded row (2×(128 code + 4×__half scale)).
+__device__ __forceinline__ void k4_rk4v4_store_row(const float* srow, std::uint8_t* coded) {
+    float v[256];
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+        for (int i = 0; i < 256; ++i) v[i] = srow[half * 256 + i];
+#pragma unroll
+        for (int stride = 1; stride < 256; stride <<= 1)
+#pragma unroll
+            for (int base = 0; base < 256; base += stride << 1)
+#pragma unroll
+                for (int j = 0; j < stride; ++j) {
+                    float a = v[base+j], b = v[base+j+stride];
+                    v[base+j] = a + b; v[base+j+stride] = a - b;
+                }
+#pragma unroll
+        for (int i = 0; i < 256; ++i) v[i] *= 0x1p-4f;
+        std::uint8_t* codes = coded + half * 136;
+        __half* scales = reinterpret_cast<__half*>(codes + 128);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float tmp[64];
+#pragma unroll
+            for (int j = 0; j < 64; ++j) tmp[j] = v[g*64+j];
+            __half sc;
+            k4_rk4v4_quant64(tmp, codes + g*32, sc);
+            scales[g] = sc;
+        }
+    }
+}
+
+// Decode-side scheme A: 288/272B coded row -> 512 floats (dequant -> H256 un-rotate in place).
+// Result is written as FP16 by the caller's vector store. Single-thread, pairs with the writer.
+__device__ __forceinline__ void k4_nvfp4_load_row(const std::uint8_t* coded, float* vout) {
+    for (int half = 0; half < 2; ++half) {
+        const std::uint8_t* codes = coded + half * 144;
+        const std::uint8_t* scales = codes + 128;
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            float tmp[16];
+            k4_nvfp4_dequant16(codes + g*8, scales[g], tmp);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) vout[half*256 + g*16 + j] = tmp[j];
+        }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float* v = vout + half * 256;
+#pragma unroll
+        for (int stride = 1; stride < 256; stride <<= 1)
+#pragma unroll
+            for (int base = 0; base < 256; base += stride << 1)
+#pragma unroll
+                for (int j = 0; j < stride; ++j) {
+                    float a = v[base+j], b = v[base+j+stride];
+                    v[base+j] = a + b; v[base+j+stride] = a - b;
+                }
+#pragma unroll
+        for (int i = 0; i < 256; ++i) v[i] *= 0x1p-4f;
+    }
+}
+
+__device__ __forceinline__ void k4_rk4v4_load_row(const std::uint8_t* coded, float* vout) {
+    for (int half = 0; half < 2; ++half) {
+        const std::uint8_t* codes = coded + half * 136;
+        const __half* scales = reinterpret_cast<const __half*>(codes + 128);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float tmp[64];
+            k4_rk4v4_dequant64(codes + g*32, scales[g], tmp);
+#pragma unroll
+            for (int j = 0; j < 64; ++j) vout[half*256 + g*64 + j] = tmp[j];
+        }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float* v = vout + half * 256;
+#pragma unroll
+        for (int stride = 1; stride < 256; stride <<= 1)
+#pragma unroll
+            for (int base = 0; base < 256; base += stride << 1)
+#pragma unroll
+                for (int j = 0; j < stride; ++j) {
+                    float a = v[base+j], b = v[base+j+stride];
+                    v[base+j] = a + b; v[base+j+stride] = a - b;
+                }
+#pragma unroll
+        for (int i = 0; i < 256; ++i) v[i] *= 0x1p-4f;
+    }
+}
+
+
+
+// Dequant-only variants (NO un-rotation): used by the warp-parallel path, which applies H256
+// via warp shuffle itself. Calling load_row here would rotate twice (H·H=I) and corrupt values.
+__device__ __forceinline__ void k4_nvfp4_dequant_row(const std::uint8_t* coded, float* vout) {
+    for (int half = 0; half < 2; ++half) {
+        const std::uint8_t* codes = coded + half * 144;
+        const std::uint8_t* scales = codes + 128;
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            float tmp[16];
+            k4_nvfp4_dequant16(codes + g*8, scales[g], tmp);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) vout[half*256 + g*16 + j] = tmp[j];
+        }
+    }
+}
+__device__ __forceinline__ void k4_rk4v4_dequant_row(const std::uint8_t* coded, float* vout) {
+    for (int half = 0; half < 2; ++half) {
+        const std::uint8_t* codes = coded + half * 136;
+        const __half* scales = reinterpret_cast<const __half*>(codes + 128);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float tmp[64];
+            k4_rk4v4_dequant64(codes + g*32, scales[g], tmp);
+#pragma unroll
+            for (int j = 0; j < 64; ++j) vout[half*256 + g*64 + j] = tmp[j];
+        }
+    }
+}
+
+
+// Warp-parallel dequant: all 32 lanes cooperate instead of lane0 serial. Writes the row in
+// natural order into sbuf; the H256 shuffle path below reads sbuf[half*256 + lane + 32*r].
+// Dequant-ONLY (no un-rotation) — the warp shuffle applies H256, so rotating here would double.
+__device__ __forceinline__ void k4_nvfp4_dequant_row_warp(const std::uint8_t* coded,
+                                                          float* sbuf, int lane) {
+    // 512 values = 2 halves x 16 groups x 16 values -> one (half, group) per lane.
+    const int half = lane >> 4;                          // 0..1
+    const int gin  = lane & 15;                          // 0..15
+    const std::uint8_t* codes = coded + half * 144 + gin * 8;    // 8 E2M1 code bytes
+    const std::uint8_t scale  = coded[half * 144 + 128 + gin];   // E4M3 scale byte
+    float tmp[16];
+    k4_nvfp4_dequant16(codes, scale, tmp);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) sbuf[half * 256 + gin * 16 + j] = tmp[j];
+}
+__device__ __forceinline__ void k4_rk4v4_dequant_row_warp(const std::uint8_t* coded,
+                                                          float* sbuf, int lane) {
+    // 512 values = 2 halves x 4 groups x 64 values; split each group across 4 lanes (16 val/lane).
+    const int g   = lane >> 2;                           // 0..7 global group
+    const int sub = lane & 3;                            // 0..3 chunk within group
+    const int half = g >> 2;                             // 0..1
+    const int gin  = g & 3;                              // 0..3 group within half
+    const std::uint8_t* codes = coded + half * 136 + gin * 32 + sub * 8;
+    const float s = __half2float(*(const __half*)(coded + half * 136 + 128 + gin * 2));
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const std::uint8_t b = codes[p];
+        sbuf[half * 256 + gin * 64 + sub * 16 + 2*p]     = (float) k4_lloyd4_code(b & 0x0f) * s;
+        sbuf[half * 256 + gin * 64 + sub * 16 + 2*p + 1] = (float) k4_lloyd4_code((b >> 4) & 0x0f) * s;
+    }
+}
+
+// Warp-parallel scheme-A decode: one warp decodes one 512-lane row via warp-shuffle H256.
+// `sbuf` is a per-warp 512-float scratch (caller passes s4buf[warp_id]); `lane` is threadIdx.x & 31.
+// Step 1: all 32 lanes dequantize the coded row into sbuf in parallel (one group per lane).
+// Step 2: all 32 lanes cooperate on each 256-half: lane l holds 8 values at l+32*r (r=0..7).
+//         H256 = 5 cross-lane xor-shuffle stages (stride 1..16) on the 8 columns + 3 intra-lane
+//         butterfly stages (span 1,2,4) + x1/16. Result written straight to `dst`.
+__device__ __forceinline__ void k4_load_row_warp(const std::uint8_t* rec, int kv_fmt,
+                                                  float* sbuf, __half* dst, int lane) {
+#if !defined(MAYA_USE_HIP)
+    // All 32 lanes dequantize in parallel (each writes 16 distinct sbuf slots).
+    if (kv_fmt == 1) k4_nvfp4_dequant_row_warp(rec, sbuf, lane);
+    else             k4_rk4v4_dequant_row_warp(rec, sbuf, lane);
+    __syncwarp();
+    constexpr unsigned FULL = 0xffffffffu;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float v[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) v[r] = sbuf[half * 256 + lane + 32 * r];
+        // 5 cross-lane butterfly stages on the 8 independent columns
+#pragma unroll
+        for (int stride = 1; stride <= 16; stride <<= 1) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float peer = __shfl_xor_sync(FULL, v[r], stride);
+                v[r] = (lane & stride) == 0 ? v[r] + peer : peer - v[r];
+            }
+        }
+        // 3 intra-lane butterfly stages (span 1,2,4)
+#pragma unroll
+        for (int span = 1; span < 8; span <<= 1) {
+#pragma unroll
+            for (int base = 0; base < 8; base += 2 * span) {
+#pragma unroll
+                for (int off = 0; off < span; ++off) {
+                    const float a = v[base + off], b = v[base + off + span];
+                    v[base + off] = a + b; v[base + off + span] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) dst[half * 256 + lane + 32 * r] = __float2half_rn(v[r] * 0x1p-4f);
+    }
+#endif
+}
+
+#endif  // !MAYA_USE_HIP
+
+
 __device__ __forceinline__ float sigmoid_exact(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ void q8_store_warp(float v, size_t at, int8_t* __restrict__ q, float* __restrict__ d) {
@@ -476,8 +816,11 @@ __global__ void __launch_bounds__(256)
                           float eps, const int* __restrict__ pos_dev, int p0, float base, void* __restrict__ lat,
                           int lat_q8, uint16_t* __restrict__ k_pe, const int* __restrict__ rope_delta_dev,
                           const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
-                          const int* __restrict__ store_page) {
+                          const int* __restrict__ store_page, int kv_fmt) {
     __shared__ float sred[8];
+#if !defined(MAYA_USE_HIP)
+    __shared__ float s4[512];  // 4-bit store staging (y = x*r*w for the whole row)
+#endif
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int row = kv_lora + n_rot;
@@ -499,6 +842,20 @@ __global__ void __launch_bounds__(256)
     __syncthreads();
     const float r = rsqrtf(sred[0] / (float) kv_lora + eps);
 
+#if !defined(MAYA_USE_HIP)
+    if (kv_fmt != 0) {
+        // Opt-in 4-bit rotated latent. All threads compute y=x*r*w into smem, then lane 0
+        // performs the (single-thread) H256 butterfly + quantization. Writer is not the hot path.
+        for (int i = tid; i < kv_lora; i += blockDim.x) s4[i] = x[i] * r * w[i];
+        __syncthreads();
+        if (tid == 0) {
+            std::uint8_t* row = (std::uint8_t*) lat + (size_t) sp * (kv_fmt == 1 ? 288 : 272);
+            if (kv_fmt == 1) k4_nvfp4_store_row(s4, row);
+            else             k4_rk4v4_store_row(s4, row);
+        }
+        __syncthreads();
+    } else
+#endif
     if (!lat_q8) {
         __half* dst = (__half*) lat + (size_t) sp * kv_lora;
         for (int i = tid; i < kv_lora; i += blockDim.x) dst[i] = __float2half_rn(x[i] * r * w[i]);
@@ -840,14 +1197,28 @@ __global__ void __launch_bounds__(256)
 }
 
 __global__ void __launch_bounds__(256)
-    lat_q8_to_f16_kernel(const uint8_t* __restrict__ lat, int k0, int kv_lora, uint16_t* __restrict__ out16) {
+    lat_q8_to_f16_kernel(const uint8_t* __restrict__ lat, int k0, int kv_lora, uint16_t* __restrict__ out16,
+                         int kv_fmt) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
+    __half* dst = (__half*) out16 + (size_t) r * kv_lora;
+#if !defined(MAYA_USE_HIP)
+    if (kv_fmt != 0) {
+        if (tid == 0) {
+            float v[512];
+            const std::uint8_t* rec = lat + (size_t) (k0 + r) * (kv_fmt == 1 ? 288 : 272);
+            if (kv_fmt == 1) k4_nvfp4_load_row(rec, v);
+            else             k4_rk4v4_load_row(rec, v);
+#pragma unroll
+            for (int i = 0; i < 512; ++i) dst[i] = __float2half_rn(v[i]);
+        }
+        return;
+    }
+#endif
     const size_t rec_bytes = (size_t) kv_lora + (size_t) (kv_lora / 32) * 2;
     const uint8_t* rec = lat + (size_t) (k0 + r) * rec_bytes;
     const int8_t* q = (const int8_t*) rec;
     const __half* scales = (const __half*) (rec + kv_lora);
-    __half* dst = (__half*) out16 + (size_t) r * kv_lora;
     for (int i = tid; i < kv_lora; i += blockDim.x) {
         const float v = (float) q[i] * __half2float(scales[i >> 5]);
         dst[i] = __float2half_rn(v);
@@ -1362,7 +1733,12 @@ constexpr int kMlaPart = kMlaLora + 4;
 
 template <int TILE>
 constexpr size_t mla_wmma_smem_bytes() {
-    return (size_t) 32 * kMlaK * 2 + (size_t) TILE * kMlaK * 2 + (size_t) 8 * 256 * 4 + (size_t) 32 * TILE * 2 + 512;
+    // The last 16 KiB is the warp-parallel 4-bit dequant scratch (8 warps x 512 floats).  Keep it in
+    // dynamic smem: a __shared__ array counts as static smem, which the tile probe below ignored, so
+    // TILE=32 silently fell back to 16 (84,480 + 17,408 > 101,376 optin on a 5090).  Dynamic:
+    // 84,480 + 16,384 = 100,864 <= 101,376, so TILE=32 stays available for every KV format.
+    return (size_t) 32 * kMlaK * 2 + (size_t) TILE * kMlaK * 2 + (size_t) 8 * 256 * 4 + (size_t) 32 * TILE * 2 +
+           512 + (size_t) 8 * 512 * 4;
 }
 
 __device__ __forceinline__ int mla_num_splits(int n, int tile, int s_max) {
@@ -1374,7 +1750,8 @@ template <int LQ8, int TILE>
 __global__ void __launch_bounds__(256, 1)
     mla_dec_wmma_kernel(const float* __restrict__ q_abs, const float* __restrict__ q, int q_stride, int q_pe_off,
                         const void* __restrict__ lat, const uint16_t* __restrict__ k_pe, int n_sel_cap,
-                        const int* __restrict__ n_sel_dev, int T, float scale, int s_max, float* __restrict__ part) {
+                        const int* __restrict__ n_sel_dev, int T, float scale, int s_max, float* __restrict__ part,
+                        int kv_fmt) {
 #if __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char smem[];
@@ -1385,6 +1762,9 @@ __global__ void __launch_bounds__(256, 1)
     float* sM = (float*) (sP + 32 * TILE);                                         // [32]
     float* sSum = sM + 32;                                                         // [32]
     float* sAlpha = sSum + 32;                                                     // [32]
+#if !defined(MAYA_USE_HIP)
+    float* s4buf = (float*) (sAlpha + 32);  // warp-parallel 4-bit dequant scratch (one 512-row per warp)
+#endif
 
     const int b = blockIdx.x;
     const int tok = blockIdx.y;
@@ -1447,6 +1827,14 @@ __global__ void __launch_bounds__(256, 1)
             __half* dst = sL + (size_t) c * kMlaK;
             const int pos = k_base + c;
             if (pos < n) {
+#if !defined(MAYA_USE_HIP)
+                if (kv_fmt != 0) {
+                    // 4-bit rotated latent: whole warp decodes one row + un-rotates via warp
+                    // shuffle (scheme A). `w` indexes the per-warp scratch; each warp owns its c.
+                    const std::uint8_t* rec = (const std::uint8_t*) lat + (size_t) pos * (kv_fmt == 1 ? 288 : 272);
+                    k4_load_row_warp(rec, kv_fmt, s4buf + (size_t) (w & 7) * 512, dst, lane);
+                } else
+#endif
                 if constexpr (LQ8 == 0) {
                     const uint4* src_lat = (const uint4*) ((const __half*) lat + (size_t) pos * kMlaLora);
                     uint4* dst_lat = (uint4*) dst;
@@ -2459,11 +2847,11 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
                     const int* rope_delta_dev, const int* mrope_pos, int mrope_hw, int mrope_stride,
-                    const int* store_page) {
+                    const int* store_page, int kv_fmt) {
     if (T <= 0) return;
     kv_store_split_kernel<<<(unsigned) T, 256, 0, s>>>(kv_in, kv_lora, n_rot, kv_a_norm, eps, pos_dev, p0, base, lat,
                                                        lat_q8 ? 1 : 0, k_pe, rope_delta_dev, mrope_pos, mrope_hw,
-                                                       mrope_stride > 0 ? mrope_stride : T, store_page);
+                                                       mrope_stride > 0 ? mrope_stride : T, store_page, kv_fmt);
 }
 
 void mla_q_prep(float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, const int* pos_dev, int p0,
@@ -2530,9 +2918,9 @@ void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int q
         mrope_stride > 0 ? mrope_stride : T);
 }
 
-void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s) {
+void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s, int kv_fmt) {
     if (BK <= 0) return;
-    lat_q8_to_f16_kernel<<<(unsigned) BK, 256, 0, s>>>((const uint8_t*) lat, k0, kv_lora, out16);
+    lat_q8_to_f16_kernel<<<(unsigned) BK, 256, 0, s>>>((const uint8_t*) lat, k0, kv_lora, out16, kv_fmt);
 }
 
 // Gather BK logical KV rows [k0, k0+BK) into a contiguous staging buffer via the page table.
@@ -2608,6 +2996,7 @@ void mla_dec_wmma_init() {
     (void) mla_dec_dev_sms();
     const int t0 = mla_dec_wmma_tile_ok<0>();
     const int t1 = mla_dec_wmma_tile_ok<1>();
+    std::fprintf(stderr, "mla_dec_wmma: tile f16=%d q8=%d\n", t0, t1);
     if (t0 != 0) (void) mla_dec_hg_ok<0>(t0);
     if (t1 != 0) (void) mla_dec_hg_ok<1>(t1);
 }
@@ -2616,14 +3005,17 @@ void mla_dec_wmma_one_block(bool on) { g_mla_dec_one_block = on; }
 
 bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
                   const uint16_t* k_pe, int n_sel_cap, const int* n_sel_dev, int T, int n_head, int kv_lora,
-                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s) {
+                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt) {
     if (T <= 0 || n_head != 32 || kv_lora != kMlaLora || qk_rope != 64) return false;
     const int tile = lat_q8 != 0 ? mla_dec_wmma_tile_ok<1>() : mla_dec_wmma_tile_ok<0>();
     if (tile == 0) return false;
     const int sms = mla_dec_dev_sms();
     const int s_max = std::min(kMlaMaxSplitsM, std::max(1, sms / 4));
     const dim3 grid((unsigned) s_max, (unsigned) T);
-    if (!g_mla_dec_one_block && (lat_q8 != 0 ? mla_dec_hg_ok<1>(tile) : mla_dec_hg_ok<0>(tile))) {
+    // 4-bit rotated latent uses the base 8-warp kernel (kv_fmt arg); the hg variant is not wired
+    // for it, so skip the hg path when kv_fmt != 0.
+    if (kv_fmt == 0 && !g_mla_dec_one_block &&
+        (lat_q8 != 0 ? mla_dec_hg_ok<1>(tile) : mla_dec_hg_ok<0>(tile))) {
         // Halves of the context columns as blocks of their own where the head groups alone leave SMs idle (a single
         // row, or a short window, on a large GPU): the same bits, more of the GPU reading the cache
         const bool halves = s_max * T * 2 < sms;
@@ -2640,20 +3032,25 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
     } else if (tile == 32) {
         if (lat_q8 != 0)
             mla_dec_wmma_kernel<1, 32><<<grid, 256, mla_wmma_smem_bytes<32>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, 0);
         else
             mla_dec_wmma_kernel<0, 32><<<grid, 256, mla_wmma_smem_bytes<32>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, kv_fmt);
     } else {
         if (lat_q8 != 0)
             mla_dec_wmma_kernel<1, 16><<<grid, 256, mla_wmma_smem_bytes<16>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, 0);
         else
             mla_dec_wmma_kernel<0, 16><<<grid, 256, mla_wmma_smem_bytes<16>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, kv_fmt);
     }
     mla_dec_wmma_combine_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(part, n_sel_cap, n_sel_dev, T,
                                                                                       n_head, tile, s_max, ctx);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "[ling] mla_dec_wmma launch failed: %s\n", cudaGetErrorString(err));
+        return false;   // the caller falls back to glmd::mla_dec
+    }
     return true;
 }
 

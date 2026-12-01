@@ -3298,7 +3298,13 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
     DS4_IQ_SWITCH_MV(type, FR_)
 #undef FR_
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t fe = cudaGetLastError();
+    if (fe != cudaSuccess) {
+        std::fprintf(stderr, "iq::f16_rows failed: type=%d k=%d n=%d err=%s\n", type, k, n, cudaGetErrorString(fe));
+        cudaGetLastError();
+        return false;
+    }
+    return true;
 }
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s) {
     pdl_launch(gather_f16_kernel, grid_for((long long) n * (k / 8)), kThreads, 0, s, x, ldx, idx, n, k, dst);

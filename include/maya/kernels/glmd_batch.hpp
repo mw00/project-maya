@@ -198,8 +198,10 @@ struct MlaPrompt {
     const float* q_abs = nullptr;   // (kv_lora, n_head) per row, rows n_head * kv_lora apart
     const float* q = nullptr;       // (q_stride, n_head) per row, q_pe at q_pe_off (roped); unused when qk_rope 0
     int q_stride = 256, q_pe_off = 192;
-    const void* lat = nullptr;      // FP16 rows or INT8 records
+    const void* lat = nullptr;      // FP16 rows, INT8 records, or 4-bit coded rows when kv_fmt != 0
     int lat_q8 = 0;
+    int kv_fmt = 0;                 // 0 legacy (lat_q8 fp16/q8), 1 NVFP4, 2 RK4V4 (scheme-A rotated latent)
+    int lat_row_bytes = 0;          // bytes per coded row for kv_fmt != 0 (288 NVFP4 / 272 RK4V4)
     const uint16_t* k_pe = nullptr; // FP16 [cell][qk_rope]
     AttnWalk walk = AttnWalk::Gather;
     const int* sel = nullptr;       // Gather: rows of top_k ascending cells, -1 padded

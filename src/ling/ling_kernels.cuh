@@ -37,7 +37,7 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
                     const int* rope_delta_dev = nullptr, const int* mrope_pos = nullptr, int mrope_hw = 24,
-                    int mrope_stride = 0, const int* store_page = nullptr);
+                    int mrope_stride = 0, const int* store_page = nullptr, int kv_fmt = 0);
 
 /// MLA query prep on qm [T][n_head][qk_head]:
 ///   - Applies double-precision NORM RoPE in place to qm[t][h][qk_nope .. qk_head).
@@ -77,7 +77,7 @@ void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int q
                           int mrope_hw = 24, int mrope_stride = 0);
 
 /// Dequantize BK rows of INT8 MLA latent cache starting at k0 -> FP16 [BK][kv_lora].
-void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s);
+void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s, int kv_fmt = 0);
 
 /// Paging prefill: gather BK logical rows [k0, k0+BK) through the per-layer page table into a plain
 /// contiguous staging buffer.  lat keeps its native q8 (544 B) / fp16 (1024 B) row format, k_pe
@@ -133,7 +133,7 @@ void mla_dec_wmma_init();
 void mla_dec_wmma_one_block(bool on);
 bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
                   const uint16_t* k_pe, int n_sel_cap, const int* n_sel_dev, int T, int n_head, int kv_lora,
-                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s);
+                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt = 0);
 
 
 /// Windowed KDA prep (W <= 4): snapshots conv_state into conv_bak (if non-null) and processes W sequential tokens.

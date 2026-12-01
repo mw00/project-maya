@@ -1257,7 +1257,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(maya-ling PRIVATE ${_maya_gpu_include_directories} include src/ling src/hy4
                                                  src/ds4 src/mm3 src/kernels/cuda third_party/ggml)
     target_link_libraries(maya-ling PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
-                                            ${_maya_gpu_blas_target} Threads::Threads)
+                                            ${_maya_gpu_blas_target} Threads::Threads sqlite3)
     # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (ds4_iq.cu, ds4_iq_cpu.cpp,
     # ds4_lane_parity.cpp, ds4_par_exp.h) - defined for this target ONLY, so every other engine compiles exactly the
     # sources it had before Ling

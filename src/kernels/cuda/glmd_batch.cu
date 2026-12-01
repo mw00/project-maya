@@ -30,6 +30,10 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(MAYA_USE_HIP)
+#include <cuda_fp4.h>   // __nv_fp4x2_e2m1 (4-bit latent decode; CUDA-only as in glmd_dec.cu)
+#include <cuda_fp8.h>   // __nv_fp8_e4m3  (4-bit scales)
+#endif
 #if GLMD_WMMA
 #include <mma.h>
 #endif
@@ -115,6 +119,87 @@ __device__ __forceinline__ uint16_t lat_h(const void* lat, int lat_q8, int kv_lo
     return lat_q8 ? f2h(lat8_f((const uint8_t*) lat + (size_t) lat8_rec(kv_lora) * cell, kv_lora, c))
                   : ((const uint16_t*) lat)[(size_t) kv_lora * cell + c];
 }
+// ---- 4-bit rotated latent decode (NVFP4 / rk4v4, scheme A) ---------------------------------------
+// Mirrors src/kernels/cuda/glmd_dec.cu's k4_* helpers (and src/ling/ling_kernels.cu).  Scheme A: the
+// writer applies an H256 rotation to each 256-dim half; decode applies the same rotation (H is
+// self-inverse).  KEEP IN SYNC with the glmd_dec.cu copy on any codec change.
+#if !defined(MAYA_USE_HIP)
+__device__ __forceinline__ float k4_wm_decode_scale(std::uint8_t s) {
+    __nv_fp8_e4m3 e; e.__x = s;
+    return static_cast<float>(e);
+}
+__device__ __forceinline__ float2 k4_wm_decode_e2m1x2(std::uint8_t b) {
+    __nv_fp4x2_e2m1 e; e.__x = b;
+    return static_cast<float2>(e);
+}
+__device__ __forceinline__ void k4_wm_dequant16(const std::uint8_t* code8, std::uint8_t scale, float* out) {
+    const float rs = k4_wm_decode_scale(scale);
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const float2 v = k4_wm_decode_e2m1x2(code8[p]);
+        out[2 * p] = v.x * rs; out[2 * p + 1] = v.y * rs;
+    }
+}
+__device__ __forceinline__ int k4_wm_lloyd4_code(int index) {
+    constexpr int codes[8] = {6, 18, 31, 44, 58, 75, 96, 127};
+    return (index & 8) != 0 ? -codes[index & 7] : codes[index & 7];
+}
+__device__ __forceinline__ void k4_wm_dequant_row_warp(const std::uint8_t* coded, float* sbuf, int lane, int fmt) {
+    if (fmt == 1) {  // nvfp4: 2 halves x 16 groups x 16 values
+        const int half = lane >> 4, gin = lane & 15;
+        const std::uint8_t* codes = coded + half * 144 + gin * 8;
+        const std::uint8_t scale = coded[half * 144 + 128 + gin];
+        float tmp[16]; k4_wm_dequant16(codes, scale, tmp);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sbuf[half * 256 + gin * 16 + j] = tmp[j];
+    } else {         // rk4v4: 2 halves x 4 groups x 64 values, 4 lanes/group
+        const int g = lane >> 2, sub = lane & 3, half = g >> 2, gin = g & 3;
+        const std::uint8_t* codes = coded + half * 136 + gin * 32 + sub * 8;
+        const float s = __half2float(*(const __half*)(coded + half * 136 + 128 + gin * 2));
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const std::uint8_t b = codes[p];
+            sbuf[half * 256 + gin * 64 + sub * 16 + 2 * p]     = (float) k4_wm_lloyd4_code(b & 0x0f) * s;
+            sbuf[half * 256 + gin * 64 + sub * 16 + 2 * p + 1] = (float) k4_wm_lloyd4_code((b >> 4) & 0x0f) * s;
+        }
+    }
+}
+// Decode one 512-value coded row, undo H256 via warp shuffle, write 512 halves to dst.
+__device__ __forceinline__ void k4_wm_load_row_warp(const std::uint8_t* rec, int fmt, float* sbuf, __half* dst, int lane) {
+    k4_wm_dequant_row_warp(rec, sbuf, lane, fmt);
+    __syncwarp();
+    constexpr unsigned FULL = 0xffffffffu;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float v[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) v[r] = sbuf[half * 256 + lane + 32 * r];
+#pragma unroll
+        for (int stride = 1; stride <= 16; stride <<= 1) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float peer = __shfl_xor_sync(FULL, v[r], stride);
+                v[r] = (lane & stride) == 0 ? v[r] + peer : peer - v[r];
+            }
+        }
+#pragma unroll
+        for (int span = 1; span < 8; span <<= 1) {
+#pragma unroll
+            for (int base = 0; base < 8; base += 2 * span) {
+#pragma unroll
+                for (int off = 0; off < span; ++off) {
+                    const float a = v[base + off], b = v[base + off + span];
+                    v[base + off] = a + b; v[base + off + span] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) dst[half * 256 + lane + 32 * r] = __float2half_rn(v[r] * 0x1p-4f);
+    }
+}
+#endif  // !MAYA_USE_HIP
+
+
 __device__ __forceinline__ unsigned score_key(float f) {
     const unsigned u = __float_as_uint(f == 0.0f ? 0.0f : f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -583,8 +668,11 @@ __device__ __forceinline__ bool walk_chunk(const MlaPrompt& a, int t, int64_t& c
         }
         if (tid < 32) {
             const int64_t c = c0 + tid;
-            int pc = a.page_table ? a.page_table[(int) c] : (int) c;
-            s_cell[tid] = c <= pos && ((word >> tid) & 1u) ? pc : -1;
+            // c can reach pos + 31: only map/read the row when it is inside the cache.
+            const bool live = c <= pos && ((word >> tid) & 1u);
+            int pc = -1;
+            if (live) pc = a.page_table ? a.page_table[(int) c] : (int) c;
+            s_cell[tid] = pc;
         }
         (void) s_any;
         __syncthreads();
@@ -626,10 +714,27 @@ __global__ void __launch_bounds__(256) mla_prompt_f32_kernel(const MAYA_GRID_CON
     for (;;) {
         __syncthreads();   // the previous chunk's readers are done
         if (!walk_chunk(a, t, c0, s_cell, &s_any)) break;
-        for (int i = tid; i < CH * K; i += blockDim.x) {
-            const int s = i / K, c = i - s * K;
-            const int cell = s_cell[s];
-            sL[i] = cell < 0 ? (uint16_t) 0 : lat_h(a.lat, a.lat_q8, K, cell, c);
+        if (a.kv_fmt != 0) {
+            // 4-bit: one warp decodes one cell's 512 rotated lanes straight into sL[c][0..K).
+            float* wsb = (float*) (smem_f32 + CH * K + CH * R);
+            if (warp < 4)
+            for (int cc = warp; cc < CH; cc += 4) {
+                const int cell = s_cell[cc];
+                uint16_t* dst = sL + (size_t) cc * K;
+                if (cell >= 0) {
+                    const std::uint8_t* rec = (const std::uint8_t*) a.lat + (size_t) a.lat_row_bytes * (size_t) cell;
+                    k4_wm_load_row_warp(rec, a.kv_fmt, wsb + (size_t) warp * 512, (__half*) dst, lane);
+                } else {
+                    for (int j = lane; j < K; j += 32) dst[j] = 0;
+                }
+            }
+            __syncthreads();
+        } else {
+            for (int i = tid; i < CH * K; i += blockDim.x) {
+                const int s = i / K, c = i - s * K;
+                const int cell = s_cell[s];
+                sL[i] = cell < 0 ? (uint16_t) 0 : lat_h(a.lat, a.lat_q8, K, cell, c);
+            }
         }
         if constexpr (R > 0)
             for (int i = tid; i < CH * R; i += blockDim.x) {
@@ -695,6 +800,8 @@ constexpr size_t kWmP = (size_t) kWmH * kWmCH * 2;    // sP    1,024
 constexpr size_t kWmML = (size_t) 3 * kWmH * 4;       // m, l, alpha   192
 constexpr size_t kWmCell = (size_t) kWmCH * 4;        // cells   128
 constexpr size_t kWmSmem = kWmQ + kWmKt + kWmO + kWmS + kWmP + kWmML + kWmCell;
+// 4-bit warp-decode scratch: 4 warps x 512 f32 (8 KiB; + the legacy footprint stays under the ~99 KiB optin)
+constexpr size_t kWmK4sbuf = (size_t) 4 * 512 * 4;
 static_assert(kWmSmem == kMlaWmmaSmem, "the header's constant is the kernel's dynamic shared memory");
 static_assert(kWmSmem <= 98304, "V100: at most 96 KB of shared memory per block (opt-in)");
 static_assert(kWmQ % 32 == 0 && kWmKt % 32 == 0 && kWmO % 32 == 0 && kWmS % 32 == 0, "WMMA tiles 256-bit aligned");
@@ -761,15 +868,39 @@ __global__ void __launch_bounds__(256) mla_prompt_wmma_kernel(const MAYA_GRID_CO
     for (;;) {
         __syncthreads();
         if (!walk_chunk(a, t, c0, s_cell, &s_any)) break;
-        for (int i = tid; i < kWmCH * kWmW; i += blockDim.x) {
-            const int s = i / kWmW, c = i - s * kWmW;
-            const int cell = s_cell[s];
-            uint16_t v = 0;
-            if (cell >= 0) {
-                if (c < kWmK) v = lat_h(a.lat, a.lat_q8, kWmK, cell, c);
-                else if (c < KW) v = a.k_pe[(size_t) R * cell + (c - kWmK)];
+        if (a.kv_fmt != 0) {
+            // 4-bit coded latent: one warp decodes one cell's 512 rotated lanes straight into
+            // sK[..][0..kWmK] (8 warps, 4 rounds).  sbuf lives past the legacy smem footprint.
+            float* wsb = (float*) (smem_wm + kWmSmem);
+            if (warp < 4)
+            for (int cc = warp; cc < kWmCH; cc += 4) {
+                const int cell = s_cell[cc];
+                __half* dst = (__half*) (sK + (size_t) cc * kWmW);
+                if (cell >= 0) {
+                    const std::uint8_t* rec = (const std::uint8_t*) a.lat + (size_t) a.lat_row_bytes * (size_t) cell;
+                    k4_wm_load_row_warp(rec, a.kv_fmt, wsb + (size_t) warp * 512, dst, lane);
+                } else {
+                    for (int j = lane; j < kWmK; j += 32) dst[j] = __ushort_as_half(0);
+                }
             }
-            sK[i] = __ushort_as_half(v);
+            __syncthreads();
+            for (int i = tid; i < kWmCH * kWmW; i += blockDim.x) {
+                const int s = i / kWmW, c = i - s * kWmW;
+                if (c < kWmK) continue;
+                const int cell = s_cell[s];
+                sK[i] = __ushort_as_half(cell >= 0 && c < KW ? a.k_pe[(size_t) R * cell + (c - kWmK)] : 0);
+            }
+        } else {
+            for (int i = tid; i < kWmCH * kWmW; i += blockDim.x) {
+                const int s = i / kWmW, c = i - s * kWmW;
+                const int cell = s_cell[s];
+                uint16_t v = 0;
+                if (cell >= 0) {
+                    if (c < kWmK) v = lat_h(a.lat, a.lat_q8, kWmK, cell, c);
+                    else if (c < KW) v = a.k_pe[(size_t) R * cell + (c - kWmK)];
+                }
+                sK[i] = __ushort_as_half(v);
+            }
         }
         __syncthreads();
         // S (16 heads x 32 cells) = Q K^T: warps 0 and 1, one 16-cell tile each
@@ -1750,14 +1881,37 @@ static bool mla_args_ok(const MlaPrompt& a, int max_kv) {
            a.kv_lora % 32 == 0 && (a.qk_rope == 0 || a.qk_rope == 64) && a.q_abs && a.lat && a.ctx &&
            (a.qk_rope == 0 || (a.q && a.k_pe && a.q_pe_off + a.qk_rope <= a.q_stride)) &&
            (a.walk != AttnWalk::Gather || (a.sel && a.top_k > 0)) &&
-           (a.walk != AttnWalk::DenseMasked || (a.mask && a.mask_words * 32 >= a.p0 + a.T)) && a.T <= 2147483647;
+           (a.walk != AttnWalk::DenseMasked || (a.mask && a.mask_words * 32 >= a.p0 + a.T)) &&
+           (a.kv_fmt == 0 || (a.lat_row_bytes > 0 && a.kv_lora == 512)) && a.T <= 2147483647;
 }
 
 bool mla_prompt_f32(const MlaPrompt& a, void* stream) {
     if (a.T <= 0) return true;
     if (!mla_args_ok(a, 512)) return refuse("mla_prompt_f32");
     const dim3 grid((unsigned) a.T, (unsigned) (a.n_head / 16));
-    const size_t smem = (size_t) 32 * (a.kv_lora + a.qk_rope) * 2;   // 36,864 B at 512 + 64: no opt-in
+    size_t smem = (size_t) 32 * (a.kv_lora + a.qk_rope) * 2;   // 36,864 B at 512 + 64: no opt-in
+    if (a.kv_fmt != 0) {
+        smem += kWmK4sbuf;   // > 48 KiB now: one-time opt-in for the 4-bit scratch
+#ifndef MAYA_USE_HIP
+        if (a.qk_rope == 64) {
+            static bool done = false;
+            if (!done && cudaFuncSetAttribute(mla_prompt_f32_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              (int) smem) != cudaSuccess) {
+                cudaGetLastError();
+                return refuse("mla_prompt_f32 (4-bit smem)");
+            }
+            done = true;
+        } else {
+            static bool done = false;
+            if (!done && cudaFuncSetAttribute(mla_prompt_f32_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              (int) smem) != cudaSuccess) {
+                cudaGetLastError();
+                return refuse("mla_prompt_f32 (4-bit smem)");
+            }
+            done = true;
+        }
+#endif
+    }
     if (a.qk_rope == 64)
         mla_prompt_f32_kernel<64><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
     else
@@ -1796,6 +1950,36 @@ static bool wmma_attr_ok() {
 template <int R>
 static bool wmma_attr_ok() { return false; }
 #endif
+// one-time: allow the 4-bit scratch (kWmSmem + kWmK4sbuf) past the legacy dynamic-smem footprint.
+// Kept separate from wmma_attr_ok so a device that cannot spare the extra 16 KiB still runs fp16/q8.
+#ifndef MAYA_USE_HIP
+template <int R>
+static bool wmma_k4_ok() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static int checked[64] = {};   // 0 unknown, 1 ok, 2 refused
+    int& st = checked[dev & 63];
+    if (st != 0) return st == 1;
+    int optin = 0;
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    const size_t need = kWmSmem + kWmK4sbuf;
+    const cudaError_t sr = cudaFuncSetAttribute(mla_prompt_wmma_kernel<R>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                (int) need);
+    const bool ok = (size_t) optin >= need && sr == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        std::fprintf(stderr, "glmd_batch mla_prompt_wmma 4-bit: need %zu B, optin %d, set=%s\n", need, optin,
+                     cudaGetErrorString(sr));
+    }
+    st = ok ? 1 : 2;
+    return ok;
+}
+#else
+template <int R>
+static bool wmma_k4_ok() { return false; }
+#endif
+
+
 
 bool mla_prompt_wmma_ok() { return wmma_attr_ok<64>() && wmma_attr_ok<0>(); }
 
@@ -1804,12 +1988,17 @@ bool mla_prompt_wmma(const MlaPrompt& a, void* stream) {
     if (!mla_args_ok(a, 512) || a.kv_lora != kWmK) return refuse("mla_prompt_wmma");
     const bool ok = a.qk_rope == 64 ? wmma_attr_ok<64>() : wmma_attr_ok<0>();
     if (!ok) return false;
+    if (a.kv_fmt != 0) {
+        const bool k4 = a.qk_rope == 64 ? wmma_k4_ok<64>() : wmma_k4_ok<0>();
+        if (!k4) return false;   // no room for the 4-bit scratch -> caller falls back
+    }
 #if !defined(MAYA_USE_HIP)
     const dim3 grid((unsigned) a.T, (unsigned) (a.n_head / kWmH));
+    const size_t smem = a.kv_fmt != 0 ? (kWmSmem + kWmK4sbuf) : kWmSmem;
     if (a.qk_rope == 64)
-        mla_prompt_wmma_kernel<64><<<grid, 256, kWmSmem, (cudaStream_t) stream>>>(a);
+        mla_prompt_wmma_kernel<64><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
     else
-        mla_prompt_wmma_kernel<0><<<grid, 256, kWmSmem, (cudaStream_t) stream>>>(a);
+        mla_prompt_wmma_kernel<0><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
     return launch_check("mla_prompt_wmma");
 #else
     return false;   // (unreachable: wmma_attr_ok is false on HIP)

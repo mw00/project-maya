@@ -17,8 +17,20 @@
 namespace ling::sys {
 
 static constexpr char kRestoreMagic[4] = {'L', 'R', 'P', '2'};
-static constexpr uint32_t kRestoreFormatVersion = 2;
+static constexpr uint32_t kRestoreFormatVersion = 3;
 static constexpr const char* kRestoreEngineVersion = "maya-ling-v2";
+
+// KV storage format code persisted in snapshots.  Independent of Model::KvFmt so this
+// low-level header stays free of any dependency on the model layer.
+enum class KvFormatCode : uint32_t { F16 = 0, Q8 = 1, NVFP4 = 2, RK4V4 = 3 };
+inline const char* kv_format_code_name(uint32_t c) {
+    switch (c) {
+        case 1: return "q8";
+        case 2: return "nvfp4";
+        case 3: return "rk4v4";
+        default: return "f16";
+    }
+}
 static constexpr uint32_t kRestoreMaxStrLen = 256;
 static constexpr uint32_t kRestoreMaxPics = 1024;
 
@@ -29,7 +41,7 @@ struct RestoreKey {
     uint64_t gguf_fingerprint = 0;  // FNV-1a of every shard's size + first/last 64 KiB + 128 spaced 4 KiB samples, then
                                     // the tensor table (names, types, offsets, sizes - mix_tensor_table)
     uint32_t ctx = 0;               // configured max context length
-    uint32_t kv_q8 = 0;             // 0 = fp16 KV, 1 = q8 KV
+    uint32_t kv_q8 = 0;             // KV format code: 0=f16, 1=q8, 2=nvfp4, 3=rk4v4
 };
 
 struct RestoreExpect {
@@ -47,7 +59,7 @@ struct RestoreSnapshotData {
     std::vector<int> tokens;
     std::vector<std::pair<int64_t, uint64_t>> pics;
     int rope_delta = 0;
-    bool kv_q8 = false;
+    uint32_t kv_q8 = 0;              // KV format code (see KvFormatCode)
     std::vector<std::vector<float>> states;
     std::vector<std::vector<float>> convs;
     std::vector<std::vector<uint8_t>> mla_lat;
@@ -209,7 +221,7 @@ inline bool validate_snapshot_against_expect(const RestoreSnapshotData& snap, co
                  std::to_string(ex.key.ctx) + ")";
         return false;
     }
-    if ((snap.kv_q8 ? 1u : 0u) != ex.key.kv_q8) {
+    if (snap.kv_q8 != ex.key.kv_q8) {
         reason = "kv format mismatch";
         return false;
     }
@@ -508,9 +520,9 @@ inline bool load_restore_file(const std::filesystem::path& path, const RestoreEx
         reason = "GGUF fingerprint mismatch";
         return false;
     }
-    if (kvq8 > 1 || kvq8 != ex.key.kv_q8) {
-        reason = std::string("KV format mismatch (file=") + (kvq8 ? "q8" : "f16") + " live=" +
-                 (ex.key.kv_q8 ? "q8" : "f16") + ")";
+    if (kvq8 > 3 || kvq8 != ex.key.kv_q8) {
+        reason = std::string("KV format mismatch (file=") + kv_format_code_name(kvq8) + " live=" +
+                 kv_format_code_name(ex.key.kv_q8) + ")";
         return false;
     }
     if (ctx != ex.key.ctx) {
@@ -561,7 +573,7 @@ inline bool load_restore_file(const std::filesystem::path& path, const RestoreEx
     }
 
     RestoreSnapshotData sp;
-    sp.kv_q8 = (kvq8 != 0);
+    sp.kv_q8 = kvq8;
     sp.rope_delta = (int) rdelta;
 
     sp.tokens.resize(nt);
@@ -716,8 +728,8 @@ using ::ling::sys::checked_mul_u64;
 
 static constexpr char kSegMagic[4] = {'L', 'P', 'S', '1'};   // "LPS1"
 static constexpr char kCkptMagic[4] = {'L', 'P', 'C', '1'};  // "LPC1"
-static constexpr uint32_t kSegFormatVersion = 1;
-static constexpr uint32_t kCkptFormatVersion = 1;
+static constexpr uint32_t kSegFormatVersion = 2;
+static constexpr uint32_t kCkptFormatVersion = 2;
 
 // seg fixed header: magic(4)+ver(4)+hash16(16 ASCII)+n_layers(4)+n_tokens(4)+kv_q8(4)
 //                   +payload_bytes(8)+checksum(8) = 52 bytes
@@ -736,7 +748,7 @@ struct SegCheckpoint {
     std::vector<int> tokens;                                // full logical token sequence
     std::vector<std::pair<int64_t, uint64_t>> pics;         // picture offsets (as in RestoreSnapshotData)
     int rope_delta = 0;
-    bool kv_q8 = false;
+    uint32_t kv_q8 = 0;              // KV format code (see KvFormatCode)
     std::vector<std::vector<float>> states;                 // KDA per-layer state  (NOT shared)
     std::vector<std::vector<float>> convs;                  // KDA per-layer conv   (NOT shared)
     std::vector<SegRef> segs;                               // referenced segments, in logical order
@@ -1095,7 +1107,7 @@ inline bool load_segment_file(const std::string& dir, const std::string& hash16,
         err = "segment hash field does not match file name";
         return false;
     }
-    if (kvq8 > 1 || nl == 0 || nt == 0) {
+    if (kvq8 > 3 || nl == 0 || nt == 0) {
         err = "invalid segment header counts";
         return false;
     }
@@ -1115,6 +1127,87 @@ inline bool load_segment_file(const std::string& dir, const std::string& hash16,
     }
     if (paging_fnv1a(out.data(), out.size()) != checksum) {
         out.clear();
+        err = "segment checksum mismatch";
+        return false;
+    }
+    return true;
+}
+
+// Stream-verify a segment file without materialising its payload: header, version, hash
+// field, size and FNV-1a checksum.  Returns false on any mismatch, so the GC can expire
+// every checkpoint that references this segment and, transitively, all of its children.
+inline bool verify_segment_file(const std::string& dir, const std::string& hash16, std::string& err) {
+    if (!valid_hash16(hash16)) {
+        err = "bad segment hash";
+        return false;
+    }
+    const auto p = seg_file(dir, hash16);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) {
+        err = "segment missing";
+        return false;
+    }
+    const uint64_t fsz = std::filesystem::file_size(p, ec);
+    if (ec || fsz < kSegFixedHeaderBytes) {
+        err = "segment truncated";
+        return false;
+    }
+    std::ifstream f(p, std::ios::binary);
+    if (!f) {
+        err = "cannot open segment";
+        return false;
+    }
+    char magic[4] = {}, h[16] = {};
+    uint32_t ver = 0, nl = 0, nt = 0, kvq8 = 0;
+    uint64_t pbytes = 0, checksum = 0;
+    f.read(magic, 4);
+    f.read((char*) &ver, 4);
+    f.read(h, 16);
+    f.read((char*) &nl, 4);
+    f.read((char*) &nt, 4);
+    f.read((char*) &kvq8, 4);
+    f.read((char*) &pbytes, 8);
+    f.read((char*) &checksum, 8);
+    if (!f) {
+        err = "short segment header";
+        return false;
+    }
+    if (std::memcmp(magic, kSegMagic, 4) != 0) {
+        err = "bad segment magic";
+        return false;
+    }
+    if (ver != kSegFormatVersion) {
+        err = "segment version mismatch";
+        return false;
+    }
+    if (std::string(h, 16) != hash16) {
+        err = "segment hash field mismatch";
+        return false;
+    }
+    if (kvq8 > 3 || nl == 0 || nt == 0) {
+        err = "invalid segment header counts";
+        return false;
+    }
+    uint64_t expect = 0;
+    if (!checked_add_u64(kSegFixedHeaderBytes, pbytes, expect) || expect != fsz) {
+        err = "segment size mismatch";
+        return false;
+    }
+    std::vector<char> buf(1 << 16);
+    uint64_t hh = 1469598103934665603ULL;
+    uint64_t left = pbytes;
+    while (left > 0) {
+        const size_t n = (size_t) std::min<uint64_t>(left, (uint64_t) buf.size());
+        f.read(buf.data(), (std::streamsize) n);
+        if ((size_t) f.gcount() != n) {
+            err = "short segment payload";
+            return false;
+        }
+        const auto* b = (const uint8_t*) buf.data();
+        for (size_t i = 0; i < n; ++i) hh = (hh ^ b[i]) * 1099511628211ULL;
+        left -= n;
+    }
+    if (hh != checksum) {
         err = "segment checksum mismatch";
         return false;
     }
@@ -1245,7 +1338,7 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         reason = "context mismatch";
         return false;
     }
-    if (kvq8 > 1 || kvq8 != ex.key.kv_q8) {
+    if (kvq8 > 3 || kvq8 != ex.key.kv_q8) {
         reason = "KV format mismatch";
         return false;
     }
@@ -1369,7 +1462,7 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         return false;
     }
     out.rope_delta = (int) rd;
-    out.kv_q8 = (kvq8 != 0);
+    out.kv_q8 = kvq8;
     out.n_kv = (int) nkv;
     return true;
 }
@@ -1422,8 +1515,8 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
             return false;
         }
     }
-    if (ck.kv_q8 != (ex.key.kv_q8 != 0)) {
-        err = "kv_q8 mismatch with RestoreExpect";
+    if (ck.kv_q8 != ex.key.kv_q8) {
+        err = "KV format mismatch with RestoreExpect";
         return false;
     }
     if (ck.segs.empty()) {
@@ -1557,7 +1650,8 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
 inline bool load_checkpoint_dir(const std::string& dir, const RestoreExpect& ex,
                                 std::vector<SegCheckpoint>& out,
                                 std::vector<std::string>* skipped = nullptr,
-                                uint64_t max_dir_bytes = 0) {
+                                uint64_t max_dir_bytes = 0,
+                                const std::vector<std::string>* allowed_rids = nullptr) {
     if (dir.empty()) return false;
     std::error_code ec;
     const auto cdir = ckpt_dir(dir);
@@ -1585,6 +1679,16 @@ inline bool load_checkpoint_dir(const std::string& dir, const RestoreExpect& ex,
     });
 
     for (const auto& fr : files) {
+        // The SQLite index is the single source of truth: a .ckpt file it no longer lists
+        // (GC'd, orphaned, or an index.db that vanished) is treated as expired and skipped.
+        if (allowed_rids) {
+            const std::string rid = fr.path.stem().string();
+            bool listed = false;
+            for (const auto& a : *allowed_rids) {
+                if (a == rid) { listed = true; break; }
+            }
+            if (!listed) continue;
+        }
         SegCheckpoint ck;
         std::string reason;
         if (!detail::load_checkpoint_file(fr.path, ex, ck, reason)) {

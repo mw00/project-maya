@@ -854,6 +854,30 @@ static int draw_from_dist(const std::vector<std::pair<int, double>>& dist, std::
         if (it->first != exclude_id) return it->first;
     return dist[0].first;
 }
+// p(id) from a truncated distribution (0 when the id was filtered out).
+static double dist_prob(const std::vector<std::pair<int, double>>& d, int id) {
+    for (const auto& kv : d)
+        if (kv.first == id) return kv.second;
+    return 0.0;
+}
+// (p - q)+ renormalised: the token after a rejected draft (speculative sampling's residual).
+static std::vector<std::pair<int, double>> residual_dist(const std::vector<std::pair<int, double>>& p,
+                                                         const std::vector<std::pair<int, double>>& q) {
+    std::vector<std::pair<int, double>> d;
+    for (const auto& [t, pt] : p) {
+        double qt = 0.0;
+        for (const auto& [u, qu] : q)
+            if (u == t) { qt = qu; break; }
+        if (pt > qt) d.push_back({t, pt - qt});
+    }
+    double sum = 0.0;
+    for (const auto& kv : d) sum += kv.second;
+    if (sum <= 0.0) return p;   // (q covers p: fall back to p's own draw)
+    for (auto& kv : d) kv.second /= sum;
+    return d;
+}
+
+
 
 static int multi_serve_loop(ling::Model& model, int default_spec_k, float default_floor, float default_cum,
                             int default_lookup, bool recalibrate_draft, bool draft_measure);
@@ -903,8 +927,10 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         ServeReq r;
         std::vector<int> live;
         std::vector<float> hlog;
+        std::vector<float> hwin;         // sampled-verify window logits (W x vocab)
         std::mt19937_64 rng;
         int produced = 0, pos = 0, max_new = 0;
+        int last_ram_snap = 0;           // q.live.size() at the last KDA-only checkpoint
         double t0 = 0, t1 = 0, prompt_ms = 0;
         bool cancel = false, pause = false;
         const float* logits = nullptr;
@@ -915,6 +941,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         int mtp_cur = -1;                // current base token (-1: sample from q.logits on first round)
         std::vector<int> drafts;
         std::vector<float> confs;
+        std::vector<std::vector<std::pair<int, double>>> draft_dists;   // q per draft (sampled verify)
         int mtp_streak = 0;              // auto-spec adaptive streak
         unsigned long long d_acc = 0, d_off = 0, d_rounds = 0;
         ~Req() { if (dlog) cudaFree(dlog); }
@@ -947,6 +974,157 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     };
 
 
+    // Restore points under multi-serve: load disk snapshots once at startup.  With paging on,
+    // promote them into the shared-prefix cache (the per-slot import path below already handles
+    // them); without paging, keep a small deque and restore into a slot by prefix match at admit.
+    const std::string rdir_multi = model.opts().restore_dir;
+    std::deque<ling::Model::KdaSnapshot> disk_snaps;
+    if (!rdir_multi.empty()) {
+        std::vector<ling::Model::KdaSnapshot> loaded;
+        std::vector<std::string> skipped;
+        (void) model.load_restore_disk(rdir_multi, loaded, &skipped);
+        for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
+        for (auto& ds : loaded) {
+            if (model.paging_enabled()) {
+                ling::Model::PagingPrefixSnap ps;
+                std::string perr;
+                if (model.paging_promote_prefix(ds, ps, perr) && ps.refs_held > 0) {
+                    if ((int) share_snaps.size() >= max_share_snaps) {
+                        model.paging_release_prefix(share_snaps.front());
+                        share_snaps.pop_front();
+                    }
+                    share_snaps.push_back(std::move(ps));
+                } else if (!perr.empty()) {
+                    std::fprintf(stderr, "ling restore: promote skipped: %s\n", perr.c_str());
+                }
+            } else {
+                if (disk_snaps.size() >= 8) disk_snaps.pop_front();
+                disk_snaps.push_back(std::move(ds));
+            }
+        }
+        std::fprintf(stderr, "ling restore: multi disk points at %s (cap %zu MiB, loaded %zu, %s)\n",
+                     rdir_multi.c_str(), model.opts().restore_dir_max_mb, loaded.size(),
+                     model.paging_enabled() ? "paging" : "plain");
+    }
+    // RAM KV cache (MAYA_LING_RAM_SNAPS=1): KDA checkpoints kept in RAM.  The MLA latent is
+    // append-only, so a checkpoint of this slot's arena resumes with only the KDA state
+    // (zero-copy); a checkpoint from another slot (or one whose arena was overwritten) carries an
+    // MLA copy and is restored by H2D.  Tail snapshots are taken at finish (q.live includes the
+    // generated tokens) and never written to disk.
+    bool ram_snaps_on = false;
+    if (const char* rs = std::getenv("MAYA_LING_RAM_SNAPS")) ram_snaps_on = rs[0] == '1';
+    // Under paging, prefix reuse goes through paging_import_prefix() with the segment pool, so the
+    // RAM copies would never be read: skip them instead of burning the cap and a KDA copy per 512.
+    if (model.paging_enabled()) ram_snaps_on = false;
+    size_t ram_snaps_cap_b = 24ull << 30;
+    if (const char* g = std::getenv("MAYA_LING_RAM_SNAPS_GB")) {
+        const long v = std::strtol(g, nullptr, 10);
+        if (v > 0) ram_snaps_cap_b = (size_t) v << 30;
+    }
+    int ram_snap_every = 512;   // decode interval for KDA-only checkpoints (0: off, finish only)
+    if (const char* e = std::getenv("MAYA_LING_RAM_SNAP_EVERY")) {
+        const int v = std::atoi(e);
+        if (v >= 0) ram_snap_every = v;
+    }
+    int ram_snap_keep = 16;     // KDA-only checkpoints kept per slot (the finish snapshot with MLA is separate)
+    if (const char* k = std::getenv("MAYA_LING_RAM_SNAP_KEEP")) {
+        const int v = std::atoi(k);
+        if (v >= 0) ram_snap_keep = v;
+    }
+    struct RamSnap {
+        ling::Model::KdaSnapshot snap;
+        int slot = -1;
+        uint64_t epoch = 0;
+        uint64_t used = 0;
+        bool has_mla = true;
+    };
+    std::deque<RamSnap> ram_snaps;
+    std::vector<uint64_t> slot_epoch((size_t) nseq, 0);
+    uint64_t next_epoch = 0;      // globally unique across slots; never reused
+    uint64_t ram_clock = 0;
+    size_t ram_snaps_bytes = 0;
+    auto ram_snap_bytes = [](const RamSnap& r) {
+        size_t b = r.snap.tokens.size() * sizeof(int);
+        for (const auto& v : r.snap.states) b += v.size() * sizeof(float);
+        for (const auto& v : r.snap.convs) b += v.size() * sizeof(float);
+        for (const auto& v : r.snap.mla_lat) b += v.size();
+        for (const auto& v : r.snap.mla_kpe) b += v.size() * sizeof(uint16_t);
+        return b;
+    };
+    auto drop_ram_snap = [&](size_t i) {
+        ram_snaps_bytes -= ram_snap_bytes(ram_snaps[i]);
+        ram_snaps.erase(ram_snaps.begin() + (std::ptrdiff_t) i);
+    };
+    // `n` is the number of tokens whose KV/KDA has actually been committed (q.pos), which is one
+    // less than q.live.size() whenever a sampled token has been pushed but not yet stepped.  Using
+    // q.live.size() here would snapshot an uninitialised MLA row and reuse it on the next turn.
+    auto push_ram_snap = [&](const std::vector<int>& toks, int slot, bool include_mla, int n) {
+        if (!ram_snaps_on || slot < 0 || slot >= nseq) return;
+        if (n < 8 || n > (int) toks.size() || n >= model.seq_ctx()) {
+            if (ram_snaps_on && n > 0)
+                std::fprintf(stderr, "ling ram: skip snap slot=%d n=%d live=%zu\n", slot, n, toks.size());
+            return;
+        }
+        std::vector<int> head(toks.begin(), toks.begin() + n);
+        RamSnap r;
+        r.slot = slot;
+        r.epoch = slot_epoch[(size_t) slot];
+        r.used = ++ram_clock;
+        r.has_mla = include_mla;
+        model.seq_bind(slot);   // save_kda_snapshot reads this slot's Layer pointers
+        try {
+            model.save_kda_snapshot(r.snap, head, {}, include_mla);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ling ram: snapshot skipped: %s\n", e.what());
+            return;   // keep the previous snapshot for the same key
+        }
+        // Replace only after a successful save, so a failure never drops a good snapshot.
+        for (size_t i = 0; i < ram_snaps.size();) {
+            if (ram_snaps[i].slot == slot && ram_snaps[i].snap.tokens == head &&
+                ram_snaps[i].has_mla == include_mla) drop_ram_snap(i);
+            else ++i;
+        }
+        ram_snaps_bytes += ram_snap_bytes(r);
+        {
+            std::fprintf(stderr, "ling ram: snap slot=%d n=%d mla=%d tail:", slot, n, include_mla ? 1 : 0);
+            const size_t from = n > 8 ? (size_t) n - 8 : 0;
+            for (size_t i = from; i < (size_t) n; ++i) std::fprintf(stderr, " %d", toks[i]);
+            std::fprintf(stderr, "\n");
+        }
+        ram_snaps.push_back(std::move(r));
+        if (!include_mla && ram_snap_keep > 0) {
+            // Keep only the newest `ram_snap_keep` KDA-only checkpoints of this slot.
+            size_t count = 0;
+            for (const auto& x : ram_snaps) if (x.slot == slot && !x.has_mla) ++count;
+            while (count > (size_t) ram_snap_keep) {
+                size_t victim = ram_snaps.size();
+                for (size_t i = 0; i < ram_snaps.size(); ++i)
+                    if (ram_snaps[i].slot == slot && !ram_snaps[i].has_mla &&
+                        (victim == ram_snaps.size() || ram_snaps[i].used < ram_snaps[victim].used))
+                        victim = i;
+                if (victim == ram_snaps.size()) break;
+                drop_ram_snap(victim);
+                --count;
+            }
+        }
+        while (ram_snaps_bytes > ram_snaps_cap_b && ram_snaps.size() > 1) {
+            // Prefer dropping KDA-only entries so a restorable (has_mla) snapshot survives.
+            size_t victim = ram_snaps.size();
+            for (size_t i = 0; i < ram_snaps.size(); ++i) {
+                if (ram_snaps[i].has_mla) continue;
+                if (victim == ram_snaps.size() || ram_snaps[i].used < ram_snaps[victim].used) victim = i;
+            }
+            if (victim == ram_snaps.size()) {
+                victim = 0;
+                for (size_t i = 1; i < ram_snaps.size(); ++i)
+                    if (ram_snaps[i].used < ram_snaps[victim].used) victim = i;
+            }
+            drop_ram_snap(victim);
+        }
+    };
+
+
+
     auto sample = [&](Req& q) -> int {
         const float* lg = q.logits;
         if (q.r.temperature <= 0.0f && !has_penalties(q.r)) return model.argmax_logits(lg);
@@ -972,6 +1150,9 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         std::fflush(stdout);
         // (Sharing snapshot is captured at prefill completion, where KDA sits exactly at the
         // prompt end.  Do NOT capture here: after decode the KDA has advanced past the prompt.)
+        // Tail RAM snapshot (RAM only): q.live now includes the generated tokens and the KDA has
+        // advanced with them, so this resumes decode from the end instead of re-reading the prompt.
+        push_ram_snap(q.live, q.slot, /*include_mla=*/true, q.pos);
         model.paging_release_session(q.slot);   // reset() never drops segment refs
         // KV rotation: write back this session's HOT KV and free its HOT slot for another conversation.
         if (model.paging_rotate_enabled()) {
@@ -987,7 +1168,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         if ((int) r.ids.size() >= model.seq_ctx()) {
             std::printf("ERR %d prompt length %zu exceeds per-conversation context %d\n", r.rid, r.ids.size(),
                         model.seq_ctx());
-            std::printf("DONE 0 %d %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
+            std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
             std::fflush(stdout);
             return;
         }
@@ -1003,20 +1184,32 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                               std::max(0, model.seq_ctx() - (int) q->r.ids.size() - 1));
         // MTP multi: request opts in with spec>=0 (server sends spec=1 for drafting).  Penalties/repetition
         // need the full target distribution, which spec verify can't produce cheaply -- fall back to plain.
+        // temperature > 0 is supported: verify samples each window row and accepts a draft when the
+        // sample equals it, so every emitted token is still a target sample (unbiased).
         // spec: -2 = not sent (inherit), -1 = spec=1 (auto-enable), 0 = explicit off, >0 = fixed K.
         // The server does not send spec for ling by default, so -2 must still enable MTP when opted in.
-        if (mtp_multi_on && q->r.spec != 0 && q->r.temperature <= 0.0f &&
+        if (mtp_multi_on && q->r.spec != 0 &&
             q->r.pen_repeat == 1.0f && q->r.pen_freq == 0.0f && q->r.pen_present == 0.0f) {
             q->mtp_on = true;
             q->want_k = q->r.spec > 0 ? std::min(q->r.spec, ling::Model::kMaxWin - 1)
                                       : (default_spec_k > 0 ? std::min(default_spec_k, ling::Model::kMaxWin - 1) : 2);
         }
+        model.touch_restore_usage(q->r.ids);
         q->t0 = now_ms();
         busy[(size_t) slot] = 1;
         model.seq_bind(slot);
         // Slot recycling: reset() does NOT drop segment refs, so do it explicitly or the
-        // segment pool leaks a reference on every admitted request.
-        model.paging_release_session(slot);
+        // segment pool leaks a reference on every admitted request.  Re-arming can fail when the
+        // pool is exhausted: reject the request instead of running with unmapped (-1) segments,
+        // which would let writes land on other sessions' physical rows (silent KV corruption).
+        if (!model.paging_release_session(slot)) {
+            std::printf("ERR %d KV paging segment pool exhausted while arming slot %d; raise MAYA_LING_PAGING_SEGS\n",
+                        q->rid, slot);
+            std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", q->rid, q->r.ids.size());
+            std::fflush(stdout);
+            busy[(size_t) slot] = 0;
+            return;
+        }
         const ling::Model::PagingPrefixSnap* best = nullptr;
         int best_len = 0;
         if (model.paging_enabled()) {
@@ -1033,6 +1226,104 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         if (best != nullptr) {
             int reused = 0;
             if (model.paging_import_prefix(slot, *best, &reused)) q->reused = (size_t) reused;
+        } else if (ram_snaps_on && !model.paging_enabled()) {
+            // RAM checkpoints: longest strict prefix.  Same slot + epoch means the slot's arena still
+            // holds those MLA rows (append-only), so only the KDA state is restored (zero-copy);
+            // otherwise the snapshot's MLA copy goes back over H2D.
+            const RamSnap* best_ram = nullptr;
+            size_t best_ram_idx = ram_snaps.size();
+            size_t best_ram_len = 0;
+            for (size_t i = 0; i < ram_snaps.size(); ++i) {
+                const RamSnap& r = ram_snaps[i];
+                const size_t n = r.snap.tokens.size();
+                if (n > best_ram_len && n < q->r.ids.size() &&
+                    std::equal(r.snap.tokens.begin(), r.snap.tokens.end(), q->r.ids.begin()) &&
+                    ((r.slot == slot && r.epoch == slot_epoch[(size_t) slot]) || r.has_mla)) {
+                    best_ram_len = n;
+                    best_ram_idx = i;
+                    best_ram = &r;
+                }
+            }
+            std::fprintf(stderr, "ling ram: match slot=%d prompt=%zu best=%zu entries=%zu\n",
+                         slot, q->r.ids.size(), best_ram_len, ram_snaps.size());
+            if (best_ram != nullptr) {
+                const bool zero_copy = best_ram->slot == slot && best_ram->epoch == slot_epoch[(size_t) slot];
+                ram_snaps[best_ram_idx].used = ++ram_clock;   // refresh on use (LRU-ish)
+                try {
+                    if (zero_copy) {
+                        // The arena is append-only and untouched: restore the KDA only, zero-copy.
+                        model.restore_kda_snapshot(best_ram->snap, /*kda_only=*/true);
+                        // The prefill will overwrite rows [n, ...): any same-lineage snapshot that
+                        // extends past n would zero-copy stale MLA rows on a later turn.
+                        for (size_t i = 0; i < ram_snaps.size();) {
+                            if (ram_snaps[i].slot == slot && ram_snaps[i].epoch == slot_epoch[(size_t) slot] &&
+                                ram_snaps[i].snap.tokens.size() > best_ram_len) drop_ram_snap(i);
+                            else ++i;
+                        }
+                    } else {
+                        model.restore_kda_snapshot(best_ram->snap, /*kda_only=*/false);
+                        // A foreign snapshot rewrote this slot's arena: invalidate the old lineage.
+                        slot_epoch[(size_t) slot] = ++next_epoch;
+                    }
+                    q->reused = best_ram_len;
+                    std::fprintf(stderr, "ling ram: restored slot=%d reused=%zu (%s)\n", slot, best_ram_len,
+                                 zero_copy ? "zero-copy" : "mla-copy");
+                } catch (const std::exception& e) {
+                    // The arena may be partially written: make sure no stale snapshot is zero-copied.
+                    slot_epoch[(size_t) slot] = ++next_epoch;
+                    model.reset();   // drop the partially restored KDA; prefill restarts from 0
+                    std::fprintf(stderr, "ling ram: restore skipped: %s\n", e.what());
+                }
+            } else {
+                slot_epoch[(size_t) slot] = ++next_epoch;   // from scratch: the arena will be overwritten
+                // Cold start: fall back to the disk snapshots loaded at startup.
+                if (!disk_snaps.empty()) {
+                    const ling::Model::KdaSnapshot* best_ds = nullptr;
+                    size_t best_ds_len = 0;
+                    for (const auto& ds : disk_snaps) {
+                        const size_t n = ds.tokens.size();
+                        if (n > best_ds_len && n < q->r.ids.size() &&
+                            std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin())) {
+                            best_ds_len = n;
+                            best_ds = &ds;
+                        }
+                    }
+                    if (best_ds != nullptr) {
+                        try {
+                            model.restore_kda_snapshot(*best_ds);
+                            q->reused = best_ds_len;
+                            std::fprintf(stderr, "ling restore: multi restored slot=%d reused=%zu\n", slot, best_ds_len);
+                        } catch (const std::exception& e) {
+                            model.reset();   // drop a partially restored KDA; prefill restarts from 0
+                            std::fprintf(stderr, "ling restore: multi restore skipped: %s\n", e.what());
+                        }
+                    }
+                }
+            }
+        } else if (!model.paging_enabled() && !disk_snaps.empty()) {
+            // Plain (non-paging) multi-serve: restore the best matching disk snapshot into this
+            // slot.  seq_bind(slot) already routed this conversation's KDA/MLA buffers into Layer,
+            // so restore_kda_snapshot writes into the right session.
+            const ling::Model::KdaSnapshot* best_ds = nullptr;
+            size_t best_ds_len = 0;
+            for (const auto& ds : disk_snaps) {
+                const size_t n = ds.tokens.size();
+                if (n > best_ds_len && n < q->r.ids.size() &&
+                    std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin())) {
+                    best_ds_len = n;
+                    best_ds = &ds;
+                }
+            }
+            if (best_ds != nullptr) {
+                try {
+                    model.restore_kda_snapshot(*best_ds);
+                    q->reused = best_ds_len;
+                    std::fprintf(stderr, "ling restore: multi restored slot=%d reused=%zu\n", slot, best_ds_len);
+                } catch (const std::exception& e) {
+                    model.reset();   // drop a partially restored KDA; prefill restarts from 0
+                    std::fprintf(stderr, "ling restore: multi restore skipped: %s\n", e.what());
+                }
+            }
         }
         // KV rotation placement happens AFTER prefill: rotate_in needs the segment map, which is
         // only populated once store_page has run during prefill.  See the phase==0 branch below.
@@ -1103,13 +1394,41 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             Req& q = *reqs[(size_t) s];
             if (q.phase == 2) continue;
             model.seq_bind(s);
+            try {
+            if (q.phase == 1 && ram_snap_every > 0 &&
+                (int) q.live.size() - q.last_ram_snap >= ram_snap_every) {
+                push_ram_snap(q.live, q.slot, /*include_mla=*/false, q.pos);
+                q.last_ram_snap = (int) q.live.size();
+            }
             if (q.phase == 0) {
                 const double t0 = now_ms();
                 // Only the suffix after the shared prefix needs a prefill; pos0 = reused so
                 // attention still reads the shared KV through the imported page table.
                 const int p0 = (int) q.reused;
                 const int pn = (int) q.r.ids.size() - p0;
-                const float* lg = model.prefill(q.r.ids.data() + p0, pn, p0, nullptr, nullptr, nullptr);
+                const float* lg = nullptr;
+                try {
+                    lg = model.prefill(q.r.ids.data() + p0, pn, p0, nullptr, nullptr, nullptr);
+                } catch (const ling::GpuFaultError& e) {
+                    // A GPU fault leaves the device state unknown: end the engine like the
+                    // single-session path does instead of serving more requests on it.
+                    std::printf("ERR prefill failed: %s\nDONE %d 0 %zu %.1f 0.0 cancel 0 0 0 0 0\n",
+                                e.what(), q.rid, q.r.ids.size(), now_ms() - t0);
+                    std::fflush(stdout);
+                    return 3;
+                } catch (const std::exception& e) {
+                    // Per-request failure (typically the KV segment pool running out on CoW): answer
+                    // this request with an error and free its slot instead of taking the engine down.
+                    std::printf("ERR prefill failed: %s\nDONE %d 0 %zu %.1f 0.0 cancel 0 0 0 0 0\n",
+                                e.what(), q.rid, q.r.ids.size(), now_ms() - t0);
+                    std::fflush(stdout);
+                    model.paging_release_session(s);
+                    model.reset();
+                    busy[(size_t) s] = false;
+                    reqs[(size_t) s].reset();
+                    issued_any = true;   // let this round's step_finish() drain / clear any queued kernels
+                    continue;
+                }
                 q.prompt_ms = now_ms() - t0;
                 q.t1 = now_ms();
                 // 6th field = reused prefix length; tok/s counts only newly prefilled tokens.
@@ -1120,8 +1439,17 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 capture_logits(q, lg);
                 q.pos = (int) q.r.ids.size();
                 q.live = q.r.ids;
+                q.last_ram_snap = (int) q.live.size();
                 q.phase = 1;
                 push_share_snap(q.live, q.slot);   // KDA sits exactly at the prompt end (COLD canonical)
+                // Persist a disk restore point at the exact prompt boundary (KDA not advanced yet).
+                if (!rdir_multi.empty() && q.live.size() >= 8) {
+                    ling::Model::KdaSnapshot dsp;
+                    model.save_kda_snapshot(dsp, q.live, {}, /*include_mla=*/true);
+                    std::string dserr;
+                    if (!model.save_restore_disk(dsp, rdir_multi, dserr) && !dserr.empty())
+                        std::fprintf(stderr, "ling restore: multi save skipped: %s\n", dserr.c_str());
+                }
                 // KV rotation: prefill just populated this session's segment map (possibly imported
                 // from a shared prefix).  Now move its MLA KV into a free VRAM HOT slot so decode
                 // reads VRAM instead of pinned host.  If HOT is full it stays COLD (no eviction).
@@ -1155,7 +1483,8 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 const int cap_k = std::min({ling::Model::kMaxWin - 1, rem, q.want_k});
                 q.drafts.clear();
                 if (cap_k > 0)
-                    model.mtp_draft(cur_tok, pos0, cap_k, default_floor, q.drafts, q.confs, 0.0f, 0.0f);
+                    model.mtp_draft(cur_tok, pos0, cap_k, default_floor, q.drafts, q.confs, 0.0f, 0.0f, nullptr,
+                                    q.r.temperature, q.r.top_k, q.r.top_p, &q.rng, &q.draft_dists);
                 const int K = (int) q.drafts.size();
                 int bonus_tok = 0;
                 int n_accept = 1;
@@ -1172,10 +1501,38 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     const int W = 1 + K;
                     const float* wlogits = model.step_window(win_toks, W, pos0);
                     int pred[ling::Model::kMaxWin];
-                    model.argmax_rows(wlogits, W, pred);
                     int kept = 0;
-                    while (kept < K && pred[kept] == q.drafts[(size_t) kept]) ++kept;
-                    bonus_tok = pred[kept];
+                    if (!q.draft_dists.empty() && (int) q.draft_dists.size() == K && q.r.temperature > 0.0f) {
+                        // Exact Leviathan rejection sampling: draft x_i ~ q_i, target p_i.  Accept x_i with
+                        // probability min(1, p_i(x_i)/q_i(x_i)); on rejection draw from (p_i - q_i)+.
+                        // wlogits is a device pointer: copy the window to host before building the distributions.
+                        if (q.hwin.size() != (size_t) W * (size_t) c.vocab)
+                            q.hwin.resize((size_t) W * (size_t) c.vocab);
+                        cudaSetDevice(model.output_dev());
+                        cudaMemcpyAsync(q.hwin.data(), wlogits, (size_t) W * (size_t) c.vocab * sizeof(float),
+                                        cudaMemcpyDeviceToHost, model.output_stream());
+                        cudaStreamSynchronize(model.output_stream());
+                        for (int i = 0; i < K && kept == i; ++i) {
+                            const auto p =
+                                build_target_dist(q.hwin.data() + (size_t) i * c.vocab, c.vocab, q.r, q.live);
+                            const double px = dist_prob(p, q.drafts[(size_t) i]);
+                            const double qx = dist_prob(q.draft_dists[(size_t) i], q.drafts[(size_t) i]);
+                            const double acc = std::min(1.0, px / std::max(qx, 1e-12));
+                            std::uniform_real_distribution<double> u(0.0, 1.0);
+                            if (u(q.rng) < acc) { ++kept; continue; }
+                            bonus_tok = draw_from_dist(residual_dist(p, q.draft_dists[(size_t) i]), q.rng);
+                            break;
+                        }
+                        if (kept == K) {
+                            const auto pK =
+                                build_target_dist(q.hwin.data() + (size_t) K * c.vocab, c.vocab, q.r, q.live);
+                            bonus_tok = draw_from_dist(pK, q.rng);
+                        }
+                    } else {
+                        model.argmax_rows(wlogits, W, pred);
+                        while (kept < K && pred[kept] == q.drafts[(size_t) kept]) ++kept;
+                        bonus_tok = pred[kept];
+                    }
                     n_accept = 1 + kept;
                     model.commit_window(n_accept, W, pos0, win_toks);
                     for (int i = 0; i < kept && alive; ++i) {
@@ -1208,6 +1565,24 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     capture_logits(q, model.step_issue(tok, q.pos++));
                     issued_any = true;
                 }
+            }
+            } catch (const ling::GpuFaultError& e) {
+                std::printf("ERR decode failed: %s\nDONE %d %d %zu %.1f 0.0 cancel 0 0 0 0 0\n",
+                            e.what(), q.rid, q.produced, q.r.ids.size(), q.prompt_ms);
+                std::fflush(stdout);
+                return 3;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[ling] catch slot=%d\n", s);
+                // Per-request failure (e.g. the KV segment pool ran out on CoW): answer this request
+                // with an error and free its slot.  No reset/release here -- those synchronise the GPU
+                // and a pool-exhausted request may leave a stalled stream; admit() resets the slot.
+                std::printf("ERR decode failed: %s\nDONE %d %d %zu %.1f 0.0 cancel 0 0 0 0 0\n",
+                            e.what(), q.rid, q.produced, q.r.ids.size(), q.prompt_ms);
+                std::fflush(stdout);
+                busy[(size_t) s] = false;
+                reqs[(size_t) s].reset();
+                issued_any = true;
+                continue;
             }
         }
         if (issued_any) model.step_finish();   // one route/fault check for the whole round
@@ -1293,7 +1668,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 "vram_gb=%.2f ram_gb=%.2f ssd_gb=%.2f dspark=0 mtp=%d spec=%s vision=%d vision_lend=%d "
                 "experts=%zu vram_slots=%zu ram_slots=%zu ssd_slots=%zu expert_slots=%zu expert_cache_mib=%zu "
                 "cpu_threads=%d pcie_share=%.2f\n",
-                model.max_ctx(), model.max_ctx(), model.kv_q8() ? "q8" : "f16",
+                model.max_ctx(), model.max_ctx(), ling::kv_fmt_name(model.kv_fmt(), model.kv_q8()),
                 model.vram_gb(), model.ram_gb(), model.ssd_gb(),
                 (has_mtp && (default_spec_k != 0)) ? 1 : 0, spec_str, vis_on, vis_lend,
                 model.experts_all(), model.experts_vram(), model.experts_ram(), model.experts_ssd(),
@@ -1467,6 +1842,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             for (const auto& q : cli_pics) req_pic_sig.push_back({q.start, q.hash});
         }
 
+        model.touch_restore_usage(r.ids);
         const double t0 = now_ms();
         size_t reused = 0;
         const bool can_reuse_live =
@@ -1621,6 +1997,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             std::fflush(stdout);
             live_tokens.clear();
             live_pics.clear();
+            model.paging_release_session(0);   // free the single slot's segment refs (paging on)
             model.reset();
             g_wd_busy.store(false);
             continue;
@@ -1891,6 +2268,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             std::fflush(stdout);
             live_tokens.clear();
             live_pics.clear();
+            model.paging_release_session(0);   // free the single slot's segment refs (paging on)
             model.reset();
             g_wd_busy.store(false);
             continue;
@@ -1925,7 +2303,7 @@ static void print_usage(FILE* f) {
     std::fprintf(f,
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
                  "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]] [--layer-split N0,N1[,...]] [--tp [auto|H0,H1]]\n"
-                 "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
+                 "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8|nvfp4|rk4v4]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
                  "          [--mtp] [--mtp-check] [--spec-k 0|1|2|3|auto] [--drafting auto|on|off] [--draft-floor F]\n"
@@ -1997,8 +2375,10 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-threads") opt.cpu_threads = std::atoi(val("--cpu-threads").c_str());
         else if (a == "--kv") {
             const std::string m = val("--kv");
-            if (m == "fp16" || m == "f16") opt.kv_q8 = false;
-            else if (m == "q8" || m == "int8") opt.kv_q8 = true;
+            if (m == "fp16" || m == "f16") { opt.kv_q8 = false; opt.kv_fmt = ling::KvFmt::Legacy; }
+            else if (m == "q8" || m == "int8") { opt.kv_q8 = true; opt.kv_fmt = ling::KvFmt::Legacy; }
+            else if (m == "nvfp4") { opt.kv_q8 = false; opt.kv_fmt = ling::KvFmt::NVFP4; }
+            else if (m == "rk4v4") { opt.kv_q8 = false; opt.kv_fmt = ling::KvFmt::RK4V4; }
             else throw std::runtime_error("unknown --kv " + m);
         } else if (a == "--no-graph") opt.use_graph = false;
         else if (a == "--no-cache-warm") opt.cache_warm = false;

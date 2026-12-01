@@ -26,17 +26,22 @@ MIB = 1 << 20
 
 CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
 DEFAULT_KV = "f16"
-KV_FORMATS = ("f16", "q8")
+KV_FORMATS = ("f16", "q8", "nvfp4", "rk4v4")
 
 # Exact bytes per token across the 7 trunk MLA layers
 KV_BYTES = {
     "f16": 7 * (512 * 2 + 64 * 2),         # 8,064 B/tok (default, bit-faithful to FP16)
     "q8":  7 * (512 + (512 // 32) * 2 + 64 * 2),  # 4,704 B/tok (opt-in INT8 latent)
+    # 4-bit latent rows (kv_lat_row_bytes): 288 B nvfp4 / 272 B rk4v4 per layer; k_pe stays FP16
+    "nvfp4": 7 * ((128 + 16) * 2 + 64 * 2),  # 2,912 B/tok
+    "rk4v4": 7 * ((128 + 8) * 2 + 64 * 2),   # 2,800 B/tok
 }
 # Extra KV bytes per token for optional MTP blk.42 (1 MLA layer)
 MTP_KV_BYTES = {
     "f16": 512 * 2 + 64 * 2,               # 1,152 B/tok
     "q8":  512 + (512 // 32) * 2 + 64 * 2, # 672 B/tok
+    "nvfp4": (128 + 16) * 2 + 64 * 2,      # 416 B/tok
+    "rk4v4": (128 + 8) * 2 + 64 * 2,       # 400 B/tok
 }
 
 N_LAYERS = 42
@@ -125,6 +130,8 @@ def normalize_kv(kv: str | None) -> str:
     k = str(kv or DEFAULT_KV).strip().lower()
     if k in ("q8", "int8"):
         return "q8"
+    if k in ("nvfp4", "rk4v4"):
+        return k
     return "f16"
 
 

@@ -634,8 +634,9 @@ function lingFields(m, d, s, ch, gpus) {
         <${Seg} label="Drafting" value=${d.draft} options=${lingDraftOptions()} onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${`F16, the default: ${fmt((m.ling_kv_bytes || {}).f16 || 8064)} bytes a context token. 8-bit: ${fmt((m.ling_kv_bytes || {}).q8 || 4704)} bytes a token, more VRAM left to the experts; the engine has no measured choice between the two yet.`}>
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "8-bit"}]}
+        hint=${`F16, the default: ${fmt((m.ling_kv_bytes || {}).f16 || 8064)} bytes a context token. 8-bit: ${fmt((m.ling_kv_bytes || {}).q8 || 4704)} bytes a token, more VRAM left to the experts; the engine has no measured choice between the two yet. 4-bit latent rows: nvfp4 ${fmt((m.ling_kv_bytes || {}).nvfp4 || 2912)} / rk4v4 ${fmt((m.ling_kv_bytes || {}).rk4v4 || 2800)} bytes a token, the smallest, a little slower decode (the k_pe stays FP16).`}>
+        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "8-bit"},
+          {id: "nvfp4", label: "4-bit nvfp4"}, {id: "rk4v4", label: "4-bit rk4v4"}]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}

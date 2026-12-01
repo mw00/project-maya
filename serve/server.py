@@ -1499,8 +1499,19 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+        if self.multi:                                   # multi: DONE <rid> <generated> <prompt_tokens> ...
+            f = f[1:]
+        try:
+            self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                         "decode_ms": float(f[4]), "finish": f[5]}
+            if len(f) >= 9:                               # the conversation cache's fields (engine 0.1.3+)
+                self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            if len(f) >= 11:                              # decode hit rate fields
+                self.last.update(hits=int(f[9]), lookups=int(f[10]))
+        except (ValueError, IndexError):
+            print("[maya] unparsable DONE:", repr(line), flush=True)
+            self.last = {"generated": 0, "prompt_tokens": 0, "prompt_ms": 0.0,
+                         "decode_ms": 0.0, "finish": "stop"}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
@@ -1957,6 +1968,7 @@ class StrataEngine:
             self._routes[rid] = q
         self._tls.rid = rid
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
+        self._tls.dp = None                             # (a cancelled request's DP must not leak into this one)
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
@@ -2045,7 +2057,7 @@ class StrataEngine:
                 elif line.startswith("DP "):
                     self._parse_dp("DP " + line.split(None, 2)[2])
                 elif line.startswith("DONE "):
-                    self._parse_done("DONE " + line.split(None, 2)[2])
+                    self._parse_done(line)               # keep the rid: _parse_done strips it in multi mode
                     done = True
                     self._ended_itself(cancel, ends0, rid)
                     return
@@ -2077,7 +2089,7 @@ class StrataEngine:
                         self._parse_dp("DP " + line.split(None, 2)[2])
                         continue
                     if line.startswith("DONE "):
-                        self._parse_done("DONE " + line.split(None, 2)[2])
+                        self._parse_done(line)
                         break
             with self._routes_lock:
                 if self._routes.get(rid) is q:                # (a restarted engine's table may hold another one)
