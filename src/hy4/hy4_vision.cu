@@ -68,7 +68,11 @@ __device__ __forceinline__ uint16_t pack_act16(float v, bool fp16) {
     if (fp16) return __half_as_ushort(__float2half_rn(clamp_f16_val(v)));
     const bf16_t b = __float2bfloat16(v);
     uint16_t u;
+#if defined(__HIP_DEVICE_COMPILE__)   // (Windows + AMD: std::memcpy is a host function there - #1368; as bf16_bits.hpp)
+    __builtin_memcpy(&u, &b, 2);
+#else
     std::memcpy(&u, &b, 2);
+#endif
     return u;
 }
 
