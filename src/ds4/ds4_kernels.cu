@@ -1733,14 +1733,16 @@ constexpr int kAttTile = 64;
 
 // kContig: query t's selected rows are ckv's rows t * sel_stride .. (the scratch of rows decoded once a query) - read
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
-// arithmetic the same
-template <bool kContig, int kPre = 0>
+// arithmetic the same.  kFin (DS4_FIN_FOLD): the block then applies finish_kernel<false>'s code to its own output
+// vector (fin)
+template <bool kContig, int kPre = 0, bool kFin = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
                                                                const uint16_t* __restrict__ win,
                                                                const uint16_t* __restrict__ ckv,
                                                                const int* __restrict__ sel, int sel_stride,
                                                                AttnRows ar, const float* __restrict__ sink, int heads,
-                                                               int d, float scale, float* __restrict__ out) {
+                                                               int d, float scale, float* __restrict__ out,
+                                                               Finish fin = Finish()) {
     pdl_wait();
     pdl_trigger();
     // d == 512: a thread owns 2 output values, a lane 16 of a row's dot
@@ -1867,6 +1869,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     float* ov = out + ((size_t) t * heads + h) * d;
     ov[c] = o0 / den;
     ov[c + 1] = o1 / den;
+    if (kFin) {   // (DS4_FIN_FOLD) the output vector's finish here: finish_kernel<false>'s vector v = t heads + h
+        __syncthreads();
+        const long long v = (long long) t * heads + h;
+        finish_vec<false>(ov, d, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+                          fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
+    }
 }
 
 // ---------------------------------------------------------------- sparse attention over the packed compressed rows
@@ -2620,10 +2628,17 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
 // fewer
 __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16_t* __restrict__ ext, long long p0, int n,
                                                            int d, float* x, int len, long long stride, Finish f, int T,
-                                                           uint8_t* __restrict__ backup) {
+                                                           uint8_t* __restrict__ backup, float* qx = nullptr,
+                                                           long long qstride = 0, Finish fq = Finish()) {
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x;
+    if (r >= n) {   // (DS4_FIN_FOLD) a block past the window's: q's vector r - n, finish_kernel<false>'s code
+        const long long v = r - n;
+        finish_vec<false>(qx + v * qstride, len, fq, fq.rd > 0 ? fq.pos + (int) (v / fq.vpp) * fq.pos_step : 0,
+                          fq.dst != nullptr ? fq.dst + v * fq.dst_stride : nullptr, v);
+        return;
+    }
     ring_row_to_ext(ring, ext + (size_t) r * d, p0 - n + r, n, d);
     if (r >= T) return;
     __syncthreads();   // (the ring's row r read before it is replaced)
@@ -4747,14 +4762,15 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done) {
+    if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
     }
     if (ckv_fmt == kKvBf16) {
         pdl_launch(sparse_attn_kernel<false>, dim3(heads, T), kThreads, 0, s, q, win, (const uint16_t*) ckv, sel, sel_stride, a,
-                   sink, heads, d, scale, out);
+                   sink, heads, d, scale, out, Finish());
         return;
     }
     if (heads_per_block == kAttnWmma) {   // (a prompt chunk: the matrix cores where there are, else as 0)
@@ -4793,11 +4809,16 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 #if !defined(MAYA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                       heads, d, scale, out);
+                       heads, d, scale, out, Finish());
         else
 #endif
+        if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
+            pdl_launch(sparse_attn_kernel<true, 0, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
+                       scr->cap, a, sink, heads, d, scale, out, *fin);   // (DS4_FIN_FOLD: the output's finish in it)
+            if (fin_done != nullptr) *fin_done = true;
+        } else
             pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                       heads, d, scale, out);
+                       heads, d, scale, out, Finish());
         return;
     }
     // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
@@ -4836,13 +4857,13 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 #if !defined(MAYA_USE_HIP)
     if (one)
         pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                   heads, d, scale, out);
+                   heads, d, scale, out, Finish());
     else
 #else
     (void) one;
 #endif
         pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                   heads, d, scale, out);
+                   heads, d, scale, out, Finish());
     return true;
 }
 
@@ -4862,10 +4883,12 @@ void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cuda
     if (tmax > 0) pdl_launch(ext_to_ring_runs_kernel, dim3(tmax, r.runs), kThreads, 0, s, r, ext, n, d);
 }
 bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
-             const Finish& f, uint8_t* backup, cudaStream_t s) {
+             const Finish& f, uint8_t* backup, cudaStream_t s, float* qx, int nq, long long qstride, const Finish* fq) {
     if (d % 32 != 0 || T < 1 || T > n || len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1)
         return false;
-    pdl_launch(kv_rows_kernel, n, kThreads, 0, s, ring, ext, (long long) p0, n, d, x, len, stride, f, T, backup);
+    if (qx != nullptr && (fq == nullptr || nq < 1 || fq->pdst != nullptr || fq->q8 != nullptr || fq->vpp < 1)) return false;
+    pdl_launch(kv_rows_kernel, n + (qx != nullptr ? nq : 0), kThreads, 0, s, ring, ext, (long long) p0, n, d, x, len, stride,
+               f, T, backup, qx, qstride, qx != nullptr ? *fq : Finish());
     return true;
 }
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s, uint8_t* backup) {
