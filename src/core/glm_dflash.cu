@@ -1,4 +1,4 @@
-// src/core/glm_dflash.cu - the DFlash2 drafter (include/strata/core/glm_dflash.hpp) and its decode on the GLM trunk.
+// src/core/glm_dflash.cu - the DFlash2 drafter (include/maya/core/glm_dflash.hpp) and its decode on the GLM trunk.
 //
 // The drafter's forward follows beellama's llama_model_dflash (src/models/dflash.cpp), DFlash2 path:
 //   context (per committed position p, from the trunk): g = rms(fc . [f_k0 | f_k1 | ...]) * enc.output_norm, then
@@ -16,13 +16,13 @@
 // conv(x, c, side): out[t][e] = sum_tap (c[t][side][tap][e / group] + base[side][tap][e]) * x[t - tap][e], within the
 // block (x[t - tap] = 0 before row 0).  The context window is the GGUF's sliding window: a row at position P reads
 // the ring's positions above P - window.
-#include "strata/core/glm_dflash.hpp"
+#include "maya/core/glm_dflash.hpp"
 
 #include "glm_fast_state.hpp"
-#include "strata/artifact/gguf_reader.hpp"
-#include "strata/core/glm_model.hpp"
-#include "strata/kernels/glm_fast.hpp"
-#include "strata/kernels/iq_kernels.hpp"
+#include "maya/artifact/gguf_reader.hpp"
+#include "maya/core/glm_model.hpp"
+#include "maya/kernels/glm_fast.hpp"
+#include "maya/kernels/iq_kernels.hpp"
 
 #include "ggml.h"
 
@@ -42,9 +42,9 @@
 #include <utility>
 #include <vector>
 
-namespace gf = strata::kernels::glmf;
+namespace gf = maya::kernels::glmf;
 
-namespace strata::core {
+namespace maya::core {
 
 namespace {
 
@@ -71,7 +71,7 @@ constexpr int kInjRows = 64;    // context positions an injection batch carries
 constexpr int kHeadDim = 128;   // the attention / rope kernels' head size
 
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f));
@@ -254,7 +254,7 @@ __global__ void attn_kernel(const float* __restrict__ Q, const __half* __restric
 constexpr int kAttnQ = 32, kAttnKeys = 16, kAttnSplits = 32, kAttnPart = kHeadDim + 2;
 
 __device__ __forceinline__ float half_warp_max(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f)));
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f)));
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
@@ -268,7 +268,7 @@ __device__ __forceinline__ float half_warp_max(float v) {
 }
 
 __device__ __forceinline__ float half_warp_sum(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false));
@@ -722,6 +722,14 @@ struct GlmDflash::Impl {
 
 GlmDflash::GlmDflash() : d_(new Impl) {}
 
+static bool dflash_gpu_stage() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 GlmDflash::~GlmDflash() {
     if (!d_) return;
     int cur = 0;
@@ -732,7 +740,10 @@ GlmDflash::~GlmDflash() {
     if (d_->Kr) cudaFree(d_->Kr);
     if (d_->Vr) cudaFree(d_->Vr);
     if (d_->kv_pos) cudaFree(d_->kv_pos);
-    if (d_->stage) cudaFreeHost(d_->stage);
+    if (d_->stage) {
+        if (dflash_gpu_stage()) cudaFree(d_->stage);
+        else cudaFreeHost(d_->stage);
+    }
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
     if (d_->emb_h) cudaFreeHost(d_->emb_h);
@@ -777,7 +788,8 @@ const std::vector<int>& GlmDflash::target_layers() const { return d_->tl; }
 size_t GlmDflash::bytes() const {
     const Impl& m = *d_;
     return m.arena_bytes + m.buf_bytes + (size_t) 2 * m.n_layer * m.ring * m.n_kv * kHeadDim * sizeof(__half) +
-           (size_t) m.ring * sizeof(long long);
+           (size_t) m.ring * sizeof(long long) +
+           (dflash_gpu_stage() ? (size_t) m.ring * m.K * m.E * sizeof(float) : 0u);
 }
 
 std::string GlmDflash::describe() const {
@@ -796,14 +808,14 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     Impl& m = *d_;
     m.dev = dev;
     m.path = path;
-    std::unique_ptr<strata::GgufFile> gf_;
+    std::unique_ptr<maya::GgufFile> gf_;
     try {
-        gf_.reset(new strata::GgufFile(path));
+        gf_.reset(new maya::GgufFile(path));
     } catch (const std::exception& e) {
         err = "glm dflash: " + path + ": " + e.what();
         return false;
     }
-    const strata::GgufFile& G = *gf_;
+    const maya::GgufFile& G = *gf_;
     const auto* arch = G.get("general.architecture");
     if (arch == nullptr || arch->s != "dflash") {
         err = "glm dflash: " + path + " is not a DFlash draft (general.architecture " +
@@ -833,7 +845,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
         err = "glm dflash: " + path + " asks for causal block attention (this drafter attends non-causally)";
         return false;
     }
-    if (const auto* tlv = G.get("dflash.target_layers"); tlv != nullptr && tlv->type == strata::MetaType::ARRAY)
+    if (const auto* tlv = G.get("dflash.target_layers"); tlv != nullptr && tlv->type == maya::MetaType::ARRAY)
         for (const auto& it : tlv->items) m.tl.push_back((int) it.num());
     if (const auto* mt = G.get("tokenizer.ggml.mask_token_id"); mt != nullptr && mt->is_num()) m.mask_tok = (int) mt->u;
     m.K = (int) m.tl.size();
@@ -871,12 +883,12 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.ring = m.window + 2 * gf::kMaxMvCols;
     m.cdyn = 2 * m.taps * (m.E / m.group);
     // ---- the weights: every tensor raw into one arena
-    std::vector<const strata::TensorInfo*> ts;
+    std::vector<const maya::TensorInfo*> ts;
     size_t total = 0;
     const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
-    const auto tbytes = [](const strata::TensorInfo& t) -> size_t {
+    const auto tbytes = [](const maya::TensorInfo& t) -> size_t {
         int el = 0, by = 0;
-        if (!strata::block_geometry(t.type, el, by)) return 0;
+        if (!maya::block_geometry(t.type, el, by)) return 0;
         return (size_t) (t.elements() / (uint64_t) el) * (size_t) by;
     };
     for (const auto& t : G.tensors()) {
@@ -886,7 +898,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     if (!ck(cudaSetDevice(dev), "set device", err)) return false;
     if (!ck(cudaMalloc(&m.arena, total), "weights", err)) return false;
     m.arena_bytes = total;
-    std::map<std::string, std::pair<const void*, const strata::TensorInfo*>> at;
+    std::map<std::string, std::pair<const void*, const maya::TensorInfo*>> at;
     {
         uint8_t* p = (uint8_t*) m.arena;
         for (const auto* t : ts) {
@@ -1035,7 +1047,10 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
         err = "glm dflash: the buffers overflowed their estimate";
         return false;
     }
-    if (!ck(cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable), "the staging", err) ||
+    const cudaError_t st_e = dflash_gpu_stage()
+        ? cudaMalloc((void**) &m.stage, (size_t) m.ring * KE * f4)
+        : cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable);
+    if (!ck(st_e, "the staging", err) ||
         !ck(cudaHostAlloc((void**) &m.tok_h, (size_t) B * sizeof(int), cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.conf_h, (size_t) B * f4, cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) B * m.E * f4, cudaHostAllocPortable), "pinned", err))
@@ -1069,6 +1084,7 @@ bool GlmDflash::bind(int target_embd, int target_vocab, int target_layers, std::
 }
 
 int GlmDflash::ring_size() const { return d_->ring; }
+bool GlmDflash::stage_on_device() const { return dflash_gpu_stage(); }
 size_t GlmDflash::stage_pitch() const { return (size_t) d_->K * d_->E * sizeof(float); }
 
 float* GlmDflash::stage_row(int64_t p, int k) const {
@@ -1189,7 +1205,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
             const size_t sl = (size_t) ((p0 + i) % m.ring);
             const int len = (int) std::min<int64_t>(n - i, (int64_t) m.ring - (int64_t) sl);
             if (!ck(cudaMemcpyAsync(m.feat + (size_t) i * KE, m.stage + sl * KE, (size_t) len * KE * sizeof(float),
-                                    cudaMemcpyHostToDevice, s),
+                                    dflash_gpu_stage() ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s),
                     "staging upload", err))
                 return false;
             i += len;
@@ -1705,7 +1721,7 @@ void Glm5Model::dflash_capture(int il, const float* R, int n, int64_t p0, float*
             const int len = (int) std::min<int64_t>(m - i, (int64_t) ring - p % ring);
             cudaMemcpy2DAsync(cap_d_->stage_row(p, k), (size_t) cap_d_->stage_pitch(), scratch + (size_t) i * E,
                               (size_t) E * sizeof(float), (size_t) E * sizeof(float), (size_t) len,
-                              cudaMemcpyDeviceToHost, s);
+                              dflash_gpu_stage() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost, s);
             for (int j = 0; j < len; ++j) cap_d_->staged(p + j, k);
             i += len;
         }
@@ -1722,7 +1738,7 @@ void Glm5Model::dflash_reset() {
 // selector's confidence falls below p_min), a verify window of that token and the drafts, its longest right prefix and
 // the pick after it kept (window_commit) - the same tokens the token-at-a-time loop produces for the same samples -
 // and the kept positions' trunk features into the drafter's ring.  After the prompt's last forward().
-bool Glm5Model::decode_dflash(strata::kernels::SamplerParams& sp, int64_t max_new, int n_max, float p_min,
+bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new, int n_max, float p_min,
                               const std::function<bool(int)>& emit, int64_t& produced, std::string& err, int n_min,
                               float p_cum) {
     produced = 0;
@@ -1936,9 +1952,14 @@ bool Glm5Model::decode_dflash(strata::kernels::SamplerParams& sp, int64_t max_ne
         for (int i = 1; i < T; ++i) tok[(size_t) i] = d[(size_t) i - 1];
         // row t's token as it will go out: the window's pick, or --spec-follow's continuation there (forced() takes
         // one a token as they are emitted below; a draft stands while it is the token that goes out)
+        // (a token the caller forced while the anchor went out - the reasoning's budget, the loop guard: force_next
+        //  during the last round's closing emit - is what row 0 gives, not its pick: a first draft that repeated the
+        //  pick was kept, so the state took the draft while forced() sent the forced token, and the drafts after it
+        //  went on from a text the client never got.  glm_mtp.cu's window has the same rule)
+        const int32_t force0 = force_tok_;
         const auto goes_out = [&](int t) {
             const int32_t f = follow_peek((size_t) t);   // (forced() returns it whatever else is forced)
-            return f >= 0 ? f : out[(size_t) t];
+            return f >= 0 ? f : (t == 0 && force0 >= 0) ? force0 : out[(size_t) t];
         };
         if (pipe) {
             const auto hq0 = std::chrono::steady_clock::now();
@@ -2072,4 +2093,4 @@ bool Glm5Model::decode_dflash(strata::kernels::SamplerParams& sp, int64_t max_ne
     return true;
 }
 
-}  // namespace strata::core
+}  // namespace maya::core
