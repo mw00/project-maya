@@ -1055,7 +1055,7 @@ public:
     /// greedy) row t's sample at counter sp->counter + t: what token-at-a-time decode would pick there.  Leaves the
     /// position at +T; window_commit(n) keeps the first n tokens (1 <= T <= kWinMax).
     bool window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                const maya::kernels::SamplerParams* sp = nullptr);
+                const maya::kernels::SamplerParams* sp = nullptr, bool fresh = true);
     /// The same window PIPELINED over a split: the tokens go through the token path one after another, each part
     /// starting token t + 1 as soon as it has handed token t on, so the parts work on different tokens at once (a
     /// window costs about one token's pass plus (T - 1) of the slowest part's, where window() runs the parts one after

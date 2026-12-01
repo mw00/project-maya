@@ -198,6 +198,7 @@ struct DsaPrepArgs {
     float eps = 1e-5f;
 };
 void dsa_prep(const DsaPrepArgs& a, cudaStream_t s);
+void dsa_prep_win(const DsaPrepArgs& a0, int T, size_t qrq_stride, cudaStream_t s);
 /// score[p] = sum_h relu(iq_h . pooled_p) * iw_h for the n_pools completed pools.
 /// token: a decode token (fast_dsa, a decode row) - only it takes the take-two kernel MAYA_GLM_DSA_SCORE2 names (a
 /// prompt's windows keep the original: their per-token calls run beside the expert copies; glm_attn_bench's override
@@ -236,6 +237,7 @@ void dsa_select_rows(const DsaSelectRows& a, int n, int kpool, cudaStream_t s);
 /// token path's bit for bit
 bool dsa_select_all_on();
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaStream_t s);
+void dsa_select_all_win(int p0, int t_count, int kpool, int tail, int64_t cells_stride, int* cells, cudaStream_t s);
 /// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
 /// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
 /// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.

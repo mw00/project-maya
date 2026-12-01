@@ -513,7 +513,11 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
     if (!gf::mv(j, 5, s)) { err = "glm window: dsa projections"; return false; }
     mark("dsa_proj_mv");
     // every token's caches first (a query reads only positions up to its own, and only completed pools)
-    for (int t = t0; t < t0 + T; ++t) {
+    static const bool dsa_prep_batch = [] {
+        const char* v = getenv("MAYA_GLM_WIN_DSA_PREP_BATCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const auto make_dsa_prep = [&](int t) {
         gf::DsaPrepArgs d;
         d.qr_raw = W.qr_raw + (size_t) t * g.q_lora;
         d.q_a_norm = Ly.q_a_norm;
@@ -538,7 +542,12 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         d.ring = ik_ring_;
         d.p = (int) (p0 + t);
         d.eps = g.norm_eps;
-        gf::dsa_prep(d, s);
+        return d;
+    };
+    if (dsa_prep_batch && T > 1 && !kv_streamed(kv_, il) && g.idx_key <= 128 && g.idx_kpool <= 16) {
+        gf::dsa_prep_win(make_dsa_prep(t0), T, W.qrq_s, s);
+    } else {
+        for (int t = t0; t < t0 + T; ++t) gf::dsa_prep(make_dsa_prep(t), s);
     }
     mark("dsa_prep");
     gf::MvJob j2[2];
@@ -573,44 +582,54 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
     thread_local std::vector<int> nsel;
     nsel.clear();
     const bool rows = batched && W.cells != nullptr && !kv_streamed(kv_, il);
-    for (int t = t0; t < t0 + T; ++t) {
-        const int64_t p = p0 + t;
-        const float* iq = W.iq + (size_t) t * g.idx_heads * g.idx_key;
-        const int pool_done = (int) ((p + 1) / g.idx_kpool);
-        const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();   // (as fast_dsa)
-        const int top_pools = std::min(g.top_pools_max(), pool_done);
-        const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
-        int* const sel = rows ? W.cells + (size_t) (t - t0) * nsm : F->cells;
-        // dsa_score + dsa_select in one call where it runs (MAYA_GLM_DSA_INDEXER), as fast_dsa
-        if (all || pool_done == 0 ||
-            !gf::dsa_indexer(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key,
-                             g.idx_heads, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, F->score, sel, s)) {
-            if (pool_done > 0 && !all)
-                // (token = true: MAYA_GLM_DSA_SCORE2's kernel for a window's tokens as for the single-token path - the
-                //  same bits; without it the switch did nothing in a DFlash decode, where every token is a window token)
-                gf::dsa_score(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key,
-                              g.idx_heads, pool_done, F->score, s, true);
-            if (all) gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, sel, s);
-            else gf::dsa_select(F->score, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, sel, s);
+    const int last_pool_done = (int) ((p0 + t0 + T) / g.idx_kpool);
+    if (rows && T > 1 && last_pool_done <= g.top_pools_max() && gf::dsa_select_all_on()) {
+        const int tail = g.idx_select_tail ? g.idx_kpool - 1 : 0;
+        gf::dsa_select_all_win((int) (p0 + t0), T, g.idx_kpool, tail, nsm, W.cells, s);
+        for (int t = t0; t < t0 + T; ++t) {
+            const int pool_done = (int) ((p0 + t + 1) / g.idx_kpool);
+            nsel.push_back(g.idx_kpool * pool_done + tail);
         }
-        if (rows) {
-            nsel.push_back(n_sel);
-            continue;
-        }
-        // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
-        const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
-        if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
-                                      W.ctx + (size_t) t * ad, s, lat_q8_))
-            continue;
-        if (batched) {   // (the first token: the split attention is not available here - every token per token)
-            batched = false;
-            if (t > t0) {
-                err = "glm window: the batched MLA lost its attention mid-window";
-                return false;
+    } else {
+        for (int t = t0; t < t0 + T; ++t) {
+            const int64_t p = p0 + t;
+            const float* iq = W.iq + (size_t) t * g.idx_heads * g.idx_key;
+            const int pool_done = (int) ((p + 1) / g.idx_kpool);
+            const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();   // (as fast_dsa)
+            const int top_pools = std::min(g.top_pools_max(), pool_done);
+            const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
+            int* const sel = rows ? W.cells + (size_t) (t - t0) * nsm : F->cells;
+            // dsa_score + dsa_select in one call where it runs (MAYA_GLM_DSA_INDEXER), as fast_dsa
+            if (all || pool_done == 0 ||
+                !gf::dsa_indexer(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key,
+                                 g.idx_heads, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, F->score, sel, s)) {
+                if (pool_done > 0 && !all)
+                    // (token = true: MAYA_GLM_DSA_SCORE2's kernel for a window's tokens as for the single-token path - the
+                    //  same bits; without it the switch did nothing in a DFlash decode, where every token is a window token)
+                    gf::dsa_score(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key,
+                                  g.idx_heads, pool_done, F->score, s, true);
+                if (all) gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, sel, s);
+                else gf::dsa_select(F->score, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, sel, s);
             }
+            if (rows) {
+                nsel.push_back(n_sel);
+                continue;
+            }
+            // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
+            const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
+            if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
+                                          W.ctx + (size_t) t * ad, s, lat_q8_))
+                continue;
+            if (batched) {   // (the first token: the split attention is not available here - every token per token)
+                batched = false;
+                if (t > t0) {
+                    err = "glm window: the batched MLA lost its attention mid-window";
+                    return false;
+                }
+            }
+            gf::mla(W.q + (size_t) t * qd, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head,
+                    (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
         }
-        gf::mla(W.q + (size_t) t * qd, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head,
-                (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
     }
     if (rows && !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
                                       g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
@@ -1179,7 +1198,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
 }
 
 bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                       const maya::kernels::SamplerParams* sp) {
+                       const maya::kernels::SamplerParams* sp, bool fresh) {
     if (fast_ == nullptr || T < 1 || T > kWinMax) {
         err = "glm window: needs the fast path and 1.." + std::to_string(kWinMax) + " tokens";
         return false;
@@ -1205,11 +1224,14 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
     // between tokens: every device idle, the tiers' edits in; the recurrent states saved (window_commit restores them)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+        if (m->fast_->win.tmax < kWinMax || m->fast_->lp.empty() || m->fast_->rc.empty())
+            cudaStreamSynchronize(m->fast_->cs);
         if (!m->win_alloc(kWinMax, err)) return false;
         if (!m->fast_boundary(err)) return false;
-        // (a window of one token keeps it: nothing to restore)
-        if (T > 1 && !m->spec_kda_copy(false)) {
+        // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
+        const bool cur = m->kda_bak_cur_ && !fresh;
+        m->kda_bak_cur_ = false;
+        if (T > 1 && !cur && !m->spec_kda_copy(false)) {
             err = "glm window: the recurrent-state backup did not allocate";
             return false;
         }

@@ -1864,6 +1864,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
     DraftAhead ahead;
     bool ahead_queued = false;
     uint64_t rng = 0x9e3779b97f4a7c15ull ^ (uint64_t) pos_;
+    bool win_fresh = true;
     for (;;) {
         const int64_t N = pos_;
         tnow = std::chrono::steady_clock::now();
@@ -1938,6 +1939,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
             cudaSetDevice(tail->dev_);
             if (!D.inject(N, N + 1, ts, err)) return false;
             lap(t_rest);
+            win_fresh = true;
             sp.counter += 1;
             ++produced;
             last_tok_ = y2;
@@ -1994,7 +1996,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
                 ph_pushed += T - 1;
                 ph_end += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hq1).count();
             }
-        } else if (!window(tok.data(), T, out.data(), err, &sp)) {
+        } else if (!window(tok.data(), T, out.data(), err, &sp, win_fresh)) {
             return false;
         }
         lap(t_win);
@@ -2054,6 +2056,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
             return v != nullptr && std::atoi(v) != 0;
         }();
         if (!window_commit(keep, err, !pipe || commit_wait || !more)) return false;
+        win_fresh = false;
         if (!pipe) {
             cudaSetDevice(tail->dev_);
             if (!D.inject(N, N + keep, ts, err)) return false;
