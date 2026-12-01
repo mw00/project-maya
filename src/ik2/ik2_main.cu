@@ -10193,6 +10193,31 @@ void hot_idle(Model& M, Stop&& stop) {
 }
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // Match maya-ds4 (src/ds4/ds4_main.cpp): Linux AutoNUMA (kernel.numa_balancing=1) scans default-policy VMAs and
+    // flips PTEs to PROT_NONE to sample locality. On multi-socket ROCm hosts with a large hipHostRegister expert arena,
+    // every PTE invalidation fires amdgpu_amdkfd_evict_userptr and stalls all KFD GPU queues for seconds per request.
+    // Setting MPOL_LOCAL before spawning threads keeps local allocation while excluding the process from AutoNUMA scans
+    // (IK2_NUMA_BALANCE=1 leaves the kernel default; an explicit numactl policy is preserved).
+    {
+        int pol_mode = 0;
+        const bool pol_default = syscall(SYS_get_mempolicy, &pol_mode, nullptr, 0, nullptr, 0) != 0 || pol_mode == 0;
+        if (const char* nb = std::getenv("IK2_NUMA_BALANCE"); pol_default && (nb == nullptr || std::atoi(nb) == 0)) {
+            if (syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0) != 0) {
+                bool nb_on = false;
+                if (FILE* f = std::fopen("/proc/sys/kernel/numa_balancing", "r")) {
+                    int v = 0;
+                    nb_on = std::fscanf(f, "%d", &v) == 1 && v > 0;
+                    std::fclose(f);
+                }
+                if (nb_on)
+                    std::fprintf(stderr, "maya-ik2: set_mempolicy(MPOL_LOCAL) failed (%s) while kernel.numa_balancing=1 "
+                                         "(on multi-socket ROCm this evicts KFD userptr queues; grant CAP_SYS_NICE or "
+                                         "run sysctl -w kernel.numa_balancing=0)\n", std::strerror(errno));
+            }
+        }
+    }
+#endif
     std::string model, toks, dump, draft_path, drafting;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
