@@ -4020,13 +4020,7 @@ struct RouteArgs {
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
-    int* scr_eid = nullptr;             // optional [kWinScrSlots]: expert id in each active scratch slot for window dedup
 };
-
-// Matches F->md.scratch[8] and Wm.scr_h own-slot mask (bits 8..15) on main;
-// widen to 16 when paired with #1402.
-static constexpr int kWinScrSlots = 8;
-static constexpr unsigned int kWinScrMask = (1u << kWinScrSlots) - 1u;
 
 // kExt: the glm-dsa additions to the route - the HF weight normalisation (norm_mode, B5.1) and the bench mode's random
 // ids (rand_seed, B15.7) - are compiled into their own instance only.  moe_route launches kExt = false for Maya's
@@ -4168,21 +4162,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     if (tid < a.k && tid < 8) {
         const int e = s_ids[tid];
         const size_t key = (size_t) a.layer * E + (size_t) (e >= 0 && e < E ? e : 0);
-        unsigned long long tab_p = a.d.tab[key];
-        if (tab_p == 0ull && e >= 0 && a.scr_used != nullptr && a.scr_eid != nullptr) {
-            const unsigned int u = *a.scr_used;
-            const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
-            const unsigned int active = own ? (u & own) : (u & kWinScrMask);
-            if (active != 0u) {
-                for (int j = 0; j < kWinScrSlots; ++j) {
-                    if (((active >> j) & 1u) && a.scr_eid[j] == e) {
-                        tab_p = a.d.scratch[j];
-                        break;
-                    }
-                }
-            }
-        }
-        s_tab[tid] = tab_p;
+        s_tab[tid] = a.d.tab[key];
         s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
     }
     __syncthreads();
@@ -4391,23 +4371,22 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         // a verify window: a scratch slot no earlier token of the layer took
                         const unsigned int u = *a.scr_used;
                         int j = 0;
-                        while (j < kWinScrSlots && ((u >> j) & 1u)) ++j;
-                        if (j < kWinScrSlots) {
+                        while (j < 8 && ((u >> j) & 1u)) ++j;
+                        if (j < 8) {
                             *a.scr_used = u | (1u << j);
-                            if (a.scr_eid != nullptr) a.scr_eid[j] = src != 0ull ? s_ids[i] : -1;
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
-                            // a staggered group (own-slot bits of the word: its own slots) reuses one of ITS slots: the
+                            // a staggered group (bits 8-15 of the word: its own slots) reuses one of ITS slots: the
                             // other group's still hold the experts of a layer it has yet to compute - maybe of another
                             // type, whose garbage can be non-finite, and after a non-finite route every later one is
                             // refused (the redo too)
-                            const unsigned int own = (u >> kWinScrSlots) & kWinScrMask;
+                            const unsigned int own = (u >> 8) & 0xFFu;
                             int f = i;
                             if (own != 0u) {
                                 const int n = i % __popc(own);
                                 f = 0;
-                                for (int c = 0; f < kWinScrSlots; ++f)
+                                for (int c = 0; f < 8; ++f)
                                     if (((own >> f) & 1u) && c++ == n) break;
                             }
                             ptr = a.d.scratch[f];
@@ -4584,6 +4563,11 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     if (a.prof != nullptr && tid == 0) atomicAdd(a.prof + 15, 1ull);
 #undef ROUTE_MARK
 }
+
+// Matches F->md.scratch[8] and Wm.scr_h own-slot mask (bits 8..15) on main;
+// widen to 16 when paired with #1402.
+static constexpr int kWinScrSlots = 8;
+static constexpr unsigned int kWinScrMask = (1u << kWinScrSlots) - 1u;
 
 struct RouteWinArgs {
     const float* logits;
@@ -7869,7 +7853,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int norm_mode, int* scr_eid) {
+               int win_rows, bool resident_ok, int norm_mode) {
     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -7893,7 +7877,6 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     a.affinity = affinity;
     a.norm_mode = norm_mode;   // glm-dsa B5.1
     a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
-    a.scr_eid = scr_eid;
     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
     static const float res_w = [] {
         const char* v = getenv("MAYA_GLM_RESIDENT_SKIP_W");
@@ -7973,7 +7956,7 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
     }();
     static const int pcie_cap_env = [] {
         const char* v = getenv("MAYA_GLM_WIN_PCIE_CAP");
-        return v != nullptr ? std::atoi(v) : kWinScrSlots;
+        return (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) ? -1 : std::atoi(v);
     }();
     static const int pcie_promo_only_env = [] {
         const char* v = getenv("MAYA_GLM_WIN_PCIE_PROMO_ONLY");

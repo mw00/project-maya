@@ -2430,6 +2430,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                       " experts fit neither tier after the warm - raise MAYA_GLM_RAM_GB or lower --max-context";
                 return false;
             }
+            F->ram_resident_warm = true;
             std::fprintf(stderr, "glm fast: CUDA%d RAM-resident verified: all %d experts are in VRAM or pinned RAM\n",
                          dev_, total);
         }
