@@ -689,3 +689,926 @@ inline size_t load_restore_dir(const std::string& dir, const RestoreExpect& ex, 
 }
 
 }  // namespace ling::sys
+
+// =============================================================================
+// Stage C - content-addressed segmented KV persistence.
+//
+// Kept in its own namespace (ling::paging_restore) so the legacy self-contained
+// .lingrp API in ling::sys above is completely untouched.
+//
+// Disk layout (every `dir` argument below is the paging ROOT = MAYA_LING_PAGING_DIR):
+//   <dir>/segments/<hash16>.seg   raw per-layer lat+kpe bytes + a 52-byte header
+//   <dir>/ckpt/<rid16>.ckpt      checkpoint meta: tokens/pics/rope_delta/kv_q8,
+//                                KDA states+convs (85 MiB, NOT shared), seg refs,
+//                                n_kv, the RestoreKey fingerprint and a version.
+// A segment is written once; several checkpoints referencing the same content
+// hash therefore deduplicate for free.  Writes are .tmp + rename (atomic).
+// C++17 only: <fstream>/<filesystem>/<string>/<vector>, no new dependencies.
+// =============================================================================
+namespace ling::paging_restore {
+
+using ::ling::sys::RestoreExpect;
+using ::ling::sys::RestoreKey;
+using ::ling::sys::kRestoreMaxStrLen;
+using ::ling::sys::kRestoreMaxPics;
+using ::ling::sys::checked_add_u64;
+using ::ling::sys::checked_mul_u64;
+
+static constexpr char kSegMagic[4] = {'L', 'P', 'S', '1'};   // "LPS1"
+static constexpr char kCkptMagic[4] = {'L', 'P', 'C', '1'};  // "LPC1"
+static constexpr uint32_t kSegFormatVersion = 1;
+static constexpr uint32_t kCkptFormatVersion = 1;
+
+// seg fixed header: magic(4)+ver(4)+hash16(16 ASCII)+n_layers(4)+n_tokens(4)+kv_q8(4)
+//                   +payload_bytes(8)+checksum(8) = 52 bytes
+static constexpr uint64_t kSegFixedHeaderBytes = 52;
+// ckpt fixed header: magic(4)+ver(4)+fp(8)+ctx(4)+kv_q8(4)+rope_delta(4)+nt(4)+np(4)
+//                    +nk(4)+nseg(4)+nkv(4)+len_model(4)+len_quant(4)+len_eng(4) = 60 bytes
+// (legacy .lingrp is 56: it has nm instead of nseg+nkv)
+static constexpr uint64_t kCkptFixedHeaderBytes = 60;
+
+struct SegRef {
+    std::string hash16;  // 16 lowercase hex chars = FNV-1a of this segment's payload
+    int n_tokens = 0;    // valid tokens in this segment (last segment may be short)
+};
+
+struct SegCheckpoint {
+    std::vector<int> tokens;                                // full logical token sequence
+    std::vector<std::pair<int64_t, uint64_t>> pics;         // picture offsets (as in RestoreSnapshotData)
+    int rope_delta = 0;
+    bool kv_q8 = false;
+    std::vector<std::vector<float>> states;                 // KDA per-layer state  (NOT shared)
+    std::vector<std::vector<float>> convs;                  // KDA per-layer conv   (NOT shared)
+    std::vector<SegRef> segs;                               // referenced segments, in logical order
+    int n_kv = 0;                                           // logical KV length; 0 => tokens.size() on save
+};
+
+// ---- low-level helpers -------------------------------------------------------
+
+// Same FNV-1a constants/order as sys::restore_snapshot_hash, but over raw bytes.
+inline uint64_t paging_fnv1a(const void* data, size_t bytes) {
+    uint64_t h = 1469598103934665603ULL;
+    const auto* b = (const uint8_t*) data;
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ULL;
+    return h;
+}
+
+inline std::string hex16(uint64_t h) {
+    char b[17];
+    std::snprintf(b, sizeof b, "%016llx", (unsigned long long) h);
+    return std::string(b, 16);
+}
+
+inline bool valid_hash16(const std::string& s) {
+    if (s.size() != 16) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+
+// Content id of a segment: 16 lowercase hex of FNV-1a(payload). Use it both as
+// the .seg file name and inside checkpoint SegRef entries.
+inline std::string segment_hash(const void* data, size_t bytes) {
+    return hex16(paging_fnv1a(data, bytes));
+}
+inline std::string segment_hash(const std::vector<uint8_t>& d) {
+    return segment_hash(d.data(), d.size());
+}
+
+inline std::string segments_dir(const std::string& dir) {
+    return (std::filesystem::path(dir) / "segments").string();
+}
+inline std::string ckpt_dir(const std::string& dir) {
+    return (std::filesystem::path(dir) / "ckpt").string();
+}
+inline std::filesystem::path seg_file(const std::string& dir, const std::string& hash16) {
+    return std::filesystem::path(dir) / "segments" / (hash16 + ".seg");
+}
+
+// LRU-ish cap over BOTH <dir>/segments/*.seg and <dir>/ckpt/*.ckpt.  max_bytes=0
+// means "no cap".  Deleting a .seg can orphan an older .ckpt; load_checkpoint_dir
+// verifies every referenced segment exists and skips (logs) orphaned checkpoints.
+inline bool enforce_paging_dir_cap(const std::string& dir, uint64_t max_bytes, uint64_t reserve_bytes,
+                                   size_t* evicted_out = nullptr, std::string* err = nullptr) {
+    if (evicted_out) *evicted_out = 0;
+    if (dir.empty()) {
+        if (err) *err = "paging directory not configured";
+        return false;
+    }
+    if (max_bytes == 0) return true;
+    if (reserve_bytes > max_bytes) {
+        if (err) *err = "reservation exceeds paging-dir cap";
+        return false;
+    }
+    struct Entry {
+        std::filesystem::path path;
+        std::filesystem::file_time_type mtime;
+        uint64_t size = 0;
+    };
+    std::vector<Entry> files;
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const char* sub : {"segments", "ckpt"}) {
+        const auto sd = std::filesystem::path(dir) / sub;
+        if (!std::filesystem::is_directory(sd, ec)) {
+            ec.clear();
+            continue;
+        }
+        for (const auto& de : std::filesystem::directory_iterator(sd, ec)) {
+            if (ec) break;
+            if (!de.is_regular_file(ec) || ec) {
+                ec.clear();
+                continue;
+            }
+            const auto ext = de.path().extension().string();
+            if (ext != ".seg" && ext != ".ckpt") continue;
+            const uint64_t sz = de.file_size(ec);
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            auto mt = de.last_write_time(ec);
+            if (ec) {
+                ec.clear();
+                mt = std::filesystem::file_time_type::min();
+            }
+            if (!checked_add_u64(total, sz, total)) {
+                if (err) *err = "paging-dir size overflow";
+                return false;
+            }
+            files.push_back({de.path(), mt, sz});
+        }
+        ec.clear();
+    }
+    uint64_t need = 0;
+    if (!checked_add_u64(total, reserve_bytes, need)) {
+        if (err) *err = "paging-dir size overflow";
+        return false;
+    }
+    if (need <= max_bytes) return true;
+
+    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) {
+        if (a.mtime != b.mtime) return a.mtime < b.mtime;
+        return a.path.filename().string() < b.path.filename().string();
+    });
+    size_t evicted = 0;
+    for (const auto& fe : files) {
+        if (need <= max_bytes) break;
+        std::error_code rc;
+        if (std::filesystem::remove(fe.path, rc) && !rc) {
+            total = (total >= fe.size) ? (total - fe.size) : 0;
+            need = total + reserve_bytes;
+            ++evicted;
+        }
+    }
+    if (evicted_out) *evicted_out = evicted;
+    if (need > max_bytes) {
+        if (err) *err = "unable to free enough room under paging-dir cap";
+        return false;
+    }
+    return true;
+}
+
+// ---- segment payload packing -------------------------------------------------
+// Payload layout: for each MLA layer i, lat[i] (n_tokens * mla_lat_row_bytes
+// bytes, uint8) followed by kpe[i] (n_tokens * mla_kpe_row_bytes bytes, uint16).
+
+inline bool pack_segment_payload(const RestoreExpect& ex,
+                                 const std::vector<std::vector<uint8_t>>& lat,
+                                 const std::vector<std::vector<uint16_t>>& kpe,
+                                 uint32_t n_tokens, std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    const uint32_t nl = ex.n_mla_layers;
+    if (nl == 0 || n_tokens == 0) {
+        err = "empty layer set or token count";
+        return false;
+    }
+    if (lat.size() != nl || kpe.size() != nl) {
+        err = "MLA layer count mismatch in segment payload";
+        return false;
+    }
+    uint64_t lat_b = 0, kpe_b = 0, one = 0, total = 0;
+    if (!checked_mul_u64(n_tokens, ex.mla_lat_row_bytes, lat_b) ||
+        !checked_mul_u64(n_tokens, ex.mla_kpe_row_bytes, kpe_b) ||
+        !checked_add_u64(lat_b, kpe_b, one) || !checked_mul_u64(nl, one, total)) {
+        err = "segment payload size overflow";
+        return false;
+    }
+    for (uint32_t i = 0; i < nl; ++i) {
+        if ((uint64_t) lat[i].size() != lat_b) {
+            err = "latent byte count mismatch on MLA layer";
+            return false;
+        }
+        if ((uint64_t) kpe[i].size() * sizeof(uint16_t) != kpe_b) {
+            err = "k_pe byte count mismatch on MLA layer";
+            return false;
+        }
+    }
+    out.reserve((size_t) total);
+    for (uint32_t i = 0; i < nl; ++i) {
+        if (!lat[i].empty()) out.insert(out.end(), lat[i].begin(), lat[i].end());
+        if (kpe_b) {
+            const auto* p = reinterpret_cast<const uint8_t*>(kpe[i].data());
+            out.insert(out.end(), p, p + kpe_b);
+        }
+    }
+    return true;
+}
+
+inline bool unpack_segment_payload(const RestoreExpect& ex, const std::vector<uint8_t>& payload,
+                                   uint32_t n_tokens, std::vector<std::vector<uint8_t>>& lat,
+                                   std::vector<std::vector<uint16_t>>& kpe, std::string& err) {
+    lat.clear();
+    kpe.clear();
+    const uint32_t nl = ex.n_mla_layers;
+    uint64_t lat_b = 0, kpe_b = 0, one = 0, total = 0;
+    if (!checked_mul_u64(n_tokens, ex.mla_lat_row_bytes, lat_b) ||
+        !checked_mul_u64(n_tokens, ex.mla_kpe_row_bytes, kpe_b) ||
+        !checked_add_u64(lat_b, kpe_b, one) || !checked_mul_u64(nl, one, total)) {
+        err = "segment payload size overflow";
+        return false;
+    }
+    if ((uint64_t) payload.size() != total) {
+        err = "segment payload byte count mismatch";
+        return false;
+    }
+    if (kpe_b % sizeof(uint16_t)) {
+        err = "misaligned k_pe size";
+        return false;
+    }
+    lat.resize(nl);
+    kpe.resize(nl);
+    size_t off = 0;
+    for (uint32_t i = 0; i < nl; ++i) {
+        lat[i].assign(payload.begin() + (std::ptrdiff_t) off,
+                      payload.begin() + (std::ptrdiff_t) (off + lat_b));
+        off += (size_t) lat_b;
+        kpe[i].resize((size_t) (kpe_b / sizeof(uint16_t)));
+        if (kpe_b) std::memcpy(kpe[i].data(), payload.data() + off, (size_t) kpe_b);
+        off += (size_t) kpe_b;
+    }
+    return true;
+}
+
+// ---- segment files -----------------------------------------------------------
+
+// Writes <dir>/segments/<hash16>.seg atomically.  `hash16` MUST equal
+// segment_hash(payload) (content addressing is enforced here).  If the file
+// already exists the write is skipped = natural deduplication.
+inline bool save_segment_file(const std::string& dir, const std::string& hash16,
+                              const RestoreExpect& ex, uint32_t n_tokens,
+                              const std::vector<uint8_t>& payload, std::string& err,
+                              uint64_t max_dir_bytes = 0) {
+    if (dir.empty()) {
+        err = "paging directory not configured";
+        return false;
+    }
+    if (!valid_hash16(hash16)) {
+        err = "segment hash must be 16 hex chars";
+        return false;
+    }
+    if (n_tokens == 0) {
+        err = "segment token count is zero";
+        return false;
+    }
+    if (segment_hash(payload) != hash16) {
+        err = "segment hash mismatch (hash16 must equal FNV-1a of payload)";
+        return false;
+    }
+    uint64_t lat_b = 0, kpe_b = 0, one = 0, expect = 0;
+    if (!checked_mul_u64(n_tokens, ex.mla_lat_row_bytes, lat_b) ||
+        !checked_mul_u64(n_tokens, ex.mla_kpe_row_bytes, kpe_b) ||
+        !checked_add_u64(lat_b, kpe_b, one) || !checked_mul_u64(ex.n_mla_layers, one, expect)) {
+        err = "segment byte-size overflow";
+        return false;
+    }
+    if ((uint64_t) payload.size() != expect) {
+        err = "segment payload byte count mismatch";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(segments_dir(dir), ec);
+    if (ec) {
+        err = "cannot create segments directory: " + ec.message();
+        return false;
+    }
+    const auto final_p = seg_file(dir, hash16);
+    if (std::filesystem::exists(final_p, ec) && !ec) {
+        (void) enforce_paging_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr);
+        return true;  // dedup: identical content hash, no rewrite
+    }
+    ec.clear();
+    uint64_t reserve = 0;
+    if (!checked_add_u64(kSegFixedHeaderBytes, (uint64_t) payload.size(), reserve) ||
+        !enforce_paging_dir_cap(dir, max_dir_bytes, reserve, nullptr, &err)) {
+        return false;
+    }
+
+    const std::string tmp_p = final_p.string() + ".tmp";
+    std::ofstream f(tmp_p, std::ios::binary);
+    if (!f) {
+        err = "cannot open segment temp file " + tmp_p;
+        return false;
+    }
+    const uint32_t ver = kSegFormatVersion;
+    const uint32_t nl = ex.n_mla_layers;
+    const uint32_t nt = n_tokens;
+    const uint32_t kvq8 = ex.key.kv_q8;
+    const uint64_t pbytes = (uint64_t) payload.size();
+    const uint64_t checksum = paging_fnv1a(payload.data(), payload.size());
+    f.write(kSegMagic, 4);
+    f.write((const char*) &ver, 4);
+    f.write(hash16.data(), 16);
+    f.write((const char*) &nl, 4);
+    f.write((const char*) &nt, 4);
+    f.write((const char*) &kvq8, 4);
+    f.write((const char*) &pbytes, 8);
+    f.write((const char*) &checksum, 8);
+    if (pbytes) f.write((const char*) payload.data(), (std::streamsize) pbytes);
+    f.close();
+    if (!f) {
+        std::filesystem::remove(tmp_p, ec);
+        err = "write failed on " + tmp_p;
+        return false;
+    }
+    std::filesystem::rename(tmp_p, final_p, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_p, ec);
+        err = "rename failed on " + final_p.string() + ": " + ec.message();
+        return false;
+    }
+    (void) enforce_paging_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr);
+    return true;
+}
+
+// Reads <dir>/segments/<hash16>.seg; verifies magic/version/hash-field/payload
+// size/FNV checksum.  `out` receives the raw payload (use unpack_segment_payload).
+inline bool load_segment_file(const std::string& dir, const std::string& hash16,
+                              std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    if (!valid_hash16(hash16)) {
+        err = "segment hash must be 16 hex chars";
+        return false;
+    }
+    const auto p = seg_file(dir, hash16);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) {
+        err = "segment file not found: " + p.string();
+        return false;
+    }
+    const uint64_t fsz = std::filesystem::file_size(p, ec);
+    if (ec || fsz < kSegFixedHeaderBytes) {
+        err = "truncated segment header";
+        return false;
+    }
+    std::ifstream f(p, std::ios::binary);
+    if (!f) {
+        err = "cannot open segment file";
+        return false;
+    }
+    char magic[4] = {}, h[16] = {};
+    uint32_t ver = 0, nl = 0, nt = 0, kvq8 = 0;
+    uint64_t pbytes = 0, checksum = 0;
+    f.read(magic, 4);
+    f.read((char*) &ver, 4);
+    f.read(h, 16);
+    f.read((char*) &nl, 4);
+    f.read((char*) &nt, 4);
+    f.read((char*) &kvq8, 4);
+    f.read((char*) &pbytes, 8);
+    f.read((char*) &checksum, 8);
+    if (!f) {
+        err = "short segment header read";
+        return false;
+    }
+    if (std::memcmp(magic, kSegMagic, 4) != 0) {
+        err = "bad segment magic (expected LPS1)";
+        return false;
+    }
+    if (ver != kSegFormatVersion) {
+        err = "segment format version mismatch";
+        return false;
+    }
+    if (std::string(h, 16) != hash16) {
+        err = "segment hash field does not match file name";
+        return false;
+    }
+    if (kvq8 > 1 || nl == 0 || nt == 0) {
+        err = "invalid segment header counts";
+        return false;
+    }
+    uint64_t expect_fsz = 0;
+    if (!checked_add_u64(kSegFixedHeaderBytes, pbytes, expect_fsz) || expect_fsz != fsz) {
+        err = "segment file size mismatch";
+        return false;
+    }
+    out.resize((size_t) pbytes);
+    if (pbytes) {
+        f.read((char*) out.data(), (std::streamsize) pbytes);
+        if (!f || (uint64_t) f.gcount() != pbytes) {
+            out.clear();
+            err = "truncated segment payload";
+            return false;
+        }
+    }
+    if (paging_fnv1a(out.data(), out.size()) != checksum) {
+        out.clear();
+        err = "segment checksum mismatch";
+        return false;
+    }
+    return true;
+}
+
+namespace detail {
+
+// Checkpoint id = FNV-1a over the same key fields RestoreExpect uses plus the
+// logical contents.  Used as <rid16>.ckpt file name; stable for identical ckpts.
+inline std::string checkpoint_hash(const SegCheckpoint& ck, const RestoreExpect& ex) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const void* p, size_t n) {
+        const auto* b = (const uint8_t*) p;
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
+    };
+    mix(ex.key.model_id.data(), ex.key.model_id.size());
+    mix(ex.key.quant_tag.data(), ex.key.quant_tag.size());
+    mix(ex.key.engine_version.data(), ex.key.engine_version.size());
+    mix(&ex.key.gguf_fingerprint, sizeof ex.key.gguf_fingerprint);
+    mix(&ex.key.ctx, sizeof ex.key.ctx);
+    mix(&ex.key.kv_q8, sizeof ex.key.kv_q8);
+    const int32_t rd = (int32_t) ck.rope_delta;
+    const int32_t nkv = (int32_t) ck.n_kv;
+    mix(&rd, sizeof rd);
+    mix(&nkv, sizeof nkv);
+    for (int t : ck.tokens) {
+        const int32_t v = (int32_t) t;
+        mix(&v, sizeof v);
+    }
+    for (const auto& pr : ck.pics) {
+        mix(&pr.first, sizeof pr.first);
+        mix(&pr.second, sizeof pr.second);
+    }
+    for (const auto& sr : ck.segs) {
+        mix(sr.hash16.data(), sr.hash16.size());
+        const int32_t n = (int32_t) sr.n_tokens;
+        mix(&n, sizeof n);
+    }
+    return hex16(h);
+}
+
+// Validate + parse one .ckpt file.  All RestoreKey fields are checked against
+// `ex` exactly as load_restore_file does; mismatches land in `reason`.
+inline bool load_checkpoint_file(const std::filesystem::path& path, const RestoreExpect& ex,
+                                 SegCheckpoint& out, std::string& reason) {
+    out = SegCheckpoint{};
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        reason = "not a regular file";
+        return false;
+    }
+    const uint64_t fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz < kCkptFixedHeaderBytes) {
+        reason = "truncated checkpoint header";
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        reason = "cannot open checkpoint file";
+        return false;
+    }
+    char magic[4] = {};
+    uint32_t ver = 0, ctx = 0, kvq8 = 0, nt = 0, np = 0, nk = 0, nseg = 0;
+    uint32_t lm = 0, lq = 0, le = 0;
+    uint64_t fp = 0;
+    int32_t rd = 0, nkv = 0;
+    f.read(magic, 4);
+    f.read((char*) &ver, 4);
+    f.read((char*) &fp, 8);
+    f.read((char*) &ctx, 4);
+    f.read((char*) &kvq8, 4);
+    f.read((char*) &rd, 4);
+    f.read((char*) &nt, 4);
+    f.read((char*) &np, 4);
+    f.read((char*) &nk, 4);
+    f.read((char*) &nseg, 4);
+    f.read((char*) &nkv, 4);
+    f.read((char*) &lm, 4);
+    f.read((char*) &lq, 4);
+    f.read((char*) &le, 4);
+    if (!f) {
+        reason = "short checkpoint header read";
+        return false;
+    }
+    if (std::memcmp(magic, kCkptMagic, 4) != 0) {
+        reason = "bad checkpoint magic (expected LPC1)";
+        return false;
+    }
+    if (ver != kCkptFormatVersion) {
+        reason = "checkpoint format version mismatch";
+        return false;
+    }
+    if (lm > kRestoreMaxStrLen || lq > kRestoreMaxStrLen || le > kRestoreMaxStrLen) {
+        reason = "oversized model-key string";
+        return false;
+    }
+    const uint64_t key_str_b = (uint64_t) lm + (uint64_t) lq + (uint64_t) le;
+    if (kCkptFixedHeaderBytes + key_str_b > fsz) {
+        reason = "truncated model key";
+        return false;
+    }
+    std::string fm(lm, '\0'), fq(lq, '\0'), fe(le, '\0');
+    if (lm) f.read(&fm[0], (std::streamsize) lm);
+    if (lq) f.read(&fq[0], (std::streamsize) lq);
+    if (le) f.read(&fe[0], (std::streamsize) le);
+    if (!f) {
+        reason = "short model-key read";
+        return false;
+    }
+    if (fe != ex.key.engine_version) {
+        reason = "engine version mismatch";
+        return false;
+    }
+    if (fm != ex.key.model_id) {
+        reason = "model mismatch";
+        return false;
+    }
+    if (fq != ex.key.quant_tag) {
+        reason = "quant mismatch";
+        return false;
+    }
+    if (fp != ex.key.gguf_fingerprint) {
+        reason = "GGUF fingerprint mismatch";
+        return false;
+    }
+    if (ctx != ex.key.ctx) {
+        reason = "context mismatch";
+        return false;
+    }
+    if (kvq8 > 1 || kvq8 != ex.key.kv_q8) {
+        reason = "KV format mismatch";
+        return false;
+    }
+    if (nk != ex.n_kda_layers) {
+        reason = "KDA layer count mismatch";
+        return false;
+    }
+    if (nt == 0 || nt >= ex.key.ctx) {
+        reason = "token count out of range";
+        return false;
+    }
+    if (np > nt || np > kRestoreMaxPics) {
+        reason = "picture count out of range";
+        return false;
+    }
+    if (nkv <= 0 || (uint32_t) nkv > ex.key.ctx) {
+        reason = "n_kv out of range";
+        return false;
+    }
+    if (nseg == 0 || nseg > nt) {
+        reason = "segment count out of range";
+        return false;
+    }
+    uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_b = 0, expect = 0;
+    if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b) ||
+        !checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b) ||
+        !checked_add_u64(16ULL, ex.kda_state_bytes, kda_one) ||
+        !checked_add_u64(kda_one, ex.kda_conv_bytes, kda_one) ||
+        !checked_mul_u64(nk, kda_one, kda_all) ||
+        !checked_mul_u64(nseg, (uint64_t) (16 + sizeof(int32_t)), seg_b) ||
+        !checked_add_u64(kCkptFixedHeaderBytes, key_str_b, expect) ||
+        !checked_add_u64(expect, tok_b, expect) || !checked_add_u64(expect, pic_b, expect) ||
+        !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_b, expect)) {
+        reason = "checkpoint byte-size overflow";
+        return false;
+    }
+    if (expect != fsz) {
+        reason = "checkpoint file size mismatch";
+        return false;
+    }
+    if ((ex.kda_state_bytes % sizeof(float)) != 0 || (ex.kda_conv_bytes % sizeof(float)) != 0) {
+        reason = "misaligned expected KDA buffer size";
+        return false;
+    }
+
+    out.tokens.resize(nt);
+    for (uint32_t i = 0; i < nt; ++i) {
+        int32_t t = -1;
+        f.read((char*) &t, 4);
+        if (!f) {
+            reason = "truncated token array";
+            return false;
+        }
+        if (t < 0 || (uint32_t) t >= ex.vocab) {
+            reason = "token id out of range";
+            return false;
+        }
+        out.tokens[i] = (int) t;
+    }
+    out.pics.resize(np);
+    for (uint32_t i = 0; i < np; ++i) {
+        f.read((char*) &out.pics[i].first, sizeof(int64_t));
+        f.read((char*) &out.pics[i].second, sizeof(uint64_t));
+        if (!f) {
+            reason = "truncated picture metadata";
+            return false;
+        }
+        if (out.pics[i].first < 0 || (uint64_t) out.pics[i].first >= (uint64_t) nt) {
+            reason = "picture start offset out of token range";
+            return false;
+        }
+    }
+    out.states.resize(nk);
+    out.convs.resize(nk);
+    for (uint32_t i = 0; i < nk; ++i) {
+        uint64_t sb = 0, cb = 0;
+        f.read((char*) &sb, 8);
+        if (!f || sb != ex.kda_state_bytes) {
+            reason = "KDA state size mismatch on layer";
+            return false;
+        }
+        out.states[i].resize((size_t) (sb / sizeof(float)));
+        if (sb) f.read((char*) out.states[i].data(), (std::streamsize) sb);
+        f.read((char*) &cb, 8);
+        if (!f || cb != ex.kda_conv_bytes) {
+            reason = "KDA conv size mismatch on layer";
+            return false;
+        }
+        out.convs[i].resize((size_t) (cb / sizeof(float)));
+        if (cb) f.read((char*) out.convs[i].data(), (std::streamsize) cb);
+        if (!f) {
+            reason = "truncated KDA layer";
+            return false;
+        }
+    }
+    out.segs.resize(nseg);
+    int64_t sum_tokens = 0;
+    for (uint32_t i = 0; i < nseg; ++i) {
+        char hh[16] = {};
+        int32_t st = 0;
+        f.read(hh, 16);
+        f.read((char*) &st, 4);
+        if (!f) {
+            reason = "truncated segment list";
+            return false;
+        }
+        out.segs[i].hash16 = std::string(hh, 16);
+        if (!valid_hash16(out.segs[i].hash16)) {
+            reason = "bad segment hash in checkpoint";
+            return false;
+        }
+        if (st <= 0 || (uint32_t) st > nt) {
+            reason = "segment token count out of range";
+            return false;
+        }
+        out.segs[i].n_tokens = (int) st;
+        sum_tokens += st;
+    }
+    if (sum_tokens != (int64_t) nt) {
+        reason = "segment token counts do not sum to token array";
+        return false;
+    }
+    out.rope_delta = (int) rd;
+    out.kv_q8 = (kvq8 != 0);
+    out.n_kv = (int) nkv;
+    return true;
+}
+
+}  // namespace detail
+
+// Writes <dir>/ckpt/<rid16>.ckpt atomically.  The rid is the content hash of
+// the checkpoint (same FNV family as RestoreExpect's key check).  `max_dir_bytes`
+// = 0 disables the cap; pass o_.restore_dir_max_mb << 20 from the model.
+inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck,
+                                 const RestoreExpect& ex, std::string& err,
+                                 uint64_t max_dir_bytes = 0) {
+    if (dir.empty()) {
+        err = "paging directory not configured";
+        return false;
+    }
+    if (ex.key.model_id.size() > kRestoreMaxStrLen || ex.key.quant_tag.size() > kRestoreMaxStrLen ||
+        ex.key.engine_version.size() > kRestoreMaxStrLen) {
+        err = "model key string too long";
+        return false;
+    }
+    if (ck.tokens.empty() || ck.tokens.size() >= ex.key.ctx) {
+        err = "token count out of range";
+        return false;
+    }
+    if (ck.pics.size() > ck.tokens.size() || ck.pics.size() > kRestoreMaxPics) {
+        err = "picture count out of range";
+        return false;
+    }
+    for (int t : ck.tokens) {
+        if (t < 0 || (uint32_t) t >= ex.vocab) {
+            err = "token id out of range";
+            return false;
+        }
+    }
+    for (const auto& pr : ck.pics) {
+        if (pr.first < 0 || (uint64_t) pr.first >= ck.tokens.size()) {
+            err = "picture offset out of token range";
+            return false;
+        }
+    }
+    if (ck.states.size() != ex.n_kda_layers || ck.convs.size() != ex.n_kda_layers) {
+        err = "KDA layer count mismatch";
+        return false;
+    }
+    for (uint32_t i = 0; i < ex.n_kda_layers; ++i) {
+        if ((uint64_t) ck.states[i].size() * sizeof(float) != ex.kda_state_bytes ||
+            (uint64_t) ck.convs[i].size() * sizeof(float) != ex.kda_conv_bytes) {
+            err = "KDA layer buffer size mismatch";
+            return false;
+        }
+    }
+    if (ck.kv_q8 != (ex.key.kv_q8 != 0)) {
+        err = "kv_q8 mismatch with RestoreExpect";
+        return false;
+    }
+    if (ck.segs.empty()) {
+        err = "no segments referenced by checkpoint";
+        return false;
+    }
+    int64_t sum_tokens = 0;
+    for (const auto& sr : ck.segs) {
+        if (!valid_hash16(sr.hash16)) {
+            err = "bad segment hash in checkpoint";
+            return false;
+        }
+        if (sr.n_tokens <= 0 || (uint64_t) sr.n_tokens > ck.tokens.size()) {
+            err = "segment token count out of range";
+            return false;
+        }
+        sum_tokens += sr.n_tokens;
+    }
+    if (sum_tokens != (int64_t) ck.tokens.size()) {
+        err = "segment token counts do not sum to token array";
+        return false;
+    }
+    const int32_t nkv = ck.n_kv > 0 ? (int32_t) ck.n_kv : (int32_t) ck.tokens.size();
+    if (nkv <= 0 || (uint32_t) nkv > ex.key.ctx) {
+        err = "n_kv out of range";
+        return false;
+    }
+    SegCheckpoint saved = ck;
+    saved.n_kv = nkv;
+
+    const uint64_t key_str_b = (uint64_t) ex.key.model_id.size() + (uint64_t) ex.key.quant_tag.size() +
+                               (uint64_t) ex.key.engine_version.size();
+    const uint32_t nt = (uint32_t) saved.tokens.size();
+    const uint32_t np = (uint32_t) saved.pics.size();
+    const uint32_t nk = ex.n_kda_layers;
+    const uint32_t nseg = (uint32_t) saved.segs.size();
+    uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_b = 0, expect = 0;
+    if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b) ||
+        !checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b) ||
+        !checked_add_u64(16ULL, ex.kda_state_bytes, kda_one) ||
+        !checked_add_u64(kda_one, ex.kda_conv_bytes, kda_one) ||
+        !checked_mul_u64(nk, kda_one, kda_all) ||
+        !checked_mul_u64(nseg, (uint64_t) (16 + sizeof(int32_t)), seg_b) ||
+        !checked_add_u64(kCkptFixedHeaderBytes, key_str_b, expect) ||
+        !checked_add_u64(expect, tok_b, expect) || !checked_add_u64(expect, pic_b, expect) ||
+        !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_b, expect)) {
+        err = "checkpoint byte-size overflow";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(ckpt_dir(dir), ec);
+    if (ec) {
+        err = "cannot create checkpoint directory: " + ec.message();
+        return false;
+    }
+    if (!enforce_paging_dir_cap(dir, max_dir_bytes, expect, nullptr, &err)) return false;
+
+    const std::string rid = detail::checkpoint_hash(saved, ex);
+    const auto final_p = std::filesystem::path(dir) / "ckpt" / (rid + ".ckpt");
+    const std::string tmp_p = final_p.string() + ".tmp";
+    std::ofstream f(tmp_p, std::ios::binary);
+    if (!f) {
+        err = "cannot open checkpoint temp file " + tmp_p;
+        return false;
+    }
+    const uint32_t ver = kCkptFormatVersion;
+    const uint32_t len_m = (uint32_t) ex.key.model_id.size();
+    const uint32_t len_q = (uint32_t) ex.key.quant_tag.size();
+    const uint32_t len_e = (uint32_t) ex.key.engine_version.size();
+    const int32_t rdelta = (int32_t) saved.rope_delta;
+    const uint32_t kvq8 = ex.key.kv_q8;
+    f.write(kCkptMagic, 4);
+    f.write((const char*) &ver, 4);
+    f.write((const char*) &ex.key.gguf_fingerprint, 8);
+    f.write((const char*) &ex.key.ctx, 4);
+    f.write((const char*) &kvq8, 4);
+    f.write((const char*) &rdelta, 4);
+    f.write((const char*) &nt, 4);
+    f.write((const char*) &np, 4);
+    f.write((const char*) &nk, 4);
+    f.write((const char*) &nseg, 4);
+    f.write((const char*) &nkv, 4);
+    f.write((const char*) &len_m, 4);
+    f.write((const char*) &len_q, 4);
+    f.write((const char*) &len_e, 4);
+    if (len_m) f.write(ex.key.model_id.data(), (std::streamsize) len_m);
+    if (len_q) f.write(ex.key.quant_tag.data(), (std::streamsize) len_q);
+    if (len_e) f.write(ex.key.engine_version.data(), (std::streamsize) len_e);
+    for (uint32_t i = 0; i < nt; ++i) {
+        const int32_t v = (int32_t) saved.tokens[i];
+        f.write((const char*) &v, 4);
+    }
+    for (const auto& pr : saved.pics) {
+        f.write((const char*) &pr.first, sizeof pr.first);
+        f.write((const char*) &pr.second, sizeof pr.second);
+    }
+    for (uint32_t i = 0; i < nk; ++i) {
+        const uint64_t sb = (uint64_t) saved.states[i].size() * sizeof(float);
+        const uint64_t cb = (uint64_t) saved.convs[i].size() * sizeof(float);
+        f.write((const char*) &sb, 8);
+        if (sb) f.write((const char*) saved.states[i].data(), (std::streamsize) sb);
+        f.write((const char*) &cb, 8);
+        if (cb) f.write((const char*) saved.convs[i].data(), (std::streamsize) cb);
+    }
+    for (uint32_t i = 0; i < nseg; ++i) {
+        f.write(saved.segs[i].hash16.data(), 16);
+        const int32_t st = (int32_t) saved.segs[i].n_tokens;
+        f.write((const char*) &st, 4);
+    }
+    f.close();
+    if (!f) {
+        std::filesystem::remove(tmp_p, ec);
+        err = "write failed on " + tmp_p;
+        return false;
+    }
+    std::filesystem::rename(tmp_p, final_p, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_p, ec);
+        err = "rename failed on " + final_p.string() + ": " + ec.message();
+        return false;
+    }
+    (void) enforce_paging_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr);
+    return true;
+}
+
+// Scans <dir>/ckpt/*.ckpt newest-first, validates each against `ex` (the exact
+// RestoreKey checks used by load_restore_dir), and appends the survivors to
+// `out`.  A checkpoint whose segment file is missing (e.g. evicted by the cap)
+// is skipped and logged.  Returns false only when the ckpt dir is inaccessible.
+inline bool load_checkpoint_dir(const std::string& dir, const RestoreExpect& ex,
+                                std::vector<SegCheckpoint>& out,
+                                std::vector<std::string>* skipped = nullptr,
+                                uint64_t max_dir_bytes = 0) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    const auto cdir = ckpt_dir(dir);
+    if (!std::filesystem::is_directory(cdir, ec)) return false;
+    if (max_dir_bytes > 0) (void) enforce_paging_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr);
+
+    struct FileRec {
+        std::filesystem::path path;
+        std::filesystem::file_time_type mtime;
+    };
+    std::vector<FileRec> files;
+    for (const auto& de : std::filesystem::directory_iterator(cdir, ec)) {
+        if (ec) break;
+        if (de.path().extension() != ".ckpt") continue;
+        auto mt = de.last_write_time(ec);
+        if (ec) {
+            ec.clear();
+            mt = std::filesystem::file_time_type::min();
+        }
+        files.push_back({de.path(), mt});
+    }
+    std::sort(files.begin(), files.end(), [](const FileRec& a, const FileRec& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.path.filename().string() > b.path.filename().string();
+    });
+
+    for (const auto& fr : files) {
+        SegCheckpoint ck;
+        std::string reason;
+        if (!detail::load_checkpoint_file(fr.path, ex, ck, reason)) {
+            if (skipped) {
+                skipped->push_back("ling paging ckpt: skipping " + fr.path.filename().string() + ": " + reason);
+            }
+            continue;
+        }
+        bool complete = true;
+        for (const auto& sr : ck.segs) {
+            std::error_code se;
+            if (!std::filesystem::is_regular_file(seg_file(dir, sr.hash16), se) || se) {
+                if (skipped) {
+                    skipped->push_back("ling paging ckpt: skipping " + fr.path.filename().string() +
+                                       ": missing segment " + sr.hash16);
+                }
+                complete = false;
+                break;
+            }
+        }
+        if (!complete) continue;
+        out.push_back(std::move(ck));
+    }
+    return true;
+}
+
+}  // namespace ling::paging_restore

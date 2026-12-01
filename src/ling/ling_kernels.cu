@@ -475,13 +475,16 @@ __global__ void __launch_bounds__(256)
     kv_store_split_kernel(const float* __restrict__ kv_in, int kv_lora, int n_rot, const float* __restrict__ w,
                           float eps, const int* __restrict__ pos_dev, int p0, float base, void* __restrict__ lat,
                           int lat_q8, uint16_t* __restrict__ k_pe, const int* __restrict__ rope_delta_dev,
-                          const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride) {
+                          const int* __restrict__ mrope_pos, int mrope_hw, int mrope_stride,
+                          const int* __restrict__ store_page) {
     __shared__ float sred[8];
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int row = kv_lora + n_rot;
     const float* x = kv_in + (size_t) t * row;
     const int p = pos_dev != nullptr ? pos_dev[t] : (p0 + t);
+    // Paging: p is the LOGICAL position (rope uses it); sp is the PHYSICAL row for lat/k_pe storage.
+    const int sp = store_page ? store_page[p] : p;
 
     float ss = 0.0f;
     for (int i = tid; i < kv_lora; i += blockDim.x) ss += x[i] * x[i];
@@ -497,12 +500,12 @@ __global__ void __launch_bounds__(256)
     const float r = rsqrtf(sred[0] / (float) kv_lora + eps);
 
     if (!lat_q8) {
-        __half* dst = (__half*) lat + (size_t) p * kv_lora;
+        __half* dst = (__half*) lat + (size_t) sp * kv_lora;
         for (int i = tid; i < kv_lora; i += blockDim.x) dst[i] = __float2half_rn(x[i] * r * w[i]);
     } else {
         // glmd INT8 record: kv_lora int8 codes + (kv_lora / 32) FP16 scales
         const size_t rec_bytes = (size_t) kv_lora + (size_t) (kv_lora / 32) * 2;
-        uint8_t* rec = (uint8_t*) lat + (size_t) p * rec_bytes;
+        uint8_t* rec = (uint8_t*) lat + (size_t) sp * rec_bytes;
         __half* scales = (__half*) (rec + kv_lora);
         for (int i = tid; i < kv_lora; i += blockDim.x) {
             const float y = x[i] * r * w[i];
@@ -515,7 +518,7 @@ __global__ void __launch_bounds__(256)
     }
 
     const int rd = rope_delta_dev != nullptr ? *rope_delta_dev : 0;
-    __half* kp = (__half*) k_pe + (size_t) p * n_rot;
+    __half* kp = (__half*) k_pe + (size_t) sp * n_rot;
     for (int i = tid; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i];
         float b = x[kv_lora + 2 * i + 1];
@@ -848,6 +851,34 @@ __global__ void __launch_bounds__(256)
     for (int i = tid; i < kv_lora; i += blockDim.x) {
         const float v = (float) q[i] * __half2float(scales[i >> 5]);
         dst[i] = __float2half_rn(v);
+    }
+}
+
+// ---- Paging prefill: materialize a logical-contiguous KV tile through the per-layer page table ----
+// kv_store_split_kernel stores logical row p at physical row page_table[p]; the tiled cuBLAS
+// prefill path consumes BK consecutive rows from a plain contiguous buffer.  This kernel gathers
+// logical rows [k0, k0+BK) into that plain layout so the fast path also works with MAYA_LING_PAGING=1.
+// lat keeps its native row format (q8: kv_lora + (kv_lora/32)*2 = 544 B; fp16: kv_lora*2 = 1024 B),
+// k_pe stays [BK][n_rot] uint16 (128 B/row for R=64).  RoPE is already baked in by the writer, so
+// no rotation happens here.  Both row strides are 16-byte aligned -> uint4 vector copies.
+__global__ void __launch_bounds__(256)
+    paging_gather_kv_kernel(const uint8_t* __restrict__ src_lat, const uint16_t* __restrict__ src_kpe,
+                            const int* __restrict__ page_table, int k0, int n_rot, size_t src_lat_rec,
+                            size_t dst_lat_rec, uint8_t* __restrict__ dst_lat, uint16_t* __restrict__ dst_kpe) {
+    const int r = blockIdx.x;
+    const int logical = k0 + r;
+    const int phys = page_table ? page_table[logical] : logical;
+    const int tid = threadIdx.x;
+    if (blockIdx.y == 0) {
+        const uint8_t* src = src_lat + (size_t) phys * src_lat_rec;
+        uint8_t* dst = dst_lat + (size_t) r * dst_lat_rec;
+        const int n4 = (int) (dst_lat_rec / 16);   // 34 (q8) or 64 (fp16)
+        for (int i = tid; i < n4; i += blockDim.x) ((uint4*) dst)[i] = ((const uint4*) src)[i];
+    } else {
+        const uint16_t* src = src_kpe + (size_t) phys * n_rot;
+        uint16_t* dst = dst_kpe + (size_t) r * n_rot;
+        const int n4 = n_rot / 8;                  // 64 / 8 = 8 uint4 for a 128-B row
+        for (int i = tid; i < n4; i += blockDim.x) ((uint4*) dst)[i] = ((const uint4*) src)[i];
     }
 }
 
@@ -2427,11 +2458,12 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
-                    const int* rope_delta_dev, const int* mrope_pos, int mrope_hw, int mrope_stride) {
+                    const int* rope_delta_dev, const int* mrope_pos, int mrope_hw, int mrope_stride,
+                    const int* store_page) {
     if (T <= 0) return;
     kv_store_split_kernel<<<(unsigned) T, 256, 0, s>>>(kv_in, kv_lora, n_rot, kv_a_norm, eps, pos_dev, p0, base, lat,
                                                        lat_q8 ? 1 : 0, k_pe, rope_delta_dev, mrope_pos, mrope_hw,
-                                                       mrope_stride > 0 ? mrope_stride : T);
+                                                       mrope_stride > 0 ? mrope_stride : T, store_page);
 }
 
 void mla_q_prep(float* qm, int T, int n_head, int qk_head, int qk_nope, int n_rot, const int* pos_dev, int p0,
@@ -2501,6 +2533,15 @@ void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int q
 void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s) {
     if (BK <= 0) return;
     lat_q8_to_f16_kernel<<<(unsigned) BK, 256, 0, s>>>((const uint8_t*) lat, k0, kv_lora, out16);
+}
+
+// Gather BK logical KV rows [k0, k0+BK) into a contiguous staging buffer via the page table.
+// Grid (BK, 2): y=0 gathers lat (src/dst native row bytes), y=1 gathers k_pe (n_rot uint16/row).
+void paging_gather_kv(const void* lat, const uint16_t* k_pe, const int* page_table, int k0, int BK, int n_rot,
+                      size_t src_lat_rec, size_t dst_lat_rec, void* dst_lat, uint16_t* dst_kpe, cudaStream_t s) {
+    if (BK <= 0) return;
+    paging_gather_kv_kernel<<<dim3((unsigned) BK, 2u), 256, 0, s>>>(
+        (const uint8_t*) lat, k_pe, page_table, k0, n_rot, src_lat_rec, dst_lat_rec, (uint8_t*) dst_lat, dst_kpe);
 }
 
 static bool g_softmax_two_reads = false;   // tests: the row read twice, as before (the same bits)

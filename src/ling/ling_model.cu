@@ -53,6 +53,102 @@ namespace glmb = maya::kernels::glmb;
 
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
+// --- KV segment paging (MAYA_LING_PAGING, phases A/B; opt-in) ---------------------------------
+// All of this is inert unless MAYA_LING_PAGING=1.  paging=1 supersedes MAYA_LING_CELLTEST.
+namespace {
+static bool paging_enabled_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("MAYA_LING_PAGING");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    return v;
+}
+static int paging_seg_tok_env() {
+    static const int v = [] {
+        const char* e = std::getenv("MAYA_LING_PAGING_SEG");
+        int n = e ? std::atoi(e) : 16384;
+        return n > 0 ? n : 16384;
+    }();
+    return v;
+}
+static int paging_nseg_env() {
+    static const int v = [] {
+        const char* e = std::getenv("MAYA_LING_PAGING_SEGS");
+        return e ? std::atoi(e) : 0;   // 0 = derive from ctx / sessions + CoW slack
+    }();
+    return v > 0 ? v : 0;
+}
+// KV rotation: opt-in, and only meaningful with paging + a pinned-host COLD pool.
+// The gating on kv_host is applied in the Model constructor (paging_rotate_on_).
+static bool paging_rotate_env() {
+    static const bool v = [] {
+        const char* e = std::getenv("MAYA_LING_KV_ROTATE");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    return v;
+}
+static double paging_rotate_budget_env() {
+    static const double v = [] {
+        const char* e = std::getenv("MAYA_LING_KV_ROTATE_GIB");
+        const double g = e ? std::atof(e) : 5.0;
+        return g > 0.0 ? g : 5.0;   // default 5 GiB per GPU
+    }();
+    return v;
+}
+// logical row -> physical row in a flat segment pool.  seg_base[s] = first physical row of segment s.
+static inline int paging_perm(int logical, const int* seg_base, int seg_tok) {
+    return seg_base[logical / seg_tok] + (logical % seg_tok);
+}
+}  // namespace
+// ---------------------------------------------------------------------------------------------
+
+// --- KV-paging PoC ---------------------------------------------------------------------------
+// glmd::mla_dec indexes lat/k_pe by cells[i] (the physical row), including -1 = padding (skipped).
+// Baseline passes cells=iota=[0,1,2,...], n=n_kv.  With MAYA_LING_CELLTEST=pad we pass
+// cells=[-1,0,1,...] and n=n_kv+1: the attended position set is identical (-1 is a skipped pad).
+// Verified: long-context needle retrieval is correct under both, and cells all->0 visibly breaks
+// output -- so cells[] is a genuine physical-row indirection, the foundation of KV paging.
+// (Long generations can differ between pad and the iota/wmma paths only by f32 accumulation order,
+//  because n+1 changes the tile/split layout -- not a correctness difference.)
+// 0 = normal (wmma fast path); 1 = pad (cells=[-1,0,..], n+1); 2 = fallback control (same glmd kernel, cells=iota, n).
+static int cells_poc_mode() {
+    if (paging_enabled_env()) return 0;   // MAYA_LING_PAGING supersedes the CELLTEST PoC
+    static const int m = [] {
+        const char* e = std::getenv("MAYA_LING_CELLTEST");
+        if (e && std::strcmp(e, "pad") == 0) return 1;
+        if (e && std::strcmp(e, "fallback") == 0) return 2;
+        if (e && std::strcmp(e, "perm") == 0) return 3;
+        return 0;
+    }();
+    return m;
+}
+__global__ void poc_bump_nsel_kernel(const int* __restrict__ n_kv, int* __restrict__ out) { *out = *n_kv + 1; }
+// The page table for the "perm" mode: within each 256-row block, reverse the rows (a bijection).
+// Writer stores logical p at physical page_table[p]; attention reads physical page_table[logical].
+static inline int poc_perm(int logical) {
+    constexpr int B = 256;
+    return (logical / B) * B + (B - 1 - logical % B);
+}
+template <typename GP> static inline const int* poc_store_page(const GP& gp) {
+    return cells_poc_mode() == 3 ? gp.d_page_table : nullptr;
+}
+// The single pointer fed to kv_store_split / glmd::mla_dec / walk_chunk.  With paging on it is
+// the per-layer, per-conversation segment page table; otherwise the legacy behaviour is unchanged.
+// Templated on both args because Gpu / Layer are private nested types of Model.
+template <typename GP, typename L> static inline const int* store_page_for(const GP& gp, const L& l) {
+    return paging_enabled_env() ? l.page_table : poc_store_page(gp);
+}
+// KV-to-host budget (GiB): how many MLA layers' KV caches live in pinned host memory (UVA-mapped).
+// 0 (default) = all KV in VRAM (fast path unchanged). Set on small-VRAM machines to offload KV layers.
+static double kv_host_budget_gib() {
+    static const double v = [] {
+        const char* e = std::getenv("MAYA_LING_KV_HOST_GIB");
+        return e ? std::atof(e) : 0.0;
+    }();
+    return v > 0.0 ? v : 0.0;
+}
+// ---------------------------------------------------------------------------------------------
+
 // A GGUF whole or in llama.cpp's shards (NAME-00001-of-0000N.gguf ...): the tensors of every shard in one list, each
 // read from the shard that holds it; metadata from the first shard.  Any shard's name opens the whole set; each shard's
 // split.no / split.count must agree with its name, and the tensor names must be unique across the set.
@@ -311,6 +407,16 @@ void* Model::host_alloc(Gpu& g, size_t bytes) {
     return p;
 }
 
+void* Model::host_alloc_mapped(Gpu& g, size_t bytes) {
+    set_dev(g.dev);
+    void* hp = nullptr;
+    CK(cudaMallocHost(&hp, std::max<size_t>(bytes, 16)));
+    g.host_allocs.push_back(hp);
+    void* dp = nullptr;
+    CK(cudaHostGetDevicePointer(&dp, hp, 0));
+    return dp;   // UVA: kernels read/write this pointer directly (pinned host memory)
+}
+
 // One line, the first time a full-precision matrix is turned into Q8_0 (not one for each of the layers' matrices).
 static void note_dense_converted(const maya::TensorInfo& t) {
     static std::atomic<bool> said{false};
@@ -322,6 +428,7 @@ static void note_dense_converted(const maya::TensorInfo& t) {
 void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
                                const std::map<std::string, const maya::TensorInfo*>& want) {
     set_dev(g.dev);
+    l.layer_idx = il;
     auto at = [&](const std::string& n) -> const maya::TensorInfo& { return *want.at(n); };
     auto dev_copy = [&](const maya::TensorInfo& t) -> const uint8_t* {
         const size_t bytes = tensor_bytes(t);
@@ -503,6 +610,11 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         // Always allocate window KDA scratch so prompt lookup works without --mtp and trunk VRAM plan is MTP-invariant
         l.conv_bak = (float*) dev_alloc(g, cs);
         l.state_tmp = (float*) dev_alloc(g, st);
+        // state_tmp is a scratch buffer (overwritten every step), not conversation state.  seq_bind()
+        // still swaps it via seq_[s].state_tmp[il], so every slot must point at this same scratch or a
+        // later slot would bind a null pointer and kda_rec_window_q8 would write to address ~0.
+        if (n_seq_ > 1)
+            for (int si = 0; si < n_seq_; ++si) seq_[(size_t) si].state_tmp[(size_t) il] = l.state_tmp;
         const size_t wb = ((size_t) 6 * kMaxWin * dic + (size_t) kMaxWin * hc) * sizeof(float);
         l.w_kda_buf = (float*) dev_alloc(g, wb);
     } else {
@@ -530,22 +642,104 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             l.wom = dev_mat_slice(t, H * c.v_head, E, h0 * c.v_head, hc * c.v_head, 0, E);
         }
         const size_t lat_row_bytes = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
-        // One latent KV cache per conversation, seq_ctx_ rows each (a whole conversation's context when
-        // n_seq_ == 1, a shorter one per conversation when several run at once).
-        for (int si = 0; si < n_seq_; ++si) {
-            void* la = dev_alloc(g, (size_t) seq_ctx_ * lat_row_bytes);
-            uint16_t* kp = (uint16_t*) dev_alloc(g, (size_t) seq_ctx_ * (size_t) R * sizeof(uint16_t));
-            if (n_seq_ > 1) {
-                seq_[(size_t) si].lat[(size_t) il] = la;
-                seq_[(size_t) si].k_pe[(size_t) il] = kp;
-            } else {
-                l.lat = la;
-                l.k_pe = kp;
+        if (paging_on_ && !is_mtp) {
+            // Segment pool: a flat array of SEG_TOK-row segments for this (GPU, MLA layer).  All
+            // conversations share the pool; only their page tables (and CoW segments) are private.
+            const int gi = l.dev_idx;
+            const size_t rows = (size_t) paging_nseg_ * (size_t) paging_seg_tok_;
+            const size_t kv_layer_bytes = rows * (lat_row_bytes + (size_t) R * sizeof(uint16_t));
+            if (kv_host_budget_gib() > 0.0 && !kv_host_logged_) {
+                fprintf(stderr, "[ling] KV_HOST_GIB=%.2f: offloading paged MLA KV to pinned host (UVA)\n",
+                        kv_host_budget_gib());
+                kv_host_logged_ = true;
             }
-        }
-        if (n_seq_ > 1) {
-            l.lat = seq_[0].lat[(size_t) il];
-            l.k_pe = seq_[0].k_pe[(size_t) il];
+            const bool kv_on_host = kv_host_budget_gib() > 0.0 &&
+                                    (double) (kv_host_left_bytes_ + kv_layer_bytes) / (1ULL << 30) <= kv_host_budget_gib();
+            if (kv_on_host) kv_host_left_bytes_ += kv_layer_bytes;
+            void* la = kv_on_host ? host_alloc_mapped(g, rows * lat_row_bytes)
+                                  : dev_alloc(g, rows * lat_row_bytes);
+            uint16_t* kp = kv_on_host ? (uint16_t*) host_alloc_mapped(g, rows * (size_t) R * sizeof(uint16_t))
+                                      : (uint16_t*) dev_alloc(g, rows * (size_t) R * sizeof(uint16_t));
+            l.lat = la;
+            l.k_pe = kp;
+            l.lat_row_bytes = lat_row_bytes;
+            // Canonical COLD base, captured once and never switched.  import/promote/save paths
+            // that must address the canonical pool use this instead of the session's live l.lat.
+            if (gi >= 0 && gi < (int) kv_cold_lat_.size() && il < (int) kv_cold_lat_[(size_t) gi].size()) {
+                kv_cold_lat_[(size_t) gi][(size_t) il] = la;
+                kv_cold_kpe_[(size_t) gi][(size_t) il] = kp;
+            }
+            // HOT mirror bank lives in VRAM; one compact copy per (gpu, MLA layer).  Allocating it
+            // only when rotation is actually on keeps the rotate=0 path byte-for-byte unchanged.
+            void* hot_la = nullptr;
+            uint16_t* hot_kp = nullptr;
+            if (paging_rotate_on_ && gi >= 0 && gi < (int) kv_hot_lat_.size() &&
+                il < (int) kv_hot_lat_[(size_t) gi].size() && paging_hot_segs_ > 0) {
+                const size_t hot_rows = (size_t) paging_hot_segs_ * (size_t) paging_seg_tok_;
+                hot_la = dev_alloc(g, hot_rows * lat_row_bytes);
+                hot_kp = (uint16_t*) dev_alloc(g, hot_rows * (size_t) R * sizeof(uint16_t));
+                kv_hot_lat_[(size_t) gi][(size_t) il] = hot_la;
+                kv_hot_kpe_[(size_t) gi][(size_t) il] = hot_kp;
+            }
+            if (gi >= 0 && il < 64) g.page_table_per_layer[il] = nullptr;
+            for (int si = 0; si < n_seq_; ++si) {
+                // every session sees the same physical pool; page tables are what differ
+                if (n_seq_ > 1) {   // seq_ is empty in the single-conversation case
+                    seq_[(size_t) si].lat[(size_t) il] = la;
+                    seq_[(size_t) si].k_pe[(size_t) il] = kp;
+                }
+                int* pt = (int*) dev_alloc(g, (size_t) o_.ctx * sizeof(int));
+                int* pt_hot = nullptr;
+                if (paging_rotate_on_ && hot_la != nullptr)
+                    pt_hot = (int*) dev_alloc(g, (size_t) o_.ctx * sizeof(int));
+                if (n_seq_ > 1 && gi >= 0 && gi < (int) seq_[(size_t) si].page_table.size())
+                    seq_[(size_t) si].page_table[(size_t) gi][(size_t) il] = pt;
+                if (paging_rotate_on_ && gi >= 0 && gi < (int) paging_sessions_[(size_t) si].table_cold.size() &&
+                    si < (int) paging_sessions_.size() &&
+                    il < (int) paging_sessions_[(size_t) si].table_cold[(size_t) gi].size()) {
+                    auto& ps = paging_sessions_[(size_t) si];
+                    ps.table_cold[(size_t) gi][(size_t) il] = pt;   // canonical table starts live
+                    ps.table_hot[(size_t) gi][(size_t) il] = pt_hot; // rebuilt on first rotate-in
+                    ps.resident[(size_t) gi][(size_t) il] = 0;
+                }
+                if (si == 0) {
+                    l.page_table = pt;                       // live table for the initial conversation
+                    if (gi >= 0 && il < 64) g.page_table_per_layer[il] = pt;
+                    g.d_page_table = pt;                     // legacy pointer: first live paged table
+                }
+                paging_sync_table(gi, il, si, pt);           // d_page_table[i] = paging_perm(i, seg_base, SEG)
+            }
+        } else {
+            // KV-to-host: offload the LAST MLA layers' KV into pinned host memory (UVA) until the GiB budget is met.
+            // The kernel reads/writes the same device pointer, so no attention/writer code changes are needed.
+            const size_t kv_layer_bytes = (size_t) seq_ctx_ * (lat_row_bytes + (size_t) R * sizeof(uint16_t)) * n_seq_;
+            if (kv_host_budget_gib() > 0.0 && !kv_host_logged_) {
+                fprintf(stderr, "[ling] KV_HOST_GIB=%.2f: offloading MLA KV layers to pinned host (UVA) until budget is met\n",
+                        kv_host_budget_gib());
+                kv_host_logged_ = true;
+            }
+            const bool kv_on_host = kv_host_budget_gib() > 0.0 &&
+                                    (double) (kv_host_left_bytes_ + kv_layer_bytes) / (1ULL << 30) <= kv_host_budget_gib();
+            if (kv_on_host) kv_host_left_bytes_ += kv_layer_bytes;
+            // One latent KV cache per conversation, seq_ctx_ rows each (a whole conversation's context when
+            // n_seq_ == 1, a shorter one per conversation when several run at once).
+            for (int si = 0; si < n_seq_; ++si) {
+                void* la = kv_on_host ? host_alloc_mapped(g, (size_t) seq_ctx_ * lat_row_bytes)
+                                      : dev_alloc(g, (size_t) seq_ctx_ * lat_row_bytes);
+                uint16_t* kp = kv_on_host ? (uint16_t*) host_alloc_mapped(g, (size_t) seq_ctx_ * (size_t) R * sizeof(uint16_t))
+                                          : (uint16_t*) dev_alloc(g, (size_t) seq_ctx_ * (size_t) R * sizeof(uint16_t));
+                if (n_seq_ > 1) {
+                    seq_[(size_t) si].lat[(size_t) il] = la;
+                    seq_[(size_t) si].k_pe[(size_t) il] = kp;
+                } else {
+                    l.lat = la;
+                    l.k_pe = kp;
+                }
+            }
+            if (n_seq_ > 1) {
+                l.lat = seq_[0].lat[(size_t) il];
+                l.k_pe = seq_[0].k_pe[(size_t) il];
+            }
         }
     }
 
@@ -590,10 +784,755 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
     }
 }
 
+// --------------------------- KV paging internals --------------------------
+
+void Model::paging_init_state(int ngpu, int n_layers) {
+    paging_seg_tok_ = paging_seg_tok_env();
+    const int st = paging_seg_tok_;
+    const int nlog = std::max(1, (seq_ctx_ + st - 1) / st);
+    const int ns = std::max(1, n_seq_);
+    const int need = nlog * ns;
+    const int env_nseg = paging_nseg_env();
+    // Default: every session gets a private segment per logical segment, plus CoW slack.
+    paging_nseg_ = env_nseg > 0 ? env_nseg : need + 2 * ns + 8;
+    if (paging_nseg_ < need)
+        throw std::runtime_error("maya-ling: MAYA_LING_PAGING_SEGS=" + std::to_string(paging_nseg_) +
+                                 " is smaller than the " + std::to_string(need) + " segments required by " +
+                                 std::to_string(ns) + " session(s) / " + std::to_string(seq_ctx_) + " rows");
+    paging_nlogseg_ = nlog;
+    // Capture arrays are sized here (before the parallel layer-loader threads start) so each
+    // thread writes only its own [gi][il] cell.  Empty when paging is off -> zero impact.
+    kv_cold_lat_.assign((size_t) ngpu, std::vector<void*>((size_t) n_layers + 1, nullptr));
+    kv_cold_kpe_.assign((size_t) ngpu, std::vector<uint16_t*>((size_t) n_layers + 1, nullptr));
+    kv_hot_lat_.assign((size_t) ngpu, std::vector<void*>((size_t) n_layers + 1, nullptr));
+    kv_hot_kpe_.assign((size_t) ngpu, std::vector<uint16_t*>((size_t) n_layers + 1, nullptr));
+    if (paging_rotate_on_) {
+        // n_hot = floor(per-GPU budget / (MLA layers on that GPU * bytes per segment)).
+        // Use the GPU with the MOST MLA layers so no card exceeds its budget under layer-split.
+        const size_t lat_row_bytes = o_.kv_q8
+            ? (size_t) c_.kv_lora + (size_t) (c_.kv_lora / 32) * 2
+            : (size_t) c_.kv_lora * sizeof(uint16_t);
+        const size_t seg_bytes = (size_t) st * (lat_row_bytes + (size_t) c_.n_rot * sizeof(uint16_t));
+        int max_mla = 1;
+        for (int gi = 0; gi < ngpu; ++gi) {
+            int cnt = 0;
+            for (int il = gpus_[(size_t) gi].l0; il < gpus_[(size_t) gi].l1; ++il)
+                if (il < n_layers && !c_.kda[(size_t) il]) ++cnt;
+            max_mla = std::max(max_mla, cnt);
+        }
+        const size_t budget_bytes = (size_t) (paging_rotate_budget_gib_ * (double) (1ULL << 30));
+        const size_t computed = seg_bytes ? budget_bytes / ((size_t) max_mla * seg_bytes) : 0;
+        paging_hot_segs_ = (int) std::min<size_t>(computed, (size_t) paging_nseg_);
+        if (paging_hot_segs_ < nlog)
+            std::fprintf(stderr, "[ling] KV_ROTATE WARNING: budget gives %d HOT segs/layer < %d logical "
+                                 "segs/session; no session can be admitted to HOT\n",
+                         paging_hot_segs_, nlog);
+    }
+    paging_pools_.assign((size_t) ngpu, std::vector<PagingSegPool>((size_t) n_layers + 1));
+    for (size_t gi = 0; gi < paging_pools_.size(); ++gi) {
+        for (size_t il = 0; il < paging_pools_[gi].size(); ++il) {
+            auto& p = paging_pools_[gi][il];
+            p.init(paging_nseg_);
+            if (paging_rotate_on_ && il < (size_t) n_layers && !c_.kda[il] &&
+                il >= (size_t) gpus_[gi].l0 && il < (size_t) gpus_[gi].l1)
+                p.init_hot(paging_hot_segs_);
+        }
+    }
+    paging_sessions_.assign((size_t) ns, PagingSession{});
+    for (int si = 0; si < ns; ++si) {
+        auto& ps = paging_sessions_[(size_t) si];
+        ps.seg.assign((size_t) ngpu, std::vector<std::vector<int>>((size_t) n_layers + 1));
+        if (paging_rotate_on_) {
+            ps.table_cold.assign((size_t) ngpu, std::vector<int*>((size_t) n_layers + 1, nullptr));
+            ps.table_hot.assign((size_t) ngpu, std::vector<int*>((size_t) n_layers + 1, nullptr));
+            ps.resident.assign((size_t) ngpu, std::vector<unsigned char>((size_t) n_layers + 1, 0));
+        }
+        for (int gi = 0; gi < ngpu; ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            for (int il = gp.l0; il < gp.l1; ++il) {
+                if (il >= n_layers || c_.kda[il]) continue;
+                auto& m = ps.seg[(size_t) gi][(size_t) il];
+                m.assign((size_t) nlog, -1);
+                auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+                for (int j = 0; j < nlog; ++j) {
+                    const int sid = si * nlog + j;   // unique private segment per (session, logical seg)
+                    m[(size_t) j] = sid;
+                    pool.state[(size_t) sid] = kPagingSegActive;
+                    pool.refs[(size_t) sid] = 1;
+                }
+                pool.next_free = need;
+            }
+        }
+    }
+    std::fprintf(stderr,
+                 "maya-ling: KV paging: SEG=%d tok, nseg=%d per (gpu,MLA layer), %d logical segs, %d session(s)\n",
+                 st, paging_nseg_, nlog, ns);
+    if (paging_rotate_on_)
+        std::fprintf(stderr, "maya-ling: KV rotation: n_hot=%d segs per (gpu,MLA layer), budget=%.2f GiB/GPU\n",
+                     paging_hot_segs_, paging_rotate_budget_gib_);
+}
+
+void Model::paging_sync_table(int gi, int il, int si, int* pt) {
+    if (pt == nullptr || gi < 0 || gi >= (int) gpus_.size() || si < 0 || si >= (int) paging_sessions_.size()) return;
+    // A resident session's live page table is its HOT mirror: rebuilding it with COLD seg ids
+    // would silently point at the wrong rows.  Dispatch before touching the canonical map (I1).
+    if (paging_rotate_on_) {
+        const auto& rs = paging_sessions_[(size_t) si].resident;
+        if (gi < (int) rs.size() && il < (int) rs[(size_t) gi].size() && rs[(size_t) gi][(size_t) il]) {
+            paging_sync_table_hot(gi, il, si, pt);
+            return;
+        }
+    }
+    const auto& m = paging_sessions_[(size_t) si].seg[(size_t) gi][(size_t) il];
+    if (m.empty()) return;
+    Gpu& gp = gpus_[(size_t) gi];
+    set_dev(gp.dev);
+    const int st = paging_seg_tok_;
+    std::vector<int> seg_base((size_t) paging_nlogseg_, 0);
+    for (int j = 0; j < paging_nlogseg_; ++j) seg_base[(size_t) j] = m[(size_t) j] * st;
+    const int n = o_.ctx;
+    std::vector<int> pt_h((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        const int ls = i / st;
+        pt_h[(size_t) i] = (ls < paging_nlogseg_ && seg_base[(size_t) ls] >= 0)
+                               ? paging_perm(i, seg_base.data(), st) : i;  // never-used tail: identity
+    }
+    CK(cudaMemcpyAsync(pt, pt_h.data(), pt_h.size() * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+}
+
+// ---------------- KV rotation: VRAM HOT mirror of the canonical host COLD pool ---------------
+// Session-level STATIC residency: admit() swaps a session into HOT for its whole lifetime,
+// release() writes it back.  No LRU / no evict / no dirty[] (user decision).  COLD seg ids never
+// change (I1); only the HOT page-table rows follow hot_slot.  Segment DMA is UVA cudaMemcpyDefault
+// on gp.s_copy (synced before the switch); table H2D uses gp.s to stay ordered with the kernels
+// and CoW copies (I4, risk R2/R7).
+
+void Model::paging_sync_table_hot(int gi, int il, int s, int* pt) {
+    if (!paging_rotate_on_ || pt == nullptr || gi < 0 || gi >= (int) gpus_.size() ||
+        s < 0 || s >= (int) paging_sessions_.size()) return;
+    const auto& ps = paging_sessions_[(size_t) s];
+    if (gi >= (int) ps.seg.size() || il < 0 || il >= (int) ps.seg[(size_t) gi].size()) return;
+    const auto& m = ps.seg[(size_t) gi][(size_t) il];
+    if (m.empty()) return;
+    auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+    Gpu& gp = gpus_[(size_t) gi];
+    set_dev(gp.dev);
+    const int st = paging_seg_tok_;
+    std::vector<int> pt_h((size_t) o_.ctx);
+    for (int i = 0; i < o_.ctx; ++i) {
+        const int ls = i / st;
+        const int sid = (ls < (int) m.size()) ? m[(size_t) ls] : -1;
+        const int slot = (sid >= 0 && sid < (int) pool.hot_slot.size()) ? pool.hot_slot[(size_t) sid] : -1;
+        pt_h[(size_t) i] = (slot >= 0) ? slot * st + (i % st) : i;  // unmapped tail: identity
+    }
+    // Same stream as paging_sync_table() / the dependent kernels: a page-table rebuild must be
+    // ordered after the CoW copy on gp.s and before the next kernel reads the table.
+    CK(cudaMemcpyAsync(pt, pt_h.data(), pt_h.size() * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+}
+
+int Model::paging_hot_alloc(PagingSegPool& pool) { return pool.hot_alloc(); }
+void Model::paging_hot_free(PagingSegPool& pool, int slot) { pool.hot_release(slot); }
+
+void Model::paging_rotate_free_seg(int gi, int il, int sid) {
+    if (!paging_rotate_on_ || gi < 0 || gi >= (int) paging_pools_.size() || sid < 0) return;
+    auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+    if (sid >= (int) pool.hot_slot.size() || pool.hot_slot[(size_t) sid] < 0) return;
+    paging_hot_free(pool, pool.hot_slot[(size_t) sid]);
+    pool.hot_slot[(size_t) sid] = -1;
+    pool.bank[(size_t) sid] = 0;
+}
+
+// Single point for invariant I4: table/lat/k_pe all switch together, and resident follows.
+void Model::paging_rotate_set_active(int s, int gi, int il, bool hot) {
+    if (!paging_rotate_on_ || s < 0 || s >= n_seq_ || gi < 0 || gi >= (int) gpus_.size()) return;
+    if (gi >= (int) paging_sessions_[(size_t) s].table_cold.size() ||
+        il >= (int) paging_sessions_[(size_t) s].table_cold[(size_t) gi].size()) return;
+    auto& ps = paging_sessions_[(size_t) s];
+    void* lat = hot ? kv_hot_lat_[(size_t) gi][(size_t) il] : kv_cold_lat_[(size_t) gi][(size_t) il];
+    uint16_t* kpe = hot ? kv_hot_kpe_[(size_t) gi][(size_t) il] : kv_cold_kpe_[(size_t) gi][(size_t) il];
+    int* pt = hot ? ps.table_hot[(size_t) gi][(size_t) il] : ps.table_cold[(size_t) gi][(size_t) il];
+    if (lat == nullptr || kpe == nullptr || pt == nullptr) return;
+    if (n_seq_ > 1) {
+        seq_[(size_t) s].lat[(size_t) il] = lat;
+        seq_[(size_t) s].k_pe[(size_t) il] = kpe;
+        seq_[(size_t) s].page_table[(size_t) gi][(size_t) il] = pt;
+    }
+    ps.resident[(size_t) gi][(size_t) il] = hot ? 1 : 0;
+    if (s == cur_seq_) {
+        Gpu& gp = gpus_[(size_t) gi];
+        Layer& l = layer_at(gi, il);
+        l.lat = lat;
+        l.k_pe = kpe;
+        l.page_table = pt;
+        if (il < 64) gp.page_table_per_layer[(size_t) il] = pt;
+    }
+}
+
+bool Model::paging_rotate_in(int gi, int il, int s) {
+    if (!paging_rotate_on_ || s < 0 || s >= n_seq_ || gi < 0 || gi >= (int) gpus_.size() ||
+        il < 0 || il >= c_.n_layers) return false;
+    auto& ps = paging_sessions_[(size_t) s];
+    if (gi >= (int) ps.seg.size() || il >= (int) ps.seg[(size_t) gi].size()) return false;
+    if (ps.resident[(size_t) gi][(size_t) il]) return true;   // idempotent
+    auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+    const auto& m = ps.seg[(size_t) gi][(size_t) il];
+    void* hot_lat = kv_hot_lat_[(size_t) gi][(size_t) il];
+    uint16_t* hot_kpe = kv_hot_kpe_[(size_t) gi][(size_t) il];
+    void* cold_lat = kv_cold_lat_[(size_t) gi][(size_t) il];
+    uint16_t* cold_kpe = kv_cold_kpe_[(size_t) gi][(size_t) il];
+    int* pt_hot = ps.table_hot[(size_t) gi][(size_t) il];
+    if (m.empty() || pool.n_hot <= 0 || !hot_lat || !hot_kpe || !cold_lat || !cold_kpe || !pt_hot) {
+        return false;
+    }
+    // De-duplicate: several logical segments may reference one shared sealed physical segment.
+    // One HOT slot per distinct seg id; the HOT table naturally maps both logicals to that slot.
+    std::vector<int> sids;
+    sids.reserve(m.size());
+    for (int sid : m) {
+        if (sid < 0 || sid >= (int) pool.hot_slot.size()) return false;
+        if (pool.hot_slot[(size_t) sid] >= 0) return false;   // HOT elsewhere: stay COLD (no slot sharing, MVP)
+        if (std::find(sids.begin(), sids.end(), sid) == sids.end()) sids.push_back(sid);
+    }
+    const int need = (int) sids.size();
+    if (need <= 0 || need > pool.n_hot || (int) pool.hot_free.size() < need) {
+        return false;
+    }
+    Gpu& gp = gpus_[(size_t) gi];
+    set_dev(gp.dev);
+    const int st = paging_seg_tok_;
+    const size_t lat_seg = (size_t) st * layer_at(gi, il).lat_row_bytes;
+    const size_t kpe_seg = (size_t) st * (size_t) c_.n_rot * sizeof(uint16_t);
+    std::vector<int> taken;
+    taken.reserve((size_t) need);
+    auto rollback = [&]() {
+        for (int slot : taken) paging_hot_free(pool, slot);
+        for (int sid : sids) { pool.hot_slot[(size_t) sid] = -1; pool.bank[(size_t) sid] = 0; }
+    };
+    for (int sid : sids) {
+        const int slot = paging_hot_alloc(pool);
+        if (slot < 0) { rollback(); return false; }
+        taken.push_back(slot);
+        CK(cudaMemcpyAsync((uint8_t*) hot_lat + (size_t) slot * lat_seg,
+                           (const uint8_t*) cold_lat + (size_t) sid * lat_seg,
+                           lat_seg, cudaMemcpyDefault, gp.s_copy));
+        CK(cudaMemcpyAsync(hot_kpe + (size_t) slot * st * (size_t) c_.n_rot,
+                           cold_kpe + (size_t) sid * st * (size_t) c_.n_rot,
+                           kpe_seg, cudaMemcpyDefault, gp.s_copy));
+        pool.bank[(size_t) sid] = 1;
+        pool.hot_slot[(size_t) sid] = slot;
+    }
+    CK(cudaStreamSynchronize(gp.s_copy));   // all COLD->HOT DMA finished before the table switches
+    paging_sync_table_hot(gi, il, s, pt_hot);
+    CK(cudaStreamSynchronize(gp.s));        // HOT table is resident before the switching kernels read it
+    paging_rotate_set_active(s, gi, il, true);
+    paging_rotate_bytes_ += (uint64_t) need * (uint64_t) (lat_seg + kpe_seg);
+    paging_rotate_in_segs_ += (uint64_t) need;
+    return true;
+}
+
+void Model::paging_rotate_out(int gi, int il, int s) {
+    if (!paging_rotate_on_ || s < 0 || s >= n_seq_ || gi < 0 || gi >= (int) gpus_.size() ||
+        il < 0 || il >= c_.n_layers) return;
+    auto& ps = paging_sessions_[(size_t) s];
+    if (gi >= (int) ps.seg.size() || il >= (int) ps.seg[(size_t) gi].size()) return;
+    if (!ps.resident[(size_t) gi][(size_t) il]) return;
+    auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+    const auto& m = ps.seg[(size_t) gi][(size_t) il];
+    void* hot_lat = kv_hot_lat_[(size_t) gi][(size_t) il];
+    uint16_t* hot_kpe = kv_hot_kpe_[(size_t) gi][(size_t) il];
+    void* cold_lat = kv_cold_lat_[(size_t) gi][(size_t) il];
+    uint16_t* cold_kpe = kv_cold_kpe_[(size_t) gi][(size_t) il];
+    int moved = 0;
+    if (hot_lat && hot_kpe && cold_lat && cold_kpe) {
+        Gpu& gp = gpus_[(size_t) gi];
+        set_dev(gp.dev);
+        const int st = paging_seg_tok_;
+        const size_t lat_seg = (size_t) st * layer_at(gi, il).lat_row_bytes;
+        const size_t kpe_seg = (size_t) st * (size_t) c_.n_rot * sizeof(uint16_t);
+        std::vector<int> sids;
+        sids.reserve(m.size());
+        for (int sid : m)
+            if (sid >= 0 && sid < (int) pool.hot_slot.size() &&
+                std::find(sids.begin(), sids.end(), sid) == sids.end()) sids.push_back(sid);
+        for (int sid : sids) {
+            const int slot = pool.hot_slot[(size_t) sid];
+            if (slot < 0) continue;
+            // MVP: unconditional writeback (no dirty[] tracking, correctness first).
+            CK(cudaMemcpyAsync((uint8_t*) cold_lat + (size_t) sid * lat_seg,
+                               (const uint8_t*) hot_lat + (size_t) slot * lat_seg,
+                               lat_seg, cudaMemcpyDefault, gp.s_copy));
+            CK(cudaMemcpyAsync(cold_kpe + (size_t) sid * st * (size_t) c_.n_rot,
+                               hot_kpe + (size_t) slot * st * (size_t) c_.n_rot,
+                               kpe_seg, cudaMemcpyDefault, gp.s_copy));
+            paging_hot_free(pool, slot);
+            pool.hot_slot[(size_t) sid] = -1;
+            pool.bank[(size_t) sid] = 0;
+            ++moved;
+        }
+        CK(cudaStreamSynchronize(gp.s_copy));
+        paging_rotate_bytes_ += (uint64_t) moved * (uint64_t) (lat_seg + kpe_seg);
+        paging_rotate_out_segs_ += (uint64_t) moved;
+    }
+    // COLD page table is canonical and was never modified -- just switch the triple back.
+    paging_rotate_set_active(s, gi, il, false);
+}
+
+// Shared by admit() (before prefill) and try_promote() (mid-decode, at a slot boundary).
+// The mechanism is identical: paging_rotate_in() copies the session's COLD canonical segments
+// into the VRAM HOT bank, rebuilds table_hot and switches lat/k_pe/page_table -- it NEVER resets
+// KDA state and never touches the canonical seg-id map (I1).  It is idempotent: an already-HOT
+// layer returns true without copying.  All-or-nothing across MLA layers: any failure rolls back
+// the layers moved by this call, so a session is never left half HOT / half COLD (I4).
+bool Model::paging_rotate_place(int s) {
+    if (!paging_rotate_on_ || s < 0 || s >= n_seq_) return false;
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    std::vector<std::pair<int, int>> fresh;   // layers moved by THIS call (for rollback)
+    bool all = true;
+    for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            if (il >= c_.n_layers || c_.kda[(size_t) il]) continue;
+            const auto& rs = paging_sessions_[(size_t) s].resident;
+            const bool was = gi < (int) rs.size() && il < (int) rs[(size_t) gi].size() && rs[(size_t) gi][(size_t) il];
+            if (paging_rotate_in(gi, il, s)) {
+                if (!was) fresh.emplace_back(gi, il);
+            } else {
+                all = false;
+            }
+        }
+    }
+    if (!all) {
+        for (const auto& p : fresh) paging_rotate_out(p.first, p.second, s);
+        return false;   // HOT full: session stays COLD, a later try_promote may retry
+    }
+    return true;   // every MLA layer is now HOT (already, or freshly moved)
+}
+
+bool Model::paging_rotate_admit(int s) {
+    return paging_rotate_place(s);
+}
+
+bool Model::paging_rotate_try_promote(int s) {
+    // Promotion of a session already in decode: KDA has advanced and prefill has written KV into
+    // the COLD canonical pool.  Copying COLD->HOT captures exactly that state; nothing is reset.
+    // Safe at a slot boundary: s_copy DMA is synced, then the table H2D is synced on gp.s before
+    // the pointer/page-table switch, so no in-flight compute kernel can read a half-switched state.
+    return paging_rotate_place(s);
+}
+
+void Model::paging_rotate_release(int s) {
+    if (!paging_rotate_on_ || s < 0 || s >= n_seq_) return;
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        for (int il = gp.l0; il < gp.l1 && il < c_.n_layers; ++il)
+            paging_rotate_out(gi, il, s);   // early-returns unless resident on this layer
+    }
+}
+
+void Model::paging_rotate_stats(std::string& out) const {
+    if (!paging_rotate_on_) { out += "KV_ROTATE=off"; return; }
+    int hot_sessions = 0, hot_layers = 0;
+    for (const auto& ps : paging_sessions_) {
+        bool any = false;
+        for (const auto& rv : ps.resident)
+            for (unsigned char r : rv) if (r) { ++hot_layers; any = true; }
+        if (any) ++hot_sessions;
+    }
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "KV_ROTATE: budget=%.2fGiB/gpu n_hot=%d hot_sessions=%d hot_layers=%d "
+                  "in_segs=%llu out_segs=%llu moved=%.2fGiB",
+                  paging_rotate_budget_gib_, paging_hot_segs_, hot_sessions, hot_layers,
+                  (unsigned long long) paging_rotate_in_segs_, (unsigned long long) paging_rotate_out_segs_,
+                  (double) paging_rotate_bytes_ / (double) (1ULL << 30));
+    out += buf;
+}
+
+void Model::paging_prepare_write(const Layer& l, int il, int logical, int count) {
+    if (!paging_on_ || count <= 0 || l.page_table == nullptr || il < 0 || il >= c_.n_layers) return;
+    const int gi = l.dev_idx;
+    if (gi < 0 || gi >= (int) gpus_.size() || l.lat == nullptr || l.k_pe == nullptr) return;
+    Gpu& gp = gpus_[(size_t) gi];
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+    if (pool.state.empty()) return;
+    auto& ps = paging_sessions_[(size_t) cur_seq_];
+    auto& map = ps.seg[(size_t) gi][(size_t) il];
+    if (map.empty()) return;
+    const int st = paging_seg_tok_;
+    // Bank awareness: a HOT session's l.lat is the VRAM bank, so CoW must allocate a HOT slot
+    // and copy HOT->HOT.  If this write needs more HOT slots than are free, demote to COLD first.
+    bool hot = paging_rotate_on_ && gi < (int) ps.resident.size() &&
+               il < (int) ps.resident[(size_t) gi].size() && ps.resident[(size_t) gi][(size_t) il];
+    if (hot) {
+        std::vector<int> cow_src;
+        for (int k = 0; k < count; ++k) {
+            const int p = logical + k;
+            if (p < 0 || p >= o_.ctx) continue;
+            const int ls = p / st;
+            if (ls >= (int) map.size()) continue;
+            const int sid = map[(size_t) ls];
+            if (sid >= 0 && sid < (int) pool.state.size() &&
+                pool.state[(size_t) sid] == kPagingSegSealed &&
+                std::find(cow_src.begin(), cow_src.end(), sid) == cow_src.end())
+                cow_src.push_back(sid);
+        }
+        if ((int) pool.hot_free.size() < (int) cow_src.size()) {
+            paging_rotate_out(gi, il, cur_seq_);   // lock is held; internal form does not re-lock
+            hot = false;
+        }
+    }
+    Layer& L = layer_at(gi, il);   // re-fetch: rotate_out may have switched its lat/k_pe/page_table
+    void* lat_base = hot ? kv_hot_lat_[(size_t) gi][(size_t) il] : (void*) L.lat;
+    uint16_t* kpe_base = hot ? kv_hot_kpe_[(size_t) gi][(size_t) il] : L.k_pe;
+    if (lat_base == nullptr || kpe_base == nullptr) return;
+    bool pt_changed = false;
+    for (int k = 0; k < count; ++k) {
+        const int p = logical + k;
+        if (p < 0 || p >= o_.ctx) continue;
+        const int ls = p / st;
+        if (ls >= (int) map.size()) continue;
+        int sid = map[(size_t) ls];
+        if (sid < 0 || sid >= (int) pool.state.size()) continue;
+        if (pool.state[(size_t) sid] == kPagingSegSealed) {
+            // Check the source slot BEFORE allocating anything, so an inconsistent HOT segment
+            // never leaks a fresh COLD id or HOT slot.
+            const int src_slot = hot ? pool.hot_slot[(size_t) sid] : sid;
+            if (src_slot < 0) continue;
+            // Segment-level CoW: copy the whole segment (lat + k_pe) into a fresh ACTIVE one,
+            // then point every logical segment of this session that referenced it at the copy.
+            const int ns = pool.alloc();
+            if (ns < 0)
+                throw std::runtime_error("maya-ling: KV paging segment pool exhausted on CoW; raise MAYA_LING_PAGING_SEGS");
+            int dst_slot = -1;
+            if (hot) {
+                dst_slot = paging_hot_alloc(pool);
+                if (dst_slot < 0) {   // defensive: pre-scan above should have prevented this
+                    pool.release(ns);
+                    paging_rotate_out(gi, il, cur_seq_);
+                    hot = false;
+                    lat_base = L.lat;
+                    kpe_base = L.k_pe;
+                }
+            }
+            set_dev(gp.dev);
+            const size_t lat_seg = (size_t) st * l.lat_row_bytes;
+            const size_t kpe_seg = (size_t) st * (size_t) c_.n_rot * sizeof(uint16_t);
+            const int dst_idx = hot ? dst_slot : ns;
+            CK(cudaMemcpyAsync((uint8_t*) lat_base + (size_t) dst_idx * lat_seg,
+                               (const uint8_t*) lat_base + (size_t) src_slot * lat_seg,
+                               lat_seg, cudaMemcpyDefault, gp.s));
+            CK(cudaMemcpyAsync(kpe_base + (size_t) dst_idx * st * (size_t) c_.n_rot,
+                               kpe_base + (size_t) src_slot * st * (size_t) c_.n_rot,
+                               kpe_seg, cudaMemcpyDefault, gp.s));
+            if (hot) { pool.bank[(size_t) ns] = 1; pool.hot_slot[(size_t) ns] = dst_slot; }
+            int rewired = 0;
+            for (int j = 0; j < (int) map.size(); ++j)
+                if (map[(size_t) j] == sid) { map[(size_t) j] = ns; ++rewired; }
+            for (int extra = 1; extra < rewired; ++extra) pool.add_ref(ns);
+            while (rewired-- > 0) {
+                const bool last_ref = pool.refs[(size_t) sid] <= 1;
+                pool.release(sid);
+                if (last_ref) paging_rotate_free_seg(gi, il, sid);
+            }
+            sid = ns;
+            pt_changed = true;
+        }
+        // A full segment becomes read-only/shareable; the active (last, partial) one stays private.
+        if (((p + 1) % st) == 0 && pool.state[(size_t) sid] != kPagingSegSealed)
+            pool.state[(size_t) sid] = kPagingSegSealed;
+    }
+    if (pt_changed) paging_sync_table(gi, il, cur_seq_, L.page_table);
+}
+
+void Model::paging_share_prefix(int dst_seq, int src_seq, int n_tok) {
+    if (!paging_on_)
+        throw std::runtime_error("maya-ling: paging_share_prefix requires MAYA_LING_PAGING=1");
+    if (dst_seq < 0 || dst_seq >= n_seq_ || src_seq < 0 || src_seq >= n_seq_)
+        throw std::runtime_error("maya-ling: paging_share_prefix: invalid session id");
+    if (n_tok <= 0 || dst_seq == src_seq) return;
+    // Both sides must see the canonical COLD copy (source may be dirty in HOT, target's page
+    // table would be rebuilt with seg ids that have no HOT slot).  Releases take their own lock.
+    paging_rotate_release(src_seq);
+    paging_rotate_release(dst_seq);
+    const int st = paging_seg_tok_;
+    const int nseg = std::min(paging_nlogseg_, (n_tok + st - 1) / st);
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            if (il >= c_.n_layers || c_.kda[il]) continue;
+            auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+            if (pool.state.empty()) continue;
+            auto& dm = paging_sessions_[(size_t) dst_seq].seg[(size_t) gi][(size_t) il];
+            const auto& sm = paging_sessions_[(size_t) src_seq].seg[(size_t) gi][(size_t) il];
+            if (dm.empty() || sm.empty()) continue;
+            bool changed = false;
+            for (int j = 0; j < nseg; ++j) {
+                const int ssid = sm[(size_t) j];
+                if (ssid < 0 || ssid >= (int) pool.state.size()) continue;
+                // Shared segments are immutable; seal the source prefix too.
+                if (pool.state[(size_t) ssid] != kPagingSegSealed) pool.state[(size_t) ssid] = kPagingSegSealed;
+                const int dsid = dm[(size_t) j];
+                if (dsid == ssid) continue;
+                if (dsid >= 0) pool.release(dsid);
+                dm[(size_t) j] = ssid;
+                pool.add_ref(ssid);
+                changed = true;
+            }
+            if (!changed) continue;
+            int* pt = n_seq_ > 1 ? seq_[(size_t) dst_seq].page_table[(size_t) gi][(size_t) il]
+                                 : layer_at(gi, il).page_table;
+            if (pt != nullptr) paging_sync_table(gi, il, dst_seq, pt);
+            if (dst_seq == cur_seq_) {
+                Layer& l = layer_at(gi, il);
+                if (n_seq_ > 1) l.page_table = pt;
+                if (il < 64) gp.page_table_per_layer[il] = pt;
+            }
+        }
+    }
+}
+
+// ---------------- serve-side automatic prefix sharing (v2 gap 2) ----------------
+// MLA KV is shared through sealed segments (CoW-protected); KDA is never shared --
+// each import restores its own recurrent state at the snapshot's exact position.
+
+void Model::paging_release_prefix(PagingPrefixSnap& out) {
+    if (!paging_on_ || out.refs_held == 0) return;
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    for (size_t gi = 0; gi < out.seg.size() && gi < paging_pools_.size(); ++gi) {
+        for (size_t il = 0; il < out.seg[gi].size() && il < paging_pools_[gi].size(); ++il) {
+            auto& pool = paging_pools_[gi][il];
+            for (int sid : out.seg[gi][il]) {
+                if (sid < 0) continue;
+                const bool last_ref = pool.refs[(size_t) sid] <= 1;
+                pool.release(sid);
+                if (last_ref) paging_rotate_free_seg((int) gi, (int) il, sid);
+            }
+        }
+    }
+    out.refs_held = 0;
+    out.seg.clear();
+    out.tokens.clear();
+    out.pics.clear();
+    out.n_tok = 0;
+}
+
+bool Model::paging_export_prefix(int s, const std::vector<int>& tokens,
+                                 const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                                 PagingPrefixSnap& out, std::string& err) {
+    if (!paging_on_) { err = "paging_export_prefix requires MAYA_LING_PAGING=1"; return false; }
+    if (s < 0 || s >= n_seq_ || cur_seq_ != s || tokens.empty()) {
+        err = "paging_export_prefix: bad session / session not bound / empty tokens"; return false;
+    }
+    // Snapshot refs must own canonical (COLD) data: a HOT session may have written only its
+    // VRAM mirror.  Release first so SEAL/ref++ below sees the up-to-date canonical segments.
+    paging_rotate_release(s);
+    const int n = (int) std::min<size_t>(tokens.size(), (size_t) o_.ctx);
+    const int st = paging_seg_tok_;
+    const int nseg = std::min(paging_nlogseg_, (n + st - 1) / st);
+    // KDA at exactly position n; MLA payload stays in the pool.  (Must run before taking
+    // paging_mu_: save_kda_snapshot does its own CUDA copies and stream syncs.)
+    save_kda_snapshot(out.kda, tokens, pics, /*include_mla=*/false);
+    out.kda.mla_lat.clear();
+    out.kda.mla_kpe.clear();
+    paging_release_prefix(out);               // drop any refs from a previous use (locks internally)
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    out.n_tok = n; out.tokens = tokens; out.pics = pics;
+    out.rope_delta = rope_delta_; out.kv_q8 = o_.kv_q8;
+    out.seg_hashes.clear();
+    out.seg.assign(gpus_.size(), std::vector<std::vector<int>>((size_t) c_.n_layers + 1));
+    for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[gi];
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            if (il >= c_.n_layers || c_.kda[il]) continue;
+            auto& pool = paging_pools_[gi][(size_t) il];
+            if (pool.state.empty()) continue;
+            const auto& sm = paging_sessions_[(size_t) s].seg[gi][(size_t) il];
+            if (sm.empty()) continue;
+            auto& om = out.seg[gi][(size_t) il];
+            om.assign((size_t) nseg, -1);
+            for (int j = 0; j < nseg; ++j) {
+                const int sid = sm[(size_t) j];
+                if (sid < 0 || sid >= (int) pool.state.size()) continue;
+                pool.state[(size_t) sid] = kPagingSegSealed;   // freeze even a short tail segment
+                pool.add_ref(sid);                              // the snapshot owns a ref
+                om[(size_t) j] = sid;
+                ++out.refs_held;
+            }
+        }
+    }
+    return out.refs_held > 0;
+}
+
+void Model::paging_release_session(int d) {
+    if (!paging_on_ || d < 0 || d >= n_seq_) return;
+    paging_rotate_release(d);   // write back any HOT data before dropping its segment refs
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[gi];
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            if (il >= c_.n_layers || c_.kda[il]) continue;
+            auto& pool = paging_pools_[gi][(size_t) il];
+            if (pool.state.empty()) continue;
+            auto& m = paging_sessions_[(size_t) d].seg[gi][(size_t) il];
+            if (m.empty()) continue;
+            for (int& sid : m) {
+                if (sid >= 0) {
+                    const bool last_ref = pool.refs[(size_t) sid] <= 1;
+                    pool.release(sid);
+                    if (last_ref) paging_rotate_free_seg((int) gi, il, sid);
+                }
+                sid = -1;
+            }
+            auto& rs = paging_sessions_[(size_t) d].resident;
+            if ((size_t) gi < rs.size() && il < (int) rs[(size_t) gi].size()) rs[(size_t) gi][(size_t) il] = 0;
+            // Re-arm private ACTIVE segments so the recycled slot starts from a clean map.
+            for (size_t j = 0; j < m.size(); ++j) {
+                const int sid = pool.alloc();
+                if (sid < 0) continue;
+                m[j] = sid;
+            }
+            int* pt = n_seq_ > 1 ? seq_[(size_t) d].page_table[gi][(size_t) il]
+                                 : layer_at((int) gi, il).page_table;
+            if (pt != nullptr) paging_sync_table((int) gi, il, d, pt);
+        }
+    }
+}
+
+bool Model::paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reused_out) {
+    if (!paging_on_ || d < 0 || d >= n_seq_ || cur_seq_ != d || snap.n_tok <= 0) return false;
+    // Imported seg ids live in the canonical COLD pool and have no HOT slot: force COLD before
+    // rewiring the map / rebuilding the active page table.  Next admit may put d back into HOT.
+    paging_rotate_release(d);
+    const int st = paging_seg_tok_;
+    const int nseg = std::min(paging_nlogseg_, (snap.n_tok + st - 1) / st);
+    {
+        std::lock_guard<std::mutex> lk(paging_mu_);
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            for (int il = gp.l0; il < gp.l1; ++il) {
+                if (il >= c_.n_layers || c_.kda[il]) continue;
+                auto& pool = paging_pools_[gi][(size_t) il];
+                if (pool.state.empty()) continue;
+                auto& dm = paging_sessions_[(size_t) d].seg[gi][(size_t) il];
+                if (dm.empty() || (size_t) nseg > dm.size() || gi >= snap.seg.size() ||
+                    (size_t) il >= snap.seg[gi].size()) continue;
+                const auto& sm = snap.seg[gi][(size_t) il];
+                bool changed = false;
+                for (int j = 0; j < nseg; ++j) {
+                    const int ssid = ((size_t) j < sm.size()) ? sm[(size_t) j] : -1;
+                    if (ssid < 0 || ssid >= (int) pool.state.size()) continue;
+                    const int old = dm[(size_t) j];
+                    if (old == ssid) continue;
+                    pool.add_ref(ssid);                 // target session's own ref
+                    if (old >= 0) pool.release(old);
+                    dm[(size_t) j] = ssid;
+                    changed = true;
+                }
+                if (!changed) continue;
+                int* pt = n_seq_ > 1 ? seq_[(size_t) d].page_table[gi][(size_t) il]
+                                     : layer_at((int) gi, il).page_table;
+                if (pt != nullptr) paging_sync_table((int) gi, il, d, pt);
+                if (d == cur_seq_) {
+                    layer_at((int) gi, il).page_table = pt;
+                    if (il < 64) gp.page_table_per_layer[(size_t) il] = pt;
+                }
+            }
+        }
+    }
+    // KDA / rope / token history.  snap.kda.mla_lat is empty, so the contiguous-KV
+    // write branch of restore_kda_snapshot is never taken under paging.
+    restore_kda_snapshot(snap.kda);
+    if (reused_out) *reused_out = snap.n_tok;
+    return true;
+}
+
+bool Model::paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out, std::string& err) {
+    if (!paging_on_) { err = "paging_promote_prefix requires MAYA_LING_PAGING=1"; return false; }
+    if (snap.tokens.empty() || snap.mla_lat.empty() ||
+        snap.mla_lat.size() != restore_expect_.n_mla_layers || snap.mla_kpe.size() != snap.mla_lat.size()) {
+        err = "paging_promote_prefix: snapshot has no complete MLA payload"; return false;
+    }
+    const int st = paging_seg_tok_;
+    const int n = (int) std::min<size_t>(snap.tokens.size(), (size_t) o_.ctx);
+    const int nseg = (n + st - 1) / st;
+    paging_release_prefix(out);
+    out.n_tok = n; out.tokens.assign(snap.tokens.begin(), snap.tokens.begin() + n);
+    out.pics = snap.pics; out.rope_delta = snap.rope_delta; out.kv_q8 = snap.kv_q8;
+    out.kda = snap; out.kda.mla_lat.clear(); out.kda.mla_kpe.clear();
+    out.seg_hashes.clear();
+    size_t lrow = restore_expect_.mla_lat_row_bytes;
+    if (lrow == 0)
+        lrow = o_.kv_q8 ? (size_t) c_.kv_lora + (size_t) (c_.kv_lora / 32) * 2
+                        : (size_t) c_.kv_lora * sizeof(uint16_t);
+    const size_t kpe_elems = (size_t) c_.n_rot;
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    out.seg.assign(gpus_.size(), std::vector<std::vector<int>>((size_t) c_.n_layers + 1));
+    size_t mi = 0;
+    for (int il = 0; il < c_.n_layers; ++il) {
+        if (c_.kda[il]) continue;
+        if (mi >= snap.mla_lat.size()) break;
+        Layer& L = layer_at(0, il);
+        const int gi = L.dev_idx;
+        if (gi < 0 || gi >= (int) gpus_.size()) { err = "paging_promote_prefix: bad dev_idx"; return false; }
+        auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+        if (pool.state.empty()) continue;
+        auto& om = out.seg[(size_t) gi][(size_t) il];
+        om.assign((size_t) nseg, -1);
+        Gpu& gp = gpus_[(size_t) gi];
+        set_dev(gp.dev);
+        // promote allocates NEW canonical segments (no HOT slot), so writes must go to the
+        // captured COLD pool base, never to a session's live l.lat which may point into HOT.
+        // kv_cold_lat_ == L.lat when rotation is off -> byte-identical behaviour.
+        const bool have_cold = gi < (int) kv_cold_lat_.size() && il < (int) kv_cold_lat_[(size_t) gi].size() &&
+                               kv_cold_lat_[(size_t) gi][(size_t) il] != nullptr;
+        void* const dst_lat = have_cold ? kv_cold_lat_[(size_t) gi][(size_t) il] : (void*) L.lat;
+        uint16_t* const dst_kpe = have_cold ? kv_cold_kpe_[(size_t) gi][(size_t) il] : L.k_pe;
+        for (int j = 0; j < nseg; ++j) {
+            const int cnt = std::min(st, n - j * st);
+            const int sid = pool.alloc();
+            if (sid < 0) { err = "paging_promote_prefix: segment pool exhausted; raise MAYA_LING_PAGING_SEGS"; return false; }
+            CK(cudaMemcpyAsync((uint8_t*) dst_lat + (size_t) sid * (size_t) st * lrow,
+                               snap.mla_lat[mi].data() + (size_t) j * (size_t) st * lrow,
+                               (size_t) cnt * lrow, cudaMemcpyHostToDevice, gp.s));
+            CK(cudaMemcpyAsync(dst_kpe + (size_t) sid * (size_t) st * kpe_elems,
+                               snap.mla_kpe[mi].data() + (size_t) j * (size_t) st * kpe_elems,
+                               (size_t) cnt * kpe_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, gp.s));
+            pool.state[(size_t) sid] = kPagingSegSealed;
+            om[(size_t) j] = sid;
+            ++out.refs_held;
+        }
+        ++mi;
+    }
+    for (auto& gp : gpus_) { set_dev(gp.dev); CK(cudaStreamSynchronize(gp.s)); }
+    return out.refs_held > 0;
+}
+
+
 // ------------------------------ constructor ------------------------------
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
     if (o_.gpus.empty()) o_.gpus = {0};
+    paging_on_ = paging_enabled_env();
+    if (paging_on_) {
+        // Page tables / segment CoW are mutated on the host between launches; a captured CUDA graph
+        // would replay stale pointers.  Same reason as the multi-conversation path below.
+        o_.use_graph = false;
+        std::fprintf(stderr, "maya-ling: KV PAGING on (seg=%d tokens, max_segs=%d; CELLTEST ignored)\n",
+                     paging_seg_tok_env(), paging_nseg_env());
+    }
+    // KV rotation needs BOTH paging and a pinned-host COLD pool (no HOT bank without a canonical
+    // host copy to write back to).  Otherwise it is silently off, regardless of the env value.
+    paging_rotate_budget_gib_ = paging_rotate_budget_env();
+    paging_rotate_on_ = paging_on_ && kv_host_budget_gib() > 0.0 && paging_rotate_env();
+    if (paging_rotate_env() && !paging_rotate_on_)
+        std::fprintf(stderr, "[ling] KV_ROTATE requested but disabled: requires MAYA_LING_PAGING=1 and "
+                             "MAYA_LING_KV_HOST_GIB>0\n");
+    if (paging_rotate_on_)
+        std::fprintf(stderr, "[ling] KV_ROTATE on: budget=%.2f GiB/GPU (session-level static HOT, "
+                             "no LRU, unconditional writeback)\n", paging_rotate_budget_gib_);
     if (o_.repeatable) {
         o_.lane_parity = true;
         o_.use_graph = false;
@@ -657,6 +1596,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                 st.state_tmp.resize((size_t) c.n_layers + 1);
                 st.lat.resize((size_t) c.n_layers + 1);
                 st.k_pe.resize((size_t) c.n_layers + 1);
+                st.page_table.assign((size_t) o_.gpus.size(),
+                                     std::vector<int*>((size_t) c.n_layers + 1, nullptr));
             }
             std::fprintf(stderr, "maya-ling: %d conversations, %d KV rows each (MAYA_LING_SEQS/SEQ_CTX)\n",
                          n_seq_, seq_ctx_);
@@ -812,6 +1753,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.l1 = c.n_dense_lead + m1;
         }
     }
+    if (paging_on_) paging_init_state(ngpu, c.n_layers);   // after l0/l1, before any layer is loaded
     if (o_.tp && ngpu > 1) {
         std::vector<int> hs((size_t) ngpu, 0);
         if (!o_.tp_heads.empty()) {
@@ -1172,6 +2114,28 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.d_step = (int*) dev_alloc(gp, k::kStepInts * sizeof(int));
         gp.d_iota = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
         k::fill_iota(gp.d_iota, o_.ctx, gp.s);
+        if (paging_enabled_env()) {
+            // Page tables are allocated per (GPU, MLA layer, session) in load_layer_weights and
+            // filled there with d_page_table[i] = paging_perm(i, seg_base, SEG_TOK).  CELLTEST is ignored.
+            fprintf(stderr, "[ling] KV PAGING: per-layer segment page tables active (seg=%d)\n", paging_seg_tok_env());
+        } else if (cells_poc_mode() == 1) {
+            fprintf(stderr, "[ling] CELL POC ACTIVE (pad): glmd::mla_dec cells=[-1,0,1,...], n=n_kv+1\n");
+            // cells[0] = -1 (padding), cells[i] = i-1 -> with n=n_kv+1 the attended cells are 0..n_kv-1.
+            gp.d_poc_cells = (int*) dev_alloc(gp, (size_t) (o_.ctx + 1) * sizeof(int));
+            std::vector<int> poc(o_.ctx + 1);
+            poc[0] = -1;
+            for (int i = 1; i <= o_.ctx; ++i) poc[i] = i - 1;
+            CK(cudaMemcpyAsync(gp.d_poc_cells, poc.data(), poc.size() * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            gp.d_poc_nsel = (int*) dev_alloc(gp, sizeof(int));
+        } else if (cells_poc_mode() == 2) {
+            fprintf(stderr, "[ling] CELL POC ACTIVE (fallback control): glmd::mla_dec cells=iota, n=n_kv\n");
+        } else if (cells_poc_mode() == 3) {
+            fprintf(stderr, "[ling] CELL POC ACTIVE (perm): page_table[logical]=block-reversed physical, B=256\n");
+            gp.d_page_table = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
+            std::vector<int> pt(o_.ctx);
+            for (int i = 0; i < o_.ctx; ++i) pt[i] = poc_perm(i);
+            CK(cudaMemcpyAsync(gp.d_page_table, pt.data(), pt.size() * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        }
         k::mla_dec_wmma_init();
 
         gp.fxs.eptr = (unsigned long long*) dev_alloc(gp, (size_t) c.n_expert * sizeof(unsigned long long));
@@ -1213,12 +2177,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                                      4096;
             const size_t bq_max = (size_t) std::min(P, 256);
             const size_t bk_max = 1024;
+            // Paging tiled prefill staging: one BK tile of page-table-remapped lat + k_pe kept in the
+            // writer's native row layout.  Reserve the wider fp16 row (KL*2) so q8 (544 B) also fits.
+            const size_t st_lat_rec = std::max((size_t) KL * 2, (size_t) KL + (size_t) (KL / 32) * 2);
+            const size_t stg_b = bk_max * (st_lat_rec + (size_t) R * 2) + 4096;
             const size_t mla_b_tiled =
                 (size_t) P * ((size_t) H * c.qk_head * 4 + (size_t) (KL + R) * 4 + (size_t) H * 4 +
                               (size_t) H * (size_t) (c.qk_nope + R) * 2 + (size_t) H * c.v_head * 4 + (size_t) H * 8) +
                 (size_t) H * KL * (size_t) (c.qk_nope + c.v_head) * 2 +
                 bk_max * ((size_t) KL * 2 + (size_t) H * (size_t) (c.qk_nope + c.v_head) * 2) +
-                (size_t) H * bq_max * bk_max * 6 + 65536;
+                (size_t) H * bq_max * bk_max * 6 + 65536 + stg_b;
             const size_t mla_b = std::max(mla_b_old, mla_b_tiled);
             const size_t ffn_b = (size_t) P * (size_t) 2 * std::max(c.n_ff, c.n_ff_shexp) * 4 + 4096;
             const size_t moe_b = (size_t) P * ((size_t) c.n_expert * 4 + (size_t) c.n_used * FE * 2 +
@@ -1374,6 +2342,18 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
         CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
+        // MTP multi-conversation: the hidden ring is per-conversation state.  Slot 0 owns the
+        // original mtp_.hring; every other slot gets its own VRAM ring, swapped by seq_bind().
+        // Default (n_seq_ == 1) allocates nothing extra -- byte-for-byte unchanged.
+        if (n_seq_ > 1) {
+            seq_[(size_t) 0].hring = mtp_.hring;
+            for (int s = 1; s < n_seq_; ++s) {
+                float* hr = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
+                CK(cudaMemsetAsync(hr, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+                seq_[(size_t) s].hring = hr;
+            }
+            std::fprintf(stderr, "maya-ling: MTP multi mode: %d per-conversation hidden rings\n", n_seq_);
+        }
         size_t fb = 0, tb = 0;
         CK(cudaMemGetInfo(&fb, &tb));
         const size_t eff_fb = fb > reserve_b ? fb - reserve_b : 0u;
@@ -2011,9 +2991,17 @@ void Model::seq_bind(int s) {
         prev.state_tmp[il] = l.state_tmp;
         prev.lat[il] = l.lat;
         prev.k_pe[il] = l.k_pe;
+        if (paging_on_ && l.dev_idx >= 0 && l.dev_idx < (int) prev.page_table.size() &&
+            il < prev.page_table[(size_t) l.dev_idx].size())
+            prev.page_table[(size_t) l.dev_idx][il] = l.page_table;
     }
     prev.mtp_tokens = mtp_tokens_;
     prev.mtp_done = mtp_done_;
+    if (n_seq_ > 1 && mtp_loaded_) {
+        prev.hring = mtp_.hring;
+        prev.pf_h_host = std::move(mtp_pf_h_host_);
+        prev.pf_pos0 = mtp_pf_pos0_;
+    }
     prev.rope_delta = rope_delta_;
     prev.images = std::move(images_);
     SeqState& next = seq_[(size_t) s];
@@ -2024,9 +3012,42 @@ void Model::seq_bind(int s) {
         l.state_tmp = next.state_tmp[il];
         l.lat = next.lat[il];
         l.k_pe = next.k_pe[il];
+        if (paging_on_ && l.dev_idx >= 0 && l.dev_idx < (int) next.page_table.size() &&
+            il < next.page_table[(size_t) l.dev_idx].size())
+            l.page_table = next.page_table[(size_t) l.dev_idx][il];
+    }
+    if (paging_on_) {
+        // TP keeps its layers in Gpu::tp_layers (layers_ is empty) -- swap their page tables too.
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            for (size_t il = 0; il < gp.tp_layers.size(); ++il) {
+                Layer& l = gp.tp_layers[il];
+                if (gi < prev.page_table.size() && il < prev.page_table[gi].size())
+                    prev.page_table[gi][il] = l.page_table;
+            }
+        }
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            for (size_t il = 0; il < gp.tp_layers.size(); ++il) {
+                Layer& l = gp.tp_layers[il];
+                if (gi < next.page_table.size() && il < next.page_table[gi].size())
+                    l.page_table = next.page_table[gi][il];
+                if (il < 64) gp.page_table_per_layer[il] = l.page_table;
+            }
+        }
+        for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[gi];
+            for (size_t il = 0; il < layers_.size() && il < 64; ++il)
+                if (layers_[il].dev_idx == (int) gi) gp.page_table_per_layer[il] = layers_[il].page_table;
+        }
     }
     mtp_tokens_ = std::move(next.mtp_tokens);
     mtp_done_ = next.mtp_done;
+    if (n_seq_ > 1 && mtp_loaded_) {
+        mtp_.hring = next.hring;
+        mtp_pf_h_host_ = std::move(next.pf_h_host);
+        mtp_pf_pos0_ = next.pf_pos0;
+    }
     rope_delta_ = next.rope_delta;
     images_ = std::move(next.images);
     cur_seq_ = s;
@@ -2050,6 +3071,15 @@ void Model::reset() {
     }
     mtp_done_ = 0;
     mtp_tokens_.clear();
+    if (n_seq_ > 1 && mtp_loaded_) {
+        if (mtp_.hring != nullptr) {
+            Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
+            set_dev(gl.dev);
+            CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) c_.n_embd * sizeof(float), gl.s));
+        }
+        mtp_pf_h_host_.clear();
+        mtp_pf_pos0_ = 0;
+    }
     rope_delta_ = 0;
     images_.clear();
     for (auto& gp : gpus_) {
@@ -2509,10 +3539,40 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) c.qk_nope, (size_t) (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3);
+    // CoW/segment sealing must happen before the writer launch (host-side metadata -> device table).
+    paging_prepare_write(l, l.layer_idx, paging_write_pos_, 1);
+    k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l));
 
-    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
-                         gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+    if (paging_on_) {
+        // Segment page table: logical p -> physical row of a per-layer segment.  The wmma path has
+        // no cells indirection, so the cells-capable glmd path is mandatory in paging mode.
+        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
+                           l.page_table, o_.ctx, gp.d_step + 2, H, KL, R,
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+            throw std::runtime_error("mla: paging mla_dec refused shape");
+    } else if (cells_poc_mode() == 1) {
+        // The -1 cell is skipped, so attended rows are 0..n_kv-1 exactly as the iota control below.
+        poc_bump_nsel_kernel<<<1, 1, 0, s>>>(gp.d_step + 2, gp.d_poc_nsel);
+        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
+                           gp.d_poc_cells, o_.ctx + 1, gp.d_poc_nsel, H, KL, R,
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+            throw std::runtime_error("mla: poc mla_dec refused shape");
+    } else if (cells_poc_mode() == 2) {
+        // Same glmd kernel, cells=iota (identity), n=n_kv -- the fair control for the pad test.
+        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
+                           gp.d_iota, o_.ctx, gp.d_step + 2, H, KL, R,
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+            throw std::runtime_error("mla: poc fallback control refused shape");
+    } else if (cells_poc_mode() == 3) {
+        // Physical reordering: writer stored logical p at physical page_table[p]; attention reads
+        // cells=page_table so logical 0..n_kv-1 map to their physical rows. The cells order is permuted,
+        // so f32 accumulation order differs from the identity path (long outputs differ by rounding only).
+        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
+                           gp.d_page_table, o_.ctx, gp.d_step + 2, H, KL, R,
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
+            throw std::runtime_error("mla: poc perm refused shape");
+    } else if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+                                gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
         // (any_device: maya-ling has no other decode attention on AMD, so it takes mla_dec on every arch it fits -
         // RX 7000 / 9000 as well as gfx1151, mla_dec's own default on HIP)
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx,
@@ -2900,6 +3960,7 @@ void Model::decode_segment(int gi, bool capture_safe) {
 const float* Model::step_issue(int token, int pos) {
     wait_warmup();
     check_token_id(token, "step");
+    if (paging_on_) paging_write_pos_ = pos;   // logical row the MLA writer will store at
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
     promo_rr_ = c_.n_dense_lead + ((pos * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
@@ -3176,7 +4237,11 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     const int S_total = pos0 + T;
     // Unabsorbed tiled cuBLAS dense MLA wins massively whenever T >= 64 or total context <= 2048;
     // for tiny agent re-reads (T < 64) at deep context (> 2048), absorbed avoids expanding full KV.
-    const bool use_tiled = (T >= 64 || S_total <= 2048);
+    // In paging mode the tiled path now gathers page-table-remapped KV rows into a contiguous
+    // scratch tile first (paging_gather_kv), so it can take the same fast path.  With paging off the
+    // predicate and the entire read path stay byte-for-byte unchanged.
+    const bool paging_stage = paging_on_ && l.page_table != nullptr;
+    const bool use_tiled = (T >= 64 || S_total <= 2048) && (!paging_on_ || paging_stage);
 
     if (!use_tiled) {
         uint8_t* curp = (uint8_t*) gp.pf_tmp;
@@ -3211,8 +4276,9 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
                                           (long long) c.qk_head, &beta, pf_qabs, CUDA_R_32F, H * KL, (long long) KL, H,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
+        paging_prepare_write(l, l.layer_idx, pos0, T);
         k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
-                          s, nullptr, mrope_pos, mhw, mrope_stride);
+                          s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l));
 
         glmd::MlaPrompt mp;
         mp.q_abs = pf_qabs;
@@ -3223,6 +4289,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         mp.lat_q8 = o_.kv_q8 ? 1 : 0;
         mp.k_pe = l.k_pe;
         mp.walk = glmd::AttnWalk::Dense;
+        mp.page_table = store_page_for(gp, l);
         mp.p0 = pos0;
         mp.T = T;
         mp.n_head = H;
@@ -3282,6 +4349,18 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     float* m_buf = (float*) curp;
     curp = align_ptr(curp + (size_t) H * T * 4);
     float* l_buf = (float*) curp;
+    // l_buf was the last scratch in the original layout, so curp was not advanced past it.  Advance
+    // here before placing the paging staging buffers, otherwise paging_gather_kv would overwrite the
+    // online-softmax denominator l[] -> 1/l becomes Inf/NaN -> router NaN.  No-op for paging=0.
+    curp = align_ptr(curp + (size_t) H * T * 4);
+    // Paging staging scratch (written only when paging_stage): one BK tile of lat rows in the
+    // writer's native q8/fp16 layout plus k_pe.  Backed by the stg_b reservation in pf_tmp; never
+    // touched when paging is off, so the default path is unchanged.
+    uint8_t* stg_lat = (uint8_t*) curp;
+    curp = align_ptr(curp + (size_t) BK_tile * std::max((size_t) KL * 2,
+                                                        (size_t) KL + (size_t) (KL / 32) * 2));
+    uint16_t* stg_kpe = (uint16_t*) curp;
+    curp = align_ptr(curp + (size_t) BK_tile * R * 2);
 
     hy::to_f16(gp.pf_cur, (size_t) E, T, E, gp.pf_x16, (size_t) E, s);
     gemm_mat(gp, l.wqm, gp.pf_x16, T, pf_qm);
@@ -3289,7 +4368,8 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     gemm_mat(gp, l.wgate, gp.pf_x16, T, pf_gate);
 
     k::mla_q_split_rope_f16(pf_qm, T, H, c.qk_head, QN, R, pos0, c.rope_base, q_nope16, q_pe16, s, mrope_pos, mhw, mrope_stride);
-    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride);
+    paging_prepare_write(l, l.layer_idx, pos0, T);
+    k::kv_store_split(pf_kvall, T, KL, R, l.kv_a_norm, c.eps, nullptr, pos0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, nullptr, mrope_pos, mhw, mrope_stride, store_page_for(gp, l));
 
     if (!iq::f16_rows(l.wkb.type, l.wkb.p, QN, KL * H, wkb16, QN, s))
         throw std::runtime_error("mla prefill: k_b f16_rows failed");
@@ -3309,6 +4389,21 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         const int BK = std::min(BK_tile, S_total - k0);
         const int tile = k0 / BK_tile;
         const bool kept = kvr && BK == kv_reuse::kTile && tile < gp.kvr_tiles && tile <= l.kvr_filled;
+        // Paging: kv_store_split stored logical row p at physical page_table[p].  Materialize this
+        // logical tile into a plain contiguous scratch tile so the cuBLAS reads below use the same
+        // row strides as the non-paging path.  This block is inert when paging is off.
+        uint8_t* lat_src = (uint8_t*) l.lat;
+        const uint16_t* kpe_src = l.k_pe;
+        int src_k0 = k0;
+        if (paging_stage) {
+            const size_t src_lat_rec = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2
+                                                : (size_t) KL * sizeof(uint16_t);
+            k::paging_gather_kv(l.lat, l.k_pe, l.page_table, k0, BK, R, src_lat_rec, src_lat_rec,
+                                stg_lat, stg_kpe, s);
+            lat_src = stg_lat;
+            kpe_src = stg_kpe;
+            src_k0 = 0;
+        }
         uint16_t* K_nope_cur = K_nope16;
         uint16_t* V_cur = V16;
         if (kept) {
@@ -3319,10 +4414,10 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         if (!kept || tile == l.kvr_filled) {
             const uint16_t* lat16_cur = nullptr;
             if (o_.kv_q8) {
-                k::lat_q8_to_f16(l.lat, k0, BK, KL, lat16_buf, s);
+                k::lat_q8_to_f16(lat_src, src_k0, BK, KL, lat16_buf, s);
                 lat16_cur = lat16_buf;
             } else {
-                lat16_cur = (const uint16_t*) l.lat + (size_t) k0 * KL;
+                lat16_cur = (const uint16_t*) lat_src + (size_t) src_k0 * KL;
             }
 
             // Expand K_nope[H, BK, QN] = wkb[H, KL, QN]^T_col * lat[BK, KL]
@@ -3338,7 +4433,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
             if (kept) l.kvr_filled = tile + 1;
         }
 
-        const uint16_t* kpe_cur = l.k_pe + (size_t) k0 * R;
+        const uint16_t* kpe_cur = kpe_src + (size_t) src_k0 * R;
 
         for (int q0 = 0; q0 < T; q0 += BQ_tile) {
             const int BQ = std::min(BQ_tile, T - q0);
@@ -4047,6 +5142,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     wait_warmup();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
+    if (paging_on_) paging_write_pos_ = pos0;
     for (auto& l : layers_) {
         if (l.promo_pending_e >= 0) {
             Gpu& gp = gpus_[(size_t) l.dev_idx];
@@ -4896,13 +5992,15 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) W * c.qk_nope, (size_t) W * (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla_win: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3);
+    paging_prepare_write(l, l.layer_idx, paging_write_pos_, W);
+    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l));
 
-    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
-                         gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+    if (paging_on_ || !k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+                                       gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
         for (int t = 0; t < W; ++t)
             if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
-                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, gp.d_step + k::kStepWinCounts + t, H,
+                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, paging_on_ ? l.page_table : gp.d_iota, o_.ctx,
+                               gp.d_step + k::kStepWinCounts + t, H,
                                KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s,
                                true))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
@@ -5225,6 +6323,7 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     if (W <= 1) return step(tokens[0], pos0);
     if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
+    if (paging_on_) paging_write_pos_ = pos0;
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
     promo_rr_ = c_.n_dense_lead + ((pos0 * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
     const int ngpu = (int) gpus_.size();
@@ -5493,7 +6592,7 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
         hy::to_f16(gl.pf_cur, (size_t) E, T, E, gl.pf_x16, (size_t) E, gl.s);
         gemm_mat(gl, mtp_.layer.wkva, gl.pf_x16, T, gl.pf_tmp);
         k::kv_store_split(gl.pf_tmp, T, KL, R, mtp_.layer.kv_a_norm, c.eps, nullptr, pos0 + off + 1, c.rope_base,
-                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s);
+                          mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, nullptr);
     }
     CK(cudaStreamSynchronize(gl.s));
     cudaFree(tmp_eh);
@@ -5841,8 +6940,52 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
         } else if (include_mla && n_tok > 0) {
             std::vector<uint8_t> lv(n_tok * lat_row_b);
             std::vector<uint16_t> kv(n_tok * (size_t) c.n_rot);
-            CK(cudaMemcpyAsync(lv.data(), l.lat, lv.size(), cudaMemcpyDeviceToHost, gp.s));
-            CK(cudaMemcpyAsync(kv.data(), l.k_pe, kv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, gp.s));
+            if (paging_on_ && l.dev_idx >= 0 && l.dev_idx < (int) gpus_.size() && il < (int) c_.n_layers) {
+                // D1 fix: under MAYA_LING_PAGING=1 the logical token stream is scattered across
+                // per-session physical segments; l.lat points at the whole pool base.  A flat
+                // [0,n_tok) read would capture another session's data (or unwritten rows).
+                // Gather segment-by-segment: each segment's payload IS physically contiguous.
+                const int gi = l.dev_idx;
+                const auto& ps = paging_sessions_[(size_t) cur_seq_];
+                const size_t seg_tok = (size_t) paging_seg_tok_;
+                const int nseg = (int) std::min<size_t>((size_t) paging_nlogseg_,
+                                                        (n_tok + seg_tok - 1) / seg_tok);
+                const size_t kpe_elems = (size_t) c.n_rot;
+                // Gather from whichever bank the session currently lives in.  Reading the COLD
+                // base for a HOT session would lose writes made since admit; indexing a HOT bank
+                // by canonical seg id would go out of bounds (R5).  Both are avoided here.
+                const bool hot = paging_rotate_on_ && gi < (int) ps.resident.size() &&
+                                 il < (int) ps.resident[(size_t) gi].size() &&
+                                 ps.resident[(size_t) gi][(size_t) il] &&
+                                 gi < (int) kv_hot_lat_.size() &&
+                                 kv_hot_lat_[(size_t) gi][(size_t) il] != nullptr;
+                const auto& pool = paging_pools_[(size_t) gi][(size_t) il];
+                const bool have_cold = gi < (int) kv_cold_lat_.size() &&
+                                       il < (int) kv_cold_lat_[(size_t) gi].size() &&
+                                       kv_cold_lat_[(size_t) gi][(size_t) il] != nullptr;
+                const uint8_t* lat_src = hot ? (const uint8_t*) kv_hot_lat_[(size_t) gi][(size_t) il]
+                    : (have_cold ? (const uint8_t*) kv_cold_lat_[(size_t) gi][(size_t) il]
+                                 : (const uint8_t*) l.lat);
+                const uint16_t* kpe_src = hot ? kv_hot_kpe_[(size_t) gi][(size_t) il]
+                    : (have_cold ? kv_cold_kpe_[(size_t) gi][(size_t) il] : l.k_pe);
+                const auto& sm = ps.seg[(size_t) gi][(size_t) il];
+                for (int j = 0; j < nseg && (size_t) j < sm.size(); ++j) {
+                    const int sid = sm[(size_t) j];
+                    if (sid < 0) continue;
+                    const int idx = hot ? ((sid < (int) pool.hot_slot.size()) ? pool.hot_slot[(size_t) sid] : -1) : sid;
+                    if (idx < 0) continue;
+                    const size_t cnt = std::min<size_t>(seg_tok, n_tok - (size_t) j * seg_tok);
+                    CK(cudaMemcpyAsync(lv.data() + (size_t) j * seg_tok * lat_row_b,
+                                       lat_src + (size_t) idx * seg_tok * lat_row_b,
+                                       cnt * lat_row_b, cudaMemcpyDeviceToHost, gp.s));
+                    CK(cudaMemcpyAsync(kv.data() + (size_t) j * seg_tok * kpe_elems,
+                                       kpe_src + (size_t) idx * seg_tok * kpe_elems,
+                                       cnt * kpe_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, gp.s));
+                }
+            } else {
+                CK(cudaMemcpyAsync(lv.data(), l.lat, lv.size(), cudaMemcpyDeviceToHost, gp.s));
+                CK(cudaMemcpyAsync(kv.data(), l.k_pe, kv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, gp.s));
+            }
             snap.mla_lat.push_back(std::move(lv));
             snap.mla_kpe.push_back(std::move(kv));
         }
@@ -5854,6 +6997,14 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
 }
 
 void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
+    // Under paging, a contiguous mla_lat/mla_kpe payload cannot be written to the pool base:
+    // logical rows live in per-session physical segments.  Such snapshots must be converted
+    // via paging_promote_prefix() + paging_import_prefix() instead.  KDA-only snapshots
+    // (mla_lat empty, as produced by paging_export_prefix) are fine.
+    if (paging_on_ && !snap.mla_lat.empty())
+        throw std::runtime_error("restore_kda_snapshot: MLA payload under MAYA_LING_PAGING=1 is invalid; "
+                                 "use paging_promote_prefix + paging_import_prefix");
+
     const Config& c = c_;
     const size_t st_elems = (size_t) c.n_head * (size_t) c.kda_head * (size_t) c.kda_head;
     const size_t cs_elems = (size_t) 3 * (size_t) c.d_inner() * (size_t) (c.d_conv - 1);
@@ -5904,6 +7055,50 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
 bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const {
     if (dir.empty() || snap.tokens.empty() || snap.mla_lat.empty()) return false;
     const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
+
+    // KV segment paging (opt-in): store each 16K segment ONCE by content hash, so a long prompt's
+    // repeated checkpoints share the same physical segment files.  KDA state stays in the ckpt
+    // (recurrent state is not reversible / not shareable).  Old self-contained path untouched.
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) {
+        const std::string root = pd;
+        const uint32_t n_mla = restore_expect_.n_mla_layers;
+        const size_t n_tok = snap.tokens.size();
+        size_t seg_tok = 16384;
+        if (const char* se = std::getenv("MAYA_LING_PAGING_SEG"); se && *se) {
+            const long v = std::strtol(se, nullptr, 10);
+            if (v >= 1024 && v <= 1048576) seg_tok = (size_t) v;
+        }
+        paging_restore::SegCheckpoint ck;
+        ck.tokens = snap.tokens;
+        ck.pics = snap.pics;
+        ck.rope_delta = snap.rope_delta;
+        ck.kv_q8 = snap.kv_q8;
+        ck.states = snap.states;
+        ck.convs = snap.convs;
+        ck.n_kv = (int) n_tok;
+        const uint64_t lrow = restore_expect_.mla_lat_row_bytes;
+        const uint64_t krow = restore_expect_.mla_kpe_row_bytes;
+        const size_t kpe_elems = (size_t) (krow / sizeof(uint16_t));
+        for (size_t off = 0; off < n_tok; off += seg_tok) {
+            const uint32_t cnt = (uint32_t) std::min<size_t>(seg_tok, n_tok - off);
+            std::vector<std::vector<uint8_t>> lat(n_mla);
+            std::vector<std::vector<uint16_t>> kpe(n_mla);
+            for (uint32_t l = 0; l < n_mla; ++l) {
+                const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * (size_t) lrow;
+                const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
+                lat[(size_t) l].assign(lp, lp + (size_t) cnt * (size_t) lrow);
+                kpe[(size_t) l].assign(kp, kp + (size_t) cnt * kpe_elems);
+            }
+            std::vector<uint8_t> payload;
+            if (!paging_restore::pack_segment_payload(restore_expect_, lat, kpe, cnt, payload, err)) return false;
+            const std::string h = paging_restore::segment_hash(payload);
+            if (!paging_restore::save_segment_file(root, h, restore_expect_, cnt, payload, err, cap_b)) return false;
+            ck.segs.push_back({h, (int) cnt});
+        }
+        if (!paging_restore::save_checkpoint_file(root, ck, restore_expect_, err, cap_b)) return false;
+        return true;
+    }
+
     return sys::save_restore_file(snap, restore_expect_, dir, cap_b, err);
 }
 
@@ -5911,7 +7106,55 @@ bool Model::load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& 
                               std::vector<std::string>* skipped_logs) const {
     if (dir.empty()) return false;
     const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
-    return sys::load_restore_dir(dir, restore_expect_, cap_b, out, skipped_logs) > 0;
+    // Old self-contained .lingrp first (full backwards compatibility).
+    if (sys::load_restore_dir(dir, restore_expect_, cap_b, out, skipped_logs) > 0) return true;
+
+    // KV segment paging fallback: reassemble a KdaSnapshot from content-addressed segments + ckpt.
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) {
+        const std::string root = pd;
+        std::vector<paging_restore::SegCheckpoint> cks;
+        if (!paging_restore::load_checkpoint_dir(root, restore_expect_, cks, skipped_logs, cap_b)) return false;
+        const uint32_t n_mla = restore_expect_.n_mla_layers;
+        for (auto& ck : cks) {
+            KdaSnapshot snap;
+            snap.tokens = std::move(ck.tokens);
+            snap.pics = std::move(ck.pics);
+            snap.rope_delta = ck.rope_delta;
+            snap.kv_q8 = ck.kv_q8;
+            snap.states = std::move(ck.states);
+            snap.convs = std::move(ck.convs);
+            snap.mla_lat.assign(n_mla, {});
+            snap.mla_kpe.assign(n_mla, {});
+            bool complete = true;
+            for (const auto& sr : ck.segs) {
+                std::vector<std::vector<uint8_t>> lat;
+                std::vector<std::vector<uint16_t>> kpe;
+                std::vector<uint8_t> raw;
+                std::string err;
+                if (!paging_restore::load_segment_file(root, sr.hash16, raw, err) ||
+                    !paging_restore::unpack_segment_payload(restore_expect_, raw, (uint32_t) sr.n_tokens,
+                                                            lat, kpe, err)) {
+                    if (skipped_logs) skipped_logs->push_back("ling paging: " + err);
+                    complete = false;
+                    break;
+                }
+                if (lat.size() != n_mla || kpe.size() != n_mla) {
+                    if (skipped_logs) skipped_logs->push_back("ling paging: segment layer count mismatch");
+                    complete = false;
+                    break;
+                }
+                for (uint32_t l = 0; l < n_mla; ++l) {
+                    snap.mla_lat[(size_t) l].insert(snap.mla_lat[(size_t) l].end(), lat[(size_t) l].begin(),
+                                                   lat[(size_t) l].end());
+                    snap.mla_kpe[(size_t) l].insert(snap.mla_kpe[(size_t) l].end(), kpe[(size_t) l].begin(),
+                                                   kpe[(size_t) l].end());
+                }
+            }
+            if (complete) out.push_back(std::move(snap));
+        }
+        return !out.empty();
+    }
+    return false;
 }
 
 }  // namespace ling

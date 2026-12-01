@@ -859,13 +859,23 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                             int default_lookup, bool recalibrate_draft, bool draft_measure);
 
 
-// Multi-conversation serve loop.  Only the plain text path is offered with --parallel: the drafter, the vision
-// encoder and the restore points keep one conversation's state and remain single-conversation features.  A
-// request owns a slot; each turn binds that slot's KDA/MLA state and advances it by one prefill or one token,
+// Multi-conversation serve loop.  By default only the plain text path is offered with --parallel: the drafter,
+// the vision encoder and the restore points keep one conversation's state and remain single-conversation features.
+// A request owns a slot; each turn binds that slot's KDA/MLA state and advances it by one prefill or one token,
 // so several conversations stay resident and interleaved instead of one blocking the others.
-static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bool) {
+//
+// Opt-in MTP multi (MAYA_LING_MULTI_MTP=1): when the pack has an MTP block (--mtp), each request that asks for
+// speculation (spec>=0) runs a per-slot draft->verify->accept round.  All MTP state that used to be global
+// (hidden ring, token history, prompt-final hidden) is per-conversation in Model::seq_ and swapped by seq_bind,
+// so concurrently decoding conversations cannot contaminate each other.  This is the simple sequential path:
+// one round advances a slot by 1+K tokens with its own sync; the cross-card two-stage pipeline stays off here.
+static int multi_serve_loop(ling::Model& model, int default_spec_k, float default_floor, float default_cum,
+                            int default_lookup, bool recalibrate_draft, bool draft_measure) {
     const ling::Config& c = model.cfg();
     const int nseq = model.n_seq();
+    const bool has_mtp = model.has_mtp();
+    const char* mm = std::getenv("MAYA_LING_MULTI_MTP");
+    const bool mtp_multi_on = has_mtp && mm != nullptr && std::atoi(mm) == 1;
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -874,8 +884,10 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
 
     std::printf("READY %d stop pause multi=%d\n", model.max_ctx(), nseq);
     std::fflush(stdout);
-    std::fprintf(stderr, "maya generate: maya-ling multi serve (%d conversations, %d KV rows each; no draft/vision/restore)\n",
-                 nseq, model.seq_ctx());
+    std::fprintf(stderr, "maya generate: maya-ling multi serve (%d conversations, %d KV rows each; %s/vision/restore)\n",
+                 nseq, model.seq_ctx(), mtp_multi_on ? "MTP multi" : "no draft");
+    if (mtp_multi_on)
+        std::fprintf(stderr, "maya-ling: MTP multi enabled (MAYA_LING_MULTI_MTP=1); per-conversation hring/token state\n");
 
     ServeLines& in = *new ServeLines;
     in.start();
@@ -886,6 +898,8 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
 
     struct Req {
         int rid = 0, slot = -1, phase = 0;   // 0: prefill, 1: decode, 2: done
+        size_t reused = 0;               // prefix tokens served from a shared snapshot
+
         ServeReq r;
         std::vector<int> live;
         std::vector<float> hlog;
@@ -895,6 +909,14 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
         bool cancel = false, pause = false;
         const float* logits = nullptr;
         float* dlog = nullptr;           // own copy: the engine's logits buffer is shared across conversations
+        // MTP multi (only used when mtp_multi_on && r.spec >= 0).
+        bool mtp_on = false;
+        int want_k = 0;                  // fixed draft count (spec>0) or auto base_k (spec==-1)
+        int mtp_cur = -1;                // current base token (-1: sample from q.logits on first round)
+        std::vector<int> drafts;
+        std::vector<float> confs;
+        int mtp_streak = 0;              // auto-spec adaptive streak
+        unsigned long long d_acc = 0, d_off = 0, d_rounds = 0;
         ~Req() { if (dlog) cudaFree(dlog); }
     };
     std::vector<std::unique_ptr<Req>> reqs((size_t) nseq);
@@ -902,6 +924,28 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
     std::deque<ServeReq> waiting;
     uint64_t counter = 0;
     bool quit = false;
+    bool kv_rotate_promotion_needed = false;   // set on HOT release; served at a safe slot boundary
+
+    // Serve-side prefix-sharing cache (MAYA_LING_PAGING=1 only; no-op when paging is off).
+    int max_share_snaps = 16;
+    if (const char* ms = std::getenv("MAYA_LING_PAGING_SHARE_SNAPS")) {
+        const long v = std::strtol(ms, nullptr, 10);
+        if (v > 0 && v <= 1024) max_share_snaps = (int) v;
+    }
+    std::deque<ling::Model::PagingPrefixSnap> share_snaps;
+    auto push_share_snap = [&](const std::vector<int>& toks, int slot) {
+        if (!model.paging_enabled() || toks.size() < 8 || (int) toks.size() >= model.seq_ctx()) return;
+        ling::Model::PagingPrefixSnap sp;
+        std::string perr;
+        if (!model.paging_export_prefix(slot, toks, /*pics=*/{}, sp, perr)) return;
+        if (!perr.empty()) std::fprintf(stderr, "ling paging share: %s\n", perr.c_str());
+        if ((int) share_snaps.size() >= max_share_snaps) {
+            model.paging_release_prefix(share_snaps.front());
+            share_snaps.pop_front();
+        }
+        share_snaps.push_back(std::move(sp));
+    };
+
 
     auto sample = [&](Req& q) -> int {
         const float* lg = q.logits;
@@ -926,6 +970,15 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
         std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 0 0 0\n", q.rid, q.produced, q.r.ids.size(), q.prompt_ms,
                     now_ms() - q.t1, why);
         std::fflush(stdout);
+        // (Sharing snapshot is captured at prefill completion, where KDA sits exactly at the
+        // prompt end.  Do NOT capture here: after decode the KDA has advanced past the prompt.)
+        model.paging_release_session(q.slot);   // reset() never drops segment refs
+        // KV rotation: write back this session's HOT KV and free its HOT slot for another conversation.
+        if (model.paging_rotate_enabled()) {
+            model.paging_rotate_release(q.slot);
+            kv_rotate_promotion_needed = true;   // promote a COLD session at the next safe boundary
+        }
+
         busy[(size_t) q.slot] = 0;
         reqs[(size_t) q.slot].reset();
     };
@@ -948,10 +1001,42 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
         q->rng.seed(q->r.seed ? q->r.seed : (0x9E3779B97F4A7C15ull * ++counter));
         q->max_new = std::min(q->r.max_new > 0 ? q->r.max_new : model.seq_ctx(),
                               std::max(0, model.seq_ctx() - (int) q->r.ids.size() - 1));
+        // MTP multi: request opts in with spec>=0 (server sends spec=1 for drafting).  Penalties/repetition
+        // need the full target distribution, which spec verify can't produce cheaply -- fall back to plain.
+        // spec: -2 = not sent (inherit), -1 = spec=1 (auto-enable), 0 = explicit off, >0 = fixed K.
+        // The server does not send spec for ling by default, so -2 must still enable MTP when opted in.
+        if (mtp_multi_on && q->r.spec != 0 && q->r.temperature <= 0.0f &&
+            q->r.pen_repeat == 1.0f && q->r.pen_freq == 0.0f && q->r.pen_present == 0.0f) {
+            q->mtp_on = true;
+            q->want_k = q->r.spec > 0 ? std::min(q->r.spec, ling::Model::kMaxWin - 1)
+                                      : (default_spec_k > 0 ? std::min(default_spec_k, ling::Model::kMaxWin - 1) : 2);
+        }
         q->t0 = now_ms();
         busy[(size_t) slot] = 1;
         model.seq_bind(slot);
-        model.reset();
+        // Slot recycling: reset() does NOT drop segment refs, so do it explicitly or the
+        // segment pool leaks a reference on every admitted request.
+        model.paging_release_session(slot);
+        const ling::Model::PagingPrefixSnap* best = nullptr;
+        int best_len = 0;
+        if (model.paging_enabled()) {
+            // Longest cached snapshot whose token sequence is a strict prefix of this prompt.
+            // Live decode slots are never KDA sources (their recurrent state has advanced).
+            for (const auto& sp : share_snaps) {
+                if (sp.n_tok > best_len && sp.n_tok < (int) q->r.ids.size() &&
+                    std::equal(sp.tokens.begin(), sp.tokens.end(), q->r.ids.begin())) {
+                    best_len = sp.n_tok; best = &sp;
+                }
+            }
+        }
+        model.reset();                    // clear KDA/pf_counts BEFORE restoring the shared KDA
+        if (best != nullptr) {
+            int reused = 0;
+            if (model.paging_import_prefix(slot, *best, &reused)) q->reused = (size_t) reused;
+        }
+        // KV rotation placement happens AFTER prefill: rotate_in needs the segment map, which is
+        // only populated once store_page has run during prefill.  See the phase==0 branch below.
+        q->pos = (int) q->reused;
         reqs[(size_t) slot] = std::move(q);
     };
 
@@ -992,6 +1077,16 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
         while (in.try_next(line)) { got = true; handle_line(line); }
         if (quit) break;
         drain_waiting();
+        // KV rotation: previous round's step_finish() has drained all in-flight kernels, so this is a
+        // safe boundary to move a COLD conversation's KV into a freshly freed HOT slot.  admit() on an
+        // already-HOT session is a no-op; on COLD sessions it promotes all-or-nothing (HOT-full -> stays COLD).
+        if (kv_rotate_promotion_needed && model.paging_rotate_enabled()) {
+            kv_rotate_promotion_needed = false;
+            for (int s = 0; s < nseq; ++s) {
+                if (!busy[(size_t) s] || !reqs[(size_t) s]) continue;
+                model.paging_rotate_admit(s);
+            }
+        }
         bool any = false;
         for (char b : busy) if (b) { any = true; break; }
         if (!any && !got) {
@@ -1010,17 +1105,94 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
             model.seq_bind(s);
             if (q.phase == 0) {
                 const double t0 = now_ms();
-                const float* lg = model.prefill(q.r.ids.data(), (int) q.r.ids.size(), 0, nullptr, nullptr, nullptr);
+                // Only the suffix after the shared prefix needs a prefill; pos0 = reused so
+                // attention still reads the shared KV through the imported page table.
+                const int p0 = (int) q.reused;
+                const int pn = (int) q.r.ids.size() - p0;
+                const float* lg = model.prefill(q.r.ids.data() + p0, pn, p0, nullptr, nullptr, nullptr);
                 q.prompt_ms = now_ms() - t0;
                 q.t1 = now_ms();
-                std::printf("PP %d %zu %zu %.1f %.1f 0\n", q.rid, q.r.ids.size(), q.r.ids.size(), q.prompt_ms,
-                            q.prompt_ms > 0.0 ? 1000.0 * (double) q.r.ids.size() / q.prompt_ms : 0.0);
+                // 6th field = reused prefix length; tok/s counts only newly prefilled tokens.
+                std::printf("PP %d %zu %zu %.1f %.1f %zu\n", q.rid, q.r.ids.size(), q.r.ids.size(), q.prompt_ms,
+                            q.prompt_ms > 0.0 ? 1000.0 * (double) pn / q.prompt_ms : 0.0, q.reused);
                 std::fflush(stdout);
                 if (lg == nullptr) { finish_req(q, "cancel"); continue; }
                 capture_logits(q, lg);
                 q.pos = (int) q.r.ids.size();
                 q.live = q.r.ids;
                 q.phase = 1;
+                push_share_snap(q.live, q.slot);   // KDA sits exactly at the prompt end (COLD canonical)
+                // KV rotation: prefill just populated this session's segment map (possibly imported
+                // from a shared prefix).  Now move its MLA KV into a free VRAM HOT slot so decode
+                // reads VRAM instead of pinned host.  If HOT is full it stays COLD (no eviction).
+                if (model.paging_rotate_enabled()) model.paging_rotate_admit(s);
+
+            } else if (q.mtp_on) {
+                // ---- per-slot MTP round (方案A: self-contained draft->verify->accept, advances 1+K tokens) ----
+                // MTP state (hring/tokens/pf_h) is per-conversation in Model::seq_ and already bound to this
+                // slot by seq_bind() above, so concurrently decoding conversations cannot contaminate each other.
+                // Mirrors the single-conversation spec loop exactly: the first base token is sampled from the
+                // prefill logits; every later round's base is the previous round's bonus token (never sampled
+                // twice).  Self-contained sync -> not part of the cross-card step_issue/step_finish pipeline.
+                const int pos0 = q.pos;
+                auto emit = [&](int tok) -> bool {
+                    std::printf("T %d %d\n", q.rid, tok);
+                    std::fflush(stdout);
+                    ++q.produced;
+                    if (is_eos(tok) || q.cancel || q.pause || q.produced >= q.max_new) return false;
+                    return true;
+                };
+                if (q.mtp_cur < 0) {                 // first round: sample the first generated token
+                    q.mtp_cur = sample(q);
+                    if (!emit(q.mtp_cur) || pos0 >= model.max_ctx() - 1) {
+                        finish_req(q, is_eos(q.mtp_cur) ? "stop" : ((q.cancel || q.pause) ? "cancel" : "length"));
+                        continue;
+                    }
+                    q.live.push_back(q.mtp_cur);
+                }
+                const int cur_tok = q.mtp_cur;        // already emitted in a prior round / first round above
+                const int rem = std::min(q.max_new - q.produced, model.max_ctx() - 1 - pos0);
+                const int cap_k = std::min({ling::Model::kMaxWin - 1, rem, q.want_k});
+                q.drafts.clear();
+                if (cap_k > 0)
+                    model.mtp_draft(cur_tok, pos0, cap_k, default_floor, q.drafts, q.confs, 0.0f, 0.0f);
+                const int K = (int) q.drafts.size();
+                int bonus_tok = 0;
+                int n_accept = 1;
+                bool alive = true;
+                if (K == 0) {
+                    // No draft: plain one-token step, sample the bonus from its logits.
+                    capture_logits(q, model.step(cur_tok, pos0));
+                    bonus_tok = sample(q);
+                    n_accept = 1;
+                } else {
+                    int win_toks[ling::Model::kMaxWin];
+                    win_toks[0] = cur_tok;
+                    for (int i = 0; i < K; ++i) win_toks[1 + i] = q.drafts[(size_t) i];
+                    const int W = 1 + K;
+                    const float* wlogits = model.step_window(win_toks, W, pos0);
+                    int pred[ling::Model::kMaxWin];
+                    model.argmax_rows(wlogits, W, pred);
+                    int kept = 0;
+                    while (kept < K && pred[kept] == q.drafts[(size_t) kept]) ++kept;
+                    bonus_tok = pred[kept];
+                    n_accept = 1 + kept;
+                    model.commit_window(n_accept, W, pos0, win_toks);
+                    for (int i = 0; i < kept && alive; ++i) {
+                        alive = emit(q.drafts[(size_t) i]);
+                        q.live.push_back(q.drafts[(size_t) i]);
+                    }
+                    q.d_acc += (unsigned long long) kept;
+                    q.d_off += (unsigned long long) K;
+                    ++q.d_rounds;
+                }
+                if (alive) { alive = emit(bonus_tok); q.live.push_back(bonus_tok); }
+                q.mtp_cur = bonus_tok;              // next round's base; never sampled again
+                q.pos = pos0 + n_accept;
+                if (!alive || q.produced >= q.max_new || q.pos >= model.max_ctx() - 1) {
+                    const char* why = is_eos(q.live.back()) ? "stop" : ((q.cancel || q.pause) ? "cancel" : "length");
+                    finish_req(q, why);
+                }
             } else {
                 const int tok = sample(q);
                 q.live.push_back(tok);
@@ -1040,6 +1212,10 @@ static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bo
         }
         if (issued_any) model.step_finish();   // one route/fault check for the whole round
     }
+    // Release segment refs owned by cached snapshots before the model is destroyed.
+    for (auto& sp : share_snaps) model.paging_release_prefix(sp);
+    share_snaps.clear();
+
     std::fflush(stdout);
     return 0;
 }
@@ -1155,6 +1331,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
     }
     std::deque<ling::Model::KdaSnapshot> snaps;
+    // Native segment snapshots for paging mode: no MLA host bytes, just seg refs + KDA.
+    std::deque<ling::Model::PagingPrefixSnap> paging_snaps;
+
     const std::string& rdir = model.opts().restore_dir;
     if (!rdir.empty()) {
         std::vector<ling::Model::KdaSnapshot> disk_snaps;
@@ -1191,6 +1370,20 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             }
         }
         if (snaps.size() >= max_snaps) snaps.pop_front();
+        if (model.paging_enabled()) {
+            // Keep a native segment snapshot too; works without a restore dir and avoids
+            // copying the whole MLA payload into every rolling snapshot.
+            ling::Model::PagingPrefixSnap ps;
+            std::string perr;
+            if (model.paging_export_prefix(0, toks, pics, ps, perr) && ps.refs_held > 0) {
+                if (paging_snaps.size() >= max_snaps) {
+                    model.paging_release_prefix(paging_snaps.front());
+                    paging_snaps.pop_front();
+                }
+                paging_snaps.push_back(std::move(ps));
+            }
+        }
+
         snaps.push_back(std::move(sp));
     };
 
@@ -1282,6 +1475,29 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             pics_match_prefix(live_pics, req_pic_sig, live_tokens.size());
         if (can_reuse_live) {
             reused = live_tokens.size();
+        } else if (model.paging_enabled()) {
+            // Native segment snapshots carry no MLA host bytes, so this works even without
+            // a restore dir (the KdaSnapshot promote path needs include_mla snapshots).
+            int best = -1;
+            size_t best_len = 0;
+            for (int si = 0; si < (int) paging_snaps.size(); ++si) {
+                const auto& ps = paging_snaps[(size_t) si];
+                if (ps.tokens.size() < r.ids.size() && ps.tokens.size() > best_len &&
+                    std::equal(ps.tokens.begin(), ps.tokens.end(), r.ids.begin()) &&
+                    pics_match_prefix(ps.pics, req_pic_sig, ps.tokens.size())) {
+                    best_len = ps.tokens.size();
+                    best = si;
+                }
+            }
+            if (best >= 0) {
+                beat("restore");
+                model.paging_release_session(0);      // free stale refs before wiring shared ones
+                model.reset();                        // clear KDA/pf_counts before restoring
+                if (model.paging_import_prefix(0, paging_snaps[(size_t) best], nullptr)) reused = best_len;
+            } else {
+                model.reset();
+                reused = 0;
+            }
         } else {
             int best_snap = -1;
             size_t best_len = 0;
@@ -1303,6 +1519,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 reused = 0;
             }
         }
+
 
         std::vector<ling::Model::Image> mimgs;
         if (!cli_pics.empty()) {
@@ -1694,6 +1911,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         std::fflush(stdout);
         g_wd_busy.store(false);
     }
+    // Drop segment refs held by native paging snapshots before the model is destroyed.
+    for (auto& ps : paging_snaps) model.paging_release_prefix(ps);
+    paging_snaps.clear();
+
     return 0;
 }
 

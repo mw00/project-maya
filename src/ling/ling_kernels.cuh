@@ -37,7 +37,7 @@ void router_grouped(const float* logits, const float* bias, int T, int n_exp, in
 void kv_store_split(const float* kv_in, int T, int kv_lora, int n_rot, const float* kv_a_norm, float eps,
                     const int* pos_dev, int p0, float base, void* lat, bool lat_q8, uint16_t* k_pe, cudaStream_t s,
                     const int* rope_delta_dev = nullptr, const int* mrope_pos = nullptr, int mrope_hw = 24,
-                    int mrope_stride = 0);
+                    int mrope_stride = 0, const int* store_page = nullptr);
 
 /// MLA query prep on qm [T][n_head][qk_head]:
 ///   - Applies double-precision NORM RoPE in place to qm[t][h][qk_nope .. qk_head).
@@ -78,6 +78,12 @@ void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int q
 
 /// Dequantize BK rows of INT8 MLA latent cache starting at k0 -> FP16 [BK][kv_lora].
 void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s);
+
+/// Paging prefill: gather BK logical rows [k0, k0+BK) through the per-layer page table into a plain
+/// contiguous staging buffer.  lat keeps its native q8 (544 B) / fp16 (1024 B) row format, k_pe
+/// stays [BK][n_rot] uint16.  page_table == nullptr degenerates to identity.
+void paging_gather_kv(const void* lat, const uint16_t* k_pe, const int* page_table, int k0, int BK, int n_rot,
+                      size_t src_lat_rec, size_t dst_lat_rec, void* dst_lat, uint16_t* dst_kpe, cudaStream_t s);
 
 /// Initialize online softmax state m [H][T] = -inf, l [H][T] = 0, o_acc [H][T][v_head] = 0.
 void mla_init_state(float* m, float* l, float* o_acc, int H, int T, int v_head, cudaStream_t s);

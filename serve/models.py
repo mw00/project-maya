@@ -15,6 +15,10 @@ A config's settings, as the page shows them (None: the engine's own default, or 
              prefill_chunk, cpu_threads, kv ("auto" | "q8": the latent cache's rows, --kv - 8-bit rows are the setup's
              opt-in faster drafting on a small card, "f16" kept where a config has it); images (the pack's mmproj
              file: --vision off when off); one answer at a time
+  Ling-3.2-air (maya-ling): kv ("f16" | "q8"), draft ("on" | "none"), parallel (MAYA_LING_SEQS), prefill_chunk,
+              cpu_threads, kv_host_gib (MAYA_LING_KV_HOST_GIB), expert_vram_gib (--expert-vram-gib), paging
+              ("off" | "on" -> MAYA_LING_PAGING), paging_seg/paging_dir/paging_segs (-> MAYA_LING_PAGING_SEG / _DIR /
+              _SEGS); paging is opt-in and off by default
   Inkling-2-Mini (maya-ik2, it stops at a flag it does not know, only its own are written):
              kv ("fp8" | "f16": IK2_KV); one GPU, one answer at a time, text only, no drafting offered for now; whether
              a context keeps every expert in VRAM: tools/ik2_fit.py, the setup's
@@ -93,7 +97,10 @@ import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on its card: the setup'
 import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & fit planner
 LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
-LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "prefill_chunk", "cpu_threads")
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "prefill_chunk", "cpu_threads",
+             "kv_host_gib", "expert_vram_gib", "paging", "paging_seg", "paging_dir", "paging_segs")
+# KV segment paging is engine env only (MAYA_LING_PAGING / _SEG / _DIR / _SEGS), like MAYA_LING_SEQS and
+# MAYA_LING_KV_HOST_GIB: maya-ling has no CLI flag for it.  Off by default: no env keys are written at all.
 LING_OFF = {}
 LING_NOT_YET = {}   # (parallel is in: MAYA_LING_SEQS, resident per-conversation state)
 IK2_OFF: dict = {}
@@ -408,6 +415,11 @@ def ling_draft_of(args: list) -> str:
     return "none" if how in ("none", "off", "0") else "on"
 
 
+def ling_paging_of(value) -> str:
+    """KV segment paging as the page shows it: on only when MAYA_LING_PAGING says 1/on (the engine reads 0 as off)."""
+    return "on" if str(value if value is not None else "").strip().lower() in ("1", "on", "true", "yes") else "off"
+
+
 def hy4_has_vision(cfg: dict) -> bool:
     """Hy4-flash's pack has the vision tower (hy4.txt's vision.* keys: tools/hy4/pack_gguf.py with the mmproj file)."""
     pack = pack_of(cfg)
@@ -568,7 +580,15 @@ def settings_of(cfg: dict) -> dict:
         par = min(8, max(1, par)) if par is not None else 1
         out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=kv_norm, draft=dr, parallel=par,
-                   prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
+                   prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
+                   kv_host_gib=_float(env.get("MAYA_LING_KV_HOST_GIB"), 0.0),
+                   expert_vram_gib=_float(flag(args, "--expert-vram-gib")),
+                   # paging is env only; unset seg/segs mean the engine's own defaults (16K tokens / ctx-derived),
+                   # and an unset dir means memory-only sharing - None/"" so apply() writes no env key for them.
+                   paging=ling_paging_of(env.get("MAYA_LING_PAGING")),
+                   paging_seg=_int(env.get("MAYA_LING_PAGING_SEG")),
+                   paging_dir=str(env.get("MAYA_LING_PAGING_DIR") or ""),
+                   paging_segs=_int(env.get("MAYA_LING_PAGING_SEGS")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
         kv = str(env.pop("IK2_KV", "f16")).lower()     # (its cache: Settings' KV cache, not a variable of the page's)
@@ -864,7 +884,40 @@ def apply(cfg: dict, settings: dict) -> dict:
         # environment untouched so the single path keeps CUDA graphs and drafting.
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         ctx_n = _int(flag(args, "--max-context") or flag(args, "--ctx"), 32768)
+        # KV-to-host budget: pinned host memory (UVA) for part of the MLA KV caches (small-VRAM machines).
+        kh = _dec(s, "kv_host_gib", 0, 512, "KV in host RAM (GiB)")
+        # Expert VRAM budget: the engine plans RAM/SSD tiers for the rest (--expert-vram-gib).
+        ev = _dec(s, "expert_vram_gib", 0, 512, "Expert VRAM (GiB)")
+        args = set_flag(args, "--expert-vram-gib", f"{ev:g}") if ev else args
         env2 = dict(out.get("env") or {})
+        if kh:
+            env2["MAYA_LING_KV_HOST_GIB"] = f"{kh:g}"
+        else:
+            env2.pop("MAYA_LING_KV_HOST_GIB", None)
+        # KV segment paging (env only, no CLI flag): off writes no env key at all, so a default config starts
+        # exactly as before.  An unset segment size / count / dir leaves the engine's own defaults alone.
+        pag = s.get("paging")
+        if isinstance(pag, bool):
+            pag = "on" if pag else "off"
+        if pag in (1, "1"):
+            pag = "on"
+        if pag in (0, "0"):
+            pag = "off"
+        if pag not in ("on", "off"):
+            raise ValueError("KV paging: on or off")
+        p_seg = _num(s, "paging_seg", 1024, 1048576, "Paging segment size")
+        p_segs = _num(s, "paging_segs", 1, 4096, "Paging segments")
+        p_dir = str(s.get("paging_dir") or "").strip()
+        for name in ("MAYA_LING_PAGING", "MAYA_LING_PAGING_SEG", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
+            env2.pop(name, None)
+        if pag == "on":
+            env2["MAYA_LING_PAGING"] = "1"
+            if p_seg is not None:
+                env2["MAYA_LING_PAGING_SEG"] = str(p_seg)
+            if p_segs is not None:
+                env2["MAYA_LING_PAGING_SEGS"] = str(p_segs)
+            if p_dir:
+                env2["MAYA_LING_PAGING_DIR"] = p_dir
         if par > 1:
             per = max(4096, (int(ctx_n) + par - 1) // par)
             env2["MAYA_LING_SEQS"] = str(par)
@@ -877,9 +930,11 @@ def apply(cfg: dict, settings: dict) -> dict:
                 out["env"] = env2
             else:
                 out.pop("env", None)
-        # Several conversations keep their own state, so the drafter/vision/restore-point state of one
-        # conversation cannot serve another: run the plain path there.
-        if par > 1 and s.get("draft") not in (None, "none"):
+        # Several conversations keep their own state, so by default the drafter/vision/restore-point state
+        # of one conversation cannot serve another: run the plain path there.  opt-in MAYA_LING_MULTI_MTP=1
+        # keeps --drafting on; the engine's multi loop then swaps the per-conversation MTP state on seq_bind.
+        multi_mtp = str(env2.get("MAYA_LING_MULTI_MTP", "0")).strip() in ("1", "true", "on")
+        if par > 1 and s.get("draft") not in (None, "none") and not multi_mtp:
             args = set_flag(args, "--drafting", "off")
     elif fam == "ik2":
         # (maya-ik2: --max-context above; one GPU or two - --gpus 2, the split; the cache's format, IK2_KV)
@@ -1060,6 +1115,10 @@ def shown_settings(cfg: dict) -> dict:
         env.pop("MAYA_LING_SEQS", None)
         env.pop("MAYA_LING_PARALLEL", None)
         env.pop("MAYA_LING_SEQ_CTX", None)
+        env.pop("MAYA_LING_KV_HOST_GIB", None)         # (shown as kv_host_gib)
+        # (shown as paging / paging_seg / paging_dir / paging_segs, not raw env)
+        for name in ("MAYA_LING_PAGING", "MAYA_LING_PAGING_SEG", "MAYA_LING_PAGING_DIR", "MAYA_LING_PAGING_SEGS"):
+            env.pop(name, None)
     return {**settings_of(cfg), "env": env}
 
 

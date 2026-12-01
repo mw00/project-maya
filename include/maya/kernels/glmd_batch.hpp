@@ -203,6 +203,7 @@ struct MlaPrompt {
     const uint16_t* k_pe = nullptr; // FP16 [cell][qk_rope]
     AttnWalk walk = AttnWalk::Gather;
     const int* sel = nullptr;       // Gather: rows of top_k ascending cells, -1 padded
+    const int* page_table = nullptr;// optional paging: logical cell -> physical row (nullptr = identity)
     const uint32_t* mask = nullptr; // DenseMasked: bit rows of mask_words
     int64_t mask_words = 0;
     int top_k = kTopK;

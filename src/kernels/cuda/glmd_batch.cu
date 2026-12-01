@@ -566,7 +566,8 @@ __device__ __forceinline__ bool walk_chunk(const MlaPrompt& a, int t, int64_t& c
             if (row[c0] < 0) return false;   // ascending, then -1 padding
             if (tid < 32) {
                 const int64_t i = c0 + tid;
-                const int c = i < a.top_k ? row[i] : -1;
+                int c = i < a.top_k ? row[i] : -1;
+                if (c >= 0 && c <= pos) c = a.page_table ? a.page_table[c] : c;
                 s_cell[tid] = c >= 0 && c <= pos ? c : -1;
             }
             __syncthreads();
@@ -582,7 +583,8 @@ __device__ __forceinline__ bool walk_chunk(const MlaPrompt& a, int t, int64_t& c
         }
         if (tid < 32) {
             const int64_t c = c0 + tid;
-            s_cell[tid] = c <= pos && ((word >> tid) & 1u) ? (int) c : -1;
+            int pc = a.page_table ? a.page_table[(int) c] : (int) c;
+            s_cell[tid] = c <= pos && ((word >> tid) & 1u) ? pc : -1;
         }
         (void) s_any;
         __syncthreads();

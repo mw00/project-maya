@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -206,6 +207,57 @@ public:
     int seq_ctx() const { return seq_ctx_; }
     void seq_bind(int s);
 
+    // MAYA_LING_PAGING (phases A/B).  paging_share_prefix makes `dst` reference `src`'s sealed
+    // physical segments for the first n_tok MLA positions; later writes to those positions
+    // transparently copy-on-write the whole segment.  Both sessions must be valid.
+    bool paging_enabled() const { return paging_on_; }
+    int paging_segment_tokens() const { return paging_seg_tok_; }
+    void paging_share_prefix(int dst_seq, int src_seq, int n_tok);
+
+    // Serve-side automatic prefix sharing (MAYA_LING_PAGING).  A snapshot OWNS one refcount per
+    // referenced physical MLA segment (payload stays in the pool) plus the KDA state captured
+    // exactly at tokens.size().  One snapshot may be imported by several sessions.
+    struct PagingPrefixSnap {
+        int n_tok = 0;
+        std::vector<int> tokens;                                   // exact prefix this snapshot represents
+        std::vector<std::pair<int64_t, uint64_t>> pics;            // picture sigs (empty in multi-serve)
+        int rope_delta = 0;
+        bool kv_q8 = false;
+        // [gpu][layer][logical_seg] -> physical seg id; KDA layers keep an empty inner vector.
+        std::vector<std::vector<std::vector<int>>> seg;
+        // KDA ONLY: states/convs filled; mla_lat/mla_kpe intentionally empty.
+        KdaSnapshot kda;
+        std::vector<std::string> seg_hashes;                        // reserved for disk persistence
+        size_t refs_held = 0;                                       // sanity: add_ref calls made by this snapshot
+    };
+    // Export tokens[0..n) of session `s` into `out`; `s` MUST be the currently bound session.
+    // Every referenced segment (including a short tail) is sealed and ref-counted by `out`.
+    bool paging_export_prefix(int s, const std::vector<int>& tokens,
+                              const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                              PagingPrefixSnap& out, std::string& err);
+    // Release refs owned by `out` (idempotent); call on snapshot-cache eviction.
+    void paging_release_prefix(PagingPrefixSnap& out);
+    // Import `snap` into session `d` (MUST be bound): rewire its page tables to the shared
+    // segments and restore KDA/rope/token-history.  `reused_out` receives the prefix length.
+    bool paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reused_out = nullptr);
+    // Drop all segment refs held by session `d` and re-arm its private ACTIVE segments.
+    // Must be called on slot recycling -- reset() alone never releases them (leak otherwise).
+    void paging_release_session(int d);
+    // Promote a KdaSnapshot carrying contiguous mla_lat/mla_kpe bytes (e.g. load_restore_disk
+    // output) into fresh sealed pool segments; the result is importable via paging_import_prefix.
+    bool paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out, std::string& err);
+
+    // ---- KV rotation (MAYA_LING_KV_ROTATE) ---------------------------------------------------
+    // Static, session-level HOT residency: admit() puts a session's MLA KV into the per-GPU VRAM
+    // HOT bank for its whole lifetime; release() writes it back unconditionally and frees the
+    // slots.  No LRU / no eviction: a session leaving COLD stays COLD until it is re-admitted.
+    // Every entry point is an inert no-op unless paging=1 && kv_host>0 && MAYA_LING_KV_ROTATE=1.
+    bool paging_rotate_enabled() const { return paging_rotate_on_; }
+    bool paging_rotate_admit(int s);      // true = session s is HOT on all MLA layers; false = stays COLD
+    bool paging_rotate_try_promote(int s);// promote an already-decoding COLD session into a freed HOT slot
+    void paging_rotate_release(int s);    // unconditional HOT->COLD writeback + slot free (finish hook)
+    void paging_rotate_stats(std::string& out) const;
+
     void reset();
 
     const float* step(int token, int pos);
@@ -251,6 +303,85 @@ private:
         size_t ld = 0;
     };
 
+    // --- KV segment paging (MAYA_LING_PAGING) ------------------------------------------------
+    // Segment states are host-side metadata; the payload lives in a per-GPU, per-MLA-layer flat
+    // pool whose rows are addressed by the device page table (logical row -> physical pool row).
+    enum : unsigned char {
+        kPagingSegFree   = 0,
+        kPagingSegActive = 1,   // private, writable (only the last, not-yet-full segment)
+        kPagingSegSealed = 2    // full, read-only, may be referenced by several sessions
+    };
+    struct PagingSegPool {
+        std::vector<unsigned char> state;  // [n_seg]
+        std::vector<int> refs;             // [n_seg] number of session page tables pointing at a segment
+        int next_free = 0;
+        // ---- KV rotation (MVP: static session-level HOT slots, no LRU) ----
+        // All of these stay zero/empty when rotation is off; no dirty[]/touch[]/evict by design.
+        std::vector<unsigned char> bank;   // [n_seg] 0=COLD(host, canonical), 1=HOT(vram mirror)
+        std::vector<int> hot_slot;         // [n_seg] slot index inside the HOT bank; -1 when COLD
+        std::vector<int> hot_free;         // stack of free HOT slot indices
+        int n_hot = 0;                     // HOT capacity of this (gpu, layer) pool
+        void init(int n) {
+            state.assign((size_t) n, kPagingSegFree);
+            refs.assign((size_t) n, 0);
+            next_free = 0;
+            bank.assign((size_t) n, 0);
+            hot_slot.assign((size_t) n, -1);
+            hot_free.clear();
+            n_hot = 0;
+        }
+        void init_hot(int n) {
+            n_hot = std::max(0, n);
+            hot_free.resize((size_t) n_hot);
+            for (int i = 0; i < n_hot; ++i) hot_free[(size_t) i] = i;
+        }
+        int hot_alloc() {
+            if (hot_free.empty()) return -1;
+            const int slot = hot_free.back();
+            hot_free.pop_back();
+            return slot;
+        }
+        void hot_release(int slot) {
+            if (slot >= 0 && slot < n_hot) hot_free.push_back(slot);
+        }
+        int alloc() {
+            const int n = (int) state.size();
+            for (int pass = 0; pass < 2; ++pass) {
+                const int b = pass == 0 ? next_free : 0;
+                const int e = pass == 0 ? n : next_free;
+                for (int i = b; i < e; ++i) {
+                    if (state[(size_t) i] == kPagingSegFree) {
+                        state[(size_t) i] = kPagingSegActive;
+                        refs[(size_t) i] = 1;
+                        next_free = i + 1;
+                        return i;
+                    }
+                }
+            }
+            return -1;
+        }
+        void add_ref(int s) {
+            if (s >= 0 && s < (int) refs.size()) ++refs[(size_t) s];
+        }
+        void release(int s) {
+            if (s < 0 || s >= (int) state.size()) return;
+            if (--refs[(size_t) s] <= 0) {
+                refs[(size_t) s] = 0;
+                state[(size_t) s] = kPagingSegFree;
+            }
+        }
+    };
+    struct PagingSession {
+        // [gpu][layer][logical_seg] -> physical segment id in that (gpu, layer)'s pool.
+        // INVARIANT I1: this id map is NEVER changed by rotation (only page-table rows move).
+        std::vector<std::vector<std::vector<int>>> seg;
+        // ---- KV rotation ----
+        std::vector<std::vector<int*>> table_cold;        // [gpu][layer] canonical device page table (seg_id*st+off)
+        std::vector<std::vector<int*>> table_hot;         // [gpu][layer] HOT mirror table (hot_slot*st+off)
+        std::vector<std::vector<unsigned char>> resident; // [gpu][layer] 0=COLD, 1=HOT
+    };
+    // -----------------------------------------------------------------------------------------
+
     struct Layer {
         int dev_idx = 0;
         bool kda = false;
@@ -272,6 +403,10 @@ private:
         const float* kv_a_norm = nullptr;
         void* lat = nullptr;
         uint16_t* k_pe = nullptr;
+        // KV paging: logical row -> physical row in this layer's segment pool (live pointer, per session).
+        int* page_table = nullptr;
+        int layer_idx = -1;        // global layer index (for the host-side paging metadata)
+        size_t lat_row_bytes = 0;  // bytes per physical row of the paged lat pool
         // Dense or Shared FFN
         Mat fg, fu, fd;
         // MoE
@@ -324,8 +459,12 @@ private:
         std::vector<float*> state_tmp;    // [n_layers]
         std::vector<void*> lat;           // [n_layers]
         std::vector<uint16_t*> k_pe;      // [n_layers]
+        std::vector<std::vector<int*>> page_table;  // [gpu][layer] KV-paging device tables of this conversation
         std::vector<int> mtp_tokens;
         int mtp_done = 0;
+        float* hring = nullptr;                  // per-conversation MTP hidden ring (VRAM), swapped in seq_bind
+        std::vector<float> pf_h_host;            // per-conversation prompt-final hidden (full-prompt MTP catch-up)
+        int pf_pos0 = 0;
         int rope_delta = 0;
         std::vector<Image> images;
     };
@@ -368,6 +507,12 @@ private:
         float *gu = nullptr, *eh = nullptr, *shact = nullptr, *part = nullptr, *shout = nullptr, *moe = nullptr;
         float *rlog = nullptr, *d_w = nullptr, *d_cpu_out = nullptr, *logits = nullptr;
         int *d_ids = nullptr, *d_step = nullptr, *d_iota = nullptr;
+        // KV-paging PoC (MAYA_LING_CELLTEST=pad): cells=[-1,0,1,...] with n_sel+1. Only used when the env is set.
+        int *d_poc_cells = nullptr, *d_poc_nsel = nullptr;
+        int* d_page_table = nullptr;   // paging PoC (MAYA_LING_CELLTEST=perm): logical row -> physical row
+        // MAYA_LING_PAGING: per-layer device page tables of the currently bound conversation.
+        // Indexed by the global layer index; nullptr on KDA / non-hosted layers.
+        int* page_table_per_layer[64] = {};
         int* d_route_err = nullptr;
         int* h_route_err = nullptr;
         unsigned long long* h_stats = nullptr;
@@ -478,6 +623,26 @@ private:
     int cur_seq_ = 0;
     int n_seq_ = 1;
     int seq_ctx_ = 0;                 // KV rows per conversation (<= o_.ctx)
+    // KV segment paging metadata (host-only; device state is the page tables + segment pools).
+    bool paging_on_ = false;
+    int paging_seg_tok_ = 16384;
+    int paging_nseg_ = 0;
+    int paging_nlogseg_ = 0;
+    int paging_write_pos_ = 0;        // logical position the next KV store writes at
+    std::mutex paging_mu_;            // TP decode threads share the host-side segment metadata
+    std::vector<std::vector<PagingSegPool>> paging_pools_;  // [gpu][layer]
+    std::vector<PagingSession> paging_sessions_;            // [session]
+    // ---- KV rotation (MAYA_LING_KV_ROTATE) ----
+    bool paging_rotate_on_ = false;                  // paging=1 && kv_host>0 && env MAYA_LING_KV_ROTATE=1
+    double paging_rotate_budget_gib_ = 5.0;          // env MAYA_LING_KV_ROTATE_GIB, per-GPU HOT budget
+    int paging_hot_segs_ = 0;                        // HOT slots per (gpu, MLA layer)
+    std::vector<std::vector<void*>> kv_hot_lat_;      // [gpu][global_layer] VRAM HOT bank lat base
+    std::vector<std::vector<uint16_t*>> kv_hot_kpe_;  // ... k_pe base
+    std::vector<std::vector<void*>> kv_cold_lat_;     // [gpu][global_layer] canonical COLD pool lat base (UVA host)
+    std::vector<std::vector<uint16_t*>> kv_cold_kpe_;
+    uint64_t paging_rotate_bytes_ = 0;                // observability: total H2D+D2H bytes moved
+    uint64_t paging_rotate_in_segs_ = 0;
+    uint64_t paging_rotate_out_segs_ = 0;
 
     std::vector<int> tp_own_;        // [n_layers * n_expert] when o_.tp: owning GPU index, or -1 for CPU lane
     std::unique_ptr<hy4::Crew> tp_crew_;
@@ -499,6 +664,9 @@ private:
     bool mtp_loaded_ = false;
     MtpWeights mtp_;
     bool any_host_unpinned_ = false;
+    // KV-to-host (MAYA_LING_KV_HOST_GIB): budget bookkeeping across all MLA layers.
+    size_t kv_host_left_bytes_ = 0;
+    bool kv_host_logged_ = false;
     std::vector<std::string> vocab_tokens_;
     unsigned long long cpu_lane_picks_ = 0;
     unsigned long long cpu_admitted_ = 0;
@@ -540,6 +708,7 @@ private:
     void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
     void kv_reuse_release();
     void* host_alloc(Gpu& g, size_t bytes);
+    void* host_alloc_mapped(Gpu& g, size_t bytes);  // pinned host, returns UVA device pointer
     void set_dev(int dev);
     void check_token_id(int tok, const char* where) const;
     void check_route_and_fault(const char* stage);
@@ -550,6 +719,20 @@ private:
     void calibrate_split_and_threads();
     void load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
                             const std::map<std::string, const maya::TensorInfo*>& want);
+    // KV paging internals (ling_model.cu); opt-in, never touched when MAYA_LING_PAGING=0.
+    void paging_init_state(int ngpu, int n_layers);
+    void paging_sync_table(int gi, int il, int si, int* pt);
+    void paging_prepare_write(const Layer& l, int il, int logical, int count);
+    // KV rotation internals.  rotate_in/out assume paging_mu_ is already held by the caller;
+    // table rebuild + stream sync are done before the pointer/page-table switch (invariant I4).
+    void paging_sync_table_hot(int gi, int il, int s, int* pt);
+    int  paging_hot_alloc(PagingSegPool& pool);
+    void paging_hot_free(PagingSegPool& pool, int slot);
+    bool paging_rotate_in(int gi, int il, int s);
+    void paging_rotate_out(int gi, int il, int s);
+    bool paging_rotate_place(int s);      // shared all-or-nothing placement behind admit/try_promote
+    void paging_rotate_set_active(int s, int gi, int il, bool hot);
+    void paging_rotate_free_seg(int gi, int il, int sid);
     void transfer_x(int g_from, int g_to, int T, bool prefill_buf);
     void transfer_buf(int g_from, int g_to, const float* p_src, float* p_dst, size_t floats);
     void transfer_bytes(int g_from, int g_to, const void* p_src, void* p_dst, size_t bytes);
