@@ -29,7 +29,7 @@ constexpr int kWarps = 8, kThreads = 32 * kWarps;
 constexpr int kTokW = 2, kTokB = kWarps * kTokW;   // tokens a warp, a block
 constexpr int kStageP = 32, kStages = 4;           // pools a cp.async stage, ring depth
 constexpr int kKRow = kKey + 8;                    // padded FP16 key row: 272 B, ldmatrix without bank conflicts
-constexpr int kHS = 40, kTS = 32 * kHS + 16;       // dot tile [token][head][pool]: strides in floats (conflict-free)
+constexpr int kHS = 24, kTS = 32 * kHS + 16;       // 16-pool dot tile [token][head][pool]: conflict-free, 84,992 B smem (fits 99 KB sm_86/89/120)
 constexpr int kGroup = 16;                         // pools a group max
 constexpr int kSelT = 1024;                        // select block (Maya's select_top_pools needs 1024)
 constexpr int kRV = 16;                            // select: keys a thread -> 16K pools direct, 1,024 groups
@@ -247,7 +247,7 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
 #pragma unroll
                         for (int e = 0; e < 4; ++e) sink += acc[n][tk][mt][e];
                     } else {
-                        float* r0 = ct + tk * kTS + (mt * 16 + g) * kHS + (nt + n) * 8 + 2 * t4;
+                        float* r0 = ct + tk * kTS + (mt * 16 + g) * kHS + ((nt + n) & 1) * 8 + 2 * t4;
                         *(float2*) r0 = make_float2(acc[n][tk][mt][0], acc[n][tk][mt][1]);
                         *(float2*) (r0 + 8 * kHS) = make_float2(acc[n][tk][mt][2], acc[n][tk][mt][3]);
                     }
@@ -270,14 +270,13 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
         for (int o = 8; o > 0; o >>= 1) k = max(k, __shfl_xor_sync(0xffffffffu, k, o));
         if (j == 0 && p < nvis_e) grow[p / kGroup] = k;
     };
-    auto epilogue = [&](int pg) {
-        const float s0 = chain(j), s1 = chain(16 + j);
-        emit(pg + j, s0);
-        emit(pg + 16 + j, s1);
+    auto epilogue_half = [&](int pg_half) {
+        emit(pg_half + j, chain(j));
         __syncwarp();
     };
-    // MODE 3 (ping-pong): warps 4..7 share sub-cores with 0..3 (warp % 4) and run one stage behind on the chains, so
-    // each sub-core's tensor pipe has one warp's mma while the other warp chains
+    // MODE 3 (ping-pong): warps 4..7 share sub-cores with 0..3 (warp % 4) and run one 16-pool half-stage behind on
+    // the chains, so each sub-core's tensor pipe has one warp's mma while the other warp chains, reusing one 16-pool
+    // dot tile per warp so score_smem() (84,992 B) fits in 99 KB opt-in smem (sm_86/sm_89/sm_120).
     const bool lag = MODE == 3 && warp >= kWarps / 2;
     int pg_prev = 0;
     for (int st = 0; st <= nst; ++st) {
@@ -287,22 +286,20 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
             if (st + kStages - 1 < nst) load(st + kStages - 1);
             cp_commit();
         }
-        if (lag && st > 0) epilogue(pg_prev);
-        // MODE 2: the previous stage's pools 16..31 (tile columns 16..31) overlap this stage's first half
-        if (MODE == 2 && st > 0) emit(pg_prev + 16 + j, chain(16 + j));
+        if (lag && st > 0) epilogue_half(pg_prev + 16);
         if (st == nst) break;
         const unsigned kaddr = kaddr0 + (unsigned) ((st % kStages) * kStageP * kKRow) * 2;
         const int pg = pc0 + st * kStageP;
 #pragma unroll
         for (int nt = 0; nt < 2; nt += NB) mma_nt(nt, kaddr);
-        if (MODE == 2) {   // pools 0..15 overlap the second half
+        if (MODE != 0) {
             __syncwarp();
-            emit(pg + j, chain(j));
+            epilogue_half(pg);
         }
 #pragma unroll
         for (int nt = 2; nt < 4; nt += NB) mma_nt(nt, kaddr);
         __syncwarp();
-        if (MODE == 1 || (MODE == 3 && !lag)) epilogue(pg);
+        if (MODE == 1 || MODE == 2 || (MODE == 3 && !lag)) epilogue_half(pg + 16);
         pg_prev = pg;
     }
     if (MODE == 0 && sink == 1.2345f) ct[L] = sink;   // keeps the probe's mma alive
