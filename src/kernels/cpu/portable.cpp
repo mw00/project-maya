@@ -155,5 +155,19 @@ bool exl3_cpu_band_acc_on(int, const Exl3Part&, const float* const*, int, int, i
 void exl3_cpu_set_w16(bool) {}   // (no AVX2 tier here: nothing to switch)
 bool exl3_cpu_w16() { return false; }
 void exl3_cpu_band_out(const Exl3Part&, const float*, float, int, float*) { unsupported("the EXL3 CPU kernel"); }
+void exl3_cpu_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
+    for (int r = 0; r < n_embd; ++r) {
+        float m = 0.0f;
+        for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
+        out[r] = m;
+    }
+}
+void exl3_cpu_sum_pieces_128(const float* base, size_t stride, int nq, float* out128) {
+    for (int j = 0; j < 128; ++j) out128[j] = 0.0f;
+    for (int q = 0; q < nq; ++q) {
+        const float* p = base + (size_t) q * stride;
+        for (int j = 0; j < 128; ++j) out128[j] += p[j];
+    }
+}
 
 }  // namespace maya::kernels::cpu
