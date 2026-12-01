@@ -76,12 +76,18 @@ try:
                 pp = {"total": int(fp[1]), "reused": int(fp[5])}
         elif line.startswith("T "):
             fp = line.split()
+            # multi: T <rid> <tok>; single: T <tok>
             if len(fp) >= 3 and int(fp[1]) == 1:
                 gen_toks.append(int(fp[2]))
+            elif len(fp) == 2:
+                gen_toks.append(int(fp[1]))
         elif line.startswith("DONE "):
             fp = line.split()
+            # multi: DONE <rid> <produced> ... <finish> ...
+            # single: DONE <produced> <total> ... <finish> ...
+            finish_i = 6 if len(fp) >= 7 else (5 if len(fp) >= 6 else None)
             done = {"produced": int(fp[1]) if len(fp) > 1 else None,
-                    "finish": fp[6] if len(fp) > 6 else None}
+                    "finish": fp[finish_i] if finish_i is not None else None}
             break
     answer = tok.decode(gen_toks)
     print(json.dumps({"mode": MODE, "pp": pp, "done": done, "answer": answer[:80],

@@ -1,0 +1,452 @@
+// Content-addressed KV snapshot store.
+//
+// Phase 1 of the KV unification: disk layout no longer depends on whether the
+// live KV cache uses paging.  A snapshot is written as 16K-token segments (one
+// packed payload per segment, all MLA layers), a self-contained checkpoint and
+// a SQLite prefix/usage index.  paging still decides how the *live* KV is
+// addressed; it no longer decides how snapshots are persisted.
+//
+// The old self-contained .lingrp format is intentionally not read here.  Callers
+// that still want a transition can add their own fallback outside this store.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "ling_kv_index.hpp"
+#include "ling_restore.hpp"
+
+namespace ling::kv_store {
+
+// Block ids are 128-bit random UUID-like values rendered as 32 lowercase hex
+// chars.  Content is not hashed for indexing: the id is the index, and the
+// segment header checksum is the integrity value written when the block is
+// flushed to disk.
+inline std::string new_block_id(const std::string& root) {
+    static std::mutex mu;
+    static std::mt19937_64 rng(
+        (uint64_t) std::random_device{}() ^
+        (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    char b[33];
+    for (;;) {
+        uint64_t a = 0, c = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            a = rng();
+            c = rng();
+        }
+        std::snprintf(b, sizeof b, "%016llx%016llx",
+                      (unsigned long long) a, (unsigned long long) c);
+        std::error_code ec;
+        if (!std::filesystem::exists(paging_restore::seg_file(root, std::string(b, 32)), ec) || ec)
+            return std::string(b, 32);
+    }
+}
+
+struct Options {
+    std::string root;                 // segments/, ckpt/, index.db live here
+    uint64_t cap_bytes = 0;           // 0 = unlimited
+    size_t seg_tok = 16384;           // logical tokens per segment
+};
+
+// MAYA_LING_KV_SEG_TOK wins; MAYA_LING_PAGING_SEG is accepted for compatibility.
+inline size_t segment_tokens_from_env(size_t def = 16384) {
+    const char* names[] = {"MAYA_LING_KV_SEG_TOK", "MAYA_LING_PAGING_SEG"};
+    for (const char* n : names) {
+        const char* v = std::getenv(n);
+        if (!v || !*v) continue;
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        if (end == v) continue;
+        if (x >= 1024 && x <= 1048576) return (size_t) x;
+    }
+    return def;
+}
+
+inline bool snapshot_has_mla(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect& ex) {
+    if (ex.n_mla_layers == 0) return false;
+    if (snap.mla_lat.size() != ex.n_mla_layers || snap.mla_kpe.size() != ex.n_mla_layers) return false;
+    return !snap.mla_lat.empty();
+}
+
+// Writes a snapshot.  The caller still owns the live KV; this only reads host
+// bytes, so it is safe to call while the engine is serving (it is synchronous).
+inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect& ex,
+                 const Options& opt, std::string& err) {
+    err.clear();
+    if (opt.root.empty()) { err = "kv-store root is empty"; return false; }
+    if (snap.tokens.empty()) { err = "kv-store snapshot has no tokens"; return false; }
+    if (!snapshot_has_mla(snap, ex)) { err = "kv-store snapshot has no MLA payload"; return false; }
+    if (opt.seg_tok == 0) { err = "kv-store segment size is zero"; return false; }
+    if (ex.mla_lat_row_bytes == 0 || ex.mla_kpe_row_bytes == 0) {
+        err = "kv-store MLA row size is zero";
+        return false;
+    }
+    if (ex.mla_kpe_row_bytes % sizeof(uint16_t) != 0) {
+        err = "kv-store k_pe row size is not uint16-aligned";
+        return false;
+    }
+
+    const uint32_t n_mla = ex.n_mla_layers;
+    const size_t n_tok = snap.tokens.size();
+    const size_t lrow = (size_t) ex.mla_lat_row_bytes;
+    const size_t kpe_elems = (size_t) (ex.mla_kpe_row_bytes / sizeof(uint16_t));
+
+    // Validate the whole snapshot once, before writing any segment.  A partial
+    // write followed by a late size error would leave orphan segments behind.
+    for (uint32_t l = 0; l < n_mla; ++l) {
+        if (snap.mla_lat[(size_t) l].size() < n_tok * lrow ||
+            snap.mla_kpe[(size_t) l].size() < n_tok * kpe_elems) {
+            err = "kv-store MLA buffer is shorter than the token count";
+            return false;
+        }
+    }
+
+    paging_restore::SegCheckpoint ck;
+    ck.tokens = snap.tokens;
+    ck.pics = snap.pics;
+    ck.rope_delta = snap.rope_delta;
+    ck.kv_q8 = snap.kv_q8;
+    ck.states = snap.states;
+    ck.convs = snap.convs;
+    ck.n_kv = (int) n_tok;
+
+    // One shard per (block, MLA layer), so paging pools and paging-off
+    // per-layer arenas are both 1:1 with a shard.  A shard is a normal .seg
+    // whose header says n_layers=1; the checkpoint (v3) records the layout.
+    sys::RestoreExpect one = ex;
+    one.n_mla_layers = 1;
+    for (size_t off = 0; off < n_tok; off += opt.seg_tok) {
+        const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
+        ck.layer_segs.emplace_back();
+        for (uint32_t l = 0; l < n_mla; ++l) {
+            const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * lrow;
+            const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
+            std::vector<std::vector<uint8_t>> lat(1);
+            std::vector<std::vector<uint16_t>> kpe(1);
+            lat[0].assign(lp, lp + (size_t) cnt * lrow);
+            kpe[0].assign(kp, kp + (size_t) cnt * kpe_elems);
+            std::vector<uint8_t> payload;
+            if (!paging_restore::pack_segment_payload(one, lat, kpe, cnt, payload, err)) return false;
+            const std::string h = new_block_id(opt.root);
+            // Pass the cap so the writer reserves space and evicts old files before
+            // committing this segment, instead of writing first and evicting later.
+            // content_addressed=false: h is a UUID, not a content hash; the
+            // segment header checksum is written now and verified on read.
+            if (!paging_restore::save_segment_file(opt.root, h, one, cnt, payload, err, opt.cap_bytes, false)) return false;
+            ck.layer_segs.back().push_back({h, (int) cnt});
+        }
+    }
+
+    if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, opt.cap_bytes)) return false;
+
+    // A cap that is smaller than one snapshot can evict the shards we just
+    // wrote.  Detect that here instead of leaving an unrecoverable checkpoint.
+    for (const auto& block : ck.layer_segs) {
+        for (const auto& sr : block) {
+            std::error_code ec;
+            if (!std::filesystem::exists(paging_restore::seg_file(opt.root, sr.hash16), ec) || ec) {
+                err = "kv-store cap is smaller than the snapshot being written";
+                return false;
+            }
+        }
+    }
+
+    // The index is best-effort: a broken index must not lose the snapshot bytes.
+    const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
+    const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    kv_index::CkptRow row;
+    row.rid = rid;
+    row.n_tokens = (uint32_t) n_tok;
+    row.last_used_ms = now_ms;
+    row.created_ms = now_ms;
+    row.tokens.assign(ck.tokens.begin(), ck.tokens.end());
+    std::error_code ec;
+    const auto ckpt_p = std::filesystem::path(opt.root) / "ckpt" / (rid + ".ckpt");
+    const uint64_t cb = (uint64_t) std::filesystem::file_size(ckpt_p, ec);
+    row.ckpt_bytes = ec ? 0 : cb;
+    for (const auto& block : ck.layer_segs) {
+        for (const auto& sr : block) {
+            std::error_code sec;
+            const auto sp = paging_restore::seg_file(opt.root, sr.hash16);
+            const uint64_t sb = (uint64_t) std::filesystem::file_size(sp, sec);
+            row.segs.push_back({sr.hash16, sec ? 0 : sb});
+        }
+    }
+    kv_index::Db idx;
+    std::string ierr;
+    if (idx.open(opt.root, ierr)) {
+        if (!idx.upsert_ckpt(std::move(row), ierr)) {
+            std::fprintf(stderr, "ling kv-store: index upsert skipped: %s\n", ierr.c_str());
+        } else if (!idx.evict(opt.cap_bytes, 0, rid, nullptr, ierr)) {
+            std::fprintf(stderr, "ling kv-store: index evict skipped: %s\n", ierr.c_str());
+        }
+    }
+    return true;
+}
+
+// Startup catalog: tokens/pictures/block refs only; no KDA and no block payload.
+// This is what multi-serve should read at boot; materialize() fills a selected
+// checkpoint when admit() chooses it.
+inline bool load_catalog(const std::string& root, const sys::RestoreExpect& ex,
+                         std::vector<sys::RestoreSnapshotData>& out,
+                         std::vector<std::string>* logs = nullptr) {
+    out.clear();
+    if (root.empty()) return false;
+    const auto root_p = std::filesystem::path(root);
+    std::error_code ec;
+    if (!std::filesystem::exists(root_p / "index.db", ec) ||
+        !std::filesystem::exists(root_p / "ckpt", ec)) {
+        return false;
+    }
+    kv_index::Db idx;
+    std::string ierr;
+    if (!idx.open(root, ierr)) {
+        if (logs) logs->push_back("ling kv-store: index.db unavailable (" + ierr + ")");
+        return false;
+    }
+    std::vector<std::string> rids;
+    if (!idx.list_rids(rids, ierr) || rids.empty()) return false;
+    std::vector<paging_restore::SegCheckpoint> cks;
+    if (!paging_restore::load_checkpoint_catalog(root, ex, cks, logs, &rids)) return false;
+    for (auto& ck : cks) {
+        sys::RestoreSnapshotData snap;
+        snap.rid = std::move(ck.rid);
+        snap.tokens = std::move(ck.tokens);
+        snap.pics = std::move(ck.pics);
+        snap.rope_delta = ck.rope_delta;
+        snap.kv_q8 = ck.kv_q8;
+        out.push_back(std::move(snap));
+    }
+    return !out.empty();
+}
+
+// Materialize one catalog entry: read its checkpoint (KDA + refs), then every
+// referenced block, verifying each block's checksum while reading.  A bad block
+// expires the block's whole checkpoint chain in SQLite and returns false.
+inline bool materialize(const std::string& root, const sys::RestoreExpect& ex,
+                        const sys::RestoreSnapshotData& catalog,
+                        sys::RestoreSnapshotData& out, std::string& err) {
+    err.clear();
+    if (root.empty() || catalog.rid.empty()) { err = "kv-store catalog entry has no rid"; return false; }
+    const auto path = std::filesystem::path(root) / "ckpt" / (catalog.rid + ".ckpt");
+    paging_restore::SegCheckpoint ck;
+    std::string reason;
+    if (!paging_restore::detail::load_checkpoint_file(path, ex, ck, reason)) {
+        err = "kv-store checkpoint " + catalog.rid + ": " + reason;
+        return false;
+    }
+    out = sys::RestoreSnapshotData{};
+    out.rid = catalog.rid;
+    out.tokens = std::move(ck.tokens);
+    out.pics = std::move(ck.pics);
+    out.rope_delta = ck.rope_delta;
+    out.kv_q8 = ck.kv_q8;
+    out.states = std::move(ck.states);
+    out.convs = std::move(ck.convs);
+    const uint32_t n_mla = ex.n_mla_layers;
+    out.mla_lat.assign(n_mla, {});
+    out.mla_kpe.assign(n_mla, {});
+
+    auto expire = [&](const std::string& block_id) {
+        kv_index::Db idx;
+        std::string ierr;
+        if (idx.open(root, ierr)) (void) idx.expire_block(block_id, ierr);
+    };
+    sys::RestoreExpect one = ex;
+    one.n_mla_layers = 1;
+    bool ok = true;
+    if (!ck.layer_segs.empty()) {
+        for (const auto& block : ck.layer_segs) {
+            if (block.size() != n_mla) { err = "kv-store block layer count mismatch"; ok = false; break; }
+            for (uint32_t l = 0; l < n_mla; ++l) {
+                const auto& sr = block[(size_t) l];
+                std::vector<std::vector<uint8_t>> lat;
+                std::vector<std::vector<uint16_t>> kpe;
+                std::vector<uint8_t> raw;
+                std::string lerr;
+                if (!paging_restore::load_segment_file(root, sr.hash16, raw, lerr) ||
+                    !paging_restore::unpack_segment_payload(one, raw, (uint32_t) sr.n_tokens, lat, kpe, lerr)) {
+                    err = "kv-store block " + sr.hash16 + ": " + lerr;
+                    expire(sr.hash16);
+                    ok = false;
+                    break;
+                }
+                if (lat.size() != 1 || kpe.size() != 1) {
+                    err = "kv-store layer block count mismatch";
+                    expire(sr.hash16);
+                    ok = false;
+                    break;
+                }
+                out.mla_lat[(size_t) l].insert(out.mla_lat[(size_t) l].end(), lat[0].begin(), lat[0].end());
+                out.mla_kpe[(size_t) l].insert(out.mla_kpe[(size_t) l].end(), kpe[0].begin(), kpe[0].end());
+            }
+            if (!ok) break;
+        }
+    } else {
+        for (const auto& sr : ck.segs) {
+            std::vector<std::vector<uint8_t>> lat;
+            std::vector<std::vector<uint16_t>> kpe;
+            std::vector<uint8_t> raw;
+            std::string lerr;
+            if (!paging_restore::load_segment_file(root, sr.hash16, raw, lerr) ||
+                !paging_restore::unpack_segment_payload(ex, raw, (uint32_t) sr.n_tokens, lat, kpe, lerr)) {
+                err = "kv-store block " + sr.hash16 + ": " + lerr;
+                expire(sr.hash16);
+                ok = false;
+                break;
+            }
+            if (lat.size() != n_mla || kpe.size() != n_mla) {
+                err = "kv-store block layer count mismatch";
+                expire(sr.hash16);
+                ok = false;
+                break;
+            }
+            for (uint32_t l = 0; l < n_mla; ++l) {
+                out.mla_lat[(size_t) l].insert(out.mla_lat[(size_t) l].end(), lat[(size_t) l].begin(), lat[(size_t) l].end());
+                out.mla_kpe[(size_t) l].insert(out.mla_kpe[(size_t) l].end(), kpe[(size_t) l].begin(), kpe[(size_t) l].end());
+            }
+        }
+    }
+    return ok;
+}
+
+// Reads every checkpoint the index still considers valid and reassembles the
+// contiguous per-layer MLA buffers expected by Model::restore_kda_snapshot.
+inline bool load(const std::string& root, const sys::RestoreExpect& ex, uint64_t cap_bytes,
+                 std::vector<sys::RestoreSnapshotData>& out, std::vector<std::string>* logs = nullptr) {
+    out.clear();
+    if (root.empty()) return false;
+    const auto root_p = std::filesystem::path(root);
+    std::error_code ec;
+    // Do not create an index.db for an old .lingrp-only directory.
+    if (!std::filesystem::exists(root_p / "index.db", ec) &&
+        !std::filesystem::exists(root_p / "segments", ec) &&
+        !std::filesystem::exists(root_p / "ckpt", ec)) {
+        return false;
+    }
+
+    kv_index::Db idx;
+    std::string ierr;
+    if (!idx.open(root, ierr)) {
+        if (logs) logs->push_back("ling kv-store: index.db unavailable (" + ierr + "); all checkpoints expired");
+        return false;
+    }
+
+    // Lazy integrity: do NOT scan/hash every segment at startup.  A block is
+    // verified by load_segment_file() when a checkpoint is actually read; a
+    // bad checksum makes that checkpoint fail and (Phase 2a) expires its chain.
+    std::vector<kv_index::CkptRow> rows;
+    if (!idx.load_all(rows, ierr)) {
+        if (logs) logs->push_back("ling kv-store: index read failed: " + ierr);
+        return false;
+    }
+    if (rows.empty()) return false;
+    std::vector<std::string> allowed;
+    allowed.reserve(rows.size());
+    for (const auto& r : rows) allowed.push_back(r.rid);
+
+    std::vector<paging_restore::SegCheckpoint> cks;
+    if (!paging_restore::load_checkpoint_dir(root, ex, cks, logs, /*max_dir_bytes=*/0, &allowed)) return false;
+
+    const uint32_t n_mla = ex.n_mla_layers;
+    for (auto& ck : cks) {
+        sys::RestoreSnapshotData snap;
+        snap.tokens = std::move(ck.tokens);
+        snap.pics = std::move(ck.pics);
+        snap.rope_delta = ck.rope_delta;
+        snap.kv_q8 = ck.kv_q8;
+        snap.states = std::move(ck.states);
+        snap.convs = std::move(ck.convs);
+        snap.mla_lat.assign(n_mla, {});
+        snap.mla_kpe.assign(n_mla, {});
+        bool complete = true;
+        sys::RestoreExpect one = ex;
+        one.n_mla_layers = 1;
+        if (!ck.layer_segs.empty()) {
+            for (const auto& block : ck.layer_segs) {
+                if (block.size() != n_mla) {
+                    if (logs) logs->push_back("ling kv-store: block layer count mismatch");
+                    complete = false;
+                    break;
+                }
+                for (uint32_t l = 0; l < n_mla; ++l) {
+                    const auto& sr = block[(size_t) l];
+                    std::vector<std::vector<uint8_t>> lat;
+                    std::vector<std::vector<uint16_t>> kpe;
+                    std::vector<uint8_t> raw;
+                    std::string err;
+                    if (!paging_restore::load_segment_file(root, sr.hash16, raw, err) ||
+                        !paging_restore::unpack_segment_payload(one, raw, (uint32_t) sr.n_tokens, lat, kpe, err)) {
+                        if (logs) logs->push_back("ling kv-store: " + err);
+                        complete = false;
+                        break;
+                    }
+                    if (lat.size() != 1 || kpe.size() != 1) {
+                        if (logs) logs->push_back("ling kv-store: layer shard count mismatch");
+                        complete = false;
+                        break;
+                    }
+                    snap.mla_lat[(size_t) l].insert(snap.mla_lat[(size_t) l].end(),
+                                                   lat[0].begin(), lat[0].end());
+                    snap.mla_kpe[(size_t) l].insert(snap.mla_kpe[(size_t) l].end(),
+                                                   kpe[0].begin(), kpe[0].end());
+                }
+                if (!complete) break;
+            }
+        } else {
+            for (const auto& sr : ck.segs) {
+                std::vector<std::vector<uint8_t>> lat;
+                std::vector<std::vector<uint16_t>> kpe;
+                std::vector<uint8_t> raw;
+                std::string err;
+                if (!paging_restore::load_segment_file(root, sr.hash16, raw, err) ||
+                    !paging_restore::unpack_segment_payload(ex, raw, (uint32_t) sr.n_tokens, lat, kpe, err)) {
+                    if (logs) logs->push_back("ling kv-store: " + err);
+                    complete = false;
+                    break;
+                }
+                if (lat.size() != n_mla || kpe.size() != n_mla) {
+                    if (logs) logs->push_back("ling kv-store: segment layer count mismatch");
+                    complete = false;
+                    break;
+                }
+                for (uint32_t l = 0; l < n_mla; ++l) {
+                    snap.mla_lat[(size_t) l].insert(snap.mla_lat[(size_t) l].end(),
+                                                   lat[(size_t) l].begin(), lat[(size_t) l].end());
+                    snap.mla_kpe[(size_t) l].insert(snap.mla_kpe[(size_t) l].end(),
+                                                   kpe[(size_t) l].begin(), kpe[(size_t) l].end());
+                }
+            }
+        }
+        if (complete) out.push_back(std::move(snap));
+    }
+    return !out.empty();
+}
+
+// Refresh last_used for every checkpoint whose token prefix is covered by tokens.
+// No index.db means an old directory: do not create one just to touch it.
+inline bool touch(const std::string& root, const std::vector<int>& tokens, std::string& err) {
+    err.clear();
+    if (root.empty() || tokens.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(root) / "index.db", ec) || ec) return false;
+    kv_index::Db idx;
+    if (!idx.open(root, err)) return false;
+    std::vector<int32_t> ids(tokens.begin(), tokens.end());
+    const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    size_t touched = 0;
+    return idx.touch(ids, now_ms, &touched, err);
+}
+
+}  // namespace ling::kv_store

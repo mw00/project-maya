@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -134,8 +136,8 @@ struct Options {
     std::string profile_path;        // binary LNGP expert profile path
     std::string profile_out;         // optional output path to save accumulated routing profile
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
-    std::string restore_dir;         // opt-in directory for persistent disk restore points (empty = OFF by default)
-    size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
+    std::string restore_dir;         // opt-in unified KV-store root (segments + ckpt + index.db; empty = OFF)
+    size_t restore_dir_max_mb = 2048; // total KV-store disk cap in MiB (segment/ckpt files; must fit one snapshot)
     std::string seam_dir;
     std::string mmproj_path;
 };
@@ -206,7 +208,8 @@ public:
     const VisionGeo* vision() const { return (vision_ && vision_->loaded()) ? &vision_->geo() : nullptr; }
     const char* vision_room() const;
     size_t vision_room_bytes() const { return (vision_ && vision_->loaded()) ? vision_->max_room_bytes() : 0; }
-    bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& out_rows, std::string& err);
+    bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& out_rows, std::string& err,
+                      uint64_t hash = 0);
     bool vlend(size_t& lent_mib, std::string& err);
     bool vreclaim(std::string& err);
     bool is_vlent() const { return vlent_; }
@@ -226,6 +229,11 @@ public:
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                            std::vector<std::string>* skipped_logs = nullptr) const;
+    // Lazy disk catalog: metadata/tokens/block refs only (no KDA/MLA payload).
+    // materialize_restore() reads one selected checkpoint when admit() needs it.
+    bool load_restore_catalog(const std::string& dir, std::vector<KdaSnapshot>& out,
+                              std::vector<std::string>* skipped_logs = nullptr) const;
+    bool materialize_restore(const KdaSnapshot& catalog_entry, KdaSnapshot& out, std::string& err) const;
     // Refresh disk-index usage for every checkpoint whose token prefix this request covers.
     void touch_restore_usage(const std::vector<int>& tokens) const;
     bool save_profile_now(const std::string& path, std::string& err) const;
@@ -248,7 +256,7 @@ public:
     struct PagingPrefixSnap {
         int n_tok = 0;
         std::vector<int> tokens;                                   // exact prefix this snapshot represents
-        std::vector<std::pair<int64_t, uint64_t>> pics;            // picture sigs (empty in multi-serve)
+        std::vector<std::pair<int64_t, uint64_t>> pics;            // picture sigs (start, hash); also filled in multi-serve
         int rope_delta = 0;
         uint32_t kv_q8 = 0;              // disk KV format code
         // [gpu][layer][logical_seg] -> physical seg id; KDA layers keep an empty inner vector.
@@ -333,6 +341,14 @@ private:
         int k = 0, n = 0;
         size_t ld = 0;
     };
+
+    // Vision-row cache: encoded image rows keyed by the picture hash (FNV-1a over dims + pixels).
+    // Rows are immutable for a given hash, so repeated turns skip the tower.  LRU by bytes; env
+    // MAYA_LING_VISION_CACHE_MB (default 256, 0 disables).
+    std::unordered_map<uint64_t, std::vector<float>> vision_row_cache_;
+    std::deque<uint64_t> vision_row_cache_lru_;
+    size_t vision_row_cache_bytes_ = 0;
+    size_t vision_row_cache_cap_b_ = 256ull << 20;
 
     // --- KV segment paging (MAYA_LING_PAGING) ------------------------------------------------
     // Segment states are host-side metadata; the payload lives in a per-GPU, per-MLA-layer flat

@@ -365,6 +365,16 @@ static bool read_ppm_or_image(const std::string& path, const ling::VisionGeo& g,
             err = path + ": truncated P6 PPM";
             return false;
         }
+        {
+            int32_t wh[2] = {w, h};
+            uint64_t hh = 1469598103934665603ull;
+            auto mix = [&](const uint8_t* b, size_t k) {
+                for (size_t j = 0; j < k; ++j) hh = (hh ^ b[j]) * 1099511628211ull;
+            };
+            mix((const uint8_t*) wh, 8);
+            mix(out.rgb.data(), out.rgb.size());
+            out.hash = hh;
+        }
         return true;
     }
     f.close();
@@ -879,6 +889,21 @@ static std::vector<std::pair<int, double>> residual_dist(const std::vector<std::
 
 
 
+// Picture-signature prefix match: every picture that starts inside the reused prefix must have
+// the same (start, hash); pictures at or beyond the cut are not covered by the snapshot.
+static bool pics_match_prefix(const std::vector<std::pair<int64_t, uint64_t>>& a,
+                              const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) {
+    std::vector<std::pair<int64_t, uint64_t>> fa, fb;
+    for (const auto& p : a) if ((size_t) p.first < prefix_len) fa.push_back(p);
+    for (const auto& p : b) if ((size_t) p.first < prefix_len) fb.push_back(p);
+    return fa == fb;
+}
+
+static bool g_dbg_vis = [] {
+    const char* v = std::getenv("MAYA_LING_DBG_VIS");
+    return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+}();
+
 static int multi_serve_loop(ling::Model& model, int default_spec_k, float default_floor, float default_cum,
                             int default_lookup, bool recalibrate_draft, bool draft_measure);
 
@@ -906,6 +931,18 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     std::signal(SIGINT, ling_sig_handler);
     std::signal(SIGTERM, ling_sig_handler);
 
+    // The single-session path prints these before READY; the server only creates its vision helper
+    // when it sees "INFO vision=ling", so the multi path must report them too or picture requests 400.
+    // The base line is unconditional (text-only runs need engine.info as well).
+    const int vis_on = model.vision() != nullptr ? 1 : 0;
+    std::printf("INFO engine=ling engine_kind=ling model=Ling-3.2-air context=%d ctx=%d vision=%d\n",
+                model.max_ctx(), model.max_ctx(), vis_on);
+    if (const ling::VisionGeo* vg = model.vision()) {
+        std::printf("INFO vision=ling image_token=%d image_start=%d image_end=%d vision_patch=%d vision_merge=%d "
+                    "vision_max_pixels=%d vision_min_pixels=%d vision_room=%s vision_room_mib=%zu\n",
+                    vg->image_token, vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels,
+                    vg->min_pixels, model.vision_room(), model.vision_room_bytes() >> 20);
+    }
     std::printf("READY %d stop pause multi=%d\n", model.max_ctx(), nseq);
     std::fflush(stdout);
     std::fprintf(stderr, "maya generate: maya-ling multi serve (%d conversations, %d KV rows each; %s/vision/restore)\n",
@@ -925,6 +962,9 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         size_t reused = 0;               // prefix tokens served from a shared snapshot
 
         ServeReq r;
+        std::vector<CliPic> pics;        // decoded GENI pictures (encoded after the restore paths)
+        std::vector<std::pair<int64_t, uint64_t>> pic_sig;
+        std::vector<std::pair<int64_t, int64_t>> pic_spans;   // [start, start+ntok)
         std::vector<int> live;
         std::vector<float> hlog;
         std::vector<float> hwin;         // sampled-verify window logits (W x vocab)
@@ -960,11 +1000,15 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         if (v > 0 && v <= 1024) max_share_snaps = (int) v;
     }
     std::deque<ling::Model::PagingPrefixSnap> share_snaps;
-    auto push_share_snap = [&](const std::vector<int>& toks, int slot) {
+    auto push_share_snap = [&](const std::vector<int>& toks, int slot,
+                               const std::vector<std::pair<int64_t, uint64_t>>& pics) {
         if (!model.paging_enabled() || toks.size() < 8 || (int) toks.size() >= model.seq_ctx()) return;
+        for (const auto& s : share_snaps)
+            if (s.tokens == toks && s.pics == pics) return;
         ling::Model::PagingPrefixSnap sp;
         std::string perr;
-        if (!model.paging_export_prefix(slot, toks, /*pics=*/{}, sp, perr)) return;
+        if (!model.paging_export_prefix(slot, toks, pics, sp, perr)) return;
+        if (g_dbg_vis) std::fprintf(stderr, "[dbg] share snap n=%zu pics=%zu\n", sp.tokens.size(), sp.pics.size());
         if (!perr.empty()) std::fprintf(stderr, "ling paging share: %s\n", perr.c_str());
         if ((int) share_snaps.size() >= max_share_snaps) {
             model.paging_release_prefix(share_snaps.front());
@@ -974,37 +1018,24 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     };
 
 
-    // Restore points under multi-serve: load disk snapshots once at startup.  With paging on,
-    // promote them into the shared-prefix cache (the per-slot import path below already handles
-    // them); without paging, keep a small deque and restore into a slot by prefix match at admit.
+    // Restore points under multi-serve.  paging-on still promotes eagerly (the
+    // shared pool needs concrete segments); paging-off uses a lazy catalog: boot
+    // reads only tokens/pictures/block refs, and admit() materializes a chosen
+    // checkpoint (KDA + block payloads) on demand.
     const std::string rdir_multi = model.opts().restore_dir;
     std::deque<ling::Model::KdaSnapshot> disk_snaps;
     if (!rdir_multi.empty()) {
-        std::vector<ling::Model::KdaSnapshot> loaded;
         std::vector<std::string> skipped;
-        (void) model.load_restore_disk(rdir_multi, loaded, &skipped);
-        for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
-        for (auto& ds : loaded) {
-            if (model.paging_enabled()) {
-                ling::Model::PagingPrefixSnap ps;
-                std::string perr;
-                if (model.paging_promote_prefix(ds, ps, perr) && ps.refs_held > 0) {
-                    if ((int) share_snaps.size() >= max_share_snaps) {
-                        model.paging_release_prefix(share_snaps.front());
-                        share_snaps.pop_front();
-                    }
-                    share_snaps.push_back(std::move(ps));
-                } else if (!perr.empty()) {
-                    std::fprintf(stderr, "ling restore: promote skipped: %s\n", perr.c_str());
-                }
-            } else {
-                if (disk_snaps.size() >= 8) disk_snaps.pop_front();
-                disk_snaps.push_back(std::move(ds));
-            }
+        std::vector<ling::Model::KdaSnapshot> catalog;
+        (void) model.load_restore_catalog(rdir_multi, catalog, &skipped);
+        for (auto& ds : catalog) {
+            if (disk_snaps.size() >= 16) disk_snaps.pop_front();
+            disk_snaps.push_back(std::move(ds));
         }
-        std::fprintf(stderr, "ling restore: multi disk points at %s (cap %zu MiB, loaded %zu, %s)\n",
-                     rdir_multi.c_str(), model.opts().restore_dir_max_mb, loaded.size(),
-                     model.paging_enabled() ? "paging" : "plain");
+        for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
+        std::fprintf(stderr, "ling restore: multi disk points at %s (cap %zu MiB, loaded %zu, lazy-catalog%s)\n",
+                     rdir_multi.c_str(), model.opts().restore_dir_max_mb, disk_snaps.size(),
+                     model.paging_enabled() ? ", paging" : "");
     }
     // RAM KV cache (MAYA_LING_RAM_SNAPS=1): KDA checkpoints kept in RAM.  The MLA latent is
     // append-only, so a checkpoint of this slot's arena resumes with only the KDA state
@@ -1025,6 +1056,11 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     if (const char* e = std::getenv("MAYA_LING_RAM_SNAP_EVERY")) {
         const int v = std::atoi(e);
         if (v >= 0) ram_snap_every = v;
+    }
+    int ram_snap_prompt_max = 0;  // opt-in: also checkpoint text prompts up to this many tokens
+    if (const char* e = std::getenv("MAYA_LING_RAM_SNAP_PROMPT_MAX_TOK")) {
+        const int v = std::atoi(e);
+        if (v > 0) ram_snap_prompt_max = v;
     }
     int ram_snap_keep = 16;     // KDA-only checkpoints kept per slot (the finish snapshot with MLA is separate)
     if (const char* k = std::getenv("MAYA_LING_RAM_SNAP_KEEP")) {
@@ -1058,7 +1094,9 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     // `n` is the number of tokens whose KV/KDA has actually been committed (q.pos), which is one
     // less than q.live.size() whenever a sampled token has been pushed but not yet stepped.  Using
     // q.live.size() here would snapshot an uninitialised MLA row and reuse it on the next turn.
-    auto push_ram_snap = [&](const std::vector<int>& toks, int slot, bool include_mla, int n) {
+    auto push_ram_snap = [&](const std::vector<int>& toks, int slot, bool include_mla, int n,
+                             const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                             ling::Model::KdaSnapshot* prebuilt = nullptr) {
         if (!ram_snaps_on || slot < 0 || slot >= nseq) return;
         if (n < 8 || n > (int) toks.size() || n >= model.seq_ctx()) {
             if (ram_snaps_on && n > 0)
@@ -1071,17 +1109,33 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         r.epoch = slot_epoch[(size_t) slot];
         r.used = ++ram_clock;
         r.has_mla = include_mla;
-        model.seq_bind(slot);   // save_kda_snapshot reads this slot's Layer pointers
-        try {
-            model.save_kda_snapshot(r.snap, head, {}, include_mla);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "ling ram: snapshot skipped: %s\n", e.what());
-            return;   // keep the previous snapshot for the same key
+        if (prebuilt != nullptr) {
+            // The caller already materialised this exact payload (and may have written it to disk);
+            // move it in instead of copying the full MLA state a second time.
+            if ((int) prebuilt->tokens.size() < n) {
+                std::fprintf(stderr, "ling ram: prebuilt snapshot shorter than %d tokens; skipped\n", n);
+                return;
+            }
+            r.snap = std::move(*prebuilt);
+            r.snap.tokens.resize((size_t) n);
+            r.snap.pics.erase(std::remove_if(r.snap.pics.begin(), r.snap.pics.end(),
+                                             [n](const std::pair<int64_t, uint64_t>& p) {
+                                                 return p.first < 0 || p.first >= (int64_t) n;
+                                             }),
+                              r.snap.pics.end());
+        } else {
+            model.seq_bind(slot);   // save_kda_snapshot reads this slot's Layer pointers
+            try {
+                model.save_kda_snapshot(r.snap, head, pics, include_mla);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "ling ram: snapshot skipped: %s\n", e.what());
+                return;   // keep the previous snapshot for the same key
+            }
         }
         // Replace only after a successful save, so a failure never drops a good snapshot.
         for (size_t i = 0; i < ram_snaps.size();) {
             if (ram_snaps[i].slot == slot && ram_snaps[i].snap.tokens == head &&
-                ram_snaps[i].has_mla == include_mla) drop_ram_snap(i);
+                ram_snaps[i].snap.pics == pics && ram_snaps[i].has_mla == include_mla) drop_ram_snap(i);
             else ++i;
         }
         ram_snaps_bytes += ram_snap_bytes(r);
@@ -1145,6 +1199,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
     };
 
     auto finish_req = [&](Req& q, const char* why) {
+        if (g_dbg_vis) std::fprintf(stderr, "[dbg] finish rid=%d why=%s produced=%d\n", q.rid, why, q.produced);
         std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 0 0 0\n", q.rid, q.produced, q.r.ids.size(), q.prompt_ms,
                     now_ms() - q.t1, why);
         std::fflush(stdout);
@@ -1152,7 +1207,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         // prompt end.  Do NOT capture here: after decode the KDA has advanced past the prompt.)
         // Tail RAM snapshot (RAM only): q.live now includes the generated tokens and the KDA has
         // advanced with them, so this resumes decode from the end instead of re-reading the prompt.
-        push_ram_snap(q.live, q.slot, /*include_mla=*/true, q.pos);
+        push_ram_snap(q.live, q.slot, /*include_mla=*/true, q.pos, q.pic_sig);
         model.paging_release_session(q.slot);   // reset() never drops segment refs
         // KV rotation: write back this session's HOT KV and free its HOT slot for another conversation.
         if (model.paging_rotate_enabled()) {
@@ -1174,6 +1229,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         }
         int slot = -1;
         for (int s = 0; s < nseq; ++s) if (!busy[(size_t) s]) { slot = s; break; }
+        if (g_dbg_vis) std::fprintf(stderr, "[dbg] admit rid=%d ids=%zu file=%s slot=%d\n", r.rid, r.ids.size(), r.file.empty()?"-":r.file.c_str(), slot);
         if (slot < 0) { waiting.push_back(std::move(r)); return; }
         auto q = std::make_unique<Req>();
         q->rid = r.rid;
@@ -1182,6 +1238,53 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         q->rng.seed(q->r.seed ? q->r.seed : (0x9E3779B97F4A7C15ull * ++counter));
         q->max_new = std::min(q->r.max_new > 0 ? q->r.max_new : model.seq_ctx(),
                               std::max(0, model.seq_ctx() - (int) q->r.ids.size() - 1));
+        // Read GENI pictures before the reuse decisions: their (start, hash) signature decides whether a
+        // snapshot can be served.  Encoding itself still happens after the restore paths (they clear images_).
+        if (!q->r.file.empty()) {
+            std::string verr;
+            if (!read_mmi1_file(q->r.file, q->pics, verr, /*restrict_temp=*/true)) {
+                std::printf("ERR %d %s\n", q->rid, verr.c_str());
+                std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", q->rid, q->r.ids.size());
+                std::fflush(stdout);
+                busy[(size_t) slot] = 0;
+                return;
+            }
+            q->pic_sig.reserve(q->pics.size());
+            for (const auto& pp : q->pics) q->pic_sig.push_back({pp.start, pp.hash});
+            if (g_dbg_vis) {
+                std::fprintf(stderr, "[dbg] admit prompt n=%zu head=", q->r.ids.size());
+                for (size_t i = 0; i < q->r.ids.size() && i < 12; ++i) std::fprintf(stderr, " %d", q->r.ids[i]);
+                std::fprintf(stderr, " tail=");
+                for (size_t i = q->r.ids.size() > 8 ? q->r.ids.size() - 8 : 0; i < q->r.ids.size(); ++i)
+                    std::fprintf(stderr, " %d", q->r.ids[i]);
+                std::fprintf(stderr, " pics=");
+                for (const auto& pp : q->pic_sig) std::fprintf(stderr, " (%lld,%llx)", (long long) pp.first,
+                                                              (unsigned long long) pp.second);
+                std::fprintf(stderr, "\n");
+            }
+            const ling::VisionGeo* vg = model.vision();
+            if (vg == nullptr) {
+                std::printf("ERR %d vision tower not loaded (pass --mmproj PATH)\n", q->rid);
+                std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", q->rid, q->r.ids.size());
+                std::fflush(stdout);
+                busy[(size_t) slot] = 0;
+                return;
+            }
+            for (const auto& pp : q->pics) {
+                const int nt = vg->tokens(pp.width, pp.height);
+                if (pp.start < 0 || nt <= 0 || pp.start + nt > (int64_t) q->r.ids.size()) {
+                    std::printf("ERR %d picture start=%lld tokens=%d out of prompt (%zu)\n", q->rid,
+                                (long long) pp.start, nt, q->r.ids.size());
+                    std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", q->rid, q->r.ids.size());
+                    std::fflush(stdout);
+                    busy[(size_t) slot] = 0;
+                    return;
+                }
+                q->pic_spans.push_back({pp.start, pp.start + nt});
+            }
+            std::sort(q->pic_spans.begin(), q->pic_spans.end());
+        }
+        if (g_dbg_vis) std::fprintf(stderr, "[dbg] admit pict ok n=%zu reused=%zu\n", q->pic_sig.size(), q->reused);
         // MTP multi: request opts in with spec>=0 (server sends spec=1 for drafting).  Penalties/repetition
         // need the full target distribution, which spec verify can't produce cheaply -- fall back to plain.
         // temperature > 0 is supported: verify samples each window row and accepts a draft when the
@@ -1216,13 +1319,89 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             // Longest cached snapshot whose token sequence is a strict prefix of this prompt.
             // Live decode slots are never KDA sources (their recurrent state has advanced).
             for (const auto& sp : share_snaps) {
+                if (g_dbg_vis) {
+                    const bool tok_eq = sp.n_tok < (int) q->r.ids.size() &&
+                        std::equal(sp.tokens.begin(), sp.tokens.end(), q->r.ids.begin());
+                    size_t mm = 0;
+                    while (mm < (size_t) sp.n_tok && mm < q->r.ids.size() &&
+                           sp.tokens[mm] == q->r.ids[mm]) ++mm;
+                    std::fprintf(stderr, "[dbg] share cand n=%d tok_eq=%d pics=(%zu/%zu) pmatch=%d "
+                                         "mismatch=%zu snap=%d req=%d\n",
+                                 sp.n_tok, tok_eq ? 1 : 0, sp.pics.size(), q->pic_sig.size(),
+                                 (int) pics_match_prefix(sp.pics, q->pic_sig, (size_t) sp.n_tok), mm,
+                                 mm < (size_t) sp.n_tok ? sp.tokens[mm] : -1,
+                                 mm < q->r.ids.size() ? q->r.ids[mm] : -1);
+                }
                 if (sp.n_tok > best_len && sp.n_tok < (int) q->r.ids.size() &&
-                    std::equal(sp.tokens.begin(), sp.tokens.end(), q->r.ids.begin())) {
+                    std::equal(sp.tokens.begin(), sp.tokens.end(), q->r.ids.begin()) &&
+                    pics_match_prefix(sp.pics, q->pic_sig, (size_t) sp.n_tok)) {
                     best_len = sp.n_tok; best = &sp;
                 }
             }
         }
+        bool arena_rewritten = false;      // a disk snapshot rewrote this slot's KDA/MLA arena
+        // Paging: a lazy catalog entry is materialized and promoted only when
+        // admit() actually selects it.  share_snaps is still the first choice.
+        if (model.paging_enabled() && !disk_snaps.empty()) {
+            size_t best_cat_len = best_len;
+            int best_cat = -1;
+            for (size_t i = 0; i < disk_snaps.size(); ++i) {
+                const auto& ds = disk_snaps[i];
+                const size_t n = ds.tokens.size();
+                if (n > best_cat_len && n < q->r.ids.size() &&
+                    std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin()) &&
+                    pics_match_prefix(ds.pics, q->pic_sig, n)) {
+                    best_cat_len = n;
+                    best_cat = (int) i;
+                }
+            }
+            if (best_cat >= 0) {
+                ling::Model::KdaSnapshot mat;
+                std::string merr;
+                if (model.materialize_restore(disk_snaps[(size_t) best_cat], mat, merr)) {
+                    ling::Model::PagingPrefixSnap ps;
+                    std::string perr;
+                    if (model.paging_promote_prefix(mat, ps, perr) && ps.refs_held > 0) {
+                        if ((int) share_snaps.size() >= max_share_snaps) {
+                            model.paging_release_prefix(share_snaps.front());
+                            share_snaps.pop_front();
+                        }
+                        share_snaps.push_back(std::move(ps));
+                        best = &share_snaps.back();
+                        best_len = (int) best_cat_len;
+                    } else if (!perr.empty()) {
+                        std::fprintf(stderr, "ling restore: lazy promote skipped: %s\n", perr.c_str());
+                    }
+                } else {
+                    std::fprintf(stderr, "ling restore: catalog materialize skipped: %s\n", merr.c_str());
+                    disk_snaps.erase(disk_snaps.begin() + best_cat);
+                }
+            }
+        }
+        // A lazy disk catalog entry has tokens/pictures/block refs only; read its
+        // KDA + blocks now and verify every block checksum while reading.
+        auto restore_disk_catalog = [&](const ling::Model::KdaSnapshot& cat, size_t len) -> bool {
+            ling::Model::KdaSnapshot mat;
+            std::string merr;
+            if (!model.materialize_restore(cat, mat, merr)) {
+                std::fprintf(stderr, "ling restore: materialize skipped: %s\n", merr.c_str());
+                return false;
+            }
+            try {
+                model.restore_kda_snapshot(mat);
+                arena_rewritten = true;
+                q->reused = len;
+                std::fprintf(stderr, "ling restore: multi restored slot=%d reused=%zu\n", slot, len);
+                return true;
+            } catch (const std::exception& e) {
+                model.reset();
+                std::fprintf(stderr, "ling restore: multi restore skipped: %s\n", e.what());
+                return false;
+            }
+        };
         model.reset();                    // clear KDA/pf_counts BEFORE restoring the shared KDA
+        // Picture requests may reuse a snapshot as long as the (start, hash) signatures agree; the
+        // image embeddings are re-applied to the suffix prefill (restore paths clear images_).
         if (best != nullptr) {
             int reused = 0;
             if (model.paging_import_prefix(slot, *best, &reused)) q->reused = (size_t) reused;
@@ -1238,6 +1417,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 const size_t n = r.snap.tokens.size();
                 if (n > best_ram_len && n < q->r.ids.size() &&
                     std::equal(r.snap.tokens.begin(), r.snap.tokens.end(), q->r.ids.begin()) &&
+                    pics_match_prefix(r.snap.pics, q->pic_sig, n) &&
                     ((r.slot == slot && r.epoch == slot_epoch[(size_t) slot]) || r.has_mla)) {
                     best_ram_len = n;
                     best_ram_idx = i;
@@ -1275,28 +1455,23 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     std::fprintf(stderr, "ling ram: restore skipped: %s\n", e.what());
                 }
             } else {
-                slot_epoch[(size_t) slot] = ++next_epoch;   // from scratch: the arena will be overwritten
                 // Cold start: fall back to the disk snapshots loaded at startup.
                 if (!disk_snaps.empty()) {
-                    const ling::Model::KdaSnapshot* best_ds = nullptr;
+                    size_t best_ds_idx = disk_snaps.size();
                     size_t best_ds_len = 0;
-                    for (const auto& ds : disk_snaps) {
+                    for (size_t i = 0; i < disk_snaps.size(); ++i) {
+                        const auto& ds = disk_snaps[i];
                         const size_t n = ds.tokens.size();
                         if (n > best_ds_len && n < q->r.ids.size() &&
-                            std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin())) {
+                            std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin()) &&
+                            pics_match_prefix(ds.pics, q->pic_sig, n)) {
                             best_ds_len = n;
-                            best_ds = &ds;
+                            best_ds_idx = i;
                         }
                     }
-                    if (best_ds != nullptr) {
-                        try {
-                            model.restore_kda_snapshot(*best_ds);
-                            q->reused = best_ds_len;
-                            std::fprintf(stderr, "ling restore: multi restored slot=%d reused=%zu\n", slot, best_ds_len);
-                        } catch (const std::exception& e) {
-                            model.reset();   // drop a partially restored KDA; prefill restarts from 0
-                            std::fprintf(stderr, "ling restore: multi restore skipped: %s\n", e.what());
-                        }
+                    if (best_ds_idx < disk_snaps.size()) {
+                        if (!restore_disk_catalog(disk_snaps[best_ds_idx], best_ds_len))
+                            disk_snaps.erase(disk_snaps.begin() + (std::ptrdiff_t) best_ds_idx);
                     }
                 }
             }
@@ -1304,30 +1479,54 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             // Plain (non-paging) multi-serve: restore the best matching disk snapshot into this
             // slot.  seq_bind(slot) already routed this conversation's KDA/MLA buffers into Layer,
             // so restore_kda_snapshot writes into the right session.
-            const ling::Model::KdaSnapshot* best_ds = nullptr;
+            size_t best_ds_idx = disk_snaps.size();
             size_t best_ds_len = 0;
-            for (const auto& ds : disk_snaps) {
+            for (size_t i = 0; i < disk_snaps.size(); ++i) {
+                const auto& ds = disk_snaps[i];
                 const size_t n = ds.tokens.size();
                 if (n > best_ds_len && n < q->r.ids.size() &&
-                    std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin())) {
+                    std::equal(ds.tokens.begin(), ds.tokens.end(), q->r.ids.begin()) &&
+                    pics_match_prefix(ds.pics, q->pic_sig, n)) {
                     best_ds_len = n;
-                    best_ds = &ds;
+                    best_ds_idx = i;
                 }
             }
-            if (best_ds != nullptr) {
-                try {
-                    model.restore_kda_snapshot(*best_ds);
-                    q->reused = best_ds_len;
-                    std::fprintf(stderr, "ling restore: multi restored slot=%d reused=%zu\n", slot, best_ds_len);
-                } catch (const std::exception& e) {
-                    model.reset();   // drop a partially restored KDA; prefill restarts from 0
-                    std::fprintf(stderr, "ling restore: multi restore skipped: %s\n", e.what());
+            if (best_ds_idx < disk_snaps.size()) {
+                if (!restore_disk_catalog(disk_snaps[best_ds_idx], best_ds_len))
+                    disk_snaps.erase(disk_snaps.begin() + (std::ptrdiff_t) best_ds_idx);
+            }
+        }
+        // From-scratch requests and any disk restore rewrite the arena; old same-slot checkpoints
+        // must never be zero-copied against it afterwards.
+        if (q->reused == 0 || arena_rewritten) slot_epoch[(size_t) slot] = ++next_epoch;
+        // Multi-session GENI: encode the picture file AFTER every restore path (they clear
+        // images_) and before prefill.  seq_bind() swapped images_ for this slot, so this becomes
+        // the conversation's own image list.
+        if (!q->r.file.empty()) {
+            try {
+                std::string verr;
+                std::vector<ling::Model::Image> mimgs;
+                for (const auto& q2 : q->pics) {
+                    ling::Model::Image im;
+                    im.start = q2.start; im.width = q2.width; im.height = q2.height;
+                    if (!model.encode_image(q2.rgb.data(), q2.width, q2.height, im.rows, verr, q2.hash))
+                        throw std::runtime_error(verr);
+                    mimgs.push_back(std::move(im));
                 }
+                q->pics.clear();
+                model.set_images(std::move(mimgs));
+            } catch (const std::exception& e) {
+                std::printf("ERR %d %s\nDONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n",
+                            q->rid, e.what(), q->rid, q->r.ids.size());
+                std::fflush(stdout);
+                busy[(size_t) slot] = 0;
+                return;
             }
         }
         // KV rotation placement happens AFTER prefill: rotate_in needs the segment map, which is
         // only populated once store_page has run during prefill.  See the phase==0 branch below.
         q->pos = (int) q->reused;
+        if (g_dbg_vis) std::fprintf(stderr, "[dbg] admit done slot=%d reused=%zu phase=%d\n", slot, q->reused, q->phase);
         reqs[(size_t) slot] = std::move(q);
     };
 
@@ -1353,6 +1552,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
         }
         if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0) {
             ServeReq r;
+            if (g_dbg_vis) std::fprintf(stderr, "[dbg] GEN line len=%zu head=%.60s\n", line.size(), line.c_str());
             if (!parse_serve_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
                 std::printf("ERR bad GEN syntax\n");
                 std::fflush(stdout);
@@ -1397,7 +1597,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             try {
             if (q.phase == 1 && ram_snap_every > 0 &&
                 (int) q.live.size() - q.last_ram_snap >= ram_snap_every) {
-                push_ram_snap(q.live, q.slot, /*include_mla=*/false, q.pos);
+                push_ram_snap(q.live, q.slot, /*include_mla=*/false, q.pos, q.pic_sig);
                 q.last_ram_snap = (int) q.live.size();
             }
             if (q.phase == 0) {
@@ -1407,8 +1607,47 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 const int p0 = (int) q.reused;
                 const int pn = (int) q.r.ids.size() - p0;
                 const float* lg = nullptr;
+                bool saved_cut_ram = false;
                 try {
-                    lg = model.prefill(q.r.ids.data() + p0, pn, p0, nullptr, nullptr, nullptr);
+                    // Restore points from the server (shared/tail/marks): prefill in segments and keep a
+                    // snapshot at each cut.  The prompt end carries the assistant header, which the next
+                    // turn replaces with the assistant reply, so a prompt-end snapshot is not reusable.
+                    std::vector<size_t> cuts;
+                    auto add_cut = [&](size_t cpos) {
+                        for (const auto& sp : q.pic_spans)
+                            if ((int64_t) cpos > sp.first && (int64_t) cpos < sp.second)
+                                cpos = (size_t) sp.second;   // never cut inside a picture
+                        if (cpos > (size_t) p0 && cpos < q.r.ids.size()) cuts.push_back(cpos);
+                    };
+                    add_cut(q.r.shared_mark);
+                    add_cut(q.r.tail_mark);
+                    for (size_t mk : q.r.marks) add_cut(mk);
+                    std::sort(cuts.begin(), cuts.end());
+                    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+                    if (!cuts.empty()) {
+                        cuts.push_back(q.r.ids.size());
+                        size_t cur = (size_t) p0;
+                        for (size_t seg_end : cuts) {
+                            if (seg_end <= cur) continue;
+                            lg = model.prefill(q.r.ids.data() + cur, (int) (seg_end - cur), (int) cur,
+                                               nullptr, nullptr, nullptr);
+                            cur = seg_end;
+                            if (seg_end < q.r.ids.size()) {
+                                std::vector<int> pref(q.r.ids.begin(), q.r.ids.begin() + (std::ptrdiff_t) seg_end);
+                                std::vector<std::pair<int64_t, uint64_t>> ppics;
+                                for (const auto& pic : q.pic_sig)
+                                    if ((size_t) pic.first < seg_end) ppics.push_back(pic);
+                                push_share_snap(pref, q.slot, ppics);
+                                if (!model.paging_enabled() &&
+                                    (!q.pic_sig.empty() || ram_snap_prompt_max > 0)) {
+                                    push_ram_snap(pref, q.slot, /*include_mla=*/true, (int) seg_end, ppics);
+                                    saved_cut_ram = true;
+                                }
+                            }
+                        }
+                    } else {
+                        lg = model.prefill(q.r.ids.data() + p0, pn, p0, nullptr, nullptr, nullptr);
+                    }
                 } catch (const ling::GpuFaultError& e) {
                     // A GPU fault leaves the device state unknown: end the engine like the
                     // single-session path does instead of serving more requests on it.
@@ -1429,6 +1668,7 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                     issued_any = true;   // let this round's step_finish() drain / clear any queued kernels
                     continue;
                 }
+                if (g_dbg_vis) std::fprintf(stderr, "[dbg] prefill returned rid=%d lg=%p\n", q.rid, (const void*)lg);
                 q.prompt_ms = now_ms() - t0;
                 q.t1 = now_ms();
                 // 6th field = reused prefix length; tok/s counts only newly prefilled tokens.
@@ -1441,15 +1681,23 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 q.live = q.r.ids;
                 q.last_ram_snap = (int) q.live.size();
                 q.phase = 1;
-                push_share_snap(q.live, q.slot);   // KDA sits exactly at the prompt end (COLD canonical)
+                push_share_snap(q.live, q.slot, q.pic_sig);   // KDA sits exactly at the prompt end (COLD canonical)
                 // Persist a disk restore point at the exact prompt boundary (KDA not advanced yet).
+                ling::Model::KdaSnapshot dsp;
+                bool have_dsp = false;
                 if (!rdir_multi.empty() && q.live.size() >= 8) {
-                    ling::Model::KdaSnapshot dsp;
-                    model.save_kda_snapshot(dsp, q.live, {}, /*include_mla=*/true);
+                    model.save_kda_snapshot(dsp, q.live, q.pic_sig, /*include_mla=*/true);
+                    have_dsp = true;
                     std::string dserr;
                     if (!model.save_restore_disk(dsp, rdir_multi, dserr) && !dserr.empty())
                         std::fprintf(stderr, "ling restore: multi save skipped: %s\n", dserr.c_str());
                 }
+                // Prompt-boundary RAM checkpoint for picture turns: the next turn shares the prompt
+                // prefix even when its continuation differs from this turn's generated tokens.
+                // Text turns keep the old (cheaper) behaviour; at 1M a full MLA copy is ~3 GiB.
+                if (!saved_cut_ram && (!q.pic_sig.empty() || (ram_snap_prompt_max > 0 && q.pos <= ram_snap_prompt_max)))
+                    push_ram_snap(q.live, q.slot, /*include_mla=*/true, q.pos, q.pic_sig,
+                                  have_dsp ? &dsp : nullptr);
                 // KV rotation: prefill just populated this session's segment map (possibly imported
                 // from a shared prefix).  Now move its MLA KV into a free VRAM HOT slot so decode
                 // reads VRAM instead of pinned host.  If HOT is full it stays COLD (no eviction).
@@ -1585,7 +1833,14 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
                 continue;
             }
         }
-        if (issued_any) model.step_finish();   // one route/fault check for the whole round
+        if (issued_any) {
+            try {
+                model.step_finish();               // one route/fault check for the whole round
+            } catch (const ling::GpuFaultError& e) {
+                std::fprintf(stderr, "[ling] GPU fault in step_finish: %s\n", e.what());
+                return 3;
+            }
+        }
     }
     // Release segment refs owned by cached snapshots before the model is destroyed.
     for (auto& sp : share_snaps) model.paging_release_prefix(sp);
@@ -1711,24 +1966,16 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
     const std::string& rdir = model.opts().restore_dir;
     if (!rdir.empty()) {
-        std::vector<ling::Model::KdaSnapshot> disk_snaps;
+        std::vector<ling::Model::KdaSnapshot> disk_catalog;
         std::vector<std::string> skipped;
-        (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
+        (void) model.load_restore_catalog(rdir, disk_catalog, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
-        for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
-        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
+        for (auto& ds : disk_catalog) snaps.push_back(std::move(ds));
+        std::fprintf(stderr, "ling restore: disk catalog at %s (cap %zu MiB, loaded %zu, lazy)\n",
                      rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
-
-    auto pics_match_prefix = [](const std::vector<std::pair<int64_t, uint64_t>>& a,
-                                const std::vector<std::pair<int64_t, uint64_t>>& b, size_t prefix_len) -> bool {
-        std::vector<std::pair<int64_t, uint64_t>> fa, fb;
-        for (const auto& p : a) if ((size_t) p.first < prefix_len) fa.push_back(p);
-        for (const auto& p : b) if ((size_t) p.first < prefix_len) fb.push_back(p);
-        return fa == fb;
-    };
 
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
@@ -1838,10 +2085,38 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 g_wd_busy.store(false);
                 continue;
             }
+            const ling::VisionGeo* vg = model.vision();
+            if (vg == nullptr) {
+                std::printf("ERR vision tower not loaded (pass --mmproj PATH)\n");
+                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+                std::fflush(stdout);
+                g_wd_busy.store(false);
+                continue;
+            }
+            for (const auto& pic : cli_pics) {
+                const int nt = vg->tokens(pic.width, pic.height);
+                if (pic.start < 0 || nt <= 0 || pic.start + nt > (int64_t) r.ids.size()) {
+                    std::printf("ERR picture start=%lld tokens=%d out of prompt (%zu)\n",
+                                (long long) pic.start, nt, r.ids.size());
+                    std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+                    std::fflush(stdout);
+                    g_wd_busy.store(false);
+                    continue;
+                }
+            }
             req_pic_sig.reserve(cli_pics.size());
             for (const auto& q : cli_pics) req_pic_sig.push_back({q.start, q.hash});
         }
 
+        const ling::VisionGeo* snap_vg = model.vision();
+        auto cut_inside_picture = [&](size_t n) {
+            if (!snap_vg) return false;
+            for (const auto& p : cli_pics) {
+                const int ntok = snap_vg->tokens(p.width, p.height);
+                if (ntok > 0 && (int64_t) n > p.start && (int64_t) n < p.start + ntok) return true;
+            }
+            return false;
+        };
         model.touch_restore_usage(r.ids);
         const double t0 = now_ms();
         size_t reused = 0;
@@ -1860,14 +2135,24 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 const auto& ps = paging_snaps[(size_t) si];
                 if (ps.tokens.size() < r.ids.size() && ps.tokens.size() > best_len &&
                     std::equal(ps.tokens.begin(), ps.tokens.end(), r.ids.begin()) &&
-                    pics_match_prefix(ps.pics, req_pic_sig, ps.tokens.size())) {
+                    pics_match_prefix(ps.pics, req_pic_sig, ps.tokens.size()) &&
+                    !cut_inside_picture(ps.tokens.size())) {
                     best_len = ps.tokens.size();
                     best = si;
                 }
             }
             if (best >= 0) {
                 beat("restore");
-                model.paging_release_session(0);      // free stale refs before wiring shared ones
+                if (!model.paging_release_session(0)) {   // free stale refs before wiring shared ones
+                    std::printf("ERR KV paging segment pool exhausted; raise MAYA_LING_PAGING_SEGS\n"
+                                "DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+                    std::fflush(stdout);
+                    live_tokens.clear();               // the slot's KV was reset/re-armed: no live reuse
+                    live_pics.clear();
+                    model.reset();
+                    g_wd_busy.store(false);
+                    continue;
+                }
                 model.reset();                        // clear KDA/pf_counts before restoring
                 if (model.paging_import_prefix(0, paging_snaps[(size_t) best], nullptr)) reused = best_len;
             } else {
@@ -1881,15 +2166,36 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 const auto& sp = snaps[(size_t) si];
                 if (sp.tokens.size() < r.ids.size() && sp.tokens.size() > best_len &&
                     std::equal(sp.tokens.begin(), sp.tokens.end(), r.ids.begin()) &&
-                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size())) {
+                    pics_match_prefix(sp.pics, req_pic_sig, sp.tokens.size()) &&
+                    !cut_inside_picture(sp.tokens.size())) {
                     best_len = sp.tokens.size();
                     best_snap = si;
                 }
             }
             if (best_snap >= 0) {
                 beat("restore");
-                model.restore_kda_snapshot(snaps[(size_t) best_snap]);
-                reused = best_len;
+                const auto& cand = snaps[(size_t) best_snap];
+                if (!cand.rid.empty() && cand.states.empty()) {
+                    ling::Model::KdaSnapshot mat;
+                    std::string merr;
+                    if (model.materialize_restore(cand, mat, merr)) {
+                        try {
+                            model.restore_kda_snapshot(mat);
+                            reused = best_len;
+                        } catch (const std::exception& e) {
+                            model.reset();
+                            std::fprintf(stderr, "ling restore: single materialize restore skipped: %s\n", e.what());
+                        }
+                    } else {
+                        std::fprintf(stderr, "ling restore: single materialize skipped: %s\n", merr.c_str());
+                        snaps.erase(snaps.begin() + (std::ptrdiff_t) best_snap);
+                        model.reset();
+                        reused = 0;
+                    }
+                } else {
+                    model.restore_kda_snapshot(cand);
+                    reused = best_len;
+                }
             } else {
                 model.reset();
                 reused = 0;
@@ -1902,13 +2208,19 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             beat("vision_encode");
             std::string err;
             bool vis_ok = true;
+            const ling::VisionGeo* enc_vg = model.vision();
             for (const auto& q : cli_pics) {
-                if ((size_t) q.start >= reused) {
+                const int ntok = enc_vg ? enc_vg->tokens(q.width, q.height) : 0;
+                // Skip only pictures fully inside the reused prefix; one straddling the cut still
+                // needs the rows of its remaining tokens.
+                if (ntok > 0 ? ((int64_t) q.start + ntok <= (int64_t) reused)
+                             : ((size_t) q.start < reused)) continue;
+                {
                     ling::Model::Image im;
                     im.start = q.start;
                     im.width = q.width;
                     im.height = q.height;
-                    if (!model.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) {
+                    if (!model.encode_image(q.rgb.data(), q.width, q.height, im.rows, err, q.hash)) {
                         vis_ok = false;
                         break;
                     }
@@ -1929,7 +2241,20 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         // Build restore-point cut positions within the unread part of the prompt:
         // shared start (system+tools), explicit marks, last user turn (tail), and every 16K tokens.
         std::vector<size_t> cuts;
+        const ling::VisionGeo* cut_vg = model.vision();
+        std::vector<std::pair<int64_t, int64_t>> cut_spans;   // [start, start+ntok), sorted
+        if (cut_vg) {
+            for (const auto& p : cli_pics) {
+                const int ntok = cut_vg->tokens(p.width, p.height);
+                if (ntok > 0) cut_spans.push_back({p.start, p.start + (int64_t) ntok});
+            }
+            std::sort(cut_spans.begin(), cut_spans.end());
+        }
         auto add_cut = [&](size_t cpos) {
+            // Never cut inside a picture: the suffix prefill would treat the remaining image tokens
+            // as text (mrope anchors / embeddings no longer line up).  Push the cut to its end.
+            for (const auto& s : cut_spans)
+                if ((int64_t) cpos > s.first && (int64_t) cpos < s.second) cpos = (size_t) s.second;
             if (cpos > reused && cpos < r.ids.size()) cuts.push_back(cpos);
         };
         if (r.shared_mark > 0) add_cut(r.shared_mark);
@@ -2495,7 +2820,7 @@ int main(int argc, char** argv) {
             }
             std::vector<float> rows;
             const auto tv0 = std::chrono::steady_clock::now();
-            if (!model.encode_image(pic.rgb.data(), pic.width, pic.height, rows, verr)) throw std::runtime_error(verr);
+            if (!model.encode_image(pic.rgb.data(), pic.width, pic.height, rows, verr, pic.hash)) throw std::runtime_error(verr);
             const double vms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count() * 1e3;
             std::ofstream of(vision_dump_emb, std::ios::binary);
             of.write((const char*) rows.data(), (std::streamsize) (rows.size() * sizeof(float)));
@@ -2549,7 +2874,7 @@ int main(int argc, char** argv) {
                 im.width = q.width;
                 im.height = q.height;
                 const auto tv0 = std::chrono::steady_clock::now();
-                if (!model.encode_image(q.rgb.data(), q.width, q.height, im.rows, verr)) throw std::runtime_error(verr);
+                if (!model.encode_image(q.rgb.data(), q.width, q.height, im.rows, verr, q.hash)) throw std::runtime_error(verr);
                 const double vms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count() * 1e3;
                 std::fprintf(stderr, "vision: %dx%d (%zu tok) encoded in %.1f ms (room=%s)\n",
                              q.width, q.height, im.rows.size() / (size_t) model.cfg().n_embd, vms, model.vision_room());

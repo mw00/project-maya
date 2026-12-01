@@ -1512,10 +1512,6 @@ class StrataEngine:
             print("[maya] unparsable DONE:", repr(line), flush=True)
             self.last = {"generated": 0, "prompt_tokens": 0, "prompt_ms": 0.0,
                          "decode_ms": 0.0, "finish": "stop"}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
         dp = self.dp                                    # the drafts' split (DP just before this DONE; issue #590)
         if dp:
             self.last.update(dp)
@@ -1761,6 +1757,7 @@ class StrataEngine:
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
+        self._dp = None                                   # (a cancelled request's DP must not reach the next DONE)
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"

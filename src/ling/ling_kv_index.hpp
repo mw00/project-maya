@@ -153,6 +153,100 @@ public:
         return true;
     }
 
+    bool list_rids(std::vector<std::string>& out, std::string& err) {
+        out.clear();
+        sqlite3_stmt* st = nullptr;
+        if (!prepare("SELECT rid FROM kv_ckpt", &st, err)) return false;
+        while (sqlite3_step(st) == SQLITE_ROW) out.push_back(text_col(st, 0));
+        sqlite3_finalize(st);
+        return true;
+    }
+
+    // A block failed its read-time checksum.  Every checkpoint that references
+    // it is unusable, and so is every descendant whose prefix contains it.  The
+    // ancestors stay valid (their shorter prefix does not contain the block).
+    // Rows are removed in one transaction; files are left for gc()/manual cleanup.
+    bool expire_block(const std::string& block_id, std::string& err) {
+        err.clear();
+        if (!db_) { err = "index not open"; return false; }
+        std::vector<std::string> bad;
+        std::unordered_set<std::string> seen;
+        {
+            sqlite3_stmt* st = nullptr;
+            if (!prepare("SELECT DISTINCT rid FROM kv_ckpt_seg WHERE seg_hash = ?", &st, err)) return false;
+            sqlite3_bind_text(st, 1, block_id.c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                std::string rid = text_col(st, 0);
+                if (seen.insert(rid).second) bad.push_back(std::move(rid));
+            }
+            sqlite3_finalize(st);
+        }
+        for (size_t i = 0; i < bad.size(); ++i) {
+            sqlite3_stmt* st = nullptr;
+            if (!prepare("SELECT rid FROM kv_ckpt WHERE parent = ?", &st, err)) return false;
+            sqlite3_bind_text(st, 1, bad[i].c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                std::string rid = text_col(st, 0);
+                if (seen.insert(rid).second) bad.push_back(std::move(rid));
+            }
+            sqlite3_finalize(st);
+        }
+        if (bad.empty()) return true;
+
+        if (!exec("BEGIN IMMEDIATE", err)) return false;
+        sqlite3_stmt* dcs = nullptr;
+        sqlite3_stmt* dc = nullptr;
+        if (!prepare("DELETE FROM kv_ckpt_seg WHERE rid = ?", &dcs, err) ||
+            !prepare("DELETE FROM kv_ckpt WHERE rid = ?", &dc, err)) {
+            if (dcs) sqlite3_finalize(dcs);
+            if (dc) sqlite3_finalize(dc);
+            rollback();
+            return false;
+        }
+        for (const auto& rid : bad) {
+            sqlite3_reset(dcs); sqlite3_clear_bindings(dcs);
+            sqlite3_bind_text(dcs, 1, rid.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(dcs) != SQLITE_DONE) { err = sqlite3_errmsg(db_); break; }
+            sqlite3_reset(dc); sqlite3_clear_bindings(dc);
+            sqlite3_bind_text(dc, 1, rid.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(dc) != SQLITE_DONE) { err = sqlite3_errmsg(db_); break; }
+        }
+        sqlite3_finalize(dcs);
+        sqlite3_finalize(dc);
+        if (!err.empty()) { rollback(); return false; }
+
+        // Drop the block row only when no checkpoint references it any more.
+        sqlite3_stmt* cnt = nullptr;
+        if (!prepare("SELECT COUNT(*) FROM kv_ckpt_seg WHERE seg_hash = ?", &cnt, err)) {
+            rollback();
+            return false;
+        }
+        sqlite3_bind_text(cnt, 1, block_id.c_str(), -1, SQLITE_TRANSIENT);
+        bool orphan = (sqlite3_step(cnt) == SQLITE_ROW && sqlite3_column_int64(cnt, 0) == 0);
+        sqlite3_finalize(cnt);
+        if (orphan) {
+            sqlite3_stmt* ds = nullptr;
+            if (!prepare("DELETE FROM kv_seg WHERE hash = ?", &ds, err)) { rollback(); return false; }
+            sqlite3_bind_text(ds, 1, block_id.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(ds) != SQLITE_DONE) err = sqlite3_errmsg(db_);
+            sqlite3_finalize(ds);
+            if (!err.empty()) { rollback(); return false; }
+        }
+        if (!commit(err)) return false;
+        // DB rows are gone; now remove the files they named.  Removing after
+        // COMMIT keeps a crash from leaving a row that points at a missing file.
+        std::error_code ec;
+        for (const auto& rid : bad) {
+            std::filesystem::remove(std::filesystem::path(dir_) / "ckpt" / (rid + ".ckpt"), ec);
+            ec.clear();
+        }
+        if (orphan) {
+            std::filesystem::remove(std::filesystem::path(dir_) / "segments" / (block_id + ".seg"), ec);
+            ec.clear();
+        }
+        return true;
+    }
+
     bool total_bytes(uint64_t& out, std::string& err) {
         out = 0;
         sqlite3_stmt* st = nullptr;
@@ -209,13 +303,20 @@ public:
     bool touch(const std::vector<int32_t>& req, uint64_t now_ms, size_t* touched_out, std::string& err) {
         if (touched_out) *touched_out = 0;
         if (!db_) { err = "index not open"; return false; }
-        std::vector<CkptRow> rows;
-        if (!load_all(rows, err)) return false;
+        // Compare the request prefix inside SQLite instead of loading every
+        // token BLOB into C++.  n_tokens*4 is the byte length of the int32
+        // little-endian token array stored in kv_ckpt.tokens.
         std::vector<std::string> hit;
-        for (const auto& r : rows) {
-            if (r.tokens.size() > req.size()) continue;
-            if (std::equal(r.tokens.begin(), r.tokens.end(), req.begin())) hit.push_back(r.rid);
-        }
+        sqlite3_stmt* sel = nullptr;
+        const char* sql =
+            "SELECT rid FROM kv_ckpt WHERE n_tokens <= ? "
+            "AND substr(tokens,1,n_tokens*4) = substr(?,1,n_tokens*4)";
+        if (!prepare(sql, &sel, err)) return false;
+        sqlite3_bind_int(sel, 1, (int) req.size());
+        sqlite3_bind_blob(sel, 2, req.data(), (int) (req.size() * sizeof(int32_t)), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(sel, 3, req.data(), (int) (req.size() * sizeof(int32_t)), SQLITE_TRANSIENT);
+        while (sqlite3_step(sel) == SQLITE_ROW) hit.push_back(text_col(sel, 0));
+        sqlite3_finalize(sel);
         if (hit.empty()) return true;
         if (!exec("BEGIN IMMEDIATE", err)) return false;
         sqlite3_stmt* st = nullptr;

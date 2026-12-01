@@ -1,0 +1,218 @@
+// Unit test for the content-addressed KV store (no CUDA, no model).
+//
+//   g++ -std=c++17 -O2 -I src tests/ling_kv_store_test.cpp -lsqlite3 -o /tmp/ling_kv_store_test
+//
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "ling/ling_kv_store.hpp"
+
+using ling::kv_store::Options;
+using ling::kv_store::save;
+using ling::kv_store::load;
+using ling::kv_store::touch;
+using ling::paging_restore::SegCheckpoint;
+using ling::sys::RestoreExpect;
+using ling::sys::RestoreSnapshotData;
+
+static RestoreExpect make_expect() {
+    RestoreExpect ex;
+    ex.key.model_id = "unit-test";
+    ex.key.quant_tag = "q8";
+    ex.key.engine_version = "test";
+    ex.key.ctx = 1024;
+    ex.key.kv_q8 = 2;
+    ex.n_kda_layers = 1;
+    ex.n_mla_layers = 2;
+    ex.vocab = 100;
+    ex.kda_state_bytes = 2 * sizeof(float);
+    ex.kda_conv_bytes = 2 * sizeof(float);
+    ex.mla_lat_row_bytes = 8;
+    ex.mla_kpe_row_bytes = 2 * sizeof(uint16_t);
+    return ex;
+}
+
+static RestoreSnapshotData make_snapshot() {
+    RestoreSnapshotData s;
+    s.tokens = {1, 2, 3, 4, 5};
+    s.pics = {{2, 0xabc}};
+    s.rope_delta = 3;
+    s.kv_q8 = 2;
+    s.states = {{1.0f, 2.0f}};
+    s.convs = {{3.0f, 4.0f}};
+    s.mla_lat.resize(2);
+    s.mla_kpe.resize(2);
+    for (int l = 0; l < 2; ++l) {
+        s.mla_lat[(size_t) l].resize(5 * 8);
+        for (size_t i = 0; i < s.mla_lat[(size_t) l].size(); ++i)
+            s.mla_lat[(size_t) l][i] = (uint8_t) (l * 17 + i);
+        s.mla_kpe[(size_t) l].resize(5 * 2);
+        for (size_t i = 0; i < s.mla_kpe[(size_t) l].size(); ++i)
+            s.mla_kpe[(size_t) l][i] = (uint16_t) (0x1000 * l + i);
+    }
+    return s;
+}
+
+int main() {
+    const auto root = std::filesystem::temp_directory_path() / "ling-kv-store-test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    assert(!ec);
+
+    const RestoreExpect ex = make_expect();
+    const RestoreSnapshotData snap = make_snapshot();
+    Options opt;
+    opt.root = root.string();
+    opt.cap_bytes = 1ULL << 20;
+    opt.seg_tok = 2;   // 5 tokens -> 3 segments (2, 2, 1)
+
+    std::string err;
+    if (!save(snap, ex, opt, err)) {
+        std::cerr << "save failed: " << err << "\n";
+        return 1;
+    }
+    assert(std::filesystem::exists(root / "index.db"));
+    size_t segs = 0;
+    for (const auto& de : std::filesystem::directory_iterator(root / "segments"))
+        if (de.path().extension() == ".seg") ++segs;
+    assert(segs == 6);  // 3 blocks x 2 MLA layers
+
+    std::vector<RestoreSnapshotData> out;
+    std::vector<std::string> logs;
+    if (!load(opt.root, ex, opt.cap_bytes, out, &logs)) {
+        std::cerr << "load failed\n";
+        for (const auto& l : logs) std::cerr << "  " << l << "\n";
+        return 1;
+    }
+    assert(out.size() == 1);
+    const auto& r = out[0];
+    assert(r.tokens == snap.tokens);
+    assert(r.pics == snap.pics);
+    assert(r.rope_delta == snap.rope_delta);
+    assert(r.kv_q8 == snap.kv_q8);
+    assert(r.states == snap.states);
+    assert(r.convs == snap.convs);
+    assert(r.mla_lat == snap.mla_lat);
+    assert(r.mla_kpe == snap.mla_kpe);
+
+    // Lazy catalog: metadata only, then materialize on demand.
+    {
+        std::vector<RestoreSnapshotData> cat;
+        if (!ling::kv_store::load_catalog(opt.root, ex, cat, &logs) || cat.size() != 1) {
+            std::cerr << "load_catalog failed\n";
+            return 1;
+        }
+        assert(cat[0].tokens == snap.tokens);
+        assert(cat[0].mla_lat.empty() && cat[0].states.empty());
+        RestoreSnapshotData mat;
+        if (!ling::kv_store::materialize(opt.root, ex, cat[0], mat, err)) {
+            std::cerr << "materialize failed: " << err << "\n";
+            return 1;
+        }
+        assert(mat.mla_lat == snap.mla_lat && mat.states == snap.states);
+    }
+
+    if (!touch(opt.root, snap.tokens, err)) {
+        std::cerr << "touch failed: " << err << "\n";
+        return 1;
+    }
+
+    // A corrupted block must fail while reading and expire the checkpoint chain.
+    {
+        const auto bad_root = std::filesystem::temp_directory_path() / "ling-kv-store-bad";
+        std::filesystem::remove_all(bad_root, ec);
+        std::filesystem::copy(root, bad_root,
+                              std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) std::cerr << "copy failed: " << ec.message() << "\n";
+        assert(!ec);
+        std::filesystem::path victim;
+        for (const auto& de : std::filesystem::directory_iterator(bad_root / "segments")) {
+            if (de.path().extension() == ".seg") { victim = de.path(); break; }
+        }
+        assert(!victim.empty());
+        {
+            std::fstream f(victim, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(-1, std::ios::end);
+            char c = 0;
+            f.read(&c, 1);
+            c ^= 0x5a;
+            f.clear();
+            f.seekp(-1, std::ios::end);
+            f.write(&c, 1);
+        }
+        std::vector<RestoreSnapshotData> bad_cat;
+        assert(ling::kv_store::load_catalog(bad_root.string(), ex, bad_cat, &logs) && bad_cat.size() == 1);
+        RestoreSnapshotData bad_mat;
+        assert(!ling::kv_store::materialize(bad_root.string(), ex, bad_cat[0], bad_mat, err));
+        ling::kv_index::Db db;
+        std::string ierr;
+        assert(db.open(bad_root.string(), ierr));
+        std::vector<std::string> rids;
+        assert(db.list_rids(rids, ierr));
+        assert(rids.empty());
+        assert(!std::filesystem::exists(victim));
+        size_t ckpts = 0;
+        for (const auto& de : std::filesystem::directory_iterator(bad_root / "ckpt"))
+            if (de.path().extension() == ".ckpt") ++ckpts;
+        assert(ckpts == 0);
+    }
+
+    // Flat v3 checkpoint (one packed segment per block) must still load: this is
+    // the compatibility path used by old paging writers and by tests.
+    {
+        const auto flat_root = root / "flat";
+        std::filesystem::create_directories(flat_root, ec);
+        std::vector<uint8_t> payload;
+        if (!ling::paging_restore::pack_segment_payload(ex, snap.mla_lat, snap.mla_kpe, 5, payload, err)) {
+            std::cerr << "flat pack failed: " << err << "\n";
+            return 1;
+        }
+        const std::string h = ling::paging_restore::segment_hash(payload);
+        if (!ling::paging_restore::save_segment_file(flat_root.string(), h, ex, 5, payload, err, 1ULL << 20)) {
+            std::cerr << "flat segment save failed: " << err << "\n";
+            return 1;
+        }
+        SegCheckpoint flat;
+        flat.tokens = snap.tokens;
+        flat.pics = snap.pics;
+        flat.rope_delta = snap.rope_delta;
+        flat.kv_q8 = snap.kv_q8;
+        flat.states = snap.states;
+        flat.convs = snap.convs;
+        flat.n_kv = 5;
+        flat.segs.push_back({h, 5});
+        if (!ling::paging_restore::save_checkpoint_file(flat_root.string(), flat, ex, err, 1ULL << 20)) {
+            std::cerr << "flat checkpoint save failed: " << err << "\n";
+            return 1;
+        }
+        std::vector<SegCheckpoint> flat_out;
+        if (!ling::paging_restore::load_checkpoint_dir(flat_root.string(), ex, flat_out, &logs, 0)) {
+            std::cerr << "flat checkpoint load failed\n";
+            return 1;
+        }
+        assert(flat_out.size() == 1 && flat_out[0].segs.size() == 1 && flat_out[0].layer_segs.empty());
+    }
+
+    // A cap smaller than one segment must fail, not leave a half-written checkpoint.
+    Options tiny = opt;
+    tiny.root = (root / "tiny").string();
+    tiny.cap_bytes = 8;
+    std::filesystem::create_directories(tiny.root, ec);
+    if (save(snap, ex, tiny, err)) {
+        std::cerr << "save with tiny cap unexpectedly succeeded\n";
+        return 1;
+    }
+
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::remove_all(std::filesystem::temp_directory_path() / "ling-kv-store-bad", ec);
+    std::cout << "ling_kv_store_test: PASS\n";
+    return 0;
+}

@@ -2,6 +2,7 @@
 // double-buffered batched prefill (KDA + MLA WMMA + grouped MoE), multi-GPU layer split, and optional MTP block.
 #include "ling_model.hpp"
 #include "ling_kv_index.hpp"
+#include "ling_kv_store.hpp"
 
 #include "ling_dense.hpp"
 #include "ling_kernels.cuh"
@@ -1550,6 +1551,10 @@ bool Model::paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
     if (o_.gpus.empty()) o_.gpus = {0};
+    if (const char* vc = std::getenv("MAYA_LING_VISION_CACHE_MB")) {
+        const long v = std::strtol(vc, nullptr, 10);
+        if (v >= 0) vision_row_cache_cap_b_ = (size_t) v << 20;
+    }
     paging_on_ = paging_enabled_env();
     if (paging_on_) {
         // Page tables / segment CoW are mutated on the host between launches; a captured CUDA graph
@@ -6904,10 +6909,40 @@ void Model::set_images(std::vector<Image> imgs) {
     images_ = std::move(imgs);
 }
 
-bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& out_rows, std::string& err) {
+bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& out_rows, std::string& err,
+                         uint64_t hash) {
     if (!vision_ || !vision_->loaded()) {
         err = "vision tower not loaded (pass --mmproj PATH)";
         return false;
+    }
+    if (hash != 0) {
+        auto it = vision_row_cache_.find(hash);
+        if (it != vision_row_cache_.end()) {
+            const int64_t want_tok = (int64_t) vision_->geo().tokens(width, height);
+            const int64_t want = want_tok * (int64_t) vision_->geo().out_dim;
+            if (want_tok > 0 && (int64_t) it->second.size() == want) {
+                out_rows = it->second;
+                for (size_t i = 0; i < vision_row_cache_lru_.size(); ++i) {
+                    if (vision_row_cache_lru_[i] == hash) {
+                        vision_row_cache_lru_.erase(vision_row_cache_lru_.begin() + (std::ptrdiff_t) i);
+                        break;
+                    }
+                }
+                vision_row_cache_lru_.push_back(hash);
+                std::fprintf(stderr, "ling vision: cache hit hash=%016llx %dx%d rows=%zu\n",
+                             (unsigned long long) hash, width, height, out_rows.size());
+                return true;
+            }
+            // Stale/poisoned row count: drop and re-encode rather than return wrong embeddings.
+            vision_row_cache_bytes_ -= it->second.size() * sizeof(float);
+            vision_row_cache_.erase(it);
+            for (size_t i = 0; i < vision_row_cache_lru_.size(); ++i) {
+                if (vision_row_cache_lru_[i] == hash) {
+                    vision_row_cache_lru_.erase(vision_row_cache_lru_.begin() + (std::ptrdiff_t) i);
+                    break;
+                }
+            }
+        }
     }
     Gpu& g0 = gpus_[0];
     set_dev(g0.dev);
@@ -6976,6 +7011,24 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
             }
         }
         CK(cudaStreamSynchronize(g0.s));
+    }
+    if (ok && hash != 0) {
+        const size_t bytes = out_rows.size() * sizeof(float);
+        if (bytes > 0 && bytes <= vision_row_cache_cap_b_ &&
+            vision_row_cache_.find(hash) == vision_row_cache_.end()) {
+            while (vision_row_cache_bytes_ + bytes > vision_row_cache_cap_b_ && !vision_row_cache_lru_.empty()) {
+                const uint64_t ev = vision_row_cache_lru_.front();
+                vision_row_cache_lru_.pop_front();
+                auto ei = vision_row_cache_.find(ev);
+                if (ei != vision_row_cache_.end()) {
+                    vision_row_cache_bytes_ -= ei->second.size() * sizeof(float);
+                    vision_row_cache_.erase(ei);
+                }
+            }
+            vision_row_cache_bytes_ += bytes;
+            vision_row_cache_.emplace(hash, out_rows);
+            vision_row_cache_lru_.push_back(hash);
+        }
     }
     return ok;
 }
@@ -7068,7 +7121,10 @@ void Model::save_kda_snapshot(KdaSnapshot& snap, const std::vector<int>& tokens,
     const size_t lat_row_b = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, c.kv_lora);
     const size_t n_tok = tokens.size();
     snap.tokens = tokens;
-    snap.pics = pics;
+    snap.pics.clear();
+    snap.pics.reserve(pics.size());
+    for (const auto& p : pics)
+        if (p.first >= 0 && (uint64_t) p.first < (uint64_t) n_tok) snap.pics.push_back(p);
     snap.rope_delta = rope_delta_;
     snap.kv_q8 = kv_format_code(o_.kv_fmt, o_.kv_q8);
     snap.states.clear();
@@ -7207,86 +7263,23 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap, bool kda_only) {
 }
 
 bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const {
-    if (dir.empty() || snap.tokens.empty() || snap.mla_lat.empty()) return false;
-    const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
-
-    // KV segment paging (opt-in): store each 16K segment ONCE by content hash, so a long prompt's
-    // repeated checkpoints share the same physical segment files.  KDA state stays in the ckpt
-    // (recurrent state is not reversible / not shareable).  Old self-contained path untouched.
-    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) {
-        const std::string root = pd;
-        const uint32_t n_mla = restore_expect_.n_mla_layers;
-        const size_t n_tok = snap.tokens.size();
-        size_t seg_tok = 16384;
-        if (const char* se = std::getenv("MAYA_LING_PAGING_SEG"); se && *se) {
-            const long v = std::strtol(se, nullptr, 10);
-            if (v >= 1024 && v <= 1048576) seg_tok = (size_t) v;
-        }
-        paging_restore::SegCheckpoint ck;
-        ck.tokens = snap.tokens;
-        ck.pics = snap.pics;
-        ck.rope_delta = snap.rope_delta;
-        ck.kv_q8 = snap.kv_q8;
-        ck.states = snap.states;
-        ck.convs = snap.convs;
-        ck.n_kv = (int) n_tok;
-        const uint64_t lrow = restore_expect_.mla_lat_row_bytes;
-        const uint64_t krow = restore_expect_.mla_kpe_row_bytes;
-        const size_t kpe_elems = (size_t) (krow / sizeof(uint16_t));
-        for (size_t off = 0; off < n_tok; off += seg_tok) {
-            const uint32_t cnt = (uint32_t) std::min<size_t>(seg_tok, n_tok - off);
-            std::vector<std::vector<uint8_t>> lat(n_mla);
-            std::vector<std::vector<uint16_t>> kpe(n_mla);
-            for (uint32_t l = 0; l < n_mla; ++l) {
-                const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * (size_t) lrow;
-                const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
-                lat[(size_t) l].assign(lp, lp + (size_t) cnt * (size_t) lrow);
-                kpe[(size_t) l].assign(kp, kp + (size_t) cnt * kpe_elems);
-            }
-            std::vector<uint8_t> payload;
-            if (!paging_restore::pack_segment_payload(restore_expect_, lat, kpe, cnt, payload, err)) return false;
-            const std::string h = paging_restore::segment_hash(payload);
-            if (!paging_restore::save_segment_file(root, h, restore_expect_, cnt, payload, err, /*max_dir_bytes=*/0)) return false;
-            ck.segs.push_back({h, (int) cnt});
-        }
-        if (!paging_restore::save_checkpoint_file(root, ck, restore_expect_, err, /*max_dir_bytes=*/0)) return false;
-        // SQLite index: record this checkpoint (prefix tree + usage + segment refs) and evict
-        // leaf-first if the directory exceeds the cap.  Best-effort: a broken index never blocks
-        // the snapshot write itself (the plain mtime cap still applies inside save_checkpoint_file).
-        {
-            const std::string rid = paging_restore::detail::checkpoint_hash(ck, restore_expect_);
-            const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            kv_index::CkptRow row;
-            row.rid = rid;
-            row.n_tokens = (uint32_t) n_tok;
-            row.last_used_ms = now_ms;
-            row.created_ms = now_ms;
-            row.tokens.assign(ck.tokens.begin(), ck.tokens.end());
-            std::error_code fec;
-            const auto ckpt_p = std::filesystem::path(root) / "ckpt" / (rid + ".ckpt");
-            const uint64_t cb = (uint64_t) std::filesystem::file_size(ckpt_p, fec);
-            row.ckpt_bytes = fec ? 0 : cb;
-            for (const auto& sr : ck.segs) {
-                std::error_code sec;
-                const auto sp = std::filesystem::path(root) / "segments" / (sr.hash16 + ".seg");
-                const uint64_t sb = (uint64_t) std::filesystem::file_size(sp, sec);
-                row.segs.push_back({sr.hash16, sec ? 0 : sb});
-            }
-            kv_index::Db idx;
-            std::string ierr;
-            if (idx.open(root, ierr)) {
-                if (!idx.upsert_ckpt(std::move(row), ierr)) {
-                    std::fprintf(stderr, "ling kv-index: upsert skipped: %s\n", ierr.c_str());
-                } else if (!idx.evict(cap_b, 0, rid, nullptr, ierr)) {
-                    std::fprintf(stderr, "ling kv-index: evict skipped: %s\n", ierr.c_str());
-                }
-            }
-        }
-        return true;
+    // One store for both modes: paging only decides where the live KV lives,
+    // never how a snapshot is persisted.  MAYA_LING_PAGING_DIR stays the
+    // preferred root for existing paging deployments; --restore-dir is the
+    // fallback (and is now the same segment + SQLite format).
+    std::string root;
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) root = pd;
+    else root = dir;
+    if (root.empty()) {
+        err = "kv-store directory is empty";
+        return false;
     }
 
-    return sys::save_restore_file(snap, restore_expect_, dir, cap_b, err);
+    kv_store::Options opt;
+    opt.root = root;
+    opt.cap_bytes = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
+    opt.seg_tok = kv_store::segment_tokens_from_env();
+    return kv_store::save(snap, restore_expect_, opt, err);
 }
 
 // Called when a request arrives: refresh the usage of every disk checkpoint whose token
@@ -7294,101 +7287,50 @@ bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, s
 // are not (the request ends at its own length) -- the "refresh upward, never downward" rule.
 void Model::touch_restore_usage(const std::vector<int>& tokens) const {
     if (tokens.empty()) return;
-    // Only the paging root carries the SQLite index.  A plain --restore-dir (self-contained .lingrp
-    // files, mtime cap) has no kv_ckpt rows; opening it here used to create an empty index.db and pay
-    // a SQLite open on every request.
-    const char* pd = std::getenv("MAYA_LING_PAGING_DIR");
-    if (!pd || !*pd) return;
-    const std::string root = pd;
+    std::string root;
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) root = pd;
+    else root = o_.restore_dir;
     if (root.empty()) return;
-    kv_index::Db idx;
     std::string err;
-    if (!idx.open(root, err)) return;
-    std::vector<int32_t> ids(tokens.begin(), tokens.end());
-    const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    (void) idx.touch(ids, now_ms, nullptr, err);
+    (void) kv_store::touch(root, tokens, err);
 }
 
 bool Model::load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                               std::vector<std::string>* skipped_logs) const {
-    if (dir.empty()) return false;
-    const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
-    // Old self-contained .lingrp first (full backwards compatibility).
-    if (sys::load_restore_dir(dir, restore_expect_, cap_b, out, skipped_logs) > 0) return true;
+    std::string root;
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) root = pd;
+    else root = dir;
+    if (root.empty()) return false;
 
-    // KV segment paging fallback: reassemble a KdaSnapshot from content-addressed segments + ckpt.
-    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) {
-        const std::string root = pd;
-        // The SQLite index is the single source of truth.  If index.db is missing or
-        // unreadable, every cached checkpoint in this directory is treated as expired.
-        // GC then expires checkpoints whose segments are missing/corrupt (and, transitively,
-        // their descendants) and deletes orphan files, so a stale directory self-heals.
-        kv_index::Db idx;
-        std::string ierr;
-        if (!idx.open(root, ierr)) {
-            if (skipped_logs)
-                skipped_logs->push_back("ling paging: index.db unavailable (" + ierr + "); all cached checkpoints expired");
-            return false;
-        }
-        size_t expired = 0, gcfiles = 0;
-        if (!idx.gc(root, paging_restore::verify_segment_file, &expired, &gcfiles, ierr)) {
-            if (skipped_logs) skipped_logs->push_back("ling paging: gc failed: " + ierr);
-        } else if (expired > 0 || gcfiles > 0) {
-            std::fprintf(stderr, "ling paging: gc expired %zu ckpt(s), removed %zu file(s)\n", expired, gcfiles);
-        }
-        std::vector<kv_index::CkptRow> irows;
-        if (!idx.load_all(irows, ierr)) {
-            if (skipped_logs) skipped_logs->push_back("ling paging: index read failed: " + ierr);
-            return false;
-        }
-        std::vector<std::string> allowed;
-        allowed.reserve(irows.size());
-        for (const auto& r : irows) allowed.push_back(r.rid);
-        std::vector<paging_restore::SegCheckpoint> cks;
-        if (!paging_restore::load_checkpoint_dir(root, restore_expect_, cks, skipped_logs, /*max_dir_bytes=*/0,
-                                                 &allowed)) return false;
-        const uint32_t n_mla = restore_expect_.n_mla_layers;
-        for (auto& ck : cks) {
-            KdaSnapshot snap;
-            snap.tokens = std::move(ck.tokens);
-            snap.pics = std::move(ck.pics);
-            snap.rope_delta = ck.rope_delta;
-            snap.kv_q8 = ck.kv_q8;
-            snap.states = std::move(ck.states);
-            snap.convs = std::move(ck.convs);
-            snap.mla_lat.assign(n_mla, {});
-            snap.mla_kpe.assign(n_mla, {});
-            bool complete = true;
-            for (const auto& sr : ck.segs) {
-                std::vector<std::vector<uint8_t>> lat;
-                std::vector<std::vector<uint16_t>> kpe;
-                std::vector<uint8_t> raw;
-                std::string err;
-                if (!paging_restore::load_segment_file(root, sr.hash16, raw, err) ||
-                    !paging_restore::unpack_segment_payload(restore_expect_, raw, (uint32_t) sr.n_tokens,
-                                                            lat, kpe, err)) {
-                    if (skipped_logs) skipped_logs->push_back("ling paging: " + err);
-                    complete = false;
-                    break;
-                }
-                if (lat.size() != n_mla || kpe.size() != n_mla) {
-                    if (skipped_logs) skipped_logs->push_back("ling paging: segment layer count mismatch");
-                    complete = false;
-                    break;
-                }
-                for (uint32_t l = 0; l < n_mla; ++l) {
-                    snap.mla_lat[(size_t) l].insert(snap.mla_lat[(size_t) l].end(), lat[(size_t) l].begin(),
-                                                   lat[(size_t) l].end());
-                    snap.mla_kpe[(size_t) l].insert(snap.mla_kpe[(size_t) l].end(), kpe[(size_t) l].begin(),
-                                                   kpe[(size_t) l].end());
-                }
-            }
-            if (complete) out.push_back(std::move(snap));
-        }
-        return !out.empty();
+    const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
+    if (kv_store::load(root, restore_expect_, cap_b, out, skipped_logs)) return true;
+
+    // The old self-contained .lingrp format is no longer supported, not even
+    // behind an environment variable.  Old files are ignored; migrate by
+    // rebuilding the cache with the current store.
+    if (skipped_logs) {
+        skipped_logs->push_back("ling kv-store: old .lingrp format is no longer supported (ignored)");
     }
     return false;
+}
+
+
+bool Model::load_restore_catalog(const std::string& dir, std::vector<KdaSnapshot>& out,
+                                 std::vector<std::string>* skipped_logs) const {
+    std::string root;
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) root = pd;
+    else root = dir;
+    if (root.empty()) return false;
+    return kv_store::load_catalog(root, restore_expect_, out, skipped_logs);
+}
+
+bool Model::materialize_restore(const KdaSnapshot& catalog_entry, KdaSnapshot& out,
+                                std::string& err) const {
+    std::string root;
+    if (const char* pd = std::getenv("MAYA_LING_PAGING_DIR"); pd && *pd) root = pd;
+    else root = o_.restore_dir;
+    if (root.empty()) { err = "kv-store root is empty"; return false; }
+    return kv_store::materialize(root, restore_expect_, catalog_entry, out, err);
 }
 
 }  // namespace ling

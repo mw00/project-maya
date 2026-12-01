@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "ling_hash.hpp"
+
 namespace ling::sys {
 
 static constexpr char kRestoreMagic[4] = {'L', 'R', 'P', '2'};
@@ -32,7 +34,7 @@ inline const char* kv_format_code_name(uint32_t c) {
     }
 }
 static constexpr uint32_t kRestoreMaxStrLen = 256;
-static constexpr uint32_t kRestoreMaxPics = 1024;
+static constexpr uint32_t kRestoreMaxPics = 4096;
 
 struct RestoreKey {
     std::string model_id;           // GGUF basename / model identifier
@@ -56,6 +58,7 @@ struct RestoreExpect {
 };
 
 struct RestoreSnapshotData {
+    std::string rid;                 // disk checkpoint id (empty for RAM/GPU snapshots)
     std::vector<int> tokens;
     std::vector<std::pair<int64_t, uint64_t>> pics;
     int rope_delta = 0;
@@ -728,41 +731,42 @@ using ::ling::sys::checked_mul_u64;
 
 static constexpr char kSegMagic[4] = {'L', 'P', 'S', '1'};   // "LPS1"
 static constexpr char kCkptMagic[4] = {'L', 'P', 'C', '1'};  // "LPC1"
-static constexpr uint32_t kSegFormatVersion = 2;
-static constexpr uint32_t kCkptFormatVersion = 2;
+static constexpr uint32_t kSegFormatVersion = 5;
+static constexpr uint32_t kCkptFormatVersion = 6;
 
-// seg fixed header: magic(4)+ver(4)+hash16(16 ASCII)+n_layers(4)+n_tokens(4)+kv_q8(4)
-//                   +payload_bytes(8)+checksum(8) = 52 bytes
-static constexpr uint64_t kSegFixedHeaderBytes = 52;
-// ckpt fixed header: magic(4)+ver(4)+fp(8)+ctx(4)+kv_q8(4)+rope_delta(4)+nt(4)+np(4)
-//                    +nk(4)+nseg(4)+nkv(4)+len_model(4)+len_quant(4)+len_eng(4) = 60 bytes
-// (legacy .lingrp is 56: it has nm instead of nseg+nkv)
-static constexpr uint64_t kCkptFixedHeaderBytes = 60;
+// seg fixed header: magic(4)+ver(4)+id(32 ASCII)+n_layers(4)+n_tokens(4)+kv_q8(4)
+//                   +payload_bytes(8)+checksum(8) = 68 bytes
+static constexpr uint64_t kSegFixedHeaderBytes = 68;
+// ckpt v3 fixed header: magic(4)+ver(4)+fp(8)+ctx(4)+kv_q8(4)+rope_delta(4)+nt(4)+np(4)
+//                    +nk(4)+nseg(4)+nkv(4)+len_model(4)+len_quant(4)+len_eng(4)+n_mla(4) = 64 bytes
+// n_mla == 0: legacy flat segs (one packed segment per block, all MLA layers).
+// n_mla > 0 : per-block, per-layer shards (n_mla refs per block).
+static constexpr uint64_t kCkptFixedHeaderBytes = 64;
 
 struct SegRef {
-    std::string hash16;  // 16 lowercase hex chars = FNV-1a of this segment's payload
+    std::string hash16;  // 16-hex content hash, or 32-hex UUID block id
     int n_tokens = 0;    // valid tokens in this segment (last segment may be short)
 };
 
 struct SegCheckpoint {
+    std::string rid;                 // ckpt file stem
     std::vector<int> tokens;                                // full logical token sequence
     std::vector<std::pair<int64_t, uint64_t>> pics;         // picture offsets (as in RestoreSnapshotData)
     int rope_delta = 0;
     uint32_t kv_q8 = 0;              // KV format code (see KvFormatCode)
     std::vector<std::vector<float>> states;                 // KDA per-layer state  (NOT shared)
     std::vector<std::vector<float>> convs;                  // KDA per-layer conv   (NOT shared)
-    std::vector<SegRef> segs;                               // referenced segments, in logical order
+    std::vector<SegRef> segs;                               // flat mode: one packed segment per block
+    std::vector<std::vector<SegRef>> layer_segs;            // per-layer mode: [block][mla layer]
     int n_kv = 0;                                           // logical KV length; 0 => tokens.size() on save
 };
 
 // ---- low-level helpers -------------------------------------------------------
 
-// Same FNV-1a constants/order as sys::restore_snapshot_hash, but over raw bytes.
-inline uint64_t paging_fnv1a(const void* data, size_t bytes) {
-    uint64_t h = 1469598103934665603ULL;
-    const auto* b = (const uint8_t*) data;
-    for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-    return h;
+// XXH3 over raw bytes.  Used for content-addressed segment ids and for the
+// per-block checksum written at flush time.
+inline uint64_t paging_hash(const void* data, size_t bytes) {
+    return ling::hash::xxh3(data, bytes);
 }
 
 inline std::string hex16(uint64_t h) {
@@ -772,7 +776,7 @@ inline std::string hex16(uint64_t h) {
 }
 
 inline bool valid_hash16(const std::string& s) {
-    if (s.size() != 16) return false;
+    if (s.size() != 16 && s.size() != 32) return false;
     for (char c : s) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
     }
@@ -782,7 +786,7 @@ inline bool valid_hash16(const std::string& s) {
 // Content id of a segment: 16 lowercase hex of FNV-1a(payload). Use it both as
 // the .seg file name and inside checkpoint SegRef entries.
 inline std::string segment_hash(const void* data, size_t bytes) {
-    return hex16(paging_fnv1a(data, bytes));
+    return hex16(paging_hash(data, bytes));
 }
 inline std::string segment_hash(const std::vector<uint8_t>& d) {
     return segment_hash(d.data(), d.size());
@@ -971,7 +975,7 @@ inline bool unpack_segment_payload(const RestoreExpect& ex, const std::vector<ui
 inline bool save_segment_file(const std::string& dir, const std::string& hash16,
                               const RestoreExpect& ex, uint32_t n_tokens,
                               const std::vector<uint8_t>& payload, std::string& err,
-                              uint64_t max_dir_bytes = 0) {
+                              uint64_t max_dir_bytes = 0, bool content_addressed = true) {
     if (dir.empty()) {
         err = "paging directory not configured";
         return false;
@@ -984,7 +988,10 @@ inline bool save_segment_file(const std::string& dir, const std::string& hash16,
         err = "segment token count is zero";
         return false;
     }
-    if (segment_hash(payload) != hash16) {
+    // Content-addressed blocks enforce hash16 == FNV(payload).  UUID blocks
+    // use hash16 as an opaque 16-hex identifier; their integrity is the
+    // header checksum, verified while reading (load_segment_file).
+    if (content_addressed && segment_hash(payload) != hash16) {
         err = "segment hash mismatch (hash16 must equal FNV-1a of payload)";
         return false;
     }
@@ -1029,10 +1036,12 @@ inline bool save_segment_file(const std::string& dir, const std::string& hash16,
     const uint32_t nt = n_tokens;
     const uint32_t kvq8 = ex.key.kv_q8;
     const uint64_t pbytes = (uint64_t) payload.size();
-    const uint64_t checksum = paging_fnv1a(payload.data(), payload.size());
+    const uint64_t checksum = paging_hash(payload.data(), payload.size());
     f.write(kSegMagic, 4);
     f.write((const char*) &ver, 4);
-    f.write(hash16.data(), 16);
+    char idbuf[32] = {};
+    std::memcpy(idbuf, hash16.data(), std::min<size_t>(32, hash16.size()));
+    f.write(idbuf, 32);
     f.write((const char*) &nl, 4);
     f.write((const char*) &nt, 4);
     f.write((const char*) &kvq8, 4);
@@ -1080,12 +1089,12 @@ inline bool load_segment_file(const std::string& dir, const std::string& hash16,
         err = "cannot open segment file";
         return false;
     }
-    char magic[4] = {}, h[16] = {};
+    char magic[4] = {}, h[32] = {};
     uint32_t ver = 0, nl = 0, nt = 0, kvq8 = 0;
     uint64_t pbytes = 0, checksum = 0;
     f.read(magic, 4);
     f.read((char*) &ver, 4);
-    f.read(h, 16);
+    f.read(h, 32);
     f.read((char*) &nl, 4);
     f.read((char*) &nt, 4);
     f.read((char*) &kvq8, 4);
@@ -1103,7 +1112,9 @@ inline bool load_segment_file(const std::string& dir, const std::string& hash16,
         err = "segment format version mismatch";
         return false;
     }
-    if (std::string(h, 16) != hash16) {
+    size_t hl = 0;
+    while (hl < 32 && h[hl] != '\0') ++hl;
+    if (std::string(h, hl) != hash16) {
         err = "segment hash field does not match file name";
         return false;
     }
@@ -1125,7 +1136,7 @@ inline bool load_segment_file(const std::string& dir, const std::string& hash16,
             return false;
         }
     }
-    if (paging_fnv1a(out.data(), out.size()) != checksum) {
+    if (paging_hash(out.data(), out.size()) != checksum) {
         out.clear();
         err = "segment checksum mismatch";
         return false;
@@ -1157,12 +1168,12 @@ inline bool verify_segment_file(const std::string& dir, const std::string& hash1
         err = "cannot open segment";
         return false;
     }
-    char magic[4] = {}, h[16] = {};
+    char magic[4] = {}, h[32] = {};
     uint32_t ver = 0, nl = 0, nt = 0, kvq8 = 0;
     uint64_t pbytes = 0, checksum = 0;
     f.read(magic, 4);
     f.read((char*) &ver, 4);
-    f.read(h, 16);
+    f.read(h, 32);
     f.read((char*) &nl, 4);
     f.read((char*) &nt, 4);
     f.read((char*) &kvq8, 4);
@@ -1180,7 +1191,9 @@ inline bool verify_segment_file(const std::string& dir, const std::string& hash1
         err = "segment version mismatch";
         return false;
     }
-    if (std::string(h, 16) != hash16) {
+    size_t hl = 0;
+    while (hl < 32 && h[hl] != '\0') ++hl;
+    if (std::string(h, hl) != hash16) {
         err = "segment hash field mismatch";
         return false;
     }
@@ -1216,14 +1229,11 @@ inline bool verify_segment_file(const std::string& dir, const std::string& hash1
 
 namespace detail {
 
-// Checkpoint id = FNV-1a over the same key fields RestoreExpect uses plus the
+// Checkpoint id = XXH3 over the same key fields RestoreExpect uses plus the
 // logical contents.  Used as <rid16>.ckpt file name; stable for identical ckpts.
 inline std::string checkpoint_hash(const SegCheckpoint& ck, const RestoreExpect& ex) {
-    uint64_t h = 1469598103934665603ULL;
-    auto mix = [&](const void* p, size_t n) {
-        const auto* b = (const uint8_t*) p;
-        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
-    };
+    ling::hash::Xxh3 hasher;
+    auto mix = [&](const void* p, size_t n) { hasher.update(p, n); };
     mix(ex.key.model_id.data(), ex.key.model_id.size());
     mix(ex.key.quant_tag.data(), ex.key.quant_tag.size());
     mix(ex.key.engine_version.data(), ex.key.engine_version.size());
@@ -1247,13 +1257,25 @@ inline std::string checkpoint_hash(const SegCheckpoint& ck, const RestoreExpect&
         const int32_t n = (int32_t) sr.n_tokens;
         mix(&n, sizeof n);
     }
-    return hex16(h);
+    const int32_t nmla = (int32_t) ck.layer_segs.size();
+    mix(&nmla, sizeof nmla);
+    for (const auto& block : ck.layer_segs) {
+        const int32_t nl = (int32_t) block.size();
+        mix(&nl, sizeof nl);
+        for (const auto& sr : block) {
+            mix(sr.hash16.data(), sr.hash16.size());
+            const int32_t n = (int32_t) sr.n_tokens;
+            mix(&n, sizeof n);
+        }
+    }
+    return hex16(hasher.digest());
 }
 
 // Validate + parse one .ckpt file.  All RestoreKey fields are checked against
 // `ex` exactly as load_restore_file does; mismatches land in `reason`.
 inline bool load_checkpoint_file(const std::filesystem::path& path, const RestoreExpect& ex,
-                                 SegCheckpoint& out, std::string& reason) {
+                                 SegCheckpoint& out, std::string& reason,
+                                 bool skip_kda = false) {
     out = SegCheckpoint{};
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
@@ -1271,7 +1293,7 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         return false;
     }
     char magic[4] = {};
-    uint32_t ver = 0, ctx = 0, kvq8 = 0, nt = 0, np = 0, nk = 0, nseg = 0;
+    uint32_t ver = 0, ctx = 0, kvq8 = 0, nt = 0, np = 0, nk = 0, nseg = 0, nmla = 0;
     uint32_t lm = 0, lq = 0, le = 0;
     uint64_t fp = 0;
     int32_t rd = 0, nkv = 0;
@@ -1289,6 +1311,7 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
     f.read((char*) &lm, 4);
     f.read((char*) &lq, 4);
     f.read((char*) &le, 4);
+    f.read((char*) &nmla, 4);
     if (!f) {
         reason = "short checkpoint header read";
         return false;
@@ -1303,6 +1326,10 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
     }
     if (lm > kRestoreMaxStrLen || lq > kRestoreMaxStrLen || le > kRestoreMaxStrLen) {
         reason = "oversized model-key string";
+        return false;
+    }
+    if (nmla != 0 && nmla != ex.n_mla_layers) {
+        reason = "MLA layer count mismatch";
         return false;
     }
     const uint64_t key_str_b = (uint64_t) lm + (uint64_t) lq + (uint64_t) le;
@@ -1362,16 +1389,17 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         reason = "segment count out of range";
         return false;
     }
-    uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_b = 0, expect = 0;
+    uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_count = 0, expect = 0;
     if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b) ||
         !checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b) ||
         !checked_add_u64(16ULL, ex.kda_state_bytes, kda_one) ||
         !checked_add_u64(kda_one, ex.kda_conv_bytes, kda_one) ||
         !checked_mul_u64(nk, kda_one, kda_all) ||
-        !checked_mul_u64(nseg, (uint64_t) (16 + sizeof(int32_t)), seg_b) ||
+        !checked_mul_u64(nmla == 0 ? (uint64_t) nseg : (uint64_t) nseg * (uint64_t) nmla,
+                         (uint64_t) (32 + sizeof(int32_t)), seg_count) ||
         !checked_add_u64(kCkptFixedHeaderBytes, key_str_b, expect) ||
         !checked_add_u64(expect, tok_b, expect) || !checked_add_u64(expect, pic_b, expect) ||
-        !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_b, expect)) {
+        !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_count, expect)) {
         reason = "checkpoint byte-size overflow";
         return false;
     }
@@ -1384,6 +1412,7 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
         return false;
     }
 
+    out.rid = path.stem().string();
     out.tokens.resize(nt);
     for (uint32_t i = 0; i < nt; ++i) {
         int32_t t = -1;
@@ -1411,42 +1440,53 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
             return false;
         }
     }
-    out.states.resize(nk);
-    out.convs.resize(nk);
-    for (uint32_t i = 0; i < nk; ++i) {
-        uint64_t sb = 0, cb = 0;
-        f.read((char*) &sb, 8);
-        if (!f || sb != ex.kda_state_bytes) {
-            reason = "KDA state size mismatch on layer";
-            return false;
-        }
-        out.states[i].resize((size_t) (sb / sizeof(float)));
-        if (sb) f.read((char*) out.states[i].data(), (std::streamsize) sb);
-        f.read((char*) &cb, 8);
-        if (!f || cb != ex.kda_conv_bytes) {
-            reason = "KDA conv size mismatch on layer";
-            return false;
-        }
-        out.convs[i].resize((size_t) (cb / sizeof(float)));
-        if (cb) f.read((char*) out.convs[i].data(), (std::streamsize) cb);
+    if (skip_kda) {
+        // Catalog-only read: seek over the KDA payload; it is loaded later by
+        // materialize().  The file-size check above already proved it exists.
+        f.seekg((std::streamoff) kda_all, std::ios::cur);
         if (!f) {
-            reason = "truncated KDA layer";
+            reason = "truncated KDA payload";
             return false;
+        }
+    } else {
+        out.states.resize(nk);
+        out.convs.resize(nk);
+        for (uint32_t i = 0; i < nk; ++i) {
+            uint64_t sb = 0, cb = 0;
+            f.read((char*) &sb, 8);
+            if (!f || sb != ex.kda_state_bytes) {
+                reason = "KDA state size mismatch on layer";
+                return false;
+            }
+            out.states[i].resize((size_t) (sb / sizeof(float)));
+            if (sb) f.read((char*) out.states[i].data(), (std::streamsize) sb);
+            f.read((char*) &cb, 8);
+            if (!f || cb != ex.kda_conv_bytes) {
+                reason = "KDA conv size mismatch on layer";
+                return false;
+            }
+            out.convs[i].resize((size_t) (cb / sizeof(float)));
+            if (cb) f.read((char*) out.convs[i].data(), (std::streamsize) cb);
+            if (!f) {
+                reason = "truncated KDA layer";
+                return false;
+            }
         }
     }
-    out.segs.resize(nseg);
-    int64_t sum_tokens = 0;
-    for (uint32_t i = 0; i < nseg; ++i) {
-        char hh[16] = {};
+
+    auto read_ref = [&](SegRef& sr) -> bool {
+        char hh[32] = {};
         int32_t st = 0;
-        f.read(hh, 16);
+        f.read(hh, 32);
         f.read((char*) &st, 4);
         if (!f) {
             reason = "truncated segment list";
             return false;
         }
-        out.segs[i].hash16 = std::string(hh, 16);
-        if (!valid_hash16(out.segs[i].hash16)) {
+        size_t hl = 0;
+        while (hl < 32 && hh[hl] != '\0') ++hl;
+        sr.hash16 = std::string(hh, hl);
+        if (!valid_hash16(sr.hash16)) {
             reason = "bad segment hash in checkpoint";
             return false;
         }
@@ -1454,12 +1494,41 @@ inline bool load_checkpoint_file(const std::filesystem::path& path, const Restor
             reason = "segment token count out of range";
             return false;
         }
-        out.segs[i].n_tokens = (int) st;
-        sum_tokens += st;
-    }
-    if (sum_tokens != (int64_t) nt) {
-        reason = "segment token counts do not sum to token array";
-        return false;
+        sr.n_tokens = (int) st;
+        return true;
+    };
+
+    if (nmla == 0) {
+        out.segs.resize(nseg);
+        int64_t sum_tokens = 0;
+        for (uint32_t i = 0; i < nseg; ++i) {
+            if (!read_ref(out.segs[i])) return false;
+            sum_tokens += out.segs[i].n_tokens;
+        }
+        if (sum_tokens != (int64_t) nt) {
+            reason = "segment token counts do not sum to token array";
+            return false;
+        }
+    } else {
+        out.layer_segs.assign(nseg, {});
+        int64_t sum_tokens = 0;
+        for (uint32_t b = 0; b < nseg; ++b) {
+            out.layer_segs[b].resize(nmla);
+            int32_t block_tokens = -1;
+            for (uint32_t l = 0; l < nmla; ++l) {
+                if (!read_ref(out.layer_segs[b][l])) return false;
+                if (block_tokens < 0) block_tokens = out.layer_segs[b][l].n_tokens;
+                else if (block_tokens != out.layer_segs[b][l].n_tokens) {
+                    reason = "layer shards disagree on block token count";
+                    return false;
+                }
+            }
+            sum_tokens += block_tokens;
+        }
+        if (sum_tokens != (int64_t) nt) {
+            reason = "block token counts do not sum to token array";
+            return false;
+        }
     }
     out.rope_delta = (int) rd;
     out.kv_q8 = kvq8;
@@ -1519,12 +1588,27 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
         err = "KV format mismatch with RestoreExpect";
         return false;
     }
-    if (ck.segs.empty()) {
+
+    const bool layered = !ck.layer_segs.empty();
+    if (layered && !ck.segs.empty()) {
+        err = "checkpoint mixes flat and per-layer segment layouts";
+        return false;
+    }
+    const uint32_t nseg = (uint32_t) (layered ? ck.layer_segs.size() : ck.segs.size());
+    if (nseg == 0) {
         err = "no segments referenced by checkpoint";
         return false;
     }
+    if (layered && ex.n_mla_layers == 0) {
+        err = "per-layer checkpoint has no MLA layers";
+        return false;
+    }
+
+    // Validate every reference and make sure token counts line up with the
+    // token array.  In per-layer mode every layer of a block must cover the
+    // same token range.
     int64_t sum_tokens = 0;
-    for (const auto& sr : ck.segs) {
+    auto validate_ref = [&](const SegRef& sr) -> bool {
         if (!valid_hash16(sr.hash16)) {
             err = "bad segment hash in checkpoint";
             return false;
@@ -1533,12 +1617,36 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
             err = "segment token count out of range";
             return false;
         }
-        sum_tokens += sr.n_tokens;
+        return true;
+    };
+    if (layered) {
+        for (const auto& block : ck.layer_segs) {
+            if (block.size() != ex.n_mla_layers) {
+                err = "per-layer checkpoint has a block with the wrong layer count";
+                return false;
+            }
+            int block_tokens = -1;
+            for (const auto& sr : block) {
+                if (!validate_ref(sr)) return false;
+                if (block_tokens < 0) block_tokens = sr.n_tokens;
+                else if (block_tokens != sr.n_tokens) {
+                    err = "layer shards disagree on block token count";
+                    return false;
+                }
+            }
+            sum_tokens += block_tokens;
+        }
+    } else {
+        for (const auto& sr : ck.segs) {
+            if (!validate_ref(sr)) return false;
+            sum_tokens += sr.n_tokens;
+        }
     }
     if (sum_tokens != (int64_t) ck.tokens.size()) {
         err = "segment token counts do not sum to token array";
         return false;
     }
+
     const int32_t nkv = ck.n_kv > 0 ? (int32_t) ck.n_kv : (int32_t) ck.tokens.size();
     if (nkv <= 0 || (uint32_t) nkv > ex.key.ctx) {
         err = "n_kv out of range";
@@ -1552,14 +1660,15 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
     const uint32_t nt = (uint32_t) saved.tokens.size();
     const uint32_t np = (uint32_t) saved.pics.size();
     const uint32_t nk = ex.n_kda_layers;
-    const uint32_t nseg = (uint32_t) saved.segs.size();
+    const uint32_t nmla = layered ? ex.n_mla_layers : 0;
+    const uint64_t ref_count = layered ? (uint64_t) nseg * (uint64_t) nmla : (uint64_t) nseg;
     uint64_t tok_b = 0, pic_b = 0, kda_one = 0, kda_all = 0, seg_b = 0, expect = 0;
     if (!checked_mul_u64(nt, (uint64_t) sizeof(int32_t), tok_b) ||
         !checked_mul_u64(np, (uint64_t) (sizeof(int64_t) + sizeof(uint64_t)), pic_b) ||
         !checked_add_u64(16ULL, ex.kda_state_bytes, kda_one) ||
         !checked_add_u64(kda_one, ex.kda_conv_bytes, kda_one) ||
         !checked_mul_u64(nk, kda_one, kda_all) ||
-        !checked_mul_u64(nseg, (uint64_t) (16 + sizeof(int32_t)), seg_b) ||
+        !checked_mul_u64(ref_count, (uint64_t) (32 + sizeof(int32_t)), seg_b) ||
         !checked_add_u64(kCkptFixedHeaderBytes, key_str_b, expect) ||
         !checked_add_u64(expect, tok_b, expect) || !checked_add_u64(expect, pic_b, expect) ||
         !checked_add_u64(expect, kda_all, expect) || !checked_add_u64(expect, seg_b, expect)) {
@@ -1603,6 +1712,7 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
     f.write((const char*) &len_m, 4);
     f.write((const char*) &len_q, 4);
     f.write((const char*) &len_e, 4);
+    f.write((const char*) &nmla, 4);
     if (len_m) f.write(ex.key.model_id.data(), (std::streamsize) len_m);
     if (len_q) f.write(ex.key.quant_tag.data(), (std::streamsize) len_q);
     if (len_e) f.write(ex.key.engine_version.data(), (std::streamsize) len_e);
@@ -1622,10 +1732,18 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
         f.write((const char*) &cb, 8);
         if (cb) f.write((const char*) saved.convs[i].data(), (std::streamsize) cb);
     }
-    for (uint32_t i = 0; i < nseg; ++i) {
-        f.write(saved.segs[i].hash16.data(), 16);
-        const int32_t st = (int32_t) saved.segs[i].n_tokens;
+    auto write_ref = [&](const SegRef& sr) {
+        char idbuf[32] = {};
+        std::memcpy(idbuf, sr.hash16.data(), std::min<size_t>(32, sr.hash16.size()));
+        f.write(idbuf, 32);
+        const int32_t st = (int32_t) sr.n_tokens;
         f.write((const char*) &st, 4);
+    };
+    if (layered) {
+        for (const auto& block : saved.layer_segs)
+            for (const auto& sr : block) write_ref(sr);
+    } else {
+        for (const auto& sr : saved.segs) write_ref(sr);
     }
     f.close();
     if (!f) {
@@ -1643,10 +1761,6 @@ inline bool save_checkpoint_file(const std::string& dir, const SegCheckpoint& ck
     return true;
 }
 
-// Scans <dir>/ckpt/*.ckpt newest-first, validates each against `ex` (the exact
-// RestoreKey checks used by load_restore_dir), and appends the survivors to
-// `out`.  A checkpoint whose segment file is missing (e.g. evicted by the cap)
-// is skipped and logged.  Returns false only when the ckpt dir is inaccessible.
 inline bool load_checkpoint_dir(const std::string& dir, const RestoreExpect& ex,
                                 std::vector<SegCheckpoint>& out,
                                 std::vector<std::string>* skipped = nullptr,
@@ -1698,18 +1812,64 @@ inline bool load_checkpoint_dir(const std::string& dir, const RestoreExpect& ex,
             continue;
         }
         bool complete = true;
-        for (const auto& sr : ck.segs) {
+        auto check_ref = [&](const SegRef& sr) -> bool {
             std::error_code se;
             if (!std::filesystem::is_regular_file(seg_file(dir, sr.hash16), se) || se) {
                 if (skipped) {
                     skipped->push_back("ling paging ckpt: skipping " + fr.path.filename().string() +
                                        ": missing segment " + sr.hash16);
                 }
-                complete = false;
-                break;
+                return false;
+            }
+            return true;
+        };
+        if (!ck.layer_segs.empty()) {
+            for (const auto& block : ck.layer_segs) {
+                for (const auto& sr : block) {
+                    if (!check_ref(sr)) { complete = false; break; }
+                }
+                if (!complete) break;
+            }
+        } else {
+            for (const auto& sr : ck.segs) {
+                if (!check_ref(sr)) { complete = false; break; }
             }
         }
         if (!complete) continue;
+        out.push_back(std::move(ck));
+    }
+    return true;
+}
+
+// Lightweight startup catalog: read ckpt headers, token/picture metadata and
+// block refs, but skip the (large) KDA payload and do not touch any block file.
+// A checkpoint is materialized only when admit() actually selects its prefix.
+inline bool load_checkpoint_catalog(const std::string& dir, const RestoreExpect& ex,
+                                    std::vector<SegCheckpoint>& out,
+                                    std::vector<std::string>* skipped = nullptr,
+                                    const std::vector<std::string>* allowed_rids = nullptr) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    const auto cdir = ckpt_dir(dir);
+    if (!std::filesystem::is_directory(cdir, ec)) return true;   // empty cache
+
+    for (const auto& de : std::filesystem::directory_iterator(cdir, ec)) {
+        if (ec) break;
+        if (de.path().extension() != ".ckpt") continue;
+        const std::string rid = de.path().stem().string();
+        if (allowed_rids) {
+            bool listed = false;
+            for (const auto& a : *allowed_rids) {
+                if (a == rid) { listed = true; break; }
+            }
+            if (!listed) continue;
+        }
+        SegCheckpoint ck;
+        std::string reason;
+        if (!detail::load_checkpoint_file(de.path(), ex, ck, reason, /*skip_kda=*/true)) {
+            if (skipped) skipped->push_back("ling kv-store catalog: skipping " + rid + ": " + reason);
+            continue;
+        }
         out.push_back(std::move(ck));
     }
     return true;

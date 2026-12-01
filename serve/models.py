@@ -922,10 +922,22 @@ def apply(cfg: dict, settings: dict) -> dict:
         if par > 1:
             # --max-context is the PER-conversation limit (engine: max_ctx == --max-context,
             # seq_ctx == min(max_ctx, MAYA_LING_SEQ_CTX)), so SEQ_CTX must equal it -- not ctx/par,
-            # which silently shrank a saved 4x1M config to 4x256K.
+            # which silently shrank a saved 4x1M config to 4x256K.  A hand-written per-conversation
+            # size that differs from --max-context (e.g. 1m8: max 1M + SEQ_CTX 128K) is kept unless
+            # context or parallel actually changed, so saving an unrelated field never resizes it.
             per = max(4096, int(ctx_n))
             env2["MAYA_LING_SEQS"] = str(par)
-            env2["MAYA_LING_SEQ_CTX"] = str(per)
+            old_env = cfg.get("env") or {}
+            old_ctx = str(old_env.get("MAYA_LING_SEQ_CTX") or "").strip()
+            old_par = str(old_env.get("MAYA_LING_SEQS") or "").strip()
+            try:
+                ctx_same = int(s.get("context") or 0) == int((settings_of(cfg).get("context") or 0))
+            except (TypeError, ValueError):
+                ctx_same = False
+            if old_ctx.isascii() and old_ctx.isdigit() and int(old_ctx) > 0 and old_par == str(par) and ctx_same:
+                env2["MAYA_LING_SEQ_CTX"] = old_ctx
+            else:
+                env2["MAYA_LING_SEQ_CTX"] = str(per)
             out["env"] = env2
         else:
             for name in ("MAYA_LING_SEQS", "MAYA_LING_PARALLEL", "MAYA_LING_SEQ_CTX"):
