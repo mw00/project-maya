@@ -8135,8 +8135,10 @@ struct SpecCtl {
     double conf_net = 0;
     int conf_rest = getenv("IK2_DRAFT_REST") ? std::max(0, atoi(getenv("IK2_DRAFT_REST"))) : 0;
     void conf_result(double net) {   // net: the seconds the step saved against plain tokens
-        conf_net = 0.9 * conf_net + 0.1 * net;
-        if (conf_net >= 0 || conf_rest == 0 || c_draft <= 0.05 * c_plain) conf_back = 0;
+        // (the balance over about thirty drafting steps: text the drafter follows stays above zero through a
+        //  few lost windows; plain prose sits clearly below - a sixth of a drafting step's time and more)
+        conf_net = 0.97 * conf_net + 0.03 * net;
+        if (conf_net >= -0.15 * c_draft || conf_rest == 0 || c_draft <= 0.05 * c_plain) conf_back = 0;
         else if (net > 0) conf_back /= 2;
         else conf_back = std::min(std::max(1, conf_back * 2), conf_rest);
         conf_wait = conf_back;
