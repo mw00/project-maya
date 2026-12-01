@@ -2976,9 +2976,10 @@ void x3_down_block(const X3Rows& R, const maya::kernels::cpu::Exl3Part& pd, int 
 // gate/up run holding its band, a band only the down runs holding its columns.  Each column's sums are the uncut
 // piece's, so the answers do not depend on the cut.  A job waits only for jobs claimed before it, which run, so the
 // pool cannot deadlock
-template <class GP, class GR, class DP, class DR, class BandOut>
-void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, const GR& gu_rows, const DP& dn_prep,
-             const DR& dn_rows, const BandOut& out) {
+template <class GP, class GR, class DP, class DR, class BandOut, class ExpDone, class TailFn>
+void x3_jobs_tail(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, const GR& gu_rows,
+                  const DP& dn_prep, const DR& dn_rows, const BandOut& out, int tail_n,
+                  const ExpDone& on_exp_done, const TailFn& tail_fn) {
     constexpr int kRuns = 16;
     const int GQ = E / kX3GuIn, DQ = FF / kX3DnIn, DB = E / 128, GB = FF / 128;
     const int T = std::max(1, pool.active());
@@ -2986,25 +2987,29 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     const int CD = std::max(1, std::min({kRuns, DB, T / std::max(1, DQ * n)}));
     // run c of C over B bands holds the bands [B c / C, B (c + 1) / C); band k is in run ((k + 1) C - 1) / B
     const auto run_of = [](int k, int C, int B) { return (int) (((int64_t) (k + 1) * C - 1) / B); };
-    // the counters (a run's finished pieces) and flags (a piece's input prepared): the caller's, reused call to call
-    static thread_local std::unique_ptr<std::atomic<int>[]> flags;
+    // the counters (a run's finished pieces, plus per-expert c_out) and flags (a piece's input prepared): cache-line padded
+    struct alignas(64) PadAtomic {
+        std::atomic<int> v;
+    };
+    static thread_local std::unique_ptr<PadAtomic[]> flags;
     static thread_local size_t n_flags = 0;
-    const size_t per = (size_t) (CG + CD + 2 * GQ + DQ), need = (size_t) n * per;
+    const size_t per = (size_t) (CG + CD + 2 * GQ + DQ + 1), need = (size_t) n * per;
     if (n_flags < need) {
-        flags.reset(new std::atomic<int>[need]);
+        flags.reset(new PadAtomic[need]);
         n_flags = need;
     }
-    for (size_t k = 0; k < need; ++k) flags[k].store(0, std::memory_order_relaxed);
-    std::atomic<int>* const fl = flags.get();
-    const auto c_gu = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + c]; };
-    const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c]; };
-    const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q]; };
-    const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q]; };
+    for (size_t k = 0; k < need; ++k) flags[k].v.store(0, std::memory_order_relaxed);
+    PadAtomic* const fl = flags.get();
+    const auto c_gu = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + c].v; };
+    const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c].v; };
+    const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q].v; };
+    const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q].v; };
+    const auto c_out = [&](int i) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + DQ].v; };
     const auto spin = [](const std::atomic<int>& v, int want) {
         while (v.load(std::memory_order_acquire) < want) glmfast::cpu_relax();
     };
-    const int a = n * 2 * GQ * CG, b = a + n * DQ * CD;
-    pool.run(b + n * DB, [&](int job) {
+    const int a = n * 2 * GQ * CG, b = a + n * DQ * CD, ob = b + n * DB;
+    pool.run(ob + tail_n, [&](int job) {
         if (job < a) {
             const int c = job % CG, q = job / CG % GQ, r = job / CG / GQ % 2, i = job / CG / GQ / 2;
             if (c == 0) {
@@ -3027,12 +3032,31 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
             }
             dn_rows(i, q, 128 * (DB * c / CD), 128 * (DB * (c + 1) / CD));
             c_dn(i, c).fetch_add(1, std::memory_order_release);
-        } else {
+        } else if (job < ob) {
             const int i = (job - b) / DB, k = (job - b) % DB;
             spin(c_dn(i, run_of(k, CD, DB)), DQ);
             out(i, k);
+            if (tail_n > 0 && c_out(i).fetch_add(1, std::memory_order_acq_rel) + 1 == DB) {
+                on_exp_done(i);
+            }
+        } else {
+            tail_fn(job - ob);
         }
     });
+}
+
+template <class GP, class GR, class DP, class DR, class BandOut>
+void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, const GR& gu_rows, const DP& dn_prep,
+             const DR& dn_rows, const BandOut& out) {
+    x3_jobs_tail(pool, n, E, FF, gu_prep, gu_rows, dn_prep, dn_rows, out, 0, [](int) {}, [](int) {});
+}
+
+inline void win_combine_weighted(int n_embd, int ne, const float* w, const float* const* dn, float* out) {
+    for (int r = 0; r < n_embd; ++r) {
+        float m = 0.0f;
+        for (int i = 0; i < ne; ++i) m += w[i] * dn[i][r];
+        out[r] = m;
+    }
 }
 }  // namespace
 
@@ -3580,14 +3604,25 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
     const size_t x3_per = X3Rows::floats(n_embd, n_ff);
     const auto x3_rows = [&](int e) { return X3Rows{C.x3.data() + (size_t) e * x3_per, n_embd, n_ff}; };
     const auto x3_p = [&](int u, int r) { return x3_part(ublob[u], Ly.xl, r, n_embd, n_ff); };
-    const auto run_half_x3 = [&](int h, glmfast::Workers& pool) {
+    static const bool fuse_combine = [] {
+        const char* v = getenv("MAYA_GLM_WIN_FUSE_COMBINE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool fused_comb = fuse_combine && own && Ly.exl3 && nb >= 2 && nh[0] > 0 && F->cpu_pool != nullptr;
+    struct alignas(64) TokRem {
+        std::atomic<int> v;
+    };
+    TokRem tok_rem[kWinMax];
+    if (fused_comb)
+        for (int j = 0; j < nb; ++j) tok_rem[j].v.store(ne[j], std::memory_order_relaxed);
+    const auto run_half_x3 = [&](int h, glmfast::Workers& pool, bool with_tail) {
         const int* hu = half[h];
         const int n = nh[h];
         if (n == 0) return;
         const auto ents = [&](int u, X3Rows* R) {
             for (int k = 0; k < u_n[u]; ++k) R[k] = x3_rows(u_ent[u][k]);
         };
-        x3_jobs(pool, n, n_embd, n_ff, [&](int i, int r, int q) {
+        x3_jobs_tail(pool, n, n_embd, n_ff, [&](int i, int r, int q) {
             const int u = hu[i];
             X3Rows R[kWinMax] = {};
             const float* x[kWinMax];
@@ -3613,39 +3648,49 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         }, [&](int i, int b) {
             const int u = hu[i];
             for (int k = 0; k < u_n[u]; ++k) x3_down_block(x3_rows(u_ent[u][k]), x3_p(u, 2), b);
+        }, with_tail ? nb : 0, [&](int i) {
+            const int u = hu[i];
+            for (int k = 0; k < u_n[u]; ++k)
+                tok_rem[u_ent[u][k] / 8].v.fetch_sub(1, std::memory_order_release);
+        }, [&](int j) {
+            while (tok_rem[j].v.load(std::memory_order_acquire) > 0) glmfast::cpu_relax();
+            float* out = ans[j]->part;
+            const float* dn[8];
+            for (int i = 0; i < ne[j]; ++i) dn[i] = x3_rows(ent[j][i]).dn();
+            win_combine_weighted(n_embd, ne[j], w[j], dn, out);
+            std::atomic_thread_fence(std::memory_order_release);
+            ans[j]->seq = seq[j];
         });
     };
     // half 1 on the second lane, half 0 here on the first lane's pool (its thread is idle: no window token is queued)
     if (own) {
-        if (Ly.exl3) run_half_x3(0, *F->cpu_pool);
+        if (Ly.exl3) run_half_x3(0, *F->cpu_pool, fused_comb);
         else run_half(0, *F->cpu_pool);
     } else {
         std::atomic<int> done{0};
         const std::function<void(glmfast::Workers&)> fn1 = [&](glmfast::Workers& pool) {
-            if (Ly.exl3) run_half_x3(1, pool);
+            if (Ly.exl3) run_half_x3(1, pool, false);
             else run_half(1, pool);
         };
         FastState::WinLane::Job j1;
         j1.fn = &fn1;
         j1.done = &done;
         F->win_lane[1]->push(j1);
-        if (Ly.exl3) run_half_x3(0, *F->win_lane[0]->pool);
+        if (Ly.exl3) run_half_x3(0, *F->win_lane[0]->pool, false);
         else run_half(0, *F->win_lane[0]->pool);
         while (done.load(std::memory_order_acquire) == 0) cpu_relax();
     }
-    for (int j = 0; j < nb; ++j) {
-        float* out = ans[j]->part;
-        const float* dn[8];
-        for (int i = 0; i < ne[j]; ++i)
-            dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
-        for (int r = 0; r < n_embd; ++r) {
-            float m = 0.0f;
-            for (int i = 0; i < ne[j]; ++i) m += w[j][i] * dn[i][r];
-            out[r] = m;
+    if (!fused_comb) {
+        for (int j = 0; j < nb; ++j) {
+            float* out = ans[j]->part;
+            const float* dn[8];
+            for (int i = 0; i < ne[j]; ++i)
+                dn[i] = Ly.exl3 ? x3_rows(ent[j][i]).dn() : C.dn.data() + (size_t) ent[j][i] * n_embd;
+            win_combine_weighted(n_embd, ne[j], w[j], dn, out);
         }
+        std::atomic_thread_fence(std::memory_order_release);
+        for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
     }
-    std::atomic_thread_fence(std::memory_order_release);
-    for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
     F->cpu_experts.fetch_add((uint64_t) nu, std::memory_order_relaxed);
     F->cpu_routes.fetch_add((uint64_t) nb, std::memory_order_relaxed);
     F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
