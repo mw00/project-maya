@@ -251,18 +251,32 @@ both GPUs read and wrote faster; `--mixed-gpus on|off` sets it by hand, `--speed
 
 What to know:
 
-- **Answers** on both GPUs differ from the card alone in the last bits (the helper's GPU rounds as the card does, the
-  CPU lane its own way), so a sentence can be worded differently; they repeat from run to run.
+- **Answers** on both GPUs differ from the card alone, as they do whenever experts move between the CPU and a GPU
+  (the helper's GPU rounds the experts' activations as the card does, the CPU lane its own way), so a sentence can be
+  worded differently; they repeat from run to run. Measured on Maya-L over 1530 positions of text (`--kld`, the card
+  alone as the base): KL divergence 0.024, the same top token 92.0% of the time, perplexity 16.95 against 17.02 -
+  the size of the difference the card alone shows when only its own 943 VRAM experts are computed on the CPU instead
+  (0.024, 93.0%, 16.84).
 - **Memory.** On a Ryzen AI Max the helper takes what the RAM has available less max(8 GB, a tenth of it), after the
-  card's engine has allocated its own: Maya-L's experts are about 79 GB. Linux must let the GPU take that much
+  card's engine has allocated its own: Maya-L's experts are 81.8 GB (82 GB of a 124 GB PC's RAM in use with both
+  engines loaded, 35-50 s to load them). Linux must let the GPU take that much
   ([above](#hy4-flash-on-a-strix-halo--gorgon-halo): `ttm.pages_limit`). Experts that do not fit stay on the CPU.
 - **If the helper fails** - its build missing, its load stopped, no answer to a call - the engine goes on with the
   CPU as before and its log says why; nothing else changes.
 
 Measured on an RTX 3090 (PCIe 4.0 x4) beside a Ryzen AI Max+ 395 / Radeon 8060S, 124 GB, Ubuntu, ROCm SDK 7.14.1,
-on experts of Hy4-flash's shape in Maya-L's format (`hy4_link_gpu_test --bench` against `hy4_lane_bench`, 16 experts
-a token of 512): a token's layer in 0.31 ms on the Radeon against 0.56 ms on the CPU's 16 threads, a 4096-token
-prompt chunk's layer in 68 ms against 517 ms. Not run: a Radeon card as the helper, an AMD card as the lead, Windows.
+Maya-L at a 128K context with MTP drafting, `./maya.sh --bench` (943 of 20,992 routed experts in the card's VRAM,
+the other 20,049 on the CPU's 16 threads or on the Radeon):
+
+| | the card alone | both GPUs |
+|---|---|---|
+| answer speed (3 answers of 256 tokens) | 43.8 tok/s (37.4-44.2) | 62.0 tok/s (54.0-69.2) |
+| prompt speed, 2K-token prompt | 203 tok/s | 665 tok/s |
+| prompt speed, 8K-token prompt | 261 tok/s | 776 tok/s |
+
+One layer's experts alone (`hy4_link_gpu_test --bench` against `hy4_lane_bench`, Maya-L's format, 16 experts a
+token of 512): a token's in 0.31 ms on the Radeon against 0.56 ms on the CPU, a 4096-token prompt chunk's in 68 ms
+against 517 ms. Not run: a Radeon card as the helper, an AMD card as the lead, Windows.
 
 ### Hy4-Flash under Windows (experimental)
 

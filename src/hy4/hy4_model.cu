@@ -923,6 +923,15 @@ struct Model::Impl {
                       lnk.h->load_s, cpu, lnk.prompt ? " and prompt chunks" : "");
         info.push_back(buf);
         std::fprintf(stderr, "maya-hy4: %s\n", buf + 5);
+        // (the lane's own line was written before the helper was known: what the CPU still computes, said there too)
+        for (std::string& line : info)
+            if (line.rfind("INFO CPU lane: ", 0) == 0 && line.find("routed experts in VRAM") != std::string::npos) {
+                std::snprintf(buf, sizeof buf, "INFO CPU lane: %lld of %lld routed experts in VRAM (%.0f%%), %lld on the "
+                              "link's GPU, %lld on %d CPU threads from the model's file", in_vram, all,
+                              100.0 * (double) in_vram / (double) std::max(1LL, all), helper, cpu, lane->threads() + 1);
+                line = buf;
+                break;
+            }
         return true;
     }
     // A call's sums from the helper: the layer's picks (S.h_ids, S.h_w) and latent rows (S.h_lat) lie in the block

@@ -7715,6 +7715,10 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     select_build_backend(cfg.get("backend", "cuda"))
     if cfg.get("backend") == "hip":
         cfg["exe"] = str(bench_exe(cfg))
+    # (Hy4-Flash on both GPUs, "mixed_gpus": true - the benchmark measures what a start runs: serve/hy4_link.py)
+    cfg, link_line = HL.at_start(cfg)
+    if link_line:
+        say("  " + link_line.replace("[maya] ", "", 1))
     port = cfg.get("port") or 8080
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
@@ -7763,6 +7767,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
         gpu_text, driver = MB.gpu_summary(backend, found)
+        if cfg.get("mixed_gpus_active") and HL.is_hy4(cfg):   # (... and the result line names the helper's GPU)
+            gpu_text += " + " + str((HL.helper_gpu(cfg) or {}).get("name") or "an AMD GPU") + " (experts)"
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
