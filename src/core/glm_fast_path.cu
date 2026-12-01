@@ -1141,7 +1141,8 @@ bool Glm5Model::fast_setup(std::string& err) {
         at, (size_t) (2 * F->n_keys + NL * gf::kSpares) * sizeof(unsigned long long));
     F->md.tab = F->tab;
     F->md.n_keys = F->n_keys;
-    F->md.scratch = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
+    const int scr_slots = gf::win_scratch_slots();
+    F->md.scratch = (unsigned long long*) fa_take_b(at, (size_t) scr_slots * sizeof(unsigned long long));
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     for (int b2 = 0; b2 < 2; ++b2) {
         F->pf_buf[b2] = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
@@ -1298,18 +1299,18 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->lp.assign((size_t) NL, FastState::LayerPool{});
     F->slot_of.assign((size_t) NL * g.n_expert, -1);
     if (n_moe > 0) {
-        // the scratch slots: a fetched expert that found no spare lands here (8 = one per routed entry)
+        // the scratch slots: a fetched expert that found no spare lands here (8 by default, 16 with MAYA_GLM_WIN_SCRATCH_16=1)
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
-        if (cudaMalloc(&F->scratch, 16 * sstride) != cudaSuccess) {
+        if (cudaMalloc(&F->scratch, (size_t) scr_slots * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
-        F->scratch_bytes = 16 * sstride;
+        F->scratch_bytes = (size_t) scr_slots * sstride;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
             unsigned long long sp[16];
-            for (int i = 0; i < 16; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
-            cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
+            for (int i = 0; i < scr_slots; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
+            cudaMemcpy(F->md.scratch, sp, (size_t) scr_slots * sizeof(unsigned long long), cudaMemcpyHostToDevice);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a
         // group routes before the group's experts run, so a row's fetched experts cannot share the 8 slots above (the
@@ -1414,12 +1415,13 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaMemGetInfo(&free_b, &total_b);
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
-            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + 8 * sstride);
+            const size_t scr_b = (size_t) scr_slots * sstride;
+            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + scr_b);
             std::fprintf(stderr, "glm fast: CUDA%d VRAM before the expert pool: %.2f of %.2f GB in use - dense weights %.2f, "
                                  "state/KV (%lld ctx) %.2f, activations %.2f, other (context, MTP, scratch, prompt path) "
                                  "%.2f\n", dev_, used / G, (double) total_b / G, (double) w_arena_bytes_ / G,
                          (long long) max_ctx_, (double) state_bytes_ / G,
-                         (double) (sc_bytes_ + F->arena_bytes + 8 * sstride) / G, (used - known) / G);
+                         (double) (sc_bytes_ + F->arena_bytes + scr_b) / G, (used - known) / G);
         }
         // the budget: the free VRAM less the reserve (--vram-reserve-mib), or --expert-cache N's (pool_budget), less
         // what this PC's start and requests allocated after the pool before (#1026: late_read)

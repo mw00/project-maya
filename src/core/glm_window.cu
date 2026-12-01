@@ -648,7 +648,7 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
 // scratch slots are single: a token's are used up before the next token's route.
 // tokens t0 .. t0 + T - 1; part 0: the whole FFN, 1: its front (router, routes, fetches), 2: its back (the experts and
 // the CPU lane's answers) - a staggered window issues another group's attention between the two.  gid: the group
-// (0 / 1: scratch slots 0-3 / 4-7 with a claim word each, so a group's next layer cannot reuse the other's slots)
+// (0 / 1: scratch slots 0-3 / 4-7 for 8 slots, or 0-7 / 8-15 with MAYA_GLM_WIN_SCRATCH_16=1)
 bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::string& err) {
     FastState* F = fast_;
     auto& W = F->win;
@@ -776,7 +776,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             }
             gf::moe_cpu_wait_rows(cw, T, E, s);
         };
-        // this layer's scratch claims (word 1 stays sticky): all 8 slots free, or the group's 4 (words 8 / 9 hold the
+        // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
         // claim words that leave a group only its own slots free)
         unsigned int* scr = W.scr + (gid == 1 ? 2 : 0);
         if (part != 2) {
@@ -789,7 +789,8 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
                           nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
                           scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
-                          g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
+                          g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
+                          gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
             ++F->expected;
             // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
             if (!F->all_resident) {
@@ -1203,12 +1204,18 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         auto& Wm = m->fast_->win;
         if (Wm.scr != nullptr) {
             // the claim and sticky words of both groups; words 8 / 9: the claim words that leave group A slots 0-3
-            // and group B slots 4-7 (a staggered window's layer halves: fast_moe_window)
+            // (0-7 when 16-slot opt-in is enabled) and group B slots 4-7 (8-15) (fast_moe_window)
             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
             if (Wm.scr_h != nullptr) {
-                // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
-                Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
-                Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
+                if (gf::win_scratch_slots() == 16) {
+                    // bits 16-31: the group's own slots in 16-slot mode
+                    Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
+                    Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
+                } else {
+                    // bits 8-15: the group's own slots in default 8-slot mode
+                    Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
+                    Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
+                }
                 cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
                                 m->fast_->cs);
             }

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 namespace maya::kernels::glmf {
@@ -428,6 +429,14 @@ struct MoeResponse {
 constexpr int kRouteNormClamp = 0, kRouteNormHf = 1;
 /// Router (sigmoid + bias, stable top-k, normalised weights - router_sigmoid's arithmetic), the plan
 /// lookup in `tab`, the request publish, and the shared expert's swiglu + q8_1.
+/// Verify-window GPU scratch slot count: 8 by default, 16 when MAYA_GLM_WIN_SCRATCH_16 is set non-zero.
+inline int win_scratch_slots() {
+    static const int n = [] {
+        const char* v = std::getenv("MAYA_GLM_WIN_SCRATCH_16");
+        return (v != nullptr && std::atoi(v) != 0) ? 16 : 8;
+    }();
+    return n;
+}
 void moe_route(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
                int layer, const float* x, int n_embd, const MoeDev& d, const float* sh_gate, const float* sh_up,
                float sh_limit, int n_ff_sh, void* sh_hq, cudaStream_t s, const float* pred_logits = nullptr,
@@ -435,7 +444,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
