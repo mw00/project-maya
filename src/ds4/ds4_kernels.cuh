@@ -574,6 +574,10 @@ struct HcPost {
 };
 /// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
 /// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
+/// (DS4_LATE_POST) add_part_rows and then hc_post(y = out, hp) in one launch, the same bits; false (nothing launched) where
+/// it does not cover the case
+bool late_post(float* out, int T, int dim, const float* part, size_t stride, const int* flag, const HcPost& hp,
+               cudaStream_t s);
 bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                     const HcPost& hp);
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);

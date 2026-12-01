@@ -1469,6 +1469,9 @@ struct Model::Impl {
     // DS4_AR_POST=1 (opt-in): the attention's hc_post in its all-reduce's sums (allreduce_post, DS4_AR2's two members) -
     // hc_post_kernel's expression on each summed value, the same bits, a launch fewer; not with hc_side or ablation
     bool ar_post = false;
+    // DS4_LATE_POST=1 (opt-in): the late answer's add (add_part_rows) and the MoE's hc_post in one launch (late_post), the
+    // same bits; not with hc_side or ablation
+    bool late_post_on = false;
     // (DS4_HC_FUSE) whether the fused split rounds x to int8 for the GEMVs after it: a GGUF's, whose q8 GEMVs take the
     // rows (PreQ8).  An EXL3 pack's GEMVs take x as F32, so there the fused launch writes x alone: the split, the norm
     // and the pre copy in one launch instead of three, the same bits (hc_fuse_check compares them, without the GEMVs)
@@ -3922,6 +3925,14 @@ struct Model::Impl {
                 err = "DS4_ATTN_PF needs DS4_MOE_LATE_PART=1";
                 return false;
             }
+        }
+        if (const char* v = ds4_env("DS4_LATE_POST")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_LATE_POST=") + v + ": 1 or 0";
+                return false;
+            }
+            late_post_on = v[0] == '1';
+            if (late_post_on) std::fprintf(stderr, "ds4: the late answer's add and the MoE's hc_post in one launch (DS4_LATE_POST=1)\n");
         }
         if (const char* v = ds4_env("DS4_AR_POST")) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
@@ -23574,11 +23585,23 @@ struct Model::Impl {
                                       : nullptr;
                 if (ps != nullptr) wait_seq_pf(&resps[slot].seq, sq, *ps, d.pf_stop, ++d.pf_tok, d.pf_blocks, s);
                 else wait_seq(&resps[slot].seq, sq, s);
-                add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             }
+            // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
+            bool lp = false;
+            if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+                HcPost hp;
+                hp.res = d.h;
+                hp.post = d.f_post;
+                hp.comb = d.f_comb;
+                hp.dim = D;
+                hp.hc = H;
+                hp.out = d.h2;
+                lp = late_post(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, hp, s);
+            }
+            if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
