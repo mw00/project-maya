@@ -37,8 +37,8 @@ __dpct_inline__ sycl::uint2 lat8_q4(uint32_t w, sycl::half2 d) {
     const sycl::half2 bias =
         sycl::half2(sycl::bit_cast<sycl::half, unsigned short>(0x6480),
                     sycl::bit_cast<sycl::half, unsigned short>(0x6480)); // 1152
-    const sycl::half2 a = *(const sycl::half2 *)&lo - bias * d;
-    const sycl::half2 b = *(const sycl::half2 *)&hi - bias * d;
+    const sycl::half2 a = (*(const sycl::half2 *)&lo - bias) * d;
+    const sycl::half2 b = (*(const sycl::half2 *)&hi - bias) * d;
 #if defined(MAYA_LAT8_UNSIGNED_ZEROS)
     // a code 0 times a negative scale is -0 in FP16 and +0 through AMD's F32 product: a zero half loses its sign
     // (only a code 0 makes a zero here - a normal scale times any other code is a normal number).  CDNA3 and CDNA4 (gfx942, gfx950)

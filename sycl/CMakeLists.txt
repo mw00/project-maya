@@ -416,7 +416,8 @@ if(MAYA_SYCL_PARITY)
 
   # --- the GLM engine's GPU tests (the label sycl_glm) -------------------------------------------------------
   # maya's own tests of the GLM engine, on twins of their sources, registered as maya registers them. `ctest -L
-  # sycl_glm` runs these four and the engine's three parity programs above.
+  # sycl_glm` runs every test with that label: these, the engine's three parity programs above, and maya's other GLM
+  # tests registered below.
   if(MAYA_SYCL_ENGINE)
     foreach(_t glm_layer_parity glm_kv_stream_parity glm_dsa_parity)
       set_property(TEST ${_t} APPEND PROPERTY LABELS sycl_glm)
@@ -427,6 +428,14 @@ if(MAYA_SYCL_PARITY)
     target_link_libraries(glm_layer_graph_test PRIVATE maya_sycl_kernels)
     add_test(NAME glm_layer_graph_test COMMAND glm_layer_graph_test)
     set_tests_properties(glm_layer_graph_test PROPERTIES LABELS sycl_glm TIMEOUT 60 SKIP_RETURN_CODE 77)
+
+    # maya's tests/glm_lat8_test.cu on the port's reader of the INT8 latent records: every code with every finite FP16
+    # scale, bit for bit. It needs a GPU and no model.
+    maya_sycl_resolve(_twin tests/glm_lat8_test.dp.cpp)
+    add_executable(glm_lat8_test ${_twin})
+    target_link_libraries(glm_lat8_test PRIVATE maya_sycl_kernels)
+    add_test(NAME glm_lat8_test COMMAND glm_lat8_test)
+    set_tests_properties(glm_lat8_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
 
     maya_sycl_resolve(_src src/core/glm_model_test.cpp)
     add_executable(glm_model_test ${_src})

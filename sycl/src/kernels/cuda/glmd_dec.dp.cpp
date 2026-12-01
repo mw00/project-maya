@@ -78,8 +78,8 @@ __dpct_inline__ void dec4(uint32_t w, sycl::half2 sc2, uint32_t &lo,
     const sycl::half2 off =
         sycl::float2(1152.0f, 1152.0f)
             .convert<sycl::half, sycl::rounding_mode::rte>();
-    const sycl::half2 h0 = *(const sycl::half2 *)&p0 - off * sc2;
-    const sycl::half2 h1 = *(const sycl::half2 *)&p1 - off * sc2;
+    const sycl::half2 h0 = (*(const sycl::half2 *)&p0 - off) * sc2;
+    const sycl::half2 h1 = (*(const sycl::half2 *)&p1 - off) * sc2;
     lo = *(const uint32_t*) &h0;
     hi = *(const uint32_t*) &h1;
 }

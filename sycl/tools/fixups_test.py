@@ -1242,11 +1242,58 @@ class EngineHostCode(unittest.TestCase):
                 "                    sm +\n"
                 "                        dpct_placeholder /* total share local memory size */) ==\n"
                 "                    0;\n")
-        first, again, fixed = self.with_fragment("void f(int per, int sm) {\n" + call + call + "}\n",
+        # the fragment's other rule needs its text here too: a rule that finds neither its text nor what it becomes
+        # stops the tool
+        dec4 = ("void dec4(uint32_t w, sycl::half2 sc2, uint32_t& lo, uint32_t& hi) {\n"
+                "    const sycl::half2 h0 = *(const sycl::half2 *)&p0 - off * sc2;\n"
+                "    const sycl::half2 h1 = *(const sycl::half2 *)&p1 - off * sc2;\n"
+                "}\n")
+        first, again, fixed = self.with_fragment("void f(int per, int sm) {\n" + call + call + "}\n" + dec4,
                                                  "src/kernels/cuda/glmd_dec.dp.cpp")
         self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
         self.assertEqual(fixed.count("kThreads,\n                    sm) ==\n                    0;"), 2)
         self.assertNotIn("dpct_placeholder", fixed)
+
+    def test_the_latent_records_four_codes_are_less_the_bias_before_they_take_the_scale(self):
+        """glm_lat8.dp.hpp: __hmul2(__hsub2(lo, bias), d) came out as `lo - bias * d`, the product binding first."""
+        tool = ("__dpct_inline__ sycl::uint2 lat8_q4(uint32_t w, sycl::half2 d) {\n"
+                "    const sycl::half2 bias =\n"
+                "        sycl::half2(sycl::bit_cast<sycl::half, unsigned short>(0x6480),\n"
+                "                    sycl::bit_cast<sycl::half, unsigned short>(0x6480)); // 1152\n"
+                "    const sycl::half2 a = *(const sycl::half2 *)&lo - bias * d;\n"
+                "    const sycl::half2 b = *(const sycl::half2 *)&hi - bias * d;\n"
+                "    return sycl::uint2(*(const unsigned *)&a, *(const unsigned *)&b);\n"
+                "}\n")
+        header = "src/kernels/cuda/glm_lat8.dp.hpp"
+        with scratch_sycl(self.HEAD + tool, twin_path=header) as root:
+            into = root / "tools/fixups.d" / (header + ".py")
+            into.parent.mkdir(parents=True)
+            shutil.copy(TOOLS / "fixups.d" / (header + ".py"), into)
+            first, again = run_fixups(root, header), run_fixups(root, header)
+            self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+            fixed = (root / header).read_text()
+        self.assertEqual(fixed.count("    const sycl::half2 a = (*(const sycl::half2 *)&lo - bias) * d;\n"
+                                     "    const sycl::half2 b = (*(const sycl::half2 *)&hi - bias) * d;\n"), 1)
+        self.assertNotIn(" - bias * d", fixed)
+
+    def test_the_decoders_four_codes_by_the_same_difference(self):
+        """glmd_dec.dp.cpp: dec4's __hmul2(__hsub2(p0, off), sc2), the product binding first in the same way."""
+        call = ("                dpct::experimental::calculate_max_active_wg_per_xecore(&per, kThreads,\n"
+                "                    sm +\n"
+                "                        dpct_placeholder /* total share local memory size */) ==\n"
+                "                    0;\n")
+        first, again, fixed = self.with_fragment(
+            "void f(int per, int sm) {\n" + call + "}\n"
+            "void dec4(uint32_t w, sycl::half2 sc2, uint32_t& lo, uint32_t& hi) {\n"
+            "    const sycl::half2 h0 = *(const sycl::half2 *)&p0 - off * sc2;\n"
+            "    const sycl::half2 h1 = *(const sycl::half2 *)&p1 - off * sc2;\n"
+            "    lo = *(const uint32_t *)&h0;\n"
+            "    hi = *(const uint32_t *)&h1;\n"
+            "}\n", "src/kernels/cuda/glmd_dec.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        self.assertEqual(fixed.count("    const sycl::half2 h0 = (*(const sycl::half2 *)&p0 - off) * sc2;\n"
+                                     "    const sycl::half2 h1 = (*(const sycl::half2 *)&p1 - off) * sc2;\n"), 1)
+        self.assertNotIn(" - off * sc2", fixed)
 
     def test_a_kernel_question_the_vendored_runtime_cannot_answer(self):
         first, again, fixed = self.with_fragment(

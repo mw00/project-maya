@@ -377,6 +377,13 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   conversion is `sycl::vec<double, 1>{x}.convert<...>()[0]`: a comma inside a template's list is not the next
   argument's. The call rules' splitting of arguments learned that on 2026-11-30, after one of `__fadd_rn`'s
   arguments came out as `sycl::vec<double`.
+- An intrinsic inside another, where the tool's operators bind as they will (`glm_lat8.dp.hpp.py` and
+  `glmd_dec.dp.py`, since 2026-12-01): `__hmul2(__hsub2(lo, bias), d)` came out as `lo - bias * d`, the product
+  first where the intrinsic subtracts first. It is how the INT8 latent records' four codes take their scale (`lo` is
+  a code's half, 1152 + q), so every latent the batched prompt kernels read came out near 1151, and the first
+  prompt through the batched path on this port attended to those. maya's own test of the reader,
+  `tests/glm_lat8_test.cu`, is `sycl/tests/glm_lat8_test.dp.cpp` (`glm_lat8_test`, the label `sycl_glm`): every code
+  with every finite FP16 scale, bit for bit; on the twin as the tool wrote it 14,779,052 words differ.
 - The card's compiler on a lane sum, where the tool's text is faithful (26): a floating-point sum over an
   exclusive-or tree of lane exchanges that lies inside one 16-lane half of the sub-group is compiled as a tree of
   neighbours - another association, so other last bits - where maya's CPU lane reproduces the written order (ds4's
