@@ -2094,6 +2094,22 @@ struct OffState {
     // (prompts: the staging slots as a ring - an event a slot for its copy, one for the expert that read it)
     std::vector<std::vector<cudaEvent_t>> ring_free, ring_full;
     std::vector<int> ring_hand;
+    // (the recent experts, IK2_RECENT: a pool's slots from ring_n on are kept - the last tokens' fetched experts stay
+    //  there for the next tokens, and a prompt reads them in place as it reads the tier's, its ring then the slots
+    //  before ring_n alone.  ring_n: a pool's whole staging where nothing is kept.  keep_tag / keep_loc: the host's
+    //  copy of the kept slots' tags, read from the device when a prompt pass begins - an expert key's kept slot, -1)
+    std::vector<int> ring_n;
+    bool keep = false;
+    bool keep_dirty = true;   // (tokens ran since the host read the kept slots' tags)
+    std::vector<std::vector<int>> keep_tag;
+    std::vector<int> keep_loc;
+    // (a prompt pass keeps its own misses there too: a miss of a layer a token visits more often than the layer of a
+    //  kept expert takes that expert's slot instead of a ring slot - the copy it needed anyway - and the pass's later
+    //  visits of the layer read it in place.  vis: a layer's visits a token; keep_low: a pool's kept slots, the
+    //  fewest visits first, as the pass's start found them; keep_low_at: the next of them)
+    std::vector<int> vis;
+    std::vector<std::vector<int>> keep_low;
+    std::vector<int> keep_low_at;
     k::OffFetch* fl = nullptr;
     // (drafting on the offload path: a verify window's staging - a pool a slot size of kOffWin slots, its own so
     //  that the tokens' and the prompts' ring stay as they are - and its copies' lists)
@@ -2293,8 +2309,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (!W.cnt[e]) continue;
                 const int s = XC.loc[(size_t) l * c.E + e];
                 if ((p1 && p1skip[e]) || (px && g_pfx_own[e] > 0)) continue;   // (GPU 1's / another GPU's)
+                const int ks = s < 0 && g_offs.keep ? g_offs.keep_loc[(size_t) l * c.E + e] : -1;
                 if (s >= 0) X.slot_ptrs[e] = P.data + (size_t) s * P.slot_bytes, X.hit_exps.push_back(e);
-                else X.miss_exps.push_back(e);
+                else if (ks >= 0) {   // (a kept staging slot: read in place, as the tier's)
+                    const auto& sk = g_offs.stage[g_offs.pool[l]];
+                    X.slot_ptrs[e] = sk.data + (size_t) ks * sk.sb, X.hit_exps.push_back(e);
+                } else X.miss_exps.push_back(e);
             }
             XC.hits += X.hit_exps.size(), XC.misses += X.miss_exps.size();
         } else {
@@ -2401,14 +2421,39 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             // before it there has run (its event); index order kept, so the sums do not depend on the tier.
             const int pi = g_offs.pool[l];
             const auto& st = g_offs.stage[pi];
+            const int ring_n = g_offs.ring_n[pi];   // (the slots from there on: the kept experts, not the ring's)
             auto& rf = g_offs.ring_free[pi];
             auto& rc = g_offs.ring_full[pi];
-            int issued = 0;
+            int issued = 0, ring_out = 0;   // (ring_out: the ring's slots copied to, their experts not run yet)
+            bool kept_new = false;
             X.miss_pos.assign(c.E, -1);
-            auto issue = [&]() {
+            // (the recent experts: the next miss into a kept slot whose expert's layer a token visits less often than
+            //  this one - not this layer's then, and every read of it queued before now is waited for)
+            auto issue_keep = [&]() {
+                if (!g_offs.keep || g_offs.keep_low_at[pi] >= (int) g_offs.keep_low[pi].size()) return false;
+                const int i = g_offs.keep_low[pi][(size_t) g_offs.keep_low_at[pi]];
+                const int old = g_offs.keep_tag[pi][(size_t) i];
+                if ((old >= 0 ? g_offs.vis[(size_t) (old / c.E)] : 0) >= g_offs.vis[(size_t) l]) return false;
+                ++g_offs.keep_low_at[pi];
+                const int e = X.miss_exps[issued++];
+                const int r = ring_n + i;
+                uint8_t* dst = st.data + (size_t) r * st.sb;
+                if (cst != g_s) {
+                    CU(cudaEventRecord(rf[r], g_s));
+                    CU(cudaStreamWaitEvent(cst, rf[r], 0));
+                }
+                XC.copy_in(Ly, e, dst, cst);
+                if (cst != g_s) CU(cudaEventRecord(rc[r], cst));
+                if (old >= 0) g_offs.keep_loc[(size_t) old] = -1;
+                g_offs.keep_tag[pi][(size_t) i] = l * c.E + e, g_offs.keep_loc[(size_t) l * c.E + e] = r;
+                X.slot_ptrs[e] = dst;
+                X.miss_pos[e] = r;
+                return kept_new = true;
+            };
+            auto issue_ring = [&]() {
                 const int e = X.miss_exps[issued++];
                 const int r = g_offs.ring_hand[pi];
-                g_offs.ring_hand[pi] = (r + 1) % st.n;
+                g_offs.ring_hand[pi] = (r + 1) % ring_n;
                 uint8_t* dst = st.data + (size_t) r * st.sb;
                 if (cst != g_s) CU(cudaStreamWaitEvent(cst, rf[r], 0));
                 XC.copy_in(Ly, e, dst, cst);
@@ -2416,14 +2461,20 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 X.slot_ptrs[e] = dst;
                 X.miss_pos[e] = r;
             };
+            auto issue = [&]() {   // (false: the ring is full and no kept slot is this miss's)
+                if (issue_keep()) return true;
+                if (ring_out >= ring_n) return false;
+                issue_ring(), ++ring_out;
+                return true;
+            };
 #ifdef MAYA_USE_HIP
-            if (d < 0 && st.n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
+            if (d < 0 && ring_n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
                 // (AMD matrix cores, as the resident path's prompt: the layer's experts in batches of up to half the
                 //  ring's misses - the next batch's copies in flight while one runs - each tile one expert's rows, so
                 //  the same sums as with every expert in VRAM; one combine at the end in expert order)
                 RdnaMoe& R = rdna_moe(S, c.E, C, F);
                 int* th = R.tiles_h[ps];
-                const int half = std::max(1, st.n / 2);
+                const int half = std::max(1, ring_n / 2);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
@@ -2437,7 +2488,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                     for (int i = b ? b_end[b - 1] : 0; i < b_end[b]; ++i)
                         if (!X.slot_ptrs[used[i]]) {
                             while (X.miss_exps[issued] != used[i]) ++issued;   // (index order: the next miss)
-                            issue();
+                            issue_ring();
                         }
                 };
                 gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, R.x16);
@@ -2471,12 +2522,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                             if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
                 }
                 k::moe_rows_combine(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
-                if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (no decode copy left there)
+                if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
                 X.pf_layers[l % Work::kPfRing] = -1;
                 return;
             }
 #endif
-            while (issued < std::min(n_miss, st.n)) issue();
+            while (issued < n_miss && issue()) {}
             XC.t_up += now() - tu;
             for (int e = 0; e < c.E; ++e) {
                 if (!W.cnt[e] || (p1 && p1skip[e])) continue;
@@ -2490,10 +2541,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 run_exp(e);
                 if (r >= 0) {
                     if (cst != g_s) CU(cudaEventRecord(rf[r], g_s));
-                    if (issued < n_miss) issue();
+                    if (r < ring_n) --ring_out;
+                    while (issued < n_miss && issue()) {}
                 }
             }
-            if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (no decode copy left there)
+            if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
+            if (kept_new)   // (the kept slots' new experts: their tags, for the tokens' plans)
+                CU(cudaMemcpyAsync(st.tag + ring_n, g_offs.keep_tag[pi].data(), g_offs.keep_tag[pi].size() * 4,
+                                   cudaMemcpyHostToDevice, g_s));
             return;
         }
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
@@ -5252,7 +5307,8 @@ void lend_grow(Model& M, int end) {
     }
     std::vector<int> cand;
     for (int key = 0; key < c.n_layer * c.E; ++key)
-        if (EC.loc[key] < 0 && !g_lend.placed[key]) cand.push_back(key);
+        if (EC.loc[key] < 0 && !g_lend.placed[key] && !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0))
+            cand.push_back(key);   // (not the recent experts' kept ones: in VRAM as the prompt left them)
     if (g_tier_rank.size() == (size_t) c.n_layer * c.E)   // (the tier's whole-layer order: the next in it first)
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
     else
@@ -5290,9 +5346,40 @@ void lend_grow(Model& M, int end) {
                     g_lend.floor);
 }
 
+// The recent experts (IK2_RECENT), a prompt pass's start on GPU 0: the kept staging slots' tags as the tokens left
+// them, read once - the pass then reads those experts in place (run_prefill_moe).  Nothing writes a kept slot while
+// a pass runs: the tokens' plans alone do.
+void off_keep_sync(int E) {
+    if (!g_offs.keep || !g_offs.keep_dirty) return;   // (no token since the last pass: the host's copy is right)
+    g_offs.keep_dirty = false;
+    for (size_t pi = 0; pi < g_offs.stage.size(); ++pi) {
+        const auto& st = g_offs.stage[pi];
+        auto& kt = g_offs.keep_tag[pi];
+        if (kt.empty()) continue;
+        const int r0 = g_offs.ring_n[pi];
+        for (int t : kt)
+            if (t >= 0) g_offs.keep_loc[(size_t) t] = -1;
+        CU(cudaMemcpyAsync(kt.data(), st.tag + r0, kt.size() * 4, cudaMemcpyDeviceToHost, g_s));
+        CU(cudaStreamSynchronize(g_s));
+        for (size_t i = 0; i < kt.size(); ++i)
+            if (kt[i] >= 0 && kt[i] < (int) g_offs.keep_loc.size() && (int) (kt[i] / E) < (int) g_offs.pool.size() &&
+                g_offs.pool[(size_t) (kt[i] / E)] == (int) pi)
+                g_offs.keep_loc[(size_t) kt[i]] = r0 + (int) i;
+            else
+                kt[i] = -1;
+        auto& lo = g_offs.keep_low[pi];
+        lo.resize(kt.size());
+        for (size_t i = 0; i < kt.size(); ++i) lo[i] = (int) i;
+        auto val = [&](int i) { return kt[(size_t) i] >= 0 ? g_offs.vis[(size_t) (kt[(size_t) i] / E)] : 0; };
+        std::stable_sort(lo.begin(), lo.end(), [&](int a, int b) { return val(a) < val(b); });
+        g_offs.keep_low_at[pi] = 0;
+    }
+}
+
 // a token's, a window's or a chunk's start (positions up to end written): lent experts that near given back first;
 // a batch that landed taken into the tables, the next one started
 inline void lend_check(Model& M, int end, bool token = false) {
+    if (token) g_offs.keep_dirty = true;   // (a token's or a window's plans move the kept slots)
     if (!g_lend.on) return;
     if (token && g_lend.want >= 0) {
         const int w = std::max(g_lend.want, end);
@@ -6709,6 +6796,7 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
 // one step of T rows (sorted by slot): tok[t] at pos[t] in slot sl[t] -> am[t] each row's argmax (and with cand its
 // candidates: par_cands)
 void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bool cand, int* am) {
+    g_offs.keep_dirty = true;
     const Config& c = M.c;
     if (T < 1 || T > kParMax) die("par_step: 1 .. 8 rows");
     if (!g_parb.ready) par_init(M);
@@ -7306,6 +7394,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);   // (run_layer_attn's staged chunks)
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
     use_dev(M.L[0].dev);
+    off_keep_sync(c.E);
     Work* Wp = &dev_work(g_cur);
     ExpertCache* ECp = &dev_cache(g_cur);
 #define W (*Wp)
@@ -8063,6 +8152,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     const int C = c.C;
     lend_check(M, pos0 + T);
     use_dev(M.L[0].dev);
+    off_keep_sync(c.E);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
     const bool taps = drafter && g_taps;
@@ -10707,19 +10797,8 @@ int main(int argc, char** argv) {
             g_offs.pool[l] = (int) (it - sizes.begin());
             if (it == sizes.end()) sizes.push_back(sb);
         }
-        const int n_st0 = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : 2 * c.K);
-        // IK2_RECENT=N (off by default): N staging slots in all, dealt over the slot sizes by the layer visits a token
-        // makes with each - the staging then keeps the last tokens' misses (a token picks many of the experts the one
-        // before it picked), not the last two visits' alone.  Their bytes come out of the tier.  The same answers:
-        // an expert's bytes are the same wherever they sit.
-        const int recent = getenv("IK2_RECENT") ? std::atoi(getenv("IK2_RECENT")) : 0;
-        std::vector<int> pool_vis(sizes.size(), 0);
-        for (const auto& Vi : M.V) ++pool_vis[(size_t) g_offs.pool[Vi.l]];
-        for (size_t pi = 0; pi < sizes.size(); ++pi) {
-            const size_t sb = sizes[pi];
-            const int n_st = recent > 0 && !M.V.empty()
-                                 ? std::max(n_st0, (int) ((long long) recent * pool_vis[pi] / (long long) M.V.size()))
-                                 : n_st0;
+        const int n_st = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : 2 * c.K);
+        for (size_t sb : sizes) {
             k::OffStage st;
             st.sb = sb, st.n = n_st;
             st.data = dalloc<uint8_t>((size_t) n_st * sb);
@@ -10736,6 +10815,7 @@ int main(int argc, char** argv) {
                 CU(cudaEventCreateWithFlags(&b[i], cudaEventDisableTiming));
             }
             g_offs.ring_free.push_back(a), g_offs.ring_full.push_back(b), g_offs.ring_hand.push_back(0);
+            g_offs.ring_n.push_back(n_st);
         }
         g_offs.fl = dalloc<k::OffFetch>(1);
         if (g_off_draft) {   // (the verify window's staging and lists)
@@ -10959,7 +11039,70 @@ int main(int argc, char** argv) {
         }
         g_tier_rank = tier_rank;
     }
-    EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, off_value.empty() ? nullptr : &off_value,
+    // The recent experts (one GPU, the bus-fetch decode mode - mode A): a part of the tier's room goes to staging
+    // slots that keep the last tokens' fetched experts - a token picks many of the experts the tokens before it
+    // picked, and the tier's order is the profile's, not the answer's.  A prompt reads a kept expert in place, as it
+    // reads the tier's, so it copies as many experts as before; the kept slots start as the tier's next experts, so
+    // the card holds what it held.  The same answers: an expert's bytes are the same wherever they sit.
+    // How many: IK2_RECENT_PCT percent (25) of the room, at most the bytes of the experts the room does not hold -
+    // nothing where every expert is in VRAM - dealt over the slot sizes by the layer visits a token makes with each.
+    // Off by default (IK2_RECENT=1: on): the tokens replace kept experts a prompt then copies again, once a prompt -
+    // 1 to 2% of a 2K / 8K prompt's time on a 10 / 8 GB card against +25 to +45% decode.  For mode A; not for lane
+    // parity (a smaller tier costs it more than the kept experts give back), never on a split, with KV streaming or
+    // with drafting on this path.  =N (2 or more): N staging slots in all (tests).
+    size_t tier_budget = budget;
+    if (g_off_want && d == 0 && !g_offs.stage.empty() && !g_two.want && !dual() && !g_kv_streaming && !g_off_draft &&
+        !g_off_measure && !M.V.empty()) {
+        const char* re = getenv("IK2_RECENT");
+        const int rv = re && *re ? std::atoi(re) : -1;
+        const bool on = rv >= 1;
+        if (on) {
+            const size_t n_pool = g_offs.stage.size();
+            std::vector<long long> vis(n_pool, 0), have(n_pool, 0);
+            for (const auto& Vi : M.V) ++vis[(size_t) g_offs.pool[Vi.l]];
+            size_t all_b = 0;
+            long long vis_b = 0;
+            for (int l = 0; l < c.n_layer; ++l) all_b += (size_t) c.E * M.L[l].slot_bytes, have[(size_t) g_offs.pool[l]] += c.E;
+            for (size_t pi = 0; pi < n_pool; ++pi) vis_b += vis[pi] * (long long) g_offs.stage[pi].sb;
+            const double pct = getenv("IK2_RECENT_PCT") ? std::min(90.0, std::max(0.0, std::atof(getenv("IK2_RECENT_PCT")))) : 25.0;
+            const size_t keep_b = all_b > budget ? std::min((size_t) (budget * (pct / 100.0)), all_b - budget) : 0;
+            size_t took = 0;
+            int n_keep = 0;
+            g_offs.keep_tag.assign(n_pool, {});
+            for (size_t pi = 0; pi < n_pool && vis_b > 0; ++pi) {
+                k::OffStage& st = g_offs.stage[pi];
+                long long nk = rv >= 2 ? (long long) rv * vis[pi] / (long long) M.V.size() - st.n
+                                       : (long long) keep_b * vis[pi] / vis_b;
+                nk = std::min(nk, have[pi]);
+                if (nk <= 0 || took + (size_t) nk * st.sb > budget / 10 * 9) continue;
+                cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used);
+                const int n = st.n + (int) nk;
+                st.data = dalloc<uint8_t>((size_t) n * st.sb);
+                st.tag = dalloc<int>(n);
+                st.used = dalloc<uint32_t>(n);
+                CU(cudaMemsetAsync(st.tag, 0xff, (size_t) n * 4, g_s));
+                CU(cudaMemsetAsync(st.used, 0, (size_t) n * 4, g_s));
+                for (int i = st.n; i < n; ++i) {
+                    cudaEvent_t a, b;
+                    CU(cudaEventCreateWithFlags(&a, cudaEventDisableTiming));
+                    CU(cudaEventCreateWithFlags(&b, cudaEventDisableTiming));
+                    g_offs.ring_free[pi].push_back(a), g_offs.ring_full[pi].push_back(b);
+                }
+                st.n = n;
+                g_offs.keep_tag[pi].assign((size_t) nk, -1);
+                took += (size_t) nk * st.sb, n_keep += (int) nk;
+            }
+            if (n_keep) {
+                g_offs.keep = true;
+                g_offs.vis.assign((size_t) c.n_layer, 0);
+                for (const auto& Vi : M.V) ++g_offs.vis[(size_t) Vi.l];
+                g_offs.keep_low.assign(n_pool, {}), g_offs.keep_low_at.assign(n_pool, 0);
+                g_offs.keep_loc.assign((size_t) c.n_layer * c.E, -1);
+                tier_budget = budget - took;
+            }
+        }
+    }
+    EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, tier_budget, off_value.empty() ? nullptr : &off_value,
             tier_order.empty() ? nullptr : &tier_order);
     if (g_off_want && d == 0) g_lend.value = off_value;
     std::printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
@@ -11291,6 +11434,7 @@ int main(int argc, char** argv) {
                     for (auto& st : *v) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
                     v->clear();
                 }
+                g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
                 std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for the "
@@ -11447,6 +11591,34 @@ int main(int argc, char** argv) {
                     "memory through %zu staging pools (%.2f GiB); tokens take the resident path's launches%s\n",
                     n_tier, c.n_layer * c.E, EC.total_bytes() / 1073741824.0, g_offs.stage.size(), st_b / 1073741824.0,
                     g_graph ? ", a CUDA graph each" : "");
+        if (g_offs.keep) {   // (the recent experts' slots: the tier's next experts to begin with, their tags set)
+            int n_keep = 0;
+            size_t keep_b = 0;
+            for (size_t pi = 0; pi < g_offs.stage.size(); ++pi) {
+                const auto& st = g_offs.stage[pi];
+                auto& kt = g_offs.keep_tag[pi];
+                if (kt.empty()) continue;
+                std::vector<int> idx;
+                for (int l = 0; l < c.n_layer; ++l)
+                    if (g_offs.pool[l] == (int) pi)
+                        for (int e = 0; e < c.E; ++e)
+                            if (EC.loc[(size_t) l * c.E + e] < 0) idx.push_back(l * c.E + e);
+                if (!off_value.empty())
+                    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+                const int r0 = g_offs.ring_n[pi];
+                for (size_t i = 0; i < kt.size() && i < idx.size(); ++i) {
+                    const int key = idx[i];
+                    EC.copy_in(M.L[key / c.E], key % c.E, st.data + (size_t) (r0 + (int) i) * st.sb, g_s);
+                    kt[i] = key;
+                }
+                CU(cudaMemcpyAsync(st.tag + r0, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice, g_s));
+                CU(cudaStreamSynchronize(g_s));
+                n_keep += (int) kt.size(), keep_b += kt.size() * st.sb;
+            }
+            std::printf("recent experts: %d staging slots (%.2f GiB of the tier's room) keep the last tokens' fetched "
+                        "experts; a prompt reads them in place%s\n", n_keep, keep_b / 1073741824.0,
+                        g_lane ? " (lane parity decodes here: IK2_RECENT=0 gives the tier its room back)" : "");
+        }
         hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
