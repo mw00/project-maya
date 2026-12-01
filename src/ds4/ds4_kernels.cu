@@ -3268,6 +3268,17 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
     }
 }
 
+__global__ void helper_widen_kernel(const uint16_t* src, float* dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
+}
+__global__ void helper_add_rows_kernel(float* dst, const uint16_t* src, const int* rows, int dim) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x), t = (int) blockIdx.y;
+    const int row = rows[(size_t) t * kPicks];
+    if (i < dim && row >= 0)
+        dst[(size_t) t * dim + i] += __half2float(__ushort_as_half(src[(size_t) row * dim + i]));
+}
+
 __global__ void signal_seq_kernel(unsigned* flag, unsigned seq) {
     __threadfence_system();
     *(volatile unsigned*) flag = seq;
@@ -3957,6 +3968,12 @@ void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s) { pdl_launc
 void helper_take(const Req* req, unsigned seq, int k, int dim, const unsigned long long* tab, int n,
                  unsigned long long* plan, float* w, float* x, unsigned* ack, const unsigned* quit, cudaStream_t s) {
     helper_take_kernel<<<1, 256, 0, s>>>(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
+}
+void helper_widen_f16(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
+    helper_widen_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(src, dst, n);
+}
+void helper_add_rows(float* dst, const uint16_t* src, const int* rows, int T, int dim, cudaStream_t s) {
+    helper_add_rows_kernel<<<dim3((dim + 255) / 256, T), 256, 0, s>>>(dst, src, rows, dim);
 }
 void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s) { signal_seq_kernel<<<1, 1, 0, s>>>(flag, seq); }
 void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, cdiv(T * 8, 128), 128, 0, s, pre, T); }
@@ -5343,4 +5360,3 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
 }
 
 }  // namespace strata::ds4
-

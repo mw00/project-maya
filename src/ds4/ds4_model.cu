@@ -3650,6 +3650,7 @@ struct Model::Impl {
             err = "DS4_RHELPER and DS4_RHELPER_SERVE: one of them";
             return false;
         }
+        if (!rh_pool_config(ids.size(), err)) return false;
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
@@ -4831,12 +4832,16 @@ struct Model::Impl {
         }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
+        if (!rh_pool_prompt_alloc(err)) return false;
+        if (!rh_pool_read_residency(err)) return false;
         if (!place_experts(err)) return false;
+        if (!rh_pool_write_residency(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
         if (!load_experts(err)) return false;
         if (!lent_ram_init(err)) return false;
         // (MAYA_MIXED_HELPER: the other engine's experts - after the loads, which would copy a helper's into its pool)
         if (rh_lead && !rh_lead_select(err)) return false;
+        if (!rh_pool_connect(err)) return false;
         if (copy_swap && copy_mode) {   // (DS4_COPY_SWAP: after the copies)
             if (const char* v = cs_env("COPY_SWAP_MARGIN")) cs_margin = (float) std::atof(v);
             if (const char* v = cs_env("COPY_SWAP_EVERY")) cs_every = std::max(1, std::atoi(v));
@@ -6497,6 +6502,7 @@ struct Model::Impl {
         const bool early = c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
         for (int e : l.host_list) {
             if (!early) break;
+            if (rh_pool_prompt_owner(c, l, e, T) >= 0) continue;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
             const double q = p >= 1.0 ? 1.0 : 1.0 - std::exp(picks * std::log1p(-p));
             if (q >= spec_q && spec_q <= 1.0) cand.push_back({q, e});
@@ -6518,7 +6524,8 @@ struct Model::Impl {
         c.it_spec += cand.size();
     }
     // (chunk k, layer il) routed (bounds b by virtual slot): the rest of its picks after its likely ones
-    void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b) {
+    void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b,
+                   const std::vector<char>* offloaded) {
         const Layer& l = L[(size_t) il];
         const int mi = flow_mi(c, l);
         const int* vs = member(l, mi).vs_pin;
@@ -6528,6 +6535,7 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
+            if (offloaded && (*offloaded)[(size_t) v]) continue;
             if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
         }
     }
@@ -6745,25 +6753,47 @@ struct Model::Impl {
     }
     // layer L0 of chunk k routed (bounds b, the device's copy d_bounds): its streamed experts as they land, the VRAM
     // ones in shares between them (the device works while the reads run)
+    struct RhPoolPromptJob;
     bool flow_layer(Dev& d, Chunk& c, Layer& L0, int mi, int k, int T, const std::vector<int>& b, std::string& err,
-                    const std::vector<char>* rh_vt = nullptr) {   // (rh_vt: the slots a helper engine takes, not run here)
+                    const std::vector<char>* rh_vt, const std::vector<RhPoolPromptJob>& pool_jobs) {
         cudaStream_t s = d.st;
         const Layer& vx = member(L0, mi);   // (a member's: its part of each VRAM expert, L0's slots)
         if (c.spec_k != k || c.spec_il != L0.il) {
             err = "the prompt path's expert stream is out of step (layer " + std::to_string(L0.il) + ")";
             return false;
         }
-        flow_rest(c, k, L0.il, b);
-        const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
+        const bool pooled = !pool_jobs.empty();
+        std::vector<char> pending;
+        if (pooled) {
+            pending.assign(b.size(), 0);
+            for (const auto& job : pool_jobs)
+                for (int slot : job.slots) pending[(size_t) slot] = 1;
+        }
+        flow_rest(c, k, L0.il, b, pooled ? &pending : nullptr);
+        const size_t lb = c.spec_begin;
         int k2 = 0, il2 = 0;
-        if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+        const bool next = flow_next(c, k, L0.il, k2, il2);
+        const auto next_spec = [&] {
+            if (next) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+        };
+        if (!pooled) next_spec();
         const size_t R = (size_t) c.ring_n, bmax = std::max<size_t>(1, R / 2);
         int v_done = 0;
-        while (c.n_comp < le) {
+        const auto drain = [&](size_t le, bool split_gaps) -> bool {
+          while (c.n_comp < le) {
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
             // the sums come out the same on every run whatever the reads' timing
-            const size_t i0 = c.n_comp, i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
+            const size_t i0 = c.n_comp;
+            size_t i1 = std::min({le, i0 + bmax, (i0 / R + 1) * R});
+            if (split_gaps)
+                for (size_t i = i0 + 1; i < i1; ++i) {
+                    // A helper can leave a hole in the lead's sorted rows.
+                    if (b[(size_t) fit(c, i - 1).v + 1] != b[(size_t) fit(c, i).v]) {
+                        i1 = i;
+                        break;
+                    }
+                }
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
                 const double tw = now_ms();
@@ -6793,15 +6823,37 @@ struct Model::Impl {
             kick(s);
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
-            const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
+            const int v_to = std::min(L0.pv_n, (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) /
+                                                      (int64_t) std::max<size_t>(1, le - lb)));
             if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err)
                         : run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)))
                 return false;
             v_done = v_to;
-        }
+          }
+          return true;
+        };
+        const size_t local_end = pooled ? c.base + c.items.size() : next ? c.spec_begin : c.base + c.items.size();
+        const double local_start = pooled ? now_ms() : 0;
+        if (!drain(local_end, pooled)) return false;
         if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err)
                     : run_vram(d, c, L0, vx, vx, b.data(), v_done, L0.pv_n, T, err)))
             return false;
+        v_done = L0.pv_n;
+        if (pooled) {
+            rh_pool_prompt_local_ms += now_ms() - local_start;
+            std::vector<char> done;
+            if (!rh_pool_prompt_join(d, c, L0, T, b, pool_jobs, done, err)) return false;
+            // Failed jobs are appended after the normal stream, before the next layer's
+            // speculative reads mutate the virtual-slot table. Their original bounds still apply.
+            for (int e : L0.host_list) {
+                const int v = L0.vs_pin[e];
+                if (pending[(size_t) v] && !done[(size_t) v]) flow_push(c, L0, mi, k, e, v);
+            }
+            const size_t end = c.base + c.items.size();
+            next_spec();
+            if (!drain(end, true)) return false;
+            if (next && !flow_pump(c, err)) return false;
+        }
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             flow_unpin(c.items.front());
             c.items.pop_front();
@@ -8024,6 +8076,19 @@ struct Model::Impl {
             std::iota(order.begin(), order.end(), 0);
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+            if (rh_pool_shards && !l.mtp) {
+                if (l.n_cls != 1) {
+                    err = "DS4_RHELPER_SHARD does not support mixed expert layouts";
+                    return false;
+                }
+                if (rh_pool_lead_resident.empty())
+                    order.erase(order.begin(), order.begin() + std::min((size_t) rh_pool_skip, order.size()));
+                order.erase(std::remove_if(order.begin(), order.end(), [&](int e) {
+                    return (e + l.il) % rh_pool_shards != rh_pool_shard ||
+                           (!rh_pool_lead_resident.empty() && rh_pool_lead_resident[(size_t) l.il * g.n_exp + e]);
+                }), order.end());
+                l.n_vram = std::min(l.n_vram, (int) order.size());
+            }
             l.slot.assign((size_t) l.n_exp, -1);
             l.host.assign((size_t) l.n_exp, nullptr);
             if (l.n_cls > 1) {   // every expert in VRAM, slot e = expert e, class c's experts in its own arena
@@ -15400,6 +15465,15 @@ struct Model::Impl {
             st.helper_experts += (int64_t) hp.size();
             return;
         }
+        helper_cpu_fallback(l, r, rp, T, hp, ents);
+        if (rh_lead) rh_fallback_flag(rp, slot, seq, T);   // (MAYA_MIXED_HELPER's direct path waits on this flag)
+    }
+
+    void helper_cpu_fallback(const Layer& l, const Req& r, Resp& rp, int T,
+                             const std::vector<std::pair<int, int>>& hp, std::vector<Ent>& ents) {
+        unsigned tmask = 0;
+        for (const auto& pk_ : hp) tmask |= 1u << (pk_.second / kPicks);
+        const size_t D = (size_t) g.dim;
         // the CPU lane's, as its own picks (hp by expert)
         float wv[kWin * kPicks];
         int tok_of[kWin * kPicks];
@@ -15434,7 +15508,6 @@ struct Model::Impl {
             rp.cpu[t] = 1;
         }
         st.helper_fallback += (int64_t) hp.size();
-        if (rh_lead) rh_fallback_flag(rp, slot, seq, T);   // (DS4_RHELPER_DIRECT: the lead's GPU waits on that flag)
     }
 
     // DS4_RHELPER_CMP=1 (a debug run; the helper's sums go through the service thread - DS4_RHELPER_DIRECT off): every
@@ -15950,6 +16023,7 @@ struct Model::Impl {
                     std::fwrite(in.data(), 1, in.size(), rtrace);
                 }
                 if (aon) skip_auto_tick(li, T, heavy, cold, heavy_cpu);
+                auto pool_jobs = rh_pool_dispatch(li, r, next, T, picks);
                 if (disk_skip_auto && dsk_rule && !picks.empty()) {   // (the experts this answer leaves in RAM)
                     std::lock_guard<std::mutex> lk(sk_auto.mu);
                     for (const auto& pk_ : picks) {
@@ -16056,6 +16130,7 @@ struct Model::Impl {
                     std::sort(hpicks.begin(), hpicks.end());
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
+                rh_pool_join(l, r, rp, next, T, pool_jobs, hents);
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
@@ -18799,6 +18874,8 @@ struct Model::Impl {
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
+        bool pool_staged = false;
+        if (mi == 0 && !rh_pool_prompt_stage(c, L0, T, s, pool_staged, err)) return false;
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
@@ -18808,6 +18885,7 @@ struct Model::Impl {
         std::vector<char> rh_vt;
         unsigned rh_sq = 0;
         if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
+        std::vector<RhPoolPromptJob> pool_prompt;
         // the shared expert into acc while the host waits for the bounds
         if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
             return false;
@@ -18816,6 +18894,7 @@ struct Model::Impl {
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
+        if (pool_staged && !rh_pool_prompt_start(c, L0, T, pool_prompt, err)) return false;
         prof_mark(d, 2);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared
         // expert: the next items (this layer's likely experts, queued when the layer before routed) go out as they
@@ -18869,7 +18948,7 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
-            if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
+            if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr, pool_prompt) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)))
                 return false;
             if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
@@ -21579,6 +21658,7 @@ struct Model::Impl {
                              devs[di].id, (unsigned long long) c.chk_n, (unsigned long long) c.it_helper);
             }
         flow_check_now = false;
+        rh_pool_prompt_report();
         // (the picks' spread for pick_path: the CPU-lane experts this run picked - a prompt's own run, not a part, nor
         //  one a yield ended)
         if (pm.on && run.T.size() == 1 && whole == nullptr && took == n) {

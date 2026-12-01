@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+session=maya-expert-pool
+root="$HOME/code/project-maya-multi-helper"
+
+case "${1:-}" in
+    start)
+        if screen -S "$session" -Q select . >/dev/null 2>&1; then
+            printf 'Screen session %s is already running.\n' "$session" >&2
+            exit 1
+        fi
+        if ss -H -ltn 'sport = :8090' | grep -q . ||
+           ps -C maya-ds4 -o stat= | grep -q '^[^Z]'; then
+            printf 'Maya is already running or port 8090 is busy. Stop it first.\n' >&2
+            exit 1
+        fi
+        cd "$root"
+        for exe in ../project-maya/.venv/bin/python build-hip/maya-ds4 build-cuda/maya-ds4; do
+            if [[ ! -x $exe ]]; then
+                printf 'Missing executable: %s/%s\n' "$root" "$exe" >&2
+                exit 1
+            fi
+        done
+        mkdir -p state
+        run="state/expert-pool-$(date +%Y%m%d-%H%M%S)-$$"
+        screen -L -Logfile "$root/$run.screen.log" -dmS "$session" -h 5000 \
+            bash -c 'stty intr undef; exec "$@"' _ \
+            ../project-maya/.venv/bin/python tools/ds4/run-expert-pool.py \
+            --helpers 1,2,3,4,5,6,7 --context 524288 --dspark on \
+            --prefill-layout chunk-major --prefill-wire f16 \
+            --prefill-chunk 3072 --prefill-swap 8 \
+            --host 0.0.0.0 --port 8090 --state "$run" \
+            --kv-dir "$root/state/expert-pool-kv"
+        screen -S "$session" -X bindkey "$(printf '\003')" stuff ""
+        printf 'Started %s. Engine logs: %s/%s/\n' "$session" "$root" "$run"
+        ;;
+    stop)
+        exec screen -S "$session" -X quit
+        ;;
+    attach)
+        screen -S "$session" -X bindkey "$(printf '\003')" stuff ""
+        exec screen -r "$session"
+        ;;
+    status)
+        exec screen -ls "$session"
+        ;;
+    *)
+        printf 'Usage: %s {start|stop|attach|status}\n' "${0##*/}" >&2
+        exit 2
+        ;;
+esac
