@@ -422,6 +422,20 @@ struct RoutePair {
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
+/// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then
+/// writes tok to *stop (device memory; tok: a launch's own, the device's count of them - a seq can come again on another
+/// slot); blocks 1.. meanwhile read pf's ranges in order (all of them on range 0, then range 1, ...), 8 uint4 a thread
+/// in flight, plain loads (the Infinity Cache keeps what they read for the GEMVs after the wait), and stop at the ranges'
+/// end or within one step of seeing *stop == tok.  Nothing is written but *stop
+/// (and sink, never in practice: it keeps the loads): the same results as wait_seq.  blocks: the read ahead's
+struct PfSet {
+    static constexpr int kMax = 24;
+    const uint4* p[kMax];
+    unsigned n[kMax];   // uint4s
+    int nr = 0;
+};
+void wait_seq_pf(const unsigned* seq_ptr, unsigned seq, const PfSet& pf, unsigned* stop, unsigned tok, int blocks,
+                 cudaStream_t s);
 /// DS4_MOE_LATE_PART: out[t] += part[t] (part rows `stride` floats apart) for every t < T with flag[t] != 0 - the host's
 /// answer added after a group's all-reduce, the same F32 add on every member
 void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s);
