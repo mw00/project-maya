@@ -1479,6 +1479,8 @@ compares every byte - a difference fails the start, so the answers are the same.
 | `DS4_ROUTE_WARP` | off (0) | `1`: the fused routing's two top-k selections (`route_pair_kernel`) by one warp each instead of the whole block's barrier rounds - the same rule (the largest score, then the lowest index), so the same picks |
 | `MAYA_DS4_X_EARLY` | off (0) | `1`: a decode window's rows of x go into the helper's request (host memory) from extra blocks of the router's gate launch, beside its dots, instead of `route_pair_kernel` storing them after the routing - the same bytes (with the one-token gate kernels: one row, or `DS4_ROUTER_ROWS` `2` / `0`) |
 | `DS4_PUB_FOLD` | off (0) | `1`: the fused routing's last block to finish publishes the request (a system-scope fence, its row count, a fence, then the sequence number) instead of a one-thread publish launch after it - the same writes in the same order |
+| `MAYA_DS4_KV_ONE` | off (0) | `1`: a decode window's attention core copies the ring's rows out, finishes the window's new KV rows (norm, rotation, rounding) and writes them back into the ring in one launch instead of three - the same bits (not a DSpark block, which keeps its ring as it was) |
+| `MAYA_DS4_FIN_FOLD` | off (0) | `1`: the attention output's finish (its inverse rotation) in the few-queries sparse attention kernel, each block its own head's vector after its output; with `MAYA_DS4_KV_ONE=1` also q's rotation, in extra blocks of that launch - two launches fewer a layer, the same functions on the same vectors, so the same bits |
 
 ## DeepSeek: the router's weights in BF16
 
