@@ -6357,6 +6357,29 @@ class Service:
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
+
+        # The end of thinking is a TOKEN in this stack: the template opens the block in the generation prompt, the
+        # engine is handed think_end as an ID and force_next()s it, and the server compares ids (end_think).  The
+        # text search is only a FALLBACK - and it is what lets a close tag the model writes INSIDE its reasoning
+        # close the channel early, so the rest of its thinking is delivered to the client as the ANSWER.
+        # DEFAULT ON for GLM-5.x (template.glm_effort); MAYA_GLM_THINK_TOKEN_ONLY=0 restores the text search.
+        _pipe_env = (getattr(self, "cfg", {}) or {}).get("env", {}) or {}
+        _tok_only = str(_pipe_env.get("STRATA_GLM_THINK_TOKEN_ONLY",
+                      _pipe_env.get("MAYA_GLM_THINK_TOKEN_ONLY",
+                                    os.environ.get("STRATA_GLM_THINK_TOKEN_ONLY",
+                                                   os.environ.get("MAYA_GLM_THINK_TOKEN_ONLY", "")))) or "").lower()
+
+        def _token_only_end() -> bool:
+            if self.think_end_id is None:
+                return False
+            if getattr(self.template, "deepseek", False) or getattr(self.template, "nemochonk", False):
+                return True                                   # (their templates guarantee the token)
+            if _tok_only in ("0", "false", "off", "no"):
+                return False                                  # the text search, as before
+            if _tok_only:
+                return True                                   # explicit opt-in for another family
+            return bool(getattr(self.template, "glm_effort", False))   # DEFAULT: GLM-5.x
+
         def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
@@ -6365,8 +6388,7 @@ class Service:
                 thinking if in_thinking is None else thinking and in_thinking)
             return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=(getattr(self.template, "deepseek", False) or
-                                                nemochonk) and self.think_end_id is not None,
+                                token_only_end=_token_only_end(),
                                 quoted_think_end=(getattr(self.template, "glm_effort", False)
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
