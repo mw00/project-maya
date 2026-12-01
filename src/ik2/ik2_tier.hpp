@@ -102,10 +102,12 @@ struct Estimate {
     bool lane = false;   // lane parity is the faster (by 5% or more)
 };
 // (the figures as the engine keeps them, floats: the same arithmetic as before, bit for bit)
-inline Estimate lane_estimate(double h, int K, float lat, float cpu, float fetch, float gpu) {
+// (keep: mode A's share of those misses that a token still fetches - the recent experts and the lent rows hold the
+//  rest; 1 where there are none, and for lane parity, which has neither)
+inline Estimate lane_estimate(double h, int K, float lat, float cpu, float fetch, float gpu, float keep = 1.0f) {
     Estimate r;
     const double nm = K * (1.0 - h);
-    r.t_a = nm * fetch + 0.5 * K * gpu;
+    r.t_a = (keep == 1.0f ? nm : nm * keep) * fetch + 0.5 * K * gpu;
     r.t_b = 1e30;
     for (int n = 0; n <= (int) std::ceil(nm); ++n) {
         const double nn = std::min<double>(n, nm);
