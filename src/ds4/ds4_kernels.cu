@@ -763,6 +763,25 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_pair_kernel(const TW* __res
     const float acc = gate_row(W + (size_t) row * k, (const float4*) x, k / 4, lane);
     if (lane == 0) y[row] = acc;
 }
+// (DS4_ROUTER_ROWS=2 with DS4_ROUTE_FUSE: a decode window, T 2 .. kWin) gemv_f32_pair_kernel on a grid of T rows of
+// blocks, blockIdx.y the token - each (token, row) the one-token kernel's code (gate_row: a lane's float4s c = lane +
+// 32 j in order, fmaf, the warp's sum), so the rows kernel's bits too, as upstream's DS4_ROUTER_ROWS=2 for one router
+template <typename TW>
+__global__ void __launch_bounds__(kThreads) gemv_f32_pair_tok_kernel(const TW* __restrict__ W0, int n0,
+                                                                     float* __restrict__ y0, const TW* __restrict__ W1,
+                                                                     int n1, float* __restrict__ y1,
+                                                                     const float* __restrict__ x, int k, int ldy) {
+    const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
+    const bool second = (int) blockIdx.x >= b0;
+    const TW* W = second ? W1 : W0;
+    const int n = second ? n1 : n0;
+    float* y = second ? y1 : y0;
+    const int row = ((int) blockIdx.x - (second ? b0 : 0)) * (kThreads / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, t = blockIdx.y;
+    if (row >= n) return;
+    const float acc = gate_row(W + (size_t) row * k, (const float4*) (x + (size_t) t * k), k / 4, lane);
+    if (lane == 0) y[(size_t) t * ldy + row] = acc;
+}
 // ... a prompt's rows: a block 8 rows of W for kGemvT tokens, their inputs kGemvK float4s at a time in shared memory.
 // Each (token, row) sums as the one-token kernel does (a lane's float4s c = lane + 32 j in order, then the warp's sum),
 // so the prompt's router logits keep the token path's bits - with W read once per kGemvT tokens, not once a token (a 4K
@@ -4124,6 +4143,15 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
                    y, ldy);
 }
 
+// DS4_ROUTER_ROWS (upstream #1140): 1 (unset) the rows kernel for every T > 1, 2 a decode window's rows (T <= kWin) on
+// the one-token kernel, 0 the one-token kernel for every T - read once for gemv_f32_t and gemv_f32_pair_t
+static int router_rows_env() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_ROUTER_ROWS");
+        return e != nullptr ? std::atoi(e) : 1;
+    }();
+    return v;
+}
 template <typename TW>
 static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n1, float* y1, const float* x, int k,
                             cudaStream_t s, int T, int ldy) {
@@ -4131,6 +4159,8 @@ static bool gemv_f32_pair_t(const TW* W0, int n0, float* y0, const TW* W1, int n
         return false;
     const int b0 = (int) cdiv(n0, kThreads / 32), b1 = (int) cdiv(n1, kThreads / 32);
     if (T == 1) gemv_f32_pair_kernel<TW><<<b0 + b1, kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k);
+    else if (router_rows_env() == 0 || router_rows_env() == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
+        gemv_f32_pair_tok_kernel<TW><<<dim3(b0 + b1, T), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k, ldy);
     else   // (=2, a window's rows)
         gemv_f32_pair_rows_kernel<TW><<<dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s>>>(W0, n0, y0, W1, n1, y1, x, k,
                                                                                           T, ldy);
@@ -4143,10 +4173,7 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
     // chains whatever T, which is latency, not bandwidth, on a router of a few MB; a prompt chunk keeps it (W read
     // once per kGemvT tokens).  The same bits either way.  Unset or 1: the rows kernel for every T > 1; 0: the
     // one-token kernel for every T
-    static const int rows_env = [] {
-        const char* v = std::getenv("DS4_ROUTER_ROWS");
-        return v != nullptr ? std::atoi(v) : 1;
-    }();
+    const int rows_env = router_rows_env();
     if (T == 1 || (T > 0 && (rows_env == 0 || (rows_env == 2 && T <= kWin))))
         pdl_launch(gemv_f32_kernel<TW>, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
     else if (T > 1)
