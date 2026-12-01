@@ -52,7 +52,7 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 # end yet)
 # (maya-hy4: Tencent's own Q4_K_M run end to end up to 256K; Maya's sizes up to 32K so far - the model is trained for 1M)
 # (maya-ik2: Inkling-2-Mini run to 262,144 by its contributor - every expert in VRAM with an FP8 cache)
-CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144}
+CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 1048576}
 CONTEXT_TESTED_DEFAULT = 262144
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
@@ -93,9 +93,9 @@ import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on its card: the setup'
 import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & fit planner
 LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
-LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads")
-LING_OFF = {"parallel": 1}
-LING_NOT_YET = {"parallel": "Answers at once: Ling-3.2-air answers one request at a time for now"}
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "prefill_chunk", "cpu_threads")
+LING_OFF = {}
+LING_NOT_YET = {}   # (parallel is in: MAYA_LING_SEQS, resident per-conversation state)
 IK2_OFF: dict = {}
 IK2_NOT_YET: dict = {}   # (v1.1.74: --parallel, Answers at once, is in - the engine's resident path on one GPU)
 
@@ -563,8 +563,11 @@ def settings_of(cfg: dict) -> dict:
         dr = ling_draft_of(args)
         kv_raw = flag(args, "--kv", LINGF.DEFAULT_KV)
         kv_norm = LINGF.normalize_kv(kv_raw)
+        par_raw = env.get("MAYA_LING_SEQS") or env.get("MAYA_LING_PARALLEL")
+        par = _int(par_raw, 1)
+        par = min(8, max(1, par)) if par is not None else 1
         out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
-                   kv=kv_norm, draft=dr, parallel=1,
+                   kv=kv_norm, draft=dr, parallel=par,
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -856,6 +859,28 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--prefill-chunk", pc) if pc else args
         ct = _num(s, "cpu_threads", 1, 256, "CPU threads")
         args = set_flag(args, "--cpu-threads", ct) if ct else args
+        # Answers at once: the engine takes the conversation count from MAYA_LING_SEQS (there is no --parallel
+        # flag on maya-ling).  Each conversation gets a share of the total context; parallel=1 leaves the
+        # environment untouched so the single path keeps CUDA graphs and drafting.
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        ctx_n = _int(flag(args, "--max-context") or flag(args, "--ctx"), 32768)
+        env2 = dict(out.get("env") or {})
+        if par > 1:
+            per = max(4096, (int(ctx_n) + par - 1) // par)
+            env2["MAYA_LING_SEQS"] = str(par)
+            env2["MAYA_LING_SEQ_CTX"] = str(per)
+            out["env"] = env2
+        else:
+            for name in ("MAYA_LING_SEQS", "MAYA_LING_PARALLEL", "MAYA_LING_SEQ_CTX"):
+                env2.pop(name, None)
+            if env2:
+                out["env"] = env2
+            else:
+                out.pop("env", None)
+        # Several conversations keep their own state, so the drafter/vision/restore-point state of one
+        # conversation cannot serve another: run the plain path there.
+        if par > 1 and s.get("draft") not in (None, "none"):
+            args = set_flag(args, "--drafting", "off")
     elif fam == "ik2":
         # (maya-ik2: --max-context above; one GPU or two - --gpus 2, the split; the cache's format, IK2_KV)
         most = ik2_max_gpus(cfg)                       # (Inkling-2-Mini: two; Small: what its engine takes)
@@ -1031,6 +1056,10 @@ def shown_settings(cfg: dict) -> dict:
     env = shown_env(cfg.get("env"))
     if family(cfg) == "ik2":                           # (Inkling 2's cache format: its KV cache setting, not a variable)
         env.pop("IK2_KV", None)
+    if family(cfg) == "ling":                          # (the conversations setting is shown as parallel, not raw env)
+        env.pop("MAYA_LING_SEQS", None)
+        env.pop("MAYA_LING_PARALLEL", None)
+        env.pop("MAYA_LING_SEQ_CTX", None)
     return {**settings_of(cfg), "env": env}
 
 

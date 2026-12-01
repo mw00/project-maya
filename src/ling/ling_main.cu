@@ -598,6 +598,7 @@ struct ServeLines {
     std::deque<std::string> q;
     std::atomic<bool> stop{false};
     std::atomic<bool> wrap{false};
+    std::atomic<bool> pause{false};
     bool eof = false;
 
     void start() {
@@ -613,8 +614,12 @@ struct ServeLines {
                     buf.erase(0, nl + 1);
                     if (!l.empty() && l.back() == '\r') l.pop_back();
                     if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
-                        stop.store(true);
-                        continue;
+                        if (l.size() <= 5 || l[4] != ' ') { stop.store(true); continue; }
+                        // "STOP <rid>": this request alone - the multi loop reads it from the queue.
+                    }
+                    if (l == "PAUSE" || l.rfind("PAUSE ", 0) == 0) {
+                        if (l.size() <= 6 || l[5] != ' ') { pause.store(true); continue; }
+                        // "PAUSE <rid>": this request alone - the multi loop reads it from the queue.
                     }
                     if (l == "WRAP") {
                         wrap.store(true);
@@ -631,6 +636,14 @@ struct ServeLines {
         }).detach();
     }
 
+    bool try_next(std::string& out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (q.empty()) return false;
+        out = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
+
     bool next(std::string& out) {
         std::unique_lock<std::mutex> lk(mu);
         while (q.empty() && !eof && !g_sig_quit.load()) {
@@ -644,6 +657,7 @@ struct ServeLines {
 };
 
 struct ServeReq {
+    int rid = 0;             // --parallel: the request id the server tags GEN with
     int max_new = 256;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -700,7 +714,8 @@ static bool parse_serve_gen(const std::string& line, ServeReq& r) {
             break;
         }
         const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
-        if (k == "temperature") r.temperature = std::strtof(v.c_str(), nullptr);
+        if (k == "rid") r.rid = std::atoi(v.c_str());
+        else if (k == "temperature") r.temperature = std::strtof(v.c_str(), nullptr);
         else if (k == "top_p") r.top_p = std::strtof(v.c_str(), nullptr);
         else if (k == "top_k") r.top_k = std::atoi(v.c_str());
         else if (k == "min_p") r.min_p = std::strtof(v.c_str(), nullptr);
@@ -840,8 +855,200 @@ static int draw_from_dist(const std::vector<std::pair<int, double>>& dist, std::
     return dist[0].first;
 }
 
+static int multi_serve_loop(ling::Model& model, int default_spec_k, float default_floor, float default_cum,
+                            int default_lookup, bool recalibrate_draft, bool draft_measure);
+
+
+// Multi-conversation serve loop.  Only the plain text path is offered with --parallel: the drafter, the vision
+// encoder and the restore points keep one conversation's state and remain single-conversation features.  A
+// request owns a slot; each turn binds that slot's KDA/MLA state and advances it by one prefill or one token,
+// so several conversations stay resident and interleaved instead of one blocking the others.
+static int multi_serve_loop(ling::Model& model, int, float, float, int, bool, bool) {
+    const ling::Config& c = model.cfg();
+    const int nseq = model.n_seq();
+#if defined(SIGPIPE)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    std::signal(SIGINT, ling_sig_handler);
+    std::signal(SIGTERM, ling_sig_handler);
+
+    std::printf("READY %d stop pause multi=%d\n", model.max_ctx(), nseq);
+    std::fflush(stdout);
+    std::fprintf(stderr, "maya generate: maya-ling multi serve (%d conversations, %d KV rows each; no draft/vision/restore)\n",
+                 nseq, model.seq_ctx());
+
+    ServeLines& in = *new ServeLines;
+    in.start();
+    auto now_ms = []() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    auto is_eos = [&](int tok) -> bool { return c.is_stop_id(tok); };
+
+    struct Req {
+        int rid = 0, slot = -1, phase = 0;   // 0: prefill, 1: decode, 2: done
+        ServeReq r;
+        std::vector<int> live;
+        std::vector<float> hlog;
+        std::mt19937_64 rng;
+        int produced = 0, pos = 0, max_new = 0;
+        double t0 = 0, t1 = 0, prompt_ms = 0;
+        bool cancel = false, pause = false;
+        const float* logits = nullptr;
+        float* dlog = nullptr;           // own copy: the engine's logits buffer is shared across conversations
+        ~Req() { if (dlog) cudaFree(dlog); }
+    };
+    std::vector<std::unique_ptr<Req>> reqs((size_t) nseq);
+    std::vector<char> busy((size_t) nseq, 0);
+    std::deque<ServeReq> waiting;
+    uint64_t counter = 0;
+    bool quit = false;
+
+    auto sample = [&](Req& q) -> int {
+        const float* lg = q.logits;
+        if (q.r.temperature <= 0.0f && !has_penalties(q.r)) return model.argmax_logits(lg);
+        cudaSetDevice(model.output_dev());
+        if (q.hlog.size() != (size_t) c.vocab) q.hlog.resize((size_t) c.vocab);
+        cudaMemcpyAsync(q.hlog.data(), lg, (size_t) c.vocab * sizeof(float), cudaMemcpyDeviceToHost,
+                        model.output_stream());
+        cudaStreamSynchronize(model.output_stream());
+        const auto dist = build_target_dist(q.hlog.data(), c.vocab, q.r, q.live);
+        return draw_from_dist(dist, q.rng);
+    };
+
+    auto capture_logits = [&](Req& q, const float* lg) {
+        if (!q.dlog) cudaMalloc(&q.dlog, (size_t) c.vocab * sizeof(float));
+        cudaMemcpyAsync(q.dlog, lg, (size_t) c.vocab * sizeof(float), cudaMemcpyDeviceToDevice,
+                        model.output_stream());
+        q.logits = q.dlog;   // no sync: the copy and the next sample's argmax drain on the same stream
+    };
+
+    auto finish_req = [&](Req& q, const char* why) {
+        std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 0 0 0\n", q.rid, q.produced, q.r.ids.size(), q.prompt_ms,
+                    now_ms() - q.t1, why);
+        std::fflush(stdout);
+        busy[(size_t) q.slot] = 0;
+        reqs[(size_t) q.slot].reset();
+    };
+
+    auto admit = [&](ServeReq r) {
+        if ((int) r.ids.size() >= model.seq_ctx()) {
+            std::printf("ERR %d prompt length %zu exceeds per-conversation context %d\n", r.rid, r.ids.size(),
+                        model.seq_ctx());
+            std::printf("DONE 0 %d %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
+            std::fflush(stdout);
+            return;
+        }
+        int slot = -1;
+        for (int s = 0; s < nseq; ++s) if (!busy[(size_t) s]) { slot = s; break; }
+        if (slot < 0) { waiting.push_back(std::move(r)); return; }
+        auto q = std::make_unique<Req>();
+        q->rid = r.rid;
+        q->slot = slot;
+        q->r = std::move(r);
+        q->rng.seed(q->r.seed ? q->r.seed : (0x9E3779B97F4A7C15ull * ++counter));
+        q->max_new = std::min(q->r.max_new > 0 ? q->r.max_new : model.seq_ctx(),
+                              std::max(0, model.seq_ctx() - (int) q->r.ids.size() - 1));
+        q->t0 = now_ms();
+        busy[(size_t) slot] = 1;
+        model.seq_bind(slot);
+        model.reset();
+        reqs[(size_t) slot] = std::move(q);
+    };
+
+    auto drain_waiting = [&]() {
+        while (!waiting.empty()) {
+            int slot = -1;
+            for (int s = 0; s < nseq; ++s) if (!busy[(size_t) s]) { slot = s; break; }
+            if (slot < 0) break;
+            ServeReq r = std::move(waiting.front());
+            waiting.pop_front();
+            admit(std::move(r));
+        }
+    };
+
+    auto handle_line = [&](const std::string& line) {
+        if (line == "QUIT") { quit = true; return; }
+        if (line.rfind("STOP ", 0) == 0 || line.rfind("PAUSE ", 0) == 0) {
+            const bool pause_it = line.rfind("PAUSE ", 0) == 0;
+            const int rid = std::atoi(line.c_str() + (pause_it ? 6 : 5));
+            for (auto& q : reqs)
+                if (q && q->rid == rid) { if (pause_it) q->pause = true; else q->cancel = true; }
+            return;
+        }
+        if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0) {
+            ServeReq r;
+            if (!parse_serve_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
+                std::printf("ERR bad GEN syntax\n");
+                std::fflush(stdout);
+                return;
+            }
+            admit(std::move(r));
+        }
+    };
+
+    while (!quit && !g_sig_quit.load()) {
+        std::string line;
+        bool got = false;
+        while (in.try_next(line)) { got = true; handle_line(line); }
+        if (quit) break;
+        drain_waiting();
+        bool any = false;
+        for (char b : busy) if (b) { any = true; break; }
+        if (!any && !got) {
+            if (in.next(line)) handle_line(line);
+            continue;
+        }
+        // Phase A: advance every live conversation by one token.  step_issue() only launches kernels;
+        // with a layer split the first card can start conversation B while the last card is still on A.
+        // All of this round's kernels stay queued across the two cards' streams until the single
+        // step_finish() below drains them together.
+        bool issued_any = false;
+        for (int s = 0; s < nseq; ++s) {
+            if (!busy[(size_t) s]) continue;
+            Req& q = *reqs[(size_t) s];
+            if (q.phase == 2) continue;
+            model.seq_bind(s);
+            if (q.phase == 0) {
+                const double t0 = now_ms();
+                const float* lg = model.prefill(q.r.ids.data(), (int) q.r.ids.size(), 0, nullptr, nullptr, nullptr);
+                q.prompt_ms = now_ms() - t0;
+                q.t1 = now_ms();
+                std::printf("PP %d %zu %zu %.1f %.1f 0\n", q.rid, q.r.ids.size(), q.r.ids.size(), q.prompt_ms,
+                            q.prompt_ms > 0.0 ? 1000.0 * (double) q.r.ids.size() / q.prompt_ms : 0.0);
+                std::fflush(stdout);
+                if (lg == nullptr) { finish_req(q, "cancel"); continue; }
+                capture_logits(q, lg);
+                q.pos = (int) q.r.ids.size();
+                q.live = q.r.ids;
+                q.phase = 1;
+            } else {
+                const int tok = sample(q);
+                q.live.push_back(tok);
+                std::printf("T %d %d\n", q.rid, tok);
+                std::fflush(stdout);
+                ++q.produced;
+                const bool stop = is_eos(tok) || q.cancel || q.pause || q.produced >= q.max_new ||
+                                  q.pos >= model.max_ctx() - 1;
+                if (stop) {
+                    const char* why = is_eos(tok) ? "stop" : ((q.cancel || q.pause) ? "cancel" : "length");
+                    finish_req(q, why);
+                } else {
+                    capture_logits(q, model.step_issue(tok, q.pos++));
+                    issued_any = true;
+                }
+            }
+        }
+        if (issued_any) model.step_finish();   // one route/fault check for the whole round
+    }
+    std::fflush(stdout);
+    return 0;
+}
+
 static int serve_loop(ling::Model& model, int default_spec_k, float default_floor, float default_cum,
                       int default_lookup, bool recalibrate_draft, bool draft_measure) {
+    if (model.n_seq() > 1)
+        return multi_serve_loop(model, default_spec_k, default_floor, default_cum, default_lookup, recalibrate_draft,
+                                draft_measure);
     const ling::Config& c = model.cfg();
     const bool has_mtp = model.has_mtp();
 
@@ -921,7 +1128,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     vg->image_token, vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels,
                     vg->min_pixels, model.vision_room(), model.vision_room_bytes() >> 20);
     }
-    std::printf("READY %d stop pause\n", model.max_ctx());
+    if (model.n_seq() > 1) std::printf("READY %d stop pause multi=%d\n", model.max_ctx(), model.n_seq());
+    else std::printf("READY %d stop pause\n", model.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "maya generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/WRAP/QUIT)\n");
 
@@ -1015,6 +1223,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         in.stop.store(false);
         in.wrap.store(false);
+        in.pause.store(false);
         g_wd_busy.store(true);
         beat("parse");
 
@@ -1156,7 +1365,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         std::printf("PP %zu %zu %.1f %.1f %zu\n", done_abs, r.ids.size(), ms,
                                     ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused);
                         std::fflush(stdout);
-                        if (in.stop.load() || g_sig_quit.load()) {
+                        if (in.stop.load() || in.pause.load() || g_sig_quit.load()) {
                             cancelled = true;
                             return false;
                         }
@@ -1298,7 +1507,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             }
             if (in_think && tok == r.think_end) in_think = false;
             if ((produced & 7) == 0) emit_stat();
-            if (in.stop.load() || g_sig_quit.load()) {
+            if (in.stop.load() || in.pause.load() || g_sig_quit.load()) {
                 finish = "cancel";
                 return false;
             }
@@ -1494,7 +1703,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 static void print_usage(FILE* f) {
     std::fprintf(f,
                  "maya-ling --gguf MODEL.gguf [--prompt-ids ids.txt | --prompt text [--tokenize-bin PATH]] [--serve]\n"
-                 "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]]\n"
+                 "          [--n-predict N] [--ctx|--max-context N] [--prefill-chunk N] [--prefill-block N] [--no-ep] [--gpus 0[,1]] [--layer-split N0,N1[,...]] [--tp [auto|H0,H1]]\n"
                  "          [--offload auto|gpu|mix|cpu] [--mix-k-gpu N] [--kv fp16|q8]\n"
                  "          [--expert-vram-gib F] [--pin-ram-gib F] [--no-graph] [--no-cache-warm]\n"
                  "          [--temp F] [--top-k N] [--top-p F] [--seed N] [--print-text] [--no-stop]\n"
@@ -1548,6 +1757,14 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-gib") opt.expert_vram_gib = std::atof(val("--expert-vram-gib").c_str());
         else if (a == "--pin-ram-gib") opt.pin_ram_gib = std::atof(val("--pin-ram-gib").c_str());
         else if (a == "--gpus" || a == "--device") opt.gpus = parse_ints(val(a.c_str()));
+        else if (a == "--layer-split") opt.layer_split = parse_ints(val("--layer-split"));
+        else if (a == "--tp") {
+            opt.tp = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string v = val("--tp");
+                if (v != "auto") opt.tp_heads = parse_ints(v);
+            }
+        }
         else if (a == "--offload") {
             const std::string m = val("--offload");
             if (m == "auto") opt.offload = ling::OffloadMode::kAuto;

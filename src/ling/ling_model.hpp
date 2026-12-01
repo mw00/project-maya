@@ -19,6 +19,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_tp.hpp"
 #include "ling_kernels.cuh"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
@@ -86,6 +87,9 @@ struct Options {
     double pin_ram_gib = -1.0;       // < 0: derive from host available RAM; 0: off; > 0: explicit cap in GiB
     double ram_cap_gib = -1.0;       // < 0: auto (avail - 8 GiB); >= 0: cap RAM expert tier (remainder goes to NVMe SSD)
     std::vector<int> gpus = {0};     // CUDA device ordinals (layer split when size > 1)
+    bool tp = false;                 // --tp: tensor-parallel attention/shared + disjoint VRAM experts across GPUs
+    std::vector<int> tp_heads;       // optional per-GPU head counts for asymmetric TP (empty = even split)
+    std::vector<int> layer_split;    // optional per-GPU layer counts summing to n_layers (empty = even MoE split; ignored with --tp)
     bool auto_sort_gpus = true;      // sort GPUs non-display & larger VRAM first by default (--no-auto-sort-gpus opts out)
     OffloadMode offload = OffloadMode::kAuto;
     int mix_k_gpu = 1;               // in kMix mode, max misses fetched on GPU per layer
@@ -137,8 +141,8 @@ public:
     const std::string& cal_file_path() const { return cal_file_; }
     const std::string& gguf_path() const { return gguf_path_; }
     const Options& opts() const { return o_; }
-    int output_dev() const { return gpus_.back().dev; }
-    cudaStream_t output_stream() const { return gpus_.back().s; }
+    int output_dev() const { return o_.tp ? gpus_[0].dev : gpus_.back().dev; }
+    cudaStream_t output_stream() const { return o_.tp ? gpus_[0].s : gpus_.back().s; }
     bool has_mtp() const { return mtp_loaded_; }
     bool kv_q8() const { return o_.kv_q8; }
     const float* last_h_nextn() const { return gpus_.back().hn; }
@@ -197,9 +201,20 @@ public:
                            std::vector<std::string>* skipped_logs = nullptr) const;
     bool save_profile_now(const std::string& path, std::string& err) const;
 
+    // MAYA_LING_SEQS / --parallel: several conversations, each with its own KDA + MLA state.
+    int n_seq() const { return n_seq_; }
+    int seq_ctx() const { return seq_ctx_; }
+    void seq_bind(int s);
+
     void reset();
 
     const float* step(int token, int pos);
+    // Pipelined decode: step_issue launches a token's kernels on every GPU without the end-of-step
+    // synchronization; step_finish does the route/fault check once after several issues.  Two calls in
+    // alternation let the layer-split streams of two conversations overlap (conversation A on the last
+    // card while B is on the first).  Only the multi-conversation serve loop uses these.
+    const float* step_issue(int token, int pos);
+    void step_finish();
 
     const float* prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host = nullptr,
                          const std::function<bool(int, int)>& on_progress = nullptr,
@@ -300,10 +315,28 @@ private:
         int last_top_e = -1;
     };
 
+    // One conversation's mutable state.  Weights, expert tier machinery and the decode scratch are shared;
+    // these KDA / MLA buffers belong to a conversation.  seq_bind() swaps them into Layer so every kernel keeps
+    // reading `l.state`, `l.lat`, ... unchanged (the glm_multi.cu SeqCtx trick).
+    struct SeqState {
+        std::vector<float*> conv_state;   // [n_layers]
+        std::vector<float*> state;        // [n_layers]
+        std::vector<float*> state_tmp;    // [n_layers]
+        std::vector<void*> lat;           // [n_layers]
+        std::vector<uint16_t*> k_pe;      // [n_layers]
+        std::vector<int> mtp_tokens;
+        int mtp_done = 0;
+        int rope_delta = 0;
+        std::vector<Image> images;
+    };
+
     struct Gpu {
         int dev = 0;
         int numa_node = -1;
         int l0 = 0, l1 = 0;
+        int tp_h0 = 0, tp_h = 0, tp_di0 = 0, tp_di = 0;
+        int tp_ff0 = 0, tp_ff = 0, tp_sh0 = 0, tp_sh = 0;
+        std::vector<Layer> tp_layers;
         cudaStream_t s = nullptr;
         cudaStream_t s_copy = nullptr;
         cudaStream_t s_d2h = nullptr;
@@ -319,6 +352,9 @@ private:
         size_t vram_pool_bytes = 0;
         std::vector<void*> dev_allocs;
         std::vector<void*> host_allocs;
+        float* tp_dev_part = nullptr;
+        float* tp_dev_sum = nullptr;
+        uint32_t* tp_dev_flags = nullptr;
         // decode scratch
         float *x = nullptr, *cur = nullptr, *out = nullptr, *hn = nullptr;
         int8_t *xq = nullptr, *xq2 = nullptr;
@@ -438,6 +474,24 @@ private:
     std::vector<Gpu> gpus_;
     std::vector<std::vector<bool>> p2p_mat_;
     std::vector<Layer> layers_;
+    std::vector<SeqState> seq_;       // per-conversation state (empty when n_seq_ == 1)
+    int cur_seq_ = 0;
+    int n_seq_ = 1;
+    int seq_ctx_ = 0;                 // KV rows per conversation (<= o_.ctx)
+
+    std::vector<int> tp_own_;        // [n_layers * n_expert] when o_.tp: owning GPU index, or -1 for CPU lane
+    std::unique_ptr<hy4::Crew> tp_crew_;
+    std::unique_ptr<hy4::Summer> tp_summer_;
+    float* tp_part_host_ = nullptr;  // pinned [ngpu * tp_buf_rows_ * E]
+    float* tp_sum_host_ = nullptr;   // pinned [tp_buf_rows_ * E]
+    int tp_buf_rows_ = 0;
+    bool tp_direct_ = false;
+    float* tp_mapped_part_ = nullptr;
+    float* tp_mapped_sum_ = nullptr;
+    uint32_t* tp_mapped_flags_ = nullptr;
+    uint32_t tp_seq_ = 0;
+    Layer& layer_at(int gi, int il) { return o_.tp ? gpus_[(size_t) gi].tp_layers[(size_t) il] : layers_[(size_t) il]; }
+    const Layer& layer_at(int gi, int il) const { return o_.tp ? gpus_[(size_t) gi].tp_layers[(size_t) il] : layers_[(size_t) il]; }
     Mat emb_, out_w_;
     const float* out_norm_ = nullptr;
     size_t max_blob_ = 0;
@@ -503,13 +557,13 @@ private:
     void decode_segment(int gi, bool capture_safe);
     void kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
     void mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
-    void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm);
-    void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm);
+    void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);
+    void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);
     void decode_segment_win(int gi, int W, bool capture_safe);
     void kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
-    void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
-    void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
+    void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
+    void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
 
     void gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32);
@@ -518,11 +572,11 @@ private:
         float *pipe_x = nullptr;
         int *ids = nullptr, *tok = nullptr, *row_of = nullptr;
     };
-    void kda_prefill(Gpu& gp, Layer& l, int T, float* x_io);
-    void mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos = nullptr, int mrope_stride = 0);
-    void ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io);
+    void kda_prefill(Gpu& gp, Layer& l, int T, float* x_io, bool add_to_x = true);
+    void mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const int* mrope_pos = nullptr, int mrope_stride = 0, bool add_to_x = true);
+    void ffn_dense_prefill(Gpu& gp, Layer& l, int il, int T, float* x_io, bool add_to_x = true);
     void ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_block, bool layer_borrowed,
-                               const std::vector<MacroBufs>& mbufs);
+                               const std::vector<MacroBufs>& mbufs, bool tp_partial = false);
     void warm_vram_cache();
 
     void dump_seam_f32(Gpu& gp, const std::string& name, const float* dev, size_t n);
