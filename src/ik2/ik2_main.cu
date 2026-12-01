@@ -995,6 +995,7 @@ struct ExpertCache {
     // the offload path's tier (set before init): the pools are only what the profile is worth a byte - no minimum
     // of a layer's experts (prompts take their misses through the staging ring, run_prefill_moe), none merged
     bool tier_only = false;
+    bool cache_min = false;   // (tier_only's pools planned with the cache path's least all the same - #1378)
     int tp = -1;         // IK2_TP: this GPU's half of every expert (its index), not whole experts
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
@@ -1158,7 +1159,8 @@ struct ExpertCache {
             for (const auto& g : grps) s += (size_t) std::min(E, (int) g.layers.size() * E) * g.sb;
             return s;
         };
-        while (grps.size() > 1 && ((!tier_only && min_req_bytes() > budget) || grps.size() > 4)) {
+        const bool no_min = tier_only && !cache_min;   // (the offload path's tier: no least a pool)
+        while (grps.size() > 1 && ((!no_min && min_req_bytes() > budget) || grps.size() > 4)) {
             size_t best_waste = SIZE_MAX;
             size_t best_i = 0;
             for (size_t i = 0; i + 1 < grps.size(); ++i) {
@@ -1169,12 +1171,12 @@ struct ExpertCache {
                                            grps[best_i].layers.end());
             grps.erase(grps.begin() + (ptrdiff_t) best_i);
         }
-        const size_t hard_min = tier_only ? 0 : min_req_bytes();
+        const size_t hard_min = no_min ? 0 : min_req_bytes();
         if (hard_min > budget)
             die("--cache-gb too small: need at least " + std::to_string((hard_min + (1 << 20) - 1) >> 20) + " MiB");
         size_t soft_min = 0;
         for (const auto& g : grps) soft_min += (size_t) std::min(E + 16, (int) g.layers.size() * E) * g.sb;
-        const int min_base = tier_only ? 0 : soft_min <= budget ? E + 16 : E;
+        const int min_base = no_min ? 0 : soft_min <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
         std::vector<int> pmin(grps.size()), pmax(grps.size());
@@ -11880,6 +11882,33 @@ int main(int argc, char** argv) {
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN")));
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    // Windows with an NVIDIA card (#1378): the experts this tier leaves in RAM are pinned for the GPU, and Windows locks
+    // only part of the RAM - where they pass the process's pinning budget left (the #1366 figures, read, no pin tried)
+    // the pinning will be refused and the load goes on on the cache path, which needs a layer's every expert in each
+    // pool at once.  The tier sized by picks alone left pools under that (2 of 4 on a 72 GB card, all on a 24 GB one)
+    // and the start ended there.  So the pools are planned with the cache path's least from the start, said in one
+    // line; the pinning is still tried, and where it holds after all the offload path runs on these pools.  No budget
+    // read, the experts under it, or a tier too small for one pool of a layer's experts: the plan as before.
+    // IK2_TIER_CACHE_MIN=0: as before
+    if (EC.tier_only && pin_later && !(getenv("IK2_TIER_CACHE_MIN") && !std::atoi(getenv("IK2_TIER_CACHE_MIN")))) {
+        size_t all_b = 0, one_b = 0;   // (every expert's bytes; a layer's experts in the largest slots)
+        for (int l = 0; l < c.n_layer; ++l) {
+            all_b += (size_t) c.E * M.L[l].slot_bytes;
+            one_b = std::max(one_b, (size_t) c.E * ((M.L[l].slot_bytes + 255) / 256 * 256));
+        }
+        const size_t need = all_b > budget ? all_b - budget : 0;
+        uint64_t wb = 0, wu = 0;
+        if (need > 0 && one_b <= budget && win_pin_budget(wb, wu) && wb != 0 && (wb > wu ? wb - wu : 0) < need) {
+            EC.cache_min = true;
+            std::printf("NOTE maya-ik2: the %.1f GiB of experts the VRAM tier does not hold pass what Windows lets this "
+                        "engine pin (%.1f GiB left) - the tier is planned so that the cache path can run them from "
+                        "plain RAM (slower than the offload path; IK2_TIER_CACHE_MIN=0: the plan as before)\n",
+                        need / 1073741824.0, (wb > wu ? wb - wu : 0) / 1073741824.0);
+            std::fflush(stdout);
+        }
+    }
+#endif
     std::vector<double> off_value;   // (the offload path: the profile's picks an expert, the tier's pools sized by them)
     if (g_off_want && d == 0)
         if (const char* wf = getenv("IK2_WARM"); wf && *wf)
@@ -11901,7 +11930,7 @@ int main(int argc, char** argv) {
     int mode_pred = -1;        // (the decode mode the load below will choose: 0 mode A, 1 lane parity, -1 not worked out)
     auto picks_share = [&]() {   // (v1.1.82's tier - the pools sized by picks a byte, each the most picked - its share)
         ExpertCache T;
-        T.tp = EC.tp, T.tier_only = EC.tier_only;
+        T.tp = EC.tp, T.tier_only = EC.tier_only, T.cache_min = EC.cache_min;
         T.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget, &off_value, nullptr, false);
         std::vector<char> held((size_t) c.n_layer * c.E, 0);
         for (size_t p = 0; p < T.pools.size(); ++p) {
