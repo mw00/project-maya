@@ -995,14 +995,18 @@ below that prompts run in windows of 16. The log says which.
 ## DeepSeek: a short prompt's light experts on the CPU (`MAYA_DS4_PREFILL_CPU`, opt-in)
 
 A short prompt (an agent's turn of a few hundred to a few thousand tokens) routes to nearly every expert in RAM, most of
-them for one to three of its tokens, and the chunked pass streams each of them whole over PCIe - on PCIe 3.0 about
-1 ms an expert. With `MAYA_DS4_PREFILL_CPU=1`, on the layers that get a share no likely experts are copied early, and
-after each layer's routing its RAM experts are taken fewest tokens first for the CPU lane while its estimated time stays under the stream's for the rest (the
-CPU lane's time a call - an expert's tokens, its weights read once - plus a token, an expert's stream time by that GPU's own link, so a slower link gives the CPU more);
-the CPU computes them while the GPU streams and computes the others, and their outputs are added after the layer's
-streamed and VRAM experts (as `MAYA_GLM_PREFILL_CPU` does for GLM). Those experts' sums are then the CPU's, not the
-GPU's, so the last bits of the answer can move as they do between the chunked pass and windows of 16. Prompt chunks of
-more than `MAYA_DS4_PREFILL_CPU_MAX_T` tokens, tensor-parallel layers and the helper are unchanged.
+them for one to three of its tokens, and the chunked pass streams each of them whole over PCIe - on PCIe 3.0 longer
+than the CPU takes for an expert's one or two tokens. With `MAYA_DS4_PREFILL_CPU=1`, on the layers that get a share no
+likely experts are copied early, and after each layer's routing its experts held in RAM are taken fewest tokens first
+for the CPU lane while its estimated time stays under the stream's for the rest (the CPU lane's time a call - an
+expert's tokens, its weights read once - plus a token, an expert's stream time by that GPU's own link, so a slower link
+gives the CPU more). The share reads nothing from the drive: of a GGUF it takes only experts copied into RAM (or in
+the RAM tier, `MAYA_DS4_RAM_TIER`), of an EXL3 pack only experts read into RAM at the load (not `--mmap-experts`) - one
+read in place from the files stays the stream's. The CPU computes the share while the GPU streams and computes the
+others, and its outputs are added after the layer's streamed and VRAM experts (as `MAYA_GLM_PREFILL_CPU` does for
+GLM). Those experts' sums are then the CPU's, not the GPU's, so the last bits of the answer can move as they do between
+the chunked pass and windows of 16. Prompt chunks of more than `MAYA_DS4_PREFILL_CPU_MAX_T` tokens, tensor-parallel
+layers and the helper are unchanged.
 `DS4_PREFILL_STATS=1` adds a line a prompt and GPU: `DS4_PREFILL_CPU gpu= layers= experts= rows= cpu_ms= wait_ms=
 lane_busy= plan_ms=` (`plan_ms`: the lane's time the plan expected for the share, against `cpu_ms`, its own).
 
@@ -1016,32 +1020,31 @@ the lane's own time with the plan's, and after 64 of them both times are scaled 
 and the GPUs, not by the build: every later start - after an update too - plans the same shares, so a prompt's answer
 no longer moves with each start's own timing. Delete the line (or the file) to time and learn again. Where the pack
 is read-only (a container's read-only mount), the log warns that the file could not be written and every start
-learns again - point `DS4_LANE_CAL` at a writable file. On the box
-below, prompts of 40-8,300 tokens: 0.31 ms a token alone planned 15-46% more than the lane took; timed and learned
-(0.32 ms a call + 0.12 a token, 1.06x the load's timing) the lane took 0.86-1.13 of the plan's time. With each GPU's
-link (no `MAYA_DS4_PREFILL_CPU_EXPERT_MS`) against the hand-set 1.2 with the row time alone, three rounds each: fresh
-prompts of 616 / 1,652 tokens the same / 2% faster, the 8K start 0.4-1.4% slower, agent turns of ~1,080 new tokens
-1.3-2.2% faster, decode the same; two starts reading the kept line gave the same greedy answers (three prompts,
-16 tokens and their top-5 log-probabilities, bit for bit).
+learns again - point `DS4_LANE_CAL` at a writable file. On the box below, prompts of 40-8,300 tokens: a token's
+time alone planned 15-46% more than the lane took; with a call and a token timed and learned (a call there about 2.7
+tokens' time, learned at 1.06x the load's timing) the lane took 0.86-1.13 of the plan's time. With each GPU's link (no
+`MAYA_DS4_PREFILL_CPU_EXPERT_MS`) against that set by hand with a token's time alone, three rounds each: fresh prompts
+of 616 / 1,652 tokens the same / 2% faster, the 8K start 0.4-1.4% slower, agent turns of ~1,080 new tokens 1.3-2.2%
+faster, decode the same; two starts reading the kept line gave the same greedy answers (three prompts, 16 tokens and
+their top-5 log-probabilities, bit for bit).
 
 Two Xeon E5-2697 v2 (Ivy Bridge, AVX without AVX2, DDR3-1600) + 2x RTX 3090 on PCIe 3.0 x16, Maya-S, layer split,
-a fresh engine per run with the same expert profile: fresh prompts of 326 / 602 / 1,638 tokens 7.6 / 9.0 / 11.5 ->
-4.3 / 5.2 / 8.1 s, an agent's turn of 500-700 new tokens on a 20K start 8.9-9.7 -> 5.4-6.0 s, 3,100-3,200 new tokens
-12.7-12.9 -> 9.9-10.0 s; with `DS4_FLOW_COPY_DMA=1` and `MAYA_DS4_PREFILL_CPU_EXPERT_MS=1.2` 3.2 / 3.9 / 6.6 s and
-4.1-4.9 s. Decode the same; a 20K start (chunks of 8,192) unchanged. Each GPU's expert time by its link (the default:
-0.85-1.10 ms there, 11.4-12.1 GB/s) against the fixed values, two runs each: through the staging the same as 0.9 (fresh
-prompts 17.9 / 18.1 s together, agent turns 56.6 / 56.4 s), with `DS4_FLOW_COPY_DMA=1` fresh prompts 14.2 / 14.5 s
-and agent turns 2% slower than 1.2 (47.5 / 46.5 s). The load's row time came out 0.48-0.49 ms there, the 0.49 read
-from the prompts' own `DS4_PREFILL_CPU` lines before (six runs: agent turns 47.4 / 47.7 s with the DMA copies, 56.7 /
-56.3 s through the staging, against 0.49 set).
+a fresh engine per run with the same expert profile: fresh prompts of 326 / 602 / 1,638 tokens -43 / -42 / -30%, an
+agent's turn of 500-700 new tokens on a 20K start -38-39%, of 3,100-3,200 new tokens -22%; with `DS4_FLOW_COPY_DMA=1`
+and `MAYA_DS4_PREFILL_CPU_EXPERT_MS` set by hand -58 / -57 / -43% and -49-54% against neither. Decode the same; a 20K
+start (chunks of 8,192) unchanged. Each GPU's expert time by its link (the default) against the best value set by hand,
+two runs each: through the staging the same (fresh prompts 1% slower, agent turns 0.4% faster), with
+`DS4_FLOW_COPY_DMA=1` fresh prompts 2% faster and agent turns 2% slower. The load's row time alone came out within 2% of
+the value the prompts' own `DS4_PREFILL_CPU` lines gave before (six runs: agent turns within 1% of that value set by
+hand, with the DMA copies and through the staging).
 
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_PREFILL_CPU` | off (0) | `1`: a prompt chunk's least-picked RAM experts on the CPU lane while the GPU streams the rest (the last bits can move) |
 | `MAYA_DS4_PREFILL_CPU_MAX_T` | 4096 | the largest chunk, in tokens, that gets a CPU share |
 | `MAYA_DS4_PREFILL_CPU_ROW_MS` | timed, learned, kept | the CPU lane's time for one token of one expert it plans with, ms: lower gives the CPU more. Unset: a call and a token timed at the load (the fastest of five passes each; the log's `DS4_PREFILL_CPU: the CPU lane` line, with the slowest beside it), scaled once by the first prompts' own lane times and kept in `lane-times.txt` (above; 0.49 a token and nothing a call where nothing was timed). A value sets a token's time alone, nothing a call, as before - nothing is timed, learned or kept |
-| `MAYA_DS4_PREFILL_CPU_EARLY` | off (0) | `1`: the likely experts are copied early (`DS4_SPEC_Q`) on the layers the share takes too, as before. Off, those layers' experts all wait for the routing, so the lane can take any of them; the layers without a share (longer chunks) still copy early. On the box above, three rounds of the same prompts with a decode between them and one frozen expert profile: agent turns of ~1,070 new tokens on an 8K start 5.38-5.53 -> 4.91-5.04 s, fresh 700 / 1,650 tokens 3.90-4.33 / 6.35-6.37 -> 3.50-3.73 / 5.91-6.04 s, the 8K start 12.44-12.71 -> 12.33-12.60 s (every early read off, `DS4_SPEC_Q=2`: 12.75-12.99 s), decode the same. 3x RX 7900 XTX on PCIe 3.0 (#959): rounds of 550-token agent turns 27-28 s with them against 21 s without after the first round, where the early reads queued grew from 5K to 27K a round and the share shrank |
-| `MAYA_DS4_PREFILL_CPU_EXPERT_MS` | each GPU's link | the stream's time for one expert it plans with, ms: higher gives the CPU more. Unset: each GPU's own, the layer's expert bytes over the link the load measures (kept with the CPU lane's times, above), in steps of 0.05 ms (the log's `DS4_PREFILL_CPU: a streamed expert` line; 0.9 where a link was not measured). A value sets it for every GPU (on the box above 0.9 measured best through the staging, 1.2 with `DS4_FLOW_COPY_DMA=1`; 0.3 / 0.5 / 1.5 / 2.0 slower) |
+| `MAYA_DS4_PREFILL_CPU_EARLY` | off (0) | `1`: the likely experts are copied early (`DS4_SPEC_Q`) on the layers the share takes too, as before. Off, those layers' experts all wait for the routing, so the lane can take any of them; the layers without a share (longer chunks) still copy early. On the box above, three rounds of the same prompts with a decode between them and one frozen expert profile: agent turns of ~1,070 new tokens on an 8K start 9% faster, fresh 700 / 1,650 tokens 9-14 / 5-7% faster, the 8K start 1% faster (every early read off, `DS4_SPEC_Q=2`: 2-4% slower), decode the same. 3x RX 7900 XTX on PCIe 3.0 (#959): rounds of 550-token agent turns 32-35% slower with them than without after the first round, where the early reads queued grew from 5K to 27K a round and the share shrank |
+| `MAYA_DS4_PREFILL_CPU_EXPERT_MS` | each GPU's link | the stream's time for one expert it plans with, ms: higher gives the CPU more. Unset: each GPU's own, the layer's expert bytes over the link the load measures (kept with the CPU lane's times, above), in steps of 0.05 ms (the log's `DS4_PREFILL_CPU: a streamed expert` line; 0.9 where a link was not measured). A value sets it for every GPU (on the box above the best set by hand was about its link's own time through the staging and a third more with `DS4_FLOW_COPY_DMA=1`; a third or a half of that, or 1.7-2.2 times it, slower) |
 
 ## DeepSeek: long prompts on a layer split (`DS4_SPLIT`, several GPUs)
 
