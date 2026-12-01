@@ -143,3 +143,59 @@ class LingModelsConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Video(unittest.TestCase):
+    def test_frames_and_messages(self):
+        """A video becomes sampled frames (JPEG data URLs) and the message's video item becomes image items."""
+        import shutil
+        import subprocess
+        import tempfile
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("no ffmpeg")
+        d = Path(tempfile.mkdtemp())
+        clip = d / "clip.mp4"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=320x240:d=4:r=10",
+                        "-pix_fmt", "yuv420p", str(clip)], check=True, timeout=60)
+        data = clip.read_bytes()
+        v = V.Vision(V.Geometry(), d, lambda s: data)
+        urls = v.video_frames(str(clip))
+        self.assertTrue(8 >= len(urls) >= 1, len(urls))
+        self.assertTrue(all(u.startswith("data:image/jpeg;base64,") for u in urls))
+        # cached: the same bytes give the same frames
+        self.assertEqual(urls, v.video_frames(str(clip)))
+        msgs = [{"role": "user", "content": [{"type": "video", "source": str(clip)},
+                                             {"type": "text", "text": "what happens?"}]}]
+        out = v.videos_as_frames(msgs)
+        items = out[0]["content"]
+        self.assertEqual(len(items), len(urls) + 1)
+        self.assertTrue(all(i["type"] == "image" for i in items[:-1]))
+        self.assertEqual(items[-1]["text"], "what happens?")
+        # a text-only message is kept as it was
+        text = [{"role": "user", "content": "hello"}]
+        self.assertEqual(v.videos_as_frames(text), text)
+
+    def test_env_limits(self):
+        """MAYA_LING_VIDEO_MAX_FRAMES and MAYA_LING_VIDEO_FPS change what is read (docs/SETTINGS.md)."""
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("no ffmpeg")
+        d = Path(tempfile.mkdtemp())
+        clip = d / "clip.mp4"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=160x120:d=4:r=10",
+                        "-pix_fmt", "yuv420p", str(clip)], check=True, timeout=60)
+        data = clip.read_bytes()
+        v = V.Vision(V.Geometry(), d, lambda s: data)
+        def frames(**env):
+            v.videos.clear()                                          # the frames are cached by content
+            with patch.dict(os.environ, env):
+                return len(v.video_frames(str(clip)))
+
+        self.assertEqual(frames(), 8)                                 # 4 s at 2 a second
+        self.assertEqual(frames(MAYA_LING_VIDEO_MAX_FRAMES="4"), 4)   # 4 over the whole clip
+        self.assertEqual(frames(MAYA_LING_VIDEO_FPS="1"), 4)          # one a second
+        self.assertEqual(frames(MAYA_LING_VIDEO_MAX_FRAMES="not-a-number"), 8)   # a bad value keeps the default

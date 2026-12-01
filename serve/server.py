@@ -4381,6 +4381,9 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
+        if isinstance(self.vision, ling_vision.Vision) and any(kind == "video" for kind, _ in media_of(messages)):
+            # Ling reads a video as sampled frames: each frame an image between the image's own markers
+            messages = self.vision.videos_as_frames(messages)
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
@@ -7107,7 +7110,7 @@ def make_handler(svc: Service):
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities); DeepSeek's and
                                  # MiniMax's engine-run towers read pictures only
-                                 "videos": isinstance(svc.vision, Vision),
+                                 "videos": isinstance(svc.vision, Vision) or isinstance(svc.vision, ling_vision.Vision),
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
