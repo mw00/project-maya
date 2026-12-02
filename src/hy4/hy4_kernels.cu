@@ -2,6 +2,7 @@
 // CUDA cores, the latent cache in F16 as the reference keeps it; the reference is AngelSlim's hy4-flash graph
 // (src/models/hy-v4-flash.cpp of their hy4-flash patch).
 #include "hy4_kernels.cuh"
+#include "hy4_lend.hpp"
 #include "maya/kernels/fresh_load.hpp"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #include "maya/kernels/rdna_wmma.hpp"
@@ -2050,6 +2051,27 @@ __global__ void plan_kernel(const int* ids, int n_used, const uint8_t* base, siz
     plan[j] = s >= 0 ? (unsigned long long) (base + (size_t) s * stride) : 0ull;   // (0: the CPU lane's)
     if (s < 0) w[j] = 0.0f;
 }
+// HY4_LEND: after group_experts' kernel (launched as without lending), each group whose expert has a lent slot (s >= n1)
+// takes its blob's address from the lend table (slot_addr) - the group's expert is its first entry's.  One thread a
+// group (a window has 256 entries at most)
+__global__ void group_lend_kernel(const int* __restrict__ ids, int n_used, const uint8_t* base, size_t stride,
+                                  unsigned long long* grp_ptr, const int* __restrict__ grp_start,
+                                  const int* __restrict__ grp_ent, const int* __restrict__ n_groups,
+                                  const int* __restrict__ slot, const unsigned long long* __restrict__ lend, int n1) {
+    const int g = threadIdx.x;
+    if (g >= *n_groups) return;
+    const int i0 = grp_ent[grp_start[g]];   // (t 16 + j)
+    const int e = ids[(i0 / 16) * n_used + i0 % 16], s = slot ? slot[e] : e;
+    if (s >= n1) grp_ptr[g] = slot_addr(base, stride, s, lend, n1);
+}
+// ... plan_experts' plan: a lent slot's entry from the lend table
+__global__ void plan_lend_kernel(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
+                                 const int* __restrict__ slot, const unsigned long long* __restrict__ lend, int n1) {
+    const int j = threadIdx.x;
+    if (j >= n_used) return;
+    const int s = slot ? slot[ids[j]] : ids[j];
+    if (s >= 0 && s >= n1) plan[j] = slot_addr(base, stride, s, lend, n1);
+}
 __global__ void moe_sum_kernel(const float* __restrict__ part, int n_used, int n, const float* __restrict__ w,
                                float* __restrict__ out, int stride16, const Q8Out q8) {
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3381,7 +3403,8 @@ void router(const float* logits, int T, int n_exp, const float* bias, int n_used
 }
 void group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* base, size_t stride,
                    unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups, cudaStream_t s,
-                   const int* slot, float* w, const unsigned long long* eptr, const int* who) {
+                   const int* slot, float* w, const unsigned long long* eptr, const int* who,
+                   const unsigned long long* lend, int n1) {
     static const bool serial = std::getenv("HY4_GROUP_SERIAL") != nullptr;   // (the earlier one-thread sort)
     static const bool par2 = !(std::getenv("HY4_GROUP_PAR2") && std::getenv("HY4_GROUP_PAR2")[0] == '0');   // (=0: group_par_kernel)
     if (!serial && par2 && n_exp <= 1024 && T * n_used <= 16 * 16)
@@ -3393,11 +3416,17 @@ void group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* 
     else
         group_kernel<<<1, 256, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups, slot, w,
                                        eptr, who);
+    // (HY4_LEND: the lent slots' groups through the lend table - the GPU fetch's eptr wins; no table: nothing more)
+    if (lend != nullptr && eptr == nullptr)
+        group_lend_kernel<<<1, 256, 0, s>>>(ids, n_used, base, stride, grp_ptr, grp_start, grp_ent, n_groups, slot, lend,
+                                            n1);
     check("group_experts");
 }
 void plan_experts(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
-                  cudaStream_t s, const int* slot, float* w, const unsigned long long* eptr, const int* who) {
+                  cudaStream_t s, const int* slot, float* w, const unsigned long long* eptr, const int* who,
+                  const unsigned long long* lend, int n1) {
     plan_kernel<<<1, 32, 0, s>>>(ids, n_used, base, stride, plan, slot, w, eptr, who);
+    if (lend != nullptr && eptr == nullptr) plan_lend_kernel<<<1, 32, 0, s>>>(ids, n_used, base, stride, plan, slot, lend, n1);
     check("plan_experts");
 }
 // One block of 1024 threads (n_exp <= 1024, T n_used <= 256): see fetch_resolve.  Every choice is a function of the
