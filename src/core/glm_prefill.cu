@@ -547,14 +547,17 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
     const int o = L.place(r0 + a, nrows);
     float* GU = L.OUTP + (size_t) o * E;   // 2 * n_ff == n_embd: the expert's own OUTP rows hold its gate/up
     if (rot_rows) {
-        // gate and up: W' of each, the rows rotated by each one's suh, the outputs by its svh
+        // gate and up: W' of each, the rows rotated by each one's suh (reading scattered x once), then fused
+        // rows_rot_out(gate/up) + SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass
         for (int r = 0; r < 2; ++r) x3::reconstruct_inner_rows(mat(r), L.w16 + (size_t) r * nff * E, s);
         uint16_t* X16 = L.w16 + wgu;
         for (int c0 = 0; c0 < nrows; c0 += gu_rows) {
             const int n = std::min(gu_rows, nrows - c0);
+            uint16_t* X0 = X16;
+            uint16_t* X1 = X16 + (size_t) gu_rows * E;
+            x3::rows_rot_f16_pair(L.x, E, L.row_tok + r0 + a + c0, n, E, mat(0).suh, mat(1).suh, X0, X1, s);
             for (int r = 0; r < 2; ++r) {
-                uint16_t* Xr = X16 + (size_t) r * gu_rows * E;
-                x3::rows_rot_f16(L.x, E, L.row_tok + r0 + a + c0, n, E, mat(r).suh, Xr, s);
+                uint16_t* Xr = r == 0 ? X0 : X1;
                 blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, nff, n, E, &one,
                                      L.w16 + (size_t) r * nff * E, CUDA_R_16F, E, Xr, CUDA_R_16F, E, &zero,
                                      GU + (size_t) c0 * E + (size_t) r * nff, CUDA_R_32F, E,
@@ -562,13 +565,12 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
                         "gemm exl3 gate/up");
             }
         }
-        for (int r = 0; r < 2; ++r) x3::rows_rot_out(GU + (size_t) r * nff, E, nrows, nff, mat(r).svh, s);
-        gb::swiglu_rows(GU, GU, nrows, nff, L.limit, s, 2 * nff);
         x3::reconstruct_inner_rows(mat(2), L.w16, s);
         uint16_t* H16 = L.w16 + wdn;
         for (int c0 = 0; c0 < nrows; c0 += dn_rows) {
             const int n = std::min(dn_rows, nrows - c0);
-            x3::rows_rot_f16(GU + (size_t) c0 * E, E, nullptr, n, nff, mat(2).suh, H16, s);
+            x3::rows_rot_swiglu_rot_f16(GU + (size_t) c0 * E, E, n, nff, mat(0).svh, mat(1).svh, mat(2).suh, L.limit,
+                                        H16, s);
             blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, L.w16, CUDA_R_16F, nff,
                                  H16, CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E,
                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),

@@ -1503,6 +1503,27 @@ __global__ void win_wait_kernel(const unsigned* p, unsigned v) {
 }
 
 // ---------------------------------------------------------------- reconstruction
+__device__ __forceinline__ uint32_t ld_trellis_u32(const uint32_t* p) {
+#if defined(MAYA_USE_HIP)
+    return __ldg(p);
+#else
+    return __ldcs(p);
+#endif
+}
+
+__device__ __forceinline__ void load_h16_4(const uint16_t* __restrict__ p, float (&sc)[4]) {
+    if (((uintptr_t) p & 7u) == 0u) {
+        const uint2 u = *reinterpret_cast<const uint2*>(p);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        sc[0] = f0.x; sc[1] = f0.y; sc[2] = f1.x; sc[3] = f1.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sc[i] = h2f(p[i]);
+    }
+}
+
 // grid (n / 128, k / 128): the 128 x 128 block of W = diag(suh) H W' H diag(svh), written transposed (dst[c][r])
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __restrict__ tr, int ld,
@@ -1517,14 +1538,27 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     // decode: warp w takes the 16-row slices w (8 tiles each)
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
+        uint32_t w_cur = 0u;
+        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
         for (int t = 0; t < 8; ++t) {
-            float v[8];
-            decode8<K2, cb>(src + t * W, lane, v);
+            uint32_t f[4];
+            if constexpr (K2 == 8) {
+                const uint32_t w_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
+                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
+                uint32_t s[8];
+                states4(w_prev, w_cur, s);
+                decode_states<cb, false>(s, f);
+                w_cur = w_next;
+            } else {
+                frag8<K2, cb>(src + t * W, lane, f);
+            }
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int r = ks * 16 + (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
-                const int c = t * 16 + (lane >> 2) + 8 * (j >> 2);
-                tile[r * P + c] = __float2half_rn(v[j]);
+            for (int i = 0; i < 4; ++i) {
+                const __half2 h2 = u2h(f[i]);
+                const int r = ks * 16 + (lane & 3) * 2 + 8 * (i & 1);
+                const int c = t * 16 + (lane >> 2) + 8 * (i >> 1);
+                tile[r * P + c] = __low2half(h2);
+                tile[(r + 1) * P + c] = __high2half(h2);
             }
         }
     }
@@ -1540,6 +1574,8 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     }
     __syncthreads();
     // H along the inputs, the scales, the transposed store
+    float su[4];
+    load_h16_4(suh + kb * kCols + lane * 4, su);
     for (int c = warp; c < kCols; c += kWarps) {
         float v[4];
 #pragma unroll
@@ -1547,15 +1583,22 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
         had128(v, lane);
         const float sv = h2f(svh[nb * kCols + c]);
         uint16_t* d = dst + (size_t) (nb * kCols + c) * k + kb * kCols + lane * 4;
+        uint16_t out[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float w = v[i] * sv * h2f(suh[kb * kCols + lane * 4 + i]);
+            const float w = v[i] * sv * su[i];
             if (bf16) {
                 const uint32_t u = __float_as_uint(w);
-                d[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
+                out[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // round to nearest even
             } else {
-                d[i] = __half_as_ushort(__float2half_rn(w));
+                out[i] = __half_as_ushort(__float2half_rn(w));
             }
+        }
+        if (((uintptr_t) d & 7u) == 0u) {
+            *reinterpret_cast<uint2*>(d) = *reinterpret_cast<const uint2*>(out);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) d[i] = out[i];
         }
     }
 }
@@ -1590,10 +1633,21 @@ __global__ void __launch_bounds__(kThreads) inner_rows_kernel(const uint32_t* __
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
         const int r = ks * 16 + 2 * t;
+        uint32_t w_cur = 0u;
+        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
 #pragma unroll
         for (int tc = 0; tc < 8; ++tc) {
             uint32_t f[4];
-            frag8<K2, cb>(src + tc * W, lane, f);
+            if constexpr (K2 == 8) {
+                const uint32_t w_next = (tc + 1 < 8) ? ld_trellis_u32(src + (tc + 1) * W + lane) : 0u;
+                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
+                uint32_t s[8];
+                states4(w_prev, w_cur, s);
+                decode_states<cb, false>(s, f);
+                w_cur = w_next;
+            } else {
+                frag8<K2, cb>(src + tc * W, lane, f);
+            }
             const int c = tc * 16 + g;
             *reinterpret_cast<uint32_t*>(&tile[c * P + r]) = f[0];
             *reinterpret_cast<uint32_t*>(&tile[c * P + r + 8]) = f[1];
@@ -1621,6 +1675,72 @@ __global__ void __launch_bounds__(kThreads) rows_rot_f16_kernel(const float* __r
     chunk_load(xin, suh, b * kCols, lane, v, sc);
     chunk_store(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols);
 }
+// ... pair of rotated FP16 inputs (gate + up), reading scattered x[idx[r]] once
+__global__ void __launch_bounds__(kThreads) rows_rot_f16_pair_kernel(
+    const float* __restrict__ x, int ldx, const int* __restrict__ idx, int nrows, int ncols,
+    const uint16_t* __restrict__ suh0, const uint16_t* __restrict__ suh1, uint16_t* __restrict__ out0,
+    uint16_t* __restrict__ out1) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float* src = x + (size_t) (idx != nullptr ? idx[r] : r) * ldx + base;
+    float v0[4], v1[4];
+    if (((uintptr_t) src & 15u) == 0u) {
+        const float4 f4 = *reinterpret_cast<const float4*>(src);
+        v0[0] = v1[0] = f4.x; v0[1] = v1[1] = f4.y; v0[2] = v1[2] = f4.z; v0[3] = v1[3] = f4.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v0[i] = v1[i] = src[i];
+    }
+    float sc0[4], sc1[4];
+    load_h16_4(suh0 + base, sc0);
+    load_h16_4(suh1 + base, sc1);
+    chunk_store(v0, sc0, lane, reinterpret_cast<__half*>(out0) + (size_t) r * ncols + b * kCols);
+    chunk_store(v1, sc1, lane, reinterpret_cast<__half*>(out1) + (size_t) r * ncols + b * kCols);
+}
+// ... fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one pass
+__global__ void __launch_bounds__(kThreads) rows_rot_swiglu_rot_f16_kernel(
+    const float* __restrict__ gu, int ldg, int nrows, int nff, const uint16_t* __restrict__ sv_g,
+    const uint16_t* __restrict__ sv_u, const uint16_t* __restrict__ su_d, float limit, uint16_t* __restrict__ h16) {
+    const int lane = threadIdx.x & 31, nb = nff / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float* pg = gu + (size_t) r * ldg + base;
+    const float* pu = gu + (size_t) r * ldg + nff + base;
+    float vg[4], vu[4];
+    if (((uintptr_t) pg & 15u) == 0u) {
+        const float4 fg = *reinterpret_cast<const float4*>(pg);
+        vg[0] = fg.x; vg[1] = fg.y; vg[2] = fg.z; vg[3] = fg.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) vg[i] = pg[i];
+    }
+    if (((uintptr_t) pu & 15u) == 0u) {
+        const float4 fu = *reinterpret_cast<const float4*>(pu);
+        vu[0] = fu.x; vu[1] = fu.y; vu[2] = fu.z; vu[3] = fu.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) vu[i] = pu[i];
+    }
+    had128(vg, lane);
+    had128(vu, lane);
+    float svg[4], svu[4], sud[4];
+    load_h16_4(sv_g + base, svg);
+    load_h16_4(sv_u + base, svu);
+    load_h16_4(su_d + base, sud);
+    float h[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float g = fminf(__fmul_rn(vg[i], svg[i]), limit);
+        const float u = fminf(fmaxf(__fmul_rn(vu[i], svu[i]), -limit), limit);
+        h[i] = (g / (1.0f + expf(-g))) * u;
+    }
+    chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
+}
 // ... and its output rotation in place (block_out's arithmetic)
 __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ldy, int nrows, int ncols,
                                                                 const uint16_t* __restrict__ svh) {
@@ -1628,13 +1748,25 @@ __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ld
     const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
     if (w >= nrows * nb) return;
     const int r = w / nb, b = w % nb;
-    float* p = y + (size_t) r * ldy + b * kCols;
-    float v[4];
+    const int base = b * kCols + lane * 4;
+    float* p = y + (size_t) r * ldy + base;
+    float v[4], sv[4];
+    if (((uintptr_t) p & 15u) == 0u) {
+        const float4 f4 = *reinterpret_cast<const float4*>(p);
+        v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = p[lane * 4 + i];
+        for (int i = 0; i < 4; ++i) v[i] = p[i];
+    }
     had128(v, lane);
+    load_h16_4(svh + base, sv);
+    if (((uintptr_t) p & 15u) == 0u) {
+        *reinterpret_cast<float4*>(p) = make_float4(__fmul_rn(v[0], sv[0]), __fmul_rn(v[1], sv[1]),
+                                                    __fmul_rn(v[2], sv[2]), __fmul_rn(v[3], sv[3]));
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) p[lane * 4 + i] = __fmul_rn(v[i], h2f(svh[b * kCols + lane * 4 + i]));
+        for (int i = 0; i < 4; ++i) p[i] = __fmul_rn(v[i], sv[i]);
+    }
 }
 
 __global__ void rows_f16_kernel(const float* __restrict__ x, int ldx, const int* __restrict__ idx, int ncols,
@@ -4015,6 +4147,24 @@ void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols,
     rows_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(x, ldx, idx, nrows, ncols, suh,
                                                                                          out);
     launch_check("rows_rot_f16");
+}
+
+void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
+                       const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_f16_pair_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        x, ldx, idx, nrows, ncols, suh0, suh1, out0, out1);
+    launch_check("rows_rot_f16_pair");
+}
+
+void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
+                             const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (nff / kCols);
+    rows_rot_swiglu_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        gu, ldg, nrows, nff, sv_g, sv_u, su_d, limit, h16);
+    launch_check("rows_rot_swiglu_rot_f16");
 }
 
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s) {
