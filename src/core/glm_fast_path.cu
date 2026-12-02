@@ -81,6 +81,7 @@
 #include <dxgi.h>
 #else
 #include <dxgi1_4.h>
+#include "maya/core/win_pin_plan.hpp"   // (the automatic RAM tier's margin under the pinning budget, #1366)
 #endif
 #include "maya/platform/commit.hpp"
 #include "maya/platform/dedicated.hpp"
@@ -2193,6 +2194,9 @@ bool Glm5Model::fast_setup(std::string& err) {
                 pin_free(R.parts[i], (size_t) std::min<int64_t>(R.per_part, n - (int64_t) i * R.per_part) * R.stride);
             R.parts.clear();
         };
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+        bool win_steps = false;   // (the automatic tier held under Windows' budget: its pins step down, below)
+#endif
         for (size_t c = 0; c < cls_stride.size() && wsum > 0; ++c) {
             auto& R = F->rc[c];
             R.stride = cls_stride[c];
@@ -2208,6 +2212,32 @@ bool Glm5Model::fast_setup(std::string& err) {
             // Windows 10 that refusal left the device unusable, and the start failed at any tier but a fixed one under
             // the cap (#1366).  The same search as after a refusal (below), so the tier comes out the same; a class
             // under the budget pins as before
+            // The automatic tier (no MAYA_GLM_RAM_GB, no --glm-ram): never sized to the whole budget left - the
+            // budget is an estimate, and on that RTX 3090 a tier of 41.50 GB against 41.68 GB left did not allocate
+            // where 41.00 GB set by hand did (#1366 follow-up).  A margin of max(1.5 GB, 3%) stays under it
+            // (winpin::cap), the budget is not probed (each probe pinned up to it and freed again), and a refused pin
+            // is followed by steps down while the card still takes an allocation (below)
+            if (!balanced_ram && pin_left < 0 && pre_more < 0 && !fixed_ram && ram_budget_ < 0) {
+                uint64_t wb = 0, wu = 0;
+                const bool have = glm_pin_budget(dev_, wb, wu);
+                const int64_t cap_b = have && wb != 0 ? (int64_t) maya::core::winpin::cap(wb, wu) : -1;
+                if (cap_b >= 0 && n * (int64_t) R.stride + pin_keep() > cap_b) {
+                    int64_t planned = 0;
+                    for (size_t k = c; k < cls_n.size(); ++k) planned += cls_n[k] * (int64_t) cls_stride[k];
+                    pin_left = std::min<int64_t>(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb),
+                                                 cap_b);
+                    pin_cap = g_pin_held + pin_left;
+                    win_steps = true;
+                    std::fprintf(stderr, "glm fast: CUDA%d a pinning cap: %.2f GB more pin (Windows' budget for this "
+                                         "process %.2f GB, %.2f GB of it in use, %.2f GB of it kept unpinned), the RAM "
+                                         "tier sized to it (%.2f GB kept free above it)\n",
+                                 dev_, (double) pin_left / 1073741824.0, (double) wb / 1073741824.0,
+                                 (double) wu / 1073741824.0,
+                                 (double) maya::core::winpin::margin(wb > wu ? wb - wu : 0) / 1073741824.0,
+                                 (double) pin_keep() / 1073741824.0);
+                    n = std::max(least, std::min(n, share(c)));
+                }
+            }
             if (!balanced_ram && pin_left < 0 && pre_more < 0) {
                 uint64_t wb = 0, wu = 0;   // (the WDDM budget and what of it is in use)
                 const bool have = glm_pin_budget(dev_, wb, wu);
@@ -2226,6 +2256,65 @@ bool Glm5Model::fast_setup(std::string& err) {
             }
 #endif
             void* p = nullptr;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            // The automatic tier held under Windows' budget (above): a class's pins - the tier, then the room kept
+            // above it - and, should Windows refuse them all the same, 1/32 less a try (at least 512 MB) for the first
+            // four, then 1/8 less, while the card still takes an allocation.  Where it does not (the RTX 3090 of
+            // #1366: after a refused pin it took none, of any size), no smaller size is tried: the start ends in one
+            // line naming the setting that keeps the tier under the refusal
+            if (win_steps && !maya::core::hlink::wanted()) {
+                const int64_t keep = pin_keep();
+                const auto st = maya::core::winpin::pin_step_down(n, least, (int64_t) R.stride,
+                    [&](int64_t m) {
+                        if ((p = pin_tier(R, m)) == nullptr) {
+                            cudaGetLastError();
+                            return false;
+                        }
+                        bool room_ok = false;
+                        if (keep != (int64_t) kPinRoom) {
+                            room_ok = pin_room(keep, dev_) >= keep;
+                        } else if (void* room = nullptr; pin_alloc(&room, kPinRoom, cudaHostAllocDefault) == cudaSuccess) {
+                            pin_free(room, kPinRoom);
+                            room_ok = true;
+                        }
+                        if (room_ok) return true;
+                        cudaGetLastError();
+                        unpin_tier(R, p, m);
+                        p = nullptr;
+                        return false;
+                    },
+                    [&]() {
+                        void* q = nullptr;
+                        if (cudaMalloc(&q, (size_t) 1 << 20) != cudaSuccess) {
+                            cudaGetLastError();
+                            return false;
+                        }
+                        cudaFree(q);
+                        return true;
+                    });
+                if (st.end == maya::core::winpin::PinEnd::Dead) {
+                    // (the tier's bytes with this class's refused size: what MAYA_GLM_RAM_GB counts)
+                    const double asked = ((double) F->ram_bytes + (double) st.n * (double) R.stride) / 1073741824.0;
+                    char m[480];
+                    std::snprintf(m, sizeof m, "glm fast: Windows refused to pin the RAM tier's %.2f GB under its "
+                                  "budget, and the card takes no allocation after that refusal (not a lack of VRAM) - "
+                                  "MAYA_GLM_RAM_GB=%d in the config's \"env\" keeps the RAM tier under it",
+                                  asked, maya::core::winpin::suggest_gb(asked));
+                    err = m;
+                    return false;
+                }
+                if (st.end == maya::core::winpin::PinEnd::Pinned) {
+                    if (st.refused >= 0)
+                        std::fprintf(stderr, "glm fast: CUDA%d Windows refused the RAM tier's %.2f GB under its budget; "
+                                             "%.2f GB pinned instead (%d tries)\n",
+                                     dev_, (double) st.refused * (double) R.stride / 1073741824.0,
+                                     (double) st.n * (double) R.stride / 1073741824.0, st.tries);
+                    n = st.n;
+                } else {
+                    p = nullptr;
+                }
+            } else
+#endif
             // a refusal near a pinning cap: the size measured (above), and should that be refused too, 1/32 less a
             // try for the first four (a tier just over a cap loses ~3%, not the 12% of a 7/8 step), then 1/8 less
             for (int tries = 0; n >= least; ++tries) {

@@ -62,6 +62,7 @@
 #include <psapi.h>
 #ifndef MAYA_USE_HIP
 #include <dxgi1_4.h>   // (the process's pinning budget: win_pin_budget)
+#include "maya/core/win_pin_plan.hpp"   // (the margin kept under it, #1378)
 #endif
 #include <io.h>
 #include <process.h>
@@ -12848,7 +12849,12 @@ int main(int argc, char** argv) {
         // (the pinning below holds itself to the budget less IK2_PIN_ROOM_MB; a quarter of a GiB more here for what
         //  the tier's whole slots and the runs' end pages add to the experts left in RAM)
         if (need > 0 && one_b <= budget && pin_budget_left(left) &&
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            // (Windows with an NVIDIA card: the margin kept under the budget too - the pinning below, winpin)
+            maya::core::winpin::experts_cap(left, pin_budget_room()) < need + ((size_t) 256 << 20)) {
+#else
             left < need + pin_budget_room() + ((size_t) 256 << 20)) {
+#endif
             EC.cache_min = true;
             std::printf("NOTE maya-ik2: the %.1f GiB of experts the VRAM tier does not hold pass what Windows lets this "
                         "engine pin (%.1f GiB left) - the tier is planned for the cache path, which reads the ones "
@@ -13172,10 +13178,11 @@ int main(int argc, char** argv) {
             bool early = se && *se && std::atoi(se) != 0;
             double left_gb = -1, free_gb = -1;   // (-1: not read)
             if (!(se && *se)) {
-                uint64_t wb = 0, wu = 0;
-                if (win_pin_budget(wb, wu) && wb != 0) {
-                    left_gb = (wb > wu ? wb - wu : 0) / 1073741824.0;
-                    early = (wb > wu ? wb - wu : 0) < need;
+                // (the same rule as the pinning's below: the budget left less its margin and IK2_PIN_ROOM_MB, a quarter
+                //  of a GiB for the runs' end pages - where that pinning would leave experts out, the split comes first)
+                if (uint64_t left = 0; pin_budget_left(left)) {
+                    left_gb = left / 1073741824.0;
+                    early = maya::core::winpin::experts_cap(left, pin_budget_room()) < need + ((size_t) 256 << 20);
                 }
                 MEMORYSTATUSEX ms{};
                 ms.dwLength = sizeof ms;
@@ -13254,7 +13261,14 @@ int main(int argc, char** argv) {
                 for (int l = 0; l < c.n_layer; ++l)
                     for (int e = 0; e < c.E; ++e)
                         if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                // (Windows with an NVIDIA card: never up to the whole budget left - Windows refused pins 0.1 to 0.6 GiB
+                //  under it, and after one the card took no allocation (#1378, #1366).  max(1.5 GiB, 3%) of it stays
+                //  unpinned beside IK2_PIN_ROOM_MB: winpin::experts_cap)
+                const size_t room = pin_budget_room(), cap = (size_t) maya::core::winpin::experts_cap(left, room);
+#else
                 const size_t room = pin_budget_room(), cap = left > room ? (size_t) left - room : 0;
+#endif
                 if (need > cap) {
                     by_budget = true;
                     if (!off_value.empty())
@@ -13549,7 +13563,12 @@ int main(int argc, char** argv) {
                 // the driver's staging where not.  The last pinned ranges are let go again first, IK2_PIN_ROOM_MB
                 // (1024) of them, so what is pinned later in the load still can be.
                 // (held to the budget: that room was never pinned, nothing to let go)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                // (held to the budget and a pin refused all the same: the room let go too, a step down - winpin)
+                const size_t room = (size_t) maya::core::winpin::room_to_free(by_budget, refused, pin_budget_room());
+#else
                 const size_t room = by_budget ? 0 : pin_budget_room();
+#endif
                 size_t freed = 0, kept = 0;
                 while (freed < room && !pin.runs.empty()) {
                     cudaHostUnregister(pin.runs.back().first);
@@ -13585,7 +13604,11 @@ int main(int argc, char** argv) {
                 g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if ((!by_budget || refused) && !(cap_e && *cap_e)) {   // (a refusal under the budget too)
+#else
                 if (!by_budget && !(cap_e && *cap_e)) {
+#endif
                     // (a pin was refused by the system itself.  On Windows the card then took no allocation at all, of
                     //  any size, and the load ended in "out of memory" with VRAM free (#1378): said here, with the
                     //  setting that keeps the pinning under the refusal)
@@ -13603,6 +13626,12 @@ int main(int argc, char** argv) {
                     }
                     cudaFree(q);
                 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if (by_budget && refused)
+                    std::printf("NOTE maya-ik2: Windows refused a pin under its budget all the same - %.1f GiB of the "
+                                "pinned experts let go again, so what the load pins after them still can be; the card "
+                                "still takes allocations\n", freed / 1073741824.0);
+#endif
                 const double all_gib = (pinned.load() + left_b.load()) / 1073741824.0;
                 if (by_budget)
                     std::printf("NOTE maya-ik2: of the %.1f GiB of experts the VRAM tier does not hold, %.1f GiB are pinned "
