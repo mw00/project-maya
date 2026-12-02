@@ -1496,8 +1496,9 @@ bool own_iq4(int type, bool no_timing) {
 
 #if defined(IQ_X86)
 // (AVX without AVX2) own() for IQ3_XXS (k 0), IQ3_S (1), IQ2_XXS (2), IQ2_S (3): iq_rows_avx1, checked against
-// ggml-cpu's dot (IQ2_XXS in both forms), then timed against the native lane's rows - ggml-cpu's dot, one token at a
-// time, on such a CPU - at 1, 2 and 4 tokens a call; ours from the first count where they are clearly faster (10 %),
+// ggml-cpu's dot (IQ2_XXS in both forms), then timed against the native lane's rows - on such a CPU the 128-bit rows of
+// src/kernels/cpu/iq_avx1.cpp (bit for bit ggml-cpu's dot too), or ggml-cpu's dot for a type they lack - at 1, 2 and 4
+// tokens a call; ours from the first count where they are clearly faster (10 %),
 // as the AVX-512 rows' x512_from.  A row's decode is the same work at one token, so the gain is in the calls of
 // several (a prompt's CPU share, parallel conversations, a verify window).  DS4_IQ_OWN=1: ours from one token, untimed.
 int g_avx1_from[4] = {1 << 30, 1 << 30, 1 << 30, 1 << 30};
@@ -1515,7 +1516,7 @@ bool own_avx1(int type, int k, int mode) {
             g_ct16 = false;
         }
         if (!good && !good_ct) {
-            std::fprintf(stderr, "ds4: CPU lane %s rows: ggml-cpu's (ours on AVX differ from its dot in this build)\n",
+            std::fprintf(stderr, "ds4: CPU lane %s rows: the native lane's (ours on AVX differ from ggml-cpu's dot in this build)\n",
                          name);
             return;
         }
@@ -1548,7 +1549,7 @@ bool own_avx1(int type, int k, int mode) {
                          name, g_avx1_from[k], g_avx1_from[k] > 1 ? "s" : "", k == 2 && g_ct16 ? ", one table" : "",
                          times.c_str());
         else
-            std::fprintf(stderr, "ds4: CPU lane %s rows: ggml-cpu's (ours on AVX no faster: %s)\n", name, times.c_str());
+            std::fprintf(stderr, "ds4: CPU lane %s rows: the native lane's (ours on AVX no faster: %s)\n", name, times.c_str());
     });
     return ok[k];
 }
