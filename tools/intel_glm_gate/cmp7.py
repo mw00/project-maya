@@ -38,10 +38,13 @@ def load(group, seq):
             n, c = SEQS[seq]
             first = 0 if rows == n - 1 else c
             if rows not in (n - 1, n - 1 - c):
-                print(f"  ! {group} {seq}: {rows} rows (expected {n - 1} or {n - 1 - c})")
-                first = (n - 1) - rows
+                # a run that was cut short: a token-path dump starts at position 0, a batched one at c
+                first = 0 if "tok" in g else c
             _cache[key] = (ids, lp, first)
     return _cache[key]
+
+
+CAP = {}  # sequence -> compare only positions below this (set by a pairs line's scope "all<N")
 
 
 def pair(ref, test, seqs, tail_only):
@@ -56,6 +59,8 @@ def pair(ref, test, seqs, tail_only):
         ri, rl = a[0][lo - a[2]:, :20], a[1][lo - a[2]:, :20].astype(np.float64)
         ti, tl = b[0][lo - b[2]:], b[1][lo - b[2]:].astype(np.float64)
         m = min(len(ri), len(ti))
+        if s in CAP:
+            m = min(m, max(0, CAP[s] - lo))
         ri, rl, ti, tl = ri[:m], rl[:m], ti[:m], tl[:m]
         eq = ti[:, None, :] == ri[:, :, None]                      # [m, 20, k]
         found = eq.any(axis=2)
