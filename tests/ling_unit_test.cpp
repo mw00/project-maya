@@ -790,6 +790,19 @@ static void test_kv_reuse_plan() {
     namespace K = ling::kv_reuse;
     const size_t GiB = 1ull << 30, tb = K::tile_bytes(32, 128, 128);
     EXPECT(tb == 16ull << 20, "tile bytes %zu", tb);
+    const size_t tb8 = K::tile_bytes(32, 128, 128, K::kFp8);
+    EXPECT(tb8 == 8650752ull, "fp8 tile bytes %zu", tb8);
+    EXPECT(tb8 <= tb / 2 + (256ull << 10), "fp8 tile is about half of f16");
+    EXPECT(K::row_bytes(K::kQ8, 128) == 136, "q8 row bytes %zu", K::row_bytes(K::kQ8, 128));
+    EXPECT(K::row_bytes(K::kNvFp4, 128) == 72, "nvfp4 row bytes %zu", K::row_bytes(K::kNvFp4, 128));
+    EXPECT(K::row_bytes(K::kRk4v4, 128) == 68, "rk4v4 row bytes %zu", K::row_bytes(K::kRk4v4, 128));
+    EXPECT(K::tile_bytes(32, 128, 128, K::kQ8) == 8912896ull, "q8 tile bytes %zu",
+           K::tile_bytes(32, 128, 128, K::kQ8));
+    EXPECT(K::tile_bytes(32, 128, 128, K::kNvFp4) == 4718592ull, "nvfp4 tile bytes %zu",
+           K::tile_bytes(32, 128, 128, K::kNvFp4));
+    EXPECT(K::tile_bytes(32, 128, 128, K::kRk4v4) == 4456448ull, "rk4v4 tile bytes %zu",
+           K::tile_bytes(32, 128, 128, K::kRk4v4));
+    EXPECT(!K::supported(K::kQ8, 100, 128) && K::supported(K::kQ8, 128, 128), "group divisibility");
     // one chunk: nothing is read twice
     EXPECT(K::plan(4, 32, 128, 128, 0, 2048, 2048, 20 * GiB, 0, 32 * GiB).tiles_per_layer == 0, "one chunk kept tiles");
     // 64K prompt from 0 in 2048 chunks: the last chunk starts at 63488 -> 62 tiles are read again; plenty of room
@@ -802,6 +815,11 @@ static void test_kv_reuse_plan() {
     p = K::plan(4, 32, 128, 128, 0, 200000, 2048, 3 * GiB, 1 * GiB, 32 * GiB);
     EXPECT(p.tiles_per_layer == (int) ((2 * GiB - GiB) / 4 / tb) && p.bytes <= 3 * GiB - 2 * GiB, "partial plan %d",
            p.tiles_per_layer);
+    // an explicit total cap binds even when free VRAM is plentiful
+    p = K::plan(4, 32, 128, 128, 0, 200000, 2048, 20 * GiB, 0, 32 * GiB, 4 * tb);
+    EXPECT(p.tiles_per_layer == 1 && p.bytes == 4 * tb, "cap plan %d", p.tiles_per_layer);
+    EXPECT(K::plan(4, 32, 128, 128, 0, 200000, 2048, 20 * GiB, 0, 32 * GiB, 3 * tb).tiles_per_layer == 0,
+           "cap below one tile a layer");
     // too little free VRAM (or none beyond the reserve): nothing kept, today's path
     EXPECT(K::plan(4, 32, 128, 128, 0, 200000, 2048, 2 * GiB, 1 * GiB, 32 * GiB).tiles_per_layer == 0, "no room");
     EXPECT(K::plan(4, 32, 128, 128, 0, 200000, 2048, (2 * GiB) + 4 * tb - 1, 1 * GiB, 32 * GiB).tiles_per_layer == 0,

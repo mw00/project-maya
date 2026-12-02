@@ -56,6 +56,53 @@ namespace glmb = maya::kernels::glmb;
 
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
+// Kept expanded-KV format / soft cap / resident pool.  The resident pool is allocated once in the
+// Model constructor; a request may never cudaMalloc/cudaFree it.
+static int kv_reuse_fmt_env() {
+    static const int v = [] {
+#if defined(MAYA_USE_HIP)
+        return kv_reuse::kF16;
+#else
+        const char* e = std::getenv("MAYA_LING_EXPANDED_KV");
+        if (e == nullptr || e[0] == '\0') e = std::getenv("LING_EXPANDED_KV");
+        if (e == nullptr || e[0] == '\0') return kv_reuse::kF16;
+        if (std::strcmp(e, "fp8") == 0 || std::strcmp(e, "e4m3") == 0) return kv_reuse::kFp8;
+        if (std::strcmp(e, "q8") == 0 || std::strcmp(e, "q8_0") == 0) return kv_reuse::kQ8;
+        if (std::strcmp(e, "nvfp4") == 0 || std::strcmp(e, "fp4") == 0) return kv_reuse::kNvFp4;
+        if (std::strcmp(e, "rk4v4") == 0) return kv_reuse::kRk4v4;
+        if (std::strcmp(e, "f16") == 0 || std::strcmp(e, "0") == 0) return kv_reuse::kF16;
+        std::fprintf(stderr, "ling prompt: unknown LING_EXPANDED_KV=%s, using f16\n", e);
+        return kv_reuse::kF16;
+#endif
+    }();
+    return v;
+}
+
+static size_t kv_reuse_cap_env() {
+    static const size_t v = [] {
+        const char* e = std::getenv("LING_KV_REUSE_GB");
+        if (e == nullptr || e[0] == '\0') return std::numeric_limits<size_t>::max();
+        char* end = nullptr;
+        const double gb = std::strtod(e, &end);
+        if (end == e || gb < 0.0) return std::numeric_limits<size_t>::max();
+        if (gb == 0.0) return (size_t) 0;
+        return (size_t) (gb * (double) (1ULL << 30));
+    }();
+    return v;
+}
+
+static size_t kv_reuse_resident_env() {
+    static const size_t v = [] {
+        const char* e = std::getenv("LING_KV_REUSE_RESIDENT_GB");
+        if (e == nullptr || e[0] == '\0') return (size_t) 0;
+        char* end = nullptr;
+        const double gb = std::strtod(e, &end);
+        if (end == e || gb <= 0.0) return (size_t) 0;
+        return (size_t) (gb * (double) (1ULL << 30));
+    }();
+    return v;
+}
+
 // --- KV segment paging (MAYA_LING_PAGING, phases A/B; opt-in) ---------------------------------
 // All of this is inert unless MAYA_LING_PAGING=1.  paging=1 supersedes MAYA_LING_CELLTEST.
 namespace {
@@ -1469,6 +1516,77 @@ bool Model::paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reuse
     if (reused_out) *reused_out = snap.n_tok;
     return true;
 }
+bool Model::paging_materialize_snapshot(const PagingPrefixSnap& snap, KdaSnapshot& out,
+                                        std::string& err) {
+    if (!paging_on_) { err = "paging_materialize_snapshot requires MAYA_LING_PAGING=1"; return false; }
+    if (snap.n_tok <= 0 || snap.tokens.empty()) { err = "paging_materialize_snapshot: empty snapshot"; return false; }
+    const size_t n = (size_t) snap.n_tok;
+    const size_t lat_row_b = kv_lat_row_bytes(o_.kv_fmt, o_.kv_q8, c_.kv_lora);
+    const size_t kpe_elems = (size_t) c_.n_rot;
+    const size_t n_mla = restore_expect_.n_mla_layers;
+    if (lat_row_b == 0 || kpe_elems == 0 || n_mla == 0) {
+        err = "paging_materialize_snapshot: bad KV layout";
+        return false;
+    }
+
+    out = snap.kda;
+    out.tokens = snap.tokens;
+    out.pics = snap.pics;
+    out.rope_delta = snap.rope_delta;
+    out.kv_q8 = snap.kv_q8;
+    out.mla_lat.assign(n_mla, {});
+    out.mla_kpe.assign(n_mla, {});
+
+    const int st = paging_seg_tok_;
+    const int nseg = (int) std::min<size_t>((size_t) paging_nlogseg_, (n + (size_t) st - 1) / (size_t) st);
+    std::lock_guard<std::mutex> lk(paging_mu_);
+    size_t mi = 0;
+    for (int il = 0; il < c_.n_layers; ++il) {
+        if (c_.kda[il]) continue;
+        if (mi >= n_mla) { err = "paging_materialize_snapshot: too many MLA layers"; return false; }
+        const Layer& L = layer_at(0, il);
+        const int gi = L.dev_idx;
+        if (gi < 0 || gi >= (int) gpus_.size() || gi >= (int) snap.seg.size() ||
+            il >= (int) snap.seg[(size_t) gi].size()) {
+            err = "paging_materialize_snapshot: bad layer/GPU mapping";
+            return false;
+        }
+        const auto& sm = snap.seg[(size_t) gi][(size_t) il];
+        if ((int) sm.size() < nseg) { err = "paging_materialize_snapshot: short segment map"; return false; }
+        const Gpu& gp = gpus_[(size_t) gi];
+        cudaSetDevice(gp.dev);
+        const bool have_cold = gi < (int) kv_cold_lat_.size() &&
+                               il < (int) kv_cold_lat_[(size_t) gi].size() &&
+                               kv_cold_lat_[(size_t) gi][(size_t) il] != nullptr;
+        const uint8_t* lat_src = have_cold ? (const uint8_t*) kv_cold_lat_[(size_t) gi][(size_t) il]
+                                           : (const uint8_t*) L.lat;
+        const uint16_t* kpe_src = have_cold ? kv_cold_kpe_[(size_t) gi][(size_t) il] : L.k_pe;
+        auto& lv = out.mla_lat[mi];
+        auto& kv = out.mla_kpe[mi];
+        lv.resize(n * lat_row_b);
+        kv.resize(n * kpe_elems);
+        for (int j = 0; j < nseg; ++j) {
+            const int sid = sm[(size_t) j];
+            if (sid < 0) { err = "paging_materialize_snapshot: unmapped logical segment"; return false; }
+            const size_t cnt = std::min<size_t>((size_t) st, n - (size_t) j * (size_t) st);
+            CK(cudaMemcpyAsync(lv.data() + (size_t) j * (size_t) st * lat_row_b,
+                               lat_src + (size_t) sid * (size_t) st * lat_row_b,
+                               cnt * lat_row_b, cudaMemcpyDeviceToHost, gp.s));
+            CK(cudaMemcpyAsync(kv.data() + (size_t) j * (size_t) st * kpe_elems,
+                               kpe_src + (size_t) sid * (size_t) st * kpe_elems,
+                               cnt * kpe_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, gp.s));
+        }
+        ++mi;
+    }
+    for (const auto& gp : gpus_) {
+        cudaSetDevice(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+    }
+    if (mi != n_mla) { err = "paging_materialize_snapshot: missing MLA layers"; return false; }
+    return true;
+}
+
+
 
 bool Model::paging_promote_prefix(const KdaSnapshot& snap, PagingPrefixSnap& out, std::string& err) {
     if (!paging_on_) { err = "paging_promote_prefix requires MAYA_LING_PAGING=1"; return false; }
@@ -2926,6 +3044,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     // Launch background cuBLAS + kernel warm-up (first request waits cleanly for it)
     start_warmup_async();
+    // Strict resident expanded-KV: allocate once, after the warm-up's workspaces exist.  If the
+    // requested pool + reserve does not fit, throw here and refuse to start rather than OOM later.
+    wait_warmup();
+    kv_reuse_preallocate();
 
     const char* mode_name = active_offload_ == OffloadMode::kGpu ? "gpu"
                             : active_offload_ == OffloadMode::kMix ? "mix"
@@ -2965,6 +3087,7 @@ Model::~Model() {
             if (gp.wgraph[wi] != nullptr) cudaGraphDestroy(gp.wgraph[wi]);
         }
     }
+    kv_reuse_free();
     auto free_layer_host = [&](Layer& l) {
         if (l.host_blobs == nullptr) return;
         if (l.host_registered) {
@@ -3585,14 +3708,20 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
     k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt);
 
     if (paging_on_ && !is_mtp_layer) {
-        // Segment page table: logical p -> physical row of a per-layer segment.  The wmma path has
-        // no cells indirection, so the cells-capable glmd path is mandatory in paging mode.
-        // The MTP block has no paging page tables (it keeps its own window KV), so it uses the
-        // plain wmma path below.
-        if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
-                           l.page_table, o_.ctx, gp.d_step + 2, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
-            throw std::runtime_error("mla: paging mla_dec refused shape");
+        // Segment page table: logical p -> physical row of a per-layer segment.  The
+        // wmma kernel now follows this table, so a normal one-token paging decode uses
+        // the same fast path as contiguous decode; glmd remains the fallback.
+        // The MTP block has no paging page tables (it keeps its own window KV), so it
+        // uses the plain wmma path below.
+        if (l.page_table == nullptr ||
+            !k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+                             gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
+                             (int) o_.kv_fmt, l.page_table)) {
+            if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
+                               l.page_table, o_.ctx, gp.d_step + 2, H, KL, R,
+                               1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
+                throw std::runtime_error("mla: paging mla_dec refused shape");
+        }
     } else if (cells_poc_mode() == 1) {
         // The -1 cell is skipped, so attended rows are 0..n_kv-1 exactly as the iota control below.
         poc_bump_nsel_kernel<<<1, 1, 0, s>>>(gp.d_step + 2, gp.d_poc_nsel);
@@ -4435,7 +4564,10 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     // Kept tiles (ling_kv_reuse.hpp): a full tile expanded once in this prompt is read from the store by the later
     // chunks; it is written by the same GEMM as the scratch tile, so the same bits
     const bool kvr = l.kvr_slot >= 0 && gp.kvr_buf != nullptr && BK_tile == kv_reuse::kTile;
-    const size_t kvr_tb = kv_reuse::tile_bytes(H, QN, VH);
+    const int kvr_fmt = gp.kvr_fmt;
+    const bool kvr_packed = kvr_fmt != kv_reuse::kF16;
+    const kv_reuse::Layout kvr_layout = kv_reuse::layout(H, QN, VH, kvr_fmt);
+    const size_t kvr_tb = kvr_layout.bytes;
     for (int k0 = 0; k0 < S_total; k0 += BK_tile) {
         const int BK = std::min(BK_tile, S_total - k0);
         const int tile = k0 / BK_tile;
@@ -4454,14 +4586,39 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
             kpe_src = stg_kpe;
             src_k0 = 0;
         }
+        uint8_t* kvr_base = nullptr;
         uint16_t* K_nope_cur = K_nope16;
         uint16_t* V_cur = V16;
         if (kept) {
-            uint8_t* base = gp.kvr_buf + ((size_t) l.kvr_slot * (size_t) gp.kvr_tiles + (size_t) tile) * kvr_tb;
-            K_nope_cur = (uint16_t*) base;
-            V_cur = (uint16_t*) (base + (size_t) H * kv_reuse::kTile * QN * 2);
+            kvr_base = gp.kvr_buf + ((size_t) l.kvr_slot * (size_t) gp.kvr_stride + (size_t) tile) * kvr_tb;
+            if (kvr_packed) {
+                // The kept bytes are compressed; decode them into the same FP16 scratch the GEMMs use.
+                // A tile at kvr_filled has not been written yet, so it is expanded below instead.
+                if (tile < l.kvr_filled) {
+                    const float* ks = kvr_fmt == kv_reuse::kFp8
+                                          ? reinterpret_cast<const float*>(kvr_base + kvr_layout.ks_off)
+                                          : nullptr;
+                    const float* vs = kvr_fmt == kv_reuse::kFp8
+                                          ? reinterpret_cast<const float*>(kvr_base + kvr_layout.vs_off)
+                                          : nullptr;
+                    k::kv_reuse_decode_tile(kvr_base + kvr_layout.k_off, ks, H * kv_reuse::kTile, QN, kvr_fmt,
+                                            K_nope16, s);
+                    k::kv_reuse_decode_tile(kvr_base + kvr_layout.v_off, vs, H * kv_reuse::kTile, VH, kvr_fmt,
+                                            V16, s);
+                }
+            } else {
+                K_nope_cur = (uint16_t*) (kvr_base + kvr_layout.k_off);
+                V_cur = (uint16_t*) (kvr_base + kvr_layout.v_off);
+            }
         }
         if (!kept || tile == l.kvr_filled) {
+            uint16_t* K_expand = K_nope_cur;
+            uint16_t* V_expand = V_cur;
+            if (kept && kvr_packed) {
+                // A compressed store cannot be a GEMM destination; expand into scratch, then encode.
+                K_expand = K_nope16;
+                V_expand = V16;
+            }
             const uint16_t* lat16_cur = nullptr;
             if (o_.kv_q8 || o_.kv_fmt != KvFmt::Legacy) {
                 k::lat_q8_to_f16(lat_src, src_k0, BK, KL, lat16_buf, s, (int) o_.kv_fmt);
@@ -4473,14 +4630,28 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
             // Expand K_nope[H, BK, QN] = wkb[H, KL, QN]^T_col * lat[BK, KL]
             CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, QN, BK, KL, &one, wkb16, CUDA_R_16F,
                                               QN, (long long) KL * QN, lat16_cur, CUDA_R_16F, KL, 0LL, &zero,
-                                              K_nope_cur, CUDA_R_16F, QN, (long long) BK * QN, H, CUBLAS_COMPUTE_32F,
+                                              K_expand, CUDA_R_16F, QN, (long long) BK * QN, H, CUBLAS_COMPUTE_32F,
                                               CUBLAS_GEMM_DEFAULT));
             // Expand V[H, BK, VH] = wvb[H, VH, KL] * lat[BK, KL]
             CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, VH, BK, KL, &one, wvb16, CUDA_R_16F,
-                                              KL, (long long) VH * KL, lat16_cur, CUDA_R_16F, KL, 0LL, &zero, V_cur,
+                                              KL, (long long) VH * KL, lat16_cur, CUDA_R_16F, KL, 0LL, &zero, V_expand,
                                               CUDA_R_16F, VH, (long long) BK * VH, H, CUBLAS_COMPUTE_32F,
                                               CUBLAS_GEMM_DEFAULT));
-            if (kept) l.kvr_filled = tile + 1;
+            if (kept) {
+                if (kvr_packed) {
+                    float* ks = kvr_fmt == kv_reuse::kFp8
+                                    ? reinterpret_cast<float*>(kvr_base + kvr_layout.ks_off)
+                                    : nullptr;
+                    float* vs = kvr_fmt == kv_reuse::kFp8
+                                    ? reinterpret_cast<float*>(kvr_base + kvr_layout.vs_off)
+                                    : nullptr;
+                    k::kv_reuse_encode_tile(K_expand, H * kv_reuse::kTile, QN, kvr_fmt, kvr_base + kvr_layout.k_off,
+                                            ks, s);
+                    k::kv_reuse_encode_tile(V_expand, H * kv_reuse::kTile, VH, kvr_fmt, kvr_base + kvr_layout.v_off,
+                                            vs, s);
+                }
+                l.kvr_filled = tile + 1;
+            }
         }
 
         const uint16_t* kpe_cur = kpe_src + (size_t) src_k0 * R;
@@ -5115,7 +5286,7 @@ void Model::warm_vram_cache() {
     last_warm_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void Model::kv_reuse_release() {
+void Model::kv_reuse_reset() {
     for (auto& l : layers_) {
         l.kvr_slot = -1;
         l.kvr_filled = 0;
@@ -5125,14 +5296,142 @@ void Model::kv_reuse_release() {
             l.kvr_slot = -1;
             l.kvr_filled = 0;
         }
+        gp.kvr_tiles = 0;
+    }
+}
+
+void Model::kv_reuse_release() {
+    for (auto& gp : gpus_) {
+        if (gp.kvr_buf != nullptr && !gp.kvr_resident) {
+            set_dev(gp.dev);
+            if (cudaFree(gp.kvr_buf) != cudaSuccess) cudaGetLastError();
+            gp.kvr_buf = nullptr;
+            gp.kvr_bytes = 0;
+            gp.kvr_tiles = 0;
+            gp.kvr_stride = 0;
+            gp.kvr_fmt = 0;
+        }
+    }
+    kv_reuse_reset();
+}
+
+void Model::kv_reuse_free() {
+    for (auto& gp : gpus_) {
         if (gp.kvr_buf == nullptr) continue;
         set_dev(gp.dev);
         if (cudaFree(gp.kvr_buf) != cudaSuccess) cudaGetLastError();
         gp.kvr_buf = nullptr;
         gp.kvr_bytes = 0;
         gp.kvr_tiles = 0;
+        gp.kvr_stride = 0;
+        gp.kvr_fmt = 0;
+        gp.kvr_resident = false;
+    }
+    kv_reuse_reset();
+}
+
+void Model::kv_reuse_preallocate() {
+    const size_t resident_b = kv_reuse_resident_env();
+    if (resident_b == 0) return;
+    static const bool off = [] {
+        const char* e = std::getenv("LING_KV_REUSE");
+        return e != nullptr && e[0] == '0';
+    }();
+    if (off)
+        throw std::runtime_error("expanded-KV resident requested but LING_KV_REUSE=0 disables it");
+
+    const size_t cap_b = kv_reuse_cap_env();
+    size_t desired = resident_b;
+    if (cap_b != std::numeric_limits<size_t>::max()) desired = std::min(desired, cap_b);
+    if (desired == 0) throw std::runtime_error("expanded-KV resident size is zero after LING_KV_REUSE_GB cap");
+
+    int fmt_use = kv_reuse_fmt_env();
+    if (!kv_reuse::supported(fmt_use, c_.qk_nope, c_.v_head)) {
+        std::fprintf(stderr, "ling prompt: expanded-KV format %d does not fit qk_nope=%d v_head=%d, using f16\n",
+                     fmt_use, c_.qk_nope, c_.v_head);
+        fmt_use = kv_reuse::kF16;
+    }
+    const char* fmt_name = fmt_use == kv_reuse::kFp8   ? "fp8"
+                           : fmt_use == kv_reuse::kQ8   ? "q8"
+                           : fmt_use == kv_reuse::kNvFp4 ? "nvfp4"
+                           : fmt_use == kv_reuse::kRk4v4 ? "rk4v4"
+                                                         : "f16";
+    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
+    try {
+        for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
+            Gpu& gp = gpus_[(size_t) gi];
+            int n_mla = 0;
+            for (int il = gp.l0; il < gp.l1; ++il)
+                if (!layer_at(gi, il).kda) ++n_mla;
+            if (n_mla == 0) continue;
+            set_dev(gp.dev);
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, gp.dev) != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error("expanded-KV resident: cudaGetDeviceProperties failed");
+            }
+            if (prop.integrated) throw std::runtime_error("expanded-KV resident: integrated GPU is not supported");
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error("expanded-KV resident: cudaMemGetInfo failed");
+            }
+            const size_t headroom = tb / 32u;
+            const size_t reserve = headroom + (size_t) (512ULL << 20);
+            size_t keep = reserve_b + reserve;
+            if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
+                keep += (size_t) gp.pf_cap * (size_t) c_.n_embd * (2 * 4 + 2 * 2 + 4 + 4);
+            const size_t tile_b = kv_reuse::tile_bytes(gp.tp_h, c_.qk_nope, c_.v_head, fmt_use);
+            const size_t per_layer = (size_t) n_mla * tile_b;
+            if (per_layer == 0) throw std::runtime_error("expanded-KV resident: bad tile layout");
+            const int stride = (int) (desired / per_layer);
+            if (stride <= 0) {
+                char msg[256];
+                std::snprintf(msg, sizeof msg,
+                              "expanded-KV resident: GPU%d requested %.2f MiB is smaller than one tile/layer "
+                              "(%.2f MiB)",
+                              gp.dev, (double) desired / (double) (1ULL << 20),
+                              (double) per_layer / (double) (1ULL << 20));
+                throw std::runtime_error(msg);
+            }
+            const size_t bytes = (size_t) stride * per_layer;
+            if (fb < keep + bytes) {
+                char msg[384];
+                std::snprintf(msg, sizeof msg,
+                              "expanded-KV resident: GPU%d needs %.2f GiB pool + %.2f GiB reserve, only %.2f GiB "
+                              "free; refusing to start",
+                              gp.dev, (double) bytes / (double) (1ULL << 30), (double) keep / (double) (1ULL << 30),
+                              (double) fb / (double) (1ULL << 30));
+                throw std::runtime_error(msg);
+            }
+            void* buf = nullptr;
+            if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                char msg[256];
+                std::snprintf(msg, sizeof msg,
+                              "expanded-KV resident: GPU%d cudaMalloc %.2f GiB failed; refusing to start", gp.dev,
+                              (double) bytes / (double) (1ULL << 30));
+                throw std::runtime_error(msg);
+            }
+            gp.kvr_buf = (uint8_t*) buf;
+            gp.kvr_bytes = bytes;
+            gp.kvr_tiles = 0;
+            gp.kvr_stride = stride;
+            gp.kvr_fmt = fmt_use;
+            gp.kvr_resident = true;
+            std::fprintf(stderr,
+                         "ling prompt: GPU%d preallocated resident expanded-KV pool %d tiles a layer for %d MLA "
+                         "layers (%.2f GiB, requested %.2f GiB, reserve %.2f GiB, free-before %.2f GiB, %s)\n",
+                         gp.dev, stride, n_mla, (double) bytes / (double) (1ULL << 30),
+                         (double) desired / (double) (1ULL << 30), (double) keep / (double) (1ULL << 30),
+                         (double) fb / (double) (1ULL << 30), fmt_name);
+        }
+    } catch (...) {
+        kv_reuse_free();
+        throw;
     }
 }
+
 
 void Model::kv_reuse_begin(int pos0, int n) {
     kv_reuse_release();
@@ -5141,9 +5440,30 @@ void Model::kv_reuse_begin(int pos0, int n) {
         return e != nullptr && e[0] == '0';
     }();
     if (off) return;
+    const int fmt = kv_reuse_fmt_env();
+    const size_t cap_b = kv_reuse_cap_env();
+    const size_t resident_b = kv_reuse_resident_env();
+    const bool resident_mode = resident_b > 0;
+
     const Config& c = c_;
     const int E = c.n_embd;
+    // LING_KV_REUSE_GB is a per-GPU total across the configured conversations; each concurrent
+    // prefill may claim only its 1/n_seq share.  Unset stays unlimited (the historical behaviour).
+    const size_t cap_session =
+        (cap_b != std::numeric_limits<size_t>::max() && n_seq_ > 1) ? cap_b / (size_t) n_seq_ : cap_b;
+    int fmt_use = fmt;
+    if (!kv_reuse::supported(fmt_use, c.qk_nope, c.v_head)) {
+        std::fprintf(stderr,
+                     "ling prompt: expanded-KV format %d does not fit qk_nope=%d v_head=%d, using f16\n",
+                     fmt_use, c.qk_nope, c.v_head);
+        fmt_use = kv_reuse::kF16;
+    }
     const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
+    const char* fmt_name = fmt_use == kv_reuse::kFp8   ? "fp8"
+                           : fmt_use == kv_reuse::kQ8   ? "q8"
+                           : fmt_use == kv_reuse::kNvFp4 ? "nvfp4"
+                           : fmt_use == kv_reuse::kRk4v4 ? "rk4v4"
+                                                         : "f16";
     for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
         int n_mla = 0;
@@ -5162,22 +5482,67 @@ void Model::kv_reuse_begin(int pos0, int n) {
             cudaGetLastError();
             continue;
         }
+        const size_t headroom = tb / 32u;   // same driver / BLAS reserve as kv_reuse::plan
+        const size_t resident_reserve = headroom + (size_t) (512ULL << 20);
         // What this prompt still allocates itself: the M-RoPE table, and the drafter's prompt buffers on the last GPU
         size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
         if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
             keep += (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
-        const kv_reuse::Plan pl = kv_reuse::plan(n_mla, gp.tp_h, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb);
-        if (pl.tiles_per_layer <= 0) continue;
-        void* buf = nullptr;
-        if (cudaMalloc(&buf, pl.bytes) != cudaSuccess) {
-            cudaGetLastError();
-            continue;
+
+        if (resident_mode) {
+            // Strict resident mode: the pool was allocated in the Model constructor.  A request may
+            // never cudaMalloc/cudaFree it; if it is missing or the free reserve is gone, fail before
+            // launching any prefill kernel instead of risking an OOM in router / BLAS / MTP.
+            if (gp.kvr_buf == nullptr || gp.kvr_stride <= 0 || !gp.kvr_resident)
+                throw std::runtime_error("expanded-KV resident: pool is not preallocated");
+            if (fb < keep + resident_reserve) {
+                char msg[384];
+                std::snprintf(msg, sizeof msg,
+                              "expanded-KV resident: GPU%d free %.2f GiB < keep %.2f + reserve %.2f GiB; "
+                              "refusing this prefill",
+                              gp.dev, (double) fb / (double) (1ULL << 30), (double) keep / (double) (1ULL << 30),
+                              (double) resident_reserve / (double) (1ULL << 30));
+                throw std::runtime_error(msg);
+            }
+            // The pool is already reserved for this cache; add it back only for the plan's budget.
+            const size_t plan_free = fb + gp.kvr_bytes;
+            const kv_reuse::Plan pl = kv_reuse::plan(n_mla, gp.tp_h, c.qk_nope, c.v_head, pos0, n, gp.pf_cap,
+                                                     plan_free, keep, tb, gp.kvr_bytes, fmt_use);
+            const int tiles = std::min(pl.tiles_per_layer, gp.kvr_stride);
+            gp.kvr_tiles = tiles > 0 ? tiles : 0;
+            gp.kvr_fmt = fmt_use;
+            if (tiles > 0) {
+                std::fprintf(stderr,
+                             "ling prompt: GPU%d keeps %d of %d resident expanded K/V tiles a layer for %d MLA "
+                             "layers (%.2f GiB, %s, resident %.2f GiB, n_seq=%d)\n",
+                             gp.dev, tiles, gp.kvr_stride, n_mla, (double) pl.bytes / (double) (1ULL << 30),
+                             fmt_name, (double) gp.kvr_bytes / (double) (1ULL << 30), n_seq_);
+            }
+        } else {
+            const kv_reuse::Plan pl =
+                kv_reuse::plan(n_mla, gp.tp_h, c.qk_nope, c.v_head, pos0, n, gp.pf_cap, fb, keep, tb, cap_session,
+                               fmt_use);
+            if (pl.tiles_per_layer <= 0) continue;
+            void* buf = nullptr;
+            if (cudaMalloc(&buf, pl.bytes) != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            gp.kvr_buf = (uint8_t*) buf;
+            gp.kvr_bytes = pl.bytes;
+            gp.kvr_tiles = pl.tiles_per_layer;
+            gp.kvr_stride = pl.tiles_per_layer;
+            gp.kvr_resident = false;
+            gp.kvr_fmt = fmt_use;
+            const double cap_gib = (cap_session == std::numeric_limits<size_t>::max())
+                                       ? -1.0
+                                       : (double) cap_session / (double) (1ULL << 30);
+            std::fprintf(stderr,
+                         "ling prompt: GPU%d keeps %d expanded K/V tiles a layer for %d MLA layers "
+                         "(%.2f GiB, %s, cap/session %.2f GiB, n_seq=%d)\n",
+                         gp.dev, pl.tiles_per_layer, n_mla, (double) pl.bytes / (double) (1ULL << 30), fmt_name,
+                         cap_gib, n_seq_);
         }
-        gp.kvr_buf = (uint8_t*) buf;
-        gp.kvr_bytes = pl.bytes;
-        gp.kvr_tiles = pl.tiles_per_layer;
-        std::fprintf(stderr, "ling prompt: GPU%d keeps %d expanded K/V tiles a layer for %d MLA layers (%.2f GiB)\n",
-                     gp.dev, pl.tiles_per_layer, n_mla, (double) pl.bytes / (double) (1ULL << 30));
         int slot = 0;
         for (int il = gp.l0; il < gp.l1; ++il) {
             Layer& l = layer_at(gi, il);
@@ -6048,10 +6413,13 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
 
     k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3, nullptr, 24, 0, store_page_for(gp, l), (int) o_.kv_fmt);
 
-    if ((paging_on_ && !is_mtp_layer) ||
-        !k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+    // Paging: page_table[pos] gives the canonical physical row; the WMMA kernel
+    // can consume W speculative tokens in one launch.  Only fall back to the
+    // per-token glmd path if WMMA refuses the shape (or there is no page table).
+    const int* page_table = (paging_on_ && !is_mtp_layer) ? l.page_table : nullptr;
+    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                          gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
-                         (int) o_.kv_fmt)) {
+                         (int) o_.kv_fmt, page_table)) {
         for (int t = 0; t < W; ++t)
             if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
                                l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, (paging_on_ && !is_mtp_layer) ? l.page_table : gp.d_iota, o_.ctx,

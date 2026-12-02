@@ -1,5 +1,6 @@
 // src/ling/ling_kernels.cu - Ling-3.2-air (bailingmoe3) CUDA kernels.
 #include "ling_kernels.cuh"
+#include "ling_kv_reuse.hpp"
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -1751,7 +1752,7 @@ __global__ void __launch_bounds__(256, 1)
     mla_dec_wmma_kernel(const float* __restrict__ q_abs, const float* __restrict__ q, int q_stride, int q_pe_off,
                         const void* __restrict__ lat, const uint16_t* __restrict__ k_pe, int n_sel_cap,
                         const int* __restrict__ n_sel_dev, int T, float scale, int s_max, float* __restrict__ part,
-                        int kv_fmt) {
+                        int kv_fmt, const int* __restrict__ page_table) {
 #if __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char smem[];
@@ -1827,21 +1828,25 @@ __global__ void __launch_bounds__(256, 1)
             __half* dst = sL + (size_t) c * kMlaK;
             const int pos = k_base + c;
             if (pos < n) {
+                // Paging: page_table[pos] is the physical row in the canonical pool.
+                // Without a page table this stays the contiguous identity mapping.
+                int row = page_table ? page_table[pos] : pos;
+                if (row < 0) row = 0;   // unmapped rows should not happen for committed tokens
 #if !defined(MAYA_USE_HIP)
                 if (kv_fmt != 0) {
                     // 4-bit rotated latent: whole warp decodes one row + un-rotates via warp
                     // shuffle (scheme A). `w` indexes the per-warp scratch; each warp owns its c.
-                    const std::uint8_t* rec = (const std::uint8_t*) lat + (size_t) pos * (kv_fmt == 1 ? 288 : 272);
+                    const std::uint8_t* rec = (const std::uint8_t*) lat + (size_t) row * (kv_fmt == 1 ? 288 : 272);
                     k4_load_row_warp(rec, kv_fmt, s4buf + (size_t) (w & 7) * 512, dst, lane);
                 } else
 #endif
                 if constexpr (LQ8 == 0) {
-                    const uint4* src_lat = (const uint4*) ((const __half*) lat + (size_t) pos * kMlaLora);
+                    const uint4* src_lat = (const uint4*) ((const __half*) lat + (size_t) row * kMlaLora);
                     uint4* dst_lat = (uint4*) dst;
                     dst_lat[lane] = src_lat[lane];
                     dst_lat[lane + 32] = src_lat[lane + 32];
                 } else {
-                    const uint8_t* rec = (const uint8_t*) lat + (size_t) pos * rec_bytes;
+                    const uint8_t* rec = (const uint8_t*) lat + (size_t) row * rec_bytes;
                     const uint4 qv = ((const uint4*) rec)[lane];
                     const float sc = __half2float(((const __half*) (rec + kMlaLora))[lane >> 1]);
                     uint4 out0, out1;
@@ -1862,7 +1867,7 @@ __global__ void __launch_bounds__(256, 1)
                     dst_lat[lane * 2 + 1] = out1;
                 }
                 if (lane < 8) {
-                    ((uint4*) (dst + kMlaLora))[lane] = ((const uint4*) (k_pe + (size_t) pos * 64))[lane];
+                    ((uint4*) (dst + kMlaLora))[lane] = ((const uint4*) (k_pe + (size_t) row * 64))[lane];
                 }
             } else {
                 uint4 z = make_uint4(0, 0, 0, 0);
@@ -2818,6 +2823,211 @@ __global__ void __launch_bounds__(256)
 }
 
 
+#if !defined(MAYA_USE_HIP)
+// Expanded-KV reuse: FP8 E4M3 row codec.  One block a row; the row's absmax is reduced across the
+// block, then every element is scaled by 448/absmax and rounded to E4M3.  A zero row gets scale 0
+// and zero codes (decode maps both back to 0).
+__global__ void kv_reuse_fp8_quant_kernel(const uint16_t* __restrict__ src, int rows, int cols,
+                                          uint8_t* __restrict__ dst, float* __restrict__ scale) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const __half* x = reinterpret_cast<const __half*>(src) + (size_t) r * cols;
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) amax = fmaxf(amax, fabsf(__half2float(x[i])));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    __shared__ float smax[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) smax[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        const int nw = (blockDim.x + 31) >> 5;
+        for (int w = 0; w < nw; ++w) m = fmaxf(m, smax[w]);
+        smax[0] = m > 0.0f ? m * (1.0f / 448.0f) : 0.0f;
+    }
+    __syncthreads();
+    const float s = smax[0];
+    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        const float v = __half2float(x[i]) * inv;
+        dst[(size_t) r * cols + i] = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    }
+    if (threadIdx.x == 0) scale[r] = s;
+}
+
+__global__ void kv_reuse_fp8_dequant_kernel(const uint8_t* __restrict__ src, const float* __restrict__ scale,
+                                            int rows, int cols, uint16_t* __restrict__ dst) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const float s = scale[r];
+    const uint8_t* x = src + (size_t) r * cols;
+    __half* y = reinterpret_cast<__half*>(dst) + (size_t) r * cols;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        const __half h = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) x[i], __NV_E4M3));
+        y[i] = __float2half_rn(__half2float(h) * s);
+    }
+}
+// Q8_0-like expanded row: every 32 values share one FP16 scale (32 int8 codes + 2-byte scale).
+__global__ void kv_reuse_q8_quant_kernel(const uint16_t* __restrict__ src, int rows, int cols,
+                                         uint8_t* __restrict__ dst) {
+    const int ng = cols / 32;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ng <= 0 || idx >= rows * ng) return;
+    const int r = idx / ng, g = idx % ng;
+    const __half* x = reinterpret_cast<const __half*>(src) + (size_t) r * cols + g * 32;
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(__half2float(x[i])));
+    const float s = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+    uint8_t* p = dst + (size_t) r * (size_t) (ng * 34) + (size_t) g * 34;
+    int8_t* q = reinterpret_cast<int8_t*>(p);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int v = __float2int_rn(__half2float(x[i]) * inv);
+        v = max(-127, min(127, v));
+        q[i] = (int8_t) v;
+    }
+    *reinterpret_cast<__half*>(p + 32) = __float2half_rn(s);
+}
+
+__global__ void kv_reuse_q8_dequant_kernel(const uint8_t* __restrict__ src, int rows, int cols,
+                                           uint16_t* __restrict__ dst) {
+    const int ng = cols / 32;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ng <= 0 || idx >= rows * ng) return;
+    const int r = idx / ng, g = idx % ng;
+    const uint8_t* p = src + (size_t) r * (size_t) (ng * 34) + (size_t) g * 34;
+    const int8_t* q = reinterpret_cast<const int8_t*>(p);
+    const float s = __half2float(*reinterpret_cast<const __half*>(p + 32));
+    __half* y = reinterpret_cast<__half*>(dst) + (size_t) r * cols + g * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) y[i] = __float2half_rn((float) q[i] * s);
+}
+
+// NVFP4 expanded row: every 16 values -> 8 E2M1 code bytes + one E4M3 scale byte.
+__global__ void kv_reuse_nvfp4_quant_kernel(const uint16_t* __restrict__ src, int rows, int cols,
+                                            uint8_t* __restrict__ dst) {
+    const int ng = cols / 16;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ng <= 0 || idx >= rows * ng) return;
+    const int r = idx / ng, g = idx % ng;
+    const __half* x = reinterpret_cast<const __half*>(src) + (size_t) r * cols + g * 16;
+    float xv[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) xv[i] = __half2float(x[i]);
+    uint8_t* p = dst + (size_t) r * (size_t) (ng * 9) + (size_t) g * 9;
+    uint8_t sc = 0;
+    k4_nvfp4_quant16(xv, p, sc);
+    p[8] = sc;
+}
+
+__global__ void kv_reuse_nvfp4_dequant_kernel(const uint8_t* __restrict__ src, int rows, int cols,
+                                              uint16_t* __restrict__ dst) {
+    const int ng = cols / 16;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ng <= 0 || idx >= rows * ng) return;
+    const int r = idx / ng, g = idx % ng;
+    const uint8_t* p = src + (size_t) r * (size_t) (ng * 9) + (size_t) g * 9;
+    float xv[16];
+    k4_nvfp4_dequant16(p, p[8], xv);
+    __half* y = reinterpret_cast<__half*>(dst) + (size_t) r * cols + g * 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) y[i] = __float2half_rn(xv[i]);
+}
+
+// rk4v4 expanded row: normalized H128 rotation, then two 64-value Lloyd-Max groups
+// (32 packed 4-bit codes + one FP16 least-squares scale each).  D=128 per head.
+__device__ __forceinline__ void kv_reuse_h128(float* v) {
+    for (int stride = 1; stride < 128; stride <<= 1) {
+        if (threadIdx.x < 64) {
+            const int p = threadIdx.x;
+            const int base = (p / stride) * (stride << 1) + (p % stride);
+            const float a = v[base], b = v[base + stride];
+            v[base] = a + b;
+            v[base + stride] = a - b;
+        }
+        __syncthreads();
+    }
+    const float inv = rsqrtf(128.0f);
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) v[i] *= inv;
+}
+
+// Warp-parallel 64-value rk4v4 group: 32 lanes, two values each.  This is the same Lloyd-Max
+// quantizer as k4_rk4v4_quant64, but the RMS / dot reductions and the 32 code bytes are spread
+// across the warp instead of being serialized in one thread.  It was the prefill bottleneck:
+// two threads per row doing 64 values each made rk4v4 ~60% slower than f16 at 240K.
+__device__ __forceinline__ void k4_rk4v4_quant64_warp(const float* x, int lane, uint8_t* code32,
+                                                       __half* scale_out) {
+    const float a = x[2 * lane], b = x[2 * lane + 1];
+    float ss = __fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b));
+    ss = warp_sum_f(ss);
+    const float rms = __fsqrt_rn(__fmul_rn(ss, 1.0f / 64.0f));
+    const float inv = rms > 0.0f ? __fdiv_rn(1.0f, rms) : 0.0f;
+    const int ia = (a < 0.0f ? 8 : 0) | k4_lloyd4_mag(__fmul_rn(a, inv));
+    const int ib = (b < 0.0f ? 8 : 0) | k4_lloyd4_mag(__fmul_rn(b, inv));
+    const float ca = (float) k4_lloyd4_code(ia);
+    const float cb = (float) k4_lloyd4_code(ib);
+    float xc = __fadd_rn(__fmul_rn(a, ca), __fmul_rn(b, cb));
+    float cc = __fadd_rn(__fmul_rn(ca, ca), __fmul_rn(cb, cb));
+    xc = warp_sum_f(xc);
+    cc = warp_sum_f(cc);
+    if (lane == 0) *scale_out = __float2half_rn(cc > 0.0f ? __fdiv_rn(xc, cc) : 0.0f);
+    code32[lane] = (std::uint8_t) ((ia & 0x0f) | ((ib & 0x0f) << 4));
+}
+
+__device__ __forceinline__ void k4_rk4v4_dequant64_warp(const uint8_t* code32, __half scale, float* out,
+                                                         int lane) {
+    const float s = __half2float(scale);
+    const std::uint8_t c = code32[lane];
+    out[2 * lane] = (float) k4_lloyd4_code(c & 0x0f) * s;
+    out[2 * lane + 1] = (float) k4_lloyd4_code((c >> 4) & 0x0f) * s;
+}
+
+
+__global__ void kv_reuse_rk4v4_quant_kernel(const uint16_t* __restrict__ src, int rows, int cols,
+                                            uint8_t* __restrict__ dst) {
+    __shared__ float sh[128];
+    const int r = blockIdx.x;
+    if (r >= rows || cols != 128) return;
+    const __half* x = reinterpret_cast<const __half*>(src) + (size_t) r * 128;
+    sh[threadIdx.x] = __half2float(x[threadIdx.x]);
+    __syncthreads();
+    kv_reuse_h128(sh);
+    __syncthreads();
+    uint8_t* row = dst + (size_t) r * 68;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp < 2) {
+        const int g = warp;   // warp 0 -> values 0..63, warp 1 -> 64..127
+        k4_rk4v4_quant64_warp(sh + g * 64, lane, row + g * 34,
+                              reinterpret_cast<__half*>(row + g * 34 + 32));
+    }
+}
+
+__global__ void kv_reuse_rk4v4_dequant_kernel(const uint8_t* __restrict__ src, int rows, int cols,
+                                              uint16_t* __restrict__ dst) {
+    __shared__ float sh[128];
+    const int r = blockIdx.x;
+    if (r >= rows || cols != 128) return;
+    const uint8_t* row = src + (size_t) r * 68;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp < 2) {
+        const int g = warp;
+        k4_rk4v4_dequant64_warp(row + g * 34, *reinterpret_cast<const __half*>(row + g * 34 + 32),
+                                sh + g * 64, lane);
+    }
+    __syncthreads();
+    kv_reuse_h128(sh);
+    __syncthreads();
+    __half* y = reinterpret_cast<__half*>(dst) + (size_t) r * 128;
+    y[threadIdx.x] = __float2half_rn(sh[threadIdx.x]);
+}
+
+
+#endif
+
+
 }  // namespace
 
 void kda_prep_full(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
@@ -2932,6 +3142,83 @@ void paging_gather_kv(const void* lat, const uint16_t* k_pe, const int* page_tab
         (const uint8_t*) lat, k_pe, page_table, k0, n_rot, src_lat_rec, dst_lat_rec, (uint8_t*) dst_lat, dst_kpe);
 }
 
+#if !defined(MAYA_USE_HIP)
+void kv_reuse_fp8_quant(const uint16_t* src16, int rows, int cols, uint8_t* dst8, float* scale, cudaStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    kv_reuse_fp8_quant_kernel<<<(unsigned) rows, 128, 0, s>>>(src16, rows, cols, dst8, scale);
+}
+
+void kv_reuse_fp8_dequant(const uint8_t* src8, const float* scale, int rows, int cols, uint16_t* dst16,
+                          cudaStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    kv_reuse_fp8_dequant_kernel<<<(unsigned) rows, 128, 0, s>>>(src8, scale, rows, cols, dst16);
+}
+#else
+void kv_reuse_fp8_quant(const uint16_t*, int, int, uint8_t*, float*, cudaStream_t) {}
+void kv_reuse_fp8_dequant(const uint8_t*, const float*, int, int, uint16_t*, cudaStream_t) {}
+#endif
+
+#if !defined(MAYA_USE_HIP)
+void kv_reuse_encode_tile(const uint16_t* src16, int rows, int cols, int fmt, uint8_t* dst8, float* scale,
+                          cudaStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    switch (fmt) {
+    case ling::kv_reuse::kF16:
+        cudaMemcpyAsync(dst8, src16, (size_t) rows * cols * 2u, cudaMemcpyDeviceToDevice, s);
+        break;
+    case ling::kv_reuse::kFp8:
+        kv_reuse_fp8_quant(src16, rows, cols, dst8, scale, s);
+        break;
+    case ling::kv_reuse::kQ8: {
+        const int total = rows * (cols / 32);
+        kv_reuse_q8_quant_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(src16, rows, cols, dst8);
+        break;
+    }
+    case ling::kv_reuse::kNvFp4: {
+        const int total = rows * (cols / 16);
+        kv_reuse_nvfp4_quant_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(src16, rows, cols, dst8);
+        break;
+    }
+    case ling::kv_reuse::kRk4v4:
+        if (cols == 128) kv_reuse_rk4v4_quant_kernel<<<(unsigned) rows, 128, 0, s>>>(src16, rows, cols, dst8);
+        break;
+    default:
+        break;
+    }
+}
+
+void kv_reuse_decode_tile(const uint8_t* src8, const float* scale, int rows, int cols, int fmt, uint16_t* dst16,
+                          cudaStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    switch (fmt) {
+    case ling::kv_reuse::kF16:
+        cudaMemcpyAsync(dst16, src8, (size_t) rows * cols * 2u, cudaMemcpyDeviceToDevice, s);
+        break;
+    case ling::kv_reuse::kFp8:
+        kv_reuse_fp8_dequant(src8, scale, rows, cols, dst16, s);
+        break;
+    case ling::kv_reuse::kQ8: {
+        const int total = rows * (cols / 32);
+        kv_reuse_q8_dequant_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(src8, rows, cols, dst16);
+        break;
+    }
+    case ling::kv_reuse::kNvFp4: {
+        const int total = rows * (cols / 16);
+        kv_reuse_nvfp4_dequant_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(src8, rows, cols, dst16);
+        break;
+    }
+    case ling::kv_reuse::kRk4v4:
+        if (cols == 128) kv_reuse_rk4v4_dequant_kernel<<<(unsigned) rows, 128, 0, s>>>(src8, rows, cols, dst16);
+        break;
+    default:
+        break;
+    }
+}
+#else
+void kv_reuse_encode_tile(const uint16_t*, int, int, int, uint8_t*, float*, cudaStream_t) {}
+void kv_reuse_decode_tile(const uint8_t*, const float*, int, int, int, uint16_t*, cudaStream_t) {}
+#endif
+
 static bool g_softmax_two_reads = false;   // tests: the row read twice, as before (the same bits)
 
 void mla_init_state(float* m, float* l, float* o_acc, int H, int T, int v_head, cudaStream_t s) {
@@ -3005,7 +3292,8 @@ void mla_dec_wmma_one_block(bool on) { g_mla_dec_one_block = on; }
 
 bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
                   const uint16_t* k_pe, int n_sel_cap, const int* n_sel_dev, int T, int n_head, int kv_lora,
-                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt) {
+                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt,
+                  const int* page_table) {
     if (T <= 0 || n_head != 32 || kv_lora != kMlaLora || qk_rope != 64) return false;
     const int tile = lat_q8 != 0 ? mla_dec_wmma_tile_ok<1>() : mla_dec_wmma_tile_ok<0>();
     if (tile == 0) return false;
@@ -3014,7 +3302,7 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
     const dim3 grid((unsigned) s_max, (unsigned) T);
     // 4-bit rotated latent uses the base 8-warp kernel (kv_fmt arg); the hg variant is not wired
     // for it, so skip the hg path when kv_fmt != 0.
-    if (kv_fmt == 0 && !g_mla_dec_one_block &&
+    if (page_table == nullptr && kv_fmt == 0 && !g_mla_dec_one_block &&
         (lat_q8 != 0 ? mla_dec_hg_ok<1>(tile) : mla_dec_hg_ok<0>(tile))) {
         // Halves of the context columns as blocks of their own where the head groups alone leave SMs idle (a single
         // row, or a short window, on a large GPU): the same bits, more of the GPU reading the cache
@@ -3032,17 +3320,17 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
     } else if (tile == 32) {
         if (lat_q8 != 0)
             mla_dec_wmma_kernel<1, 32><<<grid, 256, mla_wmma_smem_bytes<32>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, 0);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, 0, page_table);
         else
             mla_dec_wmma_kernel<0, 32><<<grid, 256, mla_wmma_smem_bytes<32>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, kv_fmt);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, kv_fmt, page_table);
     } else {
         if (lat_q8 != 0)
             mla_dec_wmma_kernel<1, 16><<<grid, 256, mla_wmma_smem_bytes<16>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, 0);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, 0, page_table);
         else
             mla_dec_wmma_kernel<0, 16><<<grid, 256, mla_wmma_smem_bytes<16>(), s>>>(
-                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, kv_fmt);
+                q_abs, q, q_stride, q_pe_off, lat, k_pe, n_sel_cap, n_sel_dev, T, scale, s_max, part, kv_fmt, page_table);
     }
     mla_dec_wmma_combine_kernel<<<dim3((unsigned) n_head, (unsigned) T), 256, 0, s>>>(part, n_sel_cap, n_sel_dev, T,
                                                                                       n_head, tile, s_max, ctx);

@@ -79,6 +79,21 @@ void mla_q_split_rope_f16(const float* qm, int T, int n_head, int qk_head, int q
 /// Dequantize BK rows of INT8 MLA latent cache starting at k0 -> FP16 [BK][kv_lora].
 void lat_q8_to_f16(const void* lat, int k0, int BK, int kv_lora, uint16_t* out16, cudaStream_t s, int kv_fmt = 0);
 
+/// Expanded-KV reuse codec (LING_EXPANDED_KV=fp8): quantize/dequantize a [rows][cols] FP16 matrix
+/// to/from FP8 E4M3 with one FP32 scale a row.  `scale[r]` = max(abs(row)) / 448; a zero row
+/// stores scale 0 and zero codes.  These only touch the kept expanded tiles, never the MLA cache.
+void kv_reuse_fp8_quant(const uint16_t* src16, int rows, int cols, uint8_t* dst8, float* scale, cudaStream_t s);
+void kv_reuse_fp8_dequant(const uint8_t* src8, const float* scale, int rows, int cols, uint16_t* dst16,
+                          cudaStream_t s);
+
+/// Unified expanded-KV tile codec.  fmt is ling::kv_reuse::kF16/kFp8/kQ8/kNvFp4/kRk4v4.
+/// FP8 uses the separate `scale` array; Q8/NVFP4/rk4v4 carry their scales inside `dst8`.
+/// F16 is a plain copy (not used by the kept-tile hot path; provided for symmetry).
+void kv_reuse_encode_tile(const uint16_t* src16, int rows, int cols, int fmt, uint8_t* dst8, float* scale,
+                          cudaStream_t s);
+void kv_reuse_decode_tile(const uint8_t* src8, const float* scale, int rows, int cols, int fmt, uint16_t* dst16,
+                          cudaStream_t s);
+
 /// Paging prefill: gather BK logical rows [k0, k0+BK) through the per-layer page table into a plain
 /// contiguous staging buffer.  lat keeps its native q8 (544 B) / fp16 (1024 B) row format, k_pe
 /// stays [BK][n_rot] uint16.  page_table == nullptr degenerates to identity.
@@ -133,7 +148,8 @@ void mla_dec_wmma_init();
 void mla_dec_wmma_one_block(bool on);
 bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
                   const uint16_t* k_pe, int n_sel_cap, const int* n_sel_dev, int T, int n_head, int kv_lora,
-                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt = 0);
+                  int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt = 0,
+                  const int* page_table = nullptr);
 
 
 /// Windowed KDA prep (W <= 4): snapshots conv_state into conv_bak (if non-null) and processes W sequential tokens.

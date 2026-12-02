@@ -1,6 +1,7 @@
 // tests/ling_kernels_test.cu - unit tests for maya-ling CUDA kernels (KDA window + rollback, 3D M-RoPE,
 // WMMA MLA decode FP16/INT8 + causal window, grouped router, argmax / top1_prob) against double-precision CPU refs.
 #include "ling_kernels.cuh"
+#include "ling_kv_reuse.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -292,6 +293,77 @@ static void test_mla_dec_wmma() {
     cudaFree(d_qabs); cudaFree(d_qm); cudaFree(d_lat); cudaFree(d_kpe); cudaFree(d_part); cudaFree(d_ctx); cudaFree(d_nkv);
     std::printf("PASS test_mla_dec_wmma (T=%d causal, max_err=%.2e)\n", T, max_err);
 }
+// Test 3a: paging page_table maps logical rows to a permuted physical pool.
+// Identity and page-table calls must produce the same bits when the same base
+// kernel is forced (the page-table path intentionally disables the hg variant).
+static void test_mla_dec_wmma_page_table() {
+    constexpr int H = 32, KL = 512, R = 64, QH = 192, QN = 128, NKV = 96, T = 4;
+    const float scale = 1.0f / std::sqrt((float) QH);
+    std::mt19937 rng(991);
+    std::uniform_real_distribution<float> u(-0.3f, 0.3f);
+
+    std::vector<float> h_qabs(T * H * KL), h_qm(T * H * QH);
+    std::vector<__half> h_lat(NKV * KL), h_kpe(NKV * R);
+    for (auto& x : h_qabs) x = u(rng);
+    for (auto& x : h_qm) x = u(rng);
+    for (auto& x : h_lat) x = __float2half_rn(u(rng));
+    for (auto& x : h_kpe) x = __float2half_rn(u(rng));
+
+    // Permute 96 logical rows across three 32-row segments in an interleaved order.
+    std::vector<int> h_page(NKV);
+    std::vector<__half> h_lat_phys(NKV * KL), h_kpe_phys(NKV * R);
+    for (int k = 0; k < NKV; ++k) {
+        const int p = (k % 32) * 3 + (k / 32);
+        h_page[(size_t) k] = p;
+        std::memcpy(h_lat_phys.data() + (size_t) p * KL, h_lat.data() + (size_t) k * KL, KL * sizeof(__half));
+        std::memcpy(h_kpe_phys.data() + (size_t) p * R, h_kpe.data() + (size_t) k * R, R * sizeof(__half));
+    }
+
+    ling::k::mla_dec_wmma_init();
+    float *d_qabs, *d_qm, *d_part, *d_ctx;
+    __half *d_lat, *d_lat_phys, *d_kpe, *d_kpe_phys;
+    int *d_nkv, *d_page;
+    CHECK_CUDA(cudaMalloc(&d_qabs, h_qabs.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_qm, h_qm.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_lat, h_lat.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_lat_phys, h_lat_phys.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_kpe, h_kpe.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_kpe_phys, h_kpe_phys.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_part, ling::k::mla_dec_wmma_part_bytes(H, T)));
+    CHECK_CUDA(cudaMalloc(&d_ctx, T * H * KL * 4));
+    CHECK_CUDA(cudaMalloc(&d_nkv, 4));
+    CHECK_CUDA(cudaMalloc(&d_page, NKV * 4));
+    const int nkv_v = NKV;
+    CHECK_CUDA(cudaMemcpy(d_qabs, h_qabs.data(), h_qabs.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_qm, h_qm.data(), h_qm.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_lat_phys, h_lat_phys.data(), h_lat_phys.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_kpe, h_kpe.data(), h_kpe.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_kpe_phys, h_kpe_phys.data(), h_kpe_phys.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_nkv, &nkv_v, 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_page, h_page.data(), h_page.size() * 4, cudaMemcpyHostToDevice));
+
+    std::vector<float> a(T * H * KL), b(T * H * KL);
+    ling::k::mla_dec_wmma_one_block(true);   // make both calls use the base 8-warp kernel
+    bool ok = ling::k::mla_dec_wmma(d_qabs, d_qm, QH, QN, d_lat, 0, (const uint16_t*) d_kpe, NKV, d_nkv,
+                                    T, H, KL, R, scale, d_part, d_ctx, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(a.data(), d_ctx, a.size() * 4, cudaMemcpyDeviceToHost));
+    ok = ok && ling::k::mla_dec_wmma(d_qabs, d_qm, QH, QN, d_lat_phys, 0, (const uint16_t*) d_kpe_phys, NKV,
+                                     d_nkv, T, H, KL, R, scale, d_part, d_ctx, 0, 0, d_page);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(b.data(), d_ctx, b.size() * 4, cudaMemcpyDeviceToHost));
+    ling::k::mla_dec_wmma_one_block(false);
+
+    EXPECT(ok, "page-table mla_dec_wmma refused shape");
+    EXPECT(std::memcmp(a.data(), b.data(), a.size() * 4) == 0,
+           "page-table physical permutation changed output bits");
+    cudaFree(d_qabs); cudaFree(d_qm); cudaFree(d_lat); cudaFree(d_lat_phys); cudaFree(d_kpe);
+    cudaFree(d_kpe_phys); cudaFree(d_part); cudaFree(d_ctx); cudaFree(d_nkv); cudaFree(d_page);
+    std::printf("PASS test_mla_dec_wmma_page_table (permuted 3-segment pool, bit-identical)\n");
+}
+
+
 
 // Test 3b: the head-group decode kernel gives the same bits as the one-block kernel (FP16 and INT8 caches, short and
 // long caches, one row and a drafting window)
@@ -552,14 +624,112 @@ static void test_router_nan_guard_and_fused_selfcheck() {
     std::printf("PASS test_router_nan_guard_and_fused_selfcheck\n");
 }
 
+// Expanded-KV reuse FP8 codec: a [rows][cols] FP16 matrix -> E4M3 + per-row scale -> FP16.
+// E4M3 has 3 mantissa bits; with a per-row absmax scale the relative L2 error should stay a few %.
+static void test_kv_reuse_fp8_roundtrip() {
+#if defined(MAYA_USE_HIP)
+    std::printf("PASS test_kv_reuse_fp8_roundtrip (HIP: not offered)\n");
+#else
+    constexpr int ROWS = 8, COLS = 128;
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::vector<__half> h((size_t) ROWS * COLS);
+    for (int r = 0; r < ROWS; ++r)
+        for (int c = 0; c < COLS; ++c) h[(size_t) r * COLS + c] = __float2half_rn(u(rng) * (r + 1));
+    for (int c = 0; c < COLS; ++c) h[(size_t) 3 * COLS + c] = __float2half_rn(0.0f);
+
+    __half *d16 = nullptr, *dout = nullptr;
+    uint8_t* d8 = nullptr;
+    float* dscale = nullptr;
+    CHECK_CUDA(cudaMalloc(&d16, h.size() * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&dout, h.size() * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d8, (size_t) ROWS * COLS));
+    CHECK_CUDA(cudaMalloc(&dscale, (size_t) ROWS * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d16, h.data(), h.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    ling::k::kv_reuse_fp8_quant(reinterpret_cast<const uint16_t*>(d16), ROWS, COLS, d8, dscale, 0);
+    ling::k::kv_reuse_fp8_dequant(d8, dscale, ROWS, COLS, reinterpret_cast<uint16_t*>(dout), 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<__half> got(h.size());
+    CHECK_CUDA(cudaMemcpy(got.data(), dout, got.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const double a = __half2float(h[i]), b = __half2float(got[i]);
+        num += (a - b) * (a - b);
+        den += a * a;
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-30));
+    EXPECT(rel < 0.05, "fp8 roundtrip relative L2 %.4f", rel);
+    for (int c = 0; c < COLS; ++c) EXPECT(__half2float(got[(size_t) 3 * COLS + c]) == 0.0f, "zero row stays zero");
+    std::printf("PASS test_kv_reuse_fp8_roundtrip (relL2=%.4f)\n", rel);
+    cudaFree(d16);
+    cudaFree(dout);
+    cudaFree(d8);
+    cudaFree(dscale);
+#endif
+}
+// Q8 / NVFP4 / rk4v4 expanded rows: unified encode -> decode.  These are per-row/group codecs;
+// q8 should be near-lossless, nvfp4 and rk4v4 are 4-bit and only need to stay in the expected band.
+static void test_kv_reuse_packed_roundtrip() {
+#if defined(MAYA_USE_HIP)
+    std::printf("PASS test_kv_reuse_packed_roundtrip (HIP: not offered)\n");
+#else
+    constexpr int ROWS = 8, COLS = 128;
+    struct Case { int fmt; const char* name; double limit; };
+    const Case cases[] = {
+        {ling::kv_reuse::kQ8, "q8", 0.01},
+        {ling::kv_reuse::kNvFp4, "nvfp4", 0.15},
+        {ling::kv_reuse::kRk4v4, "rk4v4", 0.15},
+    };
+    std::mt19937 rng(24680);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::vector<__half> h((size_t) ROWS * COLS);
+    for (int r = 0; r < ROWS; ++r)
+        for (int c = 0; c < COLS; ++c) h[(size_t) r * COLS + c] = __float2half_rn(u(rng) * (r + 1));
+    for (const Case& tc : cases) {
+        const size_t rb = ling::kv_reuse::row_bytes(tc.fmt, COLS);
+        EXPECT(rb > 0, "%s row bytes", tc.name);
+        __half *d16 = nullptr, *dout = nullptr;
+        uint8_t* d8 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d16, h.size() * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&dout, h.size() * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&d8, (size_t) ROWS * rb));
+        CHECK_CUDA(cudaMemcpy(d16, h.data(), h.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        ling::k::kv_reuse_encode_tile(reinterpret_cast<const uint16_t*>(d16), ROWS, COLS, tc.fmt, d8, nullptr, 0);
+        ling::k::kv_reuse_decode_tile(d8, nullptr, ROWS, COLS, tc.fmt, reinterpret_cast<uint16_t*>(dout), 0);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<__half> got(h.size());
+        CHECK_CUDA(cudaMemcpy(got.data(), dout, got.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < h.size(); ++i) {
+            const double a = __half2float(h[i]), b = __half2float(got[i]);
+            num += (a - b) * (a - b);
+            den += a * a;
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-30));
+        EXPECT(rel < tc.limit, "%s roundtrip relative L2 %.4f", tc.name, rel);
+        std::printf("PASS test_kv_reuse_packed_roundtrip[%s] (relL2=%.4f)\n", tc.name, rel);
+        cudaFree(d16);
+        cudaFree(dout);
+        cudaFree(d8);
+    }
+#endif
+}
+
+
+
+
 int main() {
     test_kda_window_and_rollback();
     test_mrope_3d();
     test_mla_dec_wmma();
+    test_mla_dec_wmma_page_table();
     test_mla_dec_head_groups_same_bits();
     test_mla_softmax_one_read_same_bits();
     test_router_and_argmax();
     test_router_nan_guard_and_fused_selfcheck();
+    test_kv_reuse_fp8_roundtrip();
+    test_kv_reuse_packed_roundtrip();
     if (g_fail > 0) {
         std::fprintf(stderr, "ling_kernels_test: %d failures\n", g_fail);
         return 1;

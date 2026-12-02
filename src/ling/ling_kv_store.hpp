@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ling_kv_index.hpp"
@@ -77,11 +79,67 @@ inline bool snapshot_has_mla(const sys::RestoreSnapshotData& snap, const sys::Re
     return !snap.mla_lat.empty();
 }
 
+// Writer threads for the per-(block, layer) shard fan-out.  The shards are
+// independent files, so the CPU-side packing and the write syscalls can run in
+// parallel.  Set MAYA_LING_KV_WRITE_THREADS=1 to keep the old serial order.
+inline int write_threads_from_env(int def = 4) {
+    const char* v = std::getenv("MAYA_LING_KV_WRITE_THREADS");
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const long x = std::strtol(v, &end, 10);
+    if (end == v) return def;
+    if (x < 1) return 1;
+    if (x > 32) return 32;
+    return (int) x;
+}
+
+// Index a checkpoint that is already on disk.  Kept separate from save() so a
+// RAM block spill can write only the checkpoint after its shards already exist.
+inline void upsert_index(const std::string& root, const paging_restore::SegCheckpoint& ck,
+                         const std::string& rid, const Options& opt) {
+    kv_index::CkptRow row;
+    row.rid = rid;
+    row.n_tokens = (uint32_t) ck.tokens.size();
+    const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    row.last_used_ms = now_ms;
+    row.created_ms = now_ms;
+    row.tokens.assign(ck.tokens.begin(), ck.tokens.end());
+    std::error_code ec;
+    const auto ckpt_p = std::filesystem::path(root) / "ckpt" / (rid + ".ckpt");
+    const uint64_t cb = (uint64_t) std::filesystem::file_size(ckpt_p, ec);
+    row.ckpt_bytes = ec ? 0 : cb;
+    for (const auto& block : ck.layer_segs) {
+        for (const auto& sr : block) {
+            std::error_code sec;
+            const auto sp = paging_restore::seg_file(root, sr.hash16);
+            const uint64_t sb = (uint64_t) std::filesystem::file_size(sp, sec);
+            row.segs.push_back({sr.hash16, sec ? 0 : sb});
+        }
+    }
+    for (const auto& sr : ck.segs) {
+        std::error_code sec;
+        const auto sp = paging_restore::seg_file(root, sr.hash16);
+        const uint64_t sb = (uint64_t) std::filesystem::file_size(sp, sec);
+        row.segs.push_back({sr.hash16, sec ? 0 : sb});
+    }
+    kv_index::Db idx;
+    std::string ierr;
+    if (idx.open(root, ierr)) {
+        if (!idx.upsert_ckpt(std::move(row), ierr)) {
+            std::fprintf(stderr, "ling kv-store: index upsert skipped: %s\n", ierr.c_str());
+        } else if (!idx.evict(opt.cap_bytes, 0, rid, nullptr, ierr)) {
+            std::fprintf(stderr, "ling kv-store: index evict skipped: %s\n", ierr.c_str());
+        }
+    }
+}
+
 // Writes a snapshot.  The caller still owns the live KV; this only reads host
 // bytes, so it is safe to call while the engine is serving (it is synchronous).
 inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect& ex,
-                 const Options& opt, std::string& err) {
+                 const Options& opt, std::string& err, std::string* rid_out = nullptr) {
     err.clear();
+    if (rid_out) rid_out->clear();
     if (opt.root.empty()) { err = "kv-store root is empty"; return false; }
     if (snap.tokens.empty()) { err = "kv-store snapshot has no tokens"; return false; }
     if (!snapshot_has_mla(snap, ex)) { err = "kv-store snapshot has no MLA payload"; return false; }
@@ -95,6 +153,7 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
         return false;
     }
 
+    const auto t_start = std::chrono::steady_clock::now();
     const uint32_t n_mla = ex.n_mla_layers;
     const size_t n_tok = snap.tokens.size();
     const size_t lrow = (size_t) ex.mla_lat_row_bytes;
@@ -110,6 +169,87 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
         }
     }
 
+    const size_t n_blocks = (n_tok + opt.seg_tok - 1) / opt.seg_tok;
+    std::vector<std::vector<paging_restore::SegRef>> layer_segs(n_blocks);
+
+    // Parallel writes must not race the directory-cap scan in save_segment_file.
+    // Reserve the whole payload once, then write with max_dir_bytes=0; the final
+    // checkpoint save still enforces the cap and the existence check below
+    // catches a cap that is too small for this snapshot.
+    uint64_t reserve = 0;
+    for (size_t off = 0; off < n_tok; off += opt.seg_tok) {
+        const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
+        uint64_t one = 0, all = 0;
+        if (!sys::checked_mul_u64(cnt, ex.mla_lat_row_bytes, one) ||
+            !sys::checked_add_u64(one, (uint64_t) cnt * ex.mla_kpe_row_bytes, one) ||
+            !sys::checked_mul_u64(one, n_mla, all) ||
+            !sys::checked_add_u64(reserve, all + paging_restore::kSegFixedHeaderBytes, reserve)) {
+            err = "kv-store segment reserve size overflow";
+            return false;
+        }
+    }
+    if (opt.cap_bytes > 0) {
+        if (!paging_restore::enforce_paging_dir_cap(opt.root, opt.cap_bytes, reserve,
+                                                   nullptr, &err)) return false;
+    }
+
+    std::atomic<size_t> next_block{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::string first_err;
+    auto write_block = [&](size_t bi) {
+        const size_t off = bi * opt.seg_tok;
+        const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
+        auto& refs = layer_segs[bi];
+        refs.resize(n_mla);
+        sys::RestoreExpect one = ex;
+        one.n_mla_layers = 1;
+        for (uint32_t l = 0; l < n_mla; ++l) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * lrow;
+            const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
+            std::vector<std::vector<uint8_t>> lat(1);
+            std::vector<std::vector<uint16_t>> kpe(1);
+            lat[0].assign(lp, lp + (size_t) cnt * lrow);
+            kpe[0].assign(kp, kp + (size_t) cnt * kpe_elems);
+            std::vector<uint8_t> payload;
+            std::string lerr;
+            if (!paging_restore::pack_segment_payload(one, lat, kpe, cnt, payload, lerr)) {
+                std::lock_guard<std::mutex> lock(err_mu);
+                if (first_err.empty()) first_err = lerr;
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const std::string h = new_block_id(opt.root);
+            if (!paging_restore::save_segment_file(opt.root, h, one, cnt, payload, lerr, 0, false)) {
+                std::lock_guard<std::mutex> lock(err_mu);
+                if (first_err.empty()) first_err = lerr;
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            refs[(size_t) l] = {h, (int) cnt};
+        }
+    };
+
+    const int threads = std::max(1, std::min<int>(write_threads_from_env(), (int) n_blocks));
+    if (threads <= 1 || n_blocks <= 1) {
+        for (size_t bi = 0; bi < n_blocks; ++bi) write_block(bi);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) threads);
+        for (int t = 0; t < threads; ++t) {
+            pool.emplace_back([&]() {
+                for (;;) {
+                    const size_t bi = next_block.fetch_add(1, std::memory_order_relaxed);
+                    if (bi >= n_blocks || failed.load(std::memory_order_relaxed)) break;
+                    write_block(bi);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+    if (failed.load()) { err = first_err.empty() ? "kv-store shard write failed" : first_err; return false; }
+
     paging_restore::SegCheckpoint ck;
     ck.tokens = snap.tokens;
     ck.pics = snap.pics;
@@ -118,33 +258,7 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
     ck.states = snap.states;
     ck.convs = snap.convs;
     ck.n_kv = (int) n_tok;
-
-    // One shard per (block, MLA layer), so paging pools and paging-off
-    // per-layer arenas are both 1:1 with a shard.  A shard is a normal .seg
-    // whose header says n_layers=1; the checkpoint (v3) records the layout.
-    sys::RestoreExpect one = ex;
-    one.n_mla_layers = 1;
-    for (size_t off = 0; off < n_tok; off += opt.seg_tok) {
-        const uint32_t cnt = (uint32_t) std::min<size_t>(opt.seg_tok, n_tok - off);
-        ck.layer_segs.emplace_back();
-        for (uint32_t l = 0; l < n_mla; ++l) {
-            const uint8_t* lp = snap.mla_lat[(size_t) l].data() + off * lrow;
-            const uint16_t* kp = snap.mla_kpe[(size_t) l].data() + off * kpe_elems;
-            std::vector<std::vector<uint8_t>> lat(1);
-            std::vector<std::vector<uint16_t>> kpe(1);
-            lat[0].assign(lp, lp + (size_t) cnt * lrow);
-            kpe[0].assign(kp, kp + (size_t) cnt * kpe_elems);
-            std::vector<uint8_t> payload;
-            if (!paging_restore::pack_segment_payload(one, lat, kpe, cnt, payload, err)) return false;
-            const std::string h = new_block_id(opt.root);
-            // Pass the cap so the writer reserves space and evicts old files before
-            // committing this segment, instead of writing first and evicting later.
-            // content_addressed=false: h is a UUID, not a content hash; the
-            // segment header checksum is written now and verified on read.
-            if (!paging_restore::save_segment_file(opt.root, h, one, cnt, payload, err, opt.cap_bytes, false)) return false;
-            ck.layer_segs.back().push_back({h, (int) cnt});
-        }
-    }
+    ck.layer_segs = std::move(layer_segs);
 
     if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, opt.cap_bytes)) return false;
 
@@ -162,35 +276,66 @@ inline bool save(const sys::RestoreSnapshotData& snap, const sys::RestoreExpect&
 
     // The index is best-effort: a broken index must not lose the snapshot bytes.
     const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
-    const uint64_t now_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    kv_index::CkptRow row;
-    row.rid = rid;
-    row.n_tokens = (uint32_t) n_tok;
-    row.last_used_ms = now_ms;
-    row.created_ms = now_ms;
-    row.tokens.assign(ck.tokens.begin(), ck.tokens.end());
-    std::error_code ec;
-    const auto ckpt_p = std::filesystem::path(opt.root) / "ckpt" / (rid + ".ckpt");
-    const uint64_t cb = (uint64_t) std::filesystem::file_size(ckpt_p, ec);
-    row.ckpt_bytes = ec ? 0 : cb;
+    if (rid_out) *rid_out = rid;
+    upsert_index(opt.root, ck, rid, opt);
+    if (std::getenv("MAYA_LING_KV_TIMING")) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+        std::fprintf(stderr, "ling kv-store: save tokens=%zu blocks=%zu shards=%zu threads=%d ms=%.1f\n",
+                     n_tok, n_blocks, n_blocks * (size_t) n_mla, threads, ms);
+    }
+    return true;
+}
+
+// Write a checkpoint for RAM blocks that have already been flushed as
+// per-(block, layer) shards.  This does not rewrite the payloads; it only
+// persists the KDA/metadata and the shard references, which is what makes a
+// cold RAM snapshot restartable after its payload has been dropped.
+inline bool save_checkpoint_refs(const sys::RestoreSnapshotData& snap,
+                                 const std::vector<std::vector<paging_restore::SegRef>>& layer_segs,
+                                 const sys::RestoreExpect& ex, const Options& opt,
+                                 std::string& err, std::string* rid_out = nullptr) {
+    err.clear();
+    if (rid_out) rid_out->clear();
+    if (opt.root.empty()) { err = "kv-store root is empty"; return false; }
+    if (snap.tokens.empty()) { err = "kv-store snapshot has no tokens"; return false; }
+    const uint32_t n_mla = ex.n_mla_layers;
+    if (n_mla == 0 || layer_segs.empty()) { err = "kv-store checkpoint has no layer refs"; return false; }
+
+    paging_restore::SegCheckpoint ck;
+    ck.tokens = snap.tokens;
+    ck.pics = snap.pics;
+    ck.rope_delta = snap.rope_delta;
+    ck.kv_q8 = snap.kv_q8;
+    ck.states = snap.states;
+    ck.convs = snap.convs;
+    ck.n_kv = (int) snap.tokens.size();
+    ck.layer_segs = layer_segs;
+
+    for (const auto& block : ck.layer_segs) {
+        if (block.size() != n_mla) { err = "kv-store checkpoint block has wrong layer count"; return false; }
+        for (const auto& sr : block) {
+            std::error_code ec;
+            if (!std::filesystem::exists(paging_restore::seg_file(opt.root, sr.hash16), ec) || ec) {
+                err = "kv-store checkpoint references a missing block " + sr.hash16;
+                return false;
+            }
+        }
+    }
+
+    if (!paging_restore::save_checkpoint_file(opt.root, ck, ex, err, opt.cap_bytes)) return false;
     for (const auto& block : ck.layer_segs) {
         for (const auto& sr : block) {
-            std::error_code sec;
-            const auto sp = paging_restore::seg_file(opt.root, sr.hash16);
-            const uint64_t sb = (uint64_t) std::filesystem::file_size(sp, sec);
-            row.segs.push_back({sr.hash16, sec ? 0 : sb});
+            std::error_code ec;
+            if (!std::filesystem::exists(paging_restore::seg_file(opt.root, sr.hash16), ec) || ec) {
+                err = "kv-store checkpoint refs were evicted by the cap";
+                return false;
+            }
         }
     }
-    kv_index::Db idx;
-    std::string ierr;
-    if (idx.open(opt.root, ierr)) {
-        if (!idx.upsert_ckpt(std::move(row), ierr)) {
-            std::fprintf(stderr, "ling kv-store: index upsert skipped: %s\n", ierr.c_str());
-        } else if (!idx.evict(opt.cap_bytes, 0, rid, nullptr, ierr)) {
-            std::fprintf(stderr, "ling kv-store: index evict skipped: %s\n", ierr.c_str());
-        }
-    }
+    const std::string rid = paging_restore::detail::checkpoint_hash(ck, ex);
+    if (rid_out) *rid_out = rid;
+    upsert_index(opt.root, ck, rid, opt);
     return true;
 }
 
@@ -351,6 +496,11 @@ inline bool load(const std::string& root, const sys::RestoreExpect& ex, uint64_t
         return false;
     }
     if (rows.empty()) return false;
+    // The caller keeps only the newest N catalog entries.  load_all() returns
+    // database order, so make recency explicit before truncation.
+    std::sort(rows.begin(), rows.end(), [](const kv_index::CkptRow& a, const kv_index::CkptRow& b) {
+        return a.last_used_ms > b.last_used_ms;
+    });
     std::vector<std::string> allowed;
     allowed.reserve(rows.size());
     for (const auto& r : rows) allowed.push_back(r.rid);

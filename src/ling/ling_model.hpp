@@ -248,6 +248,7 @@ public:
     // transparently copy-on-write the whole segment.  Both sessions must be valid.
     bool paging_enabled() const { return paging_on_; }
     int paging_segment_tokens() const { return paging_seg_tok_; }
+    int paging_segment_capacity() const { return paging_nseg_; }   // per (gpu, MLA layer)
     void paging_share_prefix(int dst_seq, int src_seq, int n_tok);
 
     // Serve-side automatic prefix sharing (MAYA_LING_PAGING).  A snapshot OWNS one refcount per
@@ -276,6 +277,10 @@ public:
     // Import `snap` into session `d` (MUST be bound): rewire its page tables to the shared
     // segments and restore KDA/rope/token-history.  `reused_out` receives the prefix length.
     bool paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reused_out = nullptr);
+    // Read a snapshot's sealed COLD segments back into a contiguous KdaSnapshot.  Used only
+    // by the cold-flush path; live decode never calls this.
+    bool paging_materialize_snapshot(const PagingPrefixSnap& snap, KdaSnapshot& out,
+                                     std::string& err);
     // Drop all segment refs held by session `d` and re-arm its private ACTIVE segments.
     // Must be called on slot recycling -- reset() alone never releases them (leak otherwise).
     bool paging_release_session(int d);
@@ -606,9 +611,13 @@ private:
         uint16_t *pf_x16 = nullptr, *pf_w16 = nullptr;
         float *pf_tmp = nullptr;
         size_t pf_tmp_bytes = 0;
+
         uint8_t* kvr_buf = nullptr;   // a long prompt's kept expanded MLA K/V tiles (ling_kv_reuse.hpp)
         size_t kvr_bytes = 0;
-        int kvr_tiles = 0;            // tiles kept a layer
+        int kvr_tiles = 0;            // tiles kept for this prompt (<= kvr_stride)
+        int kvr_stride = 0;           // tiles a layer the buffer actually holds (resident pool: fixed)
+        int kvr_fmt = 0;              // kv_reuse::kF16 or kFp8 (LING_EXPANDED_KV=fp8)
+        bool kvr_resident = false;    // buffer is a persistent pool, not freed at prompt end
         int *pf_ids = nullptr, *pf_bounds = nullptr, *pf_tok = nullptr, *pf_row_of = nullptr;
         int *pf_pmap[2] = {nullptr, nullptr};
         float *pf_w = nullptr;
@@ -758,7 +767,10 @@ private:
 
     void* dev_alloc(Gpu& g, size_t bytes);
     void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
-    void kv_reuse_release();
+    void kv_reuse_preallocate();            // strict resident pool: allocate once at model load, or throw
+    void kv_reuse_reset();                  // drop this prompt's metadata, keep a resident pool
+    void kv_reuse_release();                // reset + free a non-resident prompt buffer
+    void kv_reuse_free();                   // force-free every buffer, including a resident pool
     void* host_alloc(Gpu& g, size_t bytes);
     void* host_alloc_mapped(Gpu& g, size_t bytes);  // pinned host, returns UVA device pointer
     void set_dev(int dev);
