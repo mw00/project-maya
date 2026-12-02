@@ -3652,8 +3652,10 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
 // (DS4_AR_POST / DS4_LATE_POST) hc_post_kernel's expression for the four values v of row t at e0 .. e0 + 3 (e0 a multiple
 // of 4).  With hc 4 a thread's residuals are four 16-byte loads and its outputs four 16-byte stores, the loops unrolled -
 // the fused kernels run a block per 1024 values of a row, so the scalar form (64 dependent loads a thread) was a
-// latency chain on a few multiprocessors.  Each value's products and sums keep hc_post_kernel's order (post y, then
-// comb in j order): the same bits
+// latency chain on a few multiprocessors.  Each value is hc_post_kernel's as gfx1100 runs it (its ISA: v_mul post y,
+// then v_fmac comb res in j order), written out - the product rounded alone (__fmul_rn), then an fma a term
+// (__fmaf_rn): unrolled, the plain expression let the compiler round comb_0 res_0 first and fold post y into it,
+// other bits (2 Dec: the --bench first answer's drafts changed)
 __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const HcPost& hp) {
     const float* rr = hp.res + (size_t) t * hp.hc * hp.dim + e0;
     float* oo = hp.out + (size_t) t * hp.hc * hp.dim + e0;
@@ -3666,14 +3668,14 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             const float pk = pp[kk];
-            float4 a = make_float4(pk * v.x, pk * v.y, pk * v.z, pk * v.w);
+            float4 a = make_float4(__fmul_rn(pk, v.x), __fmul_rn(pk, v.y), __fmul_rn(pk, v.z), __fmul_rn(pk, v.w));
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float c = cc[j * 4 + kk];
-                a.x += c * r[j].x;
-                a.y += c * r[j].y;
-                a.z += c * r[j].z;
-                a.w += c * r[j].w;
+                a.x = __fmaf_rn(c, r[j].x, a.x);
+                a.y = __fmaf_rn(c, r[j].y, a.y);
+                a.z = __fmaf_rn(c, r[j].z, a.z);
+                a.w = __fmaf_rn(c, r[j].w, a.w);
             }
             *(float4*) (oo + (size_t) kk * hp.dim) = a;
         }
@@ -3682,8 +3684,8 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
     const float vv[4] = {v.x, v.y, v.z, v.w};
     for (int u = 0; u < 4; ++u)
         for (int kk = 0; kk < hp.hc; ++kk) {
-            float acc = pp[kk] * vv[u];
-            for (int j = 0; j < hp.hc; ++j) acc += cc[j * hp.hc + kk] * rr[(size_t) j * hp.dim + u];
+            float acc = __fmul_rn(pp[kk], vv[u]);
+            for (int j = 0; j < hp.hc; ++j) acc = __fmaf_rn(cc[j * hp.hc + kk], rr[(size_t) j * hp.dim + u], acc);
             oo[(size_t) kk * hp.dim + u] = acc;
         }
 }
