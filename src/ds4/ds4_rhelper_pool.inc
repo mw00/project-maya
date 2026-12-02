@@ -385,11 +385,11 @@
         err = "DS4_RHELPER_POOL is Linux only";
         return false;
 #else
-        if (devices == 0 || devices > kRhMaxLeads || (shard != nullptr && devices != 1) ||
-            !pk.gguf || o.tp != 1 || o.seqs != 1 || helper_id >= 0 ||
+        if (devices == 0 || devices > kRhMaxLeads || (shard != nullptr && (devices != 1 || o.seqs != 1)) ||
+            !pk.gguf || o.tp != 1 || o.seqs < 1 || o.seqs > 2 || helper_id >= 0 ||
             gg::lane_parity() || !o.remote_part.empty() || part_srv || o.expert_cache) {
-            err = "expert pool needs single-conversation GGUF with layer placement (TP=1), one GPU per CUDA worker, "
-                  "and no remote layer split, local helper, lane parity or expert cache";
+            err = "expert pool needs GGUF with layer placement (TP=1), up to two lead conversations, "
+                  "one GPU and one slot per CUDA worker, and no remote layer split, local helper, lane parity or expert cache";
             return false;
         }
         // This is an identity check for compatible workers, not authentication:
@@ -526,8 +526,9 @@
     }
 
     std::vector<RhPoolJob> rh_pool_dispatch(int il, const Req& r, unsigned seq, int T, RhPicks& picks) {
-        // The model's single host expert service owns the decode ring for
-        // all heads. Concurrent bulk prefill uses the separate mailboxes.
+        // The model's single host expert service owns the decode ring for all
+        // heads. A window can batch rows from different conversations; helpers
+        // return contributions in that same row order and never access KV.
         if (rh_peers.empty() || il >= g.nl || picks.empty()) return {};
         std::vector<RhPicks> by_peer(rh_peers.size());
         picks.erase(std::remove_if(picks.begin(), picks.end(), [&](const auto& pick) {

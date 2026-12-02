@@ -35,6 +35,8 @@ def main():
     p.add_argument("--helpers", default="1,6", help="PCI-ordered T10 ordinals, 'auto' for all T10s, or empty for no helpers")
     p.add_argument("--hip-heads", help="comma-separated HIP ordinals; default selects the XTX on 116")
     p.add_argument("--context", type=int, default=32768)
+    p.add_argument("--parallel", type=int, choices=(1, 2), default=1,
+                   help="number of concurrent conversations on the HIP engine")
     p.add_argument("--port", type=int, default=8090)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--dspark", choices=("on", "none"), default="none")
@@ -102,7 +104,7 @@ def main():
             p.error(f"KV directory already in use: {kv_dir}")
         front_env.update(MAYA_DS4_SLOT_KEEP="1", MAYA_DS4_SLOT_DIR=str(kv_dir))
         clean.update(MAYA_ENGINE_QUIT_S="90", MAYA_ENGINE_WRAP_S="10")
-    common = ["--pack", str(PACK), "--threads", "on", "--tp", "1", "--parallel", "1",
+    common = ["--pack", str(PACK), "--threads", "on", "--tp", "1",
               "--mmap-experts", "on", "--no-expert-cache"]
     names = [f"/maya-pool-{uuid.uuid4().hex}-{idx}" for idx in ids]
     if names:
@@ -124,9 +126,10 @@ def main():
     cfg = dict(cwd=str(ROOT), backend="hip", gpu=heads, mixed_gpus=False, model_name="testmodel",
                installer={"family": "deepseek", "quant": "DeepSeek-V4.1-Flash-1017"},
                tokenizer=str(PACK / "tokenizer"), log=str(state / "engine.log"), host=a.host, port=a.port,
-               lib_dirs=["/opt/rocm/core/lib"], exe=str(hip), parallel=1,
+               lib_dirs=["/opt/rocm/core/lib"], exe=str(hip), parallel=a.parallel,
                sampling={"temperature": 1.0, "top_p": 0.95}, reasoning_effort=50, env=front_env,
-               args=[*common, "--vision", a.vision, "--expert-profile", str(front_profile), "--max-context", str(a.context),
+               args=[*common, "--parallel", str(a.parallel), "--vision", a.vision,
+                     "--expert-profile", str(front_profile), "--max-context", str(a.context),
                      "--dspark", a.dspark, "--prefill-chunk", str(a.prefill_chunk)])
     config = state / "runtime.json"
     config.write_text(json.dumps(cfg, indent=2) + "\n")
@@ -152,7 +155,7 @@ def main():
                        MAYA_DS4_SLOT_KEEP="0")
             with (state / f"worker-{idx}.log").open("wb") as log:
                 workers.append(subprocess.Popen(
-                    [str(cuda), *common, "--vision", "off", "--max-context", "4352", "--dspark", "none",
+                    [str(cuda), *common, "--parallel", "1", "--vision", "off", "--max-context", "4352", "--dspark", "none",
                      "--prefill-chunk", str(a.prefill_chunk), "--reserve-mib", "1024",
                      "--expert-profile", str(profile), "--serve"],
                     cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,

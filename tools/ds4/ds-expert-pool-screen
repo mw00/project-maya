@@ -24,14 +24,23 @@ case "${1:-}" in
         done
         mkdir -p state
         run="state/expert-pool-$(date +%Y%m%d-%H%M%S)-$$"
+        head_args=()
+        kv_args=()
+        if [[ -n ${MAYA_POOL_HIP_HEADS:-} ]]; then
+            head_args=(--hip-heads "$MAYA_POOL_HIP_HEADS")
+        fi
+        if [[ ${MAYA_POOL_PERSIST_KV:-1} == 1 ]]; then
+            kv_args=(--kv-dir "$root/state/expert-pool-kv")
+        fi
         screen -L -Logfile "$root/$run.screen.log" -dmS "$session" -h 5000 \
             bash -c 'stty intr undef; exec "$@"' _ \
             ../project-maya/.venv/bin/python tools/ds4/run-expert-pool.py \
-            --helpers 1,2,3,4,5,6,7 --context 524288 --dspark on --vision "${MAYA_POOL_VISION:-on}" \
+            --helpers auto "${head_args[@]}" --parallel "${MAYA_POOL_PARALLEL:-1}" \
+            --context "${MAYA_POOL_CONTEXT:-524288}" --dspark "${MAYA_POOL_DSPARK:-on}" --vision "${MAYA_POOL_VISION:-on}" \
             --prefill-layout chunk-major --prefill-wire f16 \
             --prefill-chunk 3072 --prefill-swap 8 \
             --host 0.0.0.0 --port 8090 --state "$run" \
-            --kv-dir "$root/state/expert-pool-kv"
+            "${kv_args[@]}"
         screen -S "$session" -X bindkey "$(printf '\003')" stuff ""
         printf 'Started %s. Engine logs: %s/%s/\n' "$session" "$root" "$run"
         ;;

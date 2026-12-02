@@ -20,11 +20,13 @@ Throughput is measured by Maya. Wall time is the OpenCode generation call; outpu
 | XTX + 2 T10 helpers (then indices 1, 6) | 485.7 | 325.039 | 10.50 | 885 | 84.275 | 411.202 |
 | XTX + 7 T10 helpers, reduced link (current indices 0–6) | 1,079.7 | 146.220 | **45.39** | 1,220 | 26.878 | 174.970 |
 | 2 XTX heads + 7 shared T10 helpers, reduced link | **1,329.5** | **118.749** | 43.25 | 1,504 | 34.772 | 155.305 |
+| 2 XTX heads + 7 shared T10 helpers, `--parallel 2` | 1,231.4 | 128.205 | 43.30 | 1,298 | 29.974 | 160.060 |
 
 - The tuned seven-helper pool matched layer-split prefill within run-to-run variation and delivered about **2.2×** the decode throughput.
 - Versus the tuned seven-helper baseline, four helpers lost **40.8%** prefill and **54.9%** decode throughput. Two helpers lost **57.5%** and **76.7%**, respectively. The lead's prefill logs showed more local expert work rather than more time waiting on helpers.
 - On the reduced-link run, prefill throughput fell **5.41%** (about eight seconds more); decode throughput rose **0.80%**, effectively unchanged in one run. All seven helpers processed prompt work. The six-card cluster's uplink reported **8.0 GT/s ×8 (PCIe 3.0 ×8)** before the request. The second XTX was installed but unused; the run used the original XTX at `0000:06:00.0`. The NVIDIA ordinal change is not evidence that the cards were rewired. This was one before/after comparison, not a controlled link-speed sweep.
 - With both XTXs and the shared pool, prefill was **23.14% faster** and took **27.471 seconds less**; decode throughput was **4.71% lower** than the reduced-link single-head baseline. Both heads offloaded prompt work to the same seven T10s, with no helper timeouts logged. This compares the complete two-head build with the prior single-head build, not just the addition of a GPU in isolation.
+- With two conversation slots enabled on the production build, one long request had **7.38% lower prefill throughput** and **0.12% higher decode throughput** than the two-head, one-slot run. A separate two-client streaming test at 512K with DSpark on passed all four two-turn conversations, with no cross-conversation leaks or request failures. This does not measure two simultaneous long prefills.
 
 ## Earlier tuning runs
 
@@ -60,4 +62,5 @@ Workstation paths, relative to `/tmp/opencode/`:
 - Two helpers: `maya-two-t10-20261201-110454/expert-pool.json`
 - Reduced link: `maya-reduced-link.y5iWcH/expert-pool.json`, `links.txt`, and `helper-check.log`
 - Two heads: `maya-two-hip-long.Vbetdk/expert-pool.json` and `maya-two-hip-long.Vbetdk/helper-check.log`; engine log on `116`: `~/code/maya-multi-lead-build.u5hRSD/state/two-hip-long-Vbetdk/engine.log`
+- Production `--parallel 2`: `maya-production-parallel2.KRCpeK/expert-pool-recovered.json` and `maya-production-parallel2.KRCpeK/concurrent-check.log`; long timings recovered from the request-tagged engine log on `116`: `~/code/project-maya-multi-helper/state/expert-pool-20261202-115215-83926/engine.log`
 - Tuning: `expert-pool.json` in each directory listed above; smoke tests: `maya-expert-pool-validation/{one,two}-smoke.json`
