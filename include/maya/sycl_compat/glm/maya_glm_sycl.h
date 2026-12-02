@@ -353,6 +353,100 @@ inline bool host_fetch_done(const void* key) {
     h.key = nullptr, h.done = false;
     return done;
 }
+// ---- the RAM tier in ordinary memory.  The engine pins its RAM tier (cudaHostAlloc); here that is memory the card's
+// kernels can read, which the driver keeps resident for the card - and Windows bounds it by the process's budget for
+// the adapter (46.97 GB on a 64 GB PC: 10 GiB of experts stayed on the drive with the RAM for them free).  With the
+// fetch by the host nothing on the card reads the tier any more: a queue copy takes its source from any memory.  So
+// the tier's blocks are ordinary committed memory, the pinning budget does not size it (the engine's own rule does:
+// the free RAM less its headroom), and what is short still comes from the drive.  Where a kernel would read the tier
+// the host copies instead (host_fetch_all, host_prefetch); a setting whose kernel polls the tier (MAYA_GLM_STREAM_FETCH)
+// or MAYA_GLM_INTEL_HFETCH=0 keeps the tier as it was, and so does MAYA_GLM_INTEL_PLAIN_RAM=0.
+// (tools/intel_src_pass.py, LINE_PATCH: pin_alloc / pin_free, the tier's release, glm_pin_budget.)
+}  // namespace maya::sycl_compat::glm
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+namespace maya::sycl_compat::glm {
+inline bool plain_tier_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_GLM_INTEL_PLAIN_RAM");
+        return host_fetch_on() && (e == nullptr || std::atoi(e) != 0);
+    }();
+    return on;
+}
+struct PlainBlocks {
+    std::mutex mu;
+    std::unordered_map<void*, size_t> held;
+};
+inline PlainBlocks& plain_blocks() {
+    static PlainBlocks b;
+    return b;
+}
+inline cudaError_t tier_alloc(void** p, size_t bytes, unsigned flags) {
+    if (!plain_tier_on()) return cudaHostAlloc(p, bytes, flags);
+    const size_t n = bytes ? bytes : 1;
+#if defined(_WIN32)
+    void* q = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
+#else
+    void* q = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+#endif
+    if (q == nullptr) return cudaErrorMemoryAllocation;
+    PlainBlocks& b = plain_blocks();
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.held.emplace(q, n);
+    *p = q;
+    return cudaSuccess;
+}
+inline void tier_free(void* p) {
+    if (p == nullptr) return;
+    {
+        PlainBlocks& b = plain_blocks();
+        std::lock_guard<std::mutex> lk(b.mu);
+        const auto it = b.held.find(p);
+        if (it == b.held.end()) {
+            cudaFreeHost(p);
+            return;
+        }
+        b.held.erase(it);
+    }
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+// the fetch where no plan was named (a batched row, a window): the stream awaited, the sources and slots read back,
+// the copies issued by the host - what the fetch kernel does, from memory a kernel cannot read
+template <class D>
+void host_fetch_all(cudaStream_t s, const D& d, int k, size_t blob_bytes) {
+    if (k <= 0 || d.fetch_src == nullptr || d.plan_ptr == nullptr) return;
+    sycl::queue& q = queue_of(s);
+    unsigned long long src[8] = {}, dst[8] = {};
+    const int n = k < 8 ? k : 8;
+    const size_t bytes = (blob_bytes + 15) / 16 * 16;
+    q.memcpy(src, d.fetch_src, (size_t) n * sizeof src[0]);
+    q.memcpy(dst, d.plan_ptr, (size_t) n * sizeof dst[0]).wait();
+    for (int i = 0; i < n; ++i)
+        if (src[i] != 0ull) q.memcpy((void*) (uintptr_t) dst[i], (const void*) (uintptr_t) src[i], bytes);
+}
+// the predicted experts of the next layer (MAYA_GLM_PREFETCH_N, a request's prefetch_n): the same by the host
+template <class D>
+void host_prefetch(cudaStream_t s, const D& d, size_t blob_bytes) {
+    if (d.pf_n == nullptr || d.pf_src == nullptr || d.pf_dst == nullptr) return;
+    sycl::queue& q = queue_of(s);
+    int n = 0;
+    unsigned long long src[8] = {}, dst[8] = {};
+    q.memcpy(&n, d.pf_n, sizeof n);
+    q.memcpy(src, d.pf_src, sizeof src);
+    q.memcpy(dst, d.pf_dst, sizeof dst).wait();
+    const size_t bytes = (blob_bytes + 15) / 16 * 16;
+    for (int i = 0; i < n && i < 8; ++i)
+        if (src[i] != 0ull && dst[i] != 0ull) q.memcpy((void*) (uintptr_t) dst[i], (const void*) (uintptr_t) src[i], bytes);
+}
+
 template <class D, class R>
 void host_gate_fetch(cudaStream_t s, const D& d, const R* resp) {
     HostFetch& h = host_fetch_state();
