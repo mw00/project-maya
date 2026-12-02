@@ -61,6 +61,7 @@ __device__ __forceinline__ float __ldcg(const float* p) {
 
 #if !defined(MAYA_USE_HIP)
 #include "glm_dsa_indexer.cuh"   // dsa_indexer below
+#include "glm_dense_mv.cuh"   // dmv::engine_take in mv()
 #endif
 
 namespace maya::kernels::glmf {
@@ -6062,6 +6063,9 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         for (int i = 0; i < n; ++i) all = all && done[i];
         if (all) return true;
     }
+#if !defined(MAYA_USE_HIP)
+    dmv::engine_take(jobs, n, done, g_skip, s);   // one-column Q4_K (+ BF16) jobs where it fits (MAYA_GLM_DENSE_MV)
+#endif
 #if defined(MAYA_USE_HIP)
     // (one-column batches only: a verify window's several-column jobs go to the tiled kernels below)
     bool one_col = true;
