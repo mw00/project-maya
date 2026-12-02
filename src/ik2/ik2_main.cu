@@ -7950,17 +7950,25 @@ struct ParBufs {
     int* pos_h = nullptr;     // pinned [kParMax]
     int *cand_d = nullptr, *cand_h = nullptr;   // each row's k::cand_topk out, [kParMax][2 + 2 kCandCap]
     float* lp_msg = nullptr;  // a pass's messages, [n_core][4][kParMax][C]
+    const uint8_t** blob = nullptr;   // group_route's arrays, device (IK2_PAR_GROUP)
+    int *n = nullptr, *tok = nullptr, *row = nullptr, *inv = nullptr;
+    float *sg = nullptr, *su = nullptr, *wt = nullptr;
 };
 ParBufs g_parb;
 std::map<int, FastGraph> g_pgraph;   // by the rows' slots (a bit each) and whether candidates are wanted
 
 void par_init(Model& M) {
     const Config& c = M.c;
+    const int S = kParMax * c.K;
     CU(cudaHostAlloc(&g_parb.emb_h, (size_t) kParMax * c.C * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&g_parb.pos_h, (size_t) kParMax * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&g_parb.cand_h, (size_t) kParMax * (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
     g_parb.cand_d = dalloc<int>((size_t) kParMax * (2 + 2 * kCandCap));
     if (c.n_pass > 1) g_parb.lp_msg = dalloc<float>((size_t) (c.core1 - c.core0) * 4 * kParMax * c.C);
+    g_parb.blob = dalloc<const uint8_t*>(S);
+    g_parb.n = dalloc<int>(S), g_parb.inv = dalloc<int>(S);
+    g_parb.tok = dalloc<int>((size_t) S * k::kGroupMax), g_parb.row = dalloc<int>((size_t) S * k::kGroupMax);
+    g_parb.sg = dalloc<float>(S), g_parb.su = dalloc<float>(S), g_parb.wt = dalloc<float>(S);
     g_parb.ready = true;
 }
 
@@ -8142,26 +8150,57 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         }
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
-        int* rtop = W.route_d;
-        float* rw = (float*) (W.route_d + c.K);
-        for (int t = 0; t < T; ++t) {
-            float* xt = W.xq + (size_t) t * C;
-            k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
-                           Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
-                           exp_tc ? (uint16_t*) W.gu32 : nullptr);
+        static const bool par_group = !(getenv("IK2_PAR_GROUP") && !std::atoi(getenv("IK2_PAR_GROUP")));
+        if (par_group && T > 1) {
+            const int S = T * c.K;
+            int* rtop = W.route_d;
+            float* rw = (float*) (W.route_d + S);
+            k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+            k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_parb.blob,
+                           g_parb.n, g_parb.tok, g_parb.row, g_parb.sg, g_parb.su, g_parb.wt, g_parb.inv, g_s);
             if (exp_tc) {
-                k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
-                                              c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                uint16_t* limbs = (uint16_t*) W.gu32;
+                k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+                k::experts_block_gu(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, T, Ly.eb[0], C, c.F, limbs,
+                                    g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                k::experts_block_down(g_parb.blob, g_parb.n, g_parb.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32,
+                                      g_s);
             } else {
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
-                                          c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                k::experts_gate_up_swiglu_mem(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, Ly.ty[0], Ly.ty[1],
+                                              Ly.eb[0], W.xq, C, c.F, g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16,
+                                              g_s);
+                k::experts_down_mem(g_parb.blob, g_parb.n, g_parb.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
+                                    W.y32, g_s);
             }
-            const bool ab = abl::row(sl[t]);
-            k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
-                                ab ? nullptr : W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
-            if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+            k::moe_combine_f32(W.y32, g_parb.inv, g_parb.wt, T, c.K, C, W.tmp, false, g_s);
+            for (int t = 0; t < T; ++t) {
+                const bool ab = abl::row(sl[t]);
+                k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, nullptr, 0, 0, 1, C,
+                              ab ? nullptr : W.r + (size_t) t * C, C, W.h + (size_t) t * C, C, nullptr, nullptr, g_s);
+                if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+            }
+        } else {
+            int* rtop = W.route_d;
+            float* rw = (float*) (W.route_d + c.K);
+            for (int t = 0; t < T; ++t) {
+                float* xt = W.xq + (size_t) t * C;
+                k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
+                               Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
+                               exp_tc ? (uint16_t*) W.gu32 : nullptr);
+                if (exp_tc) {
+                    k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
+                                                  c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                } else {
+                    k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
+                                              c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+                const bool ab = abl::row(sl[t]);
+                k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
+                                    ab ? nullptr : W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
+                if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+            }
         }
     }
     {   // the head: every row's argmax (on the raw logits, as the token path's), and with cand its candidates
