@@ -1651,6 +1651,173 @@ __global__ void __launch_bounds__(256) mla_attn_mma_kernel(const float* __restri
         }
     }
 }
+
+// 64-head prefetched mma.sync prompt attention (sm_80+, 94,464 B dyn smem <= 99 KB sm_86/89/120):
+// 1 block owns all 64 heads (512 threads = 16 warps, tiles of 16 cells with register prefetching of the next 16
+// cells), cutting scattered latent DRAM gathers and INT8 dequants in half vs the 32-head kernel.
+constexpr int M64_H = 64, M64_C = 16, M64_KV = 512, M64_LD = M64_KV + 8;
+constexpr size_t kM64Smem = ((size_t) (M64_H + M64_C) * M64_LD + (size_t) M64_H * (M64_C + 8)) * sizeof(__half) +
+                            (size_t) 2 * M64_H * M64_C * sizeof(float);
+__global__ void __launch_bounds__(512, 1) mla_attn_mma64_kernel(const float* __restrict__ q_abs,
+                                                                const uint16_t* __restrict__ lat,
+                                                                const int* __restrict__ cells_all,
+                                                                const int* __restrict__ n_sel_arr, int n_sel_max,
+                                                                int n_head, float scale, float* __restrict__ ctx,
+                                                                bool q8) {
+    extern __shared__ __align__(16) unsigned char m64_sm[];
+    __half* sQ = (__half*) m64_sm;
+    __half* sL = sQ + M64_H * M64_LD;
+    __half* sP = sL + M64_C * M64_LD;
+    float* sS = (float*) (sP + M64_H * (M64_C + 8));
+    __shared__ float s_m[M64_H], s_l[M64_H], s_sc[M64_H], s_qs[M64_H];
+    __shared__ int s_cell[M64_C];
+
+    const int t = blockIdx.x, h0 = blockIdx.y * M64_H, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+
+    for (int rr = 0; rr < M64_H / 16; ++rr) {
+        const int r = warp * (M64_H / 16) + rr;
+        const float* qr = q_abs + ((size_t) t * n_head + h0 + r) * M64_KV;
+        float mx = 0.f;
+        for (int c = lane; c < M64_KV; c += 32) mx = fmaxf(mx, fabsf(qr[c]));
+        mx = warp_max(mx);
+        int ex = 0;
+        if (mx > 0.f) {
+            frexpf(mx, &ex);
+            ex = max(-60, min(60, 14 - ex));
+        }
+        const float f = ldexpf(1.0f, ex);
+        for (int c = 2 * lane; c < M64_KV; c += 64)
+            *(__half2*) (sQ + r * M64_LD + c) = __floats2half2_rn(qr[c] * f, qr[c + 1] * f);
+        if (lane == 0) s_qs[r] = ldexpf(1.0f, -ex);
+    }
+    if (tid < M64_H) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+
+    float acc[2][8][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 8; ++b)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.0f;
+
+    const int r_a = tid >> 6, c8_a = tid & 63;
+    const int r_b = (tid + 512) >> 6, c8_b = (tid + 512) & 63;
+    uint4 pre0 = make_uint4(0u, 0u, 0u, 0u), pre1 = make_uint4(0u, 0u, 0u, 0u);
+    auto fetch = [&](int base) {
+        const int cell_a = base + r_a < ns ? cl[base + r_a] : -1;
+        const int cell_b = base + r_b < ns ? cl[base + r_b] : -1;
+        pre0 = cell_a < 0 ? make_uint4(0u, 0u, 0u, 0u)
+               : q8 ? lat8_h8(lat8_rec(lat, M64_KV, cell_a), M64_KV, c8_a)
+                    : ((const uint4*) (lat + (size_t) M64_KV * cell_a))[c8_a];
+        pre1 = cell_b < 0 ? make_uint4(0u, 0u, 0u, 0u)
+               : q8 ? lat8_h8(lat8_rec(lat, M64_KV, cell_b), M64_KV, c8_b)
+                    : ((const uint4*) (lat + (size_t) M64_KV * cell_b))[c8_b];
+    };
+    if (ns > 0) fetch(0);
+
+    const int g = lane >> 2, q2 = (lane & 3) * 2;
+    const int kp = warp >> 3, w8 = warp & 7;
+    const int s_mt = w8 >> 1, s_nt = w8 & 1;
+    const int wg = warp >> 3, cw = warp & 7;
+
+    for (int s0 = 0; s0 < ns; s0 += M64_C) {
+        __syncthreads();
+        if (tid < M64_C) s_cell[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
+        *(uint4*) (sL + r_a * M64_LD + 8 * c8_a) = pre0;
+        *(uint4*) (sL + r_b * M64_LD + 8 * c8_b) = pre1;
+        __syncthreads();
+        if (s0 + M64_C < ns) fetch(s0 + M64_C);
+
+        {
+            float sacc[4] = {0.f, 0.f, 0.f, 0.f};
+            const int ks0 = kp * 16;
+#pragma unroll 4
+            for (int ks = 0; ks < 16; ++ks) {
+                uint32_t a0, a1, a2, a3, b0, b1;
+                mt_ldsm_x4(a0, a1, a2, a3, sQ + (s_mt * 16 + (lane & 15)) * M64_LD + (ks0 + ks) * 16 + (lane >> 4) * 8);
+                mt_ldsm_x2(b0, b1, sL + (s_nt * 8 + (lane & 7)) * M64_LD + (ks0 + ks) * 16 + ((lane >> 3) & 1) * 8);
+                mt_mma(sacc, a0, a1, a2, a3, b0, b1);
+            }
+            const int r0 = s_mt * 16 + g, c0 = s_nt * 8 + q2;
+            float* sSk = sS + kp * M64_H * M64_C;
+            sSk[r0 * M64_C + c0] = sacc[0];
+            sSk[r0 * M64_C + c0 + 1] = sacc[1];
+            sSk[(r0 + 8) * M64_C + c0] = sacc[2];
+            sSk[(r0 + 8) * M64_C + c0 + 1] = sacc[3];
+        }
+        __syncthreads();
+
+        {
+            const int r = tid >> 3, j0 = (tid & 7) * 2;
+            const float fa = scale * s_qs[r];
+            const float v0 = s_cell[j0] >= 0 ? (sS[r * M64_C + j0] + sS[(M64_H + r) * M64_C + j0]) * fa : -INFINITY;
+            const float v1 = s_cell[j0 + 1] >= 0 ? (sS[r * M64_C + j0 + 1] + sS[(M64_H + r) * M64_C + j0 + 1]) * fa : -INFINITY;
+            float mx = fmaxf(v0, v1);
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = s_m[r], m_new = fmaxf(m_old, mx);
+            const float e0 = v0 == -INFINITY ? 0.f : __expf(v0 - m_new);
+            const float e1 = v1 == -INFINITY ? 0.f : __expf(v1 - m_new);
+            float sum = e0 + e1;
+            *(__half2*) (sP + r * (M64_C + 8) + j0) = __floats2half2_rn(e0, e1);
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            __syncwarp();
+            if ((tid & 7) == 0) {
+                const float sc = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
+                s_sc[r] = sc;
+                s_l[r] = s_l[r] * sc + sum;
+                s_m[r] = m_new;
+            }
+        }
+        __syncthreads();
+
+        const int hbase = wg * 32;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const float sa = s_sc[hbase + mt * 16 + g], sb = s_sc[hbase + mt * 16 + g + 8];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                acc[mt][nt][0] *= sa;
+                acc[mt][nt][1] *= sa;
+                acc[mt][nt][2] *= sb;
+                acc[mt][nt][3] *= sb;
+            }
+        }
+        uint32_t pa[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+            mt_ldsm_x4(pa[mt][0], pa[mt][1], pa[mt][2], pa[mt][3],
+                       sP + (hbase + mt * 16 + (lane & 15)) * (M64_C + 8) + (lane >> 4) * 8);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            uint32_t b0, b1;
+            mt_ldsm_x2_t(b0, b1, sL + (lane & 15) * M64_LD + cw * 64 + nt * 8);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) mt_mma(acc[mt][nt], pa[mt][0], pa[mt][1], pa[mt][2], pa[mt][3], b0, b1);
+        }
+    }
+    __syncthreads();
+    const int hbase = wg * 32;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int ra = hbase + mt * 16 + g, rb = ra + 8;
+        const float ia = s_l[ra] > 0.f ? 1.f / s_l[ra] : 0.f, ib = s_l[rb] > 0.f ? 1.f / s_l[rb] : 0.f;
+        float* oa = ctx + ((size_t) t * n_head + h0 + ra) * M64_KV;
+        float* ob = ctx + ((size_t) t * n_head + h0 + rb) * M64_KV;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c = cw * 64 + nt * 8 + q2;
+            *(float2*) (oa + c) = make_float2(acc[mt][nt][0] * ia, acc[mt][nt][1] * ia);
+            *(float2*) (ob + c) = make_float2(acc[mt][nt][2] * ib, acc[mt][nt][3] * ib);
+        }
+    }
+}
 #endif
 
 #if defined(MAYA_USE_HIP)
@@ -2672,6 +2839,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
     static const bool f32_only = attn_mode != nullptr && std::strcmp(attn_mode, "f32") == 0;
     static const bool want_reg = attn_mode != nullptr && std::strcmp(attn_mode, "tcreg") == 0;
     static const bool want_wmma = attn_mode != nullptr && std::strcmp(attn_mode, "wmma") == 0;
+    static const bool want_mma64 = attn_mode != nullptr && std::strcmp(attn_mode, "mma64") == 0;
     static const bool check_tc = getenv("MAYA_GLM_PREFILL_ATTN_CHECK") != nullptr;
     if (tc_ok[dev] == 0) {
         int major = 0, minor = 0;
@@ -2685,7 +2853,10 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
             return ok;
         };
         tc_ok[dev] = -1;
-        if (major >= 8 && !want_reg && !want_wmma && n_head % MT_H == 0 &&
+        if (major >= 8 && want_mma64 && n_head % M64_H == 0 &&
+            fits((const void*) mla_attn_mma64_kernel, kM64Smem))
+            tc_ok[dev] = 4;
+        else if (major >= 8 && !want_reg && !want_wmma && n_head % MT_H == 0 &&
             fits((const void*) mla_attn_mma_kernel, kMtSmem))
             tc_ok[dev] = 3;
         else if (major >= 7 && !(want_reg && reg_layout) && fits((const void*) mla_attn_tc_kernel, kTcSmem))
@@ -2695,6 +2866,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         std::fprintf(stderr, "glm_batch: CUDA%d prompt attention on the %s\n", dev,
                      f32_only || tc_ok[dev] < 0 ? "F32 cores"
                      : tc_ok[dev] == 2          ? "tensor cores (context in registers)"
+                     : tc_ok[dev] == 4          ? "tensor cores (mma.sync, 64 heads a block)"
                      : tc_ok[dev] == 3          ? "tensor cores (mma.sync, 32 heads a block)"
                                                 : "tensor cores");
     }
@@ -2732,6 +2904,9 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
                 q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
         else if (tc_ok[dev] == 1 && want_tc2 && tc2_ok[dev] == 1 && n_head % T2_H == 0)
             mla_attn_tc2_kernel<<<dim3((unsigned) T, (unsigned) (n_head / T2_H)), 256, kT2Smem, s>>>(
+                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        else if (tc_ok[dev] == 4)
+            mla_attn_mma64_kernel<<<dim3((unsigned) T, (unsigned) (n_head / M64_H)), 512, kM64Smem, s>>>(
                 q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
         else if (tc_ok[dev] == 3)
             mla_attn_mma_kernel<<<dim3((unsigned) T, (unsigned) (n_head / MT_H)), 256, kMtSmem, s>>>(
