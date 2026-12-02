@@ -535,6 +535,19 @@ ENGINE_ERROR_STATUS = 422
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
 
+# MAYA_GLM_EXPERT_HELPER=link (serve/glm_link.py): the GLM engine's ERR line when its helper program ended.  The link
+# stays closed for the rest of that engine's life - nothing in the engine starts a replacement - so every later request
+# failed the same way, until the server itself was started again.  The server ends that engine after the request; the
+# next one starts it, and with it new helper programs, again (ensure_engine; the programs still up end with their lead).
+HELPER_LINK_LOST = "GLM expert helper link: the helper program"
+
+
+def helper_link_lost(error: BaseException) -> str | None:
+    """The engine's ERR line that ends its helper link for good - "GLM expert helper link: the helper program ended",
+    or "... is gone" once a later call found it - as the line to say; None for any other error."""
+    text = str(error)
+    return text if text.startswith(HELPER_LINK_LOST) else None
+
 
 def with_partial(items, text_of):
     """The items as they come; an EngineFault raised among them takes the text they carried (text_of(item) ->
@@ -3036,6 +3049,7 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.ended_for = ""                              # the engine was ended after its helper program ended (the line)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -3268,18 +3282,34 @@ class Service:
                 return
             if self.unloaded:
                 print("[maya] loading the model again after an idle unload (a minute or so) ...", flush=True)
+            elif self.ended_for:
+                print(f"[maya] {self.ended_for}: starting the engine and its helper programs again "
+                      "(a minute or two) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 print(f"[maya] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
+            self.ended_for = ""
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
             print("[maya] the engine is running again", flush=True)
+
+    def end_for_helper_link(self, why: str):
+        """The engine's ERR line says its helper program ended (MAYA_GLM_EXPERT_HELPER=link) and its request is over:
+        the link stays closed for the rest of the engine's life, so the engine is ended here and the next request starts
+        it, and with it new helper programs, again (ensure_engine).  The helper programs still up end with their lead.
+        An engine without a process of its own (the tests' mocks) is left as it is."""
+        engine = self.engine
+        if not hasattr(engine, "_end") or not engine.alive():
+            return
+        self.ended_for = why
+        engine._end(f"{why}: its helper link stays closed for the rest of this engine's life, so the engine is ended - "
+                    "the next request starts it and the helper programs again (a minute or two)")
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -5518,6 +5548,8 @@ class Service:
                         print(f"[maya] the engine reported an error: {e}", flush=True)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
                             print(f"[maya] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
+                        if (lost := helper_link_lost(e)) is not None:  # (its link stays closed: the engine is ended)
+                            self.end_for_helper_link(lost)
                         raise
                 finally:
                     gen.close()                         # STOP+drain to THIS request's DONE while still holding the

@@ -1140,6 +1140,12 @@ void GlmExpertHelper::close() {
     plan_ = {};
 }
 
+namespace {
+// The SYCL port: the helper links standing in this process (the rules file's head). The count is taken when a
+// program is started and given back when its link closes.
+std::atomic<int> links_standing{0};
+}  // namespace
+
 // ---------------------------------------------------------------- the helper in a second program (Linux)
 bool GlmExpertHelper::open_link(
     int n_embd, int n_ff, const std::vector<std::pair<void *, size_t>> &regions,
@@ -1204,20 +1210,32 @@ bool GlmExpertHelper::open_link(
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
+    // The SYCL port: this link's program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own, the lead's
+    // other settings as they are
+    const char* const named = std::getenv("MAYA_GLM_HELPER_DEVICE");
+    const int helper_gpu = (named != nullptr ? std::atoi(named) : 0) + links_standing.load();
+    const std::string helper_gpu_line = "MAYA_GLM_HELPER_DEVICE=" + std::to_string(helper_gpu);
+    std::vector<char*> envp;
+    for (char** e = environ; *e != nullptr; ++e)
+        if (std::strncmp(*e, "MAYA_GLM_HELPER_DEVICE=", 23) != 0) envp.push_back(*e);
+    envp.push_back(const_cast<char*>(helper_gpu_line.c_str()));
+    envp.push_back(nullptr);
     pid_t pid = -1;
-    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {
+    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {
         err = std::string("GLM expert helper link: could not start ") + exe;
         close_link();
         return false;
     }
     child_ = (int) pid;
     link_ = true;
+    links_standing.fetch_add(1);   // (the SYCL port: this program's number is taken until its link closes)
     device_ = kLinkDevice;
     integrated_ = true;   // (it reads the shared RAM tier in place: the integrated helper's ownership rules)
     n_embd_ = n_embd;
     n_ff_ = n_ff;
     prof_ = std::getenv("MAYA_GLM_PROF") != nullptr;
-    std::fprintf(stderr, "glm helper link: started %s (pid %d) over %.2f GB of shared RAM tier\n", exe, child_, gb);
+    std::fprintf(stderr, "glm helper link: started %s (pid %d) over %.2f GB of shared RAM tier, on helper GPU %d\n",
+                 exe, child_, gb, helper_gpu);
     // its registration of the shared tier takes a while (tens of GB): wait for ready, or its end
     for (;;) {
         if (__atomic_load_n(&ctl_->ready, __ATOMIC_ACQUIRE) != 0) break;
@@ -1347,6 +1365,7 @@ void GlmExpertHelper::close_link() {
     ctl_ = nullptr;
     ctl_fd_ = -1;
     child_ = -1;
+    if (link_) links_standing.fetch_sub(1);   // (the SYCL port: the closed link's number is free again)
     link_ = false;
     integrated_ = false;
 }

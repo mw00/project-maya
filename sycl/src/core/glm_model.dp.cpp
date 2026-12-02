@@ -2340,17 +2340,18 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
         // =link: the helper is a program of its own (glm_helper_link.hpp), beside one trunk GPU
         if (maya::core::hlink::wanted()) {
             if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
-            err = "GLM expert helper link: one trunk GPU only (MAYA_GLM_SPLIT=0)";
-            return false;
-        }
-        if (std::strspn(h, "0123456789") != std::strlen(h)) {
+            // The SYCL port: beside a layer split as well. Each part opens a link of its own over its own RAM tier
+            // and starts a helper program (fast_helper_setup; the program's GPU: remote_experts.cpp, its rules
+            // file). maya's own build stops here - one trunk GPU only
+        } else if (std::strspn(h, "0123456789") != std::strlen(h)) {
             err = "GLM expert helper: give a helper device index";
             return false;
+        } else {
+            helper = std::atoi(h);
+            double free_gib = 0;
+            if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
+            if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
         }
-        helper = std::atoi(h);
-        double free_gib = 0;
-        if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
-        if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
     }
     /* DPCT1110: The total declared local variable size in device function operator() exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
     const auto ints = [](const std::string &s, std::vector<int> &out) {

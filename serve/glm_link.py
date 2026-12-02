@@ -3,9 +3,10 @@
 The NVIDIA card leads (the CUDA build of maya: attention, the dense weights, the router, the KV cache, the MTP block,
 the head and the most-routed experts in its VRAM); the AMD GPU is the expert helper (the HIP build's maya-glm-helper,
 started by the lead: it computes every other expert in place, in the RAM both share) - MAYA_GLM_EXPERT_HELPER=link.
-A SYCL build of maya leads the same way from one Intel card (sycl/README.md): the link takes one trunk card, so a
-config that names several (the layer split) starts without the helper and says why; the link mode is opt-in there
-("mixed_gpus": true; no speed check of its own).
+A SYCL build of maya leads the same way from one Intel card or from several by the layer split (sycl/README.md): each
+card's part of the engine starts a helper program of its own on an AMD GPU of its own, so a config that names several
+cards needs as many AMD GPUs, and with fewer it starts without the helper and says why.  The link mode is opt-in
+there ("mixed_gpus": true; no speed check of its own).
 
 A GLM config's "mixed_gpus": true - both GPUs; false - the AMD GPU alone; not set - the AMD GPU alone until the
 setup's measurement (maya.py's link calibration: the decode speed of both ways on this PC) writes true or false, so
@@ -78,9 +79,16 @@ def helper_exe(cfg: dict) -> Path:
 
 
 def helper_gpu(cfg: dict) -> int:
-    """The one AMD GPU the helper runs on, by HIP's index ("helper_gpu" in the config; else the first): the engine
-    names the helper's device with one number (MAYA_GLM_HELPER_DEVICE, src/program/glm_helper_server.cpp)."""
+    """The AMD GPU the first helper runs on, by HIP's index ("helper_gpu" in the config; else the first): the engine
+    names a helper's device with one number (MAYA_GLM_HELPER_DEVICE, src/program/glm_helper_server.cpp)."""
     return int(cfg.get("helper_gpu", 0))
+
+
+def helper_cards(cfg: dict, listed: list[int]) -> list[int]:
+    """The AMD GPUs the helpers run on, by HIP's index and in the lead's order (its n-th link starts on the n-th): the
+    first helper's card, then the others the amdgpu driver lists, at most one a trunk card."""
+    first = helper_gpu(cfg)
+    return [first] + [i for i in listed if i != first][:max(0, len(cfg.get("gpu") or [0]) - 1)]
 
 
 def why_not(cfg: dict, cards: list[int] | None = None) -> str | None:
@@ -92,16 +100,17 @@ def why_not(cfg: dict, cards: list[int] | None = None) -> str | None:
     if int(cfg.get("parallel") or 1) > 1:
         return "not with --parallel"
     if is_sycl(cfg):
-        # the link takes one trunk card: beside a layer split the lead refuses it at its start (src/core/glm_model.cu:
-        # "GLM expert helper link: one trunk GPU only (MAYA_GLM_SPLIT=0)")
-        named = [str(g) for g in (cfg.get("gpu") or [0])]
-        if len(named) > 1:
-            return "the link takes one trunk card, the config names " + ", ".join(named)
+        # a layer split starts a helper program a trunk card, each on an AMD GPU of its own (the port's rules on
+        # src/core/glm_model.cu and remote_experts.cpp; maya's own build refuses the link beside a split)
         if not helper_exe(cfg).is_file():
             return f"no helper program at {helper_exe(cfg)} (cmake --build build-hip --target maya-glm-helper)"
+        named = len(cfg.get("gpu") or [0])
         listed = amd_cards()
         if helper_gpu(cfg) not in listed:
             return f"no AMD GPU for the helper (helper_gpu {helper_gpu(cfg)}; the amdgpu driver lists {listed or 'none'})"
+        if len(helper_cards(cfg, listed)) < named:
+            return (f"{named} trunk cards need {named} AMD GPUs for their helpers, the amdgpu driver lists "
+                    f"{len(listed)} ({', '.join(str(i) for i in listed) or 'none'})")
         return None
     if not (cards if cards is not None else nvidia_cards()):
         return "no NVIDIA card answers nvidia-smi"
@@ -138,8 +147,11 @@ def link_config(cfg: dict, cards: list[int] | None = None) -> dict:
         env.setdefault("MAYA_GLM_HELPER_EXL3", "1")
     if is_sycl(cfg):
         env.update({"MAYA_GLM_EXPERT_HELPER": "link", "MAYA_GLM_HELPER_EXE": str(helper_exe(cfg)),
-                    "HIP_VISIBLE_DEVICES": str(helper_gpu(cfg))})
+                    "HIP_VISIBLE_DEVICES": ",".join(str(i) for i in helper_cards(cfg, amd_cards()))})
         env.setdefault("MAYA_GLM_CPU_CAL", str(Path(cfg["exe"]).resolve().parent.parent / "data" / "glm-link-cpu-cal.txt"))
+        # this lead's tier blocks go to the helper whole (held memory, a block a buffer): in pieces of 1 GiB the helper
+        # refused an expert that ended past a piece's end, and the lead ended with "invalid cache insertion"
+        env.setdefault("MAYA_GLM_HELPER_REG_GB", "0")
         out["env"] = env
         out["mixed_gpus_active"] = True
         return out
@@ -174,10 +186,15 @@ def at_start(cfg: dict) -> tuple[dict, str]:
         return cfg, f"[maya] both GPUs (mixed_gpus): not this start - {why}; the model runs on {alone}"
     out = link_config(cfg, cards)
     if is_sycl(out):
-        lead = "Intel card " + ", ".join(str(g) for g in out.get("gpu") or [0]) + " leads"
-        return out, (f"[maya] both GPUs ON (mixed_gpus, link mode): {lead}, the AMD GPU computes the other "
-                     "experts; answers can be worded slightly differently from the Intel card alone (--mixed-gpus off "
-                     "turns it off)")
+        named = out.get("gpu") or [0]
+        if len(named) > 1:
+            lead, who, alone = "Intel cards " + ", ".join(str(g) for g in named) + " lead", \
+                "each AMD GPU computes the other experts of one card's layers", "the Intel cards alone"
+        else:
+            lead, who, alone = "Intel card " + str(named[0]) + " leads", "the AMD GPU computes the other experts", \
+                "the Intel card alone"
+        return out, (f"[maya] both GPUs ON (mixed_gpus, link mode): {lead}, {who}; answers can be worded slightly "
+                     f"differently from {alone} (--mixed-gpus off turns it off)")
     return out, (f"[maya] both GPUs ON (mixed_gpus, link mode): NVIDIA GPU {out['gpu'][0]} leads, the AMD GPU computes "
                  "the other experts; answers can be worded slightly differently from the AMD GPU alone "
                  "(--mixed-gpus off turns it off)")
