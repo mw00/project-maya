@@ -1792,6 +1792,38 @@ class EngineHostCode(unittest.TestCase):
         self.assertEqual(said(self.GRAPH_SAID), self.GRAPH_SAID.replace(
             "AMD (HIP) builds keep", "AMD (HIP) builds and the SYCL port keep"))
 
+    MIN_CHUNKS = ("    static const maya::core::PrefillMinChunks set = [] {\n"
+                  "        const maya::core::PrefillMinChunks s =\n"
+                  "            maya::core::prefill_min_chunks_parse(getenv(\"MAYA_GLM_PREFILL_MIN_CHUNKS\"));\n"
+                  "        if (s.n > 1)\n"
+                  "            std::fprintf(stderr, \"glm prefill: on a split a prompt-path call is cut into %d chunks at least, "
+                  "none under \"\n"
+                  "                                 \"%d tokens (MAYA_GLM_PREFILL_MIN_CHUNKS), so the parts pipeline it\\n\", "
+                  "s.n, s.min_tokens);\n"
+                  "        return s;\n"
+                  "    }();\n")
+
+    def test_a_prompt_on_a_split_is_cut_into_four_chunks_by_default(self):
+        # maya reads a prompt on a split one chunk at a time, the parts one after the other, so each card is idle for
+        # half of it. Cut into several chunks, the parts pipeline it (two B60s, the prompt of 8K tokens: 134 tokens/s
+        # against 105 to 116). The port's default is 4 when the setting is unset; the environment's word is maya's.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))
+        rule = helpers["replaced"](*pairs["MIN_CHUNKS_DEFAULT"])
+        fixed = rule(self.MIN_CHUNKS)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed.splitlines()[0], self.MIN_CHUNKS.splitlines()[0])
+        self.assertEqual(fixed.splitlines()[-2:], self.MIN_CHUNKS.splitlines()[-2:])
+        self.assertNotIn('parse(getenv("MAYA_GLM_PREFILL_MIN_CHUNKS"))', fixed)
+        for kept, n in (('const char* v = getenv("MAYA_GLM_PREFILL_MIN_CHUNKS");\n', 1),
+                        ('prefill_min_chunks_parse(v != nullptr ? v : "4")', 1),
+                        ('(MAYA_GLM_PREFILL_MIN_CHUNKS is %s), so the parts pipeline it', 1),
+                        ("\"unset: the port's default, 4\"", 1)):
+            self.assertEqual(fixed.count(kept), n, kept)
+        for line in fixed.splitlines():                     # the rule's own lines; maya's fprintf line is 121 wide itself
+            if any(t in line for t in ("MIN_CHUNKS_DEFAULT", "parse(v != nullptr", "is %s), so the parts",
+                                       "\"unset: the port")):
+                self.assertLessEqual(len(line), 118, line)
+
     STALL_LINE = ("                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, "
                    "last answer %u\\n\",\n"
                    "                             (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);\n")
@@ -1907,7 +1939,7 @@ class EngineHostCode(unittest.TestCase):
     def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
         F = "dpct::library_data_t::real_float"
         first, again, fixed = self.with_fragment(
-            self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS), "src/core/glm_prefill.dp.cpp")
+            self.MIN_CHUNKS + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         self.assertIn(
             "    const int w1 =\n"
@@ -1923,7 +1955,8 @@ class EngineHostCode(unittest.TestCase):
         # it in every head whose rows lie inside one row of the buffer: the tool's gemm_batch of
         # cublasSgemmStridedBatched computed nothing for a prompt of more than one token. The port's
         # gemm_batch_interleaved is the batch, and its header comes in under the tool's own.
-        twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+        twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + \
+            self.MIN_CHUNKS
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.PRODUCTS:

@@ -1,4 +1,26 @@
+MIN_CHUNKS_DEFAULT = (
+    "        const maya::core::PrefillMinChunks s =\n"
+    "            maya::core::prefill_min_chunks_parse(getenv(\"MAYA_GLM_PREFILL_MIN_CHUNKS\"));\n"
+    "        if (s.n > 1)\n"
+    "            std::fprintf(stderr, \"glm prefill: on a split a prompt-path call is cut into %d chunks at least, none under \"\n"
+    "                                 \"%d tokens (MAYA_GLM_PREFILL_MIN_CHUNKS), so the parts pipeline it\\n\", s.n, s.min_tokens);\n",
+    "        // the port's default on a split is 4 (MIN_CHUNKS_DEFAULT, sycl/tools/fixups.d), as if the setting were 4\n"
+    "        const char* v = getenv(\"MAYA_GLM_PREFILL_MIN_CHUNKS\");\n"
+    "        const maya::core::PrefillMinChunks s = maya::core::prefill_min_chunks_parse(v != nullptr ? v : \"4\");\n"
+    "        if (s.n > 1)\n"
+    "            std::fprintf(stderr, \"glm prefill: on a split a prompt-path call is cut into %d chunks at least, none under \"\n"
+    "                                 \"%d tokens (MAYA_GLM_PREFILL_MIN_CHUNKS is %s), so the parts pipeline it\\n\", s.n,\n"
+    "                         s.min_tokens, v != nullptr && v[0] != '\\0' ? v : \"unset: the port's default, 4\");\n")
+
+
 def apply(edit, sub, replaced, calls):
+    # The prompt on a split, as maya reads it, is one chunk at a time and the parts run one after the other, so each
+    # card is idle for half of it: two B60s read a prompt about as fast as one. maya's own switch for it,
+    # MAYA_GLM_PREFILL_MIN_CHUNKS, is off by default (one chunk); with 4 chunks the parts pipeline the prompt. Measured
+    # on the PC of G007 (2026-12-02, two B60s with an MI50 beside each, maya.py --bench, one row each): the prompt of 8K
+    # tokens 134 tokens/s against 105 to 116 (61 s of wall against 70.6), of 2K tokens as before; the decode the same.
+    # So the port's default on a split is 4, as if the setting were 4; the environment's word is still maya's.
+    edit(replaced(*MIN_CHUNKS_DEFAULT))
     # The cuBLAS warm-up's scratch is maya's void* buffers (wa, wb, wc), and the oneMKL call the tool made of
     # cublasSgemm has no overload for them. The tool library's gemm() is the call, as it is for the warm-up's second
     # one right below it; its type is the float cublasSgemm is.

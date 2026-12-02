@@ -522,6 +522,12 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   the driver's execution lock (the host expert tier is mapped from `/dev/dri/renderD128`), and a replayed layer is one
   execution that holds the lock - each layer to the spin's bound. A direct launch is one short execution, and the
   faults pass between them (the same prompt: 7.9 tok/s; 2026-12-01).
+- The prompt on a layer split (`glm_prefill.dp.py`, 2026-12-02): maya reads it in one chunk at a time and the parts of
+  the split run one after the other, so each card is idle for half of it; its own switch for that,
+  `MAYA_GLM_PREFILL_MIN_CHUNKS`, is off by default. On the port the default is 4 chunks when the setting is unset (the
+  rule `MIN_CHUNKS_DEFAULT`) and the start's line says so; the environment's word is maya's. With two Arc Pro B60s the
+  prompt of 8K tokens read at 134 tokens/s with an MI50 beside each (105 to 116 without the setting) and at 117
+  without helpers (105 to 110); a prompt on one card is not cut.
 - The RAM tier's host memory (`glm_fast_path.dp.py`, 2026-12-01): maya pins it as page-locked memory, one address
   for the card and for the processor's lane, and the port took the runtime's host allocation for it. On an Intel card
   under the xe driver that is a buffer object of system memory, and every such object of a process is the driver's
