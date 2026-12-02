@@ -196,6 +196,10 @@ int main() {
         CHECK(got == 0.56 * cache + q);
         CHECK(got > q && got < q + cache);
         CHECK(hy4::mtp_block_bytes(q + cache, 0.5 * q) < got);   // (half of it BF16: less)
+        // (HY4_MTP_Q4K: the experts' Q8_0 bytes less their Q4_K bytes come off the BF16 block's room, never below kept)
+        CHECK(hy4::mtp_block_bytes(bf16, 0, 0) == bf16 * 0.56);
+        CHECK(hy4::mtp_block_bytes(bf16, 0, 1.8e9) == bf16 * 0.56 - 1.8e9);
+        CHECK(hy4::mtp_block_bytes(q + cache, q, 1e12) == q);
     }
     {   // three roomy cards: 4096, tensor parallel, the pass on its own scratch - asked for the base, then the largest
         Rig r{32.0, 17.0, 4.6, 0.83, 1.15, 3, 1 << 30, 1 << 30, ""};
