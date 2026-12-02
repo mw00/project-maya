@@ -8465,7 +8465,7 @@ struct SpecCtl {
         int best = 1;
         double vb = 1.0 / c_plain;
         for (int b = 2; b <= bmax; ++b) {
-            const double v = expect(b) / c[b];
+            const double v = expect(b) / wc(b);
             if (v > vb) vb = v, best = b;
         }
         if (best == 1 && plain_run >= probe) best = std::min(probe_w, bmax);   // (a look at the acceptance again)
@@ -8475,7 +8475,7 @@ struct SpecCtl {
         if (fresh_plain > 0) {   // (a depth's first plain tokens: the gate's alone - the widths' estimate as before)
             p_now = fresh_plain == kFreshPlain ? t : std::min(p_now, t), --fresh_plain;
         } else {
-            if (!plain_meas) {   // (the first one measured: this PC's, and the widths not measured yet by its ratio)
+            if (!plain_meas && !warm) {   // (the first one measured: this PC's, and the widths not measured yet by its ratio)
                 plain_meas = true;
                 for (int b = 2; b <= kBlockMax; ++b)
                     if (seen[b] < 2) c[b] = prior[b] * t / prior[1];
@@ -8535,12 +8535,19 @@ struct SpecCtl {
             look = (int) std::clamp(over / (0.02 * p_now), (double) (wide ? std::max(probe, kPause) : probe), 4096.0);
         }
     }
-    void took_spec(int B, int acc, double t) {
-        took_width(B, t);
+    // (td, cf, s: the drafter's seconds of the step, its probability of each draft and the request's kind - given
+    //  where the drafter reports them: the record of the rule by confidence learns from these windows too, see `warm`)
+    void took_spec(int B, int acc, double t, double td = 0, const float* cf = nullptr, int s = 0) {
+        took_width(B, split ? std::max(t - td, 0.0) : t);
         measured(B, acc, t);
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
         for (int j = 0; j + 1 < B && j <= acc; ++j)   // (draft j was reached: the j before it were kept)
             pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
+        if (cf && B >= 2 && cf[0] >= 0) {
+            if (td > 0) note_draft(td);
+            lam_add(acc + 1, t);
+            judged(B, acc, cf, s);
+        }
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         plain_run = 0;
     }
@@ -8570,7 +8577,7 @@ struct SpecCtl {
         if (use_model) {
             const int bm = choose(room);
             if (bm >= 2) {
-                const double v = expect(bm) / c[bm];
+                const double v = expect(bm) / wc(bm);
                 if (src == 0 || v > vb || plain_run >= probe) vb = v, B = bm, src = 1;
             }
         }
@@ -8593,6 +8600,57 @@ struct SpecCtl {
     double qa[2][kBlockMax][kCB] = {}, qn[2][kBlockMax][kCB] = {}, QA[2][kCB] = {}, QN[2][kCB] = {};
     double c_draft = 0;   // (a step's drafting, seconds)
     bool plain_meas = false;
+    // The start (IK2_DRAFT_START: 1 the start below, 0 the rule above from a start's first token).  Before any
+    // record the rule above takes the drafter's own probability, which says more than the model then keeps, and it
+    // pays the drafter's step before it knows a window's worth: where that step costs about a plain token the first
+    // answers after a start ran slower than under the rule by position.  So a start runs the rule by position with
+    // the costs it always started from, the record learning from that rule's own windows (the drafter reports its
+    // probabilities either way), and the rule above takes over - greedy and sampled requests each on their own
+    // record - once the record outweighs the drafter's word: IK2_DRAFT_LEARN judged drafts (16: four times
+    // the weight q() gives the drafter's probability) in every confidence bin that holds a tenth of the judged
+    // drafts or more.  Counts of the record alone: a PC whose drafter is followed at every step is there within
+    // some tens of steps, one that drafts little stays with the rule by position for as long.  At the handover the
+    // costs become the rule's: the plain token as measured, the windows without the drafter's step (split), the
+    // widths not measured yet by the measured ones' ratio.
+    // Not on AMD: there the rule above was measured from a start's first token and found right (a PC bound by its
+    // memory bus, the drafter's step a fraction of its plain token).
+#ifdef MAYA_USE_HIP
+    static constexpr bool kWarmStart = false;
+#else
+    static constexpr bool kWarmStart = true;
+#endif
+    bool warm = getenv("IK2_DRAFT_START") ? atoi(getenv("IK2_DRAFT_START")) != 0 : kWarmStart;
+    double learn = getenv("IK2_DRAFT_LEARN") ? std::max(0.0, atof(getenv("IK2_DRAFT_LEARN"))) : 16.0;
+    bool live[2] = {false, false};   // (the rule above runs: greedy, sampled)
+    bool split = false;              // (c[]: the windows alone - a window of the rule by position adds the drafter's step)
+    uint64_t handed[2] = {0, 0};     // (the judged drafts at the handover)
+    double wc(int b) const { return split ? c[b] + c_draft : c[b]; }
+    bool learned(int s) const {
+        double n = 0, low = 0;
+        for (int b = 0; b < kCB; ++b) {
+            n += QN[s][b];
+            if (QN[s][b] < learn) low = std::max(low, QN[s][b]);
+        }
+        return n >= learn && n >= kCB * low;
+    }
+    // (a step of a request of kind s: true where the rule above chooses it)
+    bool conf_live(int s) {
+        if (!conf_on) return false;
+        if (live[s]) return true;
+        if (warm && !learned(s)) return false;
+        live[s] = true;
+        for (int b = 0; b < kCB; ++b) handed[s] += (uint64_t) (QN[s][b] + 0.5);
+        if (!warm || split) return true;   // (no other start, or the costs are the rule's already)
+        split = plain_meas = true;
+        if (p_now > 0) c_plain = p_now;
+        double r = 0;
+        int n = 0;
+        for (int b = 2; b <= kBlockMax; ++b)
+            if (seen[b] >= 2) c[b] = std::max(c[b] - c_draft, 0.25 * c[b]), r += c[b] / prior[b], ++n;
+        for (int b = 2; b <= kBlockMax; ++b)
+            if (seen[b] < 2) c[b] = n ? prior[b] * r / n : prior[b] * c_plain / prior[1];
+        return true;
+    }
     // (the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts
     //  while the recent drafts lose time on balance (conf_net: the seconds a drafting step saved against plain
     //  tokens, no window: minus its own time - decayed) it rests after one that lost: 1, 2, 4 .. plain tokens,
@@ -8667,6 +8725,14 @@ struct SpecCtl {
         while (b < kCB - 1 && cf >= e[b]) ++b;
         return b;
     }
+    void judged(int B, int acc, const float* cf, int s) {   // (a window's drafts reached: kept or not, by bin and position)
+        for (int j = 0; j + 1 < B && j <= acc; ++j) {
+            const int b = cbin(cf[j]);
+            const double k = j < acc ? 1.0 : 0.0;
+            qn[s][j][b] = 0.995 * qn[s][j][b] + 1.0, qa[s][j][b] = 0.995 * qa[s][j][b] + k;
+            QN[s][b] = 0.998 * QN[s][b] + 1.0, QA[s][b] = 0.998 * QA[s][b] + k;
+        }
+    }
     double q(int s, int j, float cf) const {
         const int b = cbin(cf);
         const double all = (QA[s][b] + 4.0 * cf) / (QN[s][b] + 4.0);
@@ -8715,13 +8781,9 @@ struct SpecCtl {
         measured(B, acc, tw + td);
         lam_add(acc + 1, tw + td);
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
-        for (int j = 0; j + 1 < B && j <= acc; ++j) {
+        for (int j = 0; j + 1 < B && j <= acc; ++j)
             pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
-            const int b = cbin(cf[j]);
-            const double k = j < acc ? 1.0 : 0.0;
-            qn[s][j][b] = 0.995 * qn[s][j][b] + 1.0, qa[s][j][b] = 0.995 * qa[s][j][b] + k;
-            QN[s][b] = 0.998 * QN[s][b] + 1.0, QA[s][b] = 0.998 * QA[s][b] + k;
-        }
+        judged(B, acc, cf, s);
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         plain_run = 0;
     }
@@ -8826,8 +8888,9 @@ void spec_drafts(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int 
 // given: the B - 1 drafts from elsewhere (the prompt lookup's), else the drafter's.  t_draft: the drafter's seconds.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, const int* given = nullptr,
-               double* t_draft = nullptr, const float* given_cf = nullptr) {
-    // (given with given_cf: the drafter's drafts, made before the width was chosen - spec_drafts)
+               double* t_draft = nullptr, const float* given_cf = nullptr, float* cf_out = nullptr) {
+    // (given with given_cf: the drafter's drafts, made before the width was chosen - spec_drafts.  cf_out: the
+    //  probabilities of the drafts made here, -1 where the drafter gives none)
     const Config& c = M.c;
     int dr[kBlockMax];
     float cf[kBlockMax];
@@ -8836,6 +8899,8 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         for (int j = 0; j + 1 < B; ++j) dr[j] = given[j];
     } else {
         spec_drafts(M, drafter, anchor, P, B - 1, sc, dr, cf, t_draft);
+        if (cf_out)
+            for (int j = 0; j < kBlockMax; ++j) cf_out[j] = cf[j];
     }
     const bool looked_up = given && !given_cf;
     std::vector<int> log_picks;
@@ -14702,6 +14767,7 @@ int main(int argc, char** argv) {
                 blk.live = false;
             };
             if (g_spec_log) std::fprintf(g_spec_log, "R temp=%g spec=%d conf=%d\n", temp, req_spec ? 1 : 0, sctl.conf_on ? 1 : 0);
+            static bool spec_log_live[2] = {false, false};
             if (req_spec) {
                 lk.reset();
                 lk.append(ids.data(), ids.size());
@@ -14976,8 +15042,10 @@ int main(int argc, char** argv) {
                     //  after that token - redraft, the block's hidden rows and base logits as they are; and a new
                     //  block, the drafter's whole step, only where none is left or where one is expected to give more
                     //  than the rest of this one.  Drafts only: the model judges every token as before)
-                    if (sctl.conf_on && src != 2 && room >= 2 && !sctl.held() && !sctl.calib) {
+                    if (src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
                         const int p = (int) hist.size(), s = temp > 0 ? 1 : 0;
+                        if (g_spec_log && !spec_log_live[s])   // (H position kind judged drafts: the rule by confidence from here)
+                            spec_log_live[s] = true, std::fprintf(g_spec_log, "H %d %d %llu\n", p, s, (unsigned long long) sctl.handed[s]);
                         const int K = std::min({room, sctl.wmax, kBlockMax}) - 1;
                         int j0 = 0;
                         B = 1, src = 0;
@@ -15030,8 +15098,12 @@ int main(int argc, char** argv) {
                     const double ts = now();
                     int given[kBlockMax];
                     for (int j = 0; j + 1 < B; ++j) given[j] = ld[j];
+                    float own_cf[kBlockMax];   // (the rule by position: its drafts' probabilities, for the record)
+                    for (int j = 0; j < kBlockMax; ++j) own_cf[j] = -1.0f;
+                    const double td0 = req_draft_s;
                     spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next,
-                              src == 2 ? given : c_given ? c_dr : nullptr, &req_draft_s, c_given && src != 2 ? c_cf : nullptr);
+                              src == 2 ? given : c_given ? c_dr : nullptr, &req_draft_s, c_given && src != 2 ? c_cf : nullptr,
+                              own_cf);
                     CU(cudaStreamSynchronize(g_s));
                     const double tw = now() - ts;
                     req_verify_s += tw, ++req_rounds;
@@ -15044,7 +15116,8 @@ int main(int argc, char** argv) {
                         //  456 ms for a 250 ms window on a Radeon 8065S - and would send good text to rest)
                         blk.net += (double) next.size() * sctl.c_plain - (sctl.seen[B] >= 2 ? tw : std::min(tw, sctl.c[B]));
                     }
-                    else sctl.took_spec(B, (int) next.size() - 1, tw);
+                    else sctl.took_spec(B, (int) next.size() - 1, tw, req_draft_s - td0, sctl.conf_on ? own_cf : nullptr,
+                                        temp > 0 ? 1 : 0);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
