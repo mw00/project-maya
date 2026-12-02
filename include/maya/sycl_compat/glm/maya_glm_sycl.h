@@ -287,8 +287,19 @@ namespace maya::sycl_compat::glm {
 inline void host_gate(cudaStream_t s, const unsigned int* need_dev, const volatile unsigned int* answer_host) {
     if (need_dev == nullptr || answer_host == nullptr) return;
     unsigned int need = 0;
+    Prof& P = prof();
+    const double p0 = P.mode ? Prof::now() : 0.0;
     queue_of(s).memcpy(&need, need_dev, sizeof need).wait();
+    const double p1 = P.mode ? Prof::now() : 0.0;
+    if (P.mode) P.add("(gate) the stream awaited, the asked number read back", 0, p1 - p0);
     if (need == 0u) return;
+    struct Spun {   // (MAYA_SYCL_PROF: the host's own answer awaited after the stream was done)
+        Prof& P;
+        double t;
+        ~Spun() {
+            if (P.mode) P.add("(gate) the host's answer awaited", 0, Prof::now() - t);
+        }
+    } spun{P, p1};
     const auto t0 = std::chrono::steady_clock::now();
     for (unsigned n = 0; *answer_host != need; ++n) {
         if ((n & 1023u) == 1023u) {

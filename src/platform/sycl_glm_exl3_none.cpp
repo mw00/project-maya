@@ -48,7 +48,25 @@ void rows_rot_f16(const float*, int, const int*, int, int, const uint16_t*, uint
 }
 void rows_rot_out(float*, int, int, int, const uint16_t*, cudaStream_t) { refused("rows_rot_out"); }
 void reconstruct_inner(const Mat&, uint16_t*, cudaStream_t) { refused("reconstruct_inner"); }
-void rows_f16(const float*, int, const int*, int, int, uint16_t*, cudaStream_t) { refused("rows_f16"); }
+// Not an EXL3 kernel, though exl3.hpp declares it: the prompt path's gather of one expert's rows for its FP16
+// products (out[r][c] = FP16(x[idx ? idx[r] : r][c]), rounded to nearest) - every expert takes it on Intel.
+void rows_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, uint16_t* out, cudaStream_t s) {
+    if (nrows <= 0 || ncols <= 0) return;
+    namespace sc = maya::sycl_compat;
+    const size_t cols = (size_t) ncols, ld = (size_t) ldx;
+    sc::Prof& P = sc::prof();
+    const double t0 = P.mode ? sc::Prof::now() : 0.0;
+    sycl::event e = sc::queue_of(s).parallel_for(sycl::range<2>((size_t) nrows, cols), [=](sycl::id<2> i) {
+        const size_t r = i[0], c = i[1];
+        const size_t src = idx != nullptr ? (size_t) idx[r] : r;
+        out[r * cols + c] = sycl::bit_cast<uint16_t>((sycl::half) x[src * ld + c]);
+    });
+    if (P.mode) {
+        const double t1 = sc::Prof::now();
+        if (P.mode >= 2) e.wait();
+        P.add("rows_f16 (Intel)", t1 - t0, sc::Prof::now() - t1);
+    }
+}
 bool legacy_f32() { return false; }
 bool prefer_legacy_f32(int) { return false; }
 void legacy_decode_table(int, bool, float*, cudaStream_t) { refused("legacy_decode_table"); }

@@ -232,6 +232,9 @@ LINE_PATCH = {
         (1149, "const auto st = model.fast_stats();",
          "const auto st = model.fast_stats(); maya::sycl_compat::glm::held_line(model);"),
     ),
+    "src/core/glm_prefill.cu": (   # (no tile products on Intel: the experts take the engine's FP16 route)
+        (1213, "if (!mmq::built()) {", "if (false) {"),
+    ),
     "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
         (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
         (901, "const int halves = ", "    const int halves = 0;", True),
