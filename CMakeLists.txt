@@ -816,22 +816,36 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     set_tests_properties(ds4_mx_ssse3_fast PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
                          ENVIRONMENT "DS4_MX_SSSE3=1;DS4_MX_FAST_FMA=1")
     foreach(_s 0 1)
+      set(_tier scalar)
+      if(_s EQUAL 1)
+        set(_tier ssse3)
+      endif()
       foreach(_f 0 1)
         add_test(NAME ds4_mx_fma_s${_s}_f${_f} COMMAND ds4_mx_fma_test)
         set_tests_properties(ds4_mx_fma_s${_s}_f${_f} PROPERTIES TIMEOUT 180
-                             ENVIRONMENT "DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=0")
+                             ENVIRONMENT "DS4_MX_TIER=${_tier};DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=0")
         add_test(NAME ds4_mx_fma_unguarded_s${_s}_f${_f} COMMAND ds4_mx_fma_test --dispatch)
         set_tests_properties(ds4_mx_fma_unguarded_s${_s}_f${_f} PROPERTIES TIMEOUT 30
-                             ENVIRONMENT "DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=1")
+                             ENVIRONMENT "DS4_MX_TIER=${_tier};DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=1")
       endforeach()
       add_test(NAME ds4_mx_fma_default_s${_s}
                COMMAND ${CMAKE_COMMAND} -E env --unset=DS4_MX_FAST_FMA
-                       DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=0 $<TARGET_FILE:ds4_mx_fma_test>)
+                       DS4_MX_TIER=${_tier} DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=0 $<TARGET_FILE:ds4_mx_fma_test>)
       add_test(NAME ds4_mx_fma_unguarded_default_s${_s}
                COMMAND ${CMAKE_COMMAND} -E env --unset=DS4_MX_FAST_FMA
-                       DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=1 $<TARGET_FILE:ds4_mx_fma_test> --dispatch)
+                       DS4_MX_TIER=${_tier} DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=1 $<TARGET_FILE:ds4_mx_fma_test> --dispatch)
       set_tests_properties(ds4_mx_fma_default_s${_s} ds4_mx_fma_unguarded_default_s${_s} PROPERTIES TIMEOUT 180)
     endforeach()
+    # AVX1 must match std::fma even when unguarded FMA is requested for scalar/SSSE3.
+    add_test(NAME ds4_mx_fma_avx1 COMMAND ds4_mx_fma_test --require-avx1)
+    set_tests_properties(ds4_mx_fma_avx1 PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+                         ENVIRONMENT "DS4_MX_TIER=avx1;DS4_MX_SSSE3=0;DS4_MX_FAST_FMA=1;DS4_MX_FMA_UNGUARDED=1")
+    add_executable(ds4_mx_ro_test tests/ds4_mx_ro_test.cpp)
+    if(NOT MSVC)
+      target_compile_options(ds4_mx_ro_test PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME ds4_mx_ro COMMAND ds4_mx_ro_test 4000000)
+    set_tests_properties(ds4_mx_ro PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # DS4_LANE_PARITY's CPU rows against the CPU lane's ggml rows, one thread (built by name)
     add_executable(ds4_par_bench EXCLUDE_FROM_ALL tests/ds4_par_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp
                                  src/ds4/ds4_lane_parity.cpp)
