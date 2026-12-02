@@ -1018,14 +1018,17 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
         for (; kept < acc; ++kept) {
             sp.counter += 1;
             ++produced;
-            more = emit(forced(out[(size_t) kept])) && produced < max_new;
-            if (!more || force_tok_ >= 0) {
+            const int32_t tok_k = forced(out[(size_t) kept]);
+            last_tok_ = tok_k;
+            more = emit(tok_k) && produced < max_new;
+            if (!more) break;
+            if (force_tok_ >= 0) {
                 ++kept;
                 break;
             }
         }
         const int keep = 1 + kept;
-        const int32_t y2 = forced(out[(size_t) keep - 1]);
+        const int32_t y2 = more ? forced(out[(size_t) keep - 1]) : -1;
         // ---- the commit: the kept rows' recurrent states restored/replayed per part; wait for the crew threads to
         // finish enqueueing their commit work before touching the block part's stream below
         if (!window_commit(keep, err, commit_wait || !more)) { ok = false; break; }

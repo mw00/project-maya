@@ -2024,14 +2024,17 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
             ++produced;
             // (the kept draft, through forced() as every emitted token: --spec-follow's continuation moves on and
             //  counts the model's own pick here)
-            more = emit(forced(out[(size_t) kept])) && produced < max_new;
-            if (!more || force_tok_ >= 0) {
+            const int tok_k = forced(out[(size_t) kept]);
+            last_tok_ = tok_k;
+            more = emit(tok_k) && produced < max_new;
+            if (!more) break;
+            if (force_tok_ >= 0) {
                 ++kept;
                 break;
             }
         }
         const int keep = 1 + kept;
-        const int y2 = forced(out[(size_t) keep - 1]);
+        const int y2 = more ? forced(out[(size_t) keep - 1]) : -1;
         if (pipe && more && ahead_on) {   // the next round's injection and draft (see ahead)
             const int64_t N2 = N + keep;
             const int room2 = (int) std::min<int64_t>(n_max, max_ctx_ - N2 - 1);
