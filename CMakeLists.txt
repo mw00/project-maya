@@ -297,7 +297,11 @@ if(MAYA_ENABLE_SYCL)
   maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files} platform/direct_file.cpp)
   # (EXL3 is not part of the Intel build yet: its entry points answer "not here", src/platform/sycl_glm_exl3_none.cpp)
   add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
-                                                       src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp)
+                                                       src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
+                                                       src/platform/sycl_glm_prompt_attn.cpp)
+  # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
+  set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
+                              INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
   target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
   maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
                         core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp

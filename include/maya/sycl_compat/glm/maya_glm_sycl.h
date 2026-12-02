@@ -499,3 +499,10 @@ void host_gate_fetch(cudaStream_t s, const D& d, const R* resp) {
     h.done = true;
 }
 }  // namespace maya::sycl_compat::glm
+
+// ---- the batched prompt path's attention over the selected cells in an Intel shape, the same sums
+// (src/platform/sycl_glm_prompt_attn.cpp; tools/intel_src_pass.py, LINE_PATCH: asked in front of the engine's launch)
+namespace maya::sycl_compat::glm {
+bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
+                 float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
+}  // namespace maya::sycl_compat::glm
