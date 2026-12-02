@@ -63,6 +63,13 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
                    float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0);
+/// Chunkwise WY KDA recurrence (chunk size 32): reuses three dead [T, d_inner] scratch buffers (W, U, M+Ge) and
+/// overwrites q/k/v/g1_raw in place. mode=1: pure FP32; mode=2: TF32 Tensor Core state matmuls (sm_80+ CUDA, else FP32).
+/// Falls back to kda_rec_split when T < 64.
+void kda_rec_chunk(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
+                   float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
+                   float eps, int n_head, int T, void* out16, float* scr0, float* scr1, float* scr2, cudaStream_t s,
+                   int mode = 1);
 
 /// DSA after the first projections, per token t at position p0 + t: q_a norm (-> qr F32 + FP16), kv_a norm into the
 /// latent cache, the indexer key's layer norm and the compressor gate into their caches.

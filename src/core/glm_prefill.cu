@@ -2982,8 +2982,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     const int n = v ? std::atoi(v) : 4;
                     return n == 4 || n == 8 ? n : 0;
                 }();
+                static const int kda_chunk = [] {
+                    const char* v = getenv("MAYA_GLM_KDA_CHUNK");
+                    return v != nullptr ? std::atoi(v) : 0;
+                }();
                 float* Sl = state_ + kda_S_[(size_t) il];
-                if (kda_split > 0) {
+                if (kda_chunk > 0 || kda_split > 0) {
                     static const bool chk = getenv("MAYA_GLM_KDA_SPLIT_CHECK") != nullptr;
                     const size_t sn = (size_t) g.n_head * 128 * 128, on = (size_t) tn * DI;
                     float* rs = nullptr;
@@ -2993,8 +2997,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         gb::kda_rec(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, rs,
                                     B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, ro, s);
                     }
-                    gb::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, Sl,
-                                      B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s, kda_split);
+                    if (kda_chunk > 0)
+                        gb::kda_rec_chunk(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb,
+                                          B.beta, Sl, B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16,
+                                          B.proj[0], B.proj[1], B.proj[2], s, kda_chunk);
+                    else
+                        gb::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta,
+                                          Sl, B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s, kda_split);
                     if (rs != nullptr && ro != nullptr) {
                         std::vector<float> a1(sn), a2(sn);
                         std::vector<__half> o1(on), o2(on);
