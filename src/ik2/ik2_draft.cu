@@ -575,8 +575,13 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 }
 // Y [T][N] (ldy) = X [T][K] . W^T, X as act() made it: BF16 for a BF16 matrix, FP16 for a Q8_0 one
 void gemm(Drafter* d, const DMat& W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
-    if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
-    else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
+    if (W.q) {
+#ifdef MAYA_USE_HIP   // (AMD: q8_tile's instruction is a stand-in there - a kernel of AMD's own, IK2_DRAFT_Q8COLS=0: off)
+        static const bool cols = !(getenv("IK2_DRAFT_Q8COLS") && !atoi(getenv("IK2_DRAFT_Q8COLS")));
+        if (cols && k::q8_f16_cols(W.q, W.qd, N, K, X, T, Y, ldy, d->s)) return;
+#endif
+        k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
+    } else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
     else gemm_bf(d, W.bf, N, K, X, T, Y, ldy);
 }
 void act(Drafter* d, const float* x, size_t n, uint16_t* y) {
@@ -699,6 +704,57 @@ DMat load_mat(Drafter* d, const Src& s, const std::vector<std::string>& names, c
     }
     return m;
 }
+
+#ifdef MAYA_USE_HIP
+// (IK2_DRAFT_BENCH=1, a measurement at the load: a layer's two MLP products by a warp's rows and by tokens, the
+//  stand-in's time for the same, and what a short launch costs)
+void bench_q8(Drafter* d) {
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const int C = d->C, F = d->F;
+    DLayer& l = d->L[0];
+    cu(cudaMemsetAsync(d->hb, 0x3c, (size_t) kBlock * C * 2, d->s), "bench");
+    cu(cudaMemsetAsync(d->hb2, 0x3c, (size_t) kBlock * F * 2, d->s), "bench");
+    const double gb_gu = 2.0 * F * C * 1.0625 / 1e9, gb_d = 1.0 * F * C * 1.0625 / 1e9;
+    auto run = [&](int m, int T, int reps) {
+        cu(cudaStreamSynchronize(d->s), "bench");
+        const double t0 = now();
+        for (int i = 0; i < reps; ++i) {
+            if (m == 0) gemm(d, l.wgu, 2 * F, C, d->hb, T, d->gu, 2 * F);
+            else gemm(d, l.wd, C, F, d->hb2, T, d->x, C);
+        }
+        cu(cudaStreamSynchronize(d->s), "bench");
+        return (now() - t0) / reps;
+    };
+    run(0, 8, 3), run(1, 8, 3);
+    for (int r : {2, 4, 8})
+        for (int T : {4, 5, 8}) {
+            k::q8_f16_cols_rows(r);
+            const double a = run(0, T, 20), b = run(1, T, 20);
+            std::fprintf(stderr, "drafter bench: %d rows a warp, %d tokens: gate+up %.3f ms (%.0f GB/s), down %.3f ms (%.0f GB/s)\n",
+                         r, T, a * 1e3, gb_gu / a, b * 1e3, gb_d / b);
+        }
+    k::q8_f16_cols_rows(0);
+    {
+        cu(cudaStreamSynchronize(d->s), "bench");
+        const double t0 = now();
+        for (int i = 0; i < 20; ++i) {
+            k::q8_tile(l.wgu.q, l.wgu.qd, 2 * F, C, d->hb, 8, d->gu, 2 * F, d->s);
+            k::q8_tile(l.wd.q, l.wd.qd, C, F, d->hb2, 8, d->x, C, d->s);
+        }
+        cu(cudaStreamSynchronize(d->s), "bench");
+        std::fprintf(stderr, "drafter bench: the stand-in, 8 tokens: gate+up and down %.3f ms\n", (now() - t0) / 20 * 1e3);
+    }
+    {
+        cu(cudaStreamSynchronize(d->s), "bench");
+        const double t0 = now();
+        for (int i = 0; i < 1000; ++i) iota_kernel<<<1, 256, 0, d->s>>>(d->pos, 0, 1);
+        const double t1 = now();
+        cu(cudaStreamSynchronize(d->s), "bench");
+        std::fprintf(stderr, "drafter bench: a short launch %.1f us queued, %.1f us run\n", (t1 - t0) * 1e3,
+                     (now() - t0) * 1e3);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -841,6 +897,9 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->par = dalloc<int>(8);
     cu(cudaHostAlloc(&d->par_h, 8 * sizeof(int), cudaHostAllocDefault), "par_h");
     std::memset(d->par_h, 0, 8 * sizeof(int));
+#ifdef MAYA_USE_HIP
+    if (getenv("IK2_DRAFT_BENCH") && atoi(getenv("IK2_DRAFT_BENCH")) && d->q8) bench_q8(d);
+#endif
     return d;
 }
 

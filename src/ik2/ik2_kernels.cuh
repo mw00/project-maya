@@ -145,6 +145,12 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
 /// ... FP16 in (the drafter's base logits through an FP16 copy of the head: the BLAS has no FP16-in F32-out product)
 bool gemm_f16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+/// ... a planar Q8_0 matrix (q8, d as mv_q8p's), x FP16: the drafter's layers (q8_tile's job; the drafts only).  False
+/// (nothing launched): K not a multiple of 256, T > 8, or alignment - q8_tile then.
+bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                 cudaStream_t s);
+/// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default)
+void q8_f16_cols_rows(int r);
 #endif
 
 /// o *= sigmoid(g), n values.

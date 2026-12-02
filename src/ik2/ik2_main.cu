@@ -6916,8 +6916,20 @@ void two_take_win_mail(const Model& M, Work& W, int T, int l, int p) {
 }
 #endif
 
+// (IK2_WIN_PROF=1, a measurement: a window's parts timed apart by its width, each waited for)
+static const bool g_wprof = getenv("IK2_WIN_PROF") && std::atoi(getenv("IK2_WIN_PROF"));
+static double g_wp[9][6], g_wp_t0;
+static long g_wp_n[9], g_wp_all;
+static inline void wp_lap(int T, int i) {
+    if (!g_wprof || T > 8) return;
+    CU(cudaStreamSynchronize(g_s));
+    const double t = now();
+    if (i >= 0) g_wp[T][i] += t - g_wp_t0;
+    g_wp_t0 = t;
+}
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     const Config& c = M.c;
+    wp_lap(T, -1);
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel, S = T * c.K;
     const size_t TC = (size_t) T * C, TCb = TC * 4;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
@@ -7048,6 +7060,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               Ly.rec_x[1], g_s);
             }
         }
+        wp_lap(T, 0);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -7130,6 +7143,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        wp_lap(T, 1);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
@@ -7140,6 +7154,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
         if (ab) abl_write(W.r, first ? nullptr : W.h, T, C);
         if (first) ++nb;
+        wp_lap(T, 2);
         // the MoE: its input, the router, the picks grouped by expert on the device, the experts
         {
             k::ResStates st{};
@@ -7173,6 +7188,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                   g_offs.cnt, g_offs.heat, g_s);
             for (int j = 0; j < n_fl; ++j) k::off_fetch_copy(g_offs.flw + j, Ly.slot_bytes, g_offs.blocks, g_s);
         }
+        wp_lap(T, 3);
         // (exact: the token path's choice - NVFP4 on the tensor cores unless IK2_EXPERT_MMA=0, else the row dots)
 #ifdef MAYA_GPU_PORTABLE   // (AMD: the token path's default is the row dots - so is the window's)
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
@@ -7239,6 +7255,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+        wp_lap(T, 4);
         ab = abl::cur();   // (the MoE write, as the attention write above)
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, ab ? nullptr : W.r, C, W.h, C, Ly.rec_old[3],
                       Ly.rec_x[3], g_s);
@@ -7311,6 +7328,17 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         else fast_block_launches(M, W, T, out_mode);
     }
     CU(cudaStreamSynchronize(g_s));
+    if (g_wprof && T <= 8) {
+        wp_lap(T, 5);
+        ++g_wp_n[T];
+        if (++g_wp_all % 25 == 0)
+            for (int b = 1; b <= 8; ++b)
+                if (g_wp_n[b])
+                    std::fprintf(stderr, "window profile, width %d (%ld), ms: q/k/v products+convs %.1f, attention %.1f, "
+                                 "o product %.1f, router %.1f, experts %.1f, head+rest %.1f\n", b, g_wp_n[b],
+                                 g_wp[b][0] / g_wp_n[b] * 1e3, g_wp[b][1] / g_wp_n[b] * 1e3, g_wp[b][2] / g_wp_n[b] * 1e3,
+                                 g_wp[b][3] / g_wp_n[b] * 1e3, g_wp[b][4] / g_wp_n[b] * 1e3, g_wp[b][5] / g_wp_n[b] * 1e3);
+    }
     two_mail_check();
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(W.argmax_h, W.argmax_h + T);
