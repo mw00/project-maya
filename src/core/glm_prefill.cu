@@ -2594,6 +2594,23 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                    F->helper.pf_x3_ok();
         return Ly.moe && !Ly.exl3 && F->helper.pf_pair_ok(Ly.gu_type, Ly.d_type);
     };
+    // whether layer il's plan may give experts to the CPU (MAYA_GLM_PREFILL_CPU=0: never)
+    static const bool pf_cpu = [] {
+        const char* v = getenv("MAYA_GLM_PREFILL_CPU");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    // the start-up timing's gate: the CPU lane takes prompt experts only when PCIe moves one more than this many times
+    // slower than the lane computes it (MAYA_GLM_PREFILL_CPU_GATE, default 2; the per-expert plan below still
+    // balances both lanes, so a lower gate only lets it try: one RTX 5070 on PCIe 4.0 x16 beside an EPYC 7302,
+    // 0.357 vs 0.252 ms, Maya-S24 2K / 8K-token prompts 309 / 323 -> 404 / 428 tok/s at 0)
+    static const double pf_cpu_gate = [] {
+        const char* v = getenv("MAYA_GLM_PREFILL_CPU_GATE");
+        return v != nullptr ? std::atof(v) : 2.0;
+    }();
+    const auto cpu_lane = [&](int il) {
+        return pf_cpu && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
+               (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
+    };
     const auto prestage = [&](int il) {
         S->pre_layer = -1;
         S->pre_e.clear();
@@ -2646,8 +2663,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // 16K as before (33.2 -> 33.0, 46.9 -> 45.7).  MAYA_GLM_PRESTAGE_ADAPT=1 keeps its own count, an explicit
         // MAYA_GLM_PRESTAGE=<n> its whole buffer every chunk (as before).
         static const bool ring_set = getenv("MAYA_GLM_PRESTAGE") != nullptr;
-        if (!adapt && !ring_set && g.arch == GlmArch::GlmDsa && n_parts_ > 1 && S->T > T)
-            want = std::min(want, std::max(std::min(cap, 16), (int) ((int64_t) cap * T / S->T)));
+        static const bool prestage_prop = [] {
+            const char* v = getenv("MAYA_GLM_PRESTAGE_PROP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (!adapt && !ring_set && S->T > T) {
+            if (g.arch == GlmArch::GlmDsa && n_parts_ > 1)
+                want = std::min(want, std::max(std::min(cap, 16), (int) ((int64_t) cap * T / S->T)));
+            else if (prestage_prop && cpu_lane(il))
+                want = std::min(want, std::max(std::min(cap, 24), (int) ((int64_t) cap * T / std::min<int64_t>(S->T, 12288))));
+        }
         const int n = (int) std::min<size_t>((size_t) want, cand.size());
         if (n == 0) return;
         std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
@@ -2671,23 +2696,6 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         S->pre_issued += (uint64_t) n;
     };
 
-    // whether layer il's plan may give experts to the CPU (MAYA_GLM_PREFILL_CPU=0: never)
-    static const bool pf_cpu = [] {
-        const char* v = getenv("MAYA_GLM_PREFILL_CPU");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    // the start-up timing's gate: the CPU lane takes prompt experts only when PCIe moves one more than this many times
-    // slower than the lane computes it (MAYA_GLM_PREFILL_CPU_GATE, default 2; the per-expert plan below still
-    // balances both lanes, so a lower gate only lets it try: one RTX 5070 on PCIe 4.0 x16 beside an EPYC 7302,
-    // 0.357 vs 0.252 ms, Maya-S24 2K / 8K-token prompts 309 / 323 -> 404 / 428 tok/s at 0)
-    static const double pf_cpu_gate = [] {
-        const char* v = getenv("MAYA_GLM_PREFILL_CPU_GATE");
-        return v != nullptr ? std::atof(v) : 2.0;
-    }();
-    const auto cpu_lane = [&](int il) {
-        return pf_cpu && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
-               (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
-    };
     // the CPU lane's stream (x down, the rows' tokens down) and its pinned buffers
     const auto cpu_bufs = [&](int cpu_nrows) {
         bool ok = true;
@@ -3428,11 +3436,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // weights + MAYA_GLM_PREFILL_CPU_ROW_MS a row, times the learned balance kappa) stays under the PCIe time of
         // what is left.  Their rows go last in the sorted order; their outputs are uploaded into OUTP before the
         // combine.  MAYA_GLM_PREFILL_CPU=0: off.
+        static const char* base_env = getenv("MAYA_GLM_PREFILL_CPU_BASE");
+        const double cpu_base = base_env != nullptr ? std::atof(base_env) : 2.0;
         std::vector<Staged> cpu_set;
         {
             static const char* row_env = getenv("MAYA_GLM_PREFILL_CPU_ROW_MS");
             // the planning cost of a row: the env's, else learned from the layers before (their host time less an
-            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms)
+            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms; EXL3 K4 Xeon w7-3465X ~0.016 ms/row)
             // (repeatable answers - glmfast::repeatable: the split is planned from fixed inputs only - a row's start
             // cost, the cached calibration's copy rate, kappa 1, every prestage copy still owed - since the CPU lane
             // and this GPU give different bits for an expert, a split learned from measured times parts two runs)
@@ -3469,10 +3479,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int cpu_cap = moe_window_rows((size_t) T, g) - (calc_on ? T : 0);
                 int cpu_rows_taken = 0;
                 for (size_t i : ram_i) {
-                    // (an expert's fixed cost is about twice the lane's one-token expert: its weights, and the
-                    // multi-row kernel's unpacking of every row)
-                    const double c = (rep ? 1.0 : S->kappa) * (2.0 * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
-                    if (t_cpu + c > t_pcie - p_ms && !glmpf::lane_first(g, S->h_counts[staged[i].e], p_ms, 2.0 * F->cpu_c_ms, row_ms)) break;   // glm-dsa B14.7
+                    // (EXL3 processes rows concurrently from trellis weights in 1.0x single-expert fixed overhead; non-EXL3 ~2.0x)
+                    const double c = (rep ? 1.0 : S->kappa) * (cpu_base * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
+                    if (t_cpu + c > t_pcie - p_ms && !glmpf::lane_first(g, S->h_counts[staged[i].e], p_ms, cpu_base * F->cpu_c_ms, row_ms)) break;   // glm-dsa B14.7
                     if (cpu_rows_taken + S->h_counts[staged[i].e] > cpu_cap) break;
                     cpu_rows_taken += S->h_counts[staged[i].e];
                     take[i] = 1;
@@ -4510,7 +4519,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             }
             if (cpu_nrows >= 64)   // (a layer with a few rows says little about the per-row cost)
                 S->row_ms = 0.5 * S->row_ms +
-                            0.5 * std::max(0.005, (dt - 2.0 * (double) ncx * F->cpu_c_ms) / (double) cpu_nrows);
+                            0.5 * std::max(0.005, (dt - cpu_base * (double) ncx * F->cpu_c_ms) / (double) cpu_nrows);
             // the balance: when the copy stream's staged copies ended against when the host's experts did, both from
             // the plan's start (prestage copies it still owed and x's way down included)
             if (n_staged_pcie > 0) {
