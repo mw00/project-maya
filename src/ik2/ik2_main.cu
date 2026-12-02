@@ -3366,10 +3366,19 @@ bool split_lane_asked() {
     return le && *le && std::string(le) != "0";
 #endif
 }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+// (Windows with an NVIDIA card, #1320: the split was made before the experts left in RAM were pinned - the load's
+//  IK2_SPLIT_EARLY block.  Mode A then, as with split_unpin_plan's layout: the split's GPUs were set up before the
+//  decode mode was chosen)
+bool g_split_early = false;
+#endif
 bool split_lane_ok() {   // (the split may decode in lane parity: asked, or left to the engine's choice)
 #ifdef MAYA_USE_HIP
     return false;
 #else
+#ifdef _WIN32
+    if (g_split_early) return false;
+#endif
     const char* le = getenv("IK2_LANE");
     return !(le && *le && std::string(le) == "0");
 #endif
@@ -13140,24 +13149,92 @@ int main(int argc, char** argv) {
         }
     }
     bool off_cache = false;   // (the experts the tier does not hold not all pinned: the cache path instead, below)
-    bool two_early_done = false;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    bool two_early_done = false;   // (the split made before the pinning, below)
+#endif
     if (g_off_want && d == 0) {   // the offload path: the tier is what the cache holds (warmed above), tables a layer
-        for (int l = 0; l < c.n_layer; ++l) {
-            Layer& Ly = M.L[l];
-            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
-            for (int r = 0; r < 3; ++r)
-                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+        // Windows with an NVIDIA card, --gpus 2 and more (#1320, #1381): the experts GPU 0's tier does not hold are
+        // pinned in RAM before the split gives the other GPUs theirs, and Windows locks only part of the RAM for the
+        // GPU (#1378) - a PC whose cards hold the whole model between them stopped at the pinning, and since v1.1.89
+        // goes on on the cache path with GPU 0 alone.  Where the pinning is known to fail - the experts to pin pass the
+        // pinning budget left (the read #1378's tier plan above makes) or the RAM / commit free now - the split is made
+        // first: the experts the other GPUs take are marked as the tier's are (no copy in RAM, copied to their GPU from
+        // the files' mapping), and only what no GPU holds is read and pinned.  A model with looped layers only (Inkling
+        // 2 Mini, the one this ran on; its prompts run on GPU 0 and read the other GPUs' experts from the files).
+        // Everywhere else, and where the pinning fits: the load as before, the split after the pinning.
+        // IK2_SPLIT_EARLY=1: always (tests, or a PC whose pinning is refused under the budget); =0: never
+        if (pin_later && g_two.want && c.n_pass > 1) {
+            size_t need = 0;   // (the experts GPU 0's tier does not hold)
+            for (int l = 0; l < c.n_layer; ++l)
+                for (int e = 0; e < c.E; ++e) need += EC.loc[(size_t) l * c.E + e] >= 0 ? 0 : M.L[l].slot_bytes;
+            const char* se = getenv("IK2_SPLIT_EARLY");
+            bool early = se && *se && std::atoi(se) != 0;
+            double left_gb = -1, free_gb = -1;   // (-1: not read)
+            if (!(se && *se)) {
+                uint64_t wb = 0, wu = 0;
+                if (win_pin_budget(wb, wu) && wb != 0) {
+                    left_gb = (wb > wu ? wb - wu : 0) / 1073741824.0;
+                    early = (wb > wu ? wb - wu : 0) < need;
+                }
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof ms;
+                if (GlobalMemoryStatusEx(&ms)) {
+                    const uint64_t fr_ram = std::min<uint64_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+                    free_gb = fr_ram / 1073741824.0;
+                    early = early || fr_ram < need;
+                }
+            }
+            if (early && need > 0) {
+                std::printf("the split: made before the pinning - the %.1f GiB of experts GPU 0's tier does not hold %s "
+                            "(pinning budget left %.1f GiB, RAM free %.1f GiB; IK2_SPLIT_EARLY=0: pinned first, as "
+                            "before)\n", need / 1073741824.0,
+                            se && *se ? "by IK2_SPLIT_EARLY" : "would not all be pinned by Windows", left_gb, free_gb);
+                std::fflush(stdout);
+                for (int l = 0; l < c.n_layer; ++l) {   // (the split's tables read these: made here, not below)
+                    Layer& Ly = M.L[l];
+                    Ly.tab_blob = dalloc<const uint8_t*>(c.E);
+                    for (int r = 0; r < 3; ++r)
+                        if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+                }
+                g_split_early = true;   // (mode A: split_lane_ok)
+                pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+                // (no GPU beside GPU 0 took an expert: one GPU, its decode mode chosen as before)
+                if (!two_setup(M, EC, off_value)) g_split_early = false;
+                two_early_done = true;
+            }
         }
-        if (pin_later && g_two.want) {
-            pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
-            two_setup(M, EC, off_value);
-            two_early_done = true;
-        }
-        if (pin_later) {   // the experts neither GPU 0's tier nor peer GPUs hold: read into blocks, then pinned a run at a time
+#endif
+        if (pin_later) {   // the experts the tier does not hold: read into their blocks, then pinned a run at a time
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
-                for (int e = 0; e < c.E; ++e)
-                    M.L[l].nopin[e] = (EC.loc[(size_t) l * c.E + e] >= 0) || (g_two.on && g_held[(size_t) l * c.E + e]);
+                for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (two_early_done && g_two.on) {   // (the experts neither GPU 0's tier nor the other GPUs hold: the rest)
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e)
+                        M.L[l].nopin[e] = (EC.loc[(size_t) l * c.E + e] >= 0) || (g_two.on && g_held[(size_t) l * c.E + e]);
+                // (every expert has a home: GPU 0's tier, another GPU that is on, or the RAM pinned below.  One marked
+                //  out of RAM without a GPU: a debug build stops here; a release build keeps it in RAM, one line)
+                int lost = 0;
+                for (int i = 0; i < c.n_layer * c.E; ++i) {
+                    const int h = g_held.size() == (size_t) c.n_layer * c.E ? g_held[(size_t) i] : 0;
+                    const bool gpu = EC.loc[(size_t) i] >= 0 || (h >= 1 && h <= g_n_peer && g_peer[h - 1].on);
+                    if (M.L[(size_t) i / c.E].nopin[(size_t) i % c.E] && !gpu)
+                        M.L[(size_t) i / c.E].nopin[(size_t) i % c.E] = 0, ++lost;
+                }
+                if (lost) {
+#ifndef NDEBUG
+                    die("the split: " + std::to_string(lost) + " experts marked out of RAM are on no GPU (the early "
+                        "split's marks)");
+#else
+                    std::printf("NOTE maya-ik2: the split: %d experts were marked out of RAM without a GPU that holds "
+                                "them - kept in RAM (please report this line)\n", lost);
+                    std::fflush(stdout);
+#endif
+                }
+            }
+#endif
             g_split_unpin = split_unpin_plan(M, off_value);   // (the split's share out of RAM where it does not fit)
             // The experts over the system's pinning budget get no copy in RAM (#1378): no pin that the system would
             // refuse is tried - after one Windows refused, the card refused every allocation of the load - and
@@ -13493,6 +13570,18 @@ int main(int argc, char** argv) {
                     std::printf("recent experts: off for this run - the VRAM tier keeps the smaller size planned with "
                                 "them (IK2_RECENT=0: the whole tier)\n");
 #endif
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                if (two_early_done && g_two.on) {
+                    // (the early split, and Windows would not pin even the rest: the cache path runs on GPU 0 alone, as
+                    //  it does without the early split - the other GPUs' experts come from the files' mapping when
+                    //  picked, as the tier's do; their VRAM stays taken until the engine ends)
+                    for (int p = 0; p < g_n_peer; ++p) g_peer[p].on = false;
+                    g_n_peer = 0;
+                    std::fill(g_held.begin(), g_held.end(), (uint8_t) 0);
+                    std::printf("NOTE maya-ik2: the split: left out for this run - Windows would not pin the experts no "
+                                "GPU holds either; GPU 0 alone (IK2_SPLIT_EARLY=0: the load as before)\n");
+                }
+#endif
                 g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
@@ -13559,6 +13648,15 @@ int main(int argc, char** argv) {
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
         if (!raw) die("the offload path: a dense matrix is not kept as blocks");
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            if (two_early_done) break;   // (made before the early split, above)
+#endif
+            Ly.tab_blob = dalloc<const uint8_t*>(c.E);
+            for (int r = 0; r < 3; ++r)
+                if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
+        }
         g_off = true;
         off_tables(M);
         lend_init(M);
@@ -13638,8 +13736,13 @@ int main(int argc, char** argv) {
         g_off_measure = g_off_measure && g_lane;   // (mode A is this PC's plain decoding anyway: measured as everywhere)
         // two GPUs: GPU 1's experts - a token's launches on both devices one by one (2x V100, 2x 12 GB: 78.7 tok/s,
         // against 73.1 as one CUDA graph across them; IK2_TWO_GRAPH=1: the graph, where every copy is a peer one)
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
         if (g_two.want && !two_early_done) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
         if (g_two.want && (two_early_done ? g_two.on : two_setup(M, EC, off_value))) {
+#else
+        if (g_two.want) pfx_reserve(M, g_dev[0].W.T_sup);   // (prompts on every GPU: their scratch before the split's room)
+        if (g_two.want && two_setup(M, EC, off_value)) {
+#endif
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
             for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
             // (IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x
