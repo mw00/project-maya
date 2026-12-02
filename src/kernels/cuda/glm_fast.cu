@@ -3613,6 +3613,15 @@ __global__ void __launch_bounds__(256) headwise_gemv_kernel(const uint16_t* __re
 // ... the same for ncol columns at once (a verify window's tokens): column c reads in + c * in_s and writes out + c *
 // out_s / q8 + c * q8_s blocks; each row's BF16 weights are loaded once for every column, and each (row, column) sum is
 // row_dot_bf16's arithmetic, bit for bit
+// a weight row's 16 bytes, streamed past L2 on NVIDIA; a plain load on AMD (HIP has no uint4 __ldcs)
+__device__ __forceinline__ uint4 hw_ldcs_u4(const uint4* p) {
+#if defined(MAYA_USE_HIP)
+    return *p;
+#else
+    return __ldcs(p);
+#endif
+}
+
 template<int NC, bool K128>
 __global__ void __launch_bounds__(256) headwise_gemv_cols_kernel(const uint16_t* __restrict__ W, const float* __restrict__ in,
                                                                 int64_t in_s, int R, int K,
@@ -3636,7 +3645,7 @@ __global__ void __launch_bounds__(256) headwise_gemv_cols_kernel(const uint16_t*
         for (int r = 0; r < 2; ++r) {
             const int row = row0 + warp * 4 + r * 2 + sub;
             const uint4* r8 = (const uint4*) (W + (size_t) row * 128);
-            const uint4 w = __ldcs(&r8[hlane]);
+            const uint4 w = hw_ldcs_u4(&r8[hlane]);
             float s[NC];
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
@@ -3667,7 +3676,7 @@ __global__ void __launch_bounds__(256) headwise_gemv_cols_kernel(const uint16_t*
 #pragma unroll
             for (int c = 0; c < NC; ++c) s[c] = 0.0f;
             for (int k = lane; k < K / 8; k += 32) {
-                const uint4 w = __ldcs(&r8[k]);
+                const uint4 w = hw_ldcs_u4(&r8[k]);
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     const float4* x4 = (const float4*) (xh + (size_t) c * in_s);
