@@ -2406,9 +2406,9 @@ struct Model::Impl {
                     ++st.prof_tokens;
                 }
             }
-            for (const ProfMark& m : keep)
-                if (m.dev >= 0 && (size_t) m.dev < prof_pool.size()) prof_pool[(size_t) m.dev].push_back(m.ev);
-            for (const auto& dv : done)
+            for (const auto& dv : done)   // (the collected marks' events alone go back: the kept ones are still
+                //  live - the other class's collect reads them, and would read a re-armed event if a later mark
+                //  took one from the pool here and recorded it anew; theirs to return is their own collect's)
                 if (dv.first >= 0 && (size_t) dv.first < prof_pool.size()) prof_pool[(size_t) dv.first].push_back(dv.second);
             prof_marks = std::move(keep);
             return;
