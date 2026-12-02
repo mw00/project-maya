@@ -3771,6 +3771,23 @@ void two_send_mail(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
         k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     }
     k::mail_publish(T.blob, T.y32, c.K, C, (float*) (d1 + T.ml.rows), (unsigned*) (d1 + T.ml.rows_word), n, T.s);
+    if (g_ahead.on && g_ahead.nl >= 0 && T.afl && !T.as) {
+        const int nl = g_ahead.nl;
+        const Layer& Ln = M.L[nl];
+        const k::OffStage& sn = T.stage[g_offs.pool[nl]];
+#ifdef MAYA_USE_HIP
+        static const int peer_cap_env = getenv("IK2_PEER_AHEAD_CAP") ? std::atoi(getenv("IK2_PEER_AHEAD_CAP")) : 2;
+#else
+        static const int peer_cap_env = getenv("IK2_PEER_AHEAD_CAP") ? std::atoi(getenv("IK2_PEER_AHEAD_CAP")) : 0;
+#endif
+        const int cap = std::min(ahead_cap(sn, c.K), peer_cap_env);
+        if (cap > 0) {
+            CU(cudaStreamWaitEvent(T.s, g_ahead.ev_top, 0));
+            k::off_ahead_plan(T.ftab[nl], kFetchHere, T.atop[g_ahead.par], g_ahead.n, nl * c.E, g_offs.host[nl],
+                              Ln.slot_bytes, sn, T.afl, T.cnt, cap, T.s);
+            k::off_fetch_copy(T.afl, Ln.slot_bytes, g_offs.blocks, T.s);
+        }
+    }
 #if defined(_WIN32)
     (void) cudaStreamQuery(T.s);
 #endif
@@ -4495,6 +4512,9 @@ void pfx_log() {
 }
 
 // one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
+static int* g_ahead_top_h = nullptr;
+static int* g_ahead_top_d0 = nullptr;
+
 void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     const Config& c = M.c;
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
@@ -4744,6 +4764,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 if (g_peer[p].as)
                     CU(cudaMemcpyAsync(g_peer[p].atop[g_ahead.par], g_ahead.top, (size_t) g_ahead.n * 4,
                                        cudaMemcpyDeviceToDevice, g_ahead.s));
+            if (g_ahead_top_d0)
+                CU(cudaMemcpyAsync(g_ahead_top_d0 + g_ahead.par * 16, g_ahead.top, (size_t) g_ahead.n * 4,
+                                   cudaMemcpyDeviceToDevice, g_ahead.s));
             CU(cudaEventRecord(g_ahead.ev_top, g_ahead.s));
         }
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
@@ -4867,7 +4890,12 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         g_ahead.sb = Ln.slot_bytes;
                     } else {
 #endif
-                    k::off_fetch_copy(g_ahead.fl, Ln.slot_bytes, g_offs.blocks, g_ahead.s);
+#ifdef MAYA_USE_HIP
+                    static const int ahead_blk = getenv("IK2_AHEAD_BLOCKS") ? std::atoi(getenv("IK2_AHEAD_BLOCKS")) : 24;
+#else
+                    static const int ahead_blk = getenv("IK2_AHEAD_BLOCKS") ? std::atoi(getenv("IK2_AHEAD_BLOCKS")) : 0;
+#endif
+                    k::off_fetch_copy(g_ahead.fl, Ln.slot_bytes, ahead_blk > 0 ? ahead_blk : g_offs.blocks, g_ahead.s);
                     CU(cudaEventRecord(g_ahead.ev_d, g_ahead.s));
 #ifdef MAYA_USE_SYCL
                     }
@@ -5717,9 +5745,37 @@ void ahead_setup(const Model& M) {
 #endif
     g_ahead.fl = dalloc<k::OffFetch>(1);
     int n_peer = 0;
+#ifdef MAYA_USE_HIP
+    const int peer_ahead_cap = getenv("IK2_PEER_AHEAD_CAP") ? std::atoi(getenv("IK2_PEER_AHEAD_CAP")) : 2;
+#else
+    const int peer_ahead_cap = getenv("IK2_PEER_AHEAD_CAP") ? std::atoi(getenv("IK2_PEER_AHEAD_CAP")) : 0;
+#endif
     for (int p = 0; g_pfetch && p < g_n_peer; ++p) {
         TwoGpu& T = g_peer[p];
-        if (T.stage.empty() || T.mail || !T.link.all_peer) continue;
+        if (T.stage.empty()) continue;
+        if (T.mail) {
+            if (peer_ahead_cap <= 0) continue;
+            if (!g_ahead_top_h) {
+                CU(cudaSetDevice(0));
+#ifdef MAYA_USE_HIP
+                CU(hipHostMalloc((void**) &g_ahead_top_h, 2 * 16 * sizeof(int), hipHostMallocMapped | hipHostMallocCoherent));
+#else
+                CU(cudaHostAlloc((void**) &g_ahead_top_h, 2 * 16 * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
+#endif
+                void* d0 = nullptr;
+                CU(cudaHostGetDevicePointer(&d0, g_ahead_top_h, 0));
+                g_ahead_top_d0 = (int*) d0;
+            }
+            CU(cudaSetDevice(T.dev));
+            void* dp = nullptr;
+            CU(cudaHostGetDevicePointer(&dp, g_ahead_top_h, 0));
+            T.atop[0] = (int*) dp;
+            T.atop[1] = (int*) dp + 16;
+            T.afl = dalloc<k::OffFetch>(1);
+            ++n_peer;
+            continue;
+        }
+        if (!T.link.all_peer) continue;
         CU(cudaSetDevice(T.dev));
         CU(cudaStreamCreateWithFlags(&T.as, cudaStreamNonBlocking));
         CU(cudaEventCreateWithFlags(&T.ev_af, cudaEventDisableTiming));
