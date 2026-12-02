@@ -6380,6 +6380,185 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
     th.join();
     return t;
 }
+// ---- the lane's size chosen in real decode (IK2_LANE_TUNE=0: the load's timing alone, as before).
+// The load's timing (single calls on an idle lane) cannot rank the sizes: what a size is worth shows only while the
+// GPU, its driver's threads and the thread that waits for it share the CPUs with the lane.  So a lane of the engine's
+// own size is made at its largest - every logical CPU of the process but one, left to the waiting thread - with the
+// workers past the size in use asleep, and the first answer of a PC + layout tries the candidate sizes on its own
+// tokens: a few tokens each, two passes in opposite order, the time a token summed.  The tokens are the answer's own,
+// computed as always - a lane's size changes who computes a row, never the row.  The size kept (the load's own when
+// it is within kLtKeep of the best, else the smallest within kLtNear) is written beside the calibration under the
+// key + "|size|h<the share of the experts in host memory>" and read back by later starts, which skip the trial.
+// Other programs: a trial that meets a busy PC (a CPU or more of other programs' work) is dropped and tried again
+// later; and while the PC stays busy the lane gives back the CPUs the others need beyond the free ones (the size
+// kept less those, half of it at least), the full size again once it is quiet.  A process kept to part of the
+// CPUs (taskset, a container) counts its share of the others' work: where it runs is not known.
+struct LaneTune {
+    bool on = false;
+    int pick = 0, maxn = 0, active = 0;   // the size kept, the lane as made, the size in use (lane threads)
+    std::vector<int> cand;                // the trial's sizes, ascending (empty: no trial to run)
+    std::vector<double> sum;              // each size's summed token times, seconds
+    std::vector<int> cnt;
+    int i = -1, pass = 0, left = 0, settle = 0, skip = 0, aborts = 0;
+    double t_last = 0;                    // the last decoded token's start (0: none to measure from)
+    double mean = 0;                      // the trial's running time a token (the guard against a pause)
+    int n_mean = 0;
+    std::string path, key;
+    double s_all = 0, s_self = 0, s_at = 0, others = 0, busy_s = 0, quiet_s = 0;   // the other programs' CPUs
+    double share = 1.0;                   // this process's part of the system's CPUs
+    int logi = 0;
+    bool busy = false, known = false;
+};
+LaneTune g_lt;
+bool g_lane_wait = [] {   // IK2_LANE_WAIT=0: the driver's own wait at a token's end in lane parity too
+    const char* e = getenv("IK2_LANE_WAIT");
+    return !(e && !std::atoi(e));
+}();
+constexpr int kLtTok = 6, kLtSkip = 4, kLtAborts = 3;
+constexpr double kLtKeep = 1.02, kLtNear = 1.015;
+void lane_tune_size(int n) {
+    n = std::max(1, std::min(n, g_lt.maxn));
+    if (n != g_lt.active) g_offs.lane->set_active(n), g_lt.active = n;
+}
+void lane_tune_setup(const std::string& cal_path, const std::string& key, int host_pct) {
+    g_lt = LaneTune{};
+    if (const char* e = getenv("IK2_LANE_TUNE"); e && !std::atoi(e)) return;
+    const int logi = ik2::lane::logical_cpus(), phys = (int) maya::kernels::cpu::physical_cores(false).size();
+    const int cur = g_offs.lane->threads();
+    const int maxn = std::max(cur, logi - 1);
+    if (maxn < 2) return;
+    LaneTune& T = g_lt;
+    T.path = cal_path, T.key = key + "|size|h" + std::to_string(host_pct);
+    k::LaneCost d{};
+    int kept = 0;
+    const bool have = lane_calib_read(cal_path, T.key, d, kept);
+    if (maxn != cur) g_offs.lane->set_threads(maxn - 1);
+    T.on = true, T.maxn = maxn, T.active = maxn, T.pick = have ? std::min(kept, maxn) : cur;
+    lane_tune_size(T.pick);
+    if (!have) {
+        for (int n : {cur, phys - 1, phys, (phys + logi) / 2, logi - 2, logi - 1})
+            if (n >= 1 && n <= maxn && std::find(T.cand.begin(), T.cand.end(), n) == T.cand.end()) T.cand.push_back(n);
+        std::sort(T.cand.begin(), T.cand.end());
+        if (T.cand.size() < 2) T.cand.clear();
+        T.sum.assign(T.cand.size(), 0.0), T.cnt.assign(T.cand.size(), 0);
+    }
+    T.known = ik2::lane::cpu_times(T.s_all, T.s_self);
+    T.s_at = now();
+    T.logi = logi;
+    T.share = std::min(1.0, (double) logi / std::max(1u, std::thread::hardware_concurrency()));
+}
+void lane_tune_reset() {   // (the trial from its start again)
+    LaneTune& T = g_lt;
+    T.i = -1, T.pass = 0, T.left = 0, T.mean = 0, T.n_mean = 0;
+    std::fill(T.sum.begin(), T.sum.end(), 0.0), std::fill(T.cnt.begin(), T.cnt.end(), 0);
+}
+void lane_tune_done() {
+    LaneTune& T = g_lt;
+    int best = 0, cur = -1, take = -1;
+    std::vector<double> ms(T.cand.size());
+    for (size_t j = 0; j < T.cand.size(); ++j) {
+        ms[j] = 1e3 * T.sum[j] / std::max(1, T.cnt[j]);
+        if (ms[j] < ms[(size_t) best]) best = (int) j;
+        if (T.cand[j] == T.pick) cur = (int) j;
+    }
+    if (cur >= 0 && ms[(size_t) cur] <= ms[(size_t) best] * kLtKeep) take = cur;
+    for (size_t j = 0; take < 0 && j < T.cand.size(); ++j)
+        if (ms[j] <= ms[(size_t) best] * kLtNear) take = (int) j;
+    std::string all;
+    for (size_t j = 0; j < T.cand.size(); ++j) {
+        char b[48];
+        std::snprintf(b, sizeof b, "%s%d: %.2f", j ? ", " : "", T.cand[j], ms[j]);
+        all += b;
+    }
+    const int was = T.pick;
+    T.pick = T.cand[(size_t) take];
+    std::fprintf(stderr, "lane size: %d threads kept (the load's timing said %d), tried in this answer's own tokens - "
+                         "ms a token by size: %s\n", T.pick, was, all.c_str());
+    if (!T.path.empty() && T.path != "0")
+        if (std::ofstream out(T.path, std::ios::app); out)
+            out << T.key << ' ' << T.pick << ' ' << ms[(size_t) take] << ' ' << ms[(size_t) best] << " 0 0 0 0 0\n";
+    T.cand.clear();
+    lane_tune_size(T.pick);
+}
+// at each token's start (decode: a token of an answer - the others end a run of measured tokens)
+void lane_tune_token(bool decode) {
+    LaneTune& T = g_lt;
+    const double t = now(), dt = T.t_last > 0 ? t - T.t_last : -1.0;
+    T.t_last = decode ? t : 0.0;
+    bool sampled = false;
+    if (T.known && t - T.s_at >= 0.25) {   // the other programs' CPUs since the last look
+        double a = 0, s = 0;
+        if (ik2::lane::cpu_times(a, s)) {
+            const double w = t - T.s_at;
+            T.others = T.share * std::max(0.0, (a - T.s_all) - (s - T.s_self)) / (w * 1e6);
+            if (T.others >= 1.0) T.busy_s += w, T.quiet_s = 0;
+            else if (T.others < 0.5) T.quiet_s += w, T.busy_s = 0;
+            else T.busy_s = T.quiet_s = 0;
+            if (T.busy_s >= 0.5) T.busy = true;
+            if (T.quiet_s >= 1.0) T.busy = false;
+            T.s_all = a, T.s_self = s, T.s_at = t, sampled = true;
+        }
+    }
+    if (T.cand.empty() || T.i < 0) {   // no trial running: the size kept, less the CPUs other programs take
+        if (sampled || T.active != T.pick) {
+            // (free: the logical CPUs past the lane and the waiting thread - the others' first)
+            const int need = T.busy ? (int) (T.others - (T.logi - T.pick - 1) + 0.5) : 0;
+            const int was = T.active;
+            lane_tune_size(std::max((T.pick + 1) / 2, T.pick - std::max(0, need)));
+            if (T.active != was && (T.active != T.pick || was < T.pick))
+                std::fprintf(stderr, "lane size: %d of %d threads - other programs use %.1f CPUs\n", T.active, T.pick,
+                             T.others);
+        }
+    }
+    if (T.cand.empty()) return;
+    if (!decode) {
+        T.skip = kLtSkip;
+        return;
+    }
+    if (T.busy || (sampled && T.others >= 1.0)) {   // a busy PC: no trial now
+        if (T.i >= 0) {
+            lane_tune_reset();
+            std::fprintf(stderr, "lane size: the trial put off - other programs use %.1f CPUs\n", T.others);
+            if (++T.aborts >= kLtAborts) T.cand.clear();
+        }
+        T.skip = kLtSkip;
+        return;
+    }
+    if (T.i < 0) {   // the trial's start, a few tokens into the answer
+        if (dt < 0) T.skip = std::max(T.skip, 1);
+        if (T.skip > 0) {
+            --T.skip;
+            return;
+        }
+        T.i = 0, T.pass = 0, T.left = kLtTok, T.settle = 1;
+        lane_tune_size(T.cand[0]);
+        return;
+    }
+    // a pause (a new request, a prompt between) is no token's time: this size's turn again
+    if (dt < 0 || dt > 2.0 || (T.n_mean >= 4 && dt > 4.0 * T.mean)) {
+        T.left = kLtTok, T.settle = 1;
+        return;
+    }
+    if (T.settle) {
+        T.settle = 0;
+        return;
+    }
+    T.sum[(size_t) T.i] += dt, ++T.cnt[(size_t) T.i];
+    T.mean = (T.mean * T.n_mean + dt) / (T.n_mean + 1), ++T.n_mean;
+    if (--T.left > 0) return;
+    const int n = (int) T.cand.size();
+    if (T.pass == 0 && T.i + 1 < n) ++T.i;
+    else if (T.pass == 0) T.pass = 1;   // (the second pass back down: the last size twice in a row)
+    else if (T.i > 0) --T.i;
+    else {
+        lane_tune_done();
+        T.i = -1;
+        return;
+    }
+    T.left = kLtTok, T.settle = 1;
+    lane_tune_size(T.cand[(size_t) T.i]);
+}
+
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
@@ -6537,9 +6716,16 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     CU(cudaStreamSynchronize(g_s));
     cudaFree(tb), cudaFree(sgd), cudaFree(xd), cudaFree(yd);
     cudaEventDestroy(e0), cudaEventDestroy(e1);
+    if (threads < 0) {   // (the engine's own size: tried in decode unless a start before this one kept one)
+        long long nh = 0;
+        for (int l = 0; l < c.n_layer; ++l) nh += n_host(l);
+        lane_tune_setup(cal_path, key, (int) (100 * nh / std::max(1LL, (long long) c.n_layer * c.E)));
+    } else {
+        g_lt = LaneTune{};
+    }
     std::printf("lane parity: the CPU lane on %d threads (%s rows); an expert %.0f / %.0f us on the CPU, %.0f / %.0f us "
                 "over the bus, %.0f / %.0f us on the GPU (%s)%s\n",
-                g_offs.lane->threads(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
+                g_offs.lane->active(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
                 cs.gpu[0], cs.gpu[1],
                 M.L[0].ty[0] == k::kNVFP4 || M.L[0].ty[0] == k::kQ8_0 ? "NVFP4 / Q8_0" : "the main down type / others",
                 cs.force == 1 ? "; every miss fetched (IK2_LANE=fetch)"
@@ -6556,6 +6742,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     wl_token(M);
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
+        if (g_lt.on) lane_tune_token(out_mode != OutMode::kNone);
         bool moved = false;
         for (int f = 0; f < 2; ++f) {
             const double us = g_offs.lane->us_expert(f);
@@ -6586,6 +6773,22 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
         else fast_token_launches(M, W, out_mode);
     }
+#if !defined(MAYA_GPU_PORTABLE)
+    if (g_lane && g_lane_wait) {
+        // (lane parity: the token's end waited for in pauses between looks at the stream - the driver's own wait
+        //  spins without them, and the lane's thread on the same core's other logical CPU lost about a quarter of
+        //  its speed to it for the whole token)
+        bool waited = false;
+        for (;;) {
+            const cudaError_t e = cudaStreamQuery(g_s);
+            if (e == cudaSuccess) break;
+            if (e != cudaErrorNotReady) CU(e);
+            waited = true;
+            ik2::lane::relax();
+        }
+        if (waited) (void) cudaGetLastError();   // (not ready is no error to keep)
+    }
+#endif
     CU(cudaStreamSynchronize(g_s));
     two_mail_check();
     if (out_mode == OutMode::kArgmax) {

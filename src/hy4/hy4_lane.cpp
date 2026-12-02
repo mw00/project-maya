@@ -391,6 +391,19 @@ Lane::~Lane() {
     for (auto& t : p->th) t.join();
 }
 int Lane::threads() const { return (int) p->th.size(); }
+void Lane::set_active(int workers) {
+    if (p->reserve_mode == LaneReserve::kMeasured) return;
+    workers = std::max(0, std::min(workers, (int) p->th.size()));
+    if (workers != p->limit.load()) p->set_limit(workers);
+}
+int Lane::active() const { return std::min(p->limit.load(), (int) p->th.size()); }
+int Lane::cpus() {
+#if defined(__linux__)
+    cpu_set_t m;
+    if (process_mask(m)) return std::max(1, (int) CPU_COUNT(&m));
+#endif
+    return (int) std::max(1u, std::thread::hardware_concurrency());
+}
 bool Lane::idle() const {
     return !p->th.empty() && p->sleepers.load() + p->parked.load() == (int) p->th.size();
 }

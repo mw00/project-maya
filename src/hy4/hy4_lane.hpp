@@ -28,6 +28,13 @@ public:
     Lane& operator=(const Lane&) = delete;
     void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr);
     int threads() const;
+    /// only the first `workers` take part from now on (0 .. threads()), the others parked - asleep, out of the jobs:
+    /// the lane's size changed while it runs.  An item's work is the same whoever does it.  For a lane of a size asked
+    /// for (one of the default size keeps its measured reserve instead: nothing done)
+    void set_active(int workers);
+    int active() const;
+    /// the logical CPUs this process may run on (Linux: its mask as the first lane found it; elsewhere the system's)
+    static int cpus();
     int nodes() const;
     /// every worker asleep - no job for longer than the spin (between answers); false for a lane of no workers
     bool idle() const;
