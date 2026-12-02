@@ -56,11 +56,36 @@ void rows_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, uin
     const size_t cols = (size_t) ncols, ld = (size_t) ldx;
     sc::Prof& P = sc::prof();
     const double t0 = P.mode ? sc::Prof::now() : 0.0;
-    sycl::event e = sc::queue_of(s).parallel_for(sycl::range<2>((size_t) nrows, cols), [=](sycl::id<2> i) {
-        const size_t r = i[0], c = i[1];
-        const size_t src = idx != nullptr ? (size_t) idx[r] : r;
-        out[r * cols + c] = sycl::bit_cast<uint16_t>((sycl::half) x[src * ld + c]);
-    });
+    // MAYA_GLM_INTEL_Q8_ROWS=1 (a test setting, off by default): the rows rounded to 8 bits first, 32 values a block
+    // with the block's own step, as the token path's experts and the other backends' tile products read their
+    // inputs (the q8_1 rule: step = largest magnitude / 127, kept as FP16) - then written as FP16 like any row.
+    // The products stay FP16 products; only what they are given is on the coarser grid.
+    static const bool q8_rows = [] {
+        const char* v = std::getenv("MAYA_GLM_INTEL_Q8_ROWS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    sycl::event e;
+    if (q8_rows && ncols % 32 == 0) {
+        e = sc::queue_of(s).parallel_for(sycl::range<2>((size_t) nrows, cols / 32), [=](sycl::id<2> i) {
+            const size_t r = i[0], b = i[1];
+            const float* xr = x + (idx != nullptr ? (size_t) idx[r] : r) * ld + 32 * b;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = sycl::fmax(amax, sycl::fabs(xr[j]));
+            const float d = sycl::fmin(amax / 127.0f, 65504.0f);
+            const float d16 = (float) sycl::bit_cast<sycl::half>(maya_sycl_f2h_bits(d));
+            uint16_t* o = out + r * cols + 32 * b;
+            for (int j = 0; j < 32; ++j) {
+                const float q = amax == 0.0f ? 0.0f : sycl::fmax(-127.0f, sycl::fmin(127.0f, sycl::round(xr[j] / d)));
+                o[j] = maya_sycl_f2h_bits(q * d16);
+            }
+        });
+    } else {
+        e = sc::queue_of(s).parallel_for(sycl::range<2>((size_t) nrows, cols), [=](sycl::id<2> i) {
+            const size_t r = i[0], c = i[1];
+            const size_t src = idx != nullptr ? (size_t) idx[r] : r;
+            out[r * cols + c] = sycl::bit_cast<uint16_t>((sycl::half) x[src * ld + c]);
+        });
+    }
     if (P.mode) {
         const double t1 = sc::Prof::now();
         if (P.mode >= 2) e.wait();
