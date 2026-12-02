@@ -1941,7 +1941,7 @@ static int glm_pack_generate(const Options& o) {
         }
         // B14.14: the conversation in the model goes to the prompt cache before this prompt overwrites it (no-op
         // unless MAYA_PROMPT_CACHE_DIR is set; the slots are off then)
-        if (reuse == 0 && !model.ablating()) maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);
+        if (reuse == 0) maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);
         if (reuse == 0 && slot_max > 0) {
             slot_put("");              // the conversation in the model, before this prompt overwrites it
             reuse = slot_take(prompt);
@@ -1956,7 +1956,7 @@ static int glm_pack_generate(const Options& o) {
                 reuse = back;
             }
         }
-        if (reuse == 0 && !abl_want) reuse = maya::core::glmpc::engine_take(model, prompt, cur_img_pos.empty(), snap_tokens, snap_img_hash, snap_in_slot, kNoImages);   // glm-dsa B14.14
+        if (reuse == 0) reuse = maya::core::glmpc::engine_take(model, prompt, cur_img_pos.empty(), abl_want, snap_tokens, snap_img_hash, snap_in_slot, kNoImages);   // glm-dsa B14.14
         if (reuse == 0) model.reset();
         if (model.ablate_loaded()) {   // (the conversation's setting from here on: the state it holds now is read so)
             model.set_ablate(abl_want);
@@ -4737,7 +4737,7 @@ static int glm_pack_generate(const Options& o) {
         if (maya::core::glmpc::engine_on(model))   // glm-dsa B14.14: every conversation to the prompt cache
             for (int c = 0; c < (int) ctxs.size(); ++c) {
                 bind_ctx(c);
-                if (!model.ablating()) maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);
+                maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);
             }
         if (slot_keep && !slot_ram)
             for (int c = 0; c < (int) ctxs.size(); ++c) {
@@ -4746,7 +4746,7 @@ static int glm_pack_generate(const Options& o) {
             }
         return 0;
     }
-    if (!model.ablating()) maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);   // glm-dsa B14.14
+    maya::core::glmpc::engine_put(model, snap_tokens, snap_img_hash == kNoImages);   // glm-dsa B14.14
     if (slot_keep && !slot_ram) slot_put(" on shutdown");
     save_profile("quit");   // #477
     maya::core::Glm5Model::set_routing_dump("", err);   // --dump-routing: the trace closed whole

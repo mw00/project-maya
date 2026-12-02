@@ -25,11 +25,13 @@ namespace maya::core::glmpc {
 /// multi-GB state at each conversation switch.
 bool engine_on(Glm5Model& model);
 /// The conversation in the model (snap_tokens: the tokens of its snapshot, which stands at their count) into the
-/// store, when text only and at least min_tokens long.  Call before the model's state is replaced.
+/// store, in the state the model stands in (ablated or not), when text only and at least min_tokens long.  Call
+/// before the model's state is replaced.
 void engine_put(Glm5Model& model, const std::vector<int32_t>& snap_tokens, bool text_only);
-/// The longest stored prefix of `prompt` back in the model (nothing reused yet, text only): the restored token count
-/// (0: none).  On a restore snap_tokens becomes the restored prefix, snap_img_hash no_images, snap_in_slot false.
-size_t engine_take(Glm5Model& model, const std::vector<int32_t>& prompt, bool text_only,
+/// The longest stored prefix of `prompt` that stands in the request's ablate state back in the model (nothing
+/// reused yet, text only): the restored token count (0: none).  On a restore snap_tokens becomes the restored
+/// prefix, snap_img_hash no_images, snap_in_slot false.
+size_t engine_take(Glm5Model& model, const std::vector<int32_t>& prompt, bool text_only, bool ablate,
                    std::vector<int32_t>& snap_tokens, uint64_t& snap_img_hash, bool& snap_in_slot, uint64_t no_images);
 
 }  // namespace maya::core::glmpc

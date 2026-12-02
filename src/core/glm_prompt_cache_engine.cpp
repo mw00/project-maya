@@ -63,6 +63,13 @@ Store* store_of(Glm5Model& model) {
     return it->second->on() ? it->second.get() : nullptr;
 }
 
+// The state an entry is written and read in: the plain model or the ablated one, and for the ablated state the
+// direction itself (ablate_what()), so another direction's states are never taken for this one's.
+std::string state_of(Glm5Model& model, bool ablate) {
+    if (!ablate || !model.ablate_loaded()) return "ablate=0";
+    return "ablate=1 " + model.ablate_what();
+}
+
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -85,7 +92,7 @@ void engine_put(Glm5Model& model, const std::vector<int32_t>& snap_tokens, bool 
     // glm-dsa's caches are per position, so every prefix restores (spacing 0).  Flash keeps a recurrent state (the KDA
     // runs) and the indexer rings: it resumes only at the position it was saved at, which is this entry's end.
     if (model.geometry().arch != GlmArch::GlmDsa) a.spacing = (int64_t) snap_tokens.size();
-    const bool ok = s->put(snap_tokens, a, err, &stored);
+    const bool ok = s->put(snap_tokens, state_of(model, model.ablating()), a, err, &stored);
     if (!ok)
         std::fprintf(stderr, "glm prompt cache: storing a %zu-token state failed (%s)\n", snap_tokens.size(), err.c_str());
     else if (stored)
@@ -95,14 +102,14 @@ void engine_put(Glm5Model& model, const std::vector<int32_t>& snap_tokens, bool 
                      s->reclaimed_foreign() ? " (entries of another model or setting removed for room)" : "");
 }
 
-size_t engine_take(Glm5Model& model, const std::vector<int32_t>& prompt, bool text_only,
+size_t engine_take(Glm5Model& model, const std::vector<int32_t>& prompt, bool text_only, bool ablate,
                    std::vector<int32_t>& snap_tokens, uint64_t& snap_img_hash, bool& snap_in_slot, uint64_t no_images) {
     std::lock_guard<std::mutex> lk(g_mu);
     Store* s = store_of(model);
     if (s == nullptr || !text_only) return 0;
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
-    const size_t n = s->take(prompt, adapter_of(model), err);
+    const size_t n = s->take(prompt, state_of(model, ablate), adapter_of(model), err);
     if (n == 0) {
         if (!err.empty()) {
             std::fprintf(stderr, "glm prompt cache: a restore failed (%s) - the entry is removed, the prompt is read\n",

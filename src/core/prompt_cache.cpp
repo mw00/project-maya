@@ -43,10 +43,12 @@ bool ends_with(const std::string& s, const char* suf) {
 
 uint64_t hash_tokens(const int32_t* t, size_t n) { return fnv_u64(fnv_tokens(kFnvBasis, t, n), (uint64_t) n); }
 
-uint64_t entry_key(const std::vector<int32_t>& t, const std::string& identity) {
+uint64_t entry_key(const std::vector<int32_t>& t, const std::string& identity, const std::string& state) {
     uint64_t h = hash_tokens(t.data(), t.size());
     for (unsigned char c : identity) h = (h ^ c) * kFnvPrime;
-    return fnv_u64(h, (uint64_t) identity.size());
+    h = fnv_u64(h, (uint64_t) identity.size());
+    for (unsigned char c : state) h = (h ^ c) * kFnvPrime;
+    return fnv_u64(h, (uint64_t) state.size());
 }
 
 std::vector<uint64_t> block_chain(const std::vector<int32_t>& t) {
@@ -91,15 +93,17 @@ bool Store::write_meta(const Entry& e, std::string& err) const {
     const std::string tmp = e.meta() + ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        const uint64_t il = cfg_.identity.size(), nt = e.tokens.size();
-        f.write((const char*) &kMetaMagic2, 8);
+        const uint64_t il = cfg_.identity.size(), sl = e.state.size(), nt = e.tokens.size();
+        f.write((const char*) &kMetaMagic3, 8);
         f.write((const char*) &il, 8);
         f.write(cfg_.identity.data(), (std::streamsize) il);
+        f.write((const char*) &sl, 8);
+        f.write(e.state.data(), (std::streamsize) sl);
         f.write((const char*) &nt, 8);
         f.write((const char*) e.tokens.data(), (std::streamsize) (nt * sizeof(int32_t)));
         f.write((const char*) &e.spacing, 8);
         f.write((const char*) &e.bytes, 8);
-        f.write((const char*) &kMetaMagic2, 8);
+        f.write((const char*) &kMetaMagic3, 8);
         f.flush();
         if (!f) {
             err = "writing " + tmp + " failed";
@@ -115,13 +119,19 @@ bool Store::write_meta(const Entry& e, std::string& err) const {
 bool Store::read_meta(const std::string& path, Entry& e, bool& foreign) const {
     foreign = false;
     std::ifstream f(path, std::ios::binary);
-    uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
-    if (!f.read((char*) &m0, 8) || (m0 != kMetaMagic && m0 != kMetaMagic2) || !f.read((char*) &il, 8) ||
-        il > (1u << 20))
+    uint64_t m0 = 0, il = 0, sl = 0, nt = 0, m1 = 0;
+    if (!f.read((char*) &m0, 8) || (m0 != kMetaMagic && m0 != kMetaMagic2 && m0 != kMetaMagic3) ||
+        !f.read((char*) &il, 8) || il > (1u << 20))
         return false;
-    const bool v2 = m0 == kMetaMagic2;   // "GMPCACH2" carries the spacing; "GMPCACH1" restores every prefix
+    const bool v2 = m0 != kMetaMagic;   // "GMPCACH2"/"GMPCACH3" carry the spacing; "GMPCACH1" restores every prefix
+    const bool v3 = m0 == kMetaMagic3;  // "GMPCACH3" carries the state
     std::string id(il, '\0');
     if (!f.read(id.data(), (std::streamsize) il)) return false;
+    if (v3) {
+        if (!f.read((char*) &sl, 8) || sl > (1u << 20)) return false;
+        e.state.assign((size_t) sl, '\0');
+        if (!f.read(e.state.data(), (std::streamsize) sl)) return false;
+    }
     if (!f.read((char*) &nt, 8) || nt == 0 || nt > (1ull << 26)) return false;
     e.tokens.resize(nt);
     if (!f.read((char*) e.tokens.data(), (std::streamsize) (nt * sizeof(int32_t)))) return false;
@@ -132,7 +142,7 @@ bool Store::read_meta(const std::string& path, Entry& e, bool& foreign) const {
         foreign = true;
         return false;
     }
-    e.key = entry_key(e.tokens, cfg_.identity);
+    e.key = entry_key(e.tokens, cfg_.identity, e.state);
     e.chain = block_chain(e.tokens);
     return true;
 }
@@ -262,12 +272,13 @@ void Store::drop(size_t i) {
 }
 
 // ---------------------------------------------------------------- lookup / take
-Store::Match Store::lookup(const std::vector<int32_t>& prompt, const Adapter& a) const {
+Store::Match Store::lookup(const std::vector<int32_t>& prompt, const std::string& state, const Adapter& a) const {
     Match best;
     if (!on_ || prompt.empty()) return best;
     const std::vector<uint64_t> pc = block_chain(prompt);
     for (size_t i = 0; i < e_.size(); ++i) {
         const Entry& e = e_[i];
+        if (e.state != state) continue;   // an ablated state is not the plain one, nor another direction
         size_t b = 0;   // whole blocks in common (chained hashes), then the tokens inside the next block
         while (b < pc.size() && b < e.chain.size() && pc[b] == e.chain[b]) ++b;
         size_t lcp = b * kBlock;
@@ -290,8 +301,8 @@ Store::Match Store::lookup(const std::vector<int32_t>& prompt, const Adapter& a)
     return best;
 }
 
-size_t Store::take(const std::vector<int32_t>& prompt, const Adapter& a, std::string& err) {
-    const Match m = lookup(prompt, a);
+size_t Store::take(const std::vector<int32_t>& prompt, const std::string& state, const Adapter& a, std::string& err) {
+    const Match m = lookup(prompt, state, a);
     if (m.idx < 0) return 0;
     const Entry& e = e_[(size_t) m.idx];
     int64_t actual = 0;
@@ -305,12 +316,14 @@ size_t Store::take(const std::vector<int32_t>& prompt, const Adapter& a, std::st
 }
 
 // ---------------------------------------------------------------- put
-bool Store::put(const std::vector<int32_t>& tokens, const Adapter& a, std::string& err, bool* stored) {
+bool Store::put(const std::vector<int32_t>& tokens, const std::string& state, const Adapter& a, std::string& err,
+                bool* stored) {
     if (stored) *stored = false;
     if (!on_ || tokens.size() < cfg_.min_tokens) return true;
     // already held: an entry with these tokens as a prefix (the same conversation, or a longer one)
     for (size_t i = 0; i < e_.size(); ++i)
-        if (e_[i].tokens.size() >= tokens.size() && std::equal(tokens.begin(), tokens.end(), e_[i].tokens.begin())) {
+        if (e_[i].state == state && e_[i].tokens.size() >= tokens.size() &&
+            std::equal(tokens.begin(), tokens.end(), e_[i].tokens.begin())) {
             touch(i);
             return true;
         }
@@ -324,7 +337,8 @@ bool Store::put(const std::vector<int32_t>& tokens, const Adapter& a, std::strin
         return false;
     }
     Entry e;
-    e.key = entry_key(tokens, cfg_.identity);
+    e.key = entry_key(tokens, cfg_.identity, state);
+    e.state = state;
     e.stem = (fs::path(cfg_.dir) / entry_stem(e.key)).string();
     e.tokens = tokens;
     e.chain = block_chain(tokens);
@@ -342,7 +356,7 @@ bool Store::put(const std::vector<int32_t>& tokens, const Adapter& a, std::strin
     }
     // superseded: entries whose tokens are a prefix of the new one's
     for (size_t i = e_.size(); i-- > 0;)
-        if (e_[i].tokens.size() < tokens.size() &&
+        if (e_[i].state == state && e_[i].tokens.size() < tokens.size() &&
             std::equal(e_[i].tokens.begin(), e_[i].tokens.end(), tokens.begin()))
             drop(i);
     e.used = ++clock_;

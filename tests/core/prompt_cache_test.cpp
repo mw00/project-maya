@@ -121,7 +121,7 @@ void test_hash() {
     const auto cc = block_chain(c);
     check(cc[0] == ca[0] && cc[1] != ca[1] && cc[2] != ca[2], "a change in block 1 changes blocks 1.. (chained)");
     check(entry_stem(0x1234abcdull) == "pc-000000001234abcd", "entry name: pc-<16 hex>");
-    check(entry_key(a, "model-A") != entry_key(a, "model-B") && entry_key(a, "x") != hash_tokens(a.data(), a.size()),
+    check(entry_key(a, "model-A", "") != entry_key(a, "model-B", "") && entry_key(a, "x", "") != hash_tokens(a.data(), a.size()),
           "the entry key mixes in the identity: two identities never share a file");
 }
 
@@ -147,42 +147,42 @@ void test_store(const std::string& dir) {
     const std::vector<int32_t> A = cat(sys, seq(600, 50000)), B = cat(sys, seq(900, 60000));
     m.state = A;
     bool stored = false;
-    check(s.put(A, m.adapter(), err, &stored) && stored && s.entries().size() == 1 && m.saves == 1, "stores conversation A");
+    check(s.put(A, "", m.adapter(), err, &stored) && stored && s.entries().size() == 1 && m.saves == 1, "stores conversation A");
     m.state = B;
-    check(s.put(B, m.adapter(), err, &stored) && stored && s.entries().size() == 2, "stores conversation B");
+    check(s.put(B, "", m.adapter(), err, &stored) && stored && s.entries().size() == 2, "stores conversation B");
     // a new chat with the same system prompt: the longest prefix is the system prompt (from either; most recent B)
     const std::vector<int32_t> C = cat(sys, seq(50, 70000));
-    Store::Match mc = s.lookup(C, m.adapter());
+    Store::Match mc = s.lookup(C, "", m.adapter());
     check(mc.idx >= 0 && mc.lcp == 2000 && mc.restore == 1999 && s.entries()[(size_t) mc.idx].tokens == B,
           "a new chat sharing the 2000-token system prompt: restore 1999, from the most recent entry");
     // continuing A: the whole of A
     const std::vector<int32_t> A2 = cat(A, seq(30, 80000));
     m.restored.clear();
-    const size_t got = s.take(A2, m.adapter(), err);
+    const size_t got = s.take(A2, "", m.adapter(), err);
     check(got == A.size() && m.restored == A, "A's next turn: all " + std::to_string(A.size()) + " tokens restored");
-    check(s.lookup(seq(63, 100), m.adapter()).idx < 0, "a prompt sharing under min_tokens (64): nothing");
-    check(s.lookup(seq(3000, 900000), m.adapter()).idx < 0, "an unrelated prompt: nothing");
+    check(s.lookup(seq(63, 100), "", m.adapter()).idx < 0, "a prompt sharing under min_tokens (64): nothing");
+    check(s.lookup(seq(3000, 900000), "", m.adapter()).idx < 0, "an unrelated prompt: nothing");
     // dedupe: storing A again, or a prefix of A, touches A
     m.saves = 0;
     m.state = A;
-    check(s.put(A, m.adapter(), err, &stored) && !stored && m.saves == 0, "storing A again: no write");
+    check(s.put(A, "", m.adapter(), err, &stored) && !stored && m.saves == 0, "storing A again: no write");
     const std::vector<int32_t> A_pre(A.begin(), A.begin() + 2300);
-    check(s.put(A_pre, m.adapter(), err, &stored) && !stored && m.saves == 0, "storing a prefix of A: no write");
+    check(s.put(A_pre, "", m.adapter(), err, &stored) && !stored && m.saves == 0, "storing a prefix of A: no write");
     // supersession: a continuation of B replaces B
     m.state = cat(B, seq(400, 61000));
-    check(s.put(m.state, m.adapter(), err, &stored) && stored && s.entries().size() == 2,
+    check(s.put(m.state, "", m.adapter(), err, &stored) && stored && s.entries().size() == 2,
           "B continued: the new entry supersedes B (2 entries)");
     bool b_gone = true;
     for (const Entry& e : s.entries()) b_gone = b_gone && e.tokens != B;
-    check(b_gone && !fs::exists(fs::path(dir) / (entry_stem(entry_key(B, conf(dir).identity)) + ".bin")),
+    check(b_gone && !fs::exists(fs::path(dir) / (entry_stem(entry_key(B, conf(dir).identity, "")) + ".bin")),
           "B's files are removed");
     // a prompt that diverges inside the first block
     std::vector<int32_t> D = A;
     D[40] = -7;
-    check(s.lookup(D, m.adapter()).idx < 0, "diverging at token 40 (restore 39, under min_tokens 64): nothing");
+    check(s.lookup(D, "", m.adapter()).idx < 0, "diverging at token 40 (restore 39, under min_tokens 64): nothing");
     std::vector<int32_t> E2 = A;
     E2[1500] = -7;
-    const Store::Match me = s.lookup(E2, m.adapter());
+    const Store::Match me = s.lookup(E2, "", m.adapter());
     check(me.lcp == 1500 && me.restore == 1499, "diverging at 1500 inside block 5: lcp 1500, restore 1499");
 }
 
@@ -199,15 +199,15 @@ void test_lru(const std::string& dir) {
     for (int i = 0; i < 3; ++i) {
         conv.push_back(seq(200, 1000 * (i + 1)));
         m.state = conv.back();
-        s.put(conv.back(), m.adapter(), err);
+        s.put(conv.back(), "", m.adapter(), err);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));   // distinct .meta times
     }
     // use conv[0]: then conv[1] is the least recently used
-    check(s.take(cat(conv[0], {1, 2, 3}), m.adapter(), err) == 200, "conv 0 restored (now the most recent)");
+    check(s.take(cat(conv[0], {1, 2, 3}), "", m.adapter(), err) == 200, "conv 0 restored (now the most recent)");
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     conv.push_back(seq(200, 9000));
     m.state = conv.back();
-    s.put(conv.back(), m.adapter(), err);
+    s.put(conv.back(), "", m.adapter(), err);
     std::vector<std::vector<int32_t>> have;
     for (const Entry& e : s.entries()) have.push_back(e.tokens);
     const auto holds = [&](const std::vector<int32_t>& t) {
@@ -223,7 +223,7 @@ void test_lru(const std::string& dir) {
     s2.open(c, log);
     conv.push_back(seq(200, 12000));
     m.state = conv.back();
-    s2.put(conv.back(), m.adapter(), err);
+    s2.put(conv.back(), "", m.adapter(), err);
     have.clear();
     for (const Entry& e : s2.entries()) have.push_back(e.tokens);
     check(s2.entries().size() == 3 && !holds(conv[2]) && holds(conv[0]) && holds(conv[3]) && holds(conv[4]),
@@ -236,7 +236,7 @@ void test_lru(const std::string& dir) {
     s3.open(cb, log);
     conv.push_back(seq(200, 15000));
     m.state = conv.back();
-    s3.put(conv.back(), m.adapter(), err);
+    s3.put(conv.back(), "", m.adapter(), err);
     check(s3.entries().size() == 2 && s3.total_bytes() <= cb.cap_bytes, "byte cap of 2.5 entries: 2 kept");
 }
 
@@ -249,11 +249,11 @@ void test_refusal(const std::string& dir) {
         Store s;
         s.open(conf(dir), log);
         m.state = seq(300, 5);
-        s.put(m.state, m.adapter(), err);
+        s.put(m.state, "", m.adapter(), err);
     }
     Store other;
     other.open(conf(dir, "model-A fp=1,2,3 | rotated index keys"), log);
-    check(other.entries().empty() && other.refused_foreign() == 1 && other.lookup(cat(seq(300, 5), {9}), m.adapter()).idx < 0,
+    check(other.entries().empty() && other.refused_foreign() == 1 && other.lookup(cat(seq(300, 5), {9}), "", m.adapter()).idx < 0,
           "another identity (e.g. the B14.11 rotation bit): the entry is refused: " + log);
     size_t files = 0;
     for (const auto& de : fs::directory_iterator(dir)) files += de.path().filename().string().rfind("pc-", 0) == 0;
@@ -263,7 +263,7 @@ void test_refusal(const std::string& dir) {
         Store s;
         s.open(conf(dir), log);
         m.state = seq(300, 77);
-        s.put(m.state, m.adapter(), err);
+        s.put(m.state, "", m.adapter(), err);
         const std::string bin = s.entries().back().bin();
         std::ofstream(bin, std::ios::app) << "trailing";   // the .bin no longer matches its .meta's size
         std::ofstream(fs::path(dir) / "pc-00000000000000cc.meta") << "not a meta";
@@ -288,10 +288,10 @@ void test_foreign_caps(const std::string& dir) {
         Store a;   // identity A: two entries, the first one older
         a.open(conf(dir), log);
         m.state = same;
-        a.put(m.state, m.adapter(), err);
+        a.put(m.state, "", m.adapter(), err);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         m.state = seq(300, 40000);
-        a.put(m.state, m.adapter(), err);
+        a.put(m.state, "", m.adapter(), err);
     }
     StoreConfig cb = conf(dir, "model-A | another engine version");
     cb.max_entries = 3;
@@ -301,13 +301,13 @@ void test_foreign_caps(const std::string& dir) {
           "identity B sees A's 2 entries as foreign and counts their bytes: " + log);
     m.state = same;   // the same tokens under B: another file, A's stays
     bool stored = false;
-    check(b.put(m.state, m.adapter(), err, &stored) && stored && b.foreign_entries() == 2 && b.reclaimed_foreign() == 0,
+    check(b.put(m.state, "", m.adapter(), err, &stored) && stored && b.foreign_entries() == 2 && b.reclaimed_foreign() == 0,
           "B stores the same conversation as A under its own name (A's entry untouched)");
     size_t files = 0;
     for (const auto& de : fs::directory_iterator(dir)) files += de.path().filename().string().rfind("pc-", 0) == 0;
     check(files == 6, "3 entries on disk (A's two and B's)");
     m.state = seq(300, 70000);   // a 4th entry with an entry cap of 3: A's OLDEST goes, not B's
-    check(b.put(m.state, m.adapter(), err, &stored) && stored && b.entries().size() == 2 && b.foreign_entries() == 1 &&
+    check(b.put(m.state, "", m.adapter(), err, &stored) && stored && b.entries().size() == 2 && b.foreign_entries() == 1 &&
               b.reclaimed_foreign() == 1 && b.evicted() == 0,
           "the entry cap is directory-wide: a foreign entry is removed first (B keeps both of its own)");
     Store a2;
@@ -320,7 +320,7 @@ void test_foreign_caps(const std::string& dir) {
     Store b2;
     b2.open(cb, log);
     m.state = seq(300, 90000);
-    check(b2.put(m.state, m.adapter(), err, &stored) && stored && b2.foreign_entries() == 0 && b2.entries().size() == 3 &&
+    check(b2.put(m.state, "", m.adapter(), err, &stored) && stored && b2.foreign_entries() == 0 && b2.entries().size() == 3 &&
               b2.total_bytes() <= cb.cap_bytes,
           "the byte cap counts foreign bytes: A's last entry is reclaimed before any of B's");
     // the free-space floor: nothing is stored below it
@@ -330,7 +330,7 @@ void test_foreign_caps(const std::string& dir) {
     c.open(cf, log);
     m.state = seq(300, 110000);
     err.clear();
-    check(!c.put(m.state, m.adapter(), err, &stored) && !stored && c.entries().empty() && !err.empty() &&
+    check(!c.put(m.state, "", m.adapter(), err, &stored) && !stored && c.entries().empty() && !err.empty() &&
               c.foreign_entries() == 0,
           "under the free-space floor: other identities' entries removed, then nothing stored (an error)");
     check(config_env("x").min_free_bytes == kMinFreeBytes, "config_env: the 8 GB floor of the slots");
@@ -344,13 +344,13 @@ void test_failed_load(const std::string& dir) {
     s.open(conf(dir), log);
     Fake m;
     m.state = seq(500, 3);
-    s.put(m.state, m.adapter(), err);
+    s.put(m.state, "", m.adapter(), err);
     m.fail_load = true;
     err.clear();
-    const size_t n = s.take(cat(m.state, {1}), m.adapter(), err);
+    const size_t n = s.take(cat(m.state, {1}), "", m.adapter(), err);
     check(n == 0 && !err.empty() && s.entries().empty(), "a failed load: nothing restored, the entry removed (" + err + ")");
     Store off;
-    check(!off.open(conf(""), log) && !off.on() && off.lookup(seq(1000, 1), m.adapter()).idx < 0, "an empty directory setting: off");
+    check(!off.open(conf(""), log) && !off.on() && off.lookup(seq(1000, 1), "", m.adapter()).idx < 0, "an empty directory setting: off");
 }
 
 void test_marks(const std::string& dir) {
@@ -365,13 +365,13 @@ void test_marks(const std::string& dir) {
         m.state = seq(200, 1);
         Store::Adapter a = m.adapter();
         a.spacing = spacing;
-        const bool ok = s.open(conf(d), log) && s.on() && s.put(m.state, a, err, &stored) && stored;
+        const bool ok = s.open(conf(d), log) && s.on() && s.put(m.state, "", a, err, &stored) && stored;
         std::vector<int32_t> cont = m.state;
         cont.push_back(999);   // the prompt continues the entry: its end is always a mark
         std::vector<int32_t> div = seq(150, 1);
         div.push_back(999);    // shares 150 tokens, then diverges: restore 149 before the clamp
-        const size_t end = ok ? s.lookup(cont, a).restore : 0;
-        const Store::Match md = ok ? s.lookup(div, a) : Store::Match{};
+        const size_t end = ok ? s.lookup(cont, "", a).restore : 0;
+        const Store::Match md = ok ? s.lookup(div, "", a) : Store::Match{};
         return std::make_pair(end, md.idx < 0 ? (size_t) 0 : md.restore);
     };
     auto r = probe(dir + "/s64", 64);
@@ -380,6 +380,32 @@ void test_marks(const std::string& dir) {
     check(r.first == 200 && r.second == 149, "spacing 0: the end restores (200), a divergence at 150 restores 149");
     r = probe(dir + "/s256", 256);
     check(r.first == 200 && r.second == 0, "spacing 256: the end restores (200), a divergence at 150 has no mark");
+}
+
+void test_states(const std::string& dir) {
+    std::printf("[3c. states: the ablated and plain caches side by side]\n");
+    fs::remove_all(dir);
+    Fake m;
+    Store s;
+    std::string log, err;
+    bool stored = false;
+    check(s.open(conf(dir), log) && s.on(), "states: opens");
+    m.state = seq(200, 1);
+    check(s.put(m.state, "ablate=0", m.adapter(), err, &stored) && stored, "the plain state is stored");
+    check(s.put(m.state, "ablate=1 dir=d1", m.adapter(), err, &stored) && stored, "the ablated state of the same tokens too");
+    check(s.entries().size() == 2, "one folder holds both states");
+    std::vector<int32_t> p = m.state;
+    p.push_back(999);
+    const Store::Match mp = s.lookup(p, "ablate=0", m.adapter());
+    const Store::Match ma = s.lookup(p, "ablate=1 dir=d1", m.adapter());
+    check(mp.idx >= 0 && ma.idx >= 0 && mp.idx != ma.idx, "a lookup takes its own state's entry");
+    check(s.lookup(p, "ablate=1 dir=d2", m.adapter()).idx < 0, "another direction's state is not reused");
+    std::vector<int32_t> longer = seq(300, 1);   // its first 200 tokens are m.state's
+    check(s.put(longer, "ablate=0", m.adapter(), err, &stored) && stored, "a longer plain entry is stored");
+    check(s.entries().size() == 2, "the shorter plain entry was superseded, the ablated one kept");
+    check(s.lookup(cat(m.state, {7}), "ablate=1 dir=d1", m.adapter()).idx >= 0, "the ablated entry is still there");
+    check(s.lookup(cat(m.state, {7}), "ablate=0", m.adapter()).restore == 199,
+          "the plain lookup finds the longer entry (it diverges at 200)");
 }
 
 }  // namespace
@@ -393,6 +419,7 @@ int main() {
     test_restore_len();
     test_store(base + "/a");
     test_marks(base + "/m");
+    test_states(base + "/s");
     test_lru(base + "/b");
     test_refusal(base + "/c");
     test_foreign_caps(base + "/e");

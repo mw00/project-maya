@@ -16,9 +16,10 @@
 //
 // Files per entry: pc-<16 hex>.bin (the engine's payload, written by Adapter::save) and pc-<16 hex>.meta (this store's
 // record).  The name is entry_key(): the 64-bit hash of the entry's tokens (FNV-1a over the int32 ids, length mixed
-// in) with the model identity mixed in, so storing the same conversation twice touches one entry.  The .meta holds:
-// magic "GMPCACH1", the model identity, the tokens, the .bin's size, the magic again.  Both files are written under
-// .tmp names and renamed, the .meta last.
+// in) with the model identity and the state mixed in, so storing the same conversation twice touches one entry, and
+// its ablated and plain states are entries of their own.  The .meta holds: magic "GMPCACH3", the model identity, the
+// state, the tokens, the spacing, the .bin's size, the magic again.  A "GMPCACH1"/"GMPCACH2" file reads as the empty
+// state.  An entry is restored only in the state it was written in: an ablated conversation is not a plain one.
 //
 // Lookup: every entry keeps a chain of block hashes (h_b = the hash of tokens [0, (b + 1) * kBlock)); a prompt's chain
 // is compared block by block (no token compare for entries that diverge in their first block), then the common
@@ -56,11 +57,12 @@ namespace maya::promptcache {
 constexpr size_t kBlock = 256;                     // tokens per chained block hash
 constexpr uint64_t kMetaMagic = 0x3148434143504d47ull;   // "GMPCACH1" (before spacing)
 constexpr uint64_t kMetaMagic2 = 0x3248434143504d47ull;  // "GMPCACH2" (with spacing)
+constexpr uint64_t kMetaMagic3 = 0x3348434143504d47ull;  // "GMPCACH3" (with the state: ablated or not)
 
 /// FNV-1a 64 over the token ids (little-endian bytes), then the count.
 uint64_t hash_tokens(const int32_t* t, size_t n);
-/// An entry's key (its file name): hash_tokens with the model identity's bytes and length mixed in.
-uint64_t entry_key(const std::vector<int32_t>& t, const std::string& identity);
+/// An entry's key (its file name): hash_tokens with the model identity's and the state's bytes and lengths mixed in.
+uint64_t entry_key(const std::vector<int32_t>& t, const std::string& identity, const std::string& state);
 /// put()'s free-space floor in config_env (the conversation slots' 8 GB).
 constexpr uint64_t kMinFreeBytes = 8ull << 30;
 /// h_b for every complete block: the hash of tokens [0, (b + 1) * kBlock), chained (h_b = mix(h_{b-1}, block b)).
@@ -87,6 +89,7 @@ struct Entry {
     std::vector<int32_t> tokens;
     std::vector<uint64_t> chain;
     int64_t spacing = 0;               // tokens between the positions a restore may land on (0: every prefix)
+    std::string state;                 // "ablate=0" or "ablate=1 <the direction>": restored only in its own state
     uint64_t used = 0;                 // LRU clock (larger: more recent)
     std::string bin() const { return stem + ".bin"; }
     std::string meta() const { return stem + ".meta"; }
@@ -121,14 +124,15 @@ public:
     };
     /// The entry with the longest restore for this prompt (ties: the most recently used).  idx -1: none at least
     /// min_tokens long.
-    Match lookup(const std::vector<int32_t>& prompt, const Adapter& a) const;
+    Match lookup(const std::vector<int32_t>& prompt, const std::string& state, const Adapter& a) const;
     /// lookup + load + touch.  The restored token count (0: nothing restored; err says why when a load failed, and
     /// that entry is removed).
-    size_t take(const std::vector<int32_t>& prompt, const Adapter& a, std::string& err);
+    size_t take(const std::vector<int32_t>& prompt, const std::string& state, const Adapter& a, std::string& err);
     /// Stores the state of `tokens` (the model stands at tokens.size()): skipped (true, *stored false) when shorter
     /// than min_tokens or already held by an entry that has them as a prefix (that entry is touched); otherwise
     /// written through the adapter, superseded entries removed, then LRU eviction to the caps.
-    bool put(const std::vector<int32_t>& tokens, const Adapter& a, std::string& err, bool* stored = nullptr);
+    bool put(const std::vector<int32_t>& tokens, const std::string& state, const Adapter& a, std::string& err,
+             bool* stored = nullptr);
     /// Marks entry i used now (and its .meta's time).
     void touch(size_t i);
 
