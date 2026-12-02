@@ -1421,6 +1421,18 @@ INK_OTHER_TEXT = ("<|content_tool_error|>", "<|content_invoke_tool_text|>")
 # Inkling 2, thinking off with the answer's text segment opened by the prompt (InklingRewriter's `note`): how much of
 # that first segment is held while it may still be the model's note of its reasoning.  A longer one is the answer's.
 IK2_NOTE_MAX = 1024
+# ... and how such a note opens: the model writes it in English, about the request ("The user is asking ...", "The
+# user wants ..."), whatever the conversation's language - every note recorded or sampled so far.  A first segment
+# that opens any other way is the answer's own text and goes out with its first piece, so an answer's first token
+# waits for nothing but the prompt; one that opens as a note does is held as above.
+IK2_NOTE_OPENINGS = ("The user",)
+
+
+def ik2_may_be_note(text: str) -> bool:
+    """Whether a first text segment that reads `text` so far may still be the model's note of its reasoning: nothing
+    but blanks yet, or what stands there opens as a note does (or is still the beginning of such an opening)."""
+    t = text.lstrip()
+    return not t or any(t.startswith(o) or o.startswith(t) for o in IK2_NOTE_OPENINGS)
 
 
 class InklingRewriter:
@@ -1442,7 +1454,8 @@ class InklingRewriter:
     segment is held while it may be that note.  Another model message after it makes it the reasoning, read as with
     thinking on (open until the next segment: </think> at its text, THINK_AGAIN never twice, a call closes it).  The
     answer's end, a line break in it or IK2_NOTE_MAX characters make it the answer's text, as it always was (release()
-    lets it go early).  The answer's text is the same either way; only when it goes out differs."""
+    lets it go early) - and so does an opening no note has (ik2_may_be_note): an answer that does not begin as a note
+    does streams from its first token.  The answer's text is the same either way; only when it goes out differs."""
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
@@ -1501,8 +1514,10 @@ class InklingRewriter:
                 self.armed = False   # (no segment of its own to hold)
             return (self._close() + s) if self.mode == "text" else ""
         if self.note is not None and self.mode == "text":
-            self.note += s           # (the held segment: a line break or IK2_NOTE_MAX makes it the answer's text)
-            return self.release() if "\n" in s or len(self.note) >= IK2_NOTE_MAX else ""
+            # (the held segment: a line break, IK2_NOTE_MAX or an opening no note has makes it the answer's text)
+            self.note += s
+            done = "\n" in s or len(self.note) >= IK2_NOTE_MAX or not ik2_may_be_note(self.note)
+            return self.release() if done else ""
         return s if self.mode in ("think", "text") else ""
 
     def _close(self) -> str:
