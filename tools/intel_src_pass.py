@@ -228,6 +228,10 @@ KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1656, 2778), "src/kernels/cuda/glm
 # pass.  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
 # properties that has no Intel answer.
 LINE_PATCH = {
+    "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
+        (1149, "const auto st = model.fast_stats();",
+         "const auto st = model.fast_stats(); maya::sycl_compat::glm::held_line(model);"),
+    ),
     "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
         (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
         (901, "const int halves = ", "    const int halves = 0;", True),
@@ -239,11 +243,30 @@ LINE_PATCH = {
          "else idx_score_kernel<false><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);"),
     ),
     "src/kernels/cuda/glm_fast.cu": (   # (a counter in device memory: no Intel form yet - the count reads 0)
+        # (the waits for the host's answers: the polled value read from memory at every poll)
+        (4589, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (4618, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (4640, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (4696, "while (((r->ready[i] >> bit) & 1u) == 0u) {",
+         "while (((maya::sycl_compat::glm::host_written(r->ready[i]) >> bit) & 1u) == 0u) {"),
+        (4820, "while (a->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(a->seq) != s_need) {"),
+        # (the launching thread waits for the host's answer, then the wait kernel starts - maya_glm_sycl.h, host_gate)
+        (7188, "moe_wait_kernel<<<", "maya::sycl_compat::glm::host_gate(s, d.wait_seq, &((const MoeResponse*) d.resp)->seq); moe_wait_kernel<<<"),
+        (7194, "moe_cpu_wait_streams_kernel<<<",
+         "maya::sycl_compat::glm::host_gate(s, d.cpu_seq, &((const CpuAnswer*) d.cpu_ans)->seq); moe_cpu_wait_streams_kernel<<<"),
+        (7204, "moe_cpu_wait_kernel<<<", "maya::sycl_compat::glm::host_gate(s, d.cpu_seq, &((const CpuAnswer*) d.cpu_ans)->seq); moe_cpu_wait_kernel<<<"),
+        (7273, "moe_wait_fetch_kernel<<<",
+         "maya::sycl_compat::glm::host_gate(s, d.wait_seq, &((const MoeResponse*) d.resp)->seq); moe_wait_fetch_kernel<<<"),
         (5790, "atomicAdd(&g_argmax_nonfinite, 1u);", "(void) 0;"),
         (7903, "cudaMemcpyFromSymbol(&n, g_argmax_nonfinite, sizeof n) != cudaSuccess", "true"),
     ),
     "src/core/glm_fast_path.cu": (
+        # (the DXGI adapter that is the device: by its name - the Intel device properties carry no LUID)
+        (115, "std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0",
+         "maya::sycl_compat::glm::same_adapter(desc, prop)"),
         (181, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
+        # (a disk miss's chunks sent on as they land: the fetch kernel would poll the host for each - off unless asked)
+        (6052, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
         (182, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
         (183, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
         (8105, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),

@@ -205,3 +205,101 @@ inline cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t h, cublasOperatio
     return maya::sycl_compat::gemm(h, ta, tb, m, n, k, *alpha, A, CUDA_R_32F, lda, a_stride, B, CUDA_R_32F, ldb,
                                    b_stride, *beta, C, CUDA_R_32F, ldc, c_stride, batch);
 }
+
+// ---- a failure the runtime throws (a kernel the driver's compiler refuses, a launch it cannot place, memory it
+// cannot give) and nothing catches: its message before the program stops, where CUDA would have returned an error
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+namespace maya::sycl_compat::glm {
+struct UncaughtNote {
+    UncaughtNote() {
+        std::set_terminate([] {
+            if (std::exception_ptr e = std::current_exception()) {
+                try {
+                    std::rethrow_exception(e);
+                } catch (const std::exception& x) {
+                    std::fprintf(stderr, "maya (Intel): stopped on an uncaught error: %s\n", x.what());
+                } catch (...) {
+                    std::fprintf(stderr, "maya (Intel): stopped on an uncaught error of an unknown kind\n");
+                }
+            }
+            std::fflush(stderr);
+            std::abort();
+        });
+    }
+};
+inline const UncaughtNote uncaught_note{};
+}  // namespace maya::sycl_compat::glm
+
+// ---- Windows: the RAM tier's "pinned" memory is USM host memory, which the driver makes resident for the card at
+// every launch - Windows bounds it by the process's system-memory budget for that adapter (a launch past it fails
+// with "out of device memory", long after the allocation was given).  The engine already sizes the tier under that
+// budget where it can read it (DXGI, the adapter found by its LUID); these device properties carry no LUID, so the
+// Intel copy finds the adapter by its name (tools/intel_src_pass.py, LINE_PATCH).
+#include <cstring>
+namespace maya::sycl_compat::glm {
+template <class Desc, class Prop>
+inline bool same_adapter(const Desc& d, const Prop& p) {
+    char n[sizeof d.Description / sizeof d.Description[0]];
+    size_t i = 0;
+    for (; i + 1 < sizeof n && d.Description[i] != 0; ++i) n[i] = (char) d.Description[i];
+    n[i] = 0;
+    return std::strcmp(n, p.name) == 0;
+}
+
+// ---- one plain line at the start: where the model is held (the engine's own tiers, as it sized them)
+template <class Model>
+inline void held_line(const Model& m) {
+    const auto st = m.fast_stats();
+    double dense = 0.0;
+    for (const auto& r : m.vram_report()) dense += (double) r.weights / 1073741824.0;
+    const double drive = st.all_gb > st.pool_gb + st.ram_gb ? st.all_gb - st.pool_gb - st.ram_gb : 0.0;
+    std::fprintf(stderr, "maya (Intel): the model is held: %.1f GiB in VRAM (dense weights %.1f, experts %.1f), %.1f GiB "
+                         "of experts in RAM, %.1f GiB of experts read from the drive when a token needs them\n",
+                 dense + st.pool_gb, dense, st.pool_gb, st.ram_gb, drive);
+}
+}  // namespace maya::sycl_compat::glm
+
+// ---- the decode's hand-offs between the card and the host
+// "is this stream's work done?" asked without waiting: the compat layer answers by waiting, and the GLM engine asks
+// while a kernel of that stream waits for the asking thread's own answer
+namespace maya::sycl_compat::glm {
+inline cudaError_t stream_query(cudaStream_t s) {
+    return event_done(queue_of(s).ext_oneapi_submit_barrier()) ? cudaSuccess : cudaErrorNotReady;
+}
+// a value the host writes while the kernel polls it: read from memory at every poll (the kernels' polls sit beside a
+// clock read on CUDA; without one the read may be taken out of the loop) - tools/intel_src_pass.py, LINE_PATCH
+template <class T>
+__forceinline__ T host_written(const T& x) { return *(const volatile T*) &x; }
+}  // namespace maya::sycl_compat::glm
+#define cudaStreamQuery(s) (::maya::sycl_compat::glm::stream_query((s)))
+
+// ---- a kernel that waits for the host's answer.  On CUDA the decode's wait kernels poll host-mapped memory until
+// the service thread has written its answer.  On an Intel card a running kernel does not see what the host writes
+// meanwhile (measured on an Arc B580: the kernel polled forever with the answer in place) - what is there when the
+// kernel starts is what it reads.  So on Intel the launching thread does the waiting: the stream's work so far is
+// awaited, the sequence number the route asked an answer for is read back, and the wait kernel is launched once the
+// host's answer carries it (tools/intel_src_pass.py, LINE_PATCH: in front of each wait kernel's launch).
+#include <chrono>
+#include <thread>
+namespace maya::sycl_compat::glm {
+inline void host_gate(cudaStream_t s, const unsigned int* need_dev, const volatile unsigned int* answer_host) {
+    if (need_dev == nullptr || answer_host == nullptr) return;
+    unsigned int need = 0;
+    queue_of(s).memcpy(&need, need_dev, sizeof need).wait();
+    if (need == 0u) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (unsigned n = 0; *answer_host != need; ++n) {
+        if ((n & 1023u) == 1023u) {
+            std::this_thread::yield();
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(120)) {
+                std::fprintf(stderr, "maya (Intel): the host's answer %u did not come in 120 s (it holds %u)\n", need,
+                             (unsigned) *answer_host);
+                std::fflush(stderr);
+                std::abort();
+            }
+        }
+    }
+}
+}  // namespace maya::sycl_compat::glm

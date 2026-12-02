@@ -259,6 +259,9 @@ if(MAYA_ENABLE_SYCL)
   target_include_directories(glm_sycl_base INTERFACE include/maya/sycl_compat/glm ${_glm_sycl_src}/include include
                              third_party/ggml src/core src/kernels/cuda src/prefill)
   target_link_libraries(glm_sycl_base INTERFACE maya_sycl_runtime)
+  # (a block's run-time sized shared array: the compat layer's fixed size is 32 KB; the GLM decode's split attention
+  #  asks 34 KB and its wider form 40 KB - CUDA's own limit without an opt-in is 48 KB)
+  target_compile_definitions(glm_sycl_base INTERFACE MAYA_SYCL_DYN_SHARED_BYTES=40960)
   if(MSVC)
     target_compile_options(glm_sycl_base INTERFACE /FImaya_glm_sycl.h)
   else()
