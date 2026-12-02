@@ -6,6 +6,7 @@
 //  - a tile is up to 64 rows: a block still makes 128 rows of the expert FP16 a step, a wave multiplies them with two
 //    groups of 16 of the tile's rows (each product's weights read from shared memory once for both), and a group with
 //    no row is skipped;
+//  - a tile of up to 16 rows: the four waves share its products (none waits idle);
 //  - IQ1_S / IQ2_XXS: the grid lies in the block's shared memory (8 KB / 2 KB, copied at its start) and a 256-value
 //    block's bytes are loaded once for its four steps.
 // Every sum is the old kernel's: the same FP16 values (rm_iq1_group / rm_iq2_group on the same lut), the same
@@ -104,8 +105,13 @@ __global__ void __launch_bounds__(128) experts_rdna_pf_kernel(const uint8_t* con
     const uint4* xsrc = (const uint4*) (x16 + (size_t) (row0 + (xok ? xr : 0)) * K + xc);
     const int nk = K / kRmBK;
     // the wave's rows: group g is rows m0 + 16 g .. + 15 of the tile; how many of its groups hold a row
-    const int m0 = 16 * G * mh;
-    const int ng = nrows <= m0 ? 0 : (G == 2 && nrows > m0 + 16 ? 2 : 1);
+    // (a tile of up to 16 rows on the 32-row kernel: its one group of rows goes to all four waves - each takes half
+    //  of the weight rows its pair nh holds (gate group mh with up group mh; down groups 2 mh and 2 mh + 1) - where
+    //  two waves did all 16 products a step and two waited at the barrier.  A sum stays one wave's, in its order)
+    const bool sm = G == 1 && nrows <= 16;
+    const int m0 = sm ? 0 : 16 * G * mh;
+    const int ng = sm ? 1 : nrows <= m0 ? 0 : (G == 2 && nrows > m0 + 16 ? 2 : 1);
+    auto mine = [&](int j) __attribute__((always_inline)) { return !sm || (GU ? (j & 1) == mh : (j >> 1) == mh); };
     uint4 xv[XV];
 #pragma unroll
     for (int i = 0; i < XV; ++i) xv[i] = xok ? xsrc[i] : make_uint4(0u, 0u, 0u, 0u);
@@ -140,6 +146,7 @@ __global__ void __launch_bounds__(128) experts_rdna_pf_kernel(const uint8_t* con
                 const wmma_h16 a0 = rm_frag(Xs + (m0 + (lane & 15)) * kRmLd + kk * 16);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
+                    if (!mine(j)) continue;
                     const int wr = GU ? (j < 2 ? 32 * nh + 16 * j : 64 + 32 * nh + 16 * (j - 2)) : 64 * nh + 16 * j;
                     acc[j] = wmma_f16(a0, rm_frag(Ws + (wr + (lane & 15)) * kRmLd + kk * 16), acc[j]);
                 }
@@ -194,6 +201,7 @@ __global__ void __launch_bounds__(128) experts_rdna_pf_kernel(const uint8_t* con
         if constexpr (GU) {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
+                if (!mine(j)) continue;
                 const int col = blockIdx.x * 64 + 32 * nh + 16 * j + (lane & 15);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -208,6 +216,7 @@ __global__ void __launch_bounds__(128) experts_rdna_pf_kernel(const uint8_t* con
         } else {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
+                if (!mine(j)) continue;
                 const int col = blockIdx.x * 128 + 64 * nh + 16 * j + (lane & 15);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
