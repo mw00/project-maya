@@ -1,23 +1,23 @@
-// src/kernels/cuda/glm_batch.cu - see include/strata/kernels/glm_batch.hpp.
+// src/kernels/cuda/glm_batch.cu - see include/maya/kernels/glm_batch.hpp.
 //
 // Every kernel here is the batched twin of a one-token kernel in glm_fast.cu with the same per-token arithmetic
 // (same operation order where the order is observable), so a prompt read in chunks leaves the state the token path
 // would have left up to float rounding - the projections around them (FP16 tensor-core GEMMs instead of q8_1 dot
 // products) are where the two paths really differ, as llama.cpp's batched and one-token paths do.
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // rocWMMA (the f16q prompt attention) knows gfx11 and gfx12 only: its config.hpp stops a device pass for any other
 // architecture (RDNA 2, gfx1030) with a static_assert, so that pass leaves it out and compiles the f16q kernel empty -
 // a GPU without WMMA never takes f16q (glm_prefill.cu's mla_attn_path).  The host pass reads it only when the build
-// targets WMMA-capable archs (hip_backend.cmake's STRATA_HAS_WMMA) - an RDNA 2-only build skips the include entirely,
+// targets WMMA-capable archs (hip_backend.cmake's MAYA_HAS_WMMA) - an RDNA 2-only build skips the include entirely,
 // so it links without the rocWMMA headers (ROCm 7 no longer ships them).
-#if (!(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__) && STRATA_HAS_WMMA) || \
+#if (!(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__) && MAYA_HAS_WMMA) || \
     ((defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)))
-#define STRATA_ROCWMMA 1
+#define MAYA_ROCWMMA 1
 #else
-#define STRATA_ROCWMMA 0
+#define MAYA_ROCWMMA 0
 #endif
-#if STRATA_ROCWMMA
+#if MAYA_ROCWMMA
 // The HIP bf16/fp8 headers rocWMMA pulls in define the __shfl_*_sync names that the force-included hip_compat macros
 // remap; hide the macros while they are read.
 #pragma push_macro("__shfl_xor_sync")
@@ -35,13 +35,13 @@
 #pragma pop_macro("__shfl_sync")
 #endif
 #endif
-#include "strata/kernels/glm_batch.hpp"
+#include "maya/kernels/glm_batch.hpp"
 #include "dsa_topk.cuh"
 #include "glm_lat8.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 #include <mma.h>
 #endif
 
@@ -53,11 +53,15 @@
 #include <cstring>
 #include <vector>
 
-namespace strata::kernels::glmb {
+#if !defined(MAYA_USE_HIP)
+#include "glm_prompt_dsa.cuh"   // dsa_indexer below
+#endif
+
+namespace maya::kernels::glmb {
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f));
@@ -71,7 +75,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 #endif
 }
 __device__ __forceinline__ float warp_max(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f)));
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f)));
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f)));
@@ -686,7 +690,7 @@ __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restric
         for (int i = threadIdx.x; i < n_vis * kpool; i += blockDim.x) cells[i] = i;
     } else {
         // the top pools in rank order, O(n_vis) - src/kernels/cuda/dsa_topk.cuh
-        strata::kernels::dsa::select_top_pools(score + (size_t) t * score_ld, n_vis, top, kpool, cells);
+        maya::kernels::dsa::select_top_pools(score + (size_t) t * score_ld, n_vis, top, kpool, cells);
     }
     __syncthreads();
     if (threadIdx.x == 0 && tail) {
@@ -807,7 +811,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     }
 }
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 // The same attention on the tensor cores (sm_70+): block = (token, 16 heads), 8 warps.  The token's cells are walked
 // in chunks of 32: their latent rows go to FP16 in shared memory, the scores S = Q16 . L^T come from the tensor cores
 // (two 16-cell tiles, the K = 512 split in four quarters across the warps and summed), the softmax is the online one
@@ -1649,7 +1653,7 @@ __global__ void __launch_bounds__(256) mla_attn_mma_kernel(const float* __restri
 }
 #endif
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // mla_attn_tc_kernel on RDNA3 WMMA (rocWMMA).  RDNA allows 64 KiB of LDS a workgroup, the CUDA kernel takes 91,
 // so Q (FP16, from the q_abs product) stays in registers - each warp holds its 64-wide K slice of the 16 heads as four
 // A fragments - and the cells go in chunks of 16: O 32 KiB (F32) + L 16 KiB + score partials 8 KiB + P 0.5 KiB.
@@ -1662,7 +1666,7 @@ __global__ void __launch_bounds__(256) mla_attn_wmma_kernel(const _Float16* __re
                                                             const int* __restrict__ cells_all,
                                                             const int* __restrict__ n_sel_arr, int n_sel_max,
                                                             int n_head, float scale, float* __restrict__ ctx, bool q8) {
-#if !STRATA_ROCWMMA
+#if !MAYA_ROCWMMA
     __builtin_trap();   // (a device pass without rocWMMA: never launched there)
 #else
     namespace wm = rocwmma;
@@ -1901,7 +1905,140 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         }
 }
 
-// Per device, the wave32 WMMA path: 0 not probed yet, 1 gfx12, 2 other gfx11 (gfx1100/1101/1102/1150),
+// The wmma2 attention on CDNA matrix cores (gfx942 / gfx950, wave64 MFMA 16x16x16 f16): one token, 16 heads,
+// 16 selected cells per step, four waves.  Each wave takes a 128-wide quarter of QK's K = 512 (partial scores summed
+// in LDS) and owns 128 output columns (eight 16-column tiles).  Same arithmetic as mla_attn_wmma2_kernel: the F32
+// query (scaled by a power of two per wave quarter and head) and the softmax probabilities are split into FP16
+// high + residual, both products accumulate in F32, the online softmax is F32.
+// MFMA 16x16x16 f16 operand layout (lane l, item i < 4): A[row = l % 16][k = 4 (l / 16) + i],
+// B[k = 4 (l / 16) + i][col = l % 16], D[row = 4 (l / 16) + i][col = l % 16].
+// The latent tile rows are padded by 4 halves so the PV B reads (4 rows apart per lane group) hit distinct banks.
+constexpr int MF_LD = 512 + 4;
+using mf_h4 = _Float16 __attribute__((ext_vector_type(4)));
+using mf_f4 = float __attribute__((ext_vector_type(4)));
+__global__ void __launch_bounds__(256) mla_attn_mfma_kernel(
+        const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+        const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
+        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+#if defined(__gfx942__) || defined(__gfx950__)
+    __shared__ __align__(16) _Float16 sl[16 * MF_LD];
+    __shared__ __align__(16) _Float16 ph[16][16], pl[16][16];
+    __shared__ float scores[4][16][16], qi[4][16], qmx[4][4][16];
+    __shared__ float sm[16], denom[16], rescale[16];
+    __shared__ int cells[16];
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, l16 = lane & 15, g = lane >> 4;
+    const int t = blockIdx.x, h0 = blockIdx.y * 16, ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    // this lane's query values: head h0 + l16, columns wave * 128 + 16 kk + 4 g + i
+    const float* qr = q_abs + ((size_t) t * n_head + h0 + l16) * 512 + wave * 128 + 4 * g;
+    float qv[8][4];
+    float mx = 0;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float4 v = *(const float4*) (qr + 16 * kk);
+        qv[kk][0] = v.x; qv[kk][1] = v.y; qv[kk][2] = v.z; qv[kk][3] = v.w;
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    qmx[wave][g][l16] = mx;
+    if (tid < 16) { sm[tid] = -INFINITY; denom[tid] = 0; }
+    __syncthreads();
+    mx = fmaxf(fmaxf(qmx[wave][0][l16], qmx[wave][1][l16]), fmaxf(qmx[wave][2][l16], qmx[wave][3][l16]));
+    int ex = 0;
+    if (mx > 0) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
+    const float f = ldexpf(1.0f, ex);
+    if (g == 0) qi[wave][l16] = ldexpf(1.0f, -ex);
+    mf_h4 qh[8], ql[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float v = qv[kk][i] * f;
+            qh[kk][i] = (_Float16) v;
+            ql[kk][i] = (_Float16) (v - (float) qh[kk][i]);
+        }
+    mf_f4 acc[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) acc[nt] = mf_f4{0, 0, 0, 0};
+    for (int s0 = 0; s0 < ns; s0 += 16) {
+        __syncthreads();
+        if (tid < 16) cells[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, col = (i & 63) * 8, cell = cells[r];
+            const uint4 v = cell < 0 ? make_uint4(0, 0, 0, 0)
+                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, col / 8)
+                     : *(const uint4*) (lat + (size_t) cell * 512 + col);
+            uint2* d = (uint2*) (&sl[r * MF_LD + col]);   // row stride 1032 bytes: 8-byte aligned only
+            d[0] = make_uint2(v.x, v.y);
+            d[1] = make_uint2(v.z, v.w);
+        }
+        __syncthreads();
+        mf_f4 dot = {0, 0, 0, 0};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const mf_h4 b = *(const mf_h4*) (&sl[l16 * MF_LD + wave * 128 + 16 * kk + 4 * g]);
+            dot = __builtin_amdgcn_mfma_f32_16x16x16f16(qh[kk], b, dot, 0, 0, 0);
+            dot = __builtin_amdgcn_mfma_f32_16x16x16f16(ql[kk], b, dot, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = 4 * g + i;
+            scores[wave][row][l16] = dot[i] * qi[wave][row];
+        }
+        __syncthreads();
+        {
+            const int r = tid >> 4, col = tid & 15;
+            float v = scores[0][r][col] + scores[1][r][col] + scores[2][r][col] + scores[3][r][col];
+            v = cells[col] < 0 ? -INFINITY : v * scale;
+            float m = v;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 16));
+            const float old_m = sm[r], new_m = fmaxf(old_m, m);
+            const float p = v == -INFINITY ? 0 : expf(v - new_m);
+            float sum = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 16);
+            ph[r][col] = (_Float16) p;
+            pl[r][col] = (_Float16) (p - (float) ph[r][col]);
+            // every lane of the row group has read sm[r] above (the shuffles are a wave-wide exchange)
+            if (col == 0) {
+                const float sc = old_m == -INFINITY ? 0 : expf(old_m - new_m);
+                rescale[r] = sc; denom[r] = denom[r] * sc + sum; sm[r] = new_m;
+            }
+        }
+        __syncthreads();
+        const mf_h4 a_hi = *(const mf_h4*) (&ph[l16][4 * g]), a_lo = *(const mf_h4*) (&pl[l16][4 * g]);
+        float rs[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) rs[i] = rescale[4 * g + i];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[nt][i] *= rs[i];
+            const int c = wave * 128 + nt * 16 + l16;
+            mf_h4 b;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) b[i] = sl[(4 * g + i) * MF_LD + c];
+            acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(a_hi, b, acc[nt], 0, 0, 0);
+            acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(a_lo, b, acc[nt], 0, 0, 0);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = 4 * g + i;
+        const float inv = denom[r] > 0 ? 1 / denom[r] : 0;
+        float* o = ctx + ((size_t) t * n_head + h0 + r) * 512 + wave * 128 + l16;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) o[nt * 16] = acc[nt][i] * inv;
+    }
+#else
+    __builtin_trap();   // (only gfx942/gfx950 launch it: mla_wmma2_arch() == 5)
+#endif
+}
+
+// Per device, the wave32 WMMA path (5: the wave64 MFMA twin on gfx942/gfx950): 0 not probed yet, 1 gfx12, 2 other gfx11 (gfx1100/1101/1102/1150),
 // 4 gfx1151 (Strix Halo), 3 anything else (unsupported).
 // Default wmma2 on gfx12 and gfx1151; other gfx11 stay on f16q.
 int mla_wmma2_arch() {
@@ -1921,6 +2058,8 @@ int mla_wmma2_arch() {
             else if (std::strncmp(arch, "gfx1100", 7) == 0 || std::strncmp(arch, "gfx1101", 7) == 0 ||
                      std::strncmp(arch, "gfx1102", 7) == 0 || std::strncmp(arch, "gfx1150", 7) == 0)
                 c = 2;
+            else if (std::strncmp(arch, "gfx950", 6) == 0 || std::strncmp(arch, "gfx942", 6) == 0)
+                c = 5;
         }
         cache[dev].store(c, std::memory_order_relaxed);
     }
@@ -2324,7 +2463,7 @@ void dsa_pool(const float* ik_cache, const float* ig_cache, const float* ape, fl
     check("dsa_pool");
 }
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 // The tiled kernel's scores on the FP16 tensor cores (the default on CUDA; MAYA_GLM_DSA_SCORE=2 as well): the same tile - 4 tokens' 128 (token,
 // head) query rows against 64 pools, the whole 128-long k in shared memory as FP16 - eight warps of 16 rows x 64 pools
 // (four m16n16k16 accumulators), FP32 sums; the epilogue as the tiled one's (relu(dot) * w over the 32 heads, FP32).
@@ -2403,7 +2542,7 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
         const char* v = getenv("MAYA_GLM_DSA_SCORE");
         return v == nullptr || std::atoi(v) != 0;
     }();
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     // (the default on CUDA; MAYA_GLM_DSA_SCORE=1: the FP32 tiled kernel, 0: the warp kernel) - 27K prompt dsa_index
     // 826 / 826 -> 495 / 495 ms, prompt 36.9 / 37.0 -> 36.6 / 36.6 s, the needle answered
     static const bool tc = getenv("MAYA_GLM_DSA_SCORE") == nullptr || std::atoi(getenv("MAYA_GLM_DSA_SCORE")) == 2;
@@ -2450,9 +2589,18 @@ void dsa_select(const float* score, int score_ld, int p0, int kpool, int top_poo
     check("dsa_select");
 }
 
+#if !defined(MAYA_USE_HIP)
+#include "glm_prompt_dsa_engine.cuh"   // dsa_indexer
+#else
+bool dsa_indexer(const float*, const float*, const float*, int, int, int, int, int, int, float*, int, int, int, int,
+                 int*, int*, cudaStream_t) {
+    return false;
+}
+#endif
+
 bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int kv_lora,
                     float scale, float* ctx, float* part, int part_cap, cudaStream_t s, bool lat_q8) {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     (void) q_abs, (void) lat, (void) cells, (void) n_sel, (void) n_head, (void) kv_lora, (void) scale, (void) ctx;
     (void) part, (void) part_cap, (void) s, (void) lat_q8;
     return false;   // (Volta only)
@@ -2509,7 +2657,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         return;
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head / MB_HG));
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     // per device, the prompt attention kernel: 0 not chosen yet, 1 tensor cores with O in shared memory (91 KB: Volta,
     // and Ampere+ with MAYA_GLM_PREFILL_ATTN=wmma), 2 tensor cores with O in registers (58 KB: Turing, sm_75 - its
     // rescale assumes the sm_75+ fragment layout), 3 mma.sync, 32 heads a block (Ampere and newer), -1 the F32 kernel
@@ -2627,7 +2775,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
     check("mla_attn");
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
@@ -2645,6 +2793,7 @@ void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, c
 
 bool mla_wmma2_supported() { const int a = mla_wmma2_arch(); return a == 1 || a == 2 || a == 4; }
 bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a == 4; }
+bool mla_mfma_supported() { return mla_wmma2_arch() == 5; }
 
 void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                     int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
@@ -2655,7 +2804,10 @@ void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, c
         return;
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head / 16));
-    mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    if (mla_wmma2_arch() == 5)
+        mla_attn_mfma_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else
+        mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
     check("mla_attn_wmma2");
 }
 #endif
@@ -2755,4 +2907,4 @@ void moe_combine(const float* out, const int* pos, const float* w, const float* 
     check("moe_combine");
 }
 
-}  // namespace strata::kernels::glmb
+}  // namespace maya::kernels::glmb
