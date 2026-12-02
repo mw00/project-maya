@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -355,6 +357,11 @@ std::string tune_key_of(const std::vector<int>& gpus) {
 
 }  // namespace
 
+// (a prompt's chunks pipelined over a layer split - Impl::prompt_pipe) a stage
+// thread's forward number: chunk k of a pipelined prompt is forward fwd0 + k + 1 on every GPU, as when the chunks run
+// one after another, so each GPU's staging slots and promotions see the same forward numbers (-1: Impl::fwd)
+thread_local long long g_pp_fwd = -1;
+
 struct Model::Impl {
     Options o;
     Pack pk;
@@ -379,6 +386,7 @@ struct Model::Impl {
     std::vector<float> inv_freq;
     std::vector<float*> inv_dev;
     long long fwd = 0;
+    long long fw() const { return g_pp_fwd >= 0 ? g_pp_fwd : fwd; }
     int cur_pos = 0;                 // the last position of the chunk running
     // --parallel: the sequence whose caches the layers' kc / vc / ic / kvq are (bind), and a forward_rows step's rows -
     // row r sequence rseq[r]'s token at position rpos[r] (empty: the forward of the bound sequence)
@@ -1960,7 +1968,7 @@ struct Model::Impl {
             d.slot_owner[(size_t) at] = key;
         }
         busy[(size_t) at] = 1;
-        d.slot_used[(size_t) at] = fwd;
+        d.slot_used[(size_t) at] = fw();
         ptr = (unsigned long long) (d.stg + (size_t) at * d.slot_bytes);
         return true;
     }
@@ -2270,8 +2278,8 @@ struct Model::Impl {
             use_last.assign(use_score.size(), 0);
         }
         float& sc = use_score[(size_t) key];
-        sc *= std::pow(kDecay, (float) (fwd - use_last[(size_t) key]));
-        use_last[(size_t) key] = fwd;
+        sc *= std::pow(kDecay, (float) (fw() - use_last[(size_t) key]));
+        use_last[(size_t) key] = fw();
         if (add) sc += 1.0f;
         return sc;
     }
@@ -2282,7 +2290,7 @@ struct Model::Impl {
         for (const Dev::Promo& q : d.promo_q) {
             cudaMemcpyAsync(d.stg + (size_t) q.slot * d.slot_bytes, q.src, q.bytes, cudaMemcpyHostToDevice, d.cs);
             cudaEventRecord(d.slot_ev[(size_t) q.slot], d.cs);
-            d.slot_iss[(size_t) q.slot] = fwd;
+            d.slot_iss[(size_t) q.slot] = fw();
         }
         d.promo_q.clear();
     }
@@ -2345,11 +2353,11 @@ struct Model::Impl {
         if (d.n_pending == 0) return;
         const double tw = now();
         for (int s = 0; s < d.n_slots; ++s)
-            if (d.slot_pend[(size_t) s] >= 0 && fwd - d.slot_iss[(size_t) s] >= o.promote_lag &&
+            if (d.slot_pend[(size_t) s] >= 0 && fw() - d.slot_iss[(size_t) s] >= o.promote_lag &&
                 cudaEventSynchronize(d.slot_ev[(size_t) s]) == cudaSuccess) {
                 d.slot_owner[(size_t) s] = d.slot_pend[(size_t) s];
                 d.slot_pend[(size_t) s] = -1;
-                d.slot_used[(size_t) s] = fwd;
+                d.slot_used[(size_t) s] = fw();
                 --d.n_pending;
             }
         st.t_promo += now() - tw;
@@ -2366,7 +2374,7 @@ struct Model::Impl {
         int best = -1;
         float bs = sc;
         for (int s = 0; s < d.n_slots; ++s) {
-            if (d.slot_pend[(size_t) s] >= 0 || d.slot_used[(size_t) s] == fwd) continue;
+            if (d.slot_pend[(size_t) s] >= 0 || d.slot_used[(size_t) s] == fw()) continue;
             const long long ok = d.slot_owner[(size_t) s];
             const float os = ok < 0 ? -1.0f : score(ok, false);
             if (os < bs) {
@@ -2616,6 +2624,36 @@ struct Model::Impl {
     // the routed experts of layer l for this chunk: top [T][K] on the host -> y rows (by the sorted rows' order) and
     // invrow; a pass over the resident experts (by resident slot), then one a batch of the staged experts (by staging
     // slot: an expert already in a slot keeps it, the others take the least recently used slots)
+    // (the early staging above) its event a GPU, made once a run; MAYA_MM3_PRESTAGE=0: off
+    std::vector<cudaEvent_t> pre_ev;
+    std::once_flag pre_once;
+    bool prestage_on() const {
+        static const bool on = [] {
+#if defined(MAYA_USE_HIP)
+            return false;   // (AMD: as before until measured there)
+#else
+            const char* v = ::mm3::env("MM3_PRESTAGE");
+            return v == nullptr || std::atoi(v) != 0;
+#endif
+        }();
+        return on;
+    }
+    bool pre_event(Dev& d) {
+        std::call_once(pre_once, [&] {
+            int cur = 0;
+            cudaGetDevice(&cur);
+            pre_ev.assign(D.size(), nullptr);
+            for (size_t i = 0; i < D.size(); ++i) {
+                cudaSetDevice(D[i].id);
+                if (cudaEventCreateWithFlags(&pre_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    pre_ev[i] = nullptr;
+                }
+            }
+            cudaSetDevice(cur);
+        });
+        return pre_ev[(size_t) (&d - D.data())] != nullptr;
+    }
     bool experts(Layer& l, Dev& d, int T, const std::vector<int>& top, std::string& err) {
         const int K = g.k_exp;
         std::vector<std::vector<int>> rows_of((size_t) g.n_exp);   // expert -> its (t * K + slot) entries
@@ -2683,9 +2721,41 @@ struct Model::Impl {
         }
         CK(cudaMemcpyAsync(d.rowidx, rowidx.data(), rowidx.size() * 4, cudaMemcpyHostToDevice, d.s));
         CK(cudaMemcpyAsync(d.invrow, invrow.data(), invrow.size() * 4, cudaMemcpyHostToDevice, d.s));
-        for (const Pass& p : passes) {
+        // the first staged pass's copies on the copy stream before the resident
+        // pass runs, so the PCIe copies and the resident experts' products overlap (they ran one after the other);
+        // the staged pass waits for them.  Only where every copy comes from the pinned pool (no host assembly) and
+        // the resident pass has rows.  The same slots, owners and bytes as below: the same sums.
+        // MAYA_MM3_PRESTAGE=0: off.
+        size_t pre = 0;   // the pass whose copies were issued early (0: none)
+        if (prestage_on() && d.cs && passes.size() >= 2 && !passes[0].staged && passes[0].rows > 0 && passes[1].staged &&
+            passes[1].rows > 0) {
+            bool pooled_all = true;
+            for (int s = 0; s < d.n_slots; ++s) {
+                const int e = passes[1].slot_expert[(size_t) s];
+                if (e >= 0 && d.slot_owner[(size_t) s] != lid * 1024 + e && !pooled(l, e)) pooled_all = false;
+            }
+            if (pooled_all && pre_event(d)) {
+                for (int s = 0; s < d.n_slots; ++s) {
+                    const int e = passes[1].slot_expert[(size_t) s];
+                    if (e < 0) continue;
+                    if (d.slot_owner[(size_t) s] != lid * 1024 + e) {
+                        CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, l.host_blob[(size_t) e], l.blob,
+                                           cudaMemcpyHostToDevice, d.cs));
+                        ++st.staged;
+                        d.slot_owner[(size_t) s] = lid * 1024 + e;
+                    }
+                    d.slot_used[(size_t) s] = fw();
+                }
+                CK(cudaEventRecord(pre_ev[(size_t) (&d - D.data())], d.cs));
+                pre = 1;
+            }
+        }
+        for (size_t pi = 0; pi < passes.size(); ++pi) {
+            const Pass& p = passes[pi];
             if (p.rows == 0) continue;
-            if (p.staged) {
+            if (pi == pre && pre > 0) {
+                CK(cudaStreamWaitEvent(d.s, pre_ev[(size_t) (&d - D.data())], 0));
+            } else if (p.staged) {
                 for (int s = 0; s < d.n_slots; ++s) {
                     const int e = p.slot_expert[(size_t) s];
                     if (e < 0) continue;
@@ -2693,7 +2763,7 @@ struct Model::Impl {
                         if (!stage(l, d, e, s, err)) return false;
                         d.slot_owner[(size_t) s] = lid * 1024 + e;
                     }
-                    d.slot_used[(size_t) s] = fwd;
+                    d.slot_used[(size_t) s] = fw();
                 }
             }
             CK(cudaMemcpyAsync(d.bounds, p.bounds.data(), p.bounds.size() * 4, cudaMemcpyHostToDevice, d.s));
@@ -3139,6 +3209,308 @@ struct Model::Impl {
         return true;
     }
 
+    // ---- a prompt's chunks pipelined over a layer split.  One chunk at a time
+    // leaves every GPU but one idle (4x RTX 3090, MiniMax-M3.1 Maya-S: one GPU busy in 77 of 79 s of a 32K prompt,
+    // ~440 tok/s at any chunk).  Here each GPU of the split is a stage with a host thread of its own: it runs its layers
+    // on chunk 0, 1, 2, ... in order and hands each chunk's rows to the next GPU's inbox (a peer copy), so GPU 0 reads
+    // chunk k + 1 while GPU 1 reads chunk k.  Every GPU sees its chunks in the same order and under the same forward
+    // numbers (g_pp_fwd) as one after another, so its staging slots, promotions and KV / index caches are the same and
+    // the logits the same bits.  The DSpark draft's taps (layers on every GPU) go through a ring of pinned host slots,
+    // the last GPU running the draft's context on each chunk in order.  The calling thread reports progress
+    // (set_progress) and stops the stages when it says so.  MAYA_MM3_PP_PIPE=0: the chunks one after another as before.
+    std::function<bool(int)> progress;
+    struct PStage {
+        int dev = 0, l0 = 0, l1 = 0;   // its GPU, its layers [l0, l1]
+    };
+    std::vector<PStage> ppst;
+    std::vector<float*> p_inbox;      // per stage: its GPU's inbox ([chunk][dim] F32; stage 0: none)
+    std::vector<float*> p_ring;       // the taps' ring: [taps][chunk][dim] F32 a slot, pinned
+    int p_ntaps = 0;
+    int pipe_state = 0;               // 0 not set up, 1 ready, -1 not available here
+    std::string pipe_why;
+
+    // whether this model's prompts can be pipelined (the split and the links; the call's own size apart)
+    bool pipe_possible() {
+        if (pipe_state != 0) return pipe_state > 0;
+        pipe_state = -1;
+#if defined(MAYA_USE_HIP)
+        return (pipe_why = "AMD: not measured yet", false);   // (AMD keeps one chunk at a time until measured there)
+#endif
+        if (const char* v = ::mm3::env("MM3_PP_PIPE"))
+            if (std::atoi(v) == 0) return (pipe_why = "MAYA_MM3_PP_PIPE=0", false);
+        if (D.size() < 2) return (pipe_why = "one GPU", false);
+        if (!p2p_all) return (pipe_why = "not every GPU pair has a peer copy", false);
+        if (pf.on) return (pipe_why = "MAYA_MM3_PROF", false);
+        if (!L.empty() && L[0].sk.size() > 1) return (pipe_why = "--parallel", false);
+        ppst.clear();
+        for (int li = 0; li < g.n_layers; ++li) {
+            const int dv = L[(size_t) li].dev;
+            if (ppst.empty() || ppst.back().dev != dv) {
+                for (const PStage& q : ppst)
+                    if (q.dev == dv) return (pipe_why = "a GPU holds two separate layer ranges", false);
+                ppst.push_back({dv, li, li});
+            } else {
+                ppst.back().l1 = li;
+            }
+        }
+        if (ppst.size() < 2) return (pipe_why = "the layers on one GPU", false);
+        if (ppst.back().dev != head_dev) return (pipe_why = "the head not on the last layer's GPU", false);
+        const size_t rows = (size_t) o.chunk * g.dim;
+        p_inbox.assign(ppst.size(), nullptr);
+        for (size_t si = 1; si < ppst.size(); ++si) {
+            Dev& d = D[(size_t) ppst[si].dev];
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc(&p_inbox[si], rows * 4) != cudaSuccess) {
+                cudaGetLastError();
+                p_inbox[si] = nullptr;
+                pipe_free();
+                return (pipe_why = "no VRAM for an inbox on CUDA" + std::to_string(d.id), false);
+            }
+        }
+        if (draftm) {
+            for (int t : tap_of) p_ntaps = std::max(p_ntaps, t + 1);
+            p_ring.assign(ppst.size() + 1, nullptr);
+            for (float*& r : p_ring)
+                if (cudaHostAlloc((void**) &r, (size_t) p_ntaps * rows * 4, cudaHostAllocPortable) != cudaSuccess) {
+                    cudaGetLastError();
+                    r = nullptr;
+                    pipe_free();
+                    return (pipe_why = "no pinned memory for the draft's taps", false);
+                }
+        }
+        if (use_score.empty()) {   // (score's lazy tables, set up before any stage thread could)
+            use_score.assign((size_t) g.n_layers * 1024, 0.0f);
+            use_last.assign(use_score.size(), 0);
+        }
+        pipe_state = 1;
+        std::string sp;
+        for (const PStage& q : ppst)
+            sp += (sp.empty() ? "" : ", ") + std::string("CUDA") + std::to_string(D[(size_t) q.dev].id) + " " +
+                  std::to_string(q.l0) + "-" + std::to_string(q.l1);
+        info.push_back("prompt pipeline: " + std::to_string(ppst.size()) + " stages (" + sp + ")" +
+                       (draftm ? ", the draft's taps through " + std::to_string(p_ring.size()) + " pinned slots" : ""));
+        return true;
+    }
+    void pipe_free() {
+        for (size_t i = 0; i < p_inbox.size(); ++i)
+            if (p_inbox[i]) {
+                cudaSetDevice(D[(size_t) ppst[i].dev].id);
+                cudaFree(p_inbox[i]);
+            }
+        for (float* r : p_ring)
+            if (r) cudaFreeHost(r);
+        p_inbox.clear();
+        p_ring.clear();
+    }
+
+    // the head's rows of a forward's last `want` rows of hd.h (T rows) into logits - chunk_'s head, as it is there
+    bool head_rows(Dev& hd, int T, int want, float* logits, std::string& err) {
+        const bool fast_head = want > 0 && want <= kWin && o.fast_decode;
+        const float* last = hd.h + (size_t) (T - want) * g.dim;
+        k::rms(last, norm1, want, g.dim, g.eps, hd.xn, hd.xn16, hd.s);
+        if (fast_head) {
+            const int cols = std::max(1, x3::mv_cols(head));
+            for (int c0 = 0; c0 < want; c0 += cols) {
+                x3::MvJob j;
+                j.m = &head;
+                j.xf = hd.xn + (size_t) c0 * g.dim;
+                j.y = hd.lg + (size_t) c0 * g.vocab;
+                j.ncol = std::min(cols, want - c0);
+                j.xf_cs = (size_t) g.dim;
+                j.y_cs = (size_t) g.vocab;
+                if (!x3::mv(&j, 1, hd.s)) {
+                    err = "mv head";
+                    return false;
+                }
+            }
+            CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) want * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
+            CK(cudaStreamSynchronize(hd.s));
+            std::memcpy(logits, hd.lg_h, (size_t) want * g.vocab * 4);
+            return true;
+        }
+        for (int r0 = 0; r0 < want; r0 += kHeadRows) {
+            const int nr = std::min<int>(kHeadRows, want - r0);
+            x3::gemm_rows(head, hd.xn16 + (size_t) r0 * g.dim, g.dim, nr, hd.lg, g.vocab, 0.0f, hd.s);
+            CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
+            CK(cudaStreamSynchronize(hd.s));
+            std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
+        }
+        return true;
+    }
+
+    // whether this call goes through the pipeline: two chunks at least, the logits all in the last one
+    bool pipe_takes(int n, int want, int C) {
+        if (n <= C || !rseq.empty()) return false;
+        const int last0 = (n - 1) / C * C;
+        if (want > n - last0) return false;
+        return pipe_possible();
+    }
+
+    bool prompt_pipe(const int* ids, int n, int pos0, int want, float* logits, int C, std::string& err) {
+        if (pos0 + n > o.max_ctx) {
+            err = "the context is full (" + std::to_string(o.max_ctx) + ")";
+            return false;
+        }
+        const int nk = (n + C - 1) / C;
+        const int ns = (int) ppst.size();
+        const int R = (int) p_ring.size();
+        const long long fwd0 = fwd;
+        struct Box {
+            int full = -1;   // the chunk in this stage's inbox (-1: empty)
+        };
+        std::vector<Box> box((size_t) ns);
+        std::mutex mu;
+        std::condition_variable cv;
+        int completed = 0;   // chunks through the last stage (its draft context and head included)
+        int started = 0;     // chunks the first stage took
+        bool abort = false, stop = false, s0_out = false;
+        std::string first_err;
+        cur_pos = pos0 + n - 1;
+        const double t0 = now();
+        auto fail = [&](const std::string& e) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (first_err.empty()) first_err = e;
+            abort = true;
+            cv.notify_all();
+        };
+        auto stage = [&](int si) {
+            const PStage& q = ppst[(size_t) si];
+            Dev& d = D[(size_t) q.dev];
+            std::string e;
+            const bool lastst = si == ns - 1;
+            for (int k = 0; k < nk; ++k) {
+                const int a = k * C, T = std::min(C, n - a);
+                g_pp_fwd = fwd0 + k + 1;
+                if (cudaSetDevice(d.id) != cudaSuccess) return fail("cudaSetDevice");
+                if (si == 0) {   // (a slot of the taps' ring free, else wait for the last stage)
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return abort || stop || R == 0 || k < completed + R; });
+                    if (abort || stop) break;
+                    started = k + 1;
+                } else {         // (this chunk in the inbox)
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return abort || box[(size_t) si].full == k; });
+                    if (abort) break;
+                }
+                refresh_slots(d);
+                for (int t = 0; t < T; ++t) d.pos_h[t] = pos0 + a + t;
+                if (cudaMemcpyAsync(d.pos, d.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, d.s) != cudaSuccess)
+                    return fail("positions copy");
+                if (si == 0) {
+                    float* h = d.emb_h;
+                    if (cudaStreamSynchronize(d.s) != cudaSuccess) return fail("stream");   // (emb_h free)
+                    if (!embed(ids + a, T, h, e)) return fail(e);
+                    for (const Model::Image& im : imgs) {
+                        const int nr = (int) (im.rows.size() / (size_t) g.dim);
+                        for (int qp = std::max(im.start, pos0 + a); qp < std::min(im.start + nr, pos0 + a + T); ++qp)
+                            std::memcpy(&h[(size_t) (qp - pos0 - a) * g.dim],
+                                        im.rows.data() + (size_t) (qp - im.start) * g.dim, (size_t) g.dim * 4);
+                    }
+                    if (cudaMemcpyAsync(d.h, h, (size_t) T * g.dim * 4, cudaMemcpyHostToDevice, d.s) != cudaSuccess)
+                        return fail("embeddings copy");
+                } else {
+                    std::lock_guard<std::mutex> lk(mu);
+                    std::swap(d.h, p_inbox[(size_t) si]);   // (the rows are this GPU's now; the old h the next inbox)
+                    box[(size_t) si].full = -1;
+                    cv.notify_all();
+                }
+                float* ring = R ? p_ring[(size_t) (k % R)] : nullptr;
+                for (int li = q.l0; li <= q.l1; ++li) {
+                    if (!layer(li, T, pos0 + a + T - 1, e)) return fail(e);
+                    if (ring && tap_of[(size_t) li] >= 0 &&
+                        cudaMemcpyAsync(ring + (size_t) tap_of[(size_t) li] * T * g.dim, d.h, (size_t) T * g.dim * 4,
+                                        cudaMemcpyDeviceToHost, d.s) != cudaSuccess)
+                        return fail("taps copy");
+                }
+                if (!lastst) {   // (the next stage's inbox empty, then this chunk's rows into it)
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return abort || box[(size_t) si + 1].full == -1; });
+                        if (abort) break;
+                    }
+                    Dev& nx = D[(size_t) ppst[(size_t) si + 1].dev];
+                    if (!copy_peer(p_inbox[(size_t) si + 1], nx, d.h, d, (size_t) T * g.dim * 4, d.s, e)) return fail(e);
+                    if (cudaStreamSynchronize(d.s) != cudaSuccess) return fail("stream");
+                    if (!d.promo_q.empty()) issue_promotions(d);
+                    std::lock_guard<std::mutex> lk(mu);
+                    box[(size_t) si + 1].full = k;
+                    cv.notify_all();
+                    continue;
+                }
+                // the last stage: the head on the call's last rows, the draft's context on this chunk
+                if (cudaStreamSynchronize(d.s) != cudaSuccess) return fail("stream");
+                if (k == nk - 1 && want > 0 && logits) {
+                    if (!head_rows(d, T, want, logits, e)) return fail(e);
+                }
+                if (draftm && ring) {
+                    if (cudaMemcpyAsync(taps, ring, (size_t) p_ntaps * T * g.dim * 4, cudaMemcpyHostToDevice, d.s) !=
+                        cudaSuccess)
+                        return fail("taps upload");
+                    if (!draftm->context(taps, T, pos0 + a, e)) return fail(e);
+                    if (cudaDeviceSynchronize() != cudaSuccess) return fail("draft context");
+                }
+                if (!d.promo_q.empty()) issue_promotions(d);
+                std::lock_guard<std::mutex> lk(mu);
+                completed = k + 1;
+                cv.notify_all();
+            }
+            g_pp_fwd = -1;
+        };
+        std::vector<std::thread> th;
+        for (int si = 0; si < ns; ++si) th.emplace_back([&, si] {
+            stage(si);
+            g_pp_fwd = -1;
+            if (si == 0) {
+                std::lock_guard<std::mutex> lk(mu);
+                s0_out = true;
+                cv.notify_all();
+            }
+        });
+        // the calling thread: progress after each chunk (set_progress), a stop asked there ends the stages
+        int seen = 0;
+        while (true) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return abort || completed > seen; });
+            if (abort) break;
+            seen = completed;
+            if (seen >= nk) break;
+            if (progress) {
+                lk.unlock();
+                const bool go = progress(std::min(n, seen * C));
+                lk.lock();
+                if (!go) {
+                    stop = true;
+                    cv.notify_all();
+                    // (the first stage takes no further chunk; the others finish the ones it took - their caches past
+                    //  done() are written again when those positions are read again)
+                    cv.wait(lk, [&] { return abort || (s0_out && completed >= started); });
+                    seen = completed;
+                    abort = true;   // (release the stages that wait for an inbox that will not fill)
+                    cv.notify_all();
+                    break;
+                }
+            }
+        }
+        for (std::thread& t : th) t.join();
+        for (const PStage& q : ppst) {
+            cudaSetDevice(D[(size_t) q.dev].id);
+            cudaDeviceSynchronize();
+        }
+        fwd = fwd0 + std::max(seen, completed);
+        const int e3 = x3::launch_errors();
+        if (!first_err.empty()) {
+            err = first_err;
+            return false;
+        }
+        if (e3) {
+            err = "EXL3 launch errors: " + std::to_string(e3);
+            return false;
+        }
+        last_done = std::min(n, completed * C);
+        if (completed == nk && progress) progress(n);
+        (void) t0;
+        return true;
+    }
+
     bool chunk_(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
         ++fwd;
         for (Dev& d : D) {
@@ -3550,6 +3922,7 @@ bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out
     p->last_done = 0;
     want = std::min(want, n);
     const int C = p->run_chunk();
+    if (p->pipe_takes(n, want, C)) return p->prompt_pipe(ids, n, pos0, want, logits_out, C, err);
     for (int a = 0; a < n; a += C) {
         const int T = std::min(C, n - a);
         // the logits this chunk owns: the call's last `want` positions that fall in it
@@ -3563,6 +3936,8 @@ bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out
         if (!p->chunk(ids + a, T, pos0 + a, w, w > 0 ? logits_out + (size_t) (w0 - first) * p->g.vocab : nullptr,
                       err))
             return false;
+        p->last_done = a + T;
+        if (p->progress && a + T < n && !p->progress(a + T)) return true;   // (a whole prompt's call: stopped)
     }
     p->last_done = n;
     return true;
@@ -3570,9 +3945,10 @@ bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out
 
 void Model::set_progress(std::function<bool(int)> f) {
     if (tpe) tpe->set_progress(std::move(f));
+    else p->progress = std::move(f);
 }
 int Model::done() const { return tpe ? tpe->done() : p->last_done; }
-bool Model::pipelined() const { return tpe != nullptr; }
+bool Model::pipelined() const { return tpe != nullptr || p->pipe_possible(); }
 bool Model::forward_ppl(const int* ids, int n, std::string& err) {
     if (!tpe) {
         err = "forward_ppl: the tensor-parallel path's (--tp); the layer-split path's --ppl takes its logits";
