@@ -1662,9 +1662,12 @@ def intel_glm_wsl(a, models: Path, quant: str) -> None:
 
 def wsl_copy_files(files: list, dst: Path, threads: int = 8, block: int = 16 << 20) -> None:
     """Copies `files` into `dst` with several reads at once (WSL's file sharing serves one read at a time slowly),
-    each file under a .part name until whole; the page cache is told to drop what was copied (the VM's memory is
-    the model's RAM tier later).  An error leaves no whole-looking file."""
+    each file under a .part name until whole.  Written past the page cache where the disk allows it (O_DIRECT), and
+    the source's pages dropped: the copy does not fill the VM's memory, which is the model's RAM tier later.  An
+    error leaves no whole-looking file."""
+    import mmap
     import threading
+    block = max(4096, block & ~4095)
     dst.mkdir(parents=True, exist_ok=True)
     total = sum(f.stat().st_size for f in files) or 1
     done = [0]
@@ -1673,13 +1676,18 @@ def wsl_copy_files(files: list, dst: Path, threads: int = 8, block: int = 16 << 
         part = dst / (f.name + ".part")
         n = f.stat().st_size
         si = os.open(f, os.O_RDONLY)
-        so = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        direct = getattr(os, "O_DIRECT", 0)
+        try:
+            so = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | direct, 0o644)
+        except OSError:                                # (a file system without O_DIRECT: through the page cache)
+            direct = 0
+            so = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         errs = []
         try:
-            os.ftruncate(so, n)
             nxt = [0]
 
             def work():
+                buf = mmap.mmap(-1, block)              # (page-aligned: what O_DIRECT needs)
                 try:
                     while True:
                         with lock:
@@ -1687,24 +1695,36 @@ def wsl_copy_files(files: list, dst: Path, threads: int = 8, block: int = 16 << 
                             nxt[0] += block
                         if off >= n or errs:
                             return
-                        buf = os.pread(si, min(block, n - off), off)
-                        if not buf:
-                            raise OSError(f"{f}: short read at {off}")
-                        os.pwrite(so, buf, off)
+                        want = min(block, n - off)
+                        view = memoryview(buf)[:want]
+                        got = 0
+                        while got < want:
+                            r = os.preadv(si, [view[got:]], off + got)
+                            if r <= 0:
+                                raise OSError(f"{f}: short read at {off + got}")
+                            got += r
+                        # (O_DIRECT writes whole 4 KiB pages: the last block padded, the file cut to size after)
+                        out_len = (want + 4095) & ~4095 if direct else want
+                        if out_len > want:
+                            buf[want:out_len] = bytes(out_len - want)
+                        put = 0
+                        while put < out_len:
+                            put += os.pwritev(so, [memoryview(buf)[put:out_len]], off + put)
                         if hasattr(os, "posix_fadvise"):
-                            os.posix_fadvise(si, off, len(buf), os.POSIX_FADV_DONTNEED)
+                            os.posix_fadvise(si, off, want, os.POSIX_FADV_DONTNEED)
                         with lock:
-                            done[0] += len(buf)
+                            done[0] += want
                 except OSError as e:
                     errs.append(e)
             ts = [threading.Thread(target=work, daemon=True) for _ in range(threads)]
             for t in ts:
                 t.start()
             while any(t.is_alive() for t in ts):
-                ts[0].join(1.0) if ts[0].is_alive() else time.sleep(1.0)
+                time.sleep(0.5)
                 S.progress(f"copying {f.name}: {done[0] / 1e9:.1f} / {total / 1e9:.1f} GB", done[0] / total)
             if errs:
                 raise errs[0]
+            os.ftruncate(so, n)
             os.fsync(so)
         except OSError as e:
             os.close(so)
