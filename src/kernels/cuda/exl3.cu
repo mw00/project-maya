@@ -3864,8 +3864,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         }
     }
     for (int j = 0; j < n; ++j) {
-        const Mat& m = *jobs[j].m;
 #if !defined(MAYA_USE_HIP)
+        const Mat& m = *jobs[j].m;
         static const bool mv12_opt_u = [] {
             const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
             return v == nullptr || std::atoi(v) != 0;
