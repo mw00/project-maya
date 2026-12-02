@@ -2335,6 +2335,13 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_store_test COMMAND ds4_store_test ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(ds4_store_test PROPERTIES TIMEOUT 120)
+  if(MAYA_CPU_X86)
+    add_executable(exl3_cpu_amx_test tests/exl3_cpu_amx_test.cpp)
+    target_link_libraries(exl3_cpu_amx_test PRIVATE maya_kernels_cpu)
+    add_test(NAME exl3_cpu_amx_test COMMAND exl3_cpu_amx_test)
+    set_tests_properties(exl3_cpu_amx_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+                         ENVIRONMENT "MAYA_EXL3_CPU_AMX=1")
+  endif()
 endif()
 
 if(MAYA_BUILD_TESTS)
