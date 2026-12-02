@@ -441,6 +441,15 @@ template <class T>
 T* dalloc(size_t n, int line = __builtin_LINE()) {
     static const int trace = getenv("IK2_VRAM_TRACE") ? std::atoi(getenv("IK2_VRAM_TRACE")) : 0;
     T* p = nullptr;
+#ifdef MAYA_USE_SYCL   // (Intel: an allocation above the most the GPU gives in one is named as that, not as a full card)
+    if (n * sizeof(T) > maya::sycl_compat::max_alloc() && cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) {
+        char m[200];
+        std::snprintf(m, sizeof m, "one allocation of %.2f GiB (line %d) is more than this GPU gives in one (%.2f GiB)",
+                      n * sizeof(T) / 1073741824.0, line, maya::sycl_compat::max_alloc() / 1073741824.0);
+        die(m);
+    }
+    if (!p)
+#endif
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
     if (trace && (trace >= 2 || n * sizeof(T) >= ((size_t) 1 << 20))) {
         size_t f = 0, t = 0;
@@ -995,7 +1004,19 @@ struct ExpertCache {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
         int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
-        uint8_t* data = nullptr;
+        uint8_t* data = nullptr;        // the slots [0, first) - all of them where the pool is one allocation
+        // (a pool larger than the GPU gives in one allocation - an Arc A-series card on native Linux, 4 GiB: its
+        //  slots [first + i * per, + per) in more[i], every piece whole slots; the pieces after the first are full,
+        //  so the slots a lend takes from the end lie in one)
+        int first = 0, per = 0;
+        std::vector<uint8_t*> more;
+        uint8_t* at(int s) const {
+            if (s < first) return data + (size_t) s * slot_bytes;
+            const int r = s - first;
+            return more[(size_t) (r / per)] + (size_t) (r % per) * slot_bytes;
+        }
+        // the slots from the end that lie in one allocation with the last active one (all of them: one allocation)
+        int lend_room() const { return more.empty() || n_active <= first ? n_active : (n_active - first - 1) % per + 1; }
         std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint64_t> used;     // slot -> last tick
         std::vector<uint64_t> sseq;     // slot -> lazy batch seq (0: none)
@@ -1289,7 +1310,28 @@ struct ExpertCache {
             P.prob_cap = std::max(1, P.n_slots / 5);
             P.n_active = P.n_slots;
             if (!alloc) continue;
+            P.first = P.n_slots;
+#ifdef MAYA_USE_SYCL
+            // (Intel: a pool the driver refuses in one allocation, larger than the most it gives in one - an Arc
+            //  A-series card on native Linux gives 4 GiB, a 16 GB card's first pool is ~8 GiB - in pieces of whole
+            //  slots below that; a slot's address is its piece's, the kernels read the same bytes)
+            const size_t pb = (size_t) P.n_slots * P.slot_bytes, cap = maya::sycl_compat::max_alloc();
+            uint8_t* whole = nullptr;
+            if (pb <= cap || cudaMalloc(&whole, pb) == cudaSuccess) {
+                P.data = whole ? whole : dalloc<uint8_t>(pb);
+            } else {
+                P.per = (int) (cap / P.slot_bytes);
+                if (P.per < 1) die("an expert's slot is larger than this GPU's largest allocation");
+                P.first = P.n_slots % P.per;
+                for (int s = P.first; s < P.n_slots; s += P.per) P.more.push_back(dalloc<uint8_t>((size_t) P.per * P.slot_bytes));
+                if (P.first) P.data = dalloc<uint8_t>((size_t) P.first * P.slot_bytes);
+                std::printf("VRAM tier: pool %zu (%.2f GiB) in %zu allocations of at most %.2f GiB (the most this GPU "
+                            "gives in one)\n", p, pb / 1073741824.0, P.more.size() + (P.first ? 1 : 0),
+                            (double) P.per * P.slot_bytes / 1073741824.0);
+            }
+#else
             P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+#endif
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1329,7 +1371,7 @@ struct ExpertCache {
             P.used[s] = t;
             if (P.freq[s] < kMaxFreq) ++P.freq[s];
             last_handle = (p << 20) | s;
-            return P.data + (size_t) s * P.slot_bytes;
+            return P.at(s);
         }
         ++misses;
         if (missed) *missed = true;
@@ -1348,7 +1390,7 @@ struct ExpertCache {
         push_back(P, is_ghost ? 2 : 1, best);
         loc[idx] = best;
         last_handle = (p << 20) | best;
-        uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
+        uint8_t* dst = P.at(best);
         if (copy) copy_in(Ly, e, dst, st);
         return dst;
     }
@@ -1376,7 +1418,7 @@ struct ExpertCache {
     // flight on those slots (the caller synchronizes first).
     uint8_t* lend(int p, int k) {
         Pool& P = pools[p];
-        if (k <= 0 || k > P.n_active) return nullptr;
+        if (k <= 0 || k > P.lend_room()) return nullptr;   // (one block: within one allocation of the pool)
         const int s0 = P.n_active - k;
         for (int s = s0; s < P.n_active; ++s) {
             unlink(P, s);
@@ -1385,7 +1427,7 @@ struct ExpertCache {
         }
         P.n_active = s0;
         rebuild_free(P);
-        return P.data + (size_t) s0 * P.slot_bytes;
+        return P.at(s0);
     }
     void give_back(int p) {
         Pool& P = pools[p];
@@ -2624,7 +2666,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 const int s = XC.loc[(size_t) l * c.E + e];
                 if ((p1 && p1skip[e]) || (px && g_pfx_own[e] > 0)) continue;   // (GPU 1's / another GPU's)
                 const int ks = s < 0 && g_offs.keep ? g_offs.keep_loc[(size_t) l * c.E + e] : -1;
-                if (s >= 0) X.slot_ptrs[e] = P.data + (size_t) s * P.slot_bytes, X.hit_exps.push_back(e);
+                if (s >= 0) X.slot_ptrs[e] = P.at(s), X.hit_exps.push_back(e);
                 else if (ks >= 0) {   // (a kept staging slot: read in place, as the tier's)
                     const auto& sk = g_offs.stage[g_offs.pool[l]];
                     X.slot_ptrs[e] = sk.data + (size_t) ks * sk.sb, X.hit_exps.push_back(e);
@@ -5051,7 +5093,7 @@ void off_tables(Model& M) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
             const int s = EC.loc[(size_t) l * c.E + e];
-            tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.data + (size_t) s * P.slot_bytes
+            tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.at(s)
                                         : g_two.on && g_held[(size_t) l * c.E + e] ? (const uint8_t*) k::kHeldElsewhere
                                                                                       : nullptr;
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
@@ -6179,12 +6221,20 @@ void hr_check(Model& M, bool first) {
         return;
     }
     if (++g_wl.hr_quiet < kHrQuiet) return;
-    const size_t bytes = (fr - g_wl.hr_floor) & ~(((size_t) 2 << 20) - 1);
+    size_t bytes = (fr - g_wl.hr_floor) & ~(((size_t) 2 << 20) - 1);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
         cudaGetLastError();
-        g_wl.hr_quiet = 0;
-        return;
+        p = nullptr;
+#ifdef MAYA_USE_SYCL   // (Intel: more than the GPU gives in one allocation - then as much as it gives in one)
+        const size_t cap = maya::sycl_compat::max_alloc() & ~(((size_t) 2 << 20) - 1);
+        if (bytes > cap && cap >= 8 * sb_max && cudaMalloc(&p, cap) == cudaSuccess) bytes = cap;
+        else p = nullptr;
+#endif
+        if (!p) {
+            g_wl.hr_quiet = 0;
+            return;
+        }
     }
     WorkLendRegion r;
     r.p = (uint8_t*) p, r.bytes = bytes, r.keep = 0, r.top = bytes, r.name = "headroom", r.own = true;
@@ -9449,7 +9499,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     if (rg_off) {
                         const auto& P = EC.pools[EC.layer_pool[l]];
                         const int sl = EC.loc[(size_t) l * c.E + e];
-                        gb[g] = sl >= 0 ? P.data + (size_t) sl * P.slot_bytes : g_offs.host[l] + (size_t) e * Ly.slot_bytes;
+                        gb[g] = sl >= 0 ? P.at(sl) : g_offs.host[l] + (size_t) e * Ly.slot_bytes;
                     } else {
                         gb[g] = Ly.tab_h[e];
                     }
@@ -9768,7 +9818,8 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     }
     if (p < 0) return W.T_sup;
     const auto& P = EC.pools[p];
-    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
+    // (prefetch_layer still needs two layers' slots; a pool in pieces lends within its last one)
+    const int k_max = std::min(P.n_active - (2 * c.E + 80), P.lend_room());
     if (k_max <= 0) return W.T_sup;
     const size_t avail = (size_t) k_max * P.slot_bytes;
     const size_t lg_bytes = long_ctx ? (lg_want * 4 + 255) / 256 * 256 + lg_want * 2 + 256 : 0;
@@ -10200,6 +10251,63 @@ void env_set(const char* k, const char* v) {
     else unsetenv(k);
 #endif
 }
+#ifdef MAYA_USE_SYCL
+// An Arc A-series card (Alchemist, PCI device 56xx) on native Linux: its own settings, each only where it is not set
+// already (measured on an A770 16 GB, i915 driver):
+// - i915 submits a kernel in ~265 us by default; the driver's direct submission (NEOReadDebugKeys=1
+//   EnableDirectSubmission=1) takes that to a few us - decode ~2 -> ~18 tokens/s, the same tokens.  The driver reads
+//   them when it starts, so they are set before this process's first device call, where the kernel shows such a card
+//   bound to i915 (/sys/bus/pci/drivers/i915 - WSL2 and Windows have none).
+// - Fewer rows a sub-group in the experts' kernels (IK2_XE_ROWS 2, IK2_XE_Q8_ROWS 1: the same sums, the same bits),
+//   the large register file for the kernels, and a smaller staging for a larger VRAM tier (IK2_STAGE 64): decode
+//   +26%, prompt +20% at 2K and +34% at 8K on that card.
+// Battlemage, and every card on Windows and WSL2: none of it.  IK2_ARC_TUNE=0: not the second part; =1 (tests): the
+// second part on any Intel GPU and system.
+void intel_defaults() {
+    std::string said;
+    auto def = [&](const char* k, const char* v) {
+        if (const char* e = getenv(k); e && *e) return;
+        env_set(k, v);
+        said += std::string(said.empty() ? "" : " ") + k + "=" + v;
+    };
+    auto alchemist = [](long id) { return id >= 0x5690 && id <= 0x56BF; };
+    bool native_linux = false;
+#ifdef __linux__
+    {
+        std::ifstream f("/proc/sys/kernel/osrelease");
+        std::string r;
+        std::getline(f, r);
+        for (auto& ch : r) ch = (char) std::tolower((unsigned char) ch);
+        native_linux = !r.empty() && r.find("microsoft") == std::string::npos && r.find("wsl") == std::string::npos;
+    }
+    if (native_linux && !getenv("EnableDirectSubmission") && !getenv("NEOReadDebugKeys")) {
+        std::error_code ec;
+        bool on_i915 = false;
+        for (const auto& de : std::filesystem::directory_iterator("/sys/bus/pci/drivers/i915", ec)) {
+            std::ifstream fv(de.path() / "vendor"), fd(de.path() / "device");
+            std::string v, d;
+            if (!(fv >> v) || !(fd >> d)) continue;
+            if (std::strtol(v.c_str(), nullptr, 16) == 0x8086 && alchemist(std::strtol(d.c_str(), nullptr, 16)))
+                on_i915 = true;
+        }
+        if (on_i915) def("NEOReadDebugKeys", "1"), def("EnableDirectSubmission", "1");
+    }
+#endif
+    const int id = maya::sycl_compat::pci_device_id();   // (the driver starts here)
+    const char* tune = getenv("IK2_ARC_TUNE");
+    if (tune && *tune ? std::atoi(tune) != 0 : native_linux && alchemist(id)) {
+        def("IK2_XE_ROWS", "2");
+        def("IK2_XE_Q8_ROWS", "1");
+        def("IK2_STAGE", "64");
+        def("SYCL_PROGRAM_APPEND_COMPILE_OPTIONS", "-ze-opt-large-register-file");
+    }
+    if (!said.empty()) {
+        std::printf("NOTE maya-ik2: Intel GPU %04x: its own settings %s (any of them set by hand is kept; IK2_ARC_TUNE=0: "
+                    "the kernels' settings of other cards)\n", id < 0 ? 0 : id, said.c_str());
+        std::fflush(stdout);
+    }
+}
+#endif
 // this program again with the same arguments and IK2_DRAFT_PART=part, waited for; its exit code (-1: not started)
 int draft_part_run(int argc, char** argv, const char* part) {
     env_set("IK2_DRAFT_PART", part);
@@ -10789,7 +10897,7 @@ size_t hot_do(Model& M, size_t n) {
         if (w == 0) {
             auto& P = EC.pools[(size_t) EC.layer_pool[(size_t) l]];
             const int s = EC.loc[(size_t) cd];
-            dst = P.data + (size_t) s * P.slot_bytes;
+            dst = P.at(s);
             if (!hot_has_host(M, cd)) {
                 if (g_hot.ram_left < (long long) Ly.slot_bytes || !g_hot.bounce || !hot_pin_copy(M, cd, dst)) {
                     ++g_hot.waits_ram;
@@ -11098,6 +11206,9 @@ int main(int argc, char** argv) {
         while (*p && *p != ',') ++p;
         if (*p == ',') ++p;
     }
+#ifdef MAYA_USE_SYCL
+    intel_defaults();   // (before the first device call: the driver's own settings)
+#endif
     check_hardware(n_gpu, serve);
     // --gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load;
     // IK2_EP=1 / IK2_TP=1: the older two-GPU modes on the cache path instead (IK2_UNSUPPORTED)
@@ -12635,11 +12746,25 @@ int main(int argc, char** argv) {
 #endif
         for (size_t sb : sizes) {
 #ifdef MAYA_USE_SYCL
-            const int n_st = st_per[st_i++];
+            int n_st = st_per[st_i++];
+            // (Intel: a slot size's staging the driver refuses in one allocation, larger than the most it gives in
+            //  one: as many slots as one allocation holds - the kernels address the staging as one block)
+            uint8_t* st_whole = nullptr;
+            if ((size_t) n_st * sb > maya::sycl_compat::max_alloc() &&
+                cudaMalloc(&st_whole, (size_t) n_st * sb) != cudaSuccess) {
+                const int n1 = std::max(c.K, (int) (maya::sycl_compat::max_alloc() / sb));
+                std::printf("staging: %d slots of %.1f MiB instead of %d (the most this GPU gives in one allocation)\n",
+                            n1, sb / 1048576.0, n_st);
+                n_st = n1, st_whole = nullptr;
+            }
 #endif
             k::OffStage st;
             st.sb = sb, st.n = n_st;
+#ifdef MAYA_USE_SYCL
+            st.data = st_whole ? st_whole : dalloc<uint8_t>((size_t) n_st * sb);
+#else
             st.data = dalloc<uint8_t>((size_t) n_st * sb);
+#endif
             st.tag = dalloc<int>(n_st);
             st.used = dalloc<uint32_t>(n_st);
             st.hand = dalloc<int>(1);
@@ -13905,7 +14030,7 @@ int main(int argc, char** argv) {
                 Layer& Ly = M.L[l];
                 const auto& P = EC.pools[EC.layer_pool[l]];
                 std::vector<const uint8_t*> tab(c.E);
-                for (int e = 0; e < c.E; ++e) tab[e] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                for (int e = 0; e < c.E; ++e) tab[e] = P.at(EC.loc[(size_t) l * c.E + e]);
                 Ly.tab_blob = dalloc<const uint8_t*>(c.E);
                 CU(cudaMemcpy(Ly.tab_blob, tab.data(), (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice));
                 Ly.tab_h = tab;
