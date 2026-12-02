@@ -13041,7 +13041,8 @@ int main(int argc, char** argv) {
             const char* lane_def = "auto";
 #endif
             const bool meas = g_off_measure && g_off_draft && !g_two.want && !g_kv_streaming;
-            const std::string lw = (g_two.want && !split_lane_ok()) || g_kv_streaming || (g_off_draft && !meas) ? "0"
+            const bool lane_asked = le && *le && std::string(le) != "0";
+            const std::string lw = (g_two.want && !split_lane_ok()) || (g_kv_streaming && !lane_asked) || (g_off_draft && !meas) ? "0"
                                    : le && *le ? le : lane_def;
             want = 0;
             if (c.n_pass > 1 && lw != "0" && lane_formats(M)) {
@@ -13819,8 +13820,7 @@ int main(int argc, char** argv) {
         const char* le = getenv("IK2_LANE");
         // (two GPUs: mode A - GPU 1's rows are the resident kernels', so GPU 0's must be too)
         // (KV streaming: mode A too - the lane is not combined with the streamed visits' copies)
-        if (g_kv_streaming && le && *le && std::string(le) != "0")
-            std::printf("NOTE IK2_LANE=%s not taken: the CPU lane is off while the KV cache streams (mode A)\n", le);
+        const bool lane_asked = le && *le && std::string(le) != "0";
 #ifdef MAYA_GPU_PORTABLE
         // (AMD: mode A by default - the resident path's scalar expert kernels, the same answers as every expert in
         //  VRAM; lane parity's ik2_exact.h sums are other bits there, so only by hand: IK2_LANE=1 / auto)
@@ -13832,7 +13832,7 @@ int main(int argc, char** argv) {
         g_off_measure = g_off_measure && g_off_draft && !g_two.want && !g_kv_streaming;
         // (split_unpin_plan's layout: mode A - the CPU lane reads the RAM experts, set before the split's rest is
         //  pinned)
-        const std::string lw = (g_two.want && (!split_lane_ok() || g_split_unpin)) || g_kv_streaming ||
+        const std::string lw = (g_two.want && (!split_lane_ok() || g_split_unpin)) || (g_kv_streaming && !lane_asked) ||
                                        (g_off_draft && !g_off_measure)
                                    ? "0"
                                : le && *le ? le : lane_def;
