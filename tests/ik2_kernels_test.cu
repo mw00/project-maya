@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -29,6 +30,18 @@ namespace {
 
 int g_fail = 0;
 std::mt19937 rng(20261116);
+// The cases added to a list later (Q2_0, MXFP4) draw from the generator as kept here and give it back as it was, so
+// that every earlier check draws the values it always did: `first` at the first such case, `last` at the last.
+std::mt19937 g_rng_kept;
+struct RngHold {
+    bool back;
+    RngHold(bool first, bool last) : back(last) {
+        if (first) g_rng_kept = rng;
+    }
+    ~RngHold() {
+        if (back) rng = g_rng_kept;
+    }
+};
 
 #define CU(x)                                                                                  \
     do {                                                                                       \
@@ -221,6 +234,50 @@ void test_conv() {
         cudaFree(hist);
     }
     cudaFree(dx), cudaFree(dw), cudaFree(dd), cudaFree(dy);
+}
+
+// --ablate: project_res against the double-precision projection, and a row's bits do not depend on the rows beside it
+void test_project_res() {
+    const int T = 9, C = 1536;
+    auto y = fvec((size_t) T * C, 3.0f), res = fvec((size_t) T * C), r = fvec(C);
+    double n2 = 0;
+    for (float v : r) n2 += (double) v * v;
+    for (auto& v : r) v = (float) (v / std::sqrt(n2));
+    const float scale = 1.25f;
+    std::vector<double> want((size_t) T * C), want0((size_t) T * C);
+    for (int t = 0; t < T; ++t) {
+        double dot = 0;
+        for (int e = 0; e < C; ++e) dot += (double) r[e] * y[(size_t) t * C + e];
+        for (int e = 0; e < C; ++e) {
+            const size_t i = (size_t) t * C + e;
+            want[i] = (double) res[i] + (y[i] - scale * dot * r[e]);
+            want0[i] = (double) y[i] + res[i];
+        }
+    }
+    float *dy = dev(y), *dr = dev(r), *dres = dev(res);
+    k::project_res(dy, dr, scale, dres, T, C, 0);
+    const auto got = host(dy, want.size());
+    expect("project_res: y - s r (r.y), the residual added", got, want, 2e-5);
+    // the same row alone, and in a launch of other rows: the same bits
+    for (int t : {0, 4, T - 1}) {
+        float* d1 = dev(std::vector<float>(y.begin() + (size_t) t * C, y.begin() + (size_t) (t + 1) * C));
+        float* dres1 = dev(std::vector<float>(res.begin() + (size_t) t * C, res.begin() + (size_t) (t + 1) * C));
+        k::project_res(d1, dr, scale, dres1, 1, C, 0);
+        const auto one = host(d1, C);
+        bool same = std::memcmp(one.data(), got.data() + (size_t) t * C, (size_t) C * sizeof(float)) == 0;
+        expect_true("project_res: a row's bits do not depend on T", same);
+        cudaFree(d1), cudaFree(dres1);
+    }
+    // no residual: y alone; scale 0: y + res as the fused conv adds it
+    float* dy2 = dev(y);
+    k::project_res(dy2, dr, scale, nullptr, T, C, 0);
+    std::vector<double> want_nores((size_t) T * C);
+    for (size_t i = 0; i < want_nores.size(); ++i) want_nores[i] = want[i] - (double) res[i];
+    expect("project_res: no residual", host(dy2, want.size()), want_nores, 2e-5);
+    CU(cudaMemcpy(dy2, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice));
+    k::project_res(dy2, dr, 0.0f, dres, T, C, 0);
+    expect("project_res: scale 0 is y + res", host(dy2, want.size()), want0, 0.0);
+    cudaFree(dy), cudaFree(dr), cudaFree(dres), cudaFree(dy2);
 }
 
 void test_attn_res() {
@@ -543,11 +600,24 @@ double nvfp4_def(const uint8_t* blocks, size_t v) {
     return kv[j < 8 ? (byte & 0xF) : (byte >> 4)] * d;
 }
 
+// IQ1_M keeps its F16 block scale in the top nibbles of its 4 scale words (bytes 49, 51, 53, 55 of the block): the
+// same finite and moderate exponent as the other types' d
+void fix_iq1m_d(uint8_t* blk) {
+    uint8_t* sc = blk + 48;
+    uint16_t h = (uint16_t) ((sc[1] >> 4) | (sc[3] & 0xF0) | ((sc[5] & 0xF0) << 4) | ((sc[7] & 0xF0) << 8));
+    h = (uint16_t) ((h & 0x83FF) | ((uint16_t) (8 + (h >> 10) % 8) << 10));
+    for (int w = 0; w < 4; ++w) sc[2 * w + 1] = (uint8_t) ((sc[2 * w + 1] & 0x0F) | (((h >> (4 * w)) & 0xF) << 4));
+}
+
 void test_decode() {
-    const int types[] = {k::kNVFP4, k::kQ8_0, k::kQ5_K, k::kQ6_K, k::kIQ3_XXS, k::kIQ4_XS};
-    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS"};
-    for (int ti = 0; ti < 6; ++ti) {
+    const int types[] = {k::kNVFP4,    k::kQ8_0,    k::kQ5_K,     k::kQ6_K,    k::kIQ3_XXS, k::kIQ4_XS,
+                         k::kQ4_K,     k::kIQ2_XXS, k::kIQ2_XS,   k::kIQ2_S,   k::kIQ3_S,   k::kIQ4_NL,
+                         k::kIQ1_S,    k::kIQ1_M,   k::kQ2_0,     k::kMXFP4};
+    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "Q4_K",  "IQ2_XXS",
+                           "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ1_S", "IQ1_M", "Q2_0", "MXFP4"};
+    for (int ti = 0; ti < 16; ++ti) {
         const int type = types[ti], bv = k::block_values(type);
+        const RngHold hold(type == k::kQ2_0, type == k::kMXFP4);
         const size_t bb = k::block_bytes(type), nblk = 777, n = nblk * bv;
         std::vector<uint8_t> raw(nblk * bb);
         for (auto& b : raw) b = (uint8_t) rng();
@@ -563,6 +633,12 @@ void test_decode() {
             if (type == k::kQ5_K) fix(0), fix(2);
             if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
+            if (type == k::kQ4_K) fix(0), fix(2);
+            if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
+                type == k::kIQ4_NL || type == k::kIQ1_S || type == k::kQ2_0)
+                fix(0);
+            if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (a moderate power of two)
+            if (type == k::kIQ1_M) fix_iq1m_d(raw.data() + b * bb);
         }
         std::vector<float> hostv(n);
         k::decode_host(type, raw.data(), n, hostv.data());
@@ -611,6 +687,12 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
         if (type == k::kQ5_K) fix(0), fix(2);
         if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
+        if (type == k::kQ4_K) fix(0), fix(2);
+        if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
+            type == k::kIQ4_NL || type == k::kIQ1_S || type == k::kQ2_0)
+            fix(0);
+        if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (a moderate power of two)
+        if (type == k::kIQ1_M) fix_iq1m_d(raw.data() + b * bb);
     }
     return raw;
 }
@@ -666,15 +748,241 @@ void ggml_iq4_xs(const uint8_t* x, float* y, size_t k) {
         }
     }
 }
+// ggml's ksigns_iq2xs[v]: the 7 sign bits of v, bit 7 their parity (folded here: portable)
+uint32_t ksigns_host(uint32_t v) {
+    v &= 127u;
+    uint32_t p = v ^ (v >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    return v | ((p & 1u) << 7);
+}
+static const uint64_t* const g_iq2xxs_grid = ik2_iq::host::iq2xxs_grid;
+static const uint64_t* const g_iq2xs_grid = ik2_iq::host::iq2xs_grid;
+static const uint64_t* const g_iq2s_grid = ik2_iq::host::iq2s_grid;
+static const uint32_t* const g_iq3s_grid = ik2_iq::host::iq3s_grid;
+// ggml's dequantize_row_iq2_xxs, transcribed
+void ggml_iq2_xxs(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 66;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        uint32_t aux32[2];
+        const uint8_t* aux8 = (const uint8_t*) aux32;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            std::memcpy(aux32, b + 2 + 8 * ib32, 8);
+            const float db = d * (0.5f + (float) (aux32[1] >> 28)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* grid = (const uint8_t*) (g_iq2xxs_grid + aux8[l]);
+                const uint8_t signs = (uint8_t) ksigns_host(aux32[1] >> (7 * l));
+                for (int j = 0; j < 8; ++j)
+                    y[i * 256 + ib32 * 32 + 8 * l + j] = db * (float) grid[j] * (signs & (1 << j) ? -1.f : 1.f);
+            }
+        }
+    }
+}
+// ggml's dequantize_row_iq2_xs (qs: uint16_t[32] past d, each a 9-bit grid index and 7 sign bits)
+void ggml_iq2_xs(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 74;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float db[2] = {d * (0.5f + (float) (b[66 + ib32] & 0xF)) * 0.25f,
+                                 d * (0.5f + (float) (b[66 + ib32] >> 4)) * 0.25f};
+            for (int l = 0; l < 4; ++l) {
+                uint16_t q16 = 0;
+                std::memcpy(&q16, b + 2 + 8 * ib32 + 2 * l, 2);
+                const uint8_t* grid = (const uint8_t*) (g_iq2xs_grid + (q16 & 511));
+                const uint8_t signs = (uint8_t) ksigns_host(q16 >> 9);
+                for (int j = 0; j < 8; ++j)
+                    y[i * 256 + ib32 * 32 + 8 * l + j] =
+                        db[l / 2] * (float) grid[j] * (signs & (1 << j) ? -1.f : 1.f);
+            }
+        }
+    }
+}
+// ggml's dequantize_row_iq2_s (qs [64]: 32 grid bytes then 32 sign bytes; qh [8]; scales [8])
+void ggml_iq2_s(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 82;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        const uint8_t* qs = b + 2;
+        const uint8_t* qh = b + 66;
+        const uint8_t* signs = b + 34;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float db[2] = {d * (0.5f + (float) (b[74 + ib32] & 0xF)) * 0.25f,
+                                 d * (0.5f + (float) (b[74 + ib32] >> 4)) * 0.25f};
+            for (int l = 0; l < 4; ++l) {
+                const int idx = qs[4 * ib32 + l] | ((qh[ib32] << (8 - 2 * l)) & 0x300);
+                const uint8_t* grid = (const uint8_t*) (g_iq2s_grid + idx);
+                const uint8_t sg = signs[4 * ib32 + l];
+                for (int j = 0; j < 8; ++j)
+                    y[i * 256 + ib32 * 32 + 8 * l + j] =
+                        db[l / 2] * (float) grid[j] * (sg & (1 << j) ? -1.f : 1.f);
+            }
+        }
+    }
+}
+// ggml's dequantize_row_iq3_s (a scale a 32-value half: 1 + 2 s)
+void ggml_iq3_s(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 110;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        const uint8_t* scales = b + 106;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float db = d * (float) (1 + 2 * ((scales[ib32 / 2] >> 4 * (ib32 % 2)) & 0xF));
+            const uint8_t* qs = b + 2 + 8 * ib32;
+            const uint8_t h = b[66 + ib32];
+            const uint8_t* sg = b + 74 + 4 * ib32;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* g1 = (const uint8_t*) (g_iq3s_grid + (qs[2 * l + 0] | ((h << (8 - 2 * l)) & 256)));
+                const uint8_t* g2 = (const uint8_t*) (g_iq3s_grid + (qs[2 * l + 1] | ((h << (7 - 2 * l)) & 256)));
+                for (int j = 0; j < 4; ++j) {
+                    y[i * 256 + ib32 * 32 + 8 * l + j + 0] = db * (float) g1[j] * (sg[l] & (1 << j) ? -1.f : 1.f);
+                    y[i * 256 + ib32 * 32 + 8 * l + j + 4] =
+                        db * (float) g2[j] * (sg[l] & (1 << (j + 4)) ? -1.f : 1.f);
+                }
+            }
+        }
+    }
+}
+// ggml's dequantize_row_iq4_nl
+void ggml_iq4_nl(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 32; ++i) {
+        const uint8_t* b = x + i * 18;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        for (int j = 0; j < 16; ++j) {
+            y[i * 32 + j + 0] = d * (float) g_iq4nl[b[2 + j] & 0xF];
+            y[i * 32 + j + 16] = d * (float) g_iq4nl[b[2 + j] >> 4];
+        }
+    }
+}
+// ggml's get_scale_min_k4 and dequantize_row_q4_K
+void get_scale_min_k4_host(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) {
+        d = q[j] & 63, m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+void ggml_q4_K(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 144;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        const float mn = h2f_host((uint16_t) (b[2] | (b[3] << 8)));
+        const uint8_t* q = b + 16;
+        float* yy = y + i * 256;
+        int v = 0, is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            int sc, m;
+            get_scale_min_k4_host(is + 0, b + 4, sc, m);
+            const float d1 = d * (float) sc, m1 = mn * (float) m;
+            get_scale_min_k4_host(is + 1, b + 4, sc, m);
+            const float d2 = d * (float) sc, m2 = mn * (float) m;
+            for (int l = 0; l < 32; ++l) yy[v++] = d1 * (float) (q[l] & 0xF) - m1;
+            for (int l = 0; l < 32; ++l) yy[v++] = d2 * (float) (q[l] >> 4) - m2;
+            q += 32;
+            is += 2;
+        }
+    }
+}
+// ggml's dequantize_row_iq1_s / dequantize_row_iq1_m, transcribed (the host's grid: 8 int8 an entry; the delta 1/8)
+static const uint64_t* const g_iq1s_grid = ik2_iq::host::iq1s_grid;
+void ggml_iq1_s(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 50;
+        const float d = h2f_host((uint16_t) (b[0] | (b[1] << 8)));
+        const uint8_t* qs = b + 2;
+        for (int ib = 0; ib < 8; ++ib) {
+            uint16_t qh = 0;
+            std::memcpy(&qh, b + 34 + 2 * ib, 2);
+            const float dl = d * (float) (2 * ((qh >> 12) & 7) + 1);
+            const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; ++l) {
+                const int8_t* grid = (const int8_t*) (g_iq1s_grid + (qs[l] | (((qh >> 3 * l) & 7) << 8)));
+                for (int j = 0; j < 8; ++j) y[i * 256 + ib * 32 + 8 * l + j] = dl * ((float) grid[j] + delta);
+            }
+            qs += 4;
+        }
+    }
+}
+void ggml_iq1_m(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 256; ++i) {
+        const uint8_t* b = x + i * 56;
+        const uint8_t* qs = b;
+        const uint8_t* qh = b + 32;
+        uint16_t sc[4];
+        std::memcpy(sc, b + 48, 8);
+        const uint16_t u16 =
+            (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+        const float d = h2f_host(u16);
+        float delta[4];
+        uint16_t idx[4];
+        for (int ib = 0; ib < 8; ++ib) {
+            const float dl1 = d * (float) (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1);
+            const float dl2 = d * (float) (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1);
+            idx[0] = (uint16_t) (qs[0] | ((qh[0] << 8) & 0x700));
+            idx[1] = (uint16_t) (qs[1] | ((qh[0] << 4) & 0x700));
+            idx[2] = (uint16_t) (qs[2] | ((qh[1] << 8) & 0x700));
+            idx[3] = (uint16_t) (qs[3] | ((qh[1] << 4) & 0x700));
+            delta[0] = qh[0] & 0x08 ? -0.125f : 0.125f;
+            delta[1] = qh[0] & 0x80 ? -0.125f : 0.125f;
+            delta[2] = qh[1] & 0x08 ? -0.125f : 0.125f;
+            delta[3] = qh[1] & 0x80 ? -0.125f : 0.125f;
+            for (int l = 0; l < 4; ++l) {
+                const int8_t* grid = (const int8_t*) (g_iq1s_grid + idx[l]);
+                for (int j = 0; j < 8; ++j)
+                    y[i * 256 + ib * 32 + 8 * l + j] = (l < 2 ? dl1 : dl2) * ((float) grid[j] + delta[l]);
+            }
+            qs += 4;
+            qh += 2;
+        }
+    }
+}
+// ggml's dequantize_row_q2_0 (64 values: an F16 d, 16 bytes of 2-bit codes, a value (code - 1) d) and
+// dequantize_row_mxfp4 (32 values: a byte e, d = 2^(e - 127) / 2 with ggml's two denormals, 16 bytes of 4-bit codes
+// of the values 0 1 2 3 4 6 8 12 and their negatives - low nibbles the first 16 values), transcribed
+void ggml_q2_0(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 64; ++i) {
+        const uint8_t* blk = x + i * 18;
+        const float d = h2f_host((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int j = 0; j < 64; ++j) y[i * 64 + j] = (float) ((int) ((blk[2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+    }
+}
+void ggml_mxfp4(const uint8_t* x, float* y, size_t k) {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (size_t i = 0; i < k / 32; ++i) {
+        const uint8_t* blk = x + i * 17;
+        const uint32_t bits = blk[0] < 2 ? 0x00200000u << blk[0] : (uint32_t) (blk[0] - 1) << 23;
+        float d;
+        std::memcpy(&d, &bits, 4);
+        for (int j = 0; j < 16; ++j) {
+            y[i * 32 + j] = (float) kv[blk[1 + j] & 0x0F] * d;
+            y[i * 32 + j + 16] = (float) kv[blk[1 + j] >> 4] * d;
+        }
+    }
+}
 void test_iq_ref() {
-    for (int type : {k::kIQ3_XXS, k::kIQ4_XS}) {
+    struct Ref {
+        int type;
+        void (*fn)(const uint8_t*, float*, size_t);
+        const char* name;
+    };
+    const Ref refs[] = {{k::kIQ3_XXS, ggml_iq3_xxs, "IQ3_XXS"}, {k::kIQ4_XS, ggml_iq4_xs, "IQ4_XS"},
+                        {k::kQ4_K, ggml_q4_K, "Q4_K"},         {k::kIQ2_XXS, ggml_iq2_xxs, "IQ2_XXS"},
+                        {k::kIQ2_XS, ggml_iq2_xs, "IQ2_XS"},   {k::kIQ2_S, ggml_iq2_s, "IQ2_S"},
+                        {k::kIQ3_S, ggml_iq3_s, "IQ3_S"},     {k::kIQ4_NL, ggml_iq4_nl, "IQ4_NL"},
+                        {k::kIQ1_S, ggml_iq1_s, "IQ1_S"},     {k::kIQ1_M, ggml_iq1_m, "IQ1_M"},
+                        {k::kQ2_0, ggml_q2_0, "Q2_0"},        {k::kMXFP4, ggml_mxfp4, "MXFP4"}};
+    for (const Ref& r : refs) {
+        const RngHold hold(r.type == k::kQ2_0, r.type == k::kMXFP4);
         const size_t n = 256 * 333;
-        auto raw = rand_blocks(type, n);
+        auto raw = rand_blocks(r.type, n);
         std::vector<float> want(n), got(n);
-        (type == k::kIQ3_XXS ? ggml_iq3_xxs : ggml_iq4_xs)(raw.data(), want.data(), n);
-        k::decode_host(type, raw.data(), n, got.data());
-        expect(type == k::kIQ3_XXS ? "decode_host IQ3_XXS = ggml" : "decode_host IQ4_XS = ggml", got,
-               std::vector<double>(want.begin(), want.end()), 0.0, 0.0);
+        r.fn(raw.data(), want.data(), n);
+        k::decode_host(r.type, raw.data(), n, got.data());
+        char name[64];
+        std::snprintf(name, sizeof name, "decode_host %s = ggml", r.name);
+        expect(name, got, std::vector<double>(want.begin(), want.end()), 0.0, 0.0);
     }
 }
 
@@ -688,8 +996,24 @@ void test_experts_mv() {
                           {k::kQ5_K, k::kQ5_K, k::kQ6_K, "Q5_K / Q6_K"},
                           {k::kQ8_0, k::kNVFP4, k::kQ6_K, "mixed"},
                           {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4, "IQ3_XXS / NVFP4"},
-                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"}};
+                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"},
+                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kNVFP4, "IQ2_XXS / NVFP4"},
+                          {k::kIQ2_XS, k::kIQ2_XS, k::kNVFP4, "IQ2_XS / NVFP4"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kIQ4_NL, "IQ2_S / IQ4_NL"},
+                          {k::kIQ3_S, k::kIQ3_S, k::kNVFP4, "IQ3_S / NVFP4"},
+                          {k::kIQ3_XXS, k::kIQ3_XXS, k::kIQ4_NL, "IQ3_XXS / IQ4_NL"},
+                          {k::kIQ4_NL, k::kIQ4_NL, k::kNVFP4, "IQ4_NL / NVFP4"},
+                          {k::kQ4_K, k::kQ4_K, k::kNVFP4, "Q4_K / NVFP4"},
+                          {k::kIQ1_S, k::kIQ1_S, k::kIQ1_S, "IQ1_S"},
+                          {k::kIQ1_M, k::kIQ1_M, k::kIQ1_M, "IQ1_M"},
+                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S, "IQ2_XXS / IQ1_S"},
+                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_M, "IQ2_XXS / IQ1_M"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kQ2_0, "IQ2_S / Q2_0"},
+                          {k::kIQ1_S, k::kIQ1_S, k::kQ2_0, "IQ1_S / Q2_0"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kMXFP4, "IQ2_S / MXFP4"},
+                          {k::kQ2_0, k::kMXFP4, k::kNVFP4, "Q2_0 / MXFP4 / NVFP4"}};
     for (const Case& cs : cases) {
+        const RngHold hold(cs.tg == k::kIQ2_S && cs.td == k::kQ2_0, cs.tg == k::kQ2_0);
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
              d = rand_blocks(cs.td, (size_t) E * C * F);
@@ -767,9 +1091,16 @@ void test_experts_grouped() {
                             {k::kQ8_0, k::kQ8_0, k::kQ8_0},
                             {k::kQ8_0, k::kNVFP4, k::kQ6_K},
                             {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4},
-                            {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K}};
-    const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K"};
-    for (int ti = 0; ti < 6; ++ti) {
+                            {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K},
+                            {k::kIQ2_XXS, k::kIQ2_XS, k::kNVFP4},
+                            {k::kIQ2_S, k::kIQ3_S, k::kIQ4_NL},
+                            {k::kQ4_K, k::kQ4_K, k::kNVFP4},
+                            {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S},
+                            {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M}};
+    const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K",
+                            "IQ2_XXS/IQ2_XS/NVFP4", "IQ2_S/IQ3_S/IQ4_NL", "Q4_K/NVFP4", "IQ2_XXS/IQ1_S",
+                            "IQ1_S/IQ1_M"};
+    for (int ti = 0; ti < 11; ++ti) {
         const auto& ty = types[ti];
         auto g = rand_blocks(ty[0], (size_t) E * F * C), u = rand_blocks(ty[1], (size_t) E * F * C),
              d = rand_blocks(ty[2], (size_t) E * C * F);
@@ -885,11 +1216,24 @@ void test_mv_blocks() {
         {k::kQ8_0, 33, 96, "Q8_0 odd nb"},
         {k::kNVFP4, 1031, 6144, "NVFP4 N=1031"},
         {k::kQ6_K, 1031, 6144, "Q6_K N=1031"},
+        {k::kQ6_K, 4608, 4608, "Q6_K N=4608"},
+        {k::kQ6_K, 7, 256, "Q6_K N=7 K=256"},
         {k::kQ5_K, 513, 4608, "Q5_K N=513"},
         {k::kIQ3_XXS, 1031, 4608, "IQ3_XXS N=1031"},
         {k::kIQ4_XS, 513, 4608, "IQ4_XS N=513"},
+        {k::kQ4_K, 513, 4608, "Q4_K N=513"},
+        {k::kIQ2_XXS, 1031, 4608, "IQ2_XXS N=1031"},
+        {k::kIQ2_XS, 513, 4608, "IQ2_XS N=513"},
+        {k::kIQ2_S, 1031, 4608, "IQ2_S N=1031"},
+        {k::kIQ3_S, 513, 4608, "IQ3_S N=513"},
+        {k::kIQ4_NL, 1031, 4608, "IQ4_NL N=1031"},
+        {k::kIQ1_S, 1031, 4608, "IQ1_S N=1031"},
+        {k::kIQ1_M, 513, 4608, "IQ1_M N=513"},
+        {k::kQ2_0, 1031, 4608, "Q2_0 N=1031"},
+        {k::kMXFP4, 513, 4608, "MXFP4 N=513"},
     };
     for (const Case& cs : cases) {
+        const RngHold hold(cs.type == k::kQ2_0, cs.type == k::kMXFP4);
         const int N = cs.N, K = cs.K;
         auto raw = rand_blocks(cs.type, (size_t) N * K);
         auto x = fvec(K, 2.0f);
@@ -909,6 +1253,26 @@ void test_mv_blocks() {
         std::snprintf(name, sizeof name, "mv_blocks %s", cs.name);
         // Cancellation over K=4608..6144 random blocks leaves ~1e-2 F32 rounding residual (same as test_experts_grouped).
         expect(name, host(dy, N), want, 2e-4, K > 2048 ? 3e-2 : 2e-3);
+        // a window's tokens in one launch: each token's row is mv_blocks' to the bit
+        for (int T : {2, 5, 8}) {
+            const int x_ld = K + 16, y_ld = N + 3;
+            auto xt = fvec((size_t) T * x_ld, 2.0f);
+            float *dxt = dev(xt), *dyt = dev_n<float>((size_t) T * y_ld), *dy1 = dev_n<float>(N);
+            k::mv_blocks_rows(cs.type, dw, N, K, dxt, x_ld, T, dyt, y_ld, 0);
+            const auto got = host(dyt, (size_t) T * y_ld);
+            size_t diff = 0;
+            for (int t = 0; t < T; ++t) {
+                k::mv_blocks_ref(cs.type, dw, N, K, dxt + (size_t) t * x_ld, dy1, 0);
+                const auto one = host(dy1, N);
+                diff += std::memcmp(one.data(), got.data() + (size_t) t * y_ld, (size_t) N * sizeof(float)) != 0;
+                k::mv_blocks(cs.type, dw, N, K, dxt + (size_t) t * x_ld, dy1, 0);   // (a token's own kernel too)
+                const auto tok = host(dy1, N);
+                diff += std::memcmp(one.data(), tok.data(), (size_t) N * sizeof(float)) != 0;
+            }
+            std::snprintf(name, sizeof name, "mv_blocks_rows / mv_blocks %s T=%d = the row dots bit for bit", cs.name, T);
+            expect_true(name, diff == 0);
+            cudaFree(dxt), cudaFree(dyt), cudaFree(dy1);
+        }
         cudaFree(dw), cudaFree(dx), cudaFree(dy);
     }
 }
@@ -1417,11 +1781,60 @@ void test_attn_decode_mma() {
             float* dscr = dev_n<float>(k::attn_decode_mma_scratch(H, c.n_split));
             std::vector<int> pos_h = {c.qpos};
             int* dpos = dev(pos_h);
+            // attn_decode_rdna_kernel (AMD's RDNA 3 / 4, IK2_ATTN_RDNA=1): run twice, and a window of the same token
+            // twice; the checks above it run attn_decode_mma_kernel whatever the mode
+            const bool rdna = fp8 && k::attn_decode_rdna_available();
+            std::vector<float> rd_o[2], rd_t;
+            std::vector<uint16_t> rd_h[2], rd_th;
             if (fp8) {
                 uint8_t *dk = dev(k8), *dv = dev(v8);
+                const int rdna_mode = k::attn_decode_rdna_mode();
+                k::attn_decode_rdna_set(0);
                 k::attn_decode_mma_fp8(dq, dr, ds, dk, dv, c.kv_cap, H, KV, dpos, -1, c.n_split, scale * k_inv, v_inv, dp,
                                        d_rel, c.extent, c.window, dscr, dout, dg, dout16, 0);
                 CU(cudaDeviceSynchronize());
+                {   // the other FP8 dequant (e4m3x4_h4 / e4m3x4_h4_s8): the same output to the bit, the FP16 copy too
+                    const auto o1 = host(dout, (size_t) H * D);
+                    const auto h1 = host(dout16, (size_t) H * D);
+                    const bool s8 = k::attn_decode_mma_s8();
+                    k::attn_decode_mma_set_s8(!s8);
+                    k::attn_decode_mma_fp8(dq, dr, ds, dk, dv, c.kv_cap, H, KV, dpos, -1, c.n_split, scale * k_inv, v_inv,
+                                           dp, d_rel, c.extent, c.window, dscr, dout, dg, dout16, 0);
+                    CU(cudaDeviceSynchronize());
+                    k::attn_decode_mma_set_s8(s8);
+                    const auto o2 = host(dout, (size_t) H * D);
+                    const auto h2 = host(dout16, (size_t) H * D);
+                    char lb[112];
+                    std::snprintf(lb, sizeof lb, "mma fp8 %s: s8 and h4 dequant the same to the bit", c.name);
+                    expect_true(lb, !std::memcmp(o1.data(), o2.data(), o1.size() * sizeof(o1[0])) &&
+                                        !std::memcmp(h1.data(), h2.data(), h1.size() * sizeof(h1[0])));
+                }
+                if (rdna) {
+                    k::attn_decode_rdna_set(1);
+                    for (int md = 1; md <= 2; ++md) {
+                        k::attn_decode_mma_fp8(dq, dr, ds, dk, dv, c.kv_cap, H, KV, dpos, -1, c.n_split, scale * k_inv,
+                                               v_inv, dp, d_rel, c.extent, c.window, dscr, dout, dg, dout16, 0);
+                        CU(cudaDeviceSynchronize());
+                        rd_o[md - 1] = host(dout, (size_t) H * D);
+                        rd_h[md - 1] = host(dout16, (size_t) H * D);
+                    }
+                    auto twice = [](auto v) { auto w = v; w.insert(w.end(), v.begin(), v.end()); return w; };
+                    const std::vector<int> pos2 = {c.qpos, c.qpos};
+                    uint16_t* dq2 = dev(twice(q16));
+                    float *dr2 = dev(twice(r)), *ds2 = dev(twice(sink)), *dg2 = dev(twice(gate));
+                    float* dout2 = dev_n<float>((size_t) 2 * H * D);
+                    uint16_t* dout2h = dev_n<uint16_t>((size_t) 2 * H * D);
+                    float* dscr2 = dev_n<float>(2 * k::attn_decode_mma_scratch(H, c.n_split));
+                    int* dpos2 = dev(pos2);
+                    const bool ran = k::attn_decode_mma_toks_fp8(dq2, H * D, dr2, H * d_rel, ds2, dk, dv, c.kv_cap, H, KV,
+                                                                 dpos2, 2, c.n_split, scale * k_inv, v_inv, dp, d_rel,
+                                                                 c.extent, c.window, dscr2, dout2, dg2, H * D, dout2h, 0);
+                    CU(cudaDeviceSynchronize());
+                    if (ran) rd_t = host(dout2, (size_t) 2 * H * D), rd_th = host(dout2h, (size_t) 2 * H * D);
+                    cudaFree(dq2), cudaFree(dout2h), cudaFree(dpos2);
+                    for (float* p : {dr2, ds2, dg2, dout2, dscr2}) cudaFree(p);
+                }
+                k::attn_decode_rdna_set(rdna_mode);
                 cudaFree(dk), cudaFree(dv);
             } else {
                 uint16_t *dk = dev(k16), *dv = dev(v16);
@@ -1471,6 +1884,27 @@ void test_attn_decode_mma() {
                 bool same = true;
                 for (size_t i = 0; i < got.size(); ++i) same &= h16[i] == f2h_host(got[i]);
                 if (!same) expect_true("mma fp8: the FP16 copy is the output rounded", false);
+            }
+            if (rdna) {
+                std::snprintf(label, sizeof label, "rdna fp8 %s", c.name);
+                expect(label, rd_o[0], want, 1e-2, std::max(1e-6, 1e-3 * mag));
+                bool same = true;
+                for (size_t i = 0; i < rd_o[0].size(); ++i) same &= rd_h[0][i] == f2h_host(rd_o[0][i]);
+                if (!same) expect_true("rdna fp8: the FP16 copy is the output rounded", false);
+            }
+            if (rdna) {
+                const size_t n = (size_t) H * D;
+                char lb2[160];
+                std::snprintf(lb2, sizeof lb2, "rdna fp8 %s: two runs the same to the bit", c.name);
+                expect_true(lb2, !std::memcmp(rd_o[0].data(), rd_o[1].data(), n * sizeof(float)) &&
+                                       !std::memcmp(rd_h[0].data(), rd_h[1].data(), n * sizeof(uint16_t)));
+                std::snprintf(lb2, sizeof lb2, "rdna fp8 %s: a window's two tokens the one-token output to the bit",
+                              c.name);
+                expect_true(lb2, rd_t.size() == 2 * n &&
+                                       !std::memcmp(rd_t.data(), rd_o[0].data(), n * sizeof(float)) &&
+                                       !std::memcmp(rd_t.data() + n, rd_o[0].data(), n * sizeof(float)) &&
+                                       !std::memcmp(rd_th.data(), rd_h[0].data(), n * sizeof(uint16_t)) &&
+                                       !std::memcmp(rd_th.data() + n, rd_h[0].data(), n * sizeof(uint16_t)));
             }
             cudaFree(dq), cudaFree(dpos), cudaFree(dout16);
             for (float* p : {dr, dp, ds, dout, dscr, dg}) cudaFree(p);
@@ -1729,6 +2163,13 @@ void test_round2_fused() {
             {k::kQ8_0, k::kNVFP4, 0, true, "Q8_0/NVFP4 mixed"},
             {k::kIQ3_XXS, k::kIQ3_XXS, 0, true, "IQ3_XXS scaled"},
             {k::kIQ4_XS, k::kIQ4_XS, 0, false, "IQ4_XS unscaled"},
+            {k::kIQ2_XXS, k::kIQ2_XXS, 0, true, "IQ2_XXS scaled"},
+            {k::kIQ2_XS, k::kIQ2_S, 0, true, "IQ2_XS/IQ2_S mixed"},
+            {k::kIQ3_S, k::kIQ3_S, 0, false, "IQ3_S unscaled"},
+            {k::kIQ4_NL, k::kIQ4_NL, 0, true, "IQ4_NL scaled"},
+            {k::kQ4_K, k::kQ4_K, 0, true, "Q4_K scaled"},
+            {k::kIQ1_S, k::kIQ1_S, 0, true, "IQ1_S scaled"},
+            {k::kIQ1_M, k::kIQ1_S, 0, false, "IQ1_M/IQ1_S unscaled"},
         };
         for (const Case& cs : cases) {
             auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C);
@@ -1787,10 +2228,16 @@ void test_round2_fused() {
                                 {k::kQ8_0, k::kQ8_0},
                                 {k::kQ8_0, k::kNVFP4},
                                 {k::kIQ3_XXS, k::kIQ3_XXS},
-                                {k::kIQ4_XS, k::kIQ4_XS}};
-        const char* tnames[] = {"NVFP4", "Q5_K", "Q6_K", "Q8_0", "Q8_0/NVFP4", "IQ3_XXS", "IQ4_XS"};
+                                {k::kIQ4_XS, k::kIQ4_XS},
+                                {k::kIQ2_XXS, k::kIQ2_XS},
+                                {k::kIQ2_S, k::kIQ3_S},
+                                {k::kIQ4_NL, k::kIQ4_NL},
+                                {k::kQ4_K, k::kQ4_K},
+                                {k::kIQ1_S, k::kIQ1_M}};
+        const char* tnames[] = {"NVFP4",    "Q5_K",    "Q6_K",          "Q8_0",    "Q8_0/NVFP4", "IQ3_XXS",
+                                "IQ4_XS",   "IQ2_XXS/IQ2_XS", "IQ2_S/IQ3_S", "IQ4_NL", "Q4_K", "IQ1_S/IQ1_M"};
         const int want_ng[E] = {1, 2, 3, 5, 8};
-        for (int ti = 0; ti < 7; ++ti) {
+        for (int ti = 0; ti < 12; ++ti) {
             const int tg = types[ti][0], tu = types[ti][1];
             auto g = rand_blocks(tg, (size_t) E * F * C), u = rand_blocks(tu, (size_t) E * F * C);
             const size_t eb0 = g.size() / E, eb1 = u.size() / E, slot = (eb0 + eb1 + 255) / 256 * 256;
@@ -2446,9 +2893,16 @@ void test_round6() {
                                 {k::kQ5_K, k::kQ5_K, k::kQ5_K},
                                 {k::kQ6_K, k::kQ6_K, k::kQ6_K},
                                 {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4},
-                                {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K}};
-        const char* tnames[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K"};
-        for (int ti = 0; ti < 6; ++ti) {
+                                {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K},
+                                {k::kIQ2_XXS, k::kIQ2_XS, k::kNVFP4},
+                                {k::kIQ2_S, k::kIQ3_S, k::kIQ4_NL},
+                                {k::kQ4_K, k::kQ4_K, k::kNVFP4},
+                                {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S},
+                                {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M}};
+        const char* tnames[] = {"NVFP4",         "Q8_0",         "Q5_K",         "Q6_K",    "IQ3_XXS/NVFP4",
+                                "IQ4_XS/Q6_K", "IQ2_XXS/IQ2_XS/NVFP4", "IQ2_S/IQ3_S/IQ4_NL", "Q4_K/NVFP4",
+                                "IQ2_XXS/IQ1_S", "IQ1_S/IQ1_M"};
+        for (int ti = 0; ti < 11; ++ti) {
             const int tg = types[ti][0], tu = types[ti][1], td = types[ti][2];
             const int Cin = 512;   // weight row width for gate/up (multiple of 256 for Q5_K/Q6_K)
             auto g = rand_blocks(tg, (size_t) E * F * Cin), u = rand_blocks(tu, (size_t) E * F * Cin),
@@ -2517,21 +2971,174 @@ void test_round6() {
 
 }  // namespace
 
+#ifdef MAYA_USE_SYCL
+// Intel GPUs: the Q8_0 experts with the rows' sums in registers against the portable kernels over the same blocks -
+// the same bits (h and y), for a sub-group of 1, 2 and 4 rows, aligned blobs and blobs 2 bytes off, the model's
+// widths and small ones (F and C that are no whole number of rows; a down row of one block pair).
+void test_xe_q8() {
+    struct Shape {
+        int C, F;
+    };
+    for (const Shape sh : {Shape{2304, 1152}, Shape{512, 96}, Shape{64, 64}, Shape{131, 192}}) {
+        const int C = sh.C, F = sh.F, Cin = (C + 63) / 64 * 64, E = 3, S_max = 5;
+        for (int off : {0, 2}) {
+            auto g = rand_blocks(k::kQ8_0, (size_t) E * F * Cin), u = rand_blocks(k::kQ8_0, (size_t) E * F * Cin),
+                 d = rand_blocks(k::kQ8_0, (size_t) E * C * F);
+            const size_t eb0 = g.size() / E, eb1 = u.size() / E, eb2 = d.size() / E;
+            const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
+            std::vector<uint8_t> pool(slot * E + off);
+            for (int e = 0; e < E; ++e) {
+                std::memcpy(pool.data() + off + e * slot, g.data() + e * eb0, eb0);
+                std::memcpy(pool.data() + off + e * slot + eb0, u.data() + e * eb1, eb1);
+                std::memcpy(pool.data() + off + e * slot + eb0 + eb1, d.data() + e * eb2, eb2);
+            }
+            uint8_t* dpool = dev(pool);
+            const int pick[S_max] = {2, 0, 2, 1, 0}, tok[S_max] = {0, 1, 1, 2, 0};
+            std::vector<const uint8_t*> blob(S_max);
+            for (int i = 0; i < S_max; ++i) blob[i] = dpool + off + pick[i] * slot;
+            const uint8_t** dblob = nullptr;
+            CU(cudaMalloc(&dblob, S_max * sizeof(void*)));
+            CU(cudaMemcpy(dblob, blob.data(), S_max * sizeof(void*), cudaMemcpyHostToDevice));
+            auto x = fvec((size_t) 3 * Cin, 1.5f), sg = fvec(S_max, 0.5f), su = fvec(S_max, 0.5f);
+            for (int i = 0; i < S_max; ++i) sg[i] = 0.7f + 0.1f * i, su[i] = 0.8f + 0.05f * i;
+            std::vector<uint16_t> hin((size_t) S_max * F);
+            for (auto& v : hin) v = (uint16_t) ((rng() & 0x3BFF) | ((rng() & 1) << 15));
+            float *dx = dev(x), *dsg = dev(sg), *dsu = dev(su), *dy = dev_n<float>((size_t) S_max * C);
+            int* dtok = dev(std::vector<int>(tok, tok + S_max));
+            uint16_t *dh_in = dev(hin), *dh = dev_n<uint16_t>((size_t) S_max * F);
+            const int before = k::xe_q8_rows_set(0);
+            for (int S : {1, 5}) {
+                std::vector<uint16_t> h_ref;
+                std::vector<float> y_ref;
+                for (int rows : {0, 1, 2, 4}) {
+                    k::xe_q8_rows_set(rows);
+                    CU(cudaMemset(dh, 0, (size_t) S_max * F * sizeof(uint16_t)));
+                    CU(cudaMemset(dy, 0, (size_t) S_max * C * sizeof(float)));
+                    k::experts_gate_up_swiglu(dblob, dtok, S, k::kQ8_0, k::kQ8_0, eb0, dx, Cin, F, dsg, dsu, 20.0f,
+                                              20.0f, dh, 0);
+                    k::experts_down(dblob, S, k::kQ8_0, eb0 + eb1, dh_in, C, F, dy, 0);
+                    const auto hg = host(dh, (size_t) S_max * F);
+                    const auto yg = host(dy, (size_t) S_max * C);
+                    if (rows == 0) {
+                        h_ref = hg, y_ref = yg;
+                        continue;
+                    }
+                    char label[96];
+                    std::snprintf(label, sizeof label, "xe Q8_0 C=%d F=%d off=%d S=%d R=%d: h's bits", C, F, off, S,
+                                  rows);
+                    expect_true(label, std::memcmp(hg.data(), h_ref.data(), hg.size() * sizeof(uint16_t)) == 0);
+                    std::snprintf(label, sizeof label, "xe Q8_0 C=%d F=%d off=%d S=%d R=%d: y's bits", C, F, off, S,
+                                  rows);
+                    expect_true(label, std::memcmp(yg.data(), y_ref.data(), yg.size() * sizeof(float)) == 0);
+                }
+            }
+            k::xe_q8_rows_set(before);
+            for (void* p : {(void*) dpool, (void*) dblob, (void*) dx, (void*) dsg, (void*) dsu, (void*) dy,
+                            (void*) dtok, (void*) dh_in, (void*) dh})
+                cudaFree(p);
+        }
+    }
+}
+
+// Intel GPUs: a decoded token's attention with a key read once for the heads of its K / V group, against the portable
+// kernel over the same cache - the same bits of the output for 1 to 4 heads a thread, FP8 and FP16 caches, short
+// and long positions, a ring cache, a window, few and many chunks, groups of 4, 2 and 3 heads.
+void test_xe_attn() {
+    struct Heads {
+        int H, Hkv;
+    };
+    for (const Heads hd : {Heads{16, 4}, Heads{12, 6}, Heads{24, 8}}) {
+        const int H = hd.H, Hkv = hd.Hkv, d_rel = 24, extent = 96, cap = 4096, KD = Hkv * 128;
+        auto q = fvec((size_t) H * 128, 1.0f), r = fvec((size_t) H * d_rel, 1.0f), sink = fvec(H, 1.0f),
+             proj = fvec((size_t) extent * d_rel, 0.5f);
+        std::vector<uint8_t> k8((size_t) cap * KD), v8(k8.size());
+        std::vector<uint16_t> k16(k8.size()), v16(k8.size());
+        for (size_t i = 0; i < k8.size(); ++i) {
+            k8[i] = (uint8_t) (rng() % 0x7F) | (uint8_t) ((rng() & 1) << 7);
+            v8[i] = (uint8_t) (rng() % 0x7F) | (uint8_t) ((rng() & 1) << 7);
+            k16[i] = (uint16_t) ((rng() & 0x3BFF) | ((rng() & 1) << 15));
+            v16[i] = (uint16_t) ((rng() & 0x3BFF) | ((rng() & 1) << 15));
+        }
+        float *dq = dev(q), *dr = dev(r), *dsink = dev(sink), *dproj = dev(proj);
+        uint8_t *dk8 = dev(k8), *dv8 = dev(v8);
+        uint16_t *dk16 = dev(k16), *dv16 = dev(v16);
+        float *scratch = dev_n<float>((size_t) H * 128 * 130), *dout = dev_n<float>((size_t) H * 128);
+        struct Case {
+            int pos, P, ring, window;
+        };
+        const int before = k::xe_attn_set(0);
+        for (const Case c : {Case{0, 1, 0, 1 << 30}, Case{2, 128, 0, 1 << 30}, Case{285, 128, 0, 1 << 30},
+                             Case{4000, 128, 0, 1 << 30}, Case{4095, 37, 0, 1 << 30}, Case{9000, 128, cap, 1 << 30},
+                             Case{3000, 128, 0, 1024}, Case{7000, 16, cap, 2048}}) {
+            int* dpos = dev(std::vector<int>(1, c.pos));
+            for (int fp8 = 0; fp8 < 2; ++fp8) {
+                std::vector<float> ref;
+                for (int heads : {0, 1, 2, 3, 4}) {
+                    k::xe_attn_set(heads);
+                    CU(cudaMemset(dout, 0, (size_t) H * 128 * sizeof(float)));
+                    if (fp8)
+                        k::attn_decode_fp8_at(dq, dr, dsink, dk8, dv8, c.ring, H, Hkv, dpos, c.P, 0.03f, 0.5f, dproj,
+                                              d_rel, extent, c.window, scratch, dout, 0);
+                    else
+                        k::attn_decode_f16_at(dq, dr, dsink, dk16, dv16, c.ring, H, Hkv, dpos, c.P, 0.03f, dproj,
+                                              d_rel, extent, c.window, scratch, dout, 0);
+                    const auto got = host(dout, (size_t) H * 128);
+                    if (!heads) {
+                        ref = got;
+                        continue;
+                    }
+                    bool finite = true;
+                    for (float v : got) finite &= std::isfinite(v);
+                    char label[128];
+                    std::snprintf(label, sizeof label,
+                                  "xe attention %s H=%d/%d pos=%d P=%d ring=%d window=%d heads=%d%s",
+                                  fp8 ? "FP8" : "F16", H, Hkv, c.pos, c.P, c.ring, c.window, heads,
+                                  finite ? "" : " (not finite)");
+                    expect_true(label, std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+                }
+            }
+            cudaFree(dpos);
+        }
+        k::xe_attn_set(before);
+        for (void* p : {(void*) dq, (void*) dr, (void*) dsink, (void*) dproj, (void*) dk8, (void*) dv8, (void*) dk16,
+                        (void*) dv16, (void*) scratch, (void*) dout})
+            cudaFree(p);
+    }
+}
+#endif
+
 // One token's NVFP4 experts through the tensor cores against the scalar kernels over the same blocks (every scale
 // byte, the subnormal ones and 0x7F with them): gate | up with the input as two FP16 limbs, down over the FP16 h.
 #ifdef MAYA_USE_HIP
 // AMD: the grouped prompt experts on the matrix cores (ik2_rdna.inc) against double references - rows grouped by
 // expert (37 = a tile of 32 and one of 5, 1, 6), gate / up + SwiGLU (FP16 out), down, each token's picks summed
 void test_experts_rdna() {
-    const int C = 256, F = 128, E = 3, cnt[E] = {37, 1, 6};
+    const int E = 3, cnt[E] = {37, 1, 6};
     const float gcap = 4.0f, ucap = 25.0f;
-    for (int ty : {k::kNVFP4, k::kQ8_0}) {
-        if (!k::experts_rdna_available(ty, ty, ty, C, F)) {
-            std::printf("skip experts_rdna: not this GPU\n");
-            return;
+    // (gate / up type, down type; the IQ types' 256-value blocks want widths of 256s)
+    struct Case {
+        int tg, td, C, F;
+        const char* nm;
+    };
+    const Case cases[] = {
+        {k::kNVFP4, k::kNVFP4, 256, 128, "NVFP4"},
+        {k::kQ8_0, k::kQ8_0, 256, 128, "Q8_0"},
+        {k::kIQ2_XXS, k::kIQ1_S, 512, 256, "IQ2_XXS / IQ1_S"},
+        {k::kIQ2_XXS, k::kIQ2_XXS, 512, 256, "IQ2_XXS"},
+        {k::kIQ2_XXS, k::kIQ2_XS, 768, 256, "IQ2_XXS / IQ2_XS"},
+        {k::kIQ2_XXS, k::kIQ1_M, 512, 512, "IQ2_XXS / IQ1_M"},
+        {k::kIQ2_XS, k::kIQ1_S, 512, 256, "IQ2_XS / IQ1_S"},
+        {k::kIQ1_S, k::kQ8_0, 512, 256, "IQ1_S / Q8_0"},
+        {k::kIQ1_M, k::kNVFP4, 512, 256, "IQ1_M / NVFP4"},
+    };
+    for (const Case& cs : cases) {
+        const int C = cs.C, F = cs.F, tg = cs.tg, td = cs.td;
+        if (!k::experts_rdna_available(tg, tg, td, C, F)) {
+            std::printf("skip experts_rdna %s: not this GPU\n", cs.nm);
+            continue;
         }
-        auto g = rand_blocks(ty, (size_t) E * F * C), u = rand_blocks(ty, (size_t) E * F * C),
-             d = rand_blocks(ty, (size_t) E * C * F);
+        auto g = rand_blocks(tg, (size_t) E * F * C), u = rand_blocks(tg, (size_t) E * F * C),
+             d = rand_blocks(td, (size_t) E * C * F);
         const size_t eb0 = g.size() / E, eb1 = u.size() / E, eb2 = d.size() / E;
         const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
         std::vector<uint8_t> pool(slot * E);
@@ -2561,14 +3168,15 @@ void test_experts_rdna() {
         uint16_t *dx = dev(x16), *dh = dev_n<uint16_t>((size_t) rows * F);
         float *dsg = dev(sg), *dsu = dev(su), *dy = dev_n<float>((size_t) rows * C);
         const int nt = (int) tiles.size() / 4;
-        k::experts_rdna_gu(deptr, dtiles, nt, ty, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh, 0);
-        k::experts_rdna_down(deptr, dtiles, nt, ty, eb0 + eb1, dh, C, F, dy, 0);
+        k::experts_rdna_gu(deptr, dtiles, nt, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh, 0);
+        k::experts_rdna_down(deptr, dtiles, nt, td, eb0 + eb1, dh, C, F, dy, 0);
         const auto h16 = host(dh, (size_t) rows * F);
-        std::vector<float> hgot(h16.size()), row(C);
+        std::vector<float> hgot(h16.size());
         for (size_t i = 0; i < h16.size(); ++i) hgot[i] = h2f_host(h16[i]);
         std::vector<double> want_h((size_t) rows * F), want_y((size_t) rows * C);
         // (the weights as the kernel holds them: FP16 - NVFP4's exact, Q8_0's d q rounded, as decode_f16's are)
-        auto dec = [&](const uint8_t* w, int n) {
+        std::vector<float> row(std::max(C, F));
+        auto dec = [&](int ty, const uint8_t* w, int n) {
             k::decode_host(ty, w, n, row.data());
             for (int i = 0; i < n; ++i) row[i] = h2f_host(f2h_host(row[i]));
         };
@@ -2581,10 +3189,10 @@ void test_experts_rdna() {
             const int e = row_e[r];
             for (int j = 0; j < F; ++j) {
                 double gg = 0, uu = 0, mg = 0, mu = 0;
-                dec(g.data() + e * eb0 + (size_t) j * (eb0 / F), C);
+                dec(tg, g.data() + e * eb0 + (size_t) j * (eb0 / F), C);
                 for (int c = 0; c < C; ++c) gg += (double) row[c] * xf[(size_t) r * C + c];
                 for (int c = 0; c < C; ++c) mg += std::fabs((double) row[c] * xf[(size_t) r * C + c]);
-                dec(u.data() + e * eb1 + (size_t) j * (eb1 / F), C);
+                dec(tg, u.data() + e * eb1 + (size_t) j * (eb1 / F), C);
                 for (int c = 0; c < C; ++c) uu += (double) row[c] * xf[(size_t) r * C + c];
                 for (int c = 0; c < C; ++c) mu += std::fabs((double) row[c] * xf[(size_t) r * C + c]);
                 gg *= sg[r], uu *= su[r], mg *= std::fabs(sg[r]) * 1e-6, mu *= std::fabs(su[r]) * 1e-6;
@@ -2597,7 +3205,7 @@ void test_experts_rdna() {
                 want_h[(size_t) r * F + j] = w;
             }
             for (int c = 0; c < C; ++c) {   // (down over the hidden the kernel wrote: its FP16 rounding not counted)
-                dec(d.data() + e * eb2 + (size_t) c * (eb2 / C), F);
+                dec(td, d.data() + e * eb2 + (size_t) c * (eb2 / C), F);
                 double a = 0, mag = 0;
                 for (int j = 0; j < F; ++j) a += (double) row[j] * hgot[(size_t) r * F + j];
                 for (int j = 0; j < F; ++j) mag += std::fabs((double) row[j] * hgot[(size_t) r * F + j]);
@@ -2605,8 +3213,38 @@ void test_experts_rdna() {
                 worst_mag = std::max(worst_mag, mag);
             }
         }
-        const char* nm = ty == k::kNVFP4 ? "NVFP4" : "Q8_0";
-        char name[64];
+        const char* nm = cs.nm;
+        char name[96];
+        {   // the IQ types: the same launches over the experts' FP16 rows as decode_f16 gives them - the same bits (the
+            // kernel makes those FP16 values in shared memory and runs the same products in the same order).
+            // (NVFP4 / Q8_0 are not held to this: their FP16 products are rounded once in FP16 there)
+            auto iq = [](int t) {
+                return t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M;
+            };
+            const size_t n0 = (size_t) F * C, slot16 = 3 * n0 * 2;
+            uint16_t* dp16 = dev_n<uint16_t>((size_t) E * 3 * n0);
+            std::vector<const uint8_t*> eptr16(E);
+            for (int e = 0; e < E; ++e) {
+                eptr16[e] = (const uint8_t*) dp16 + e * slot16;
+                k::decode_f16(tg, eptr[e], n0, dp16 + (size_t) e * 3 * n0, 0);
+                k::decode_f16(tg, eptr[e] + eb0, n0, dp16 + (size_t) e * 3 * n0 + n0, 0);
+                k::decode_f16(td, eptr[e] + eb0 + eb1, n0, dp16 + (size_t) e * 3 * n0 + 2 * n0, 0);
+            }
+            const uint8_t** deptr16 = nullptr;
+            CU(cudaMalloc(&deptr16, E * sizeof(void*)));
+            CU(cudaMemcpy(deptr16, eptr16.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+            uint16_t* dh2 = dev_n<uint16_t>((size_t) rows * F);
+            float* dy2 = dev_n<float>((size_t) rows * C);
+            k::experts_rdna_gu(deptr16, dtiles, nt, k::kRdnaF16Rows, n0 * 2, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
+            k::experts_rdna_down(deptr16, dtiles, nt, k::kRdnaF16Rows, n0 * 4, dh, C, F, dy2, 0);
+            const auto h2 = host(dh2, (size_t) rows * F);
+            const auto y1 = host(dy, (size_t) rows * C), y2 = host(dy2, (size_t) rows * C);
+            std::snprintf(name, sizeof name, "experts_rdna_gu %s = over decode_f16's rows, bit for bit", nm);
+            if (iq(tg)) expect_true(name, std::memcmp(h2.data(), h16.data(), h16.size() * 2) == 0);
+            std::snprintf(name, sizeof name, "experts_rdna_down %s = over decode_f16's rows, bit for bit", nm);
+            if (iq(td)) expect_true(name, std::memcmp(y1.data(), y2.data(), y1.size() * 4) == 0);
+            for (void* p : {(void*) dp16, (void*) deptr16, (void*) dh2, (void*) dy2}) cudaFree(p);
+        }
         std::snprintf(name, sizeof name, "experts_rdna_gu %s: %d of %zu off%s", nm, gu_bad, want_h.size(),
                       gu_bad ? " (first below)" : "");
         expect_true(name, gu_bad == 0);
@@ -2620,12 +3258,18 @@ void test_experts_rdna() {
         float *dw = dev(wtr), *dout = dev_n<float>((size_t) T * C);
         k::moe_rows_combine(dy, dinv, dw, T, K, C, dout, 0);
         const auto yv = host(dy, (size_t) rows * C);
-        std::vector<double> want_o((size_t) T * C, 0.0);
+        std::vector<double> want_o((size_t) T * C, 0.0), mag_o((size_t) T * C, 0.0);
         for (int t = 0; t < T; ++t)
             for (int kk = 0; kk < K; ++kk)
-                for (int c = 0; c < C; ++c) want_o[(size_t) t * C + c] += (double) wtr[inv[t * K + kk]] * yv[(size_t) inv[t * K + kk] * C + c];
+                for (int c = 0; c < C; ++c) {
+                    const double v = (double) wtr[inv[t * K + kk]] * yv[(size_t) inv[t * K + kk] * C + c];
+                    want_o[(size_t) t * C + c] += v, mag_o[(size_t) t * C + c] += std::fabs(v);
+                }
+        // (the F32 sum's error bound scales with the largest sum of |terms|, as down's above: picks that cancel leave
+        //  a small sum of large terms)
         std::snprintf(name, sizeof name, "moe_rows_combine %s", nm);
-        expect(name, host(dout, want_o.size()), want_o, 1e-5, 1e-5);
+        expect(name, host(dout, want_o.size()), want_o, 1e-5,
+               1e-5 + 1e-6 * *std::max_element(mag_o.begin(), mag_o.end()));
         for (void* p : {(void*) dpool, (void*) deptr, (void*) dtiles, (void*) dx, (void*) dh, (void*) dsg, (void*) dsu,
                         (void*) dy, (void*) dinv, (void*) dw, (void*) dout})
             cudaFree(p);
@@ -2675,7 +3319,8 @@ void test_window_exact(bool mma) {
 #ifdef MAYA_USE_HIP
     mma = false;   // (AMD: the token path's experts are the row dots - IK2_EXPERT_MMA's default 0 there)
 #endif
-    constexpr int C = 2304, F = 1152, K = 8, E = 24;   // (E 24: a window of 5 picks about 2.6x one token's experts)
+    constexpr int C = 2304, F = 1280, K = 8, E = 24;   // (E 24: a window of 5 picks about 2.6x one token's experts; F
+    // a multiple of 256: the IQ types' down rows whole blocks)
     {   // the dense products: rows of a planar Q8_0 matrix (N not a multiple of the rows a block)
         const int N = 1029;
         std::vector<int8_t> q((size_t) N * C);
@@ -2729,7 +3374,11 @@ void test_window_exact(bool mma) {
             for (void* p : {(void*) dqb, (void*) ddb, (void*) yb}) CU(cudaFree(p));
         }
     }
-    for (const int ty : {k::kNVFP4, k::kQ8_0}) {   // the experts: a window of T tokens' picks grouped by expert
+    // the experts: a window of T tokens' picks grouped by expert (the IQ types: on NVIDIA the one-token path's own
+    // kernels, experts_iq_gu_kernel / experts_iq_down_kernel, against the window's row dots)
+    for (const int ty : {k::kNVFP4, k::kQ8_0, k::kIQ4_NL, k::kIQ2_XXS, k::kIQ2_XS, k::kIQ1_S, k::kIQ1_M}) {
+        const char* tyn = ty == k::kNVFP4 ? "NVFP4" : ty == k::kQ8_0 ? "Q8_0" : ty == k::kIQ4_NL ? "IQ4_NL"
+                        : ty == k::kIQ2_XXS ? "IQ2_XXS" : ty == k::kIQ2_XS ? "IQ2_XS" : ty == k::kIQ1_S ? "IQ1_S" : "IQ1_M";
         const size_t mb = (size_t) C * F / k::block_values(ty) * k::block_bytes(ty);
         auto pool = rand_blocks(ty, (size_t) E * 3 * C * F);
         auto* dpool = dev(pool);
@@ -2828,8 +3477,65 @@ void test_window_exact(bool mma) {
                 const bool two_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
                 char nm[160];
                 std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over two GPUs: y the one-GPU "
-                              "window's to the bit", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
+                              "window's to the bit", tyn, tc ? "tensor cores" : "row dots", T);
                 expect_true(nm, two_same);
+                {   // three GPUs: GPU 0 runs the experts e % 3 == 0, GPU 1 (mark 1) e % 3 == 1, GPU 2 (mark 2) the rest;
+                    // GPU 0's table marks both shares kHeldElsewhere and each take fills only its own GPU's rows
+                    std::vector<const uint8_t*> u0(tab), u1(tab), u2(tab);
+                    std::vector<uint8_t> hold(E);
+                    for (int e = 0; e < E; ++e) {
+                        hold[e] = (uint8_t) (e % 3);
+                        if (e % 3) u0[e] = (const uint8_t*) k::kHeldElsewhere;
+                        if (e % 3 != 1) u1[e] = nullptr;
+                        if (e % 3 != 2) u2[e] = nullptr;
+                    }
+                    auto **du0 = dev(u0), **du1 = dev(u1), **du2 = dev(u2);
+                    uint8_t* dhold = dev_n<uint8_t>(E);
+                    CU(cudaMemcpy(dhold, hold.data(), E, cudaMemcpyHostToDevice));
+                    auto* y2g = dev_n<float>((size_t) S * C);
+                    CU(cudaMemset(y0, 0xA5, (size_t) S * C * 4));
+                    CU(cudaMemset(y1g, 0x5A, (size_t) S * C * 4));
+                    CU(cudaMemset(y2g, 0x3C, (size_t) S * C * 4));
+                    run(du1, gb1, h1g, y1g);   // (GPU 1's share)
+                    run(du2, gb1, h1g, y2g);   // (GPU 2's)
+                    run(du0, gblob, h0, y0);   // (GPU 0's, then each one's rows taken by its mark)
+                    k::two_take_rows_g(gblob, gn, grow, y2g, S, C, y0, 0, k::HeldBy{dtop, dhold, 2});
+                    k::two_take_rows_g(gblob, gn, grow, y1g, S, C, y0, 0, k::HeldBy{dtop, dhold, 1});
+                    const bool three_same = !std::memcmp(host(y0, (size_t) S * C).data(), yw.data(), (size_t) S * C * 4);
+                    std::snprintf(nm, sizeof nm, "window experts %s (%s), %d tokens, split over three GPUs: y the one-GPU "
+                                  "window's to the bit", tyn, tc ? "tensor cores" : "row dots", T);
+                    expect_true(nm, three_same);
+                    if (ty == k::kQ8_0 && T == 2) {   // (a token's take, two_take_rows: once is enough)
+                        // slots s: GPU 0's own (s % 3 == 0, a block), else held elsewhere; pick s's expert s, hold
+                        // s % 3: each take copies its own GPU's rows and leaves the rest as they were
+                        std::vector<const uint8_t*> bt(S);
+                        std::vector<int> topt(S);
+                        std::vector<uint8_t> ht(S);
+                        for (int s = 0; s < S; ++s)
+                            bt[s] = s % 3 ? (const uint8_t*) k::kHeldElsewhere : (const uint8_t*) (uintptr_t) (0x2000 + s),
+                            topt[s] = s, ht[s] = (uint8_t) (s % 3);
+                        auto** dbt = dev(bt);
+                        int* dtt = dev_n<int>(S);
+                        uint8_t* dht = dev_n<uint8_t>(S);
+                        CU(cudaMemcpy(dtt, topt.data(), (size_t) S * 4, cudaMemcpyHostToDevice));
+                        CU(cudaMemcpy(dht, ht.data(), S, cudaMemcpyHostToDevice));
+                        CU(cudaMemset(y0, 0, (size_t) S * C * 4));
+                        k::two_take_rows(dbt, y1g, S, C, y0, 0, k::HeldBy{dtt, dht, 1});
+                        k::two_take_rows(dbt, y2g, S, C, y0, 0, k::HeldBy{dtt, dht, 2});
+                        const auto got = host(y0, (size_t) S * C), r1 = host(y1g, (size_t) S * C), r2 = host(y2g, (size_t) S * C);
+                        bool ok = true;
+                        for (int s = 0; s < S; ++s)
+                            for (int i = 0; i < C; ++i) {
+                                const size_t j = (size_t) s * C + i;
+                                const float want = s % 3 == 0 ? 0.0f : s % 3 == 1 ? r1[j] : r2[j];
+                                ok &= !std::memcmp(&got[j], &want, 4);
+                            }
+                        expect_true("a token's take over three GPUs (two_take_rows, HeldBy): each GPU's rows, the others "
+                                    "left alone", ok);
+                        for (void* p : {(void*) dbt, (void*) dtt, (void*) dht}) CU(cudaFree(p));
+                    }
+                    for (void* p : {(void*) du0, (void*) du1, (void*) du2, (void*) dhold, (void*) y2g}) CU(cudaFree(p));
+                }
                 for (void* p : {(void*) dt0, (void*) dt1, (void*) gb1, (void*) h0, (void*) h1g, (void*) y0, (void*) y1g})
                     CU(cudaFree(p));
                 k::group_route(dtop, dw, S, K, dtab, dsg_t, dsu_t, nullptr, gblob, gn, gtok, grow, gsg, gsu, gwt, ginv, 0);
@@ -2866,14 +3572,14 @@ void test_window_exact(bool mma) {
                     groups = (int) (std::unique(u.begin(), u.end()) - u.begin());
                 }
                 std::printf("  time: experts %s %s, %d tokens (%d experts of %d picks): one-token %.3f ms, window %.3f ms "
-                            "(%.2fx one token's)\n", ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T,
+                            "(%.2fx one token's)\n", tyn, tc ? "tensor cores" : "row dots", T,
                             groups, S, ms[0] / 10, ms[1] / 10, ms[1] / (ms[0] / T));
             }
             for (int t = 0; t < T; ++t)
                 for (void* p : {(void*) dbls[t], (void*) dsgs[t], (void*) dsus[t]}) CU(cudaFree(p));
             char name[160];
             std::snprintf(name, sizeof name, "window experts %s (%s), %d tokens: h and y the one-token path's to the bit",
-                          ty == k::kNVFP4 ? "NVFP4" : "Q8_0", tc ? "tensor cores" : "row dots", T);
+                          tyn, tc ? "tensor cores" : "row dots", T);
             expect_true(name, h_same && y_same);
             for (void* p : {(void*) dtop, (void*) dx, (void*) dw, (void*) gblob, (void*) gn, (void*) gtok, (void*) grow,
                             (void*) ginv, (void*) gsg, (void*) gsu, (void*) gwt, (void*) h_win, (void*) y_win,
@@ -3132,8 +3838,11 @@ void test_window_launches() {
         }
         expect_true("draft_attn_dyn_fp8 (the position on the device) = draft_attn_fp8", true);
     }
-    if (k::arch_class() >= 75) {   // q8_tile against a double reference (a value times its scale rounded to FP16)
-        const int N = 1029, K = 2304, T = 5;
+    // q8_tile against a double reference (a value times its scale rounded to FP16) - Volta's kernel too (mma.m8n8k4:
+    // a Q8_0 drafter's matrices in their 8 bits there); a window's tokens = a launch a token, to the bit; 11 tokens
+    // (a second tile of tokens), a row count that is not a tile's multiple
+    for (int T : {5, 11}) {
+        const int N = 1029, K = T == 5 ? 2304 : 4608;
         std::vector<int8_t> q((size_t) N * K);
         for (auto& v : q) v = (int8_t) (rng() & 0xFF);
         std::vector<uint16_t> d((size_t) N * (K / 32));
@@ -3154,8 +3863,17 @@ void test_window_launches() {
                          h2f_host(x16[(size_t) t * K + c]);
                 want[(size_t) t * N + r] = a;
             }
-        expect("q8_tile (5 tokens, 1029 rows)", host(y, want.size()), want, 2e-4, 2e-3);
-        cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y);
+        const auto got = host(y, want.size());
+        expect(T == 5 ? "q8_tile (5 tokens, 1029 rows)" : "q8_tile (11 tokens, 1029 rows, K 4608)", got, want, 2e-4, 2e-3);
+        float* y1 = dev_n<float>((size_t) N);
+        bool same = true;
+        for (int t = 0; t < T; ++t) {
+            k::q8_tile(dq, dd, N, K, dx + (size_t) t * K, 1, y1, N, 0);
+            same &= !std::memcmp(host(y1, N).data(), got.data() + (size_t) t * N, (size_t) N * 4);
+        }
+        expect_true(T == 5 ? "q8_tile, a window's tokens = a token a launch, to the bit (5 tokens)"
+                           : "q8_tile, a window's tokens = a token a launch, to the bit (11 tokens)", same);
+        cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y), cudaFree(y1);
     }
     {   // argmax_gemv_i8: the best token of base + bias + W . xs, and with a sampled draft's noise
         const int R = 256, ld = 4104, n = 4099;
@@ -3194,17 +3912,103 @@ void test_window_launches() {
     }
 }
 
+// IK2_TEST_TIME=1: the row kernels' speed on matrices larger than the caches (GB of blocks a second), no checks
+void time_rows() {
+    struct Case {
+        int type;
+        const char* name;
+    };
+    const Case cases[] = {{k::kQ8_0, "Q8_0"}, {k::kQ6_K, "Q6_K"}, {k::kIQ2_XXS, "IQ2_XXS"}, {k::kIQ2_XS, "IQ2_XS"},
+                          {k::kIQ1_S, "IQ1_S"}, {k::kIQ1_M, "IQ1_M"}};
+    {   // the planar Q8_0 product (the dense matrices' default), at a few row counts
+        const int K = 4608;
+        for (int N : {49152, 9216, 4608}) {
+            std::vector<int8_t> q((size_t) N * K);
+            std::vector<uint16_t> d((size_t) N * (K >> 5), 0x3c00);
+            for (auto& v : q) v = (int8_t) (std::rand() & 0xFF);
+            auto x = fvec((size_t) 8 * K, 2.0f);
+            int8_t* dq = dev(q);
+            uint16_t* dd = dev(d);
+            float *dx = dev(x), *dy = dev_n<float>((size_t) 8 * N);
+            auto run = [&](int T) {
+                double best = 1e30;
+                for (int r = 0; r < 6; ++r) {
+                    CU(cudaDeviceSynchronize());
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (T == 0) k::mv_q8p(dq, dd, N, K, dx, dy, 0);
+                    else k::mv_q8p_cols(dq, dd, N, K, dx, K, T, dy, N, 0);
+                    CU(cudaDeviceSynchronize());
+                    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    if (r) best = std::min(best, dt);
+                }
+                return best;
+            };
+            const double gb = (double) N * (K + (K >> 5) * 2) / 1e9, t1 = run(0);
+            std::printf("Q8 planar N=%-5d %6.1f MB: a token %7.3f ms (%5.1f GB/s) | cols T=1 %7.3f ms, T=4 %7.3f ms, "
+                        "T=8 %7.3f ms\n", N, gb * 1e3, t1 * 1e3, gb / t1, run(1) * 1e3, run(4) * 1e3, run(8) * 1e3);
+            cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(dy);
+        }
+    }
+    const int N = 49152, K = 4608, reps = 5;
+    for (const Case& cs : cases) {
+        auto raw = rand_blocks(cs.type, (size_t) N * K);
+        uint8_t* dw = dev(raw);
+        const int x_ld = K;
+        auto x = fvec((size_t) 8 * x_ld, 2.0f);
+        float *dx = dev(x), *dy = dev_n<float>((size_t) 8 * N);
+        auto run = [&](int T, bool rows) {
+            double best = 1e30;
+            for (int r = 0; r < reps + 1; ++r) {
+                CU(cudaDeviceSynchronize());
+                const auto t0 = std::chrono::steady_clock::now();
+                if (rows) k::mv_blocks_rows(cs.type, dw, N, K, dx, x_ld, T, dy, N, 0);
+                else if (T == 0) k::mv_blocks_ref(cs.type, dw, N, K, dx, dy, 0);
+                else
+                    for (int t = 0; t < T; ++t) k::mv_blocks(cs.type, dw, N, K, dx + (size_t) t * x_ld, dy + (size_t) t * N, 0);
+                CU(cudaDeviceSynchronize());
+                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (r) best = std::min(best, dt);
+            }
+            return best;
+        };
+        const double gb = (double) raw.size() / 1e9;
+        const double t1 = run(1, false);
+        std::printf("%-8s %6.1f MB: a token %7.2f ms (%5.1f GB/s, %5.1f G values/s)", cs.name, gb * 1e3, t1 * 1e3, gb / t1,
+                    (double) N * K / 1e9 / t1);
+        std::printf(" | row dots %7.2f ms", run(0, false) * 1e3);
+        for (int T : {2, 4, 8}) std::printf(" | T=%d rows %7.2f ms (x%.2f)", T, run(T, true) * 1e3, run(T, true) / t1);
+        std::printf("\n");
+        cudaFree(dw), cudaFree(dx), cudaFree(dy);
+    }
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
     std::printf("ik2_kernels_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
+    if (getenv("IK2_TEST_TIME")) {
+        time_rows();
+        return 0;
+    }
     if (getenv("IK2_TEST_WINDOW_ONLY")) {   // (the exact window's checks alone: a GPU without the tensor-core kernels)
         test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
+#ifdef MAYA_USE_SYCL
+    if (getenv("IK2_TEST_XE_ATTN_ONLY")) {   // (the Intel attention kernel alone)
+        test_xe_attn();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (getenv("IK2_TEST_XE_Q8_ONLY")) {   // (the Intel Q8_0 experts' kernels alone)
+        test_xe_q8();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     test_rms();
     test_l2clip();
     test_conv();
@@ -3225,8 +4029,9 @@ int main() {
     test_fp8_kv();
     test_round6();
     if (!k::attn_flash_available()) std::printf("skip attn_flash: not built for this GPU\n");
-    else if (k::arch_class() >= 80) test_attn_flash();   // (last: its random data leaves the others' as they were)
-    else std::printf("--   attn_flash: Ampere's kernel (sm_%d class here)\n", k::arch_class());
+    else if (k::arch_class() >= 75) test_attn_flash();   // (last: its random data leaves the others' as they were; Turing: its one-tile
+                                                          //  layouts - IK2_FLASH_TV=0 the 64-key one, run the test again with it)
+    else std::printf("--   attn_flash: Ampere's and Turing's kernel (sm_%d class here)\n", k::arch_class());
     test_attn_decode_mma();
     test_cand_topk();
     test_token_path();
@@ -3236,6 +4041,11 @@ int main() {
 #endif
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
+    test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
+#ifdef MAYA_USE_SYCL
+    test_xe_q8();   // (after the others: their random data as before)
+    test_xe_attn();
+#endif
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

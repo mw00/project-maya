@@ -93,6 +93,11 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
 /// tail cells - cells[t][0 .. n_sel[t]), -1 = masked; rows of n_sel_max.
 void dsa_select(const float* score, int score_ld, int p0, int kpool, int top_pools_max, int tail, int T,
                 int n_sel_max, int* cells, int* n_sel, cudaStream_t s);
+/// dsa_score + dsa_select in one pass (src/kernels/cuda/glm_prompt_dsa.cuh): the same scores, cells and n_sel.
+/// false: not taken (MAYA_GLM_PROMPT_DSA=0, before sm_80, HIP, another shape, no VRAM for its plan) - call the pair.
+bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int p0, int kpool,
+                 int T, int max_vis, float* score, int score_ld, int top_pools_max, int tail, int n_sel_max,
+                 int* cells, int* n_sel, cudaStream_t s);
 #if defined(MAYA_USE_HIP)
 /// The same attention with Q in FP16 ([T][n_head][512]) on the WMMA units (rocWMMA, RDNA3/RDNA4): FP16 operands, F32
 /// accumulation and softmax.  n_head % 16 == 0, kv_lora 512.
@@ -107,6 +112,9 @@ void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, c
 /// where the prompt path prefers it over mla_attn_f16q.
 bool mla_wmma2_supported();
 bool mla_wmma2_default();
+/// True on CDNA3/4 (gfx942/gfx950), where mla_attn_wmma2 runs the MFMA twin.  It is opt-in there
+/// (MAYA_GLM_PREFILL_ATTN=mfma): mla_wmma2_supported() and mla_wmma2_default() stay false on those cards.
+bool mla_mfma_supported();
 #endif
 /// One decode token's absorbed MLA attention on Volta's tensor cores (mla_attn_v70_kernel in cell splits, then their
 /// merge): ctx[h] = softmax(q_abs[h] . lat_c * scale) . lat_c over its n_sel cells.  part holds part_cap splits of

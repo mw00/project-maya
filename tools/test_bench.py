@@ -234,6 +234,16 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.drafting_choice([], {}, ["dspark: x"], [], "ik2"), "no drafting")
         self.assertEqual(MB.drafting_choice([], {}, ["dspark: 3 drafts"], [], "deepseek"), "DSpark")
 
+    def test_drafting_choice_of_deepseek_served(self):
+        # (DSpark is on by default: no flag, and the server's line has it mid-line - not 'no drafting')
+        a = [MB.parse_done("DONE 256 9 1 2 length 150 200 0".split())]
+        line = "maya ds4 serve: drafts 150 of 200 kept (DSpark 150 of 200); 1.6 tokens a round"
+        self.assertEqual(MB.drafting_choice([], {}, [line], a, "deepseek"), "DSpark, 75% of drafts accepted")
+        self.assertEqual(MB.drafting_choice(["--dspark", "off"], {}, [], [], "deepseek"), "DSpark off")
+        self.assertEqual(MB.drafting_choice([], {}, ["maya ds4 serve: ready"], [], "deepseek"), "no drafting")
+        # (drafts offered but no line naming the drafter: drafting was on)
+        self.assertEqual(MB.drafting_choice([], {}, [], a, "hy4"), "drafting on, 75% of drafts accepted")
+
     def test_drafting_choice_of_a_first_start(self):
         # (the plan line names every source the engine loaded; the measurement's line says what was kept)
         plan = "drafting: the drafter and the prompt lookup, 1.54 GiB of VRAM from the experts' tier with the window's"
@@ -399,6 +409,144 @@ class EngineStartMatchesServer(unittest.TestCase):
         src = inspect.getsource(MB.start_command)
         self.assertIn("SV.engine_environment", src)
         self.assertIn("SV.engine_args", src)
+
+
+GLM_LOG = """glm split auto: layers [0, 17) on CUDA0, [17, 31) on CUDA1, [31, 45) on CUDA2 - a token 10.9 ms predicted (CUDA0 4.0 ms)
+glm fast: CUDA0 layers [0,17) expert pool 27.20 GB, 291-291 slots/layer (4074 total)
+glm fast: CUDA2 layers [31,45) expert pool 27.58 GB, 252-280 slots/layer, the draft layer 270 (4058 total)
+glm fast: CUDA0 RAM tier 2.46 GB pinned, 368 slots
+glm fast: CUDA0 warming the expert tiers 10% (2.9 of 28.9 GB, 1 s)
+glm fast: CUDA0 tiers warm: 4032 experts (28.9 GB) in 23 s (1262.1 MB/s; slot order, parallel reads)
+glm fast: CUDA0 CPU lane off: the RAM tier holds no expert
+glm tier: CUDA2 CPU lane pool mode: one shared pool (MAYA_GLM_CPU_SHARED=unset, 3 part(s), 2 NUMA node(s))
+glm fast: CUDA2 CPU lane: 36 threads (one pool, shared), an expert 0.224 ms on the CPU vs 0.576 ms over PCIe -> of 0..8 RAM-tier experts the CPU takes 0 1 2 2 3 4 4 5 6
+glm fast: CUDA2 CPU lane: those times from /x/data/glm-cpu-cal.txt (not timed)
+INFO context=32768 kv=int8 engine_kind=glm-fast experts=12096 vram_slots=12206 ram_slots=1405 mtp=1 dflash=0 v
+maya serve: CUDA0: 1088 MiB of VRAM free with everything loaded
+glm mtp: 97 rounds
+"""
+
+
+class LayoutFingerprint(unittest.TestCase):
+    def test_facts_from_a_glm_log(self):
+        f = MB.layout_facts(GLM_LOG.splitlines(), "MTP")
+        self.assertEqual(f["GPUs"], "CUDA0,CUDA1,CUDA2")  # (the split line names all three)
+        self.assertEqual(f["split"], "[0, 17) on CUDA0, [17, 31) on CUDA1, [31, 45) on CUDA2")
+        self.assertEqual(f["slots a layer"], "CUDA0 291-291 / CUDA2 252-280")
+        self.assertEqual(f["RAM-tier slots"], "CUDA0 368")
+        self.assertEqual(f["warmed experts"], "CUDA0 4032")
+        self.assertIn("CUDA0 off", f["lane"])
+        self.assertIn("CUDA2 36 threads, takes 0 1 2 2 3 4 4 5 6", f["lane"])
+        self.assertEqual(f["lane times"], "read from the saved file")
+        self.assertEqual(f["lane pool"], "one shared pool")
+        self.assertEqual(f["VRAM free MiB"], "CUDA0 1088")
+        self.assertIn("vram_slots=12206", f["engine"])
+        self.assertEqual(f["drafting"], "MTP")
+
+    def test_seconds_of_the_start_are_not_facts(self):
+        a = MB.layout_facts(GLM_LOG.splitlines())
+        b = MB.layout_facts(GLM_LOG.replace("in 23 s", "in 31 s").replace("1 s)", "2 s)").splitlines())
+        self.assertEqual(MB.layout_diff(a, b), [])
+
+    def test_diff_names_the_fact(self):
+        a = MB.layout_facts(GLM_LOG.splitlines())
+        b = MB.layout_facts(GLM_LOG.replace("368 slots", "300 slots").replace("1088 MiB", "900 MiB").splitlines())
+        d = MB.layout_diff(a, b)
+        self.assertEqual(len(d), 2)
+        self.assertTrue(any(x.startswith("RAM-tier slots: CUDA0 368 -> CUDA0 300") for x in d))
+
+    def test_no_facts_is_said(self):
+        self.assertEqual(MB.layout_facts(["hello"]), {})
+        self.assertIn("no placement facts", MB.layout_line({}))
+
+    def test_report_for_differing_rounds(self):
+        a = {"facts": MB.layout_facts(GLM_LOG.splitlines()), "log_kept": "x/this-r1.log"}
+        b = {"facts": MB.layout_facts(GLM_LOG.replace("368 slots", "300 slots").splitlines()),
+             "log_kept": "x/this-r2.log"}
+        out = MB.layout_report({"this": [a, b], "other": [a]})
+        self.assertEqual(len(out), 2)
+        self.assertIn("this build, round 1 vs round 2: RAM-tier slots", out[0])
+        self.assertIn("x/this-r2.log", out[0])
+        self.assertIn("same facts", out[1])
+
+    def test_logs_are_kept_per_round_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "maya-bench.log"
+            src.write_text("one\n", encoding="utf-8")
+            k1 = MB.keep_log(src, root / MB.KEEP_DIR / "this-r1.log")
+            src.write_text("two\n", encoding="utf-8")
+            k2 = MB.keep_log(src, root / MB.KEEP_DIR / "this-r2.log")
+            self.assertEqual(Path(k1).read_text(encoding="utf-8"), "one\n")
+            self.assertEqual(Path(k2).read_text(encoding="utf-8"), "two\n")
+            self.assertIsNone(MB.keep_log(src, None))
+            MB.clean_kept_logs(root)
+            self.assertFalse((root / MB.KEEP_DIR).exists())
+
+
+
+class CompareOrder(unittest.TestCase):
+    """--compare: the build that opens a round alternates (the opening start runs a little slower), so over an even
+    number of rounds the order adds nothing to the difference between the builds."""
+
+    def test_round_order_alternates(self):
+        self.assertEqual([MB.round_order(r) for r in range(4)],
+                         [("this", "other"), ("other", "this"), ("this", "other"), ("other", "this")])
+        for rounds in (2, 4, 6):
+            firsts = [MB.round_order(r)[0] for r in range(rounds)]
+            self.assertEqual(firsts.count("this"), firsts.count("other"))
+        self.assertEqual(MB.round_order(0)[0], "this")      # (round 1 opens with this build: its first start learns)
+
+    def test_bench_compare_runs_in_that_order(self):
+        class Stop(Exception):
+            pass
+
+        class Learned:
+            def __init__(self, *a):
+                pass
+
+            def restore(self, other=None):
+                pass
+
+            def adopt(self, cfg):
+                order.append("adopt")
+                return self
+
+            def finish(self):
+                pass
+
+        def run(start, chats, prompts, warm, label, say, **kw):
+            order.append(label.strip("[] "))
+            return {"tokens": [], "facts": {}, "engine_lines": [], "answers": []}
+
+        order = []
+        SV = type("SV", (), {"child_env": staticmethod(lambda cfg: {}),
+                             "engine_args": staticmethod(lambda cfg: [])})
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "maya-x"
+            exe.write_text("", encoding="utf-8")
+            with patch.object(MB, "other_root", return_value=Path(d)), \
+                    patch.object(MB, "map_cfg", return_value={"exe": str(exe)}), \
+                    patch.object(MB, "start_command", return_value=(["x"], {})), \
+                    patch.object(MB, "LearnedState", Learned), patch.object(MB, "run_session", run), \
+                    patch.object(MB, "summarize", side_effect=Stop), patch.object(maya, "ROOT", Path(d)), \
+                    patch.object(maya, "say", lambda *a, **k: None):
+                with self.assertRaises(Stop):
+                    maya.bench_compare({"exe": str(exe)}, Path(d) / "c.json", "x", 4, "here", lambda *a: "there",
+                                       [], [], [], {}, "1.0", 0, [], "", 0.0, 0.0, SV)
+        self.assertEqual(order, ["this", "adopt", "other", "other", "this", "this", "other", "other", "this"])
+
+
+class SetupWording(unittest.TestCase):
+    def test_picture_reader_time_is_an_honest_range(self):
+        self.assertIn("up to about 10 minutes", maya.VISION_BUILD_TIME)
+        self.assertNotIn("a few", maya.VISION_BUILD_TIME)
+        src = Path(maya.__file__).read_text(encoding="utf-8")
+        self.assertIn('" kernels: " + VISION_BUILD_TIME', src)
+        self.assertNotIn('"CUDA") + " kernels: a few minutes"', src)
+        setup = (Path(maya.__file__).parent / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        self.assertIn("compiles the image encoder (1 to 6 minutes, up to about 10 minutes on a small PC; once)", setup)
+        self.assertIn("compiles the engine for your GPU(s) (a few minutes, once)", setup)   # (the engine's text stays)
 
 
 if __name__ == "__main__":

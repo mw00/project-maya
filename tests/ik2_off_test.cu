@@ -1,6 +1,7 @@
 // tests/ik2_off_test.cu - maya-ik2's offload path (src/ik2/ik2_off.cuh, ik2_exact.h, ik2_lane.hpp):
 //   * the exact lane: the GPU's off_gate_up_x / off_down_x against ik2_exact.h's reference and every CPU form this
-//     machine runs (AVX-512, AVX2, scalar) - bit for bit, on random NVFP4 and Q8_0 experts at Mini's sizes;
+//     machine runs (AVX-512, AVX2, scalar) - bit for bit, on random NVFP4 and Q8_0 experts at Mini's sizes, random
+//     IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M experts at Small's, and real ones (IK2_OFF_TEST_EXPERTS);
 //   * ik2_exact.h's exp / tanh / swiglu / FP16 rounding: the GPU's bits against the host's over a sweep;
 //   * the GPU fetch: off_fetch_plan + off_fetch_copy fill staging with the host bytes, reuse a staged expert, and
 //     never evict a slot the visit uses.
@@ -61,6 +62,19 @@ static std::vector<uint8_t> random_rows(int ty, int rows, int K, std::mt19937& g
         if (ty == x::kNVFP4) {
             for (int i = 0; i < K / 64; ++i)   // (scales: small E4M3 values, a zero now and then)
                 for (int c = 0; c < 4; ++c) row[i * 36 + c] = (uint8_t) (byte(g) % 23 == 0 ? 0 : 0x20 + byte(g) % 40);
+        } else if (x::iq_type(ty)) {   // (an IQ block's F16 scale: small, now and then negative)
+            std::uniform_real_distribution<float> d(1e-5f, 3e-2f);
+            const size_t bb = x::row_bytes(ty, 256);
+            for (int i = 0; i < K / 256; ++i) {
+                const uint16_t h = x::f2h(d(g) * (byte(g) % 7 == 0 ? -1.0f : 1.0f));
+                uint8_t* blk = row + i * bb;
+                if (ty == x::kIQ1_M) {   // (in the top nibbles of its 4 scale words)
+                    for (int n = 0; n < 4; ++n)
+                        blk[49 + 2 * n] = (uint8_t) ((blk[49 + 2 * n] & 0x0F) | (((h >> (4 * n)) & 0xF) << 4));
+                } else {
+                    blk[0] = (uint8_t) (h & 0xFF), blk[1] = (uint8_t) (h >> 8);
+                }
+            }
         } else {
             std::uniform_real_distribution<float> d(1e-4f, 4e-2f);
             for (int i = 0; i < K / 32; ++i) {
@@ -72,13 +86,19 @@ static std::vector<uint8_t> random_rows(int ty, int rows, int K, std::mt19937& g
     return b;
 }
 
-// one expert format at C x F: K slots of random experts through the GPU and every CPU form
-static void test_experts(int ty, int C, int F, int K, unsigned seed) {
+// one expert format at C x F (gate and up of type ty, down of ty_d): K slots of random experts - or real ones (a
+// model's bytes, gate | up | down an expert) - through the GPU and every CPU form
+static void test_experts(int ty, int ty_d, int C, int F, int K, unsigned seed,
+                         const std::vector<std::vector<uint8_t>>* real = nullptr) {
     std::mt19937 g(seed);
-    const size_t gb = x::row_bytes(ty, C) * F, db = x::row_bytes(ty, F) * C, eb = 2 * gb + db;
+    const size_t gb = x::row_bytes(ty, C) * F, db = x::row_bytes(ty_d, F) * C, eb = 2 * gb + db;
     std::vector<std::vector<uint8_t>> ex(K);
     for (int s = 0; s < K; ++s) {
-        auto gu = random_rows(ty, 2 * F, C, g), dn = random_rows(ty, C, F, g);
+        if (real) {
+            ex[s] = (*real)[(size_t) s];
+            continue;
+        }
+        auto gu = random_rows(ty, 2 * F, C, g), dn = random_rows(ty_d, C, F, g);
         ex[s] = gu;
         ex[s].insert(ex[s].end(), dn.begin(), dn.end());
     }
@@ -97,7 +117,7 @@ static void test_experts(int ty, int C, int F, int K, unsigned seed) {
             h_ref[(size_t) s * F + r] = x::swiglu(x::mul(gd, sg[s]), x::mul(ud, su[s]), gcap, ucap);
         }
         for (int r = 0; r < C; ++r)
-            y_ref[(size_t) s * C + r] = x::row_dot(ty, e + 2 * gb + r * x::row_bytes(ty, F), F, h_ref.data() + (size_t) s * F);
+            y_ref[(size_t) s * C + r] = x::row_dot(ty_d, e + 2 * gb + r * x::row_bytes(ty_d, F), F, h_ref.data() + (size_t) s * F);
     }
     char what[160];
     // the CPU's forms
@@ -114,10 +134,11 @@ static void test_experts(int ty, int C, int F, int K, unsigned seed) {
                 const float ref = x::row_dot(ty, ex[s].data() + r * x::row_bytes(ty, C), C, xv.data());
                 bad += std::memcmp(&o[r], &ref, 4) != 0;
             }
-            ik2::lane::rows(ty, ex[s].data() + 2 * gb, F, 0, C, h_ref.data() + (size_t) s * F, o.data());
+            ik2::lane::rows(ty_d, ex[s].data() + 2 * gb, F, 0, C, h_ref.data() + (size_t) s * F, o.data());
             bad += std::memcmp(o.data(), y_ref.data() + (size_t) s * C, (size_t) C * 4) != 0;
         }
-        std::snprintf(what, sizeof what, "CPU %s rows = the reference (ty %d, %d x %d)", f, ty, C, F);
+        std::snprintf(what, sizeof what, "CPU %s rows = the reference (ty %d / %d, %d x %d%s)", f, ty, ty_d, C, F,
+                      real ? ", real experts" : "");
         check(bad == 0, what);
     }
     ik2::lane::rows_force("avx512") || ik2::lane::rows_force("avx2");
@@ -149,7 +170,7 @@ static void test_experts(int ty, int C, int F, int K, unsigned seed) {
     CK(cudaMemset(dh, 0x7f, (size_t) K * F * 4));
     CK(cudaMemset(dy, 0x7f, (size_t) K * C * 4));
     k::off_gate_up_x(dblob, dcls, K, ty, gb, dx, C, F, dsg, dsu, gcap, ucap, dh, nullptr);
-    k::off_down_x(dblob, dcls, K, ty, 2 * gb, dh, C, F, dy, nullptr);
+    k::off_down_x(dblob, dcls, K, ty_d, 2 * gb, dh, C, F, dy, nullptr);
     CK(cudaDeviceSynchronize());
     std::vector<float> h((size_t) K * F), y((size_t) K * C);
     CK(cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost));
@@ -160,7 +181,7 @@ static void test_experts(int ty, int C, int F, int K, unsigned seed) {
     for (size_t i = 0; i < ny; ++i) dy_n += std::memcmp(&y[i], &y_ref[i], 4) != 0;
     std::snprintf(what, sizeof what, "GPU gate/up/SwiGLU = the reference bit for bit (ty %d: %d of %zu differ)", ty, dh_n, nh);
     check(dh_n == 0, what);
-    std::snprintf(what, sizeof what, "GPU down = the reference bit for bit (ty %d: %d of %zu differ)", ty, dy_n, ny);
+    std::snprintf(what, sizeof what, "GPU down = the reference bit for bit (ty %d: %d of %zu differ)", ty_d, dy_n, ny);
     check(dy_n == 0, what);
     uint32_t u;
     std::memcpy(&u, &y[ny], 4);
@@ -179,7 +200,7 @@ static void test_math() {
     CK(cudaMalloc(&din, n * 4));
     CK(cudaMalloc(&dout, (size_t) n * 5 * 4));
     CK(cudaMemcpy(din, in.data(), n * 4, cudaMemcpyHostToDevice));
-    math_kernel<<<(n + 127) / 128, 128>>>(din, n, dout);
+    MAYA_LAUNCH0((n + 127) / 128, 128, math_kernel)(din, n, dout);
     std::vector<float> out((size_t) n * 5);
     CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     int bad = 0;
@@ -374,9 +395,35 @@ int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "bench")) return bench(argc, argv);
     std::printf("ik2_off_test: the CPU's rows here: %s\n", ik2::lane::rows_form());
     test_math();
-    test_experts(x::kNVFP4, 2304, 1152, 8, 1);
-    test_experts(x::kQ8_0, 2304, 1152, 8, 2);
-    test_experts(x::kNVFP4, 256, 128, 3, 3);
+    test_experts(x::kNVFP4, x::kNVFP4, 2304, 1152, 8, 1);
+    test_experts(x::kQ8_0, x::kQ8_0, 2304, 1152, 8, 2);
+    test_experts(x::kNVFP4, x::kNVFP4, 256, 128, 3, 3);
+    // Inkling 2 Small's types at its sizes (gate / up IQ2_XXS; down IQ1_S, IQ2_XXS, IQ2_XS or IQ1_M), and small ones
+    for (int td : {x::kIQ1_S, x::kIQ2_XXS, x::kIQ2_XS, x::kIQ1_M}) test_experts(x::kIQ2_XXS, td, 4608, 2304, 4, 10 + td);
+    for (int t : {x::kIQ2_XS, x::kIQ1_S, x::kIQ1_M}) test_experts(t, t, 512, 256, 3, 40 + t);
+    // real experts (IK2_OFF_TEST_EXPERTS: a file of records - int32 ty, ty_d, C, F, then the expert's gate | up |
+    // down bytes - the records of one shape in a row: each run of them one test, at most 8 a run)
+    if (const char* rf = getenv("IK2_OFF_TEST_EXPERTS"); rf && *rf) {
+        FILE* fp = std::fopen(rf, "rb");
+        check(fp != nullptr, "IK2_OFF_TEST_EXPERTS opens");
+        std::vector<std::vector<uint8_t>> run;
+        int cur[4] = {-1, -1, -1, -1}, n_real = 0;
+        auto flush = [&] {
+            if (run.size() >= 2) test_experts(cur[0], cur[1], cur[2], cur[3], (int) run.size(), 99, &run);
+            n_real += (int) run.size();
+            run.clear();
+        };
+        for (int32_t h[4]; fp && std::fread(h, 4, 4, fp) == 4;) {
+            if (std::memcmp(h, cur, 16) || run.size() == 8) flush();
+            std::memcpy(cur, h, 16);
+            std::vector<uint8_t> e(x::row_bytes(h[0], h[2]) * h[3] * 2 + x::row_bytes(h[1], h[3]) * h[2]);
+            if (std::fread(e.data(), 1, e.size(), fp) != e.size()) break;
+            run.push_back(std::move(e));
+        }
+        flush();
+        if (fp) std::fclose(fp);
+        std::printf("  (real experts: %d read)\n", n_real);
+    }
     test_fetch();
     std::printf("ik2_off_test: %d ok, %d FAIL\n", g_ok, g_fail);
     return g_fail ? 1 : 0;
