@@ -64,6 +64,12 @@ struct Noise {
 };
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
              int* out, int proposals = kBlock - 1, const Noise* noise = nullptr, float* conf_out = nullptr);
+/// The last propose()'s block again from its draft t0 on (1 .. its proposals - 1), tok the token really taken at
+/// the position of draft t0 - 1: out[t0 ..] and conf_out[t0 ..] the Markov head's drafts after it and their
+/// probabilities - the block's hidden rows and base logits as they are, so the head's few launches instead of the
+/// drafter's step.  The drafts before t0 must be the tokens taken (or redrafted the same way).  False: not this
+/// drafter (no int8 fold, IK2_DRAFT_REUSE=0) - a new propose() then.
+bool redraft(Drafter* d, int t0, int tok, int* out, float* conf_out);
 /// propose's conf_out is the drafter's probability of each draft (the int8 fold, IK2_DRAFT_CONF not 0), else -1.
 bool gives_conf(const Drafter* d);
 /// Before fold(): the drafts among these n tokens only (n a multiple of 32 taken; the head as FP16 rows) -
