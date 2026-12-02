@@ -61,3 +61,28 @@ and the new pool consecutively on port 8090. Use the same session, make the
 benchmark the first request to each fresh engine, and match context and DSpark.
 Use `session_benchmark.py --log` to select the correct engine log; do not
 attribute a cached prompt to full prefill.
+
+## Experimental shared pool with multiple HIP heads
+
+`--hip-heads 0,1` selects two HIP GPUs; omit it to keep the original XTX
+selection on 116. Maya's existing layer placement assigns trunk layers and KV
+state to the heads and pipelines prompt chunks across them. There is one helper
+list and one residency map, with no head-to-helper assignment.
+
+The scheduler keeps resident picks on the layer's head and prefers resident
+helper experts for the remaining picks. During multi-head prefill it can
+dispatch misses to any healthy helper with swap capacity, favoring the
+shortest queue and then the lightest assigned batch. Busy, unassigned, or
+timed-out jobs fall back to the layer's head. In decode, the shared host
+service uses resident helper experts and keeps the existing CPU fallback.
+A head does not execute another head's layers or borrow its KV state.
+
+Workers serialize jobs in a bounded queue with a separate prompt mailbox for
+each head. Rebuild both binaries together: the expert-pool shared-memory
+protocol has changed. Shared-memory and pinned staging usage grow with the
+head and helper counts. Use a fresh state directory without `--kv-dir`.
+
+On 116, use `--hip-heads 0,1 --helpers auto` to select both XTXs and all
+detected T10s. Both heads offloaded prompt work in the
+[512K OpenCode benchmark](DS4_EXPERT_POOL_BENCHMARKS.md). Greedy parity
+against no helpers and forced worker-failure recovery remain to be tested.

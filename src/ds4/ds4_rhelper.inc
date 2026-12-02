@@ -6,18 +6,22 @@
     // shared memory block both engines map, and the window's jobs (layer, seq, T) through a ring in it in place of hq.
     // The lead's service thread waits for the helper's flag and adds its sums (helper_answer); no answer in
     // kHelperWaitMs: its CPU lane takes the picks from then on (helper_dead), as with DS4_HELPER.
+    static constexpr int kRhMaxLeads = 8;
     struct RhHdr {
         unsigned magic, nl, n_exp, dim;
         volatile unsigned lead_ready, helper_ready, quit, dead, bits_ready, pdone, pad_[2];   // (pdone: a prompt job's seq)
         volatile unsigned long long head, tail;   // jobs written by the lead / taken by the helper
         unsigned prompt_swap_slots;
+        unsigned prompt_lanes;
+        volatile unsigned prompt_done[kRhMaxLeads - 1];
     };
     struct RhJob {
         int il, T;
         unsigned seq, pad;
     };
     static constexpr unsigned kRhMagic = 0x4d524831u;   // "MRH1"
-    static constexpr unsigned kRhPoolMagic = 0x4d525032u;   // "MRP2", expert pool with prompt swap capacity
+    static constexpr unsigned kRhPoolMagic = 0x4d525033u;   // "MRP3", prompt mailboxes per lead
+    int rh_prompt_lanes = 1;
     static constexpr size_t kRhJobs = 4096;
     bool rh_lead = false, rh_serve = false;
     // DS4_RHELPER_HOT=1 (both engines): the helper's own VRAM experts are its share (the lead keeps every expert and
@@ -69,7 +73,13 @@
         off += al((size_t) g.n_exp);
         self->rh_off_pout = off;
         off += al(R * (size_t) g.dim * 4);
-        self->rh_off_end = off;
+        self->rh_off_end = off + (size_t) (rh_prompt_lanes - 1) * (off - rh_off_px);
+    }
+    size_t rh_prompt_shift(int lane) const {
+        return lane == 0 ? 0 : (rh_off_end - rh_off_px) / (size_t) rh_prompt_lanes * (size_t) lane;
+    }
+    static volatile unsigned& rh_prompt_done(RhHdr& h, int lane) {
+        return lane == 0 ? h.pdone : h.prompt_done[lane - 1];
     }
     bool rh_map(bool make, std::string& err) {
 #ifdef _WIN32
@@ -128,6 +138,7 @@
             if (rh_pool_shards) {
                 rh_hdr->pad_[0] = (unsigned) rh_pack_id;
                 rh_hdr->pad_[1] = (unsigned) (rh_pack_id >> 32);
+                rh_hdr->prompt_lanes = (unsigned) rh_prompt_lanes;
                 if (!chunks.empty() && chunks[0] != nullptr && chunks[0]->ring != nullptr)
                     rh_hdr->prompt_swap_slots = (unsigned) std::min(rh_pool_swap, chunks[0]->ring_n);
             }
@@ -563,7 +574,14 @@
         Chunk& c = *chunks[0];
         cudaStream_t s = d.st;
         const int T = j.T, D = g.dim, ne = l.n_exp;
-        const bool half = j.pad == 2;
+        const unsigned kind = j.pad & 3u;
+        const int lane = (int) (j.pad >> 2);
+        if (j.T <= 0 || lane >= rh_prompt_lanes || (kind != 1 && kind != 2)) {
+            err = "helper received an invalid prompt mailbox job";
+            return false;
+        }
+        const bool half = kind == 2;
+        uint8_t* const mailbox = rh_base + rh_prompt_shift(lane);
         if (half && rh_wire_x == nullptr &&
             (!dalloc(d, rh_wire_x, (size_t) c.C * D, err) || !dalloc(d, rh_wire_y, (size_t) c.C * D, err)))
             return false;
@@ -571,7 +589,7 @@
             err = "DS4_RHELPER_SERVE: its prompt slots";
             return false;
         }
-        const uint8_t* take = rh_base + rh_off_ptake;
+        const uint8_t* take = mailbox + rh_off_ptake;
         const int nv = l.pv_n + (int) std::count(take, take + ne, uint8_t{2}) + 1;
         rh_pvs_h.assign((size_t) ne, nv - 1);   // (not its: the last slot, never run)
         for (int e = 0; e < ne; ++e)
@@ -603,14 +621,14 @@
         for (int p = 0; p < np; ++p) {   // (every piece's rows in at once, in order: the link streams them)
             const size_t r0 = (size_t) p * P, n = (size_t) std::min(P, T - (int) r0);
             if (half)
-                CK(cudaMemcpyAsync(rh_wire_x + r0 * D, rh_base + rh_off_px + r0 * D * 2, n * D * 2,
+                CK(cudaMemcpyAsync(rh_wire_x + r0 * D, mailbox + rh_off_px + r0 * D * 2, n * D * 2,
                                    cudaMemcpyHostToDevice, rh_pci));
             else
-                CK(cudaMemcpyAsync(c.x + r0 * D, rh_base + rh_off_px + r0 * D * 4, n * D * 4,
+                CK(cudaMemcpyAsync(c.x + r0 * D, mailbox + rh_off_px + r0 * D * 4, n * D * 4,
                                    cudaMemcpyHostToDevice, rh_pci));
-            CK(cudaMemcpyAsync(c.ridx + r0 * kPicks, rh_base + rh_off_pidx + r0 * kPicks * 4, n * kPicks * 4,
+            CK(cudaMemcpyAsync(c.ridx + r0 * kPicks, mailbox + rh_off_pidx + r0 * kPicks * 4, n * kPicks * 4,
                                cudaMemcpyHostToDevice, rh_pci));
-            CK(cudaMemcpyAsync(c.rw + r0 * kPicks, rh_base + rh_off_pw + r0 * kPicks * 4, n * kPicks * 4,
+            CK(cudaMemcpyAsync(c.rw + r0 * kPicks, mailbox + rh_off_pw + r0 * kPicks * 4, n * kPicks * 4,
                                cudaMemcpyHostToDevice, rh_pci));
             CK(cudaEventRecord(rh_pev_in[(size_t) p], rh_pci));
         }
@@ -642,7 +660,7 @@
             const size_t row_bytes = (size_t) D * (half ? 2 : 4);
             ok = ok && cudaEventRecord(rh_pev_done[(size_t) p], s) == cudaSuccess &&
                  cudaStreamWaitEvent(rh_pco, rh_pev_done[(size_t) p], 0) == cudaSuccess &&
-                 cudaMemcpyAsync(rh_base + rh_off_pout + r0 * row_bytes, result, (size_t) n * row_bytes, cudaMemcpyDeviceToHost,
+                 cudaMemcpyAsync(mailbox + rh_off_pout + r0 * row_bytes, result, (size_t) n * row_bytes, cudaMemcpyDeviceToHost,
                                  rh_pco) == cudaSuccess;
             c.x = x0, c.acc = a0, c.rw = w0, c.ridx = i0;
         }
@@ -652,7 +670,7 @@
         }
         rh_pserve_ms += now_ms() - t0;
         std::atomic_thread_fence(std::memory_order_release);
-        rh_hdr->pdone = j.seq;
+        rh_prompt_done(*rh_hdr, lane) = j.seq;
         return true;
     }
     cudaStream_t rh_pci = nullptr, rh_pco = nullptr;
@@ -820,12 +838,13 @@
             for (; t < h; ++t) {
                 const RhJob j = rh_jobs[t % kRhJobs];
                 if (j.il < 0 || j.il >= g.nl) continue;
-                if (j.pad == 1 || (j.pad == 2 && rh_pool_shards)) {
+                if (j.pad == 1 || (j.pad != 0 && rh_pool_shards)) {
                     if (!rh_p_serve(j, err)) {
                         rh_hdr->dead = 1;
                         return false;
                     }
                     ++pjobs;
+                    if (rh_pool_shards) rh_hdr->tail = t + 1;
                     continue;
                 }
                 if (L[(size_t) j.il].helper_tab == nullptr) continue;

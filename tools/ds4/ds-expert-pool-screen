@@ -27,7 +27,7 @@ case "${1:-}" in
         screen -L -Logfile "$root/$run.screen.log" -dmS "$session" -h 5000 \
             bash -c 'stty intr undef; exec "$@"' _ \
             ../project-maya/.venv/bin/python tools/ds4/run-expert-pool.py \
-            --helpers 1,2,3,4,5,6,7 --context 524288 --dspark on \
+            --helpers 1,2,3,4,5,6,7 --context 524288 --dspark on --vision "${MAYA_POOL_VISION:-on}" \
             --prefill-layout chunk-major --prefill-wire f16 \
             --prefill-chunk 3072 --prefill-swap 8 \
             --host 0.0.0.0 --port 8090 --state "$run" \

@@ -6840,7 +6840,7 @@ struct Model::Impl {
             return false;
         v_done = L0.pv_n;
         if (pooled) {
-            rh_pool_prompt_local_ms += now_ms() - local_start;
+            rh_lead_prompt[(size_t) L0.dev].local_ms += now_ms() - local_start;
             std::vector<char> done;
             if (!rh_pool_prompt_join(d, c, L0, T, b, pool_jobs, done, err)) return false;
             // Failed jobs are appended after the normal stream, before the next layer's
