@@ -58,6 +58,10 @@ static void fill_blocks(int type, uint8_t* p, size_t n_values) {
     for (size_t i = nb * bb & ~(size_t) 7; i < nb * bb; ++i) p[i] = (uint8_t) rnd();
     for (size_t b = 0; b < nb; ++b) {
         uint8_t* q = p + b * bb;
+        if (type == k::kNVFP4) {   // (four E4M3 scales: no top exponent bit)
+            for (int i = 0; i < 4; ++i) q[i] &= 0x3F;
+            continue;
+        }
         uint16_t h = (uint16_t) (q[0] | (q[1] << 8));
         h = (uint16_t) ((h & 0x83FF) | ((uint16_t) (8 + (h >> 10) % 8) << 10));
         q[0] = (uint8_t) h, q[1] = (uint8_t) (h >> 8);
@@ -94,8 +98,10 @@ static size_t probe_rows(int ty, const uint8_t* dblob, size_t bg, const float* d
 }
 #endif
 
-int main() {
-    const int C = 4608, F = 2304, K = 8;
+// a set: a model's sizes and its two expert types - every pairing of them for gate / up / down
+static int run_set(const int C, const int F, const int ty0, const int ty1, const char* tn0, const char* tn1,
+                   const bool by_groups) {
+    const int K = 8;
     const int E = std::getenv("IK2_RQ_E") ? std::atoi(std::getenv("IK2_RQ_E")) : 48;
     const bool timing = std::getenv("IK2_RQ_TIME") != nullptr;
     const bool probe = std::getenv("IK2_RQ_PROBE") != nullptr;
@@ -113,14 +119,16 @@ int main() {
         CU(cudaEventElapsedTime(&ms, e0, e1));
         return ms / reps;
     };
-    const int types[2] = {k::kIQ1_S, k::kIQ2_XXS};
-    const char* tn[2] = {"IQ1_S", "IQ2_XXS"};
+    const int types[2] = {ty0, ty1};
+    const char* tn[2] = {tn0, tn1};
     for (int combo = 0; combo < 8; ++combo) {
         const int tg = types[combo & 1], tu = types[(combo >> 1) & 1], td = types[(combo >> 2) & 1];
         if (std::getenv("IK2_RQ_COMBO") && std::atoi(std::getenv("IK2_RQ_COMBO")) != combo) continue;
         if (!std::getenv("IK2_RQ_COMBO") && (timing || probe) && tg != tu) continue;
-        const size_t bg = (size_t) F * C / 256 * k::block_bytes(tg), bu = (size_t) F * C / 256 * k::block_bytes(tu);
-        const size_t bd = (size_t) C * F / 256 * k::block_bytes(td), be = bg + bu + bd + 6;   // (+ 6: experts at odd addresses)
+        const size_t bg = (size_t) F * C / k::block_values(tg) * k::block_bytes(tg);
+        const size_t bu = (size_t) F * C / k::block_values(tu) * k::block_bytes(tu);
+        const size_t bd = (size_t) C * F / k::block_values(td) * k::block_bytes(td);
+        const size_t be = bg + bu + bd + 6;   // (+ 6: experts at odd addresses)
         std::vector<uint8_t> pool(be * E);
         for (int e = 0; e < E; ++e) {
             uint8_t* p = pool.data() + (size_t) e * be + (e % 3) * 2;
@@ -187,7 +195,7 @@ int main() {
             run(0, true, true);
             const auto h_old = host(h[0], (size_t) S * F);
             const auto y_old = host(y[0], (size_t) S * C);
-            if (T > 1 && !probe) {   // a short prompt's groups (experts_*_g): the groups that hold a row, packed
+            if (T > 1 && !probe && by_groups) {   // a short prompt's groups (experts_*_g): the groups that hold a row, packed
                 const auto hb = host(gblob, (size_t) S);
                 const auto ht = host(gtok, (size_t) S * k::kGroupMax), hr = host(grow, (size_t) S * k::kGroupMax);
                 std::vector<const uint8_t*> cb;
@@ -302,6 +310,15 @@ int main() {
         for (void* p : {(void*) dpool, (void*) dtab, (void*) dsg_t, (void*) dsu_t}) CU(cudaFree(p));
     }
     k::experts_rdna_iq_set(-1);
+    return bad;
+}
+
+int main() {
+    // IK2_RQ_SET=0: Inkling 2 Small's sizes and types only, 1: Inkling 2 Mini's (NVFP4, its last layers Q8_0)
+    const int set = std::getenv("IK2_RQ_SET") ? std::atoi(std::getenv("IK2_RQ_SET")) : -1;
+    int bad = 0;
+    if (set != 1) bad += run_set(4608, 2304, k::kIQ1_S, k::kIQ2_XXS, "IQ1_S", "IQ2_XXS", true);
+    if (set != 0) bad += run_set(2304, 1152, k::kNVFP4, k::kQ8_0, "NVFP4", "Q8_0", false);
     std::printf(bad ? "ik2_rdna_iq_test: FAILED (%d)\n" : "ik2_rdna_iq_test: every row the generic kernels' bits\n", bad);
     return bad ? 1 : 0;
 }

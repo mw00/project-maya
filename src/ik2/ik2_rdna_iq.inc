@@ -15,6 +15,12 @@
 // The values themselves are exact either way (small integers, +-1/8 steps), so only the order of the rounded
 // operations matters, and that is the generic kernels'.  tests/ik2_rdna_iq_test.cu holds every row to the generic
 // kernels' bits (the sign of a zero included); IK2_RDNA_IQ_ROWS=0: the generic kernels.
+// NVFP4 experts (a 64-value block: four E4M3 scales, 4 x 8 bytes of E2M1 codes) run on the same kernels - a lane's
+// unit there is a 16-value sub-block, as row_dot's.  The generic line makes each code a float through __byte_perm,
+// which HIP has as a walk over a byte array; here a code is a shift into a constant (the same value, a zero's sign
+// kept).  The sum is the generic line itself (rq_nv_acc: the same expression, left to the same contraction), with
+// the wave's rows sharing each step's inputs, the last sub-blocks of 2 / 4 rows in one step and a window's group on
+// the same decoded codes.  IK2_RDNA_NV=0: the generic kernels for NVFP4 only.
 
 #ifndef RQ_PROBE   // (1: the tests' build - a row's dots as floats beside the generic row_dot_pair's)
 #define RQ_PROBE 0
@@ -34,6 +40,12 @@
 #ifndef RQ_IQ2GU   // (1: IQ2_XXS gate / up rows here too)
 #define RQ_IQ2GU 1
 #endif
+#ifndef RQ_NV_ROWS_GU   // (NVFP4's rows a wave: gate / up, down)
+#define RQ_NV_ROWS_GU 2
+#endif
+#ifndef RQ_NV_ROWS_DN
+#define RQ_NV_ROWS_DN 4
+#endif
 
 namespace {
 
@@ -43,13 +55,25 @@ constexpr int kRqRG = RQ_ROWS_GU, kRqRD = RQ_ROWS_DN;   // rows a wave: gate / u
 template <int TY> struct Rq;
 template <> struct Rq<kIQ1_S> { static constexpr int B = 50; };
 template <> struct Rq<kIQ2_XXS> { static constexpr int B = 66; };
+template <> struct Rq<kNVFP4> { static constexpr int B = 36; };
 __host__ __device__ constexpr bool rq_type(int t) { return t == kIQ1_S || t == kIQ2_XXS; }
+__host__ __device__ constexpr int rq_unit(int t) { return t == kNVFP4 ? 16 : 32; }   // values a lane takes a step
+__host__ __device__ constexpr int rq_rg(int t) { return t == kNVFP4 ? RQ_NV_ROWS_GU : kRqRG; }
+__host__ __device__ constexpr int rq_rd(int t) { return t == kNVFP4 ? RQ_NV_ROWS_DN : kRqRD; }
 
 struct RqRaw {   // a sub-block's words - IQ1_S a: qs, b: qh | IQ2_XXS a: the 4 grid bytes, b: signs and scale | c: d
-    uint32_t a, b, c;
+    uint32_t a, b, c;   // NVFP4 a, b: the 16 codes, c: the block's four scales
 };
 template <int TY>
 __device__ __forceinline__ RqRaw rq_load(const uint8_t* row, int sb) {
+    if constexpr (TY == kNVFP4) {
+        const uint8_t* b = row + (size_t) (sb >> 2) * 36;
+        uint2 q;
+        __builtin_memcpy(&q, b + 4 + 8 * (sb & 3), 8);
+        RqRaw r;
+        r.a = q.x, r.b = q.y, r.c = ld4u(b) >> (8 * (sb & 3));
+        return r;
+    }
     const uint8_t* b = row + (size_t) (sb >> 3) * Rq<TY>::B;
     const int ib = sb & 7;
     RqRaw r;
@@ -77,6 +101,7 @@ __device__ __forceinline__ float rq_d4s(const float* w, const float4 x) {
 // that a step's loads are all in flight before its arithmetic (a wave waits for each load it uses at once)
 template <int TY>
 __device__ __forceinline__ void rq_grid(const RqRaw& r, uint32_t* n) {
+    if constexpr (TY == kNVFP4) return;   // (no table)
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         if constexpr (TY == kIQ1_S) {
@@ -135,21 +160,66 @@ __device__ __forceinline__ void rq_sub(const RqRaw& r, const uint32_t* gr, const
         for (int m = 0; m < NM; ++m) val[m] = sc * a[m];
     }
 }
+// NVFP4: a code's value - 0 1 2 3 4 6 8 12 by its low three bits, bit 3 the sign (kept on a zero)
+__device__ __forceinline__ float rq_nv_val(uint32_t n) {
+    const float m = (float) (int) ((0xC8643210u >> (4u * (n & 7u))) & 15u);
+    return __uint_as_float(__float_as_uint(m) | ((n & 8u) << 28));
+}
+// a sub-block's 16 values in nvfp4_sub_dot's order: value i byte i's low nibble, value 8 + i its high one
+__device__ __forceinline__ void rq_nv_w16(uint32_t q0, uint32_t q1, float* w) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t b0 = q0 >> (8 * i), b1 = q1 >> (8 * i);
+        w[i] = rq_nv_val(b0), w[8 + i] = rq_nv_val(b0 >> 4);
+        w[4 + i] = rq_nv_val(b1), w[12 + i] = rq_nv_val(b1 >> 4);
+    }
+}
+// row_dot's NVFP4 line, `acc += d * nvfp4_sub_dot(..)`, as one expression under the default contraction - the
+// compiler fuses it here as it fuses it there (no "fp contract" pragma in this function, on purpose)
+__device__ __forceinline__ float rq_nv_acc(float acc, float d, const float* w, const float4 x0, const float4 x1,
+                                           const float4 x2, const float4 x3) {
+    acc += d * ((w[0] * x0.x + w[1] * x0.y + w[2] * x0.z + w[3] * x0.w) +
+                (w[4] * x1.x + w[5] * x1.y + w[6] * x1.z + w[7] * x1.w) +
+                (w[8] * x2.x + w[9] * x2.y + w[10] * x2.z + w[11] * x2.w) +
+                (w[12] * x3.x + w[13] * x3.y + w[14] * x3.z + w[15] * x3.w));
+    return acc;
+}
+// a sub-block joins the lane's sums of NM members (acc[m]): row_dot's step for the type
+template <int TY, int NM>
+__device__ __forceinline__ void rq_step(const RqRaw& r, const uint32_t* gr, const float4 (&xv)[NM][8], float* acc) {
+#pragma clang fp contract(off)
+    if constexpr (TY == kNVFP4) {
+        float w[16];
+        rq_nv_w16(r.a, r.b, w);
+        const float d = ue4m3((uint8_t) r.c);
+#pragma unroll
+        for (int m = 0; m < NM; ++m) acc[m] = rq_nv_acc(acc[m], d, w, xv[m][0], xv[m][1], xv[m][2], xv[m][3]);
+    } else {
+        float v[NM];
+        rq_sub<TY, NM>(r, gr, xv, v);
+#pragma unroll
+        for (int m = 0; m < NM; ++m) acc[m] += v[m];
+    }
+}
+template <int U>
 __device__ __forceinline__ void rq_x32(const float* p, float4 (&xv)[8]) {
 #pragma unroll
-    for (int k = 0; k < 8; ++k) __builtin_memcpy(&xv[k], p + 4 * k, 16);
+    for (int k = 0; k < U / 4; ++k) __builtin_memcpy(&xv[k], p + 4 * k, 16);
 }
+template <int U>
 __device__ __forceinline__ void rq_x16(const uint16_t* p, float4 (&xv)[8]) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < U / 8; ++k) {
         uint4 u;
         __builtin_memcpy(&u, p + 8 * k, 16);
         const float2 a = u32_to_f2(u.x), b = u32_to_f2(u.y), c = u32_to_f2(u.z), d = u32_to_f2(u.w);
         xv[2 * k] = make_float4(a.x, a.y, b.x, b.y), xv[2 * k + 1] = make_float4(c.x, c.y, d.x, d.y);
     }
 }
-__device__ __forceinline__ void rq_xload(const float* p, float4 (&xv)[8]) { rq_x32(p, xv); }
-__device__ __forceinline__ void rq_xload(const uint16_t* p, float4 (&xv)[8]) { rq_x16(p, xv); }
+template <int U>
+__device__ __forceinline__ void rq_xload(const float* p, float4 (&xv)[8]) { rq_x32<U>(p, xv); }
+template <int U>
+__device__ __forceinline__ void rq_xload(const uint16_t* p, float4 (&xv)[8]) { rq_x16<U>(p, xv); }
 __device__ __forceinline__ float rq_wsum(float a) {   // (row_dot's butterfly)
 #pragma clang fp contract(off)
 #pragma unroll
@@ -164,7 +234,9 @@ template <int TY0, int TY1, int NA, int NM, int R, class XT>
 __device__ __forceinline__ void rq_rows(const uint8_t* const* wa, const size_t* rb, int r0, int N, int K,
                                         const XT* const* x, float (&acc)[NA][R][NM]) {
 #pragma clang fp contract(off)
-    const int lane = threadIdx.x & 31, nsub = K >> 5, nfull = nsub >> 5, tail = nsub & 31;
+    constexpr int U = rq_unit(TY0);
+    static_assert(NA == 1 || rq_unit(TY1) == U, "gate and up: the same unit");
+    const int lane = threadIdx.x & 31, nsub = K / U, nfull = nsub >> 5, tail = nsub & 31;
 #pragma unroll
     for (int q = 0; q < NA; ++q)
 #pragma unroll
@@ -175,7 +247,7 @@ __device__ __forceinline__ void rq_rows(const uint8_t* const* wa, const size_t* 
         const int sb = st * 32 + lane;
         float4 xv[NM][8];
 #pragma unroll
-        for (int m = 0; m < NM; ++m) rq_xload(x[m] + (size_t) sb * 32, xv[m]);
+        for (int m = 0; m < NM; ++m) rq_xload<U>(x[m] + (size_t) sb * U, xv[m]);
         RqRaw raw[NA][R];
         uint32_t gr[NA][R][8];
 #pragma unroll
@@ -191,15 +263,8 @@ __device__ __forceinline__ void rq_rows(const uint8_t* const* wa, const size_t* 
         }
 #pragma unroll
         for (int j = 0; j < R; ++j) {
-            float v[NM];
-            rq_sub<TY0, NM>(raw[0][j], gr[0][j], xv, v);
-#pragma unroll
-            for (int m = 0; m < NM; ++m) acc[0][j][m] += v[m];
-            if constexpr (NA == 2) {
-                rq_sub<TY1, NM>(raw[1][j], gr[1][j], xv, v);
-#pragma unroll
-                for (int m = 0; m < NM; ++m) acc[1][j][m] += v[m];
-            }
+            rq_step<TY0, NM>(raw[0][j], gr[0][j], xv, acc[0][j]);
+            if constexpr (NA == 2) rq_step<TY1, NM>(raw[1][j], gr[1][j], xv, acc[1][j]);
         }
     }
     if (tail == 0) return;
@@ -213,12 +278,43 @@ __device__ __forceinline__ void rq_rows(const uint8_t* const* wa, const size_t* 
         const int r = min(r0 + jl, N - 1);
         float4 xv[NM][8];
 #pragma unroll
-        for (int m = 0; m < NM; ++m) rq_xload(x[m] + (size_t) sb * 32, xv[m]);
+        for (int m = 0; m < NM; ++m) rq_xload<U>(x[m] + (size_t) sb * U, xv[m]);
         float v[NA][NM];
         RqRaw raw[NA];
         uint32_t gr[NA][8];
         raw[0] = rq_load<TY0>(wa[0] + (size_t) r * rb[0], sb);
         if constexpr (NA == 2) raw[1] = rq_load<TY1>(wa[1] + (size_t) r * rb[1], sb);
+        if constexpr (TY0 == kNVFP4) {
+            // (NVFP4's step is one line with the row's sum in it: the sum comes to the lane that holds the sub-block,
+            //  takes it there by that line, and goes back to its own lane)
+            const int home = pack ? lane & (tail - 1) : lane;
+#pragma unroll
+            for (int q = 0; q < NA; ++q) {
+                float a[NM];
+#pragma unroll
+                for (int m = 0; m < NM; ++m) {
+                    a[m] = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < R; ++j) {
+                        const float t = pack ? __shfl_sync(0xffffffffu, acc[q][j][m], home) : acc[q][j][m];
+                        a[m] = j == jl ? t : a[m];
+                    }
+                }
+                rq_step<TY0, NM>(raw[q], gr[q], xv, a);
+#pragma unroll
+                for (int j = 0; j < R; ++j) {
+                    const int k = j - p;
+                    const bool in = k >= 0 && k < per && lane < tail;
+                    const int src = (lane & (tail - 1)) + ((k & (per - 1)) << (pack ? tb : 0));
+#pragma unroll
+                    for (int m = 0; m < NM; ++m) {
+                        const float t = pack ? __shfl_sync(0xffffffffu, a[m], src) : a[m];
+                        acc[q][j][m] = in ? t : acc[q][j][m];
+                    }
+                }
+            }
+            continue;
+        }
         rq_grid<TY0>(raw[0], gr[0]);
         if constexpr (NA == 2) rq_grid<TY1>(raw[1], gr[1]);
         rq_sub<TY0, NM>(raw[0], gr[0], xv, v[0]);
@@ -248,7 +344,7 @@ struct RqGu {   // a member of a gate / up group: its input row, its scales, its
 template <int TYG, int TYU, int NM>
 __device__ __forceinline__ void rq_gu_pass(const uint8_t* wg, const uint8_t* wu, size_t rbg, size_t rbu, int r0, int C,
                                            int F, const RqGu* mem, int live, float gcap, float ucap) {
-    constexpr int R = kRqRG;
+    constexpr int R = rq_rg(TYG);
     const int lane = threadIdx.x & 31;
     float acc[2][R][NM];
     {
@@ -304,7 +400,7 @@ rq_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_
     const int grp = blockIdx.y, n = n_g ? n_g[grp] : 1;
     const uint8_t* bl = blob[grp];
     if (n <= 0 || (uintptr_t) bl <= 1u) return;   // (two GPUs: a group the other GPU runs)
-    const int r0 = (blockIdx.x * kRqW + (threadIdx.x >> 5)) * kRqRG;
+    const int r0 = (blockIdx.x * kRqW + (threadIdx.x >> 5)) * rq_rg(TYG);
     if (r0 >= F) return;
     auto member = [&](int m) {
         RqGu g;
@@ -343,7 +439,7 @@ struct RqDn {   // a member of a down group: its row of h, its row of y
 template <int TY, int NM>
 __device__ __forceinline__ void rq_down_pass(const uint8_t* w, size_t rbd, int r0, int C, int F, const RqDn* mem,
                                              int live) {
-    constexpr int R = kRqRD;
+    constexpr int R = rq_rd(TY);
     const int lane = threadIdx.x & 31;
     float acc[1][R][NM];
     {
@@ -370,7 +466,7 @@ rq_down_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ 
     const int grp = blockIdx.y, n = n_g ? n_g[grp] : 1;
     if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
     const uint8_t* w = blob[grp] + off_down;
-    const int r0 = (blockIdx.x * kRqW + (threadIdx.x >> 5)) * kRqRD;
+    const int r0 = (blockIdx.x * kRqW + (threadIdx.x >> 5)) * rq_rd(TY);
     if (r0 >= C) return;
     auto member = [&](int m) {
         RqDn d;
@@ -409,8 +505,14 @@ bool rq_on() {
     return g_rq_on > 0;
 #endif
 }
-// (a row: whole 256-value blocks, at least a step of 32 sub-blocks)
-bool rq_fits(int ty, int K) { return rq_type(ty) && K % 256 == 0 && K >= 1024; }
+// (a row: whole 256-value blocks, at least a step of 32 sub-blocks; NVFP4: whole 64-value blocks, a step of 512)
+bool rq_fits(int ty, int K) {
+    if (ty == kNVFP4) {
+        static const bool nv = !(getenv("IK2_RDNA_NV") && !atoi(getenv("IK2_RDNA_NV")));
+        return nv && K % 64 == 0 && K >= 512;
+    }
+    return rq_type(ty) && K % 256 == 0 && K >= 1024;
+}
 
 }  // namespace
 
@@ -421,15 +523,18 @@ static bool rq_gu(const uint8_t* const* blob, const int* n, const int* tok, cons
                   int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg, const float* su,
                   float gcap, float ucap, uint16_t* h, int h_ld, cudaStream_t s) {
     if (!rq_on() || !rq_fits(ty_gate, C) || !rq_fits(ty_up, C)) return false;
+    if ((ty_gate == kNVFP4) != (ty_up == kNVFP4)) return false;   // (another unit a lane: not in one wave)
 #if !RQ_IQ2GU
     if (ty_gate == kIQ2_XXS || ty_up == kIQ2_XXS) return false;
 #endif
-    const dim3 g((unsigned) ((F + kRqW * kRqRG - 1) / (kRqW * kRqRG)), (unsigned) G);
+    const int rw = kRqW * rq_rg(ty_gate);
+    const dim3 g((unsigned) ((F + rw - 1) / rw), (unsigned) G);
     const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C);
 #define IK2_RQ_GU(TG, TU) \
     rq_gu_kernel<TG, TU><<<g, kRqW * 32, 0, s>>>(blob, n, tok, row, orow, eb0, x, C, F, rbg, rbu, sg, su, gcap, ucap, \
                                                  h, h_ld)
-    if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQ_GU(kIQ1_S, kIQ1_S);
+    if (ty_gate == kNVFP4) IK2_RQ_GU(kNVFP4, kNVFP4);
+    else if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQ_GU(kIQ1_S, kIQ1_S);
     else if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) IK2_RQ_GU(kIQ2_XXS, kIQ2_XXS);
     else if (ty_gate == kIQ1_S) IK2_RQ_GU(kIQ1_S, kIQ2_XXS);
     else IK2_RQ_GU(kIQ2_XXS, kIQ1_S);
@@ -440,9 +545,11 @@ static bool rq_gu(const uint8_t* const* blob, const int* n, const int* tok, cons
 static bool rq_down(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (!rq_on() || !rq_fits(ty_down, F)) return false;
-    const dim3 g((unsigned) ((C + kRqW * kRqRD - 1) / (kRqW * kRqRD)), (unsigned) G);
+    const int rw = kRqW * rq_rd(ty_down);
+    const dim3 g((unsigned) ((C + rw - 1) / rw), (unsigned) G);
     const size_t rb = mv_row_bytes(ty_down, F);
-    if (ty_down == kIQ1_S) rq_down_kernel<kIQ1_S><<<g, kRqW * 32, 0, s>>>(blob, n, row, off_down, h, C, F, rb, y);
+    if (ty_down == kNVFP4) rq_down_kernel<kNVFP4><<<g, kRqW * 32, 0, s>>>(blob, n, row, off_down, h, C, F, rb, y);
+    else if (ty_down == kIQ1_S) rq_down_kernel<kIQ1_S><<<g, kRqW * 32, 0, s>>>(blob, n, row, off_down, h, C, F, rb, y);
     else rq_down_kernel<kIQ2_XXS><<<g, kRqW * 32, 0, s>>>(blob, n, row, off_down, h, C, F, rb, y);
     check("rq_down");
     return true;
