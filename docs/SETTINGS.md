@@ -1984,6 +1984,9 @@ DeepSeek-V4.1-Flash EXL3 2.9 bpw at `--tp 2 --parallel 2` with DSpark:
 - **Single request** (a fresh 32K prompt + 2,048 greedy tokens, three a start, the same start without it and with it
   alternating over four starts): decode median 94.1 against 65.6 tok/s, total decode time 134.4 against 189.6 s
   (-29%); the prompt read unchanged (3,012-3,117 tok/s either way).
+- **Two requests at once** (two fresh 32K prompts released together, 2,048 tokens each; the same batches without and
+  with it, alternating starts): 45.1 ??? 59.7 tok/s aggregate (+32%; +22%, +33%, +43% by batch), the first tokens
+  unchanged.
 - **16-token verify windows:** 56-65% faster.
 - **Quality:** KL divergence against the same start without it is 0.0142 nats, equal to that start's own pass-to-pass
   floor (0.0142).
