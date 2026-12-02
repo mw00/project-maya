@@ -314,6 +314,42 @@ inline void host_gate(cudaStream_t s, const unsigned int* need_dev, const volati
     }
 }
 
+// ---- the predicted experts' copies (MAYA_GLM_PREFETCH_N with MAYA_GLM_PF_CE).  The service thread issues the next
+// layer's predicted experts as copies on a stream of its own and then copies the route's number into a flag in device
+// memory; CUDA's moe_pf_wait kernel polls that flag.  A kernel that polls for what another queue's copy writes is the
+// wait kernels' case again, so the launching thread reads the two numbers itself - on a queue of its own, so none of
+// the stream's work stands in front of the reads - until the flag carries the asked number (written one layer ago,
+// before this layer's gate).  true: the wait is done here, no kernel.  MAYA_GLM_INTEL_PF_GATE=0: the kernel.
+inline bool host_gate_pf(cudaStream_t s, const unsigned int* need_dev, const unsigned int* flag_dev) {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_GLM_INTEL_PF_GATE");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (!on || need_dev == nullptr || flag_dev == nullptr) return false;
+    static sycl::queue side(queue_of(s).get_context(), queue_of(s).get_device());
+    Prof& P = prof();
+    const double p0 = P.mode ? Prof::now() : 0.0;
+    unsigned int need = 0, flag = 0;
+    side.memcpy(&need, need_dev, sizeof need).wait();
+    if (need != 0u) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            side.memcpy(&flag, flag_dev, sizeof flag).wait();
+            if ((int) (flag - need) >= 0) break;
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) {   // (as the kernel: give up, go on)
+                static bool said = false;
+                if (!said) std::fprintf(stderr, "maya (Intel): predicted copies %u not seen in 20 s (flag %u)\n", need,
+                                        flag);
+                said = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    if (P.mode) P.add("(gate) the predicted experts' copies awaited", 0, Prof::now() - p0);
+    return true;
+}
+
 // ---- a decoded token's fetch by the host.  After a layer's route the experts that are not in VRAM are copied into
 // their planned slots: the RAM tier's by their host address (the route wrote it to fetch_src), the drive's from where
 // the host's answer says it read them.  The engine's fetch kernel reads host memory from inside a kernel - on an Arc
