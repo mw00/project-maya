@@ -8071,6 +8071,7 @@ struct SpecCtl {
         lost = false, mt = mT = mn = 0, look = probe, n_wide = 0;
         // (the rests and a new block's worth: each request's own - the text before it says little about this one)
         conf_net = 0, conf_back = conf_wait = 0, vf = c_plain > 0 ? c_draft / c_plain : 0.3;
+        tr_t = tr_T = tr_lt = tr_lT = 0, tr_hold = tr_level = tr_strike = 0;
         if (!gate || !adapt) return;
         if (depth0 >= 0 && P <= depth0 + depth0 / 4 + 4096 && P >= depth0 - depth0 / 5 - 4096) return;
         depth0 = P, fresh_plain = kFreshPlain, calib = P >= kDeep;
@@ -8183,6 +8184,38 @@ struct SpecCtl {
     }
     uint64_t blocks = 0, rests = 0;
     bool resting() const { return conf_rest > 0 && conf_net < 0; }
+    // (IK2_DRAFT_TRUST=1, off by default: the drafting judged by what the answer really ran at - every step, the
+    //  drafter's steps that gave no window included - against plain tokens: over a stretch of kTrustN tokens and
+    //  over the request's longer run (decayed, about seventy tokens).  Where both ran slower than plain tokens the
+    //  drafter rests kTrustRest plain tokens, four times as long after each further stretch that lost, a stretch
+    //  that clearly paid one level back.  Text the drafter follows on the whole never rests - one poor stretch in
+    //  it is not a reason (the first try rested on those: a thinking answer lost 14%).  Each request starts clean.
+    //  The decision only: the tokens are the same)
+    static constexpr int kTrustN = 12, kTrustRest = 48;
+    int trust_on = getenv("IK2_DRAFT_TRUST") ? atoi(getenv("IK2_DRAFT_TRUST")) : 0;
+    double tr_t = 0, tr_T = 0, tr_lt = 0, tr_lT = 0;
+    int tr_hold = 0, tr_level = 0, tr_strike = 0;
+    uint64_t tr_rests = 0, tr_rested = 0;
+    bool trust_skip() {
+        if (tr_hold <= 0) return false;
+        --tr_hold, ++tr_rested;
+        return true;
+    }
+    void trust_add(double tokens, double secs) {
+        if (!trust_on || c_plain <= 0 || secs <= 0) return;
+        tr_t += tokens, tr_T += secs;
+        tr_lt = 0.98 * tr_lt + tokens, tr_lT = 0.98 * tr_lT + secs;
+        if (tr_t < kTrustN) return;
+        const double gain = tr_t * c_plain / tr_T;   // (above 1: the stretch beat plain tokens)
+        const double run = tr_lt * c_plain / tr_lT;  // (... the longer run)
+        if (gain < 1.0 && run < 1.0 && tr_lt >= 20.0) {
+            tr_hold = std::min(kTrustRest << (2 * tr_level), 768), tr_level = std::min(tr_level + 1, 2);
+            ++tr_rests;
+        } else if (gain > 1.05 && tr_level > 0) {
+            --tr_level;
+        }
+        tr_t = tr_T = 0;
+    }
     // (a step's worth in tokens over the answer's rate: a plain token's, and a new block's - what the recent new
     //  blocks' best windows were expected to give, less the drafter's step)
     double vf = 1.0;
@@ -8469,6 +8502,41 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         g_img.at(pos0) < 0) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
+    }
+    // (IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a window - a
+    //  window's rows are the one-token path's to the bit, its dense weights read once for its tokens.  On a PC bound
+    //  by its memory bus the chunk path below reads such a prompt no faster than it decodes: 48 tokens 5.1 s on a
+    //  Radeon 8065S.  The drafter's taps: a window leaves its own in rows 0 .. n - 1, moved here to the chunk's rows)
+    static const int pfx_win = getenv("IK2_PFX_WIN") ? std::atoi(getenv("IK2_PFX_WIN")) : 0;
+    if (pfx_win && T >= 2 && T <= 96 && !all_logits && spec_path() && g_block_exact && dump.empty() && !g_prof &&
+        !g_rec && !g_trace && g_pop.empty() && (!g_taps || T + kBlockMax <= g_taps_ld) && !M.V.empty() &&
+        M.V[0].rec_old[0] && M.V[0].rec_x[0]) {
+        bool img = false;
+        for (int t = 0; t < T; ++t) img = img || g_img.at(pos0 + t) >= 0;
+        if (!img) {
+            OutMode om = out_mode;
+            if (om == OutMode::kCand) om = OutMode::kLogits, g_cand.n = -1;   // (as below: the logits)
+            const int ntap = g_final_tap + 1;
+            const size_t pl = (size_t) g_taps_ld * C;
+            for (int a = 0; a < T; a += kBlockMax) {
+                const int n = std::min(kBlockMax, T - a);
+                const bool last = a + n >= T;
+                std::vector<float> lo;
+                std::vector<int> am;
+                fast_block(M, tok + a, n, pos0 + a, last ? om : OutMode::kNone, lo, &am);
+                if (g_taps && T > kBlockMax)   // (the first window's rows wait past the chunk's)
+                    for (int tp = 0; tp < ntap; ++tp)
+                        CU(cudaMemcpyAsync(g_taps + tp * pl + (size_t) (a ? a : T) * C, g_taps + tp * pl,
+                                           (size_t) n * C * 4, cudaMemcpyDeviceToDevice, g_s));
+                if (last && om == OutMode::kArgmax) argmax_out->assign(1, am.back());
+                if (last && om == OutMode::kLogits) logits_out.insert(logits_out.end(), lo.end() - c.n_vocab, lo.end());
+            }
+            if (g_taps && T > kBlockMax)
+                for (int tp = 0; tp < ntap; ++tp)
+                    CU(cudaMemcpyAsync(g_taps + tp * pl, g_taps + tp * pl + (size_t) T * C, (size_t) kBlockMax * C * 4,
+                                       cudaMemcpyDeviceToDevice, g_s));
+            return;
+        }
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);   // (run_layer_attn's staged chunks)
@@ -14483,7 +14551,7 @@ int main(int argc, char** argv) {
                         }
                         double vt = sctl.plain_value();
                         int Bt = blk.live ? sctl.best_conf(std::min(K, blk.n - j0), blk.cf + j0, s, vt) : 1;
-                        const bool fresh = blk.live ? !sctl.resting() && sctl.fresh_value() > vt : !sctl.conf_skip();
+                        const bool fresh = blk.live ? !sctl.resting() && sctl.fresh_value() > vt : !sctl.conf_skip() && !sctl.trust_skip();
                         if (fresh) {
                             blk_end();
                             def_flush();
@@ -14528,6 +14596,7 @@ int main(int argc, char** argv) {
                     if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw), sctl.lam_add((double) next.size(), tw);
                     else if (c_given) {
                         sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
+                        sctl.trust_add((double) next.size(), tw + c_td);
                         // (a width's first window of a start or a depth at the width's usual time: it is slow once -
                         //  456 ms for a 250 ms window on a Radeon 8065S - and would send good text to rest)
                         blk.net += (double) next.size() * sctl.c_plain - (sctl.seen[B] >= 2 ? tw : std::min(tw, sctl.c[B]));
@@ -14594,6 +14663,7 @@ int main(int argc, char** argv) {
                     CU(cudaStreamSynchronize(g_s));
                     sctl.took_plain(now() - tp0);
                     sctl.lam_add(1.0, now() - tp0 + c_td);
+                    if (c_td > 0) sctl.trust_add(1.0, now() - tp0 + c_td);   // (a drafter's step that gave no window)
                     if (g_spec_log) std::fprintf(g_spec_log, "P %d %d %.2f\n", (int) hist.size(), tok, (now() - tp0) * 1e3);
                 }
                 hist.push_back(tok);
