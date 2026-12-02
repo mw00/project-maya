@@ -216,6 +216,90 @@ if(MAYA_ENABLE_SYCL)
     set_target_properties(sycl_compat_test PROPERTIES CXX_STANDARD 20)
     add_test(NAME sycl_compat_test COMMAND sycl_compat_test)
   endif()
+  # ---- the GLM engine (`maya`) on Intel, in steps.  Its kernels spell launches and shared arrays the CUDA way, so
+  # this build compiles a copy in which those two are the compat layer's forms (tools/intel_src_pass.py: line for
+  # line, nothing else changes); the NVIDIA and AMD builds read the sources untouched.  The copy is made when the
+  # build is configured, and again whenever one of the sources changes.
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  set(_glm_sycl_src ${CMAKE_BINARY_DIR}/intel_src)
+  set(_glm_sycl_dirs core kernels/cuda prefill program platform)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --src ${CMAKE_CURRENT_SOURCE_DIR}/src --out ${_glm_sycl_src} ${_glm_sycl_dirs}
+                  RESULT_VARIABLE _glm_sycl_pass)
+  if(NOT _glm_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on the GLM engine's sources")
+  endif()
+  foreach(_d IN LISTS _glm_sycl_dirs)
+    file(GLOB _glm_sycl_in ${CMAKE_CURRENT_SOURCE_DIR}/src/${_d}/*)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_glm_sycl_in})
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py)
+  # (names under src/ -> the copy's files, compiled as C++)
+  function(maya_glm_sycl_sources out)
+    set(_l)
+    foreach(_f IN LISTS ARGN)
+      set(_p ${_glm_sycl_src}/${_f})
+      set_source_files_properties(${_p} PROPERTIES LANGUAGE CXX GENERATED TRUE)
+      if(_f MATCHES "\\.cu$")
+        if(MSVC)
+          set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "/TP")
+        else()
+          set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "-xc++")
+        endif()
+      endif()
+      list(APPEND _l ${_p})
+    endforeach()
+    set(${out} ${_l} PARENT_SCOPE)
+  endfunction()
+  # step 1: a layer's kernels against the reference's dumps of the toy model (data/glm5-synth.gguf)
+  maya_glm_sycl_sources(_glm_sycl_layer kernels/cuda/glm_dsa.cu kernels/cuda/glm_ffn.cu kernels/cuda/glm_hc.cu
+                        kernels/cuda/glm_kda.cu kernels/cuda/router_sigmoid.cu)
+  add_library(glm_sycl_layer STATIC ${_glm_sycl_layer})
+  target_include_directories(glm_sycl_layer PUBLIC include third_party/ggml)
+  target_link_libraries(glm_sycl_layer PUBLIC maya_sycl_runtime)
+  set_target_properties(glm_sycl_layer PROPERTIES CXX_STANDARD 20)
+  add_executable(glm_layer_parity src/kernels/glm_layer_parity.cpp)
+  target_link_libraries(glm_layer_parity PRIVATE glm_sycl_layer)
+  set_target_properties(glm_layer_parity PROPERTIES CXX_STANDARD 20)
+  add_test(NAME glm_layer_parity COMMAND glm_layer_parity --selftest)
+  set_tests_properties(glm_layer_parity PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # step 2: the engine's libraries (as maya_core / maya_kernels / maya_engine / maya_prefill below, from the copy).
+  # Not in `all` until every file compiles for Intel; EXL3 is not part of the Intel build yet.
+  maya_glm_sycl_sources(_glm_sycl_core core/device.cu core/pinned.cu platform/memory.cpp core/graph.cpp core/weights.cpp
+                        core/layout.cpp)
+  add_library(glm_sycl_core STATIC EXCLUDE_FROM_ALL ${_glm_sycl_core})
+  target_include_directories(glm_sycl_core PUBLIC include third_party/ggml)
+  target_link_libraries(glm_sycl_core PUBLIC maya_plan maya_sycl_runtime)
+  set(_glm_sycl_kernel_names dequant_s2 s2_gemv s_gemv s2_gemv_quads s2_gemv_fast router_top10 router_sigmoid
+      quantize_act rope sampler s2_gemv_q8 s2_expert_grouped shared_expert gr gdn glm_hc glm_kda glm_ffn glm_dsa qsa
+      elementwise bf16_gemv native_mmvq native_bf16 native_gr_norm native_moe native_gdn native_gr_postops
+      native_router native_gdn_preprocess native_qsa native_rope native_ple_postops native_flash_attn
+      native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn qsa_prompt_attn
+      fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels glm_fast glm_batch glm_kv_stream)
+  set(_glm_sycl_kernel_files)
+  foreach(_k IN LISTS _glm_sycl_kernel_names)
+    list(APPEND _glm_sycl_kernel_files kernels/cuda/${_k}.cu)
+  endforeach()
+  maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files} platform/direct_file.cpp)
+  add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
+                                                       src/ngram/ple_reader.cpp)
+  target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
+  maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
+                        core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
+                        core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu
+                        core/glm_prefill.cu core/glm_multi.cu core/glm_rows.cu core/glm_window.cu core/glm_dflash.cu
+                        core/glm_mtp.cu core/glm_mtp_rows.cu core/glm_ablate.cu core/glm_tp.cu)
+  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine})
+  target_link_libraries(glm_sycl_engine PUBLIC glm_sycl_core glm_sycl_kernels maya_kernels_cpu)
+  maya_glm_sycl_sources(_glm_sycl_prefill prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp)
+  add_library(glm_sycl_prefill STATIC EXCLUDE_FROM_ALL ${_glm_sycl_prefill})
+  target_link_libraries(glm_sycl_prefill PUBLIC glm_sycl_engine)
+  foreach(_t glm_sycl_core glm_sycl_kernels glm_sycl_engine glm_sycl_prefill)
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
+  endforeach()
+  add_executable(glm_model_test EXCLUDE_FROM_ALL src/core/glm_model_test.cpp)
+  target_link_libraries(glm_model_test PRIVATE glm_sycl_engine glm_sycl_prefill)
+  set_target_properties(glm_model_test PROPERTIES CXX_STANDARD 20)
 endif()
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_maya_tests_default OFF)
