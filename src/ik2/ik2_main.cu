@@ -5761,9 +5761,8 @@ void lend_init(Model& M) {
     if (getenv("IK2_LEND") && !std::atoi(getenv("IK2_LEND"))) return;
     if (getenv("IK2_LEND_ROOM")) kLendRoom = std::max(kLendGuard + 8, std::atoi(getenv("IK2_LEND_ROOM")));
     if (!g_off || g_kv_swing >= 0) return;
-    // (one GPU only: off on two GPUs - GPU 1's experts are outside GPU 0's tier too; --parallel never meets it, its
-    //  slots need every expert resident, no offload)
-    if (g_two.want) return;
+    // (--parallel never meets it: its slots need every expert resident, no offload; multi-GPU lends GPU 0's own
+    //  uncached misses into GPU 0's unused KV rows, skipping IK2_PART in lend_grow)
     const size_t KD = (size_t) c.KV * c.D;
     for (const auto& Vi : M.V) {
         if (Vi.kv_host) return;
@@ -5853,7 +5852,7 @@ void lend_back(Model& M, int p) {
 // the experts outside the tier, the most picked a byte first - placed now, copied a batch at a time from here on
 // (after the prompt, so its time stays as it was)
 void lend_grow(Model& M, int end) {
-    if (!g_lend.on) return;
+    if (!g_lend.on || g_mpart.on) return;
     const Config& c = M.c;
     const int64_t target = (int64_t) end + kLendRoom;
     lend_back(M, (int) std::min<int64_t>(target, 1 << 30));
@@ -5876,8 +5875,9 @@ void lend_grow(Model& M, int end) {
 #ifdef MAYA_USE_SYCL
         if (!(g_wl.on && g_wl.placed[key]))   // (in a work buffer's rows already)
 #endif
-        if (EC.loc[key] < 0 && !g_lend.placed[key] && !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0))
-            cand.push_back(key);   // (not the recent experts' kept ones: in VRAM as the prompt left them)
+        if (EC.loc[key] < 0 && !g_lend.placed[key] && !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0)
+            && !(g_two.on && g_held[(size_t) key]) && !(g_pfetch && g_fby[(size_t) key]))
+            cand.push_back(key);   // (not kept, peer-held, or peer-fetched experts)
     if (g_tier_rank.size() == (size_t) c.n_layer * c.E)   // (the tier's whole-layer order: the next in it first)
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
     else
@@ -10733,10 +10733,8 @@ int main(int argc, char** argv) {
         // and a half-GiB tier of experts (the offload layout, below), and only where the RAM holds the rows beside its
         // experts; where the offload path does not run, where the cache does not fit beside every expert.  The rows
         // in RAM are pinned: never more than the RAM has free.
-        // (KV streaming: one GPU only - off on two GPUs (the split's GPU 1 rows), the CPU lane off beside it below)
-        if (g_kv_stream == 1 && g_two.want)
-            std::printf("NOTE KV streaming is off on two GPUs (--kv-streaming on not taken): the cache stays in VRAM\n");
-        if (g_kv_stream != 0 && !g_two.want) {
+        // (KV streaming: GPU 0 owns all KV buffers even on multi-GPU splits; the CPU lane stays off beside it below)
+        if (g_kv_stream != 0) {
             const size_t eb = g_kv_fp8 ? 1 : 2, vis_b = (size_t) ctx * c.KV * c.D * eb * 2;
             size_t slide_b = 0;
             int n_full = 0;
