@@ -646,8 +646,10 @@ Glm5Model::~Glm5Model() {
         for (size_t s = 0; s < seq_.size(); ++s) {
             SeqCtx& c = seq_[s];
             if (s > 0) {
-                for (float* d : {c.state, c.snap, c.snap_pool, c.kda_bak})
-                    if (d) cudaFree(d);
+                if (c.state) cudaFree(c.state);
+                snap_buf_free(c.snap, c.snap_host);
+                snap_buf_free(c.snap_pool, c.snap_host);
+                if (c.kda_bak) cudaFree(c.kda_bak);
                 kv_stream_free(c.kv);   // (sequence 0's is kv_, freed below)
             }
             if (c.hop_h) cudaFreeHost(c.hop_h);
