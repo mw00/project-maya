@@ -5807,16 +5807,16 @@ __global__ void rnn_gates_kernel(const float* proj, const float* bias, int R, fl
 }
 
 constexpr int kArgmaxMaxPartials = 1024;
+// (g_argmax_v's rows past the partials - argmax_gemv_i8 with conf: a block's largest logit at kLseM + block and the sum
+//  of exp(logit - largest) over its tokens at kLseS + block.  One array on purpose: a device variable more would move
+//  every later one's slot in the module's table, and with it the machine code of the kernels that read them)
+constexpr int kLseM = kArgmaxMaxPartials, kLseS = 2 * kArgmaxMaxPartials;
 #ifdef MAYA_USE_SYCL   // (Intel: memory of the device's own that every kernel sees is a device_global)
-sycl::ext::oneapi::experimental::device_global<float[kArgmaxMaxPartials]> g_argmax_v;
+sycl::ext::oneapi::experimental::device_global<float[3 * kArgmaxMaxPartials]> g_argmax_v;
 sycl::ext::oneapi::experimental::device_global<int[kArgmaxMaxPartials]> g_argmax_i;
-sycl::ext::oneapi::experimental::device_global<float[kArgmaxMaxPartials]> g_lse_m;
-sycl::ext::oneapi::experimental::device_global<float[kArgmaxMaxPartials]> g_lse_s;
 #else
-__device__ float g_argmax_v[kArgmaxMaxPartials];
+__device__ float g_argmax_v[3 * kArgmaxMaxPartials];
 __device__ int g_argmax_i[kArgmaxMaxPartials];
-__device__ float g_lse_m[kArgmaxMaxPartials];   // (argmax_gemv_i8 with conf: a block's largest logit and the sum of
-__device__ float g_lse_s[kArgmaxMaxPartials];   //  exp(logit - largest) over its tokens)
 #endif
 __device__ __forceinline__ void lse_merge(float om, float os, float& m, float& s) {
     if (om > m) s = s * expf(m - om) + os, m = om;
@@ -6053,7 +6053,7 @@ __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld,
         if (threadIdx.x == 0) {
             float m = -1e30f, s = 0.0f;
             for (int j = 0; j < (int) blockDim.x; ++j) lse_merge(cm[j], cs[j], m, s);
-            g_lse_m[blockIdx.x] = m, g_lse_s[blockIdx.x] = s;
+            g_argmax_v[kLseM + blockIdx.x] = m, g_argmax_v[kLseS + blockIdx.x] = s;
         }
     }
     argmax_block_reduce(best, idx);
@@ -6066,7 +6066,7 @@ __global__ void argmax_conf_kernel(int n_partials, const int* par, int pos_off, 
     float m = -1e30f, s = 0.0f, best = -INFINITY;
     int idx = 0x7fffffff;
     for (int j = 0; j < n_partials; ++j) {
-        lse_merge(g_lse_m[j], g_lse_s[j], m, s);
+        lse_merge(g_argmax_v[kLseM + j], g_argmax_v[kLseS + j], m, s);
         argmax_better(g_argmax_v[j], g_argmax_i[j], best, idx);
     }
     const float inv_t = par ? __int_as_float(par[4]) : 0.0f;
