@@ -3999,6 +3999,44 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
 // other member read it: its kernel for that seq ended before it put the next one, which this member's next waited for
 // (allreduce's argument).  np < 4096 (n4 < 2^31 over 64 blocks of kAr2Piece), so progress words never reach the next
 // seq
+// (DS4_AR_POST / DS4_LATE_POST) hc_post_kernel's expression for the four values v of row t at e0 .. e0 + 3 (e0 a multiple
+// of 4).  With hc 4 a thread's residuals are four 16-byte loads and its outputs four 16-byte stores, the loops unrolled -
+// the fused kernels run a block per 1024 values of a row, so the scalar form (64 dependent loads a thread) was a
+// latency chain on a few multiprocessors.  Each value's products and sums keep hc_post_kernel's order (post y, then
+// comb in j order): the same bits
+__device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const HcPost& hp) {
+    const float* rr = hp.res + (size_t) t * hp.hc * hp.dim + e0;
+    float* oo = hp.out + (size_t) t * hp.hc * hp.dim + e0;
+    const float* pp = hp.post + (size_t) t * 8;
+    const float* cc = hp.comb + (size_t) t * 64;
+    if (hp.hc == 4) {
+        float4 r[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) r[j] = *(const float4*) (rr + (size_t) j * hp.dim);
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const float pk = pp[kk];
+            float4 a = make_float4(pk * v.x, pk * v.y, pk * v.z, pk * v.w);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float c = cc[j * 4 + kk];
+                a.x += c * r[j].x;
+                a.y += c * r[j].y;
+                a.z += c * r[j].z;
+                a.w += c * r[j].w;
+            }
+            *(float4*) (oo + (size_t) kk * hp.dim) = a;
+        }
+        return;
+    }
+    const float vv[4] = {v.x, v.y, v.z, v.w};
+    for (int u = 0; u < 4; ++u)
+        for (int kk = 0; kk < hp.hc; ++kk) {
+            float acc = pp[kk] * vv[u];
+            for (int j = 0; j < hp.hc; ++j) acc += cc[j * hp.hc + kk] * rr[(size_t) j * hp.dim + u];
+            oo[(size_t) kk * hp.dim + u] = acc;
+        }
+}
 template <bool F16, bool kPost = false>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
                                                       int mi, int slot, int slots, unsigned seq,
@@ -4034,19 +4072,9 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
                 const float4 v = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y), __fadd_rn(p.z, r.z),
                                              __fadd_rn(p.w, r.w));
                 x4[q] = v;
-                if (kPost) {   // (DS4_AR_POST) hc_post_kernel's expression on each of the four sums
-                    const float vv[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        const int idx = 4 * q + u, t = idx / hp.dim, e = idx - t * hp.dim;
-                        const float* rr = hp.res + (size_t) t * hp.hc * hp.dim;
-                        for (int kk = 0; kk < hp.hc; ++kk) {
-                            float acc = hp.post[(size_t) t * 8 + kk] * vv[u];
-                            for (int j = 0; j < hp.hc; ++j)
-                                acc += hp.comb[(size_t) t * 64 + j * hp.hc + kk] * rr[(size_t) j * hp.dim + e];
-                            hp.out[(size_t) t * hp.hc * hp.dim + (size_t) kk * hp.dim + e] = acc;
-                        }
-                    }
+                if (kPost) {   // (DS4_AR_POST) hc_post_kernel's expression on each of the four sums (dim % 4 == 0)
+                    const int t = (4 * q) / hp.dim;
+                    hc_post4(v, t, 4 * q - t * hp.dim, hp);
                 }
             }
         }
@@ -4375,7 +4403,6 @@ __global__ void late_post_kernel(float* out, int n4, const float* part, size_t s
     __syncthreads();
     float4* o = reinterpret_cast<float4*>(out) + (size_t) t * n4;
     const float4* p = reinterpret_cast<const float4*>(part + (size_t) t * stride);
-    const float* rr = hp.res + (size_t) t * hp.hc * hp.dim;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
         float4 v = o[q];
         if (on != 0) {
@@ -4383,16 +4410,7 @@ __global__ void late_post_kernel(float* out, int n4, const float* part, size_t s
             v = make_float4(__fadd_rn(v.x, b.x), __fadd_rn(v.y, b.y), __fadd_rn(v.z, b.z), __fadd_rn(v.w, b.w));
             o[q] = v;
         }
-        const float vv[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            const int e = 4 * q + u;
-            for (int kk = 0; kk < hp.hc; ++kk) {
-                float acc = hp.post[(size_t) t * 8 + kk] * vv[u];
-                for (int j = 0; j < hp.hc; ++j) acc += hp.comb[(size_t) t * 64 + j * hp.hc + kk] * rr[(size_t) j * hp.dim + e];
-                hp.out[(size_t) t * hp.hc * hp.dim + (size_t) kk * hp.dim + e] = acc;
-            }
-        }
+        hc_post4(v, t, 4 * q, hp);
     }
 }
 bool late_post(float* out, int T, int dim, const float* part, size_t stride, const int* flag, const HcPost& hp,
