@@ -5,7 +5,8 @@
 // every expert matrix takes the FP16 route: the product is the compat layer's cublasGemmEx - oneMKL's FP16 product
 // where the build found oneMKL, Maya's own product kernels otherwise.  These are the entry points of moe_mmq.hpp
 // that src/prefill/prefill.cpp's own "not built" set leaves out.  Compiled only by the Intel targets (CMakeLists.txt,
-// MAYA_ENABLE_SYCL).
+// MAYA_ENABLE_SYCL).  Since the 8-bit tile products (sycl_glm_prompt_q8.cpp) this FP16 route is taken by the matrices
+// those do not cover, and by every matrix with MAYA_GLM_INTEL_MMQ=0.
 //
 // The dequantizer.  A chunk dequantizes nearly every expert of the model once (two matrices each, 50 MB of FP16
 // together), so it has to write at the card's memory speed.  The engine's own kernel (iq_kernels.cu,
@@ -42,10 +43,9 @@
 namespace maya::prefill::mmq {
 
 void pool_slab(int, void*, size_t) {}
-size_t q8_block_bytes() { return 0; }
 bool glu_supported(int, int64_t) { return false; }
 void Context::run_glu(const Product&, float, void*) {}
-int launch_errors() { return 0; }
+// (the 8-bit tile products and the rest of the set: src/platform/sycl_glm_prompt_q8.cpp)
 
 namespace {
 

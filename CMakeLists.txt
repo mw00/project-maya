@@ -348,8 +348,10 @@ if(MAYA_ENABLE_SYCL)
                         # (cmake/glm_dsa.cmake's own lists)
                         kernels/cuda/glmd_stub.cu kernels/cuda/glmd_ref.cu core/glm_dsa_cpu_ref.cpp
                         core/glm_dsa_geometry.cpp core/glm_geometry_check.cpp)
-  # (the batched prompt path multiplies its experts by the FP16 route on Intel: src/platform/sycl_glm_prompt_f16.cpp)
-  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine} src/platform/sycl_glm_prompt_f16.cpp)
+  # (the batched prompt path multiplies its experts by the FP16 route on Intel, src/platform/sycl_glm_prompt_f16.cpp, or
+  # by 8-bit tile products when asked: src/platform/sycl_glm_prompt_q8.cpp)
+  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine} src/platform/sycl_glm_prompt_f16.cpp
+              src/platform/sycl_glm_prompt_q8.cpp)
   if(WIN32)
     target_link_libraries(glm_sycl_engine PRIVATE dxgi)
   endif()

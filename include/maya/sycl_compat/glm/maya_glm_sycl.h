@@ -548,6 +548,16 @@ void host_gate_fetch(cudaStream_t s, const D& d, const R* resp) {
 // otherwise (MAYA_GLM_AHEAD=0: off).  (tools/intel_src_pass.py, LINE_PATCH.)
 namespace maya::sycl_compat::glm {
 inline const char* ahead_default(const char* set) { return set != nullptr ? set : "2"; }
+// --prefill auto on Intel: the largest chunk the expert pool lends while it keeps the minimum prestage slots (16),
+// the rule glm-dsa has on one GPU, rather than the largest beside a whole ring of 160 - a chunk costs a fixed ~8 s on
+// this card (the whole expert set once), so fewer chunks win.  MAYA_GLM_INTEL_BIG_CHUNK=0: the rule before.
+inline bool big_chunk() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_INTEL_BIG_CHUNK");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
 }  // namespace maya::sycl_compat::glm
 
 // ---- the batched prompt path's attention over the selected cells in an Intel shape, the same sums
