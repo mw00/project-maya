@@ -216,6 +216,28 @@ if(MAYA_ENABLE_SYCL)
     set_target_properties(sycl_compat_test PROPERTIES CXX_STANDARD 20)
     add_test(NAME sycl_compat_test COMMAND sycl_compat_test)
   endif()
+endif()
+# The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
+set(_maya_tests_default OFF)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro)
+  set(_maya_tests_default ON)
+endif()
+option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
+option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
+
+# Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
+option(DS4_CUDA_PEER_AR "DeepSeek TP2: build the exact peer-VRAM prompt all-reduce on CUDA (run time: MAYA_DS4_HIP_PEER_AR)" ON)
+if(DS4_CUDA_PEER_AR)
+  add_compile_definitions(DS4_CUDA_PEER_AR=1)
+endif()
+option(MAYA_ENABLE_METAL "Build maya-metal for Apple Silicon (GLM-5.3-Flash on the Metal GPU)" OFF)
+if(MAYA_ENABLE_METAL)   # (the CUDA / AMD options do not apply to this build)
+  include(cmake/metal_backend.cmake)
+  return()
+endif()
+# Intel GPUs, the GLM engine.  After the Metal build's return() above on purpose: a Metal configure never reads a
+# line that names the GLM engine's sources (tools/test_metal_build_inputs.py checks exactly that).
+if(MAYA_ENABLE_SYCL)
   # ---- the GLM engine (`maya`) on Intel, in steps.  Its kernels spell launches and shared arrays the CUDA way, so
   # this build compiles a copy in which those two are the compat layer's forms (tools/intel_src_pass.py: line for
   # line, nothing else changes); the NVIDIA and AMD builds read the sources untouched.  The copy is made when the
@@ -359,24 +381,6 @@ if(MAYA_ENABLE_SYCL)
     # (as a link item: after the runtime target's own split option on the link line - the last one is taken)
     target_link_libraries(${_t} PRIVATE "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
   endforeach()
-endif()
-# The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
-set(_maya_tests_default OFF)
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro)
-  set(_maya_tests_default ON)
-endif()
-option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
-option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
-
-# Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
-option(DS4_CUDA_PEER_AR "DeepSeek TP2: build the exact peer-VRAM prompt all-reduce on CUDA (run time: MAYA_DS4_HIP_PEER_AR)" ON)
-if(DS4_CUDA_PEER_AR)
-  add_compile_definitions(DS4_CUDA_PEER_AR=1)
-endif()
-option(MAYA_ENABLE_METAL "Build maya-metal for Apple Silicon (GLM-5.3-Flash on the Metal GPU)" OFF)
-if(MAYA_ENABLE_METAL)   # (the CUDA / AMD options do not apply to this build)
-  include(cmake/metal_backend.cmake)
-  return()
 endif()
 
 if(MAYA_ENABLE_CUDA)
