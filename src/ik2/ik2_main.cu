@@ -6412,8 +6412,8 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
 // averaged over a window: a trial waits - one line says so - while they use kLtBusy CPUs or more over 2 s, goes on
 // (a line again) once they are under kLtQuiet over 3 s, and a round they took a CPU of is measured again; the
 // rounds before stay.  Outside a trial the lane gives back the CPUs they need beyond the free ones (by the last
-// half second: at once), half of its size at most and never under the load's own size, and takes them again when
-// 1.5 s were quiet.  A process kept to
+// half second: at once), half of its size at most and never under a thread a core but one, and takes them again
+// when 1.5 s were quiet.  A process kept to
 // part of the CPUs (taskset, a container, an affinity mask) counts its share of the others' work: where they run
 // is not known.  A PC that is never quiet for kLtWaitMax decoded tokens is measured as it is.
 constexpr int kLtTok = 6, kLtAfterBreak = 2, kLtWarm = 32, kLtMinR = 4, kLtMaxR = 40, kLtCheckR = 16;
@@ -6423,7 +6423,7 @@ constexpr long long kLtCheck = 2000, kLtCheckWeak = 300;
 constexpr int kLtWaitMax = 1500;
 struct LaneTune {
     bool on = false;
-    int pick = 0, maxn = 0, active = 0, logi = 0, load_pick = 0;   // (sizes: lane threads)
+    int pick = 0, maxn = 0, active = 0, logi = 0, phys = 0, load_pick = 0;   // (sizes: lane threads)
     std::vector<int> ladder;                // the sizes a trial may try on this PC, ascending
     std::vector<int> cand;                  // a trial's sizes still in it, ascending (empty: no trial)
     std::vector<std::vector<double>> val;   // each one's block value by round, seconds a token
@@ -6509,7 +6509,7 @@ void lane_tune_setup(const std::string& cal_path, const std::string& key, int ho
     bool exact = false;
     T.known = ik2::lane::cpu_times_own(T.s_all, T.s_self, exact);
     T.s_at = now();
-    T.logi = logi;
+    T.logi = logi, T.phys = phys;
     T.share = exact ? 1.0 : std::min(1.0, (double) logi / std::max(1u, std::thread::hardware_concurrency()));
     if (!have) lane_tune_begin(false);
     else T.next_check = d.fetch[0] >= kLtMinR ? T.check0 : std::min(T.check0, kLtCheckWeak);   // (a line without its rounds: looked at soon)
@@ -6684,8 +6684,9 @@ void lane_tune_token(bool decode) {
             // (free: the logical CPUs past the lane and the waiting thread - the others' first)
             const double o = std::max(lane_tune_others(0.5), lane_tune_others(1.5));
             const int need = o >= 1.0 ? (int) (o - (T.logi - T.pick - 1) + 0.5) : 0;
-            // (never under the load's own size where the size kept is above it: no slower than without the trial)
-            lane_tune_size(std::max(std::max((T.pick + 1) / 2, std::min(T.pick, T.load_pick)), T.pick - std::max(0, need)));
+            // (never under a thread a core but one: a lane that gave whole cores away to low-priority work lost more
+            //  than it left - measured; the second threads of the cores are what it gives back)
+            lane_tune_size(std::max(std::max((T.pick + 1) / 2, std::min(T.pick, T.phys - 1)), T.pick - std::max(0, need)));
             if ((T.active < T.pick) != T.reduced) {
                 T.reduced = T.active < T.pick;
                 if (T.reduced)
