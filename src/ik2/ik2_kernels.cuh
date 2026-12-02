@@ -133,6 +133,9 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
 constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
+/// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
+void experts_rdna_iq_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,

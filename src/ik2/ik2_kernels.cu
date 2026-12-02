@@ -7910,6 +7910,7 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 
 #ifdef MAYA_USE_HIP
 #include "ik2_rdna.inc"   // (AMD: the matrix-core kernels)
+#include "ik2_rdna_iq.inc"   // (AMD: a token's and a window's IQ1_S / IQ2_XXS experts, the generic rows to the bit)
 bool attn_decode_rdna_available() { return rdna_wmma_gpu(); }
 #else
 bool attn_decode_rdna_available() { return false; }
@@ -9365,6 +9366,8 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
                          int F, float* y, cudaStream_t s) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
+#else
+    if (rq_down(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
 #endif
 #ifdef MAYA_USE_SYCL
     if (ty_down == kNVFP4 && F % 64 == 0 && xe::rows()) {
@@ -9485,6 +9488,10 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
                                    int h_ld = 0) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F, s))
+        return;
+#else
+    if (rq_gu(blob, nullptr, tok, nullptr, orow, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h,
+              h_ld > 0 ? h_ld : F, s))
         return;
 #endif
 #ifdef MAYA_USE_SYCL
@@ -10525,6 +10532,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
                                 int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                                 const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (rq_gu(blob, n, tok, row, nullptr, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, F, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((F + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     IK2_LAUNCH_SUB32(g, WARPS * 32, xp_floats(C) * 4, s, sub32_kern(ty_gate, ty_up), experts_gate_up_swiglu_mem_kernel<WARPS, ROWS)(
@@ -10535,6 +10545,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
 void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                       const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (rq_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     IK2_LAUNCH_SUB32(g, WARPS * 32, xp_floats(F) * 4, s, sub32_kern(ty_down), experts_down_mem_kernel<WARPS, ROWS)(blob, n, row, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
