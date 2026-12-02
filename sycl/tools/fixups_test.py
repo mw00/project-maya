@@ -1629,6 +1629,43 @@ class EngineHostCode(unittest.TestCase):
     PIN_TEARDOWN = ("        else\n"
                     "            for (size_t i = 0; i < R.n_parts(); ++i)\n"
                     "                sycl::free(R.part(i), dpct::get_in_order_queue());\n")
+    LINK_TIER = ("                // MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too\n"
+                 "                if (maya::core::hlink::wanted()) {\n"
+                 "                    const size_t bytes = (size_t) n * R.stride;\n"
+                 "                    if ((p = maya::core::hlink::shared_alloc(bytes)) !=\n"
+                 "                            nullptr &&\n"
+                 "                        /* DPCT1027: The call to cudaHostRegister was replaced with 0 because SYCL currently does not support registering of existing host memory for use by device. Use USM to allocate memory for use by host and device. */\n"
+                 "                        (dpct::err0)1 == 0) {\n"
+                 "                        R.registered = true;\n"
+                 "                        R.per_part = 0;\n"
+                 "                        break;\n"
+                 "                    }\n"
+                 "                    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */\n"
+                 "                    err = \"glm helper link: the shared RAM tier did not \"\n"
+                 "                          \"allocate or register\";\n"
+                 "                    return false;\n"
+                 "                }\n")
+    UNPIN_TIER = ("        const auto unpin_tier = [&](FastState::RamClass& R, void* p, int64_t n) {\n"
+                 "            if (R.per_part <= 0) {\n"
+                 "                pin_free(p, (size_t) n * R.stride);\n"
+                 "                return;\n"
+                 "            }\n"
+                 "        };\n")
+    LINK_UNIT = ('#include "maya/core/glm_helper_link.hpp"\n'
+                 "\n"
+                 "namespace maya::core::hlink {\n"
+                 "void* shared_alloc(size_t bytes) {\n"
+                 "#ifdef __linux__\n"
+                 "    int fd = -1;\n"
+                 "    void* p = map_fd(\"maya-glm-tier\", bytes, fd);\n"
+                 "    if (p == nullptr) return nullptr;\n"
+                 "    return p;\n"
+                 "#else\n"
+                 "    (void) bytes;\n"
+                 "    return nullptr;\n"
+                 "#endif\n"
+                 "}\n"
+                 "}  // namespace maya::core::hlink\n")
 
     def test_the_ram_tier_is_released_through_what_holds_its_memory(self):
         # The tool wrote free(p) for maya's cudaFreeHost beside an allocation it made sycl::malloc_host: the first run
@@ -1653,7 +1690,7 @@ class EngineHostCode(unittest.TestCase):
         # size (one import may not be larger than the card's largest allocation).
         first, again, fixed = self.with_fragment(
             self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN
-            + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            + self.LINK_TIER + self.UNPIN_TIER + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for text in ("    maya::gpuport::held_free((void *) p, dpct::get_in_order_queue());\n",
@@ -1667,6 +1704,61 @@ class EngineHostCode(unittest.TestCase):
         for gone in ("free(p);", "sycl::malloc_host(\n                             bytes", "                                                                          : 0;\n",
                     "sycl::free(R.part(i)"):
             self.assertNotIn(gone, fixed)
+
+    def test_the_link_s_tier_is_taken_in_held_pieces_and_left_unregistered(self):
+        # The link's tier is one shared block on maya, registered for the card. On the port the block is held memory and
+        # one import is no larger than the card's largest allocation, so the class goes through pieces as a pinned tier
+        # does; the flag that would make the teardown release the first piece as the whole tier stays unset.
+        first, again, fixed = self.with_fragment(
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN
+            + self.LINK_TIER + self.UNPIN_TIER + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for text in ("                    if ((p = shared_tier(R, n)) != nullptr) break;\n",
+                     "        const auto shared_tier = [&](FastState::RamClass& R, int64_t n) -> void* {\n",
+                     "            const int64_t per = R.per_part > 0 ? R.per_part : n;\n",
+                     "                void* const q = maya::core::hlink::shared_alloc((size_t) std::min<int64_t>(per, n - s) * "
+                     "R.stride);\n",
+                     "                if (q == nullptr) return nullptr;\n",
+                     "                R.parts.push_back((uint8_t*) q);\n",
+                     "            return R.parts.empty() ? nullptr : R.parts[0];\n",
+                     "                    err = \"glm helper link: the shared RAM tier did not \"\n"
+                     "                          \"allocate or register\";\n"):
+            self.assertEqual(fixed.count(text), 1, text)
+        self.assertLess(fixed.index("const auto shared_tier ="), fixed.index("const auto unpin_tier ="))
+        for gone in ("hlink::shared_alloc(bytes)", "(dpct::err0)1 == 0", "R.registered = true;", "R.per_part = 0;"):
+            self.assertNotIn(gone, fixed, gone)
+
+    def test_stops_when_the_link_s_tier_branch_no_longer_opens_as_it_did(self):
+        first, _, _ = self.with_fragment(
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN
+            + self.LINK_TIER.replace("hlink::wanted()", "hlink::asked()") + self.UNPIN_TIER + self.STALL_LINE
+            + self.WATCHDOG_LINES + self.WAKE,
+            "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertIn("the link's tier branch no longer opens as it did", first.stderr)
+
+    def test_the_link_s_shared_tier_is_held_for_the_lead_s_card_and_stays_the_helper_s_to_inherit(self):
+        # The lead's card cannot read a memory file's pages by faulting on them under the xe driver: the first expert
+        # the MI50 helper was to read in place took the card's job (G006). The block comes from the port's
+        # held_shared_malloc, the only way that keeps the file's descriptor for the helper program.
+        first, again, fixed = self.with_fragment(self.LINK_UNIT, "src/core/glm_helper_link.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        held = "    void* p = maya::gpuport::held_shared_malloc(bytes, dpct::get_in_order_queue(), fd, &why);\n"
+        self.assertEqual(fixed.count(held), 1)
+        refused = ("        std::fprintf(stderr, \"glm helper link: the shared RAM tier could not be held for the card: %s\\n\", "
+                   "why);\n")
+        self.assertEqual(fixed.count(refused), 1)
+        for text in ('#include <dpct/dpct.hpp>\n#include "maya/sycl_held_memory.hpp"\n',
+                     "namespace maya::core::hlink {\n"):
+            self.assertIn(text, fixed)
+        self.assertNotIn('map_fd("maya-glm-tier"', fixed)
+
+    def test_stops_when_the_link_s_shared_alloc_no_longer_opens_as_it_did(self):
+        first, _, _ = self.with_fragment(self.LINK_UNIT.replace('map_fd("maya-glm-tier"', 'map_fd("maya-tier"'),
+                                        "src/core/glm_helper_link.cpp")
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertIn("the rule is stale", first.stderr)
 
     GRAPH_WANTED = ("static bool kda_graph_wanted() {\n"
                     "    const char* e = getenv(\"MAYA_GLM_KDA_GRAPH\");\n"
@@ -1898,7 +1990,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_the_link_is_timed_with_the_gpu_busy_on_compute_not_on_a_device_spin(self):
         first, again, fixed = self.with_fragment(
-            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.LINK_TIER + self.UNPIN_TIER + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for text in ("    std::jthread wake_thread;\n",
@@ -1912,7 +2004,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_a_numa_arena_nobody_can_register_for_the_device_is_not_made(self):
         first, _, fixed = self.with_fragment(
-            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.LINK_TIER + self.UNPIN_TIER + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE,
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("    int dev = 0;\n    dev = dpct::get_current_device_id();\n"
@@ -1986,7 +2078,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_stops_when_the_wake_up_no_longer_opens_as_it_did(self):
         first, _, _ = self.with_fragment(
-            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.STALL_LINE + self.WATCHDOG_LINES
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.LINK_TIER + self.UNPIN_TIER + self.STALL_LINE + self.WATCHDOG_LINES
             + self.WAKE.replace("create_queue(true)", "create_queue(false)"),
             "src/core/glm_fast_path.dp.cpp")
         self.assertEqual(first.returncode, 1, first.stdout)

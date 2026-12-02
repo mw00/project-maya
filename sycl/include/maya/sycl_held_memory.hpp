@@ -142,15 +142,17 @@ inline bool card_reads_what_was_written(void* p, sycl::queue& q) {
 }
 
 // One held buffer of whole pages at the address the runtime binds it at, or nullptr and why (said once by the
-// caller).
-inline void* held_try(size_t bytes, sycl::queue& q, const char** why) {
+// caller). The memory file is closed at an exec unless the block is `inheritable`: the helper link's tier hands its
+// file to a second program.
+inline void* held_try(size_t bytes, sycl::queue& q, const char** why, bool inheritable = false) {
     HeldBuffer b;
     const auto drop = [&]() -> void* {
         if (b.export_handle >= 0) close(b.export_handle);
         if (b.memory_file >= 0) close(b.memory_file);
         return nullptr;
     };
-    b.memory_file = memfd_create("maya-host-held", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    b.memory_file = memfd_create(inheritable ? "maya-glm-tier" : "maya-host-held",
+                                 (inheritable ? 0 : MFD_CLOEXEC) | MFD_ALLOW_SEALING);
     if (b.memory_file < 0 || ftruncate(b.memory_file, static_cast<off_t>(bytes)) != 0 ||
         fcntl(b.memory_file, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
         *why = "the memory file could not be made";
@@ -169,6 +171,8 @@ inline void* held_try(size_t bytes, sycl::queue& q, const char** why) {
     create.size = bytes;
     b.export_handle = exporter >= 0 ? ioctl(exporter, UDMABUF_CREATE, &create) : -1;
     if (exporter >= 0) close(exporter);
+    // the export is this process's alone, whatever flags the kernel gave a descriptor an ioctl made
+    if (b.export_handle >= 0) fcntl(b.export_handle, F_SETFD, FD_CLOEXEC);
     if (b.export_handle < 0) {
         *why = exporter < 0 ? "/dev/udmabuf is not open to this account" : "the exporter refused the memory file";
         munmap(first, bytes);
@@ -264,8 +268,42 @@ inline void* held_malloc(size_t bytes, sycl::queue& q) {
 #endif
     return sycl::malloc_host(bytes, q);
 }
-// Frees what held_malloc gave - through the runtime, which unmaps the range the file's mapping lies over - and the
-// runtime's own memory as before.
+// The expert helper link's shared tier (MAYA_GLM_EXPERT_HELPER=link): held memory whose memory file a second program
+// inherits at its start (no MFD_CLOEXEC) and imports for its own card, as maya's helper reads the experts it owns in
+// place. `fd` is that descriptor for as long as the block lives (held_free closes it). One block is one import, so no
+// larger than the card's largest allocation: the link's tier is taken in pieces, as a tier is pinned. Where it cannot
+// be held there is nothing to answer with - the runtime's memory has no descriptor, and the file without the import is
+// the plain memory the head of this file rules out - so: zeroed, or nullptr and why.
+inline void* held_shared_malloc(size_t bytes, sycl::queue& q, int& fd, const char** why) {
+    fd = -1;
+    *why = "host memory is held on Linux only";
+#ifdef __linux__
+    if (bytes != 0 && host_memory_can_be_held(q)) {
+        // the exporter takes whole pages only, and every size from here on is this one
+        const size_t pages = (bytes + 4095) & ~size_t{4095};
+        const size_t most = q.get_device().get_info<sycl::info::device::max_mem_alloc_size>();
+        if (pages <= most) {
+            void* const p = detail::held_try(pages, q, why, true);
+            if (p == nullptr) return nullptr;
+            std::lock_guard<std::mutex> lk(detail::held_mutex());
+            fd = detail::held_buffers()[p].memory_file;
+            return p;
+        }
+        *why = "more than the card's largest import: the tier's pieces are too large";
+    } else if (bytes == 0) {
+        *why = "no bytes asked for";
+    } else {
+        *why = "host memory cannot be held here (MAYA_HOST_HELD=0, no exporter for this account, or no Level Zero "
+               "runtime)";
+    }
+#else
+    (void) bytes;
+    (void) q;
+#endif
+    return nullptr;
+}
+// Frees what held_malloc or held_shared_malloc gave - through the runtime, which unmaps the range the file's mapping
+// lies over, closing the file and its export - and the runtime's own memory as before.
 inline void held_free(void* p, sycl::queue& q) {
     if (p == nullptr) return;
 #ifdef __linux__

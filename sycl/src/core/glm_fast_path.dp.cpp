@@ -2280,6 +2280,19 @@ bool Glm5Model::fast_setup(std::string &err) try {
             }
             return R.parts.empty() ? nullptr : R.parts[0];
         };
+        // The SYCL port, MAYA_GLM_EXPERT_HELPER=link: the shared tier as the loop above takes a pinned one, a held
+        // block a piece with the descriptor the helper program inherits. A piece that is refused ends the start, as
+        // maya's refused block does.
+        const auto shared_tier = [&](FastState::RamClass& R, int64_t n) -> void* {
+            R.parts.clear();
+            const int64_t per = R.per_part > 0 ? R.per_part : n;
+            for (int64_t s = 0; s < n; s += per) {
+                void* const q = maya::core::hlink::shared_alloc((size_t) std::min<int64_t>(per, n - s) * R.stride);
+                if (q == nullptr) return nullptr;
+                R.parts.push_back((uint8_t*) q);
+            }
+            return R.parts.empty() ? nullptr : R.parts[0];
+        };
         const auto unpin_tier = [&](FastState::RamClass& R, void* p, int64_t n) {
             if (R.per_part <= 0) {
                 pin_free(p, (size_t) n * R.stride);
@@ -2309,18 +2322,10 @@ bool Glm5Model::fast_setup(std::string &err) try {
                         rl = {R.stride, F->L[(size_t) il2].gu_bytes, F->L[(size_t) il2].down_off, F->L[(size_t) il2].blob};
                         break;
                     }
-                // MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too
+                // MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too. The
+                // port takes it in pieces, a held block each (shared_tier)
                 if (maya::core::hlink::wanted()) {
-                    const size_t bytes = (size_t) n * R.stride;
-                    if ((p = maya::core::hlink::shared_alloc(bytes)) !=
-                            nullptr &&
-                        /* DPCT1027: The call to cudaHostRegister was replaced with 0 because SYCL currently does not support registering of existing host memory for use by device. Use USM to allocate memory for use by host and device. */
-                        (dpct::err0)1 == 0) {
-                        R.registered = true;
-                        R.per_part = 0;
-                        break;
-                    }
-                    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+                    if ((p = shared_tier(R, n)) != nullptr) break;
                     err = "glm helper link: the shared RAM tier did not "
                           "allocate or register";
                     return false;

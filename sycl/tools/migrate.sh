@@ -7,7 +7,8 @@
 # For every file it writes the SYCL twin into sycl/src, mirroring the tree:  src/X.cu -> sycl/src/X.dp.cpp,
 # src/X.cpp -> sycl/src/X.cpp (the host files: one dpct leaves alone keeps its original place in the build, unless it
 # reaches a header dpct migrated that lies under its directory: then maya's file is its twin, beside that header's
-# shadow, because from maya's tree the unit's quoted include would find the original).
+# shadow, because from maya's tree the unit's quoted include would find the original; or it has a rule file of its
+# own under tools/fixups.d: then its twin is maya's file as it is, for the rules to run on).
 # Then sycl/tools/fixups.py runs over what was written.  An existing twin is overwritten: an edit that is the port's
 # and not the migration's lives in tools/fixups.py, never only in the twin (sycl/README.md).
 # Every header a twin reaches has its place under sycl/, mirroring the tree (include/maya/kernels/rope.hpp ->
@@ -38,7 +39,9 @@
 # A fatal error in the parse (a header the tool cannot find) stops this script before anything is written: the tool
 # goes on after one, but leaves the rest of that unit's host calls unmigrated.
 # A file that includes ggml's headers (the parity programs do) is parsed with them: MAYA_SYCL_GGML_INC names their
-# directory, else the one a root build fetched is used (build*/_deps/*llamacpp*-src/ggml/include).
+# directory, else the one a root build fetched is used (build*/_deps/*llamacpp*-src/ggml/include).  Whether one was
+# found is passed from this shell to the Python below as MAYA_SYCL_GGML_MOUNTED: nothing else reads it and nobody
+# sets it, so it is no setting and has no row in docs/SETTINGS.md.
 # The exit status is dpct's: a file it could not migrate keeps its previous twin and is named on stderr.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -238,10 +241,17 @@ for f in files:
             # directory: from maya's tree the unit's quoted include finds the original of that header, CUDA and all;
             # from a twin beside the shadow it finds the migrated one. The twin is maya's file as it is.
             beside = [rel for rel in sorted(reach(f)) if rel.startswith(os.path.dirname(f) + os.sep) and migrated(rel)]
+            # ... or one with a rule file of its own under sycl/tools/fixups.d: what the port changes in it is the
+            # rules' work alone, and a rule without its twin is an error in them. The twin is maya's file as it is.
+            ruled = os.path.isfile(os.path.join(repo, "sycl", "tools", "fixups.d", os.path.splitext(f)[0] + ".py"))
             if beside:
                 dst = os.path.join(repo, "sycl", f)
                 put(dst, text(os.path.join(repo, f)))
                 print("unchanged, beside its migrated header:", f, "(" + " ".join(beside) + ")")
+            elif ruled:
+                dst = os.path.join(repo, "sycl", f)
+                put(dst, text(os.path.join(repo, f)))
+                print("unchanged, twinned for its rules:", f)
             else:
                 # any other such unit stays in maya's tree: a twin an earlier run left of it would be compiled in its
                 # place, grown stale

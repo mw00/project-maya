@@ -99,6 +99,52 @@ HELD_PIECES = (
 HELD_TEARDOWN = (
     "                sycl::free(R.part(i), dpct::get_in_order_queue());\n",
     "                maya::gpuport::held_free(R.part(i), dpct::get_in_order_queue());\n")
+# MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too. maya takes a class as one
+# block and registers it; on the port the block is held memory (sycl/src/core/glm_helper_link.cpp, its rules file) and
+# one import is no larger than the card's largest allocation, so the class goes through pieces as a pinned tier does, a
+# held block each - and the helper's regions are the pieces, for this function gathers them from the parts. The flag
+# `registered` stays unset: it means one mapping of numa_pinned's, and the teardown would release the first piece as
+# the whole tier.
+LINK_TIER = re.compile(
+    r"                // MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too\n"
+    r"                if \(maya::core::hlink::wanted\(\)\) \{\n"
+    r".*?"                                   # maya's: one shared block, registered
+    r"                    return false;\n"
+    r"                \}\n", re.S)
+LINK_TIER_PIECES = (
+    "                // MAYA_GLM_EXPERT_HELPER=link: the tier in shared memory, which the helper program maps too. The\n"
+    "                // port takes it in pieces, a held block each (shared_tier)\n"
+    "                if (maya::core::hlink::wanted()) {\n"
+    "                    if ((p = shared_tier(R, n)) != nullptr) break;\n"
+    "                    err = \"glm helper link: the shared RAM tier did not \"\n"
+    "                          \"allocate or register\";\n"
+    "                    return false;\n"
+    "                }\n")
+UNPIN_TIER = "        const auto unpin_tier = [&](FastState::RamClass& R, void* p, int64_t n) {\n"
+SHARED_TIER = (
+    "        // The SYCL port, MAYA_GLM_EXPERT_HELPER=link: the shared tier as the loop above takes a pinned one, a held\n"
+    "        // block a piece with the descriptor the helper program inherits. A piece that is refused ends the start, as\n"
+    "        // maya's refused block does.\n"
+    "        const auto shared_tier = [&](FastState::RamClass& R, int64_t n) -> void* {\n"
+    "            R.parts.clear();\n"
+    "            const int64_t per = R.per_part > 0 ? R.per_part : n;\n"
+    "            for (int64_t s = 0; s < n; s += per) {\n"
+    "                void* const q = maya::core::hlink::shared_alloc((size_t) std::min<int64_t>(per, n - s) * R.stride);\n"
+    "                if (q == nullptr) return nullptr;\n"
+    "                R.parts.push_back((uint8_t*) q);\n"
+    "            }\n"
+    "            return R.parts.empty() ? nullptr : R.parts[0];\n"
+    "        };\n"
+    + UNPIN_TIER)
+
+
+def link_tier_in_pieces(s, replaced):
+    if "if ((p = shared_tier(R, n)) != nullptr) break;" in s:
+        return s
+    s, n = LINK_TIER.subn(lambda m: LINK_TIER_PIECES, s, count=1)
+    if n != 1:
+        raise SystemExit("fixups: the link's tier branch no longer opens as it did (tools/fixups.d/src/core/glm_fast_path.dp.py)")
+    return replaced(UNPIN_TIER, SHARED_TIER)(s)
 
 
 # The stall line names the last route and the last disk answer. On this backend a token also stood still between two
@@ -189,6 +235,7 @@ def apply(edit, sub, replaced, calls):
     edit(replaced(*HELD_ALLOC))
     edit(replaced(*HELD_PIECES))
     edit(replaced(*HELD_TEARDOWN))
+    edit(lambda s: link_tier_in_pieces(s, replaced))
     edit(replaced(*DIRECT_LAUNCHES))
     edit(replaced(*GRAPH_DEFAULT_SAID))
     edit(replaced(*STALL))
