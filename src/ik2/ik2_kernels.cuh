@@ -139,6 +139,10 @@ bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
 /// (IK2_RDNA_PF=0) and with IK2_RDNA_PF=1.  experts_rdna_pf_set: 0 / 1 / 2 as the setting, -1 the default.
 int experts_rdna_tile_rows(int n32, int n64);
 void experts_rdna_pf_set(int mode);
+/// AMD: the prompt's fused attention with a block several heads of a K / V head (ik2_rdna_at.inc; the one-head
+/// kernel's partials, bit for bit).  0: the one-head kernel (IK2_RDNA_AT=0), 1: the default, 10 + n: n heads a
+/// block (a measurement), -1: the setting again.
+void attn_flash_rdna_set(int mode);
 /// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
 /// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
 void experts_rdna_iq_set(int on);

@@ -454,10 +454,18 @@ bool rdna_wmma_gpu() {
     return a.rfind("gfx11", 0) == 0 || a.rfind("gfx12", 0) == 0;
 }
 
+// (ik2_rdna_at.inc: a block several heads of a K / V head, the tile converted once for them - the same partials)
+template <class KVT>
+bool attn_flash_rdna_g(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV, int Tq,
+                       int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split,
+                       float* o_part, float2* ml_part, cudaStream_t s);
 template <class KVT>
 void attn_flash_rdna(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV, int Tq,
                      int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split, float* o_part,
                      float2* ml_part, cudaStream_t s) {
+    if (attn_flash_rdna_g<KVT>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window, n_split,
+                               o_part, ml_part, s))
+        return;
     const dim3 grid((unsigned) ((Tq + 16 * kRfNW - 1) / (16 * kRfNW)), (unsigned) H, (unsigned) n_split);
     attn_flash_rdna_kernel<KVT><<<grid, kRfNW * 32, 0, s>>>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale,
                                                             bias, extent, window, n_split, o_part, ml_part);
@@ -516,6 +524,7 @@ gemm_bf16_cols_kernel(const uint16_t* __restrict__ W, int N, int K, const uint16
         }
 }
 }  // namespace
+#include "ik2_rdna_at.inc"   // (the prompt's attention, a block several heads of a K / V head: the same partials)
 
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s) {
     if (N <= 0 || T <= 0 || T > 8 || K % 8 || ((uintptr_t) W & 15) || ((uintptr_t) x & 15)) return false;
