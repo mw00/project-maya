@@ -598,6 +598,28 @@ static bool win_keep_fits(size_t need, std::string& why) {
     return true;
 }
 #endif
+// What the system still lets this process pin for the GPU, where that is known: Windows with an NVIDIA card (read as
+// above; no pin is tried to find it - #1378: after a pin Windows refused the card refused every allocation of the
+// load).  IK2_PIN_BUDGET_GB=N: N GiB as if read, on any system (tests).  False: not known - Linux, AMD, no reading.
+static bool pin_budget_left(uint64_t& left) {
+    if (const char* e = getenv("IK2_PIN_BUDGET_GB"); e && *e) {
+        left = (uint64_t) (std::max(0.0, std::atof(e)) * 1073741824.0);
+        return true;
+    }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+    uint64_t wb = 0, wu = 0;
+    if (win_pin_budget(wb, wu) && wb != 0) {
+        left = wb > wu ? wb - wu : 0;
+        return true;
+    }
+#endif
+    return false;
+}
+// (the part of that budget the experts leave alone: what the load pins after them - IK2_PIN_ROOM_MB, 1024)
+static size_t pin_budget_room() {
+    const char* e = getenv("IK2_PIN_ROOM_MB");
+    return (size_t) (std::max(0.0, e && *e ? std::atof(e) : 1024.0) * 1048576.0);
+}
 // Q8_0 blocks (2 bytes of FP16 scale, 32 int8 values) taken apart into m.q8 / m.q8d on the device; false if the
 // matrix cannot be kept so (another type, or K not a multiple of 128)
 bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::vector<size_t>& part_values) {
@@ -12797,14 +12819,13 @@ int main(int argc, char** argv) {
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN")));
-#if defined(_WIN32) && !defined(MAYA_USE_HIP)
     // Windows with an NVIDIA card (#1378): the experts this tier leaves in RAM are pinned for the GPU, and Windows locks
     // only part of the RAM - where they pass the process's pinning budget left (the #1366 figures, read, no pin tried)
     // the pinning will be refused and the load goes on on the cache path, which needs a layer's every expert in each
     // pool at once.  The tier sized by picks alone left pools under that (2 of 4 on a 72 GB card, all on a 24 GB one)
     // and the start ended there.  So the pools are planned with the cache path's least from the start, said in one
-    // line; the pinning is still tried, and where it holds after all the offload path runs on these pools.  No budget
-    // read, the experts under it, or a tier too small for one pool of a layer's experts: the plan as before.
+    // line; the pinning then holds itself to the budget (below the warm: no pin that would be refused is tried).  No
+    // budget read, the experts under it, or a tier too small for one pool of a layer's experts: the plan as before.
     // IK2_TIER_CACHE_MIN=0: as before
     if (EC.tier_only && pin_later && !(getenv("IK2_TIER_CACHE_MIN") && !std::atoi(getenv("IK2_TIER_CACHE_MIN")))) {
         size_t all_b = 0, one_b = 0;   // (every expert's bytes; a layer's experts in the largest slots)
@@ -12813,17 +12834,23 @@ int main(int argc, char** argv) {
             one_b = std::max(one_b, (size_t) c.E * ((M.L[l].slot_bytes + 255) / 256 * 256));
         }
         const size_t need = all_b > budget ? all_b - budget : 0;
-        uint64_t wb = 0, wu = 0;
-        if (need > 0 && one_b <= budget && win_pin_budget(wb, wu) && wb != 0 && (wb > wu ? wb - wu : 0) < need) {
+        uint64_t left = 0;
+        // (the pinning below holds itself to the budget less IK2_PIN_ROOM_MB; a quarter of a GiB more here for what
+        //  the tier's whole slots and the runs' end pages add to the experts left in RAM)
+        if (need > 0 && one_b <= budget && pin_budget_left(left) &&
+            left < need + pin_budget_room() + ((size_t) 256 << 20)) {
             EC.cache_min = true;
             std::printf("NOTE maya-ik2: the %.1f GiB of experts the VRAM tier does not hold pass what Windows lets this "
-                        "engine pin (%.1f GiB left) - the tier is planned so that the cache path can run them from "
-                        "plain RAM (slower than the offload path; IK2_TIER_CACHE_MIN=0: the plan as before)\n",
-                        need / 1073741824.0, (wb > wu ? wb - wu : 0) / 1073741824.0);
+                        "engine pin (%.1f GiB left) - the tier is planned for the cache path, which reads the ones "
+                        "over that from the model files (slower than the offload path; IK2_TIER_CACHE_MIN=0: the plan "
+                        "as before)\n",
+                        need / 1073741824.0, left / 1073741824.0);
             std::fflush(stdout);
         }
     }
-#endif
+    // (IK2_TIER_CACHE_MIN=2: that plan on any system, no budget known - tests, with IK2_PIN_CAP_GB for a refusal)
+    if (const char* cm = getenv("IK2_TIER_CACHE_MIN"); cm && std::atoi(cm) == 2 && EC.tier_only && pin_later)
+        EC.cache_min = true;
     std::vector<double> off_value;   // (the offload path: the profile's picks an expert, the tier's pools sized by them)
     if (g_off_want && d == 0)
         if (const char* wf = getenv("IK2_WARM"); wf && *wf)
@@ -13118,6 +13145,37 @@ int main(int argc, char** argv) {
             for (int l = 0; l < c.n_layer; ++l)
                 for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
             g_split_unpin = split_unpin_plan(M, off_value);   // (the split's share out of RAM where it does not fit)
+            // The experts over the system's pinning budget get no copy in RAM (#1378): no pin that the system would
+            // refuse is tried - after one Windows refused, the card refused every allocation of the load - and
+            // nothing is read into RAM that could not be pinned.  They are marked as the tier's are (nopin: copied in
+            // from where the files are mapped when they are picked), the most picked keep their pinned copies, and the
+            // load goes on on the cache path below.  No budget known (Linux, AMD), or all of them under it: none.
+            size_t file_b = 0;        // (their bytes)
+            bool by_budget = false;   // (the pinning held to the budget: no refusal met)
+            if (uint64_t left = 0; !(getenv("IK2_PIN_CAP_GB") && *getenv("IK2_PIN_CAP_GB")) && pin_budget_left(left)) {
+#ifdef _WIN32
+                const size_t pgb = 2 * 4096;   // (a run's first and last page, counted with every expert: never under)
+#else
+                const size_t pgb = 2 * (size_t) sysconf(_SC_PAGESIZE);
+#endif
+                size_t need = 0;
+                std::vector<int> idx;
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e)
+                        if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
+                const size_t room = pin_budget_room(), cap = left > room ? (size_t) left - room : 0;
+                if (need > cap) {
+                    by_budget = true;
+                    if (!off_value.empty())
+                        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+                    size_t acc = 0;
+                    for (int i : idx) {
+                        Layer& Ly = M.L[i / c.E];
+                        if (acc + Ly.slot_bytes + pgb <= cap) acc += Ly.slot_bytes + pgb;
+                        else Ly.nopin[i % c.E] = 1, file_b += Ly.slot_bytes;
+                    }
+                }
+            }
 #ifndef _WIN32
             {   // (the RAM for them checked first: a PC short of it told so in one line, not ended by the system)
                 size_t need = 0;
@@ -13211,7 +13269,10 @@ int main(int argc, char** argv) {
             const size_t piece_b = (size_t) (std::max(1.0, chk_e && *chk_e ? std::atof(chk_e) : 256.0) * 1048576.0);
             const bool pieces_always = chk_e && *chk_e;
             std::atomic<bool> refused{false};
-            std::atomic<size_t> reg_b{0}, left_b{0};   // (pinned ranges' bytes; the experts' left in plain RAM)
+            std::atomic<size_t> reg_b{0}, left_b{0};   // (pinned ranges' bytes; the experts' not pinned)
+            left_b = file_b;
+            // (a layer's experts that a refused piece left in plain RAM - a layer is one thread's alone)
+            std::vector<std::vector<uint8_t>> unp(c.n_layer);
             std::atomic<int> n_pieced{0};
             auto reg = [&](uintptr_t a, uintptr_t b) {   // one range pinned and kept (false: refused, or over the cap)
                 const size_t sz = b - a;
@@ -13292,8 +13353,10 @@ int main(int argc, char** argv) {
                     const uintptr_t a = edge(k0), b = edge(k1);
                     const bool ok = b > a && !refused && reg(a, b);
                     if (!ok && b > a) refused = true;
+                    if (!ok && unp[l].empty()) unp[l].assign(c.E, 0);
                     if (k0 > e0 && across(k0)) {   // (expert k0 - 1: pinned only where both of its pieces are)
                         Ly.pin_edge[k0 - 1] = 1;
+                        if (!prev && !ok) unp[l][k0 - 1] = 1;   // (in neither: its pages are no pinned piece's)
                         bool both = prev && ok;
 #ifdef _WIN32
                         both = both && own_copy(l, k0 - 1);
@@ -13307,6 +13370,7 @@ int main(int argc, char** argv) {
                         pinned += (size_t) (m1 - k0) * sb;
                     } else {
                         left_b += (size_t) (m1 - k0) * sb;
+                        for (int k = k0; k < m1; ++k) unp[l][k] = 1;
                     }
                     prev = ok;
                 }
@@ -13334,14 +13398,45 @@ int main(int argc, char** argv) {
             for (auto& t : th) t.join();
             if (fails) die("the offload path: the experts the tier does not hold are not mapped for the GPU (IK2_OFF=0 "
                            "runs the cache path)");
-            const bool part = left_b.load() > 0;   // (some of them in plain RAM: the cache path, below)
+            const bool part = left_b.load() > 0;   // (some of them not pinned: the cache path, below)
+            // The experts that a refused pin left in plain RAM (#1378): the files' mapping holds the same bytes, so
+            // they are not held a second time - marked as the tier's are (nopin: copied in from the mapping when they
+            // are picked) and their RAM given back.  Whole pages inside their run only (its first and last may be a
+            // pinned piece's).  IK2_PIN_KEEP_RAM=1: left in RAM, as before
+            size_t back_b = 0;   // (their bytes)
+            const bool give_back = !(getenv("IK2_PIN_KEEP_RAM") && std::atoi(getenv("IK2_PIN_KEEP_RAM")));
+            for (int l = 0; l < c.n_layer && give_back; ++l) {
+                if (unp[l].empty()) continue;
+                Layer& Ly = M.L[l];
+                const uintptr_t blk = (uintptr_t) pin.blocks[l].ptr;
+                for (int e = 0; e < c.E;) {
+                    int e1 = e;
+                    while (e1 < c.E && unp[l][e1]) Ly.nopin[e1++] = 1;
+                    if (e1 == e) {
+                        ++e;
+                        continue;
+                    }
+                    const uintptr_t a = (blk + (size_t) e * Ly.slot_bytes + pg - 1) & ~(uintptr_t) (pg - 1),
+                                    b = (blk + (size_t) e1 * Ly.slot_bytes) & ~(uintptr_t) (pg - 1);
+                    if (b > a) {
+#ifdef _WIN32
+                        VirtualFree((void*) a, b - a, MEM_DECOMMIT);
+#else
+                        ::madvise((void*) a, b - a, MADV_DONTNEED);
+#endif
+                    }
+                    back_b += (size_t) (e1 - e) * Ly.slot_bytes;
+                    e = e1;
+                }
+            }
             double anon = 0;
 #ifdef _WIN32
+            double in_ram = -1;   // (the process's working set: the RAM it holds now)
             {   // (the process's private commit - what it takes of the RAM and the page file)
                 PROCESS_MEMORY_COUNTERS_EX pm{};
                 pm.cb = sizeof pm;
                 if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*) &pm, sizeof pm))
-                    anon = pm.PrivateUsage / 1073741824.0;
+                    anon = pm.PrivateUsage / 1073741824.0, in_ram = pm.WorkingSetSize / 1073741824.0;
             }
             if (!part) {
                 g_offs.htab_d = dalloc<const uint8_t*>(g_offs.htab_h.size());
@@ -13362,8 +13457,8 @@ int main(int argc, char** argv) {
                 // - every expert the tier does not hold copied in when it is picked, by DMA where it is pinned, through
                 // the driver's staging where not.  The last pinned ranges are let go again first, IK2_PIN_ROOM_MB
                 // (1024) of them, so what is pinned later in the load still can be.
-                const char* room_e = getenv("IK2_PIN_ROOM_MB");
-                const size_t room = (size_t) (std::max(0.0, room_e && *room_e ? std::atof(room_e) : 1024.0) * 1048576.0);
+                // (held to the budget: that room was never pinned, nothing to let go)
+                const size_t room = by_budget ? 0 : pin_budget_room();
                 size_t freed = 0, kept = 0;
                 while (freed < room && !pin.runs.empty()) {
                     cudaHostUnregister(pin.runs.back().first);
@@ -13387,12 +13482,43 @@ int main(int argc, char** argv) {
                 g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
-                std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for the "
-                            "GPU: %.1f of their %.1f GiB pinned, the rest in plain RAM - the cache path copies them in "
-                            "(slower than the offload path; more free RAM pins more)\n", kept / 1073741824.0,
-                            (pinned.load() + left_b.load()) / 1073741824.0);
+                if (!by_budget && !(cap_e && *cap_e)) {
+                    // (a pin was refused by the system itself.  On Windows the card then took no allocation at all, of
+                    //  any size, and the load ended in "out of memory" with VRAM free (#1378): said here, with the
+                    //  setting that keeps the pinning under the refusal)
+                    void* q = nullptr;
+                    if (cudaMalloc(&q, (size_t) 1 << 20) != cudaSuccess) {
+                        cudaGetLastError();
+                        char m[400];
+                        std::snprintf(m, sizeof m, "the system refused to lock more RAM for the GPU after %.1f GiB, and "
+                                      "the card takes no allocation after that refusal (not a lack of VRAM) - "
+                                      "IK2_PIN_CAP_GB=%d in the config's \"env\" keeps the pinning under it: the rest of "
+                                      "the experts is then read from the model files (the cache path)",
+                                      (kept + freed) / 1073741824.0,
+                                      (int) std::max(0.0, (kept + freed) / 1073741824.0 - 2.0));
+                        die(m);
+                    }
+                    cudaFree(q);
+                }
+                const double all_gib = (pinned.load() + left_b.load()) / 1073741824.0;
+                if (by_budget)
+                    std::printf("NOTE maya-ik2: of the %.1f GiB of experts the VRAM tier does not hold, %.1f GiB are pinned "
+                                "in RAM - what the system lets this engine pin - and the rest is read from the model files "
+                                "when it is picked: the cache path (slower than the offload path)\n", all_gib,
+                                kept / 1073741824.0);
+                else
+                    std::printf("NOTE maya-ik2: the system would not lock all the experts the VRAM tier does not hold for "
+                                "the GPU: %.1f of their %.1f GiB pinned, the rest %s - the cache path (slower than the "
+                                "offload path; more free RAM pins more)\n", kept / 1073741824.0, all_gib,
+                                back_b ? "read from the model files when it is picked" : "in plain RAM");
                 std::printf("experts: %.1f GiB in RAM, read in %.1f s; the engine's RAM %.1f GiB in all\n",
-                            (pinned.load() + left_b.load()) / 1073741824.0, now() - tp0, anon);
+                            (pinned.load() + left_b.load() - file_b - back_b) / 1073741824.0, now() - tp0, anon);
+#ifdef _WIN32
+                // (the figure above is the commit, which on Windows is more than the RAM held: both said)
+                if (in_ram >= 0)
+                    std::printf("memory: %.1f GiB of RAM held by the engine now (its working set); %.1f GiB is its "
+                                "commit\n", in_ram, anon);
+#endif
             } else {
                 std::printf("experts in pinned memory: %.1f GiB (the %.1f GiB the tier holds not in RAM), read and pinned "
                             "in %.1f s; the engine's RAM %.1f GiB in all\n", pinned.load() / 1073741824.0,
