@@ -1424,7 +1424,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, dpct::queue_ptr s,
     const dpct::queue_ptr ws = s;
     if (ovl && m.is != &dpct::get_in_order_queue()) {
         dpct::sync_barrier(m.ev_s, ws);
-        (m.is)->ext_oneapi_submit_barrier({*m.ev_s});
+        maya::gpuport::stream_wait_event(m.is, m.ev_s);
         s = m.is;
     }
     // the runs of consecutive positions to take: staged in full, not in the ring yet
@@ -1756,8 +1756,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
         }
         if (il == 0) dump("q0", m.q, (size_t) B * qd, s), dump("k0", m.kb, (size_t) B * kvd, s), dump("v0", m.vb, (size_t) B * kvd, s);
         const size_t lay = (size_t) il * m.ring * kvd;
-        if (m.inj_pending) s->ext_oneapi_submit_barrier(
-            {*m.ev_kv[(size_t)il]}); // (this layer's context rows: inject)
+        if (m.inj_pending) maya::gpuport::stream_wait_event(s, m.ev_kv[(size_t)il]); // (this layer's context rows: inject)
         if (split) {
             {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -2090,7 +2089,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
         dpct::sync_barrier(hs.ev_x, s);
         /* DPCT1093: The "hs.dev" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(hs.dev);
-        (hs.s)->ext_oneapi_submit_barrier({*hs.ev_x});
+        maya::gpuport::stream_wait_event(hs.s, hs.ev_x);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         hs.s->memcpy(hs.x, hs.x_h, (size_t)n * E * sizeof(float));
         gf::MvJob jx{hs.hi->q, nullptr, hs.x, hs.lg, nullptr, 1.0f, hs.hi->type, E, nc};
@@ -2181,7 +2180,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
         const int* cid = (const int*) hs.cand_h;
         const float* cv = (const float*) (cid + cand_n);
         const size_t w = (size_t) s_hi * m.top_k, pitch = (size_t) kTopKSlices * m.top_k, off = (size_t) s_lo * m.top_k;
-        s->ext_oneapi_submit_barrier({*hs.ev_c});
+        maya::gpuport::stream_wait_event(s, hs.ev_c);
         /* DPCT1124: cudaMemcpy2DAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         dpct::async_dpct_memcpy(m.part_id + off, pitch * sizeof(int), cid,
                                 w * sizeof(int), w * sizeof(int), (size_t)n,

@@ -1163,7 +1163,7 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
     cp->memcpy(cb.bounds, hb, (size_t)nb * sizeof(int));
     dpct::sync_barrier(
         S->cev_plan, cp); // (x, queued before them on this stream, landed too)
-    s->ext_oneapi_submit_barrier({*S->cev_plan});
+    maya::gpuport::stream_wait_event(s, S->cev_plan);
     s->memset(cb.part, 0, (size_t)T * E * sizeof(float));
     gb::expert_count(cb.ids, T * K, NE, cb.counts, cb.rank, s);
     gb::expert_scatter(cb.ids, cb.rank, cb.base, T * K, K, cb.row_tok, cb.pos, s);
@@ -1200,13 +1200,13 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
         const Grp& gr = grp[gi];
         const int b = (int) (gi % (size_t) cb.ng);
         uint8_t* slot = cb.ring + (size_t) b * GE * cb.stride;
-        cp->ext_oneapi_submit_barrier({*S->cev_free[b]});
+        maya::gpuport::stream_wait_event(cp, S->cev_free[b]);
         for (int j = 0; j < gr.n; ++j)
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             cp->memcpy(slot + (size_t)j * cb.stride,
                        J.ram[(size_t)(gr.first + j)], J.blob);
         dpct::sync_barrier(S->cev_ready[b], cp);
-        s->ext_oneapi_submit_barrier({*S->cev_ready[b]});
+        maya::gpuport::stream_wait_event(s, S->cev_ready[b]);
         x3_run_set(L, slot, gr.n, cb.stride, cb.bounds + gr.b_off, hb + gr.b_off, gr.r0);
         dpct::sync_barrier(S->cev_free[b], s);
     }
@@ -2912,7 +2912,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         if (n == 0) return;
         std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
                           [](const Cand& a, const Cand& b) { return a.pred > b.pred; });
-        (F->copy)->ext_oneapi_submit_barrier({*S->ev_pfree});
+        maya::gpuport::stream_wait_event(F->copy, S->ev_pfree);
         dpct::sync_barrier(S->ev_pstart, F->copy);
 #pragma unroll
         for (int j = 0; j < n; ++j) {
@@ -3009,7 +3009,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 "glm prefill: the KV stage", err) ||
             !glmfast::cuda_ok(
                 DPCT_CHECK_ERROR(
-                    (S->kv_ss)->ext_oneapi_submit_barrier({*S->kv_free})),
+                    maya::gpuport::stream_wait_event(S->kv_ss, S->kv_free)),
                 "glm prefill: the KV stage", err) ||
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             !glmfast::cuda_ok(
@@ -3253,7 +3253,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         S->check_il = il;   // (MAYA_GLM_PREFILL_CHECK's layer)
         if (pipe)   // (the union scratch is reused: the other half's routes must have gone down to the helper)
             for (const auto& q : hp)
-                if (q.ev != nullptr) s->ext_oneapi_submit_barrier({*q.ev});
+                if (q.ev != nullptr) maya::gpuport::stream_wait_event(s, q.ev);
         if (S->trace) dpct::sync_barrier(S->tr[(size_t)il].start, s);
         hc_read(il == l0_ ? nullptr : S->ffn, Ly.hc_attn_fn, Ly.hc_attn_scale, Ly.hc_attn_base, Ly.attn_norm);
         S->mark("hc", s);
@@ -3271,7 +3271,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             if (S->kv_next == il && hh <= 0) {   // staged on kv_ss meanwhile (half B: never - A's rows went in after)
                 if (!glmfast::cuda_ok(
                         DPCT_CHECK_ERROR(
-                            s->ext_oneapi_submit_barrier({*S->kv_ready})),
+                            maya::gpuport::stream_wait_event(s, S->kv_ready)),
                         "glm prefill: the KV stage wait", err))
                     return false;
                 S->kv_next = -1;
@@ -3563,7 +3563,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 return false;
             }
             dpct::sync_barrier(S->ev_x, s);
-            (S->xs)->ext_oneapi_submit_barrier({*S->ev_x});
+            maya::gpuport::stream_wait_event(S->xs, S->ev_x);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             S->xs->memcpy(F->helper.pf_x(slot), S->x,
                           (size_t)T * E * sizeof(float));
@@ -3574,7 +3574,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 return false;
             }
             dpct::sync_barrier(S->ev_x, s);
-            (S->xs)->ext_oneapi_submit_barrier({*S->ev_x});
+            maya::gpuport::stream_wait_event(S->xs, S->ev_x);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             S->xs->memcpy(S->x_h, S->x, (size_t)T * E * sizeof(float));
             x_down = true;
@@ -3583,7 +3583,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             dpct::sync_barrier(S->ev_xh, S->xs);
             /* DPCT1093: The "C->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
             dpct::select_device(C->dev_);
-            (C->fast_->copy)->ext_oneapi_submit_barrier({*S->ev_xh});
+            maya::gpuport::stream_wait_event(C->fast_->copy, S->ev_xh);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             C->fast_->copy->memcpy(C->pf_->cb.x, S->x_h,
                                    (size_t)T * E * sizeof(float));
@@ -3999,7 +3999,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             }
             dpct::sync_barrier(S->ev_x,
                                s); // the scatter (and x) are done up to here
-            (S->xs)->ext_oneapi_submit_barrier({*S->ev_x});
+            maya::gpuport::stream_wait_event(S->xs, S->ev_x);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             if (!x_down)
                 S->xs->memcpy(S->x_h, S->x, (size_t)T * E * sizeof(float));
@@ -4020,7 +4020,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 return false;
             }
             dpct::sync_barrier(S->ev_x, s); // (the scatter is done up to here)
-            (S->xs)->ext_oneapi_submit_barrier({*S->ev_x});
+            maya::gpuport::stream_wait_event(S->xs, S->ev_x);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             S->xs->memcpy(F->helper.pf_rtok(slot), M.row_tok + hlp_r0,
                           (size_t)hlp_nrows * sizeof(int));
@@ -4676,7 +4676,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         S->mark("moe_resident", s);
         if (S->pre_layer == il) {
             if (rows_pre > 0) {
-                s->ext_oneapi_submit_barrier({*S->ev_pready});
+                maya::gpuport::stream_wait_event(s, S->ev_pready);
                 run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
                 S->pre_rows += (uint64_t) rows_pre;
             }
@@ -4695,7 +4695,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             const int b = (int) (gi % PrefillState::NG);
             uint8_t* gdst = S->gbuf + glmd::mmq_group_offset(b, PrefillState::GE, P.stride);   // glm-dsa B15.2
             if (S->stages) S->stage_mark(F->copy);   // the lane's last copy is in: from here it waits for the ring
-            (F->copy)->ext_oneapi_submit_barrier({*S->ev_free[b]});
+            maya::gpuport::stream_wait_event(F->copy, S->ev_free[b]);
             Glm5Model* const H = S->help;
             bool h_used = false;
             const size_t h_stride = H != nullptr ? H->pf_->gbuf_bytes / ((size_t) PrefillState::NG * PrefillState::GE) : 0;
@@ -4708,8 +4708,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     uint8_t* hst = H->pf_->gbuf + ((size_t) b * PrefillState::GE + (size_t) j) * h_stride;
                     /* DPCT1093: The "H->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
                     dpct::select_device(H->dev_);
-                    if (!h_used)(H->fast_->copy)
-                        ->ext_oneapi_submit_barrier({*S->ev_free[b]});
+                    if (!h_used) maya::gpuport::stream_wait_event(H->fast_->copy, S->ev_free[b]);
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                     H->fast_->copy->memcpy(hst, st.ram, Ly.blob);
                     /* DPCT1124: cudaMemcpyPeerAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
@@ -4758,14 +4757,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             (void) dk0;
             glmd::mmq_zero_gaps(gdst, gr.n, P.stride, Ly.blob, glmd::mmq_group_room(PrefillState::GE, P.stride), F->copy);   // glm-dsa B15.2
             dpct::sync_barrier(S->ev_ready[b], F->copy);
-            s->ext_oneapi_submit_barrier({*S->ev_ready[b]});
+            maya::gpuport::stream_wait_event(s, S->ev_ready[b]);
             if (h_used) {
                 /* DPCT1093: The "H->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(H->dev_);
                 dpct::sync_barrier(S->ev_hready[b], H->fast_->copy);
                 /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(dev_);
-                s->ext_oneapi_submit_barrier({*S->ev_hready[b]});
+                maya::gpuport::stream_wait_event(s, S->ev_hready[b]);
             }
             run_any(gdst, gr.n, P.stride, M.bounds + gr.b_off, S->h_bounds + gr.b_off, gr.r0);
             dpct::sync_barrier(S->ev_free[b], s);
@@ -4971,8 +4970,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 up(r_split, cpu_nrows);
             }
             dpct::sync_barrier(S->ev_out, F->copy);
-            s->ext_oneapi_submit_barrier(
-                {*S->ev_out}); // (the combine reads them; the next layer's x
+            maya::gpuport::stream_wait_event(s, S->ev_out); // (the combine reads them; the next layer's x
                                // overwrites x after)
             prestage(next_moe(il + 1));
             const auto tend = Ly.exl3 ? x3_t1 : std::chrono::steady_clock::now();   // the host's experts' end
@@ -5067,7 +5065,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             }
             for (int k = 0; k < PrefillState::kCalcPieces; ++k) {
                 const int t0 = T * k / PrefillState::kCalcPieces, t1 = T * (k + 1) / PrefillState::kCalcPieces;
-                (F->copy)->ext_oneapi_submit_barrier({*C->pf_->cev_done[k]});
+                maya::gpuport::stream_wait_event(F->copy, C->pf_->cev_done[k]);
                 if (t1 > t0)
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                     F->copy->memcpy(calc_sum + (size_t)t0 * E,
@@ -5099,7 +5097,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             }
         }
         if (calc_run) {
-            s->ext_oneapi_submit_barrier({*S->ev_cpart});
+            maya::gpuport::stream_wait_event(s, S->ev_cpart);
             // MAYA_GLM_PREFILL_CALC_CHECK=1 (debug, synchronous): this GPU computes the other part's share as well -
             // its experts staged here, the same x3_run_set, the window added into a sum of its own (the last T rows of
             // OUTP; OUTP is free after the combine) - and compares that with the sum that came back
@@ -5920,11 +5918,9 @@ bool Glm5Model::prefill_run(const std::vector<int32_t> &tokens,
                 S->cb_used = false;
             }
             dpct::sync_barrier(S->ev_turn, m->fast_->cs);
-            (m->fast_->copy)->ext_oneapi_submit_barrier({*S->ev_turn});
-            if (S->kv_ss != &dpct::get_in_order_queue())(S->kv_ss)
-                ->ext_oneapi_submit_barrier({*S->ev_turn});
-            if (S->xs != &dpct::get_in_order_queue())(S->xs)
-                ->ext_oneapi_submit_barrier({*S->ev_turn});
+            maya::gpuport::stream_wait_event(m->fast_->copy, S->ev_turn);
+            if (S->kv_ss != &dpct::get_in_order_queue()) maya::gpuport::stream_wait_event(S->kv_ss, S->ev_turn);
+            if (S->xs != &dpct::get_in_order_queue()) maya::gpuport::stream_wait_event(S->xs, S->ev_turn);
         }
         /* DPCT1093: The "owner->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(owner->dev_);
@@ -5936,7 +5932,7 @@ bool Glm5Model::prefill_run(const std::vector<int32_t> &tokens,
         /* DPCT1093: The "H->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(H->dev_);
         dpct::sync_barrier(H->pf_->ev_hidle, H->fast_->cs);
-        (H->fast_->copy)->ext_oneapi_submit_barrier({*H->pf_->ev_hidle});
+        maya::gpuport::stream_wait_event(H->fast_->copy, H->pf_->ev_hidle);
         /* DPCT1093: The "owner->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(owner->dev_);
     };
@@ -6001,7 +5997,7 @@ bool Glm5Model::prefill_run(const std::vector<int32_t> &tokens,
                 dpct::sync_barrier(SP->ev_hop, prev->fast_->cs);
                 /* DPCT1093: The "m->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(m->dev_);
-                (m->fast_->cs)->ext_oneapi_submit_barrier({*SP->ev_hop});
+                maya::gpuport::stream_wait_event(m->fast_->cs, SP->ev_hop);
                 if (m->pf_->stages && m->pf_->sev_h0 != nullptr)
                     dpct::sync_barrier(m->pf_->sev_h0, m->fast_->cs);
                 m->pf_->sev_hop = m->pf_->stages;   // (m->prefill_half below reads it: this chunk came over the hop)

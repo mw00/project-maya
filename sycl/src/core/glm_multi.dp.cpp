@@ -278,7 +278,7 @@ bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerPa
         /* DPCT1093: The "B->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(B->dev_);
         B->pos_ = pos_;
-        (B->fast_->cs)->ext_oneapi_submit_barrier({*ca.ev_hop});
+        maya::gpuport::stream_wait_event(B->fast_->cs, ca.ev_hop);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         B->fast_->cs->memcpy(B->state_, ca.hop_h, hop);
         if (!B->fast_layers(p, true, err)) return false;

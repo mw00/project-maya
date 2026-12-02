@@ -245,9 +245,24 @@ class VendoredDeviceHeader(unittest.TestCase):
                 "  sycl::event recorded = queue->single_task([=]() {});\n"
                 "#endif\n"
                 "  dpct::detail::keep_recorded_event(std::move(*event_ptr));\n"
-                "  *event_ptr = std::move(recorded);\n"
-                "}\n", text)
+                "  *event_ptr = std::move(recorded);\n", text)
             self.assertNotIn("*event_ptr = queue->", text)
+
+    def test_a_record_notes_its_device(self):
+        # A stream's wait has to know which device recorded the event, and the runtime does not say (pass 28): the
+        # record notes its stream's device where it is made, after the event object holds the new record.
+        with scratch_sycl("int x;\n", self.HEADER) as root:
+            first = run_fixups(root, "src/x.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            text = (root / "include/dpct/device.hpp").read_text()
+            self.assertIn("#include <sycl/sycl.hpp>\n#include \"maya/sycl_event_record.hpp\"\n", text)
+            at = text.rindex("inline void sync_barrier(")
+            body = text[at:text.index("\n}\n", at) + 3]
+            self.assertEqual(body.count("note_event_record"), 1)
+            self.assertTrue(body.endswith(
+                "  *event_ptr = std::move(recorded);\n"
+                "  maya::gpuport::note_event_record(event_ptr, *queue);\n"
+                "}\n"))
 
     def test_the_devices_own_queues_are_nobodys_to_destroy(self):
         # A stream a null one migrates to is the device's in-order queue, and a teardown's `if (s) destroy_queue(s)`
@@ -993,6 +1008,73 @@ class EngineHostCode(unittest.TestCase):
             "    DPCT_CHECK_ERROR(maya::gpuport::q_of(copy)->memcpy(a, b, n));\n",
             "    DPCT_CHECK_ERROR(m->q->memcpy(a, b, n));\n")
         self.assertNotIn("cudaStream_t", fixed)
+
+    def test_a_streams_wait_on_an_event_goes_through_the_port(self):
+        # The tool's form of cudaStreamWaitEvent is the queue's barrier over the event, which on two devices puts the
+        # second card's engine on the first card's signal (pass 28): every wait goes through stream_wait_event(), with
+        # the queue as it was spelled (its own parentheses off) and the event as it was spelled inside the braces.  A
+        # record, a bare barrier and a comment quoting the tool's form stay as they are.
+        fixed = self.assert_made(
+            "void f(FastState* FA, FastState* FB, FastState* F, Part* prev, C& m, R& S, dpct::queue_ptr s, void* stream, "
+            "int slot, int sl, int b) {\n"
+            "    FA->cs->memcpy(FA->hop_h, FA->state_, 16);\n"
+            "    dpct::sync_barrier(FA->ev_hop, FA->cs);\n"
+            "    (FB->cs)->ext_oneapi_submit_barrier({*FA->ev_hop});\n"
+            "    s->ext_oneapi_submit_barrier({*F->ev_pf_prev});\n"
+            "    (F->cs)->ext_oneapi_submit_barrier({*prev->fast_->win.ev_tok[sl]});\n"
+            "    if (DPCT_CHECK_ERROR(s->ext_oneapi_submit_barrier({*(dpct::event_ptr)ev_h2d_[slot]})) != 0) return;\n"
+            "    if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(\n"
+            "                                    {*m.used[sl]});\n"
+            "    DPCT_CHECK_ERROR(dpct::get_in_order_queue().ext_oneapi_submit_barrier( {*R.ev_ready[b]}));\n"
+            "    DPCT_CHECK_ERROR(maya::gpuport::q_of(stream)\n"
+            "                      ->ext_oneapi_submit_barrier({*m.copied[sl]}));\n"
+            "    dpct::sync_barrier(S->ev_xh, FA->cs);\n"
+            "    FA->cs->ext_oneapi_submit_barrier();\n"
+            "    // fast_mtp pass\n"
+            "    (F->cs)->ext_oneapi_submit_barrier({*head->spec_ev_hop_[sl]});\n"
+            "    // as the tool wrote it: (FB->cs)->ext_oneapi_submit_barrier({*FA->ev_hop});\n"
+            "}\n",
+            "#include \"maya/sycl_queue.hpp\"\n",
+            "maya::gpuport::stream_wait_event(FB->cs, FA->ev_hop);\n",
+            "maya::gpuport::stream_wait_event(s, F->ev_pf_prev);\n",
+            "maya::gpuport::stream_wait_event(F->cs, prev->fast_->win.ev_tok[sl]);\n",
+            "maya::gpuport::stream_wait_event(s, (dpct::event_ptr)ev_h2d_[slot])) != 0) return;\n",
+            "maya::gpuport::stream_wait_event(m.copy, m.used[sl]);\n",
+            "maya::gpuport::stream_wait_event(dpct::get_in_order_queue(), R.ev_ready[b]));\n",
+            "maya::gpuport::stream_wait_event(maya::gpuport::q_of(stream), m.copied[sl]));\n",
+            "dpct::sync_barrier(S->ev_xh, FA->cs);\n",
+            "FA->cs->ext_oneapi_submit_barrier();\n",
+            "// as the tool wrote it: (FB->cs)->ext_oneapi_submit_barrier({*FA->ev_hop});\n")
+        self.assertEqual(fixed.count("ext_oneapi_submit_barrier({"), 1)
+        self.assertIn("// fast_mtp pass\n"
+                      "    maya::gpuport::stream_wait_event(F->cs, head->spec_ev_hop_[sl]);\n", fixed)
+
+    def test_a_wait_on_several_events_stops_the_pass(self):
+        with scratch_sycl(self.HEAD + "void f(dpct::queue_ptr s, dpct::event_ptr a, dpct::event_ptr b) {\n"
+                          "    s->ext_oneapi_submit_barrier({*a, *b});\n}\n", twin_path=self.PATH) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("a stream's wait on several events, which pass 28 does not know", r.stderr)
+
+    def test_a_wait_on_what_no_pointer_points_to_stops_the_pass(self):
+        with scratch_sycl(self.HEAD + "void f(dpct::queue_ptr s, sycl::event ready) {\n"
+                          "    s->ext_oneapi_submit_barrier(std::vector<sycl::event>{ready});\n}\n", twin_path=self.PATH) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("a stream's wait of a shape pass 28 does not know", r.stderr)
+
+    def test_a_streams_wait_is_made_once(self):
+        twin = ("void f(dpct::queue_ptr s, dpct::event_ptr e) {\n"
+                "    s->ext_oneapi_submit_barrier({*e});\n}\n")
+        with scratch_sycl(self.HEAD + twin, twin_path=self.PATH) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            once = (root / self.PATH).read_text()
+            self.assertIn("maya::gpuport::stream_wait_event(s, e);\n", once)
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+            self.assertEqual((root / self.PATH).read_text(), once)
 
     def test_a_copy_whose_stream_was_a_choice_gets_the_whole_choice(self):
         self.assert_made(

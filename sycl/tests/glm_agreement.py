@@ -548,16 +548,26 @@ def build_heap_align(out: pathlib.Path) -> pathlib.Path | None:
     return library if library.is_file() else None
 
 
+def split_args(port_gpus: list[int] | None) -> list[str]:
+    """The engine's arguments for a split of the model's layers over the port's cards (--port-gpus 0,1): what
+    serve/server.py writes for several GPUs. The engine takes no list of cards - the runtime sees them through
+    ONEAPI_DEVICE_SELECTOR (engine_environments) - and stops at --gpus with "unknown argument"; none on one card."""
+    return ["--layer-split", "auto"] if port_gpus else []
+
+
 def engine_environments(port: pathlib.Path, reference: pathlib.Path, device: int, cpu_lane: str,
-                        heap_align: pathlib.Path | None = None) -> dict[str, tuple[pathlib.Path, dict[str, str]]]:
+                        heap_align: pathlib.Path | None = None,
+                        port_gpus: list[int] | None = None) -> dict[str, tuple[pathlib.Path, dict[str, str]]]:
     """Each build's binary and the environment its engine runs in. The processor lane is the same on both sides. The
     reference is maya's HIP build on its device 0, with `heap_align` loaded before it (see build_heap_align); when it
     names the port's own binary, it is the port again, on the port's card, without the library, and the comparison says
-    whether the port repeats itself."""
+    whether the port repeats itself.  `port_gpus` names the port's cards (--port-gpus): the runtime sees those for the
+    port, which splits the model's layers over them (split_args), while the reference stays on the one card `device`."""
     lane = {} if cpu_lane == "auto" else {"MAYA_GLM_CPU_LANE": cpu_lane}
-    sycl = {"ONEAPI_DEVICE_SELECTOR": f"level_zero:{device}", "SYCL_CACHE_PERSISTENT": "0"}
+    one = {"ONEAPI_DEVICE_SELECTOR": f"level_zero:{device}", "SYCL_CACHE_PERSISTENT": "0"}
+    sycl = dict(one, ONEAPI_DEVICE_SELECTOR="level_zero:" + ",".join(str(g) for g in port_gpus)) if port_gpus else one
     on_port = reference.resolve() == port.resolve()
-    reference_env = dict(sycl if on_port else {"HIP_VISIBLE_DEVICES": "0"}, **lane)
+    reference_env = dict(one if on_port else {"HIP_VISIBLE_DEVICES": "0"}, **lane)
     if heap_align is not None and not on_port:
         reference_env["LD_PRELOAD"] = f"{heap_align} {os.environ.get('LD_PRELOAD', '')}".strip()
     return {"port": (port, dict(sycl, **lane)), "reference": (reference, reference_env)}
@@ -646,6 +656,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reference", type=pathlib.Path, required=True, help="maya's HIP build of the same sources")
     ap.add_argument("--out", type=pathlib.Path, required=True)
     ap.add_argument("--device", type=int, default=0, help="the port's card: ONEAPI_DEVICE_SELECTOR=level_zero:<n>")
+    ap.add_argument("--port-gpus", default=None,
+                    help="the port's cards (0,1): its engine splits the model's layers over them (--layer-split auto) "
+                         "and the runtime sees just those cards; the reference stays "
+                         "on --device, which must be one of them (a split against the port on one card)")
     ap.add_argument("--cpu-lane", default="0", help="MAYA_GLM_CPU_LANE for both engines: the processor lane's threads, "
                     "0 off, auto maya's own calibration (the lane's share then depends on timing)")
     ap.add_argument("--run-seconds", type=int, default=RUN_SECONDS, help="a longer engine run is ended and counts as failed")
@@ -680,17 +694,29 @@ def main(argv: list[str] | None = None) -> int:
     if a.restarts > 0 and a.probe is None:
         print("glm agreement: --restarts needs --probe <build>/sycl_probe", file=sys.stderr)
         return 2
+    port_gpus = None
+    if a.port_gpus:
+        try:
+            port_gpus = [int(x) for x in a.port_gpus.split(",") if x.strip()]
+        except ValueError:
+            print(f"glm agreement: --port-gpus takes card numbers, e.g. 0,1, not {a.port_gpus!r}", file=sys.stderr)
+            return 2
+        if len(port_gpus) < 2 or len(set(port_gpus)) != len(port_gpus) or a.device not in port_gpus:
+            print("glm agreement: --port-gpus names two cards or more, each once, and among them the reference's card "
+                  "(--device)", file=sys.stderr)
+            return 2
     free_at_start = free_gib(a.probe, a.device) if a.probe is not None else -1.0
     restarts_made = 0
 
-    side = {"prefill": a.prefill}  # the prompt chunk of the build the loop is on
+    side = {"prefill": a.prefill, "split": []}  # the prompt chunk of the build the loop is on; the port's split, if one
 
     def run(exe: pathlib.Path, pack: pathlib.Path, max_context: int, env_extra: dict[str, str], args: list[str],
             log: pathlib.Path, seconds: int = RUN_SECONDS) -> tuple[int, str, float, list[str]]:
         nonlocal restarts_made
         ready = ((lambda: card_ready(a.probe, a.device, free_at_start)) if a.probe is not None else (lambda: False))
-        rc, out, took, cmd, made = run_engine_restarting(a.restarts, ready, exe, pack, max_context, env_extra, args, log,
-                                                          seconds, functools.partial(run_engine, prefill=side["prefill"]))
+        rc, out, took, cmd, made = run_engine_restarting(a.restarts, ready, exe, pack, max_context, env_extra,
+                                                          [*side["split"], *args], log, seconds,
+                                                          functools.partial(run_engine, prefill=side["prefill"]))
         restarts_made += made
         if made:
             print(f"glm agreement: {log.name}: restarted after {made} stall(s)", flush=True)
@@ -700,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     heap_align = None if a.no_heap_align else build_heap_align(a.out)
     if heap_align is None and not a.no_heap_align:
         print("glm agreement: hip_heap_align.c could not be built: the reference runs without it", flush=True)
-    builds = engine_environments(a.port, a.reference, a.device, a.cpu_lane, heap_align)
+    builds = engine_environments(a.port, a.reference, a.device, a.cpu_lane, heap_align, port_gpus)
     prompts: dict[str, list[int]] = {}
     for p in LONG_PROMPTS:
         ids = encode_prompt(tok, chat, p["messages"])
@@ -722,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     for build, (exe, env_extra) in builds.items():
         side["prefill"] = prefill_of(build, a.prefill, a.reference_prefill)
+        side["split"] = split_args(port_gpus) if build == "port" else []
         if not exe.is_file():
             print(f"glm agreement: {exe} is not there", file=sys.stderr)
             return 2
@@ -786,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
               "whole_positions": a.whole_positions, "decode_positions": a.decode_positions, "new": a.new, "cpu_lane": a.cpu_lane,
               "prefill": a.prefill, "reference_prefill": a.reference_prefill,
               "run_seconds": a.run_seconds, "restarts": restarts_made, "probe": None if a.probe is None else str(a.probe),
-              "reference_is_port": a.reference.resolve() == a.port.resolve(),
+              "reference_is_port": a.reference.resolve() == a.port.resolve(), "port_gpus": port_gpus,
               "thresholds": {"top1_min": TOP1_MIN, "dlogprob_max": DLOGPROB_MAX, "min_prompt_tokens": MIN_PROMPT_TOKENS,
                              "floor_se": FLOOR_SE, "loss_se": LOSS_SE, "expert_check_ratio": EXPERT_CHECK_RATIO,
                              "seam_max": SEAM_MAX},

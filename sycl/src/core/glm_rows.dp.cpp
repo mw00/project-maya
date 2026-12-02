@@ -1003,7 +1003,7 @@ bool Glm5Model::multi_issue_rows(const int* seqs, const int32_t* tokens,
         dpct::select_device(B->dev_);
         for (int i = 0; i < n; ++i) {
             SeqCtx& ca = tail->seq_[(size_t) seqs[i]];
-            (B->fast_->cs)->ext_oneapi_submit_barrier({*ca.ev_hop});
+            maya::gpuport::stream_wait_event(B->fast_->cs, ca.ev_hop);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             B->fast_->cs->memcpy(nxt[i].state, ca.hop_h, hop);
         }

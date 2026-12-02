@@ -421,11 +421,9 @@ bool Glm5Model::mtpw_part(const int* seqs, const int* counts, int n, const int32
             // one wait a row: this part's row t waits the row t of the part before, not the whole window behind
             // its own events - the rows of the parts pipeline
             for (int t = 0; t < counts[c] && !prev->mtpw_->ev_row.empty(); ++t)
-                s->ext_oneapi_submit_barrier(
-                    {*prev->mtpw_->ev_row[(size_t)sq * (size_t)W + (size_t)t]});
+                maya::gpuport::stream_wait_event(s, prev->mtpw_->ev_row[(size_t)sq * (size_t)W + (size_t)t]);
             if (prev->mtpw_->ev_row.empty())
-                s->ext_oneapi_submit_barrier(
-                    {*prev->mtpw_->ev_hop[(size_t)sq]});
+                maya::gpuport::stream_wait_event(s, prev->mtpw_->ev_hop[(size_t)sq]);
             for (int t = 0; t < counts[c]; ++t)
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                 s->memcpy(rw[row + t].res,

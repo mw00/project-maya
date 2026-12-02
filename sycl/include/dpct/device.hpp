@@ -23,6 +23,7 @@
 #include <sstream>
 #include <stack>
 #include <sycl/sycl.hpp>
+#include "maya/sycl_event_record.hpp"
 #include <thread>
 #include <vector>
 #if defined(__linux__)
@@ -1000,6 +1001,7 @@ inline void sync_barrier(sycl::event *event_ptr,
 #endif
   dpct::detail::keep_recorded_event(std::move(*event_ptr));
   *event_ptr = std::move(recorded);
+  maya::gpuport::note_event_record(event_ptr, *queue);
 }
 
 static inline unsigned int push_device_for_curr_thread(unsigned int id) {

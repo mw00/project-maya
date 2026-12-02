@@ -464,6 +464,14 @@ if(MAYA_SYCL_PARITY)
     add_test(NAME held_memory_test COMMAND held_memory_test)
     set_tests_properties(held_memory_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # the port's own: a stream's wait on another card's event (include/maya/sycl_queue.hpp, stream_wait_event; tools/
+    # fixups.py, pass 28), which a layer split's hop between two parts stands on. It needs two GPUs and no model, and
+    # skips where there is one.
+    add_executable(stream_wait_event_test tests/stream_wait_event.cpp)
+    target_link_libraries(stream_wait_event_test PRIVATE maya_sycl_kernels)
+    add_test(NAME stream_wait_event_test COMMAND stream_wait_event_test)
+    set_tests_properties(stream_wait_event_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # --- the DeepSeek engine's GPU tests (the label sycl_ds4) ---------------------------------------------
     # maya's own, on twins of their sources, as maya registers them (root CMakeLists.txt): ds4_gguf_test, which maya
     # builds without a ctest of its own (its lanes are run by hand, docs/SETTINGS.md), ds4_route_count, and

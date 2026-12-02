@@ -7705,7 +7705,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo &io, bool pred, int n_ah,
             return;
         }
         dpct::sync_barrier(F->ev_pred, s);
-        (F->ps)->ext_oneapi_submit_barrier({*F->ev_pred});
+        maya::gpuport::stream_wait_event(F->ps, F->ev_pred);
         if (!glmtier::prefetch(F->tier.get(), md, il + 1, F->ps)) gf::moe_prefetch(md, F->L[(size_t) il + 1].blob, F->ps);   // glm-dsa B8.4
         dpct::sync_barrier(F->ev_pf, F->ps);
     };
@@ -7733,7 +7733,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo &io, bool pred, int n_ah,
         if (F->pf_ce)
             gf::moe_pf_wait((const unsigned int*) (F->pf_n_buf[(il - 1) & 1] + 4), F->pf_flag_d, s);
         else
-            s->ext_oneapi_submit_barrier({*F->ev_pf_prev});
+            maya::gpuport::stream_wait_event(s, F->ev_pf_prev);
     }
     pf_pending = false;
     if (Ly.exl3) {
@@ -8121,7 +8121,7 @@ bool Glm5Model::fast_token(int32_t token, std::string &err) try {
         /* DPCT1093: The "B->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(B->dev_);
         B->pos_ = pos_;
-        (FB->cs)->ext_oneapi_submit_barrier({*FA->ev_hop});
+        maya::gpuport::stream_wait_event(FB->cs, FA->ev_hop);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         FB->cs->memcpy(B->state_, FA->hop_h, hop);
         if (!B->fast_layers(p, true, err)) return false;
@@ -8973,7 +8973,7 @@ bool Glm5Model::hop_to_next(Glm5Model* B, int64_t p, std::string& err) {
     /* DPCT1093: The "B->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(B->dev_);
     B->pos_ = p + 1;
-    (FB->cs)->ext_oneapi_submit_barrier({*FA->ev_hop});
+    maya::gpuport::stream_wait_event(FB->cs, FA->ev_hop);
     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
     FB->cs->memcpy(B->state_, FA->hop_h, hop);
     return B->fast_layers(p, true, err);
@@ -9154,7 +9154,7 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
             if (Fm->prof_on) Fm->collect();
             if (!m->fast_boundary(err)) return false;
             m->pos_ = p + 1;
-            (Fm->cs)->ext_oneapi_submit_barrier({*prev->spec_ev_hop_[hsl]});
+            maya::gpuport::stream_wait_event(Fm->cs, prev->spec_ev_hop_[hsl]);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             Fm->cs->memcpy(m->state_, prev->spec_hop_h_[hsl], hop);
             if (!m->fast_layers(p, true, err)) return false;
@@ -9223,7 +9223,7 @@ bool Glm5Model::spec_tail(Glm5Model *head, int64_t p, std::string &err) try {
     // enqueue this first tail part's (CUDA2's) layers BEFORE syncing the later tail parts (CUDA3): CUDA3 is busy
     // running fast_mtp for ~1.8 ms, and enqueueing CUDA2 first lets CUDA2 run its layers simultaneously with CUDA3's
     // fast_mtp pass
-    (F->cs)->ext_oneapi_submit_barrier({*head->spec_ev_hop_[sl]});
+    maya::gpuport::stream_wait_event(F->cs, head->spec_ev_hop_[sl]);
     if (sprof) dpct::sync_barrier(spec_ev_[0], F->cs);
     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
     F->cs->memcpy(state_, head->spec_hop_h_[sl], hop);
@@ -9268,7 +9268,7 @@ bool Glm5Model::spec_tail(Glm5Model *head, int64_t p, std::string &err) try {
             if (FB->prof_on) FB->collect();
             if (!next->fast_boundary(err)) return false;
             next->pos_ = p + 1;
-            (FB->cs)->ext_oneapi_submit_barrier({*FA->ev_hop});
+            maya::gpuport::stream_wait_event(FB->cs, FA->ev_hop);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             FB->cs->memcpy(next->state_, FA->hop_h, hop);
             if (!next->fast_layers(p, true, err)) return false;
@@ -9361,7 +9361,7 @@ bool Glm5Model::spec_hop_in(Glm5Model* A, int64_t p, bool prof, std::string& err
     /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(dev_);
     pos_ = p + 1;
-    (FB->cs)->ext_oneapi_submit_barrier({*A->fast_->ev_hop});
+    maya::gpuport::stream_wait_event(FB->cs, A->fast_->ev_hop);
     if (prof) dpct::sync_barrier(spec_ev_[0], FB->cs);
     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
     FB->cs->memcpy(state_, A->fast_->hop_h,
@@ -9413,7 +9413,7 @@ bool Glm5Model::spec_tail_front(Glm5Model* head, int64_t p, std::string& err) {
     }
     /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(dev_);
-    (F->cs)->ext_oneapi_submit_barrier({*head->spec_ev_hop_[sl]});
+    maya::gpuport::stream_wait_event(F->cs, head->spec_ev_hop_[sl]);
     if (sprof) dpct::sync_barrier(spec_ev_[0], F->cs);
     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
     F->cs->memcpy(state_, head->spec_hop_h_[sl],

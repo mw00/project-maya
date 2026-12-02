@@ -160,8 +160,8 @@ class SyclSetupTests(unittest.TestCase):
         self.assertEqual(said(say), "  Intel GPUs:     GPU 0 (Intel Arc Pro B60, 24 GB) at 0000:03:00.0 - can be used "
                          "    GPU 2 (Intel Arc Pro B60, 24 GB) at 0000:13:00.0 - can be used "
                          "    Intel Arc A770M (16 GB) at 0000:0d:00.0, sysfs card3 - cannot be used (Maya's SYCL port is compiled "
-                         "for the Arc Pro B60)     (Maya's SYCL backend runs on one Intel GPU so far: GPU 0, the first; "
-                         "--gpu N picks another)")
+                         "for the Arc Pro B60)     (Maya's SYCL backend runs on one Intel GPU by default: GPU 0, the first; "
+                         "--gpu N picks another, --gpus 0,2 splits the model's layers across the cards)")
         self.assertEqual([(g["index"], g["sysfs"], g["pci"]) for g in pc["gpus"]], [(0, 10, "0000:03:00.0")])
         self.assertEqual(pc, {"backend": "sycl", "gpus": pc["gpus"], "archs": [], "oneapi": str(m.oneapi)})
         self.assertEqual(maya.EXE, m.root / "build-sycl-aot/maya")
@@ -190,9 +190,23 @@ class SyclSetupTests(unittest.TestCase):
             maya.check_pc(m.a)
         self.assertIn("[X]  GPU 1 cannot be used", said(stopped))
         self.assertIn("use one of: 0, 2", said(stopped))
-        m.a.gpu, m.a.gpus = None, "0,2"
-        with patch.object(maya, "say"), self.assertRaises(SystemExit):
-            maya.check_pc(m.a)
+        m.a.gpu, m.a.gpus = None, "0,2"                         # a layer split over the two cards, in the order given
+        with patch.object(maya, "say"), patch.object(maya, "ok") as noted:
+            pc = maya.check_pc(m.a)
+        self.assertEqual([(g["index"], g["sysfs"]) for g in pc["gpus"]], [(0, 10), (2, 2)])
+        self.assertIn(
+            "using GPU 0 (Intel Arc Pro B60, 24 GB) at 0000:03:00.0 + GPU 2 (Intel Arc Pro B60, 24 GB) at "
+            "0000:13:00.0 - a layer split over 2 cards - experimental SYCL: GLM-5.3-Flash and "
+            "DeepSeek-V4.1-Flash-1017, text only, one conversation at a time", said(noted))
+        for asked, refused in (("0,1", "[X]  GPU 1 cannot be used"), ("0,0", "each number once"),
+                              ("x", "--gpus takes GPU numbers"), ("0,x", "--gpus takes GPU numbers")):
+            m.a.gpus = asked
+            with patch.object(maya.S, "say") as stopped, self.assertRaises(SystemExit):
+                maya.check_pc(m.a)
+            self.assertIn(refused, said(stopped), asked)
+        m.a.gpus, m.a.gpu = "2,0", None                        # the cards in the order given
+        self.assertEqual([(g["index"], g["sysfs"]) for g in maya.check_pc(m.a)["gpus"]], [(2, 2), (0, 10)])
+        m.a.gpus = None
 
     def test_a_card_the_runtime_does_not_list_is_said_so(self):
         m = self.machine()
@@ -367,6 +381,15 @@ class SyclSetupTests(unittest.TestCase):
             self.assertEqual(maya.main(), 0)
         self.assertIn("This PC can run Maya on Intel (SYCL: experimental, text only). Run ./maya.sh --backend sycl "
                       "--gpu 0 to set it up.", said(say))
+
+    def test_check_with_two_cards_names_the_split_in_the_setup_it_names(self):
+        with patch.object(maya, "configs", return_value=[]), patch.dict(os.environ, MAYA_SH="1"), \
+             patch.object(sys, "argv", ["maya.py", "--backend", "sycl", "--gpus", "0,2", "--check"]), \
+             patch.object(maya, "check_pc", return_value={"backend": "sycl", "gpus": [{"index": 0}, {"index": 2}]}), \
+             patch.object(maya, "say") as say:
+            self.assertEqual(maya.main(), 0)
+        self.assertIn("Run ./maya.sh --backend sycl --gpus 0,2 to set it up.", said(say))
+
 
 
 if __name__ == "__main__":

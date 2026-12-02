@@ -1,6 +1,7 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "maya/sycl_queue.hpp"
 #include <cmath>
     // ---- MAYA_MIXED_HELPER: a helper in another engine (two GPUs of two
     // vendors on one PC, Linux) ---- The lead (DS4_RHELPER=<name>: a CUDA
@@ -679,7 +680,7 @@
             const size_t r0 = (size_t) p * P;
             const int n = std::min(P, T - (int) r0);
             CK(DPCT_CHECK_ERROR(
-                s->ext_oneapi_submit_barrier({*rh_pev_in[(size_t)p]})));
+                maya::gpuport::stream_wait_event(s, rh_pev_in[(size_t)p])));
             c.x = x0 + r0 * D, c.acc = a0 + r0 * D, c.rw = w0 + r0 * kPicks, c.ridx = i0 + r0 * kPicks;
             x3::rows_f16(c.x, D, nullptr, n, D, c.x16, s);
             moe_sort(c.ridx, n, l.k_exp, rh_pvs, nv, c.bounds, c.row_tok, c.pos, s);
@@ -692,8 +693,7 @@
                  /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
                  DPCT_CHECK_ERROR(
                      dpct::sync_barrier(rh_pev_done[(size_t)p], s)) == 0 &&
-                 DPCT_CHECK_ERROR((rh_pco)->ext_oneapi_submit_barrier(
-                     {*rh_pev_done[(size_t)p]})) == 0 &&
+                 DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(rh_pco, rh_pev_done[(size_t)p])) == 0 &&
                  /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                  DPCT_CHECK_ERROR(
                      rh_pco->memcpy(rh_base + rh_off_pout + r0 * D * 4, c.acc,

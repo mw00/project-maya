@@ -910,8 +910,9 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(env["ONEAPI_DEVICE_SELECTOR"], "level_zero:2")
         self.assertEqual({k: v for k, v in env.items() if k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")},
                          {k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") if k in os.environ})
+        # two cards: the backend named once (the runtime refuses it repeated: "Too many colons")
         self.assertEqual(child_env({"gpu": [0, 2], "backend": "sycl"})["ONEAPI_DEVICE_SELECTOR"],
-                         "level_zero:0,level_zero:2")
+                         "level_zero:0,2")
 
 
 class RecordingPrompt(MockEngine):

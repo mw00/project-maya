@@ -596,7 +596,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
     auto fetch = [&](size_t i) -> bool {
         const int k = (int) (i % 2);
         VK(DPCT_CHECK_ERROR(
-            cs->ext_oneapi_submit_barrier({*(dpct::event_ptr)used_[k]})));
+            maya::gpuport::stream_wait_event(cs, (dpct::event_ptr)used_[k])));
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         VK(DPCT_CHECK_ERROR(cs->memcpy(slot_[k], pcs[i].host, pcs[i].n * 2)));
         /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
@@ -608,8 +608,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
     auto take = [&]() -> const uint16_t* {   // the next piece's slot, once its copy is in (the one after it started)
         const int k = (int) (pi % 2);
         if (pi + 1 < pcs.size() && !fetch(pi + 1)) return nullptr;
-        if (DPCT_CHECK_ERROR(s->ext_oneapi_submit_barrier(
-                {*(dpct::event_ptr)copied_[k]})) != 0) {
+        if (DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(s, (dpct::event_ptr)copied_[k])) != 0) {
             err = "vision: waiting for a weight copy failed";
             return nullptr;
         }

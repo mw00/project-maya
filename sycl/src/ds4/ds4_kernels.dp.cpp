@@ -8426,7 +8426,7 @@ void allreduce_dma(float *x, int n, const ArGroup &a, int mi, unsigned seq,
         auto rfp = [&](int p) { return a.bflags + ((size_t) slot * kArBlocks + p) * 8; };
         auto sfp = [&](int p) { return a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8; };
         dpct::sync_barrier(aux->ev[0], s);
-        (aux->s2)->ext_oneapi_submit_barrier({*aux->ev[0]});
+        maya::gpuport::stream_wait_event(aux->s2, aux->ev[0]);
         for (int p = 0; p < kArPieces; ++p) {
             int p0, p1, q0, q1;
             piece(p, p0, p1, q0, q1);
@@ -8454,7 +8454,7 @@ void allreduce_dma(float *x, int n, const ArGroup &a, int mi, unsigned seq,
         for (int p = 0; p < kArPieces; ++p) {
             int p0, p1, q0, q1;
             piece(p, p0, p1, q0, q1);
-            (aux->s2)->ext_oneapi_submit_barrier({*aux->ev[1 + p]});
+            maya::gpuport::stream_wait_event(aux->s2, aux->ev[1 + p]);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             if (q1 > q0)
                 aux->s2->memcpy(hsum + q0, own + q0, (size_t)(q1 - q0) * 8);
@@ -8729,7 +8729,7 @@ void allreduce_host(float *x, int n, const ArGroup &a, const HostReducer &hr,
                std::max(1, std::min(1024, cdiv(n4, kThreads))), kThreads, 0, s,
                (const sycl::float4 *)x, n4, own);
     dpct::sync_barrier(aux.ev[0], s);
-    (aux.s2)->ext_oneapi_submit_barrier({*aux.ev[0]});
+    maya::gpuport::stream_wait_event(aux.s2, aux.ev[0]);
     for (int p = 0; p < NP; ++p) {
         const int p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */

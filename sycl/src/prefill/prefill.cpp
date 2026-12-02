@@ -1299,8 +1299,7 @@ bool Prefill::run(const int64_t *tokens, int64_t n, int64_t pos0,
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(
-                    {*m.used[sl]});
+                if (m.stage_live[sl]) maya::gpuport::stream_wait_event(m.copy, m.used[sl]);
                 if (en.job < 0) {
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                     m.copy->memcpy(m.stage_dev[sl], en.blob, bytes);
@@ -1355,8 +1354,7 @@ bool Prefill::run(const int64_t *tokens, int64_t n, int64_t pos0,
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                    if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(
-                        {*m.used[sl]});
+                    if (m.stage_live[sl]) maya::gpuport::stream_wait_event(m.copy, m.used[sl]);
                     if (en.job < 0) {
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                         m.copy->memcpy(m.stage_dev[sl], en.blob, bytes);
@@ -1821,8 +1819,7 @@ bool Prefill::run(const int64_t *tokens, int64_t n, int64_t pos0,
                         if (direct && !b) { err = "prefill: expert source has no blob"; return false; }
                         if (direct) {
                             // DMA straight from the page-locked arena: the copy stream only waits for the slot
-                            if (m.stage_live[sl])(m.copy)
-                                ->ext_oneapi_submit_barrier({*m.used[sl]});
+                            if (m.stage_live[sl]) maya::gpuport::stream_wait_event(m.copy, m.used[sl]);
                             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                             m.copy->memcpy(m.stage_dev[sl], b,
                                            (size_t)lay.blob_bytes(l));
@@ -1830,8 +1827,7 @@ bool Prefill::run(const int64_t *tokens, int64_t n, int64_t pos0,
                         } else {
                             // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                             const uint8_t* hb = m.stager->wait(job_of[j]);
-                            if (m.stage_live[sl])(m.copy)
-                                ->ext_oneapi_submit_barrier({*m.used[sl]});
+                            if (m.stage_live[sl]) maya::gpuport::stream_wait_event(m.copy, m.used[sl]);
                             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                             m.copy->memcpy(m.stage_dev[sl], hb,
                                            (size_t)lay.blob_bytes(l));
@@ -1963,8 +1959,7 @@ bool Prefill::run(const int64_t *tokens, int64_t n, int64_t pos0,
                                 if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1)) return false;
                             } else {
                                 pt.mark(kPfWaitCopy, cs);
-                                (m.cs)->ext_oneapi_submit_barrier(
-                                    {*m.copied[stage_of[j]]});
+                                maya::gpuport::stream_wait_event(m.cs, m.copied[stage_of[j]]);
                                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
                             }
                         }
@@ -1996,8 +1991,7 @@ bool Prefill::run(const int64_t *tokens, int64_t n, int64_t pos0,
                                 const int sl = (int) (k % (size_t) m.ring);
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k);
-                                (m.cs)->ext_oneapi_submit_barrier(
-                                    {*m.copied[sl]});
+                                maya::gpuport::stream_wait_event(m.cs, m.copied[sl]);
                                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                                 consumed = ++k;
                                 give_back(consumed);

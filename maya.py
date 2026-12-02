@@ -1706,10 +1706,20 @@ def check_sycl_pc(a, family: str) -> dict:
         usable.append(g)
         say(f"    {gpu_label(g)} at {g['pci']} - can be used")
     byid = {g["index"]: g for g in usable}
-    if a.gpus:
-        fail("--gpus: Maya's SYCL backend runs on one Intel GPU so far", "one card: --gpu N")
-    if a.gpu is not None and a.gpu not in byid:
-        fail(f"GPU {a.gpu} cannot be used", "use one of: " + ", ".join(str(n) for n in sorted(byid)))
+    # --gpu / --gpus: the cards the model runs on, one or a layer split, as on CUDA and HIP, in the order given.  (A
+    # split's hop between the parts goes through a host wait in the port: sycl/README.md, pass 28.)
+    want = None
+    if a.gpus or a.gpu is not None:
+        try:
+            want = [int(x) for x in str(a.gpus).split(",") if x.strip()] if a.gpus else [a.gpu]
+        except ValueError:
+            fail(f"--gpus takes GPU numbers as --check numbers them, e.g. --gpus 0,1, not {a.gpus!r}")
+        if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
+            fail(f"Maya runs on one Intel GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "
+                 "--gpus 0,1,2,3 (each number once)")
+        for i in want:
+            if i not in byid:
+                fail(f"GPU {i} cannot be used", "use one of: " + ", ".join(str(n) for n in sorted(byid)))
     problems = []                                      # (what is wrong, how to fix it): all of them at once
     if oneapi is None:
         problems.append(("oneAPI is not installed (its DPC++ compiler builds the SYCL port, its SYCL runtime runs it)",
@@ -1760,15 +1770,14 @@ def check_sycl_pc(a, family: str) -> dict:
     if not usable:
         fail("none of the Intel GPUs can run Maya's SYCL backend (above)",
              "an Intel Arc Pro B60, or --backend cuda / --backend hip for another vendor's card")
-    if a.gpu is not None:
-        chosen = [byid[a.gpu]]
-    else:
-        if len(usable) > 1:
-            say(f"    (Maya's SYCL backend runs on one Intel GPU so far: GPU {usable[0]['index']}, the first; --gpu N picks "
-                "another)")
-        chosen = usable[:1]
-    ok(f"using {gpu_label(chosen[0])} at {chosen[0]['pci']} - experimental SYCL: GLM-5.3-Flash and "
-       "DeepSeek-V4.1-Flash-1017, text only, one conversation at a time")
+    chosen = [byid[i] for i in want] if want else usable[:1]
+    if want is None and len(usable) > 1:
+        two = ",".join(str(g["index"]) for g in usable[:2])
+        say(f"    (Maya's SYCL backend runs on one Intel GPU by default: GPU {usable[0]['index']}, the first; --gpu N "
+            f"picks another, --gpus {two} splits the model's layers across the cards)")
+    cards = " + ".join(f"{gpu_label(g)} at {g['pci']}" for g in chosen)
+    ok(f"using {cards}" + (f" - a layer split over {len(chosen)} cards" if len(chosen) > 1 else "") +
+       " - experimental SYCL: GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017, text only, one conversation at a time")
     select_build_backend("sycl")
     return {"backend": "sycl", "gpus": chosen, "archs": [], "oneapi": str(oneapi)}
 
@@ -12695,8 +12704,10 @@ def main() -> int:
                     else f"--gpu {pc['gpus'][0]['index']}")
             say(f"HIP prerequisites found. Run {ME} --backend hip {pick} to set it up.")
         elif a.backend == "sycl":
-            say(f"This PC can run Maya on Intel (SYCL: experimental, text only). Run {ME} --backend sycl "
-                f"--gpu {pc['gpus'][0]['index']} to set it up.")
+            pick = (f"--gpus {','.join(str(g['index']) for g in pc['gpus'])}" if len(pc["gpus"]) > 1
+                    else f"--gpu {pc['gpus'][0]['index']}")
+            say(f"This PC can run Maya on Intel (SYCL: experimental, text only). Run {ME} --backend sycl {pick} "
+                "to set it up.")
         else:
             say(f"This PC can run Maya. Run {ME} without --check to set it up.")
         return 0

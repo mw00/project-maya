@@ -196,6 +196,26 @@ class Environments(unittest.TestCase):
         envs = ga.engine_environments(pathlib.Path("/b/maya"), pathlib.Path("/b/./maya"), 1, "14")
         self.assertEqual(envs["reference"], envs["port"])
 
+    def test_a_port_on_two_cards_sees_both_and_splits_the_layers_and_the_reference_stays_on_its_card(self):
+        envs = ga.engine_environments(pathlib.Path("/b/maya"), pathlib.Path("/b/maya"), 1, "0", port_gpus=[0, 1])
+        self.assertEqual(envs["port"], (pathlib.Path("/b/maya"),
+                                          {"ONEAPI_DEVICE_SELECTOR": "level_zero:0,1", "SYCL_CACHE_PERSISTENT": "0",
+                                           "MAYA_GLM_CPU_LANE": "0"}))
+        self.assertEqual(envs["reference"], (pathlib.Path("/b/maya"),
+                                              {"ONEAPI_DEVICE_SELECTOR": "level_zero:1", "SYCL_CACHE_PERSISTENT": "0",
+                                               "MAYA_GLM_CPU_LANE": "0"}))
+        # the engine names no cards: it stopped at --gpus with "unknown argument" (2026-12-02, the first two-card run)
+        self.assertEqual(ga.split_args([0, 1]), ["--layer-split", "auto"])
+        self.assertEqual(ga.split_args(None), [])
+
+    def test_port_cards_that_are_not_two_distinct_numbers_around_the_reference_s_are_refused(self):
+        for asked, why in (("0", "two cards or more"), ("1,1", "each once"), ("0,2", "the reference's card"),
+                           ("1,x", "card numbers")):
+            r = subprocess.run([sys.executable, str(ga.__file__), "--pack", "/p", "--port", "/b/maya",
+                                "--reference", "/b/maya", "--out", "/o", "--device", "1", "--port-gpus", asked],
+                               capture_output=True, text=True)
+            self.assertEqual((r.returncode, why in r.stderr), (2, True), asked)
+
     def test_the_reference_gets_the_heap_align_and_the_port_none(self):
         envs = ga.engine_environments(pathlib.Path("/b/maya"), pathlib.Path("/h/maya"), 0, "0",
                                        pathlib.Path("/o/hip_heap_align.so"))

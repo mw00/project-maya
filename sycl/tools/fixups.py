@@ -522,21 +522,28 @@ edit("include/dpct/device.hpp", replaced(
 edit("include/dpct/device.hpp", replaced(
     "#include <cstdlib>\n",
     "#include <cstdlib>\n#include <deque>\n"))
-edit("include/dpct/device.hpp", replaced(
+TOOL_RECORD = (
     "#ifdef DPCT_PROFILING_ENABLED\n"
     "  *event_ptr = queue->ext_oneapi_submit_barrier();\n"
     "#else\n"
     "  *event_ptr = queue->single_task([=]() {});\n"
     "#endif\n"
-    "}\n",
+    "}\n")
+RECORDED = (
     "#ifdef DPCT_PROFILING_ENABLED\n"
     "  sycl::event recorded = queue->ext_oneapi_submit_barrier();\n"
     "#else\n"
     "  sycl::event recorded = queue->single_task([=]() {});\n"
     "#endif\n"
     "  dpct::detail::keep_recorded_event(std::move(*event_ptr));\n"
-    "  *event_ptr = std::move(recorded);\n"
-    "}\n"))
+    "  *event_ptr = std::move(recorded);\n")
+NOTED = "  maya::gpuport::note_event_record(event_ptr, *queue);\n"
+def kept_record(s: str) -> str:
+    # What follows the record is pass 28's (the note of the device), so the function's closing brace is not looked for.
+    if TOOL_RECORD not in s and RECORDED not in s:
+        raise SystemExit("fixups: neither the tool's record nor the kept one is in the header: the rule is stale")
+    return s.replace(TOOL_RECORD, RECORDED + "}\n")
+edit("include/dpct/device.hpp", kept_record)
 
 # 2f. A stream that stayed null is the in-order queue after the migration, and `if (s) cudaStreamDestroy(s)` is then
 #     `if (s) destroy_queue(s)` with that queue in s: a teardown of a state no prompt had made a stream for destroyed
@@ -970,7 +977,7 @@ for rel in all_sources():
 #     (pass 21), because a header brought in early is a header a later pass cannot add to.
 HEADERS = (("maya/sycl_math.hpp", r"maya::gpuport::(?:fadd_rn|fsub_rn|fmul_rn|fdiv_rn|fmaf_rn|dev_clock64|opaque)\("),
            ("maya/sycl_doorbell.hpp", r"maya::gpuport::(?:sys_load(?:_mapped)?|sys_store(?:_mapped)?|dev_load|dev_store|spin_max)\("),
-           ("maya/sycl_queue.hpp", r"maya::gpuport::(?:q_of|require_gpu|error_name|destroy_queue|pci_bus_id|busy_for|host_arena[a-z_]*|can_register_host_memory)\("),
+           ("maya/sycl_queue.hpp", r"maya::gpuport::(?:q_of|require_gpu|error_name|destroy_queue|pci_bus_id|busy_for|host_arena[a-z_]*|can_register_host_memory|stream_wait_event)\("),
            ("maya/sycl_compiled_out.hpp", r"maya::gpuport::compiled_out(?:<[^>]+>)?\("),
            ("maya/sycl_blas.hpp", r"maya::gpuport::gemm_batch_interleaved\("))
 def bring_headers(s):
@@ -2139,6 +2146,140 @@ def lane_sums_in_order(s: str) -> str:
 
 for rel in all_sources():
     edit(rel, lane_sums_in_order)
+
+# 28. A stream's wait on an event - cudaStreamWaitEvent, which the tool writes as the queue's barrier over the event,
+#     `q->ext_oneapi_submit_barrier({*ev})` - goes through maya::gpuport::stream_wait_event() (sycl/include/maya/
+#     sycl_queue.hpp): the tool's wait where the event was recorded on the stream's own device, the calling thread's
+#     wait where another device recorded it.  CUDA's events belong to the process, and maya's layer split relies on
+#     that: the hop between two parts copies the residual down on the first part's stream, records an event, and the
+#     second part's stream waits for it before the copy up (glm_fast_path; the same in glm_multi, the window and the
+#     speculative rows).  A Level Zero event belongs to the context that recorded it and the port has a context per
+#     device, so the tool's wait put a signal in card 0's memory in front of card 1's engine: a read fault at an
+#     address no allocation owns, and the engine reset, at the first hop of every two-card prompt (2026-11-30).  The
+#     runtime does not say which device an event is, so the record remembers it: the tool library's sync_barrier,
+#     which is what cudaEventRecord came out as, notes the stream's device (sycl/include/maya/sycl_event_record.hpp).
+#     A wait the pass does not know the shape of - several events, or one that is not what a pointer points to - it
+#     stops at rather than leaves on a second device's engine.
+WAIT_CALL = re.compile(r"(?:->|\.)\s*ext_oneapi_submit_barrier\s*\(\s*\{\s*\*")
+OPENING = {")": "(", "]": "[", "}": "{"}
+
+def back_over_pair(s: str, close: int) -> int:
+    """The index of the bracket that the one at close closes."""
+    depth = 0
+    for k in range(close, -1, -1):
+        if s[k] == s[close]:
+            depth += 1
+        elif s[k] == OPENING[s[close]]:
+            depth -= 1
+            if depth == 0:
+                return k
+    raise SystemExit(f"fixups: nothing opens the {s[close]} in {s[max(0, close - 60):close + 1]!r}")
+
+def operand_before(s: str, i: int, floor: int) -> int:
+    """Where the expression starts that the `->` or `.` at i binds to: a name with its `::`, `.` and `->` chains, its
+    indexes and the parentheses of its calls, or a parenthesised operand on its own.  It lies from floor, the start of
+    the code the call is in: a comment above a parenthesised queue ends in a word too (`// fast_mtp pass` over
+    `(F->cs)->ext_oneapi_submit_barrier(...)`, glm_fast_path)."""
+    j = i
+    while j > floor:
+        k = j - 1
+        while k >= floor and s[k].isspace():
+            k -= 1
+        if k < floor:
+            break
+        if s[k] in ")]":
+            j = back_over_pair(s, k)
+            k = j - 1
+            while k >= floor and s[k].isspace():
+                k -= 1
+            # An index or an argument list belongs to the name before it; a parenthesised operand stands on its own,
+            # as in `if (ok)(m.copy)->ext_oneapi_submit_barrier(...)`.
+            if k < floor or not (s[k].isalnum() or s[k] == "_"):
+                break
+        elif s[k].isalnum() or s[k] == "_":
+            while k >= floor and (s[k].isalnum() or s[k] == "_"):
+                k -= 1
+            j = k + 1
+            k = j - 1
+            while k >= floor and s[k].isspace():
+                k -= 1
+            if k >= floor + 1 and s[k - 1:k + 1] in ("::", "->"):
+                j = k - 1
+            elif k >= floor and s[k] == ".":
+                j = k
+            else:
+                break
+        else:
+            break
+    return j
+
+def top_level_comma(expr: str) -> bool:
+    depth = 0
+    for c in expr:
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            return True
+    return False
+
+def waited_event(s: str, brace: int) -> tuple[str, int]:
+    """The event the braces at brace hold a pointer to, and where the call ends."""
+    depth = 0
+    for k in range(brace, len(s)):
+        if s[k] in "([{":
+            depth += 1
+        elif s[k] in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+    else:
+        raise SystemExit(f"fixups: the braces of a wait do not close in {s[brace:brace + 90]!r}")
+    inner = s[brace + 1:k].strip()
+    if top_level_comma(inner):
+        raise SystemExit(f"fixups: a stream's wait on several events, which pass 28 does not know: {s[brace:k + 1]!r}")
+    end = k + 1
+    while end < len(s) and s[end].isspace():
+        end += 1
+    if end == len(s) or s[end] != ")":
+        raise SystemExit(f"fixups: a barrier with more than the event list after it: {s[brace:end + 1]!r}")
+    return inner[1:].strip(), end + 1
+
+def stream_waits(s: str) -> str:
+    live = live_code_spans(s)
+
+    out, at = [], 0
+    for m in WAIT_CALL.finditer(s):
+        span = next(((a, b) for a, b in live if a <= m.start() < b), None)
+        if span is None:
+            continue
+        start = operand_before(s, m.start(), span[0])
+        queue = s[start:m.start()].rstrip()
+        if queue[0] == "(" and back_over_pair(s, start + len(queue) - 1) == start:
+            queue = queue[1:-1]
+        event, end = waited_event(s, s.rfind("{", m.start(), m.end()))
+        out.append(s[at:start])
+        out.append((" " if start > 0 and s[start - 1] == ")" else "") +
+                   f"maya::gpuport::stream_wait_event({queue}, {event})")
+        at = end
+    out.append(s[at:])
+    return "".join(out)
+
+def no_wait_of_another_shape(s: str) -> str:
+    for m in re.finditer(r"ext_oneapi_submit_barrier\s*\(\s*[^)\s]", s):
+        if any(a <= m.start() < b for a, b in live_code_spans(s)):
+            raise SystemExit(f"fixups: a stream's wait of a shape pass 28 does not know: {s[m.start():m.start() + 90]!r}")
+    return s
+
+for rel in all_sources():
+    edit(rel, stream_waits)
+    edit(rel, no_wait_of_another_shape)
+
+edit("include/dpct/device.hpp", replaced(
+    "#include <sycl/sycl.hpp>\n",
+    "#include <sycl/sycl.hpp>\n#include \"maya/sycl_event_record.hpp\"\n"))
+edit("include/dpct/device.hpp", lambda s: s.replace(RECORDED + "}\n", RECORDED + NOTED + "}\n"))
 
 # 15, applied: once the last pass that names a helper has run.
 for rel in all_sources():

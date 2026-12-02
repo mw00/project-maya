@@ -367,7 +367,7 @@ int tile_acquire(DsaRef &R, std::string &err) try {
                      R.ev_issue[b], &dpct::get_in_order_queue())),
                  "tile issue event", err) ||
         !cuda_ok(DPCT_CHECK_ERROR(
-                     (R.s_dq)->ext_oneapi_submit_barrier({*R.ev_issue[b]})),
+                     maya::gpuport::stream_wait_event(R.s_dq, R.ev_issue[b])),
                  "tile issue wait", err))
         return -1;
     return b;
@@ -393,8 +393,7 @@ catch (sycl::exception const &exc) {
 
 bool tile_wait(DsaRef &R, int b, std::string &err) try {
     return cuda_ok(
-        DPCT_CHECK_ERROR(dpct::get_in_order_queue().ext_oneapi_submit_barrier(
-            {*R.ev_ready[b]})),
+        DPCT_CHECK_ERROR(maya::gpuport::stream_wait_event(dpct::get_in_order_queue(), R.ev_ready[b])),
         "tile ready wait", err);
 }
 catch (sycl::exception const &exc) {

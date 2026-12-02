@@ -15,14 +15,16 @@ on this port.
   twin stops the configure, naming all of them and the command that makes them. Every source of the port's targets,
   twin or not, is written to `<build>/sycl-units.txt`: the list of the one tool run that makes the twins.
 - `include/dpct/` - Intel's SYCLomatic 2025.3 helper headers, vendored (Apache 2.0 with LLVM exceptions,
-  `LICENSE.TXT`). `tools/fixups.py` changes five places in them: the capability the helpers assume (`dpct.hpp`),
+  `LICENSE.TXT`). `tools/fixups.py` changes six places in them: the capability the helpers assume (`dpct.hpp`),
   and in `device.hpp` the capability a device reports at run time, the lifetime of the one device manager, the event
   `sync_barrier` records again on a stream (pass 2e: the one recorded before is kept by the thread that recorded it,
   the newest 512, because this runtime hands a released event to the next command at once while a stream's wait for
   the old record may still be queued on the device; maya-ds4's prompt in chunks stopped for good on it, see "What the
   port assumes about the device"), and `destroy_queue()`, which leaves the device's own two queues alone (pass 2f: a
   null stream is the in-order queue after the migration, and a teardown's `if (s) destroy_queue(s)` met it in every
-  stream no prompt had made; destroyed, the next use of it was a jump through freed memory). The tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
+  stream no prompt had made; destroyed, the next use of it was a jump through freed memory). In the same function the
+  record notes the device of the stream it was made on (pass 28: a stream's wait on another device has to know it).
+  The tool's BLAS wrappers (`blas*.hpp`) are as they came: their calls go through oneMKL, so everything that compiles or
   links `maya_sycl_engine` does so with `-qmkl=sequential`.
 - `include/maya/` - the port's own headers, and the project headers the tool had to change. First on the include
   path, so a header here shadows its `../include/maya` namesake.
@@ -99,8 +101,10 @@ bash sycl/tools/build.sh -j 12 all
 ctest --test-dir build-sycl -R 'sycl_(fixups|migrate|sources)_selftest' --output-on-failure
 ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_parity --output-on-failure
 cmake --build build-sycl --target maya                  # the engine, and its program
-cmake --build build-sycl --target glm_layer_graph_test glm_model_test glmd_ref_parity glmd_width_gpu_test held_memory_test
+cmake --build build-sycl --target glm_layer_graph_test glm_model_test glmd_ref_parity glmd_width_gpu_test held_memory_test \\
+    stream_wait_event_test
 ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir build-sycl -L sycl_glm --output-on-failure
+ctest --test-dir build-sycl -R stream_wait_event_test --output-on-failure    # with both cards visible to the runtime
 ```
 
 - `MAYA_SYCL_ENGINE` (ON) builds the engine besides the parity programs: `maya_sycl_engine` (the CUDA build's
@@ -112,6 +116,10 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_CACHE_PERSISTENT=0 ctest --test-dir bui
   `glmd_width_gpu_test`. Each ends with 77, a skip to ctest, when no GPU is visible to it. The port's own
   `held_memory_test` has the label too: the RAM tier's held host memory on the card (odd sizes, the card's read of a
   pattern against the processor's sum, freed and taken again), which ends with 77 where that memory cannot be held.
+  So does the port's own `stream_wait_event_test`: a stream's wait on another card's event (`stream_wait_event`,
+  what a layer split's hop between two parts stands on), four hand-overs of 64 MiB - one card's second stream, two
+  cards from the recording thread, two cards from another thread, and the other way round - whose rows must be the
+  first card's; it ends with 77 where the runtime sees one card, so run it without the selector's one card.
 - The reference agreement on the real pack is `tests/glm_agreement.py`: four requests of 512+ tokens and four short
   ones, rendered through the pack's chat template with maya's tokenizer, run through this port's `maya` and through
   maya's HIP build with the arguments maya.py hands them, one engine at a time (a run pins 47.4 GB). Each long prompt
@@ -206,7 +214,7 @@ python3 sycl/tools/coverage.py
 - `build-sycl/sycl-units.txt` is the configure's: every source of the port's targets, by maya's name (166 on
   2026-11-26; 186 with `src/ds4` and its three GPU tests, 2026-11-30), a host unit whether it has a twin or not. A host unit the tool changed has a twin (`X.cpp.dp.cpp`
   in its output, `sycl/src/X.cpp` in the tree); one it had nothing to change is compiled from maya's tree, and a twin
-  an earlier run left of it is removed. The exception is a unit that reaches a migrated header lying under its
+  an earlier run left of it is removed. The exceptions are a unit that reaches a migrated header lying under its
   own directory (`src/core/glm_req_knobs.cpp` includes `src/core/glm_layer_graphs.hpp`, CUDA runtime throughout):
   from maya's tree that quoted include finds the original, so maya's file is the unit's twin, beside the shadow.
 - **One run makes every twin, and a repair works on that run's output.** The tool's text for a header is not a
@@ -339,6 +347,37 @@ start of the day that let the adapter have those events back stopped, and every 
 event recorded before by the thread that recorded it, the newest 512. In the stalled state a question for an
 event's status does not return either, and a start with one inside every release stopped in its start-up instead.
 
+The fifth assumption is that an event belongs to the process. In CUDA it does: maya's layer split over several cards
+hands rows from one part to the next on the devices alone - the rows copied down on the first part's stream, an
+event recorded, the next part's stream made to wait for it, the rows copied up (`glm_window.cu`, `glm_fast_path.cu`,
+`glm_multi.cu`: "the host never waits between the parts"). A Level Zero event belongs to the context that recorded
+it, and this port has a context per device (the tool library's device manager), so the tool's form of the wait - the
+next part's queue waiting in its barrier for the first part's event - had the second card's engine poll a signal in
+the first card's memory. On two Arc Pro B60s (2026-11-30, oneAPI 2026.2) that was a read fault at an address no
+allocation owns, an engine memory CAT error and the engine reset, at the first crossing of every two-card prompt; the
+runtime's call trace shows the second queue waiting for the first queue's event four lines after the copy down. The
+runtime does not say which device an event was recorded on, so the record remembers it (pass 28: the tool's
+`sync_barrier`, which is what `cudaEventRecord` came out as, notes the stream's device in
+`include/maya/sycl_event_record.hpp`), and every stream's wait on an event goes through
+`maya::gpuport::stream_wait_event()` (`include/maya/sycl_queue.hpp`): on the event's own device the queue waits
+there, as the tool wrote it; across devices the calling thread waits for the event, and what it enqueues afterwards
+is behind it.
+
+Measured with the fix on two Arc Pro B60s (2026-12-01 and 12-02, GLM-5.3-Flash, the engine built 2026-12-01 23:07:20
+UTC): the engine starts with layers [0, 24) on the first card and [24, 45) on the second, 89% of the routed experts
+in VRAM. A 256-token prompt and 8 greedy tokens: 8.05 tok/s with the drafter on, token by token 12.62 tok/s (one
+card, the drafter off and the experts fetched from the disk: 5.51 and 7.49 tok/s). The server answers the needle of a
+525-token prompt on both paths: 54.9 tok/s read and 12.0 tok/s decoded with the batched path, 6 of 6 drafts
+accepted; token by token 15.4 tok/s decoded. The known patterns keep what the one-card run passes (13 of 15, the same
+two lost). Teacher-forced, two cards against one: the argmax is the same at 100.00 % of the 599 positions read one at a
+time on each of the four long passages (loss 3.4195 / 2.6663 / 1.2457 / 2.6566 on both, mean |dlogprob| 0.00000) and
+of the 127 after the prompt path, and the four short passages are the same token for token (G006's `compare-dual.json`).
+`tests/stream_wait_event.cpp` is the test of the wait itself: four hand-overs of 64 MiB between the cards, whose rows
+must be the first card's. It passed 18 of 19 runs (2026-12-01 and 12-02); the one refusal - its first kernel on the
+second card, "no image for the selected device" - came 7 s after a two-card server had stopped, and did not come
+again: not in 15 runs on a quiet machine, nor in three started 0, 7 and 3 s after a two-card server stopped. Its cause
+is not known.
+
 ## A card that does not come back from sleep
 
 The kernel puts an Intel card to sleep when nothing holds it open, and wakes it at the next open. On 2026-11-29, on
@@ -372,7 +411,15 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   queue too (23; the last two shapes and the member since 2026-11-30, from ds4's health probe, its flow pump and
   its waits that fall back to the stream). The device's own two queues are nobody's to destroy (2f, since 2026-12-01):
   a null stream is the in-order queue, and a teardown's `if (s) destroy_queue(s)` met it in every stream no prompt
-  had made - the engine ended with 139 on QUIT after a start that served nothing.
+  had made - the engine ended with 139 on QUIT after a start that served nothing. A stream's wait on an event goes
+  through `maya::gpuport::stream_wait_event()` (28, since 2026-12-01): CUDA's events belong to the process, and the
+  hop between the parts of a layer split has the second part's stream wait for the first part's event; a Level Zero
+  event belongs to the context that recorded it, and the port has a context per device, so the tool's wait - the
+  second queue's barrier over the first queue's event - reset the second card's engine at the first hop of every
+  two-card prompt (a read fault at an address no allocation owns). The runtime does not say which device an event
+  is, so the record notes it (in the tool's `sync_barrier`): one device, the queue waits there as the tool wrote it;
+  two, the calling thread waits for the event and what it enqueues afterwards is behind it. A wait of a shape the
+  pass does not know - several events, or one no pointer points to - stops the tool.
 - The capability, at compile time (2) and at run time (2c).
 - Arithmetic the tool spells the CUDA way or rewrites loosely: the rounded intrinsics (3, 15), `__ldg` through a
   cast, where it drops a cast to float and reads one byte (20: the CUDA source decides, and a shape the pass does not

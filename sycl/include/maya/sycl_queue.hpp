@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include <cstdlib>
 #include <string>
+#include "maya/sycl_event_record.hpp"
 
 namespace maya::gpuport {
 inline sycl::queue* q_of(const void* stream) {
@@ -22,6 +23,32 @@ inline void destroy_queue(const void* stream) {
         sycl::queue* q = q_of(stream);
         dpct::get_current_device().destroy_queue(q);
     }
+}
+// cudaStreamWaitEvent(stream, event), with CUDA's meaning: whatever goes into the stream after the call runs after what
+// the event recorded.  CUDA's events belong to the process, and maya relies on that: the hop between the parts of a
+// layer split copies the residual down on the first part's stream, records an event, and the second part's stream
+// waits for it before the copy up (glm_fast_path, glm_multi, the window's and the speculative rows' hops).  A Level
+// Zero event belongs to the context that recorded it, and this port has a context per device (the tool library's
+// device manager), so the tool's form of the wait, the second queue's barrier over the first queue's event, has the
+// second card's engine poll a signal in the first card's memory: on an Arc Pro B60 that is a read fault at an
+// address no allocation owns, and the engine is reset (2026-11-30: the first hop of every two-card prompt; the
+// runtime's trace shows the second queue waiting, four lines after the copy down, for the event the first queue
+// recorded).  The
+// record remembers its device (maya/sycl_event_record.hpp).  One device: the queue waits there, as the tool wrote
+// it.  Two: the calling thread waits for the event, and what it enqueues on the stream after the call is behind it by
+// construction.  maya issues what depends on the event right after the wait on the same thread (the hop's copy up
+// and the second part's layers), so the order is CUDA's; what is not, is that the thread stands still for the copy
+// where CUDA let it go on issuing the first part's next route.  An event nothing noted is waited for as the tool
+// wrote it: on the device, in the stream.
+inline sycl::event stream_wait_event(sycl::queue& q, dpct::event_ptr event) {
+    if (event_recorded_elsewhere(event, q)) {
+        event->wait();
+        return sycl::event();
+    }
+    return q.ext_oneapi_submit_barrier({*event});
+}
+inline sycl::event stream_wait_event(sycl::queue* q, dpct::event_ptr event) {
+    return stream_wait_event(*q, event);
 }
 // What cudaGetErrorString(e) said, for a status of this port: the success by its name, as CUDA's text had it, and an
 // error by where its message is (the runtime prints it). A status that maya prints on the success path says so.

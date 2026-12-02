@@ -2645,10 +2645,8 @@ bool Glm5Model::forward_pipeline(const std::vector<int32_t> &tokens,
             return false;
         }
         if (t + 1 < n && !step_issue(tokens[t + 1], p_next, err)) return false;
-        if (t >= 2)(maya::gpuport::q_of(stream_hop_))
-            ->ext_oneapi_submit_barrier({*(dpct::event_ptr)ev_h2d_[slot]});
-        (maya::gpuport::q_of(stream_hop_))
-            ->ext_oneapi_submit_barrier({*(dpct::event_ptr)ev_a_pipe_});
+        if (t >= 2) maya::gpuport::stream_wait_event(maya::gpuport::q_of(stream_hop_), (dpct::event_ptr)ev_h2d_[slot]);
+        maya::gpuport::stream_wait_event(maya::gpuport::q_of(stream_hop_), (dpct::event_ptr)ev_a_pipe_);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         maya::gpuport::q_of(stream_hop_)->memcpy(hop_.data() + slot * hop_floats,
                                               side + slot * hop_floats,

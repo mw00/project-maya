@@ -1351,7 +1351,7 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
             dpct::sync_barrier(WA.ev_hop, tail->fast_->cs);
             /* DPCT1093: The "B->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
             dpct::select_device(B->dev_);
-            (B->fast_->cs)->ext_oneapi_submit_barrier({*WA.ev_hop});
+            maya::gpuport::stream_wait_event(B->fast_->cs, WA.ev_hop);
             /* DPCT1124: cudaMemcpyPeerAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             dpct::async_dpct_memcpy(WB.R[0], B->dev_, WA.R[WA.out], tail->dev_,
                                     bytes, *(B->fast_->cs));
@@ -1363,7 +1363,7 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
             dpct::sync_barrier(WA.ev_hop, tail->fast_->cs);
             /* DPCT1093: The "B->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
             dpct::select_device(B->dev_);
-            (B->fast_->cs)->ext_oneapi_submit_barrier({*WA.ev_hop});
+            maya::gpuport::stream_wait_event(B->fast_->cs, WA.ev_hop);
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             B->fast_->cs->memcpy(WB.R[0], WA.hop_h, bytes);
         }
@@ -1637,7 +1637,7 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string &err) try {
                       (size_t)E * sizeof(float));
         gf::embed_streams(W.emb + (size_t) sl * E, m->state_, E, F->cs);
     } else {
-        (F->cs)->ext_oneapi_submit_barrier({*prev->fast_->win.ev_tok[sl]});
+        maya::gpuport::stream_wait_event(F->cs, prev->fast_->win.ev_tok[sl]);
         if (float* pbuf = get_p2p_buf(prev->dev_, m->dev_)) {
             /* DPCT1124: cudaMemcpyPeerAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             dpct::async_dpct_memcpy(m->state_, m->dev_, pbuf + (size_t)sl * hcE,
@@ -1725,7 +1725,7 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
     gf::set_skip(nullptr);
     /* DPCT1093: The "h->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(h->dev_);
-    (h->hh_s_)->ext_oneapi_submit_barrier({*ht_ev_[sl]});
+    maya::gpuport::stream_wait_event(h->hh_s_, ht_ev_[sl]);
     if (W.from != nullptr && h->hh_skip_d_ != nullptr) {
         gf::skip_gate(W.from, t, h->hh_skip_d_, h->hh_s_);
         gf::set_skip(h->hh_skip_d_);
@@ -1765,7 +1765,7 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
         return false;
     }
     if (W.pick_sampled) {
-        (F->cs)->ext_oneapi_submit_barrier({*h->hh_ev_[sl]});
+        maya::gpuport::stream_wait_event(F->cs, h->hh_ev_[sl]);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         F->cs->memcpy(lg + c0, ht_lg_h_ + (size_t)sl * nc,
                       (size_t)nc * sizeof(float));
@@ -1775,7 +1775,7 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
     } else {
         int* own = ht_pair_d_ + (size_t) sl * 4;
         gf::argmax_pair(lg, c0, own, F->cs);
-        (F->cs)->ext_oneapi_submit_barrier({*h->hh_ev_[sl]});
+        maya::gpuport::stream_wait_event(F->cs, h->hh_ev_[sl]);
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         F->cs->memcpy(own + 2, ht_pair_h_ + (size_t)sl * 2, 2 * sizeof(int));
         gf::argmax_join(own, own + 2, c0, W.tok + sl, F->cs);
