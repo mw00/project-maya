@@ -9886,6 +9886,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     const int C = c.C;
     lend_check(M, pos0 + T);
     wl_back(M);
+    kv_swing(M, true, pos0);
     use_dev(M.L[0].dev);
     off_keep_sync(c.E);
     Work& W = dev_work(g_cur);
