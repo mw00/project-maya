@@ -792,6 +792,166 @@ class HipSetupTests(unittest.TestCase):
                 self.assertEqual(maya.installed_hip_info(), str(Path(d) / "AMD/ROCm/7.2/bin/hipInfo.exe"))
 
 
+class LinuxRocmSdkTests(unittest.TestCase):
+    """./maya.sh --backend hip on a Linux PC: the system's ROCm 7 as before; where there is none, AMD's ROCm SDK
+    wheels in Maya's .venv (TheRock's, as on Windows) - found there, or offered."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.system = self.root / "opt/rocm"             # a system ROCm 7 (made by the tests that have one)
+        self.sdk = self.root / "venv/lib/python3.12/site-packages/_rocm_sdk_devel"   # TheRock's layout
+        (self.sdk / "lib/llvm/bin").mkdir(parents=True)
+        (self.sdk / "lib/llvm/bin/clang++").touch()
+        (self.sdk / "lib/libhipblas.so").touch()
+        (self.sdk / "bin").mkdir()
+        self.apu = {"index": 0, "arch": "gfx1151", "vendor": "amd", "name": "AMD Radeon 8060S", "vram_gb": 1}
+        env = {k: v for k, v in os.environ.items() if k not in ("ROCM_PATH", "ROCM_VENV", "MAYA_HIP_ALLOW_ROCM6")}
+        for ctx in (
+            patch.object(maya, "ROOT", self.root),
+            patch.object(maya, "BUILD", self.root / "build"),
+            patch.object(maya, "EXE", self.root / "build/maya"),
+            patch.object(maya, "STAMP", self.root / "build/MAYA-BUILD.json"),
+            patch.object(maya, "WIN", False),
+            patch.object(maya.sys, "platform", "linux"),
+            patch.dict(os.environ, {**env, "MAYA_SH": "1"}, clear=True),
+            patch.object(maya, "linux_rocm", side_effect=lambda: self.system.resolve()),
+            patch.object(maya.S, "amd_gpus", return_value=[self.apu]),
+            patch.object(maya.S, "gpus", side_effect=AssertionError("HIP must not query NVIDIA")),
+            patch.object(maya.S, "is_wsl", return_value=False),
+            patch.object(maya.S, "cpu_info", return_value=("AMD RYZEN AI MAX+ 395", True, True)),
+            patch.object(maya, "mem_gb", return_value=(124, 115)),
+            patch.object(maya, "tool_version", return_value=(7, 14)),
+            patch.object(maya, "rocm_devices_missing", return_value=[]),
+            patch.object(maya.shutil, "which", return_value="/usr/bin/c++"),
+            patch.object(sys, "base_prefix", "/somewhere/else"),   # (a venv: pip installs into it)
+        ):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.a = SimpleNamespace(backend="hip", gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True,
+                                 port=8099, host=None, api_key=None, gguf_dir=None)
+
+    def system_rocm(self):
+        (self.system / "llvm/bin").mkdir(parents=True)
+        (self.system / "llvm/bin/clang++").touch()
+        (self.system / "lib").mkdir()
+        (self.system / "lib/libhipblas.so").touch()
+
+    def test_a_system_rocm_7_is_taken_as_before_and_no_sdk_is_looked_for(self):
+        self.system_rocm()
+        with patch.object(maya, "venv_rocm", side_effect=AssertionError("a system ROCm 7: no SDK lookup")), \
+                patch.object(maya, "run", side_effect=AssertionError("a system ROCm 7: nothing is installed")):
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["rocm"], str(self.system.resolve()))
+        self.assertNotIn("rocm_bin", pc)
+
+    def test_no_rocm_installs_the_sdk_into_the_venv_then_checks_again(self):
+        found = iter([(None, None), (self.sdk, self.sdk / "bin"), (self.sdk, self.sdk / "bin")])
+        with patch.object(maya, "venv_rocm", side_effect=lambda: next(found)), patch.object(maya, "run") as pip:
+            pc = maya.check_pc(self.a)
+        cmd = pip.call_args.args[0]
+        self.assertEqual(cmd[:4], [sys.executable, "-m", "pip", "install"])
+        self.assertIn(maya.THEROCK_INDEX, cmd)
+        self.assertIn(f"rocm[libraries,devel,device-gfx1151]=={maya.THEROCK_VERSION}", cmd)
+        self.assertEqual(pip.call_count, 1)                        # (asked once, never again on the second check)
+        self.assertEqual(pc["rocm"], str(self.sdk.resolve()))
+        self.assertEqual(pc["gpus"], [self.apu])
+        self.assertEqual(maya.EXE, self.root / "build-hip/maya")
+
+    def test_check_without_rocm_says_the_pip_command_and_installs_nothing(self):
+        self.a.check = True
+        with patch.object(maya, "venv_rocm", return_value=(None, None)), \
+                patch.object(maya, "run", side_effect=AssertionError("--check installs nothing")), \
+                patch.object(maya, "fail", side_effect=SystemExit) as stop:
+            with self.assertRaises(SystemExit):
+                maya.check_pc(self.a)
+        hint = stop.call_args.args[1]
+        self.assertIn(maya.THEROCK_INDEX, hint)
+        self.assertIn(f"rocm[libraries,devel,device-gfx1151]=={maya.THEROCK_VERSION}", hint)
+
+    def test_the_answer_no_stops_with_the_command(self):
+        self.a.yes = False
+        with patch.object(maya, "venv_rocm", return_value=(None, None)), patch.object(maya, "ask", return_value="n"), \
+                patch.object(maya, "run", side_effect=AssertionError("not installed against the answer")), \
+                patch.object(maya, "fail", side_effect=SystemExit) as stop:
+            with self.assertRaises(SystemExit):
+                maya.check_pc(self.a)
+        self.assertIn("ROCM_PATH", stop.call_args.args[1])         # (the other way: a ROCm 7 of the system's)
+
+    def test_the_sdk_of_a_setup_before_is_found_and_nothing_is_installed(self):
+        with patch.object(maya, "venv_rocm", return_value=(self.sdk, self.sdk / "bin")), \
+                patch.object(maya, "run", side_effect=AssertionError("the SDK is there: no pip")):
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["rocm"], str(self.sdk.resolve()))
+        self.assertNotIn("rocm_bin", pc)                           # (<root>/bin: hip_toolchain's own default)
+
+    def test_a_missing_device_wheel_is_offered(self):
+        with patch.object(maya, "venv_rocm", return_value=(self.sdk, self.sdk / "bin")), \
+                patch.object(maya, "rocm_devices_missing", side_effect=[["gfx1151"], []]), \
+                patch.object(maya, "run") as pip:
+            pc = maya.check_pc(self.a)
+        self.assertIn(f"rocm[libraries,devel,device-gfx1151]=={maya.THEROCK_VERSION}", pip.call_args.args[0])
+        self.assertEqual(pc["rocm"], str(self.sdk.resolve()))
+        self.a.check = True                                        # --check installs nothing: it says so
+        with patch.object(maya, "venv_rocm", return_value=(self.sdk, self.sdk / "bin")), \
+                patch.object(maya, "rocm_devices_missing", return_value=["gfx1151"]), \
+                patch.object(maya, "run", side_effect=AssertionError("--check installs nothing")), \
+                patch.object(maya, "warn") as warned:
+            maya.check_pc(self.a)
+        self.assertTrue(any("no library kernels for gfx1151" in c.args[0] for c in warned.call_args_list))
+
+    def test_a_rocm_path_of_the_users_is_checked_as_it_is_never_replaced(self):
+        broken = self.root / "elsewhere"
+        broken.mkdir()
+        with patch.dict(os.environ, {"ROCM_PATH": str(broken)}), \
+                patch.object(maya, "linux_rocm", return_value=broken.resolve()), \
+                patch.object(maya, "venv_rocm", side_effect=AssertionError("ROCM_PATH is the user's")), \
+                patch.object(maya, "run", side_effect=AssertionError("ROCM_PATH is the user's")):
+            with self.assertRaises(SystemExit):
+                maya.check_pc(self.a)
+
+    def test_a_system_rocm_6_offers_the_sdk_unless_it_is_allowed(self):
+        self.system_rocm()
+        old = lambda exe: (6, 4) if str(exe).startswith(str(self.system.resolve())) else (7, 14)
+        found = iter([(None, None), (self.sdk, self.sdk / "bin"), (self.sdk, self.sdk / "bin")])
+        with patch.object(maya, "tool_version", side_effect=old), \
+                patch.object(maya, "venv_rocm", side_effect=lambda: next(found)), patch.object(maya, "run") as pip:
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pip.call_count, 1)
+        self.assertEqual(pc["rocm"], str(self.sdk.resolve()))
+        with patch.dict(os.environ, {"MAYA_HIP_ALLOW_ROCM6": "1"}), patch.object(maya, "tool_version", side_effect=old), \
+                patch.object(maya, "venv_rocm", side_effect=AssertionError("allowed: the system's ROCm 6")), \
+                patch.object(maya, "run", side_effect=AssertionError("allowed: nothing is installed")):
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["rocm"], str(self.system.resolve()))
+
+    def test_rocm_sdk_of_a_rocm_venv_and_the_systems_lookup(self):
+        other = self.root / "other"
+        (other / "bin").mkdir(parents=True)
+        (other / "bin/rocm-sdk").touch()
+        with patch.dict(os.environ, {"ROCM_VENV": str(other)}), patch.object(maya, "venv_tool", return_value=None), \
+                patch.object(maya.shutil, "which", return_value=None):
+            self.assertEqual(maya.rocm_sdk(), str(other / "bin/rocm-sdk"))
+        with patch.object(maya, "venv_tool", return_value=None), patch.object(maya.shutil, "which", return_value=None):
+            self.assertIsNone(maya.rocm_sdk())
+            self.assertEqual(maya.venv_rocm(), (None, None))       # (no rocm-sdk: nothing run, nothing unpacked)
+        self.assertFalse(maya.linux_rocm_usable(self.system))
+        self.system_rocm()
+        self.assertTrue(maya.linux_rocm_usable(self.system))
+        (self.system / "llvm/bin/clang++").unlink()                # (a system clang in <root>/bin is not ROCm's)
+        (self.system / "bin").mkdir()
+        (self.system / "bin/clang++").touch()
+        self.assertFalse(maya.linux_rocm_usable(self.system))
+
+    def test_the_gpu_device_this_user_cannot_open_is_said(self):
+        self.system_rocm()
+        with patch.object(maya.os.path, "exists", side_effect=lambda p: True if p == "/dev/kfd" else os.path.lexists(p)), \
+                patch.object(maya.os, "access", return_value=False), patch.object(maya, "warn") as warned:
+            maya.check_pc(self.a)
+        self.assertTrue(any("/dev/kfd" in c.args[0] and "render" in c.args[0] for c in warned.call_args_list))
+
+
 class ConfigsTests(unittest.TestCase):
     def test_dashboard_settings_beside_a_config_are_not_a_config(self):
         with tempfile.TemporaryDirectory() as d, patch.object(maya, "ROOT", Path(d)):

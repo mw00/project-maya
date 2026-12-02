@@ -14,6 +14,15 @@ outside `/opt/rocm`. Versioned LLVM slots, as Gentoo's
 goes into the project or its model-data folder; setup does not install system
 packages.
 
+**No ROCm installed: the setup brings it.** Where the setup finds no ROCm 7 on the system (`ROCM_PATH`,
+`/opt/rocm`, `/opt/rocm-<version>`, a distribution's own under `/usr`), it offers AMD's ROCm SDK as pip wheels into
+Maya's own `.venv` - the compiler, the libraries and their kernels for your GPU, the same ones the Windows setup
+installs ([Windows](#windows)): `rocm[libraries,devel,device-<arch>]==7.14.1` from `repo.amd.com/rocm/whl-multi-arch`.
+It asks first, puts nothing outside Maya's folder and needs no `sudo`; `--check` prints the command instead of running
+it, and a later setup finds the SDK there. A ROCm 7 of the system is always taken first, and a `ROCM_PATH` you set is
+taken as it is. The wheels bring no kernel driver: the PC needs the `amdgpu` driver of a current kernel, and your user
+in the `render` and `video` groups (the setup says so when `/dev/kfd` cannot be opened).
+
 A distribution's own ROCm packages under `/usr` work too, including Debian's and Ubuntu's multiarch layout
 (`/usr/lib/x86_64-linux-gnu/libhipblas.so`, the compiler in `/usr/lib/llvm-<N>/bin`, the device bitcode in
 `/usr/lib/llvm-<N>/lib/clang/<N>/amdgcn/bitcode`). A ROCm older than 7 (Debian's 6.4, hipBLAS 2.x) is untested and
@@ -223,6 +232,51 @@ text (`MAYA_GLM_MTP_DECODE`, on by default on `gfx115x` only). On the Gorgon Hal
 `./maya.sh --setup --backend hip --model hy4-flash-maya-xs` (Linux). Hy4-Flash's engine (`maya-hy4`) keeps a whole size in the GPU's memory where the PC's memory holds it - a 64 GB Halo Maya-XS, a 96 GB one Maya-M, a 128 GB one Maya-L ([MEMORY.md](MEMORY.md)) - and then computes no expert on the CPU. It takes what the RAM has available less 8 GB (or a tenth of the RAM, if more) for the system; the model file is not held twice, and the n-gram table is read from the SSD.
 
 Linux limits how much of the RAM a GPU may take (by default about half). The setup reads the limit and says so when a size does not fit under it; the engine then keeps the most-routed experts on the GPU and computes the rest on the CPU, slower. To let the GPU take more, set the kernel parameter `ttm.pages_limit` (in 4 KiB pages: GiB x 262144) and restart - for example `ttm.pages_limit=14680064` (56 GiB) on a 64 GB PC. Older kernels take `amdgpu.gttsize` (in MiB). Run on a 192 GB Gorgon Halo (Radeon 8065S, Ubuntu 26.04, kernel 7.0, ROCm 7.14) with `ttm.pages_limit=46137344`; the kernel's default limit has not been run. Windows: [experimental](#hy4-flash-under-windows-experimental).
+
+### Hy4-Flash on a card with an AMD GPU beside it
+
+A card that runs Hy4-Flash holds its layers, its caches and as many routed experts as its VRAM has room for; the
+others were computed on the CPU. Where the PC also has an AMD GPU - a Ryzen AI Max's (Strix Halo / Gorgon Halo: its
+memory is the RAM, so it holds every expert the RAM has room for), or a Radeon card of 8 GB or more (what its VRAM
+holds) - that GPU can compute them instead: the card leads as before, and a second `maya-hy4`, the AMD build, is its
+helper (`HY4_LINK_EXE`, [docs/SETTINGS.md](SETTINGS.md#hy4-flash)). The card may be an NVIDIA one (its CUDA build
+leads) or a Radeon (its own AMD build leads and helps). Linux; one card leads (no layer split, no tensor parallel).
+
+The setup does it by itself: `./maya.sh --setup --model hy4-flash-maya-l` (the usual setup of the card) finds the
+AMD GPU, says so, compiles the AMD build into `build-hip/` - with the ROCm 7 of the system, else it offers AMD's ROCm
+SDK for Maya's own folder, as above - and the first attended start measures both ways on this PC: two documents read
+and a fixed answer written to each, on the card alone and on both GPUs. `"mixed_gpus": true` is written only where
+both GPUs read and wrote faster; `--mixed-gpus on|off` sets it by hand, `--speed-calibration` measures again, and
+`--mixed-gpus off` at the setup skips the AMD build altogether. A PC without such a GPU sees none of this.
+
+What to know:
+
+- **Answers** on both GPUs differ from the card alone, as they do whenever experts move between the CPU and a GPU
+  (the helper's GPU rounds the experts' activations as the card does, the CPU lane its own way), so a sentence can be
+  worded differently; they repeat from run to run. Measured on Maya-L over 1530 positions of text (`--kld`, the card
+  alone as the base): KL divergence 0.024, the same top token 92.0% of the time, perplexity 16.95 against 17.02 -
+  the size of the difference the card alone shows when only its own 943 VRAM experts are computed on the CPU instead
+  (0.024, 93.0%, 16.84).
+- **Memory.** On a Ryzen AI Max the helper takes what the RAM has available less max(8 GB, a tenth of it), after the
+  card's engine has allocated its own: Maya-L's experts are 81.8 GB (82 GB of a 124 GB PC's RAM in use with both
+  engines loaded, 35-50 s to load them). Linux must let the GPU take that much
+  ([above](#hy4-flash-on-a-strix-halo--gorgon-halo): `ttm.pages_limit`). Experts that do not fit stay on the CPU.
+- **If the helper fails** - its build missing, its load stopped, no answer to a call - the engine goes on with the
+  CPU as before and its log says why; nothing else changes.
+
+Measured on an RTX 3090 (PCIe 4.0 x4) beside a Ryzen AI Max+ 395 / Radeon 8060S, 124 GB, Ubuntu, ROCm SDK 7.14.1,
+Maya-L at a 128K context with MTP drafting, `./maya.sh --bench` (943 of 20,992 routed experts in the card's VRAM,
+the other 20,049 on the CPU's 16 threads or on the Radeon):
+
+| | the card alone | both GPUs |
+|---|---|---|
+| answer speed (3 answers of 256 tokens) | 43.8 tok/s (37.4-44.2) | 62.0 tok/s (54.0-69.2) |
+| prompt speed, 2K-token prompt | 203 tok/s | 665 tok/s |
+| prompt speed, 8K-token prompt | 261 tok/s | 776 tok/s |
+
+One layer's experts alone (`hy4_link_gpu_test --bench` against `hy4_lane_bench`, Maya-L's format, 16 experts a
+token of 512): a token's in 0.31 ms on the Radeon against 0.56 ms on the CPU, a 4096-token prompt chunk's in 68 ms
+against 517 ms. Not run: a Radeon card as the helper, an AMD card as the lead, Windows.
 
 ### Hy4-Flash under Windows (experimental)
 

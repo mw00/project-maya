@@ -129,6 +129,7 @@ Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its expert
   can hold.
 - **Hy4-Flash** needs more VRAM the longer the context: the setup picks the context that fits the card (4K to 1M).
 - **Hy4-Flash on a Strix Halo / Gorgon Halo (Linux):** the memory is one, so a size that fits it sits in the GPU's memory whole and no expert is computed on the CPU. The engine keeps 8 GB (or a tenth of the memory, if that is more) free for the system: a **64 GB** Halo holds **Maya-XS** whole, a **96 GB** one **Maya-M**, a **128 GB** one **Maya-L** (each up to a 256K context; the 128 GB one holds Maya-L to 1M), a 192 GB one every size at every context. A larger size still runs: the experts the memory does not hold are computed on the CPU or read from the SSD, slower. Linux must let the GPU take that much of the memory: see [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-on-a-strix-halo--gorgon-halo).
+- **Hy4-Flash on a card with a Ryzen AI Max beside it (Linux):** the card holds the model's own parts and the experts its VRAM has room for; the Ryzen AI Max's GPU computes the others from the RAM, in place of the CPU, where the setup measured that faster. Count the RAM as before: the experts are held once. See [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-on-a-card-with-an-amd-gpu-beside-it).
 
 Each model's options are in [docs/MODELS.md](MODELS.md) and [docs/SETTINGS.md](SETTINGS.md).
 
