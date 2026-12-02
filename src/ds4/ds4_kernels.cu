@@ -636,13 +636,46 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
         float r[8];
         float ss = 0.0f;
         int n = 0;
-        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
-            float v = 0.0f;
-            for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
-            r[n] = v;
-            ss += v * v;
-        }
+        // (2 Dec) hc 4 and dim <= 8 * 1024: a thread's 4 x 8 h values and its norm weights loaded before any sum - one
+        // round trip to memory instead of one a value, the sums the loop's below in its order (hc_msn_check)
+        const bool four = hc == 4 && dim <= 8 * (int) blockDim.x;
+        float wn[8];
+        if (four) {
+            float hv[8][4];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int e = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e < dim) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) hv[u][s] = h[(size_t) s * dim + e];
+                    wn[u] = f.w != nullptr ? f.w[e] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u)
+                if ((int) threadIdx.x + u * (int) blockDim.x < dim) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) v += mix[s] * hv[u][s];
+                    r[u] = v;
+                    ss += v * v;
+                }
+        } else
+            for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+                float v = 0.0f;
+                for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                r[n] = v;
+                ss += v * v;
+            }
         const float inv = rsqrtf(block_sum(ss) / (float) dim + f.eps);
+        if (four && q == nullptr) {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int e = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e < dim) x[e] = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+            }
+            return;
+        }
         n = 0;
         for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
             const float v = f.w != nullptr ? r[n] * inv * f.w[e] : r[n];
@@ -670,7 +703,24 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
     if (m < a.n_mix) {
         const float* w = a.fn + (size_t) m * hcdim;
         const float* xh = f.h + t * (size_t) hcdim;
-        for (int k = st * 4; k < hcdim; k += kThreads * 4) {
+        // (2 Dec) kB steps' loads out together, then their sums in the loop's order: hcdim 20480 takes a thread 2
+        // round trips to memory, not 20 (the loop alone waited for each step's two loads before its sums)
+        constexpr int kB = 10, kStep = kThreads * 4;
+        int k = st * 4;
+        for (; k + (kB - 1) * kStep < hcdim; k += kB * kStep) {
+            float4 hv[kB], wv[kB];
+#pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                hv[b] = *(const float4*) (xh + k + b * kStep);
+                wv[b] = *(const float4*) (w + k + b * kStep);
+            }
+#pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                acc += hv[b].x * wv[b].x + hv[b].y * wv[b].y + hv[b].z * wv[b].z + hv[b].w * wv[b].w;
+                sq += hv[b].x * hv[b].x + hv[b].y * hv[b].y + hv[b].z * hv[b].z + hv[b].w * hv[b].w;
+            }
+        }
+        for (; k < hcdim; k += kStep) {
             const float4 hv = *(const float4*) (xh + k);
             const float4 wv = *(const float4*) (w + k);
             acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
