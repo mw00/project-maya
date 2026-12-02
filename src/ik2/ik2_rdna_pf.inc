@@ -1,6 +1,6 @@
 // src/ik2/ik2_rdna_pf.inc - AMD (HIP) only: the prompt's routed experts (ik2_rdna.inc's experts_rdna_kernel) with
 // less done twice.  That kernel is bound by making an expert's rows FP16, not by the matrix cores (a layer of 384
-// experts costs 35 ms for 400 tokens and 66 ms for 2,048 on a Radeon 8065S): it does so again for every 32 of the
+// experts costs half as much for 400 tokens as for 2,048 on a Radeon 8065S - a fixed price): it does so again for every 32 of the
 // chunk's rows that picked the expert, runs every tile as 32 rows whatever it holds, and for IQ1_S / IQ2_XXS reads
 // the grid from memory 8 times a thread a step and the block's bytes a quarter at a time.  Here
 //  - a tile is up to 64 rows: a block still makes 128 rows of the expert FP16 a step, a wave multiplies them with two

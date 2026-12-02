@@ -8880,7 +8880,7 @@ uint64_t g_window_rows = 0, g_window_same = 0;   // (rows checked, rows the same
 
 // (IK2_DRAFT_REUSE: 1 a block of drafts used to its end and the rests between blocks in greedy requests, 2 in
 //  sampled ones too, 0 - the default - never: with them on, the standard speed test's three answers (text the
-//  drafter follows a little) ran at the plain token's speed, 15.0 tok/s against 16.6 without.  Measured on a Radeon 8065S at temperature 1: the drafts after a sampled token the
+//  drafter follows a little) ran about a tenth slower than without them.  Measured on a Radeon 8065S at temperature 1: the drafts after a sampled token the
 //  block did not expect are kept less - 62% against a new block's 82% - and code, tables and thinking lost 7-10%)
 const int g_draft_reuse = getenv("IK2_DRAFT_REUSE") ? std::atoi(getenv("IK2_DRAFT_REUSE")) : 0;
 FILE* g_spec_log = nullptr;   // IK2_SPEC_LOG=FILE (measurement): a line a step - see docs/SETTINGS.md
@@ -9030,8 +9030,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     lane_tune_break();   // (a prompt's chunk: no token's time runs over it)
     // (IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a window - a
     //  window's rows are the one-token path's to the bit, its dense weights read once for its tokens.  On a PC bound
-    //  by its memory bus the chunk path below reads such a prompt no faster than it decodes: 48 tokens 5.1 s on a
-    //  Radeon 8065S.  The drafter's taps: a window leaves its own in rows 0 .. n - 1, moved here to the chunk's rows)
+    //  by its memory bus the chunk path below reads such a prompt no faster than it decodes (measured on a
+    //  Radeon 8065S).  The drafter's taps: a window leaves its own in rows 0 .. n - 1, moved here to the chunk's rows)
     static const int pfx_win = getenv("IK2_PFX_WIN") ? std::atoi(getenv("IK2_PFX_WIN")) : 0;
     if (pfx_win && T >= 2 && T <= 96 && !all_logits && spec_path() && g_block_exact && dump.empty() && !g_prof &&
         !g_rec && !g_trace && g_pop.empty() && (!g_taps || T + kBlockMax <= g_taps_ld) && !M.V.empty() &&
@@ -14877,8 +14877,8 @@ int main(int argc, char** argv) {
                 double net = 0;
             } blk;
             // (the drafter's context rows of plain tokens: their taps kept and the rows written together before
-            //  the drafter's next block or window - a row alone is some 45 short launches, 1.2 ms of a 66 ms
-            //  token on a Radeon 8065S, which a resting drafter paid at every token)
+            //  the drafter's next block or window - a row alone is some 45 short launches, about 2% of a
+            //  token's time on a Radeon 8065S, which a resting drafter paid at every token)
             static constexpr int kDefer = 128;
             static float* def_taps = nullptr;
             int def_n = 0, def_pos = 0;
@@ -15240,7 +15240,7 @@ int main(int argc, char** argv) {
                         sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
                         sctl.trust_add((double) next.size(), tw + c_td);
                         // (a width's first window of a start or a depth at the width's usual time: it is slow once -
-                        //  456 ms for a 250 ms window on a Radeon 8065S - and would send good text to rest)
+                        //  nearly twice its usual time on a Radeon 8065S - and would send good text to rest)
                         blk.net += (double) next.size() * sctl.c_plain - (sctl.seen[B] >= 2 ? tw : std::min(tw, sctl.c[B]));
                     }
                     else sctl.took_spec(B, (int) next.size() - 1, tw, req_draft_s - td0, sctl.conf_on ? own_cf : nullptr,

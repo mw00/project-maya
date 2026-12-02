@@ -609,8 +609,8 @@ void q8_f16_cols_rows(int r) { g_q8cols_rows = r; }
 bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
                  cudaStream_t s) {
     if (N <= 0 || T <= 0 || T > 8 || (K & 255) || ((uintptr_t) q & 7) || ((uintptr_t) x & 15)) return false;
-    // (a warp's rows: 2 - measured on a Radeon 8065S, a layer's gate + up and down products of 8 tokens: 1.32 ms
-    //  with 2 rows, 1.67 with 4, 1.47 with 8; the long rows of down lose with more.  IK2_Q8COLS_R: 4 or 8)
+    // (a warp's rows: 2 - measured on a Radeon 8065S, a layer's gate + up and down products of 8 tokens take a
+    //  quarter longer with 4 rows and a tenth longer with 8; the long rows of down lose with more.  IK2_Q8COLS_R: 4 or 8)
     static const int rr = getenv("IK2_Q8COLS_R") ? atoi(getenv("IK2_Q8COLS_R")) : 2;
     constexpr int WARPS = 4;
     const int r1 = g_q8cols_rows ? g_q8cols_rows : rr;

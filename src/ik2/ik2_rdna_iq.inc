@@ -29,8 +29,8 @@
 #define RQ_WAVES 4
 #endif
 #ifndef RQ_ROWS_GU   // (measured on gfx1151: gate / up 2 rows a wave - 4 hold too many registers: fewer waves in
-#define RQ_ROWS_GU 2 //  flight, 0.27 against 0.25 ms a token's layer of IQ1_S, 0.50 against 0.27 of IQ2_XXS; down 4 -
-#endif               //  0.117 against 0.139 ms with 2; 8 rows a wave: slower than the generic kernels)
+#define RQ_ROWS_GU 2 //  flight, a token's layer of IQ1_S a tenth slower, of IQ2_XXS nearly twice as slow; down 4 -
+#endif               //  a sixth faster than with 2; 8 rows a wave: slower than the generic kernels)
 #ifndef RQ_ROWS_DN
 #define RQ_ROWS_DN 4
 #endif

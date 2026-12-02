@@ -2,7 +2,7 @@
 // experts_down_g: a prompt of up to 96 tokens, an expert's rows read once for the tokens that picked it) for IQ1_S and
 // IQ2_XXS.  The generic group kernels have no branch for these types: every value goes through decode_value on its
 // own - six byte loads, a software FP16 conversion and a table read a value - which a Radeon 8065S runs at about
-// 0.44 ms a group (an 86-token prompt: 7.4 s, nine tenths of it here).  Here a lane loads a row's 256-value block
+// nine times the one-token kernels' price a pick (nine tenths of an 86-token prompt's time).  Here a lane loads a row's 256-value block
 // once (ik2_rdna_pf.inc's rp_load_blk), takes its 8 values of the block (value 32 ib + lane of sub-block ib, as the
 // generic loop walks them) from 8 grid reads, a gate row and its up row (or two down rows) share each input load,
 // and a group's members go 4, 2 or 1 at a time against the same decoded values.
