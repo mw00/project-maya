@@ -94,6 +94,9 @@ struct LoadWatch {
 /// The CPU time all programs and this process have used so far (microseconds, summed over the CPUs); false: not
 /// known on this system
 bool cpu_times(double& all_us, double& self_us);
+/// The same over the CPUs this process may run on (exact: each of them read - Linux under an affinity mask; else
+/// cpu_times' whole PC)
+bool cpu_times_own(double& all_us, double& self_us, bool& exact);
 
 /// A layer's routed experts in host memory: each role's tensor (the GGUF's stacked [n_exp][rows][row bytes]) and the
 /// layer's format (ds4's IqCpu: the types, the row bytes, the activations' types).

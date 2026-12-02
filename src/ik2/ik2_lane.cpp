@@ -780,6 +780,7 @@ void Server::set_active(int n) { lane_->set_active(n - 1); }
 int Server::active() const { return lane_->active() + 1; }
 int logical_cpus() { return hy4::Lane::cpus(); }
 bool cpu_times(double& all_us, double& self_us) { return hy4::cpu_times(all_us, self_us); }
+bool cpu_times_own(double& all_us, double& self_us, bool& exact) { return hy4::cpu_times_own(all_us, self_us, exact); }
 void relax() {
 #if defined(__x86_64__) || defined(_M_X64)
     // (by the clock: a pause is ~140 cycles on some CPUs and ~10 on others)

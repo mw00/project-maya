@@ -54,6 +54,8 @@ double on_node(const void* p, size_t bytes, int node);
 /// (microseconds over all CPUs; false: not known here) - Hy4's lane's figures
 int logical_cpus();
 bool cpu_times(double& all_us, double& self_us);
+/// the same over the CPUs this process may run on (exact: each of them read; else the whole PC's)
+bool cpu_times_own(double& all_us, double& self_us, bool& exact);
 /// a wait of ~20 us that leaves the core to its other logical CPU (pauses; a yield where there is none)
 void relax();
 

@@ -6384,41 +6384,106 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
 // The load's timing (single calls on an idle lane) cannot rank the sizes: what a size is worth shows only while the
 // GPU, its driver's threads and the thread that waits for it share the CPUs with the lane.  So a lane of the engine's
 // own size is made at its largest - every logical CPU of the process but one, left to the waiting thread - with the
-// workers past the size in use asleep, and the first answer of a PC + layout tries the candidate sizes on its own
-// tokens: a few tokens each, two passes in opposite order, the time a token summed.  The tokens are the answer's own,
-// computed as always - a lane's size changes who computes a row, never the row.  The size kept (the load's own when
-// it is within kLtKeep of the best, else the smallest within kLtNear) is written beside the calibration under the
-// key + "|size|h<the share of the experts in host memory>" and read back by later starts, which skip the trial.
-// Other programs: a trial that meets a busy PC (a CPU or more of other programs' work) is dropped and tried again
-// later; and while the PC stays busy the lane gives back the CPUs the others need beyond the free ones (the size
-// kept less those, half of it at least), the full size again once it is quiet.  A process kept to part of the
-// CPUs (taskset, a container) counts its share of the others' work: where it runs is not known.
+// workers past the size in use asleep, and a trial measures the candidate sizes on the answers' own tokens.  The
+// tokens are computed as always: a lane's size changes who computes a row, never the row.
+//
+// The trial.  A token's time is the time between two decoded tokens' starts with nothing between them: a prompt
+// read, a new request or a window of drafted tokens ends the run of measured tokens, and the first tokens after one
+// (and the first after a change of size) are not measured.  A size is tried kLtTok tokens at a time (a block: the
+// mean of its tokens, a token counted at 3x the block's median at most); a round tries every size once, in turns up
+// and down, so a drift meets every size alike; the sizes are compared by their differences round by round.  A size
+// far behind in the first rounds, or behind the best by more than kLtCap with 2.5 standard errors to spare, leaves
+// the trial (its tokens are slow ones); the first round also stops climbing at a size kLtCut times slower than a
+// smaller one (a many-core PC's sizes past its cores).  The trial ends when every size left is either as good as
+// the best within kLtTol for sure or measured to kLtRes, or after kLtMaxR rounds; it runs over as many answers as
+// that takes - the sizes still in it are within a few percent of each other, so it costs next to nothing by then.
+// Kept: the SMALLEST size not behind the best by more than twice its own measured noise (kLtTol at least, kLtCap
+// at most) - sizes that cannot be told apart leave the most CPUs to other programs; and every logical CPU but one,
+// the size that falls first when anything else runs, only when it beats every other size by kLtTop and the noise.  Written beside the calibration under the key +
+// "|size|h<the share of the experts in host memory>" with the rounds and the noise it rests on; later starts read
+// it back and skip the trial.
+//
+// A look again: every kLtCheck decoded tokens (twice as far apart each time it agrees) the size kept is tried
+// against its two neighbours the same way; it changes, and the kept line with it, only when another size beats it
+// by more than the noise and kLtCap.
+//
+// Other programs.  Their CPU use is read every quarter second (the system's CPU time less this process's) and
+// averaged over a window: a trial waits - one line says so - while they use kLtBusy CPUs or more over 2 s, goes on
+// (a line again) once they are under kLtQuiet over 3 s, and a round they took a CPU of is measured again; the
+// rounds before stay.  Outside a trial the lane gives back the CPUs they need beyond the free ones (by the last
+// half second: at once), half of its size at most, and takes them again when 1.5 s were quiet.  A process kept to
+// part of the CPUs (taskset, a container, an affinity mask) counts its share of the others' work: where they run
+// is not known.  A PC that is never quiet for kLtWaitMax decoded tokens is measured as it is.
+constexpr int kLtTok = 6, kLtAfterBreak = 2, kLtMinR = 4, kLtMaxR = 40, kLtCheckR = 16;
+constexpr double kLtCut = 1.15, kLtFar1 = 1.12, kLtFar2 = 1.08, kLtCap = 0.015, kLtTol = 0.0075, kLtRes = 0.004, kLtTop = 0.02;
+constexpr double kLtBusy = 1.25, kLtQuiet = 0.75, kLtRound = 1.0;
+constexpr long long kLtCheck = 2000, kLtCheckWeak = 300;
+constexpr int kLtWaitMax = 1500;
 struct LaneTune {
     bool on = false;
-    int pick = 0, maxn = 0, active = 0;   // the size kept, the lane as made, the size in use (lane threads)
-    std::vector<int> cand;                // the trial's sizes, ascending (empty: no trial to run)
-    std::vector<double> sum;              // each size's summed token times, seconds
-    std::vector<int> cnt;
-    int i = -1, pass = 0, left = 0, settle = 0, skip = 0, aborts = 0;
-    double t_last = 0;                    // the last decoded token's start (0: none to measure from)
-    double mean = 0;                      // the trial's running time a token (the guard against a pause)
-    int n_mean = 0;
+    int pick = 0, maxn = 0, active = 0, logi = 0, load_pick = 0;   // (sizes: lane threads)
+    std::vector<int> ladder;                // the sizes a trial may try on this PC, ascending
+    std::vector<int> cand;                  // a trial's sizes still in it, ascending (empty: no trial)
+    std::vector<std::vector<double>> val;   // each one's block value by round, seconds a token
+    std::vector<std::pair<int, double>> out;   // the sizes that left: size, seconds a token
+    std::vector<double> rv, smp;            // this round's values; this block's token times
+    int pos = -1, settle = 0, tokens = 0, max_rounds = 0, dirty = 0, waited = 0;
+    bool beside = false;                    // (a PC that is never quiet: the trial run beside the other programs)
+    bool check = false, waiting = false, said = false;
+    double r_all = 0, r_self = 0, r_at = 0;   // the round's start: the CPU times
+    double t_last = 0;                      // the last decoded token's start (0: none to measure from)
+    unsigned long long e_last = 0;
+    long long n_dec = 0, next_check = 0, check0 = kLtCheck, gap = kLtCheck;   // (decoded tokens; the looks again)
     std::string path, key;
-    double s_all = 0, s_self = 0, s_at = 0, others = 0, busy_s = 0, quiet_s = 0;   // the other programs' CPUs
-    double share = 1.0;                   // this process's part of the system's CPUs
-    int logi = 0;
-    bool busy = false, known = false;
+    double s_all = 0, s_self = 0, s_at = 0, share = 1.0;   // the other programs' CPUs: the last look
+    double ring_w[16] = {}, ring_o[16] = {};
+    int ring_n = 0, ring_i = 0;
+    bool known = false, reduced = false;
+    FILE* log = nullptr;                    // IK2_LANE_TUNE_LOG=file: every token's size, ms, lane experts, state
 };
 LaneTune g_lt;
 bool g_lane_wait = [] {   // IK2_LANE_WAIT=0: the driver's own wait at a token's end in lane parity too
     const char* e = getenv("IK2_LANE_WAIT");
     return !(e && !std::atoi(e));
 }();
-constexpr int kLtTok = 6, kLtSkip = 4, kLtAborts = 3;
-constexpr double kLtKeep = 1.02, kLtNear = 1.015;
 void lane_tune_size(int n) {
     n = std::max(1, std::min(n, g_lt.maxn));
     if (n != g_lt.active) g_offs.lane->set_active(n), g_lt.active = n;
+}
+// (a run of measured tokens ends here: a prompt read, a new request, a drafted window)
+void lane_tune_break() { g_lt.t_last = 0; }
+// (the CPU time used on this process's CPUs: all programs' and its own - exact under an affinity mask where the
+//  system tells each CPU's, else the whole PC's with the others' part scaled by the process's share of the CPUs)
+bool lane_tune_cpu(double& all_us, double& self_us) {
+    bool exact = false;
+    return ik2::lane::cpu_times_own(all_us, self_us, exact);
+}
+// the other programs' CPUs over the last `sec` seconds (-1: not known, or not looked at for that long yet)
+double lane_tune_others(double sec) {
+    const LaneTune& T = g_lt;
+    double w = 0, ow = 0;
+    for (int k = 0; k < T.ring_n && w < sec; ++k) {
+        const int i = (T.ring_i - 1 - k + 32) % 16;
+        w += T.ring_w[i], ow += T.ring_o[i] * T.ring_w[i];
+    }
+    return w >= 0.75 * sec && w > 0 ? ow / w : -1.0;
+}
+void lane_tune_begin(bool check) {
+    LaneTune& T = g_lt;
+    T.cand.clear();
+    if (check) {   // (the size kept and the ladder's sizes on either side of it)
+        const auto it = std::lower_bound(T.ladder.begin(), T.ladder.end(), T.pick);
+        if (it != T.ladder.begin()) T.cand.push_back(*(it - 1));
+        T.cand.push_back(T.pick);
+        const auto up = it != T.ladder.end() && *it == T.pick ? it + 1 : it;
+        if (up != T.ladder.end()) T.cand.push_back(*up);
+    } else {
+        T.cand = T.ladder;
+    }
+    if (T.cand.size() < 2) T.cand.clear();
+    T.val.assign(T.cand.size(), {}), T.out.clear(), T.rv.clear(), T.smp.clear();
+    T.pos = -1, T.tokens = 0, T.dirty = 0, T.waited = 0, T.check = check, T.waiting = T.said = T.beside = false;
+    T.max_rounds = check ? kLtCheckR : kLtMaxR;
 }
 void lane_tune_setup(const std::string& cal_path, const std::string& key, int host_pct) {
     g_lt = LaneTune{};
@@ -6433,130 +6498,268 @@ void lane_tune_setup(const std::string& cal_path, const std::string& key, int ho
     int kept = 0;
     const bool have = lane_calib_read(cal_path, T.key, d, kept);
     if (maxn != cur) g_offs.lane->set_threads(maxn - 1);
-    T.on = true, T.maxn = maxn, T.active = maxn, T.pick = have ? std::min(kept, maxn) : cur;
+    T.on = true, T.maxn = maxn, T.active = maxn, T.load_pick = cur, T.pick = have ? std::min(kept, maxn) : cur;
+    if (const char* e = getenv("IK2_LANE_TUNE"); e && std::atoll(e) > 1) T.check0 = T.gap = std::atoll(e);
     lane_tune_size(T.pick);
-    if (!have) {
-        for (int n : {cur, phys - 1, phys, (phys + logi) / 2, logi - 2, logi - 1})
-            if (n >= 1 && n <= maxn && std::find(T.cand.begin(), T.cand.end(), n) == T.cand.end()) T.cand.push_back(n);
-        std::sort(T.cand.begin(), T.cand.end());
-        if (T.cand.size() < 2) T.cand.clear();
-        T.sum.assign(T.cand.size(), 0.0), T.cnt.assign(T.cand.size(), 0);
-    }
-    T.known = ik2::lane::cpu_times(T.s_all, T.s_self);
+    for (int n : {cur, phys - 1, phys, (phys + logi) / 2, logi - 2, logi - 1})
+        if (n >= 1 && n <= maxn && std::find(T.ladder.begin(), T.ladder.end(), n) == T.ladder.end()) T.ladder.push_back(n);
+    std::sort(T.ladder.begin(), T.ladder.end());
+    bool exact = false;
+    T.known = ik2::lane::cpu_times_own(T.s_all, T.s_self, exact);
     T.s_at = now();
     T.logi = logi;
-    T.share = std::min(1.0, (double) logi / std::max(1u, std::thread::hardware_concurrency()));
+    T.share = exact ? 1.0 : std::min(1.0, (double) logi / std::max(1u, std::thread::hardware_concurrency()));
+    if (!have) lane_tune_begin(false);
+    else T.next_check = d.fetch[0] >= kLtMinR ? T.check0 : std::min(T.check0, kLtCheckWeak);   // (a line without its rounds: looked at soon)
+    if (const char* e = getenv("IK2_LANE_TUNE_LOG"); e && *e) T.log = std::fopen(e, "a");
 }
-void lane_tune_reset() {   // (the trial from its start again)
+// a size's mean over the rounds, and its difference to size b round by round: the mean and its standard error
+double lane_tune_mean(const std::vector<double>& v) {
+    double s = 0;
+    for (double x : v) s += x;
+    return v.empty() ? 0.0 : s / (double) v.size();
+}
+void lane_tune_diff(int j, int b, double& md, double& se) {
+    const LaneTune& T = g_lt;
+    const auto &a = T.val[(size_t) j], &c = T.val[(size_t) b];
+    const size_t R = std::min(a.size(), c.size());
+    md = se = 0;
+    if (R == 0 || j == b) return;
+    for (size_t r = 0; r < R; ++r) md += a[r] - c[r];
+    md /= (double) R;
+    double ss = 0;
+    for (size_t r = 0; r < R; ++r) ss += (a[r] - c[r] - md) * (a[r] - c[r] - md);
+    se = R > 1 ? std::sqrt(ss / (double) (R - 1) / (double) R) : 1e30;
+}
+void lane_tune_drop(int j, double v) {   // (v: its seconds a token; < 0: never tried)
     LaneTune& T = g_lt;
-    T.i = -1, T.pass = 0, T.left = 0, T.mean = 0, T.n_mean = 0;
-    std::fill(T.sum.begin(), T.sum.end(), 0.0), std::fill(T.cnt.begin(), T.cnt.end(), 0);
+    T.out.push_back({T.cand[(size_t) j], v});
+    T.cand.erase(T.cand.begin() + j), T.val.erase(T.val.begin() + j);
+    if (T.rv.size() > (size_t) j) T.rv.erase(T.rv.begin() + j);
 }
 void lane_tune_done() {
     LaneTune& T = g_lt;
-    int best = 0, cur = -1, take = -1;
-    std::vector<double> ms(T.cand.size());
-    for (size_t j = 0; j < T.cand.size(); ++j) {
-        ms[j] = 1e3 * T.sum[j] / std::max(1, T.cnt[j]);
-        if (ms[j] < ms[(size_t) best]) best = (int) j;
-        if (T.cand[j] == T.pick) cur = (int) j;
+    const int n = (int) T.cand.size(), R = (int) T.val[0].size();
+    std::vector<double> m(n), md(n), se(n);
+    int best = 0, inc = -1;
+    for (int j = 0; j < n; ++j) {
+        m[j] = lane_tune_mean(T.val[(size_t) j]);
+        if (m[j] < m[best]) best = j;
+        if (T.cand[(size_t) j] == T.pick) inc = j;
     }
-    if (cur >= 0 && ms[(size_t) cur] <= ms[(size_t) best] * kLtKeep) take = cur;
-    for (size_t j = 0; take < 0 && j < T.cand.size(); ++j)
-        if (ms[j] <= ms[(size_t) best] * kLtNear) take = (int) j;
-    std::string all;
-    for (size_t j = 0; j < T.cand.size(); ++j) {
-        char b[48];
-        std::snprintf(b, sizeof b, "%s%d: %.2f", j ? ", " : "", T.cand[j], ms[j]);
-        all += b;
+    auto smallest = [&] {   // (the smallest size within its own noise of the best)
+        int j = 0;
+        while (j < n && j != best && md[j] > std::min(kLtCap, std::max(kLtTol, 2.0 * se[j] / m[best])) * m[best]) ++j;
+        if (j >= n) j = best;
+        if (n > 1 && T.cand[(size_t) j] >= T.logi - 1) {   // every logical CPU but one (so the best): only when it is
+            int second = -1;                               // the best beyond doubt - else the best of the others
+            for (int q = 0; q < n; ++q)
+                if (q != j && (second < 0 || m[q] < m[second])) second = q;
+            if (md[second] <= kLtTop * m[best] + 2.0 * std::min(se[second], m[best])) j = second;
+        }
+        return j;
+    };
+    for (int j = 0; j < n; ++j) lane_tune_diff(j, best, md[j], se[j]);
+    int take;
+    if (!T.check || inc < 0) take = smallest();
+    else take = inc != best && md[inc] > std::max(2.0 * se[inc], kLtCap * m[best]) ? smallest() : inc;
+    double noise = 0;
+    for (int j = 0; j < n; ++j) noise = std::max(noise, se[j] < 1e29 ? se[j] / m[best] : 0.0);
+    std::vector<std::pair<int, std::string>> all;
+    char b[64];
+    for (int j = 0; j < n; ++j) std::snprintf(b, sizeof b, "%d: %.2f", T.cand[(size_t) j], 1e3 * m[j]), all.push_back({T.cand[(size_t) j], b});
+    for (const auto& o : T.out) {
+        if (o.second < 0) std::snprintf(b, sizeof b, "%d: not tried", o.first);
+        else std::snprintf(b, sizeof b, "%d: %.1f (left)", o.first, 1e3 * o.second);
+        all.push_back({o.first, b});
     }
-    const int was = T.pick;
-    T.pick = T.cand[(size_t) take];
-    std::fprintf(stderr, "lane size: %d threads kept (the load's timing said %d), tried in this answer's own tokens - "
-                         "ms a token by size: %s\n", T.pick, was, all.c_str());
-    if (!T.path.empty() && T.path != "0")
+    std::sort(all.begin(), all.end());
+    std::string txt;
+    for (const auto& a : all) txt += (txt.empty() ? "" : ", ") + a.second;
+    const int was = T.pick, now_pick = T.cand[(size_t) take];
+    if (!T.check)
+        std::fprintf(stderr, "lane size: %d threads kept (the load's timing said %d) after %d rounds on %d of the answers' "
+                             "own tokens, noise %.1f%% - ms a token by size: %s\n", now_pick, T.load_pick, R, T.tokens,
+                     100 * noise, txt.c_str());
+    else
+        std::fprintf(stderr, "lane size: looked again after %lld tokens - %d threads %s (%d rounds, noise %.1f%%; ms a "
+                             "token by size: %s)\n", T.n_dec, now_pick, now_pick == was ? "stay" : "kept from now on", R,
+                     100 * noise, txt.c_str());
+    if ((!T.check || now_pick != was) && !T.path.empty() && T.path != "0")
         if (std::ofstream out(T.path, std::ios::app); out)
-            out << T.key << ' ' << T.pick << ' ' << ms[(size_t) take] << ' ' << ms[(size_t) best] << " 0 0 0 0 0\n";
-    T.cand.clear();
+            out << T.key << ' ' << now_pick << ' ' << 1e3 * m[take] << ' ' << 1e3 * m[best] << ' ' << R << ' '
+                << 100 * noise << " 0 0 0\n";
+    T.gap = T.check && now_pick == was ? std::min(T.gap * 2, 16 * T.check0) : T.check0;
+    T.next_check = T.n_dec + T.gap;
+    T.pick = now_pick;
+    T.cand.clear(), T.pos = -1;
     lane_tune_size(T.pick);
+}
+// a round kept: the sizes that leave, and whether the trial is over
+void lane_tune_round() {
+    LaneTune& T = g_lt;
+    for (size_t j = 0; j < T.cand.size(); ++j) T.val[j].push_back(T.rv[j]);
+    const int R = (int) T.val[0].size();
+    for (bool again = true; again && T.cand.size() > 1;) {
+        again = false;
+        const int n = (int) T.cand.size();
+        std::vector<double> m(n);
+        int best = 0;
+        for (int j = 0; j < n; ++j)
+            if ((m[j] = lane_tune_mean(T.val[(size_t) j])) < m[best]) best = j;
+        for (int j = n - 1; j >= 0 && !again; --j) {
+            // (a look again: the size kept leaves on evidence only)
+            if (j == best || (T.check && R < kLtMinR && T.cand[(size_t) j] == T.pick)) continue;
+            double md, se;
+            lane_tune_diff(j, best, md, se);
+            if (R < kLtMinR ? m[j] > (R == 1 ? kLtFar1 : kLtFar2) * m[best] : md - 2.5 * se > kLtCap * m[best])
+                lane_tune_drop(j, m[j]), again = true;
+        }
+    }
+    bool over = T.cand.size() == 1 || R >= T.max_rounds;
+    if (!over && R >= kLtMinR) {
+        const int n = (int) T.cand.size();
+        int best = 0;
+        for (int j = 1; j < n; ++j)
+            if (lane_tune_mean(T.val[(size_t) j]) < lane_tune_mean(T.val[(size_t) best])) best = j;
+        const double mb = lane_tune_mean(T.val[(size_t) best]);
+        over = true;
+        for (int j = 0; j < n && over; ++j) {
+            double md, se;
+            lane_tune_diff(j, best, md, se);
+            over = j == best || se <= kLtRes * mb || md + 2.0 * se <= kLtTol * mb;
+        }
+    }
+    if (over) lane_tune_done();
+}
+void lane_tune_round_begin(double t) {
+    LaneTune& T = g_lt;
+    const int R = (int) T.val[0].size(), n = (int) T.cand.size(), first = T.cand[(size_t) (R % 2 ? n - 1 : 0)];
+    T.pos = 0, T.settle = first != T.active, T.smp.clear(), T.rv.assign(T.cand.size(), 0.0);
+    T.r_at = t;
+    if (T.known) lane_tune_cpu(T.r_all, T.r_self);
+    lane_tune_size(first);
 }
 // at each token's start (decode: a token of an answer - the others end a run of measured tokens)
 void lane_tune_token(bool decode) {
     LaneTune& T = g_lt;
-    const double t = now(), dt = T.t_last > 0 ? t - T.t_last : -1.0;
+    const double t = now(), dt = decode && T.t_last > 0 ? t - T.t_last : -1.0;
     T.t_last = decode ? t : 0.0;
     bool sampled = false;
     if (T.known && t - T.s_at >= 0.25) {   // the other programs' CPUs since the last look
         double a = 0, s = 0;
-        if (ik2::lane::cpu_times(a, s)) {
+        if (lane_tune_cpu(a, s)) {
             const double w = t - T.s_at;
-            T.others = T.share * std::max(0.0, (a - T.s_all) - (s - T.s_self)) / (w * 1e6);
-            if (T.others >= 1.0) T.busy_s += w, T.quiet_s = 0;
-            else if (T.others < 0.5) T.quiet_s += w, T.busy_s = 0;
-            else T.busy_s = T.quiet_s = 0;
-            if (T.busy_s >= 0.5) T.busy = true;
-            if (T.quiet_s >= 1.0) T.busy = false;
+            if (w > 5.0) T.ring_n = 0;   // (not looked at for long: says nothing of now)
+            else {
+                T.ring_w[T.ring_i] = w;
+                T.ring_o[T.ring_i] = T.share * std::max(0.0, (a - T.s_all) - (s - T.s_self)) / (w * 1e6);
+                T.ring_i = (T.ring_i + 1) % 16, T.ring_n = std::min(16, T.ring_n + 1);
+            }
             T.s_all = a, T.s_self = s, T.s_at = t, sampled = true;
         }
     }
-    if (T.cand.empty() || T.i < 0) {   // no trial running: the size kept, less the CPUs other programs take
+    if (decode) ++T.n_dec;
+    if (T.log) {
+        const unsigned long long e = g_offs.lane->experts();
+        if (dt > 0)
+            std::fprintf(T.log, "%d %.3f %llu %d %d\n", T.active, 1e3 * dt, e - T.e_last, T.cand.empty() ? 0 : T.pos < 0 ? 1 : 2,
+                         T.settle);
+        T.e_last = e;
+    }
+    if (T.cand.empty() || T.pos < 0) {   // no size on trial: the size kept, less the CPUs other programs take
         if (sampled || T.active != T.pick) {
             // (free: the logical CPUs past the lane and the waiting thread - the others' first)
-            const int need = T.busy ? (int) (T.others - (T.logi - T.pick - 1) + 0.5) : 0;
-            const int was = T.active;
+            const double o = std::max(lane_tune_others(0.5), lane_tune_others(1.5));
+            const int need = o >= 1.0 ? (int) (o - (T.logi - T.pick - 1) + 0.5) : 0;
             lane_tune_size(std::max((T.pick + 1) / 2, T.pick - std::max(0, need)));
-            if (T.active != was && (T.active != T.pick || was < T.pick))
-                std::fprintf(stderr, "lane size: %d of %d threads - other programs use %.1f CPUs\n", T.active, T.pick,
-                             T.others);
+            if ((T.active < T.pick) != T.reduced) {
+                T.reduced = T.active < T.pick;
+                if (T.reduced)
+                    std::fprintf(stderr, "lane size: %d of %d threads while other programs use %.1f CPUs\n", T.active, T.pick, o);
+                else
+                    std::fprintf(stderr, "lane size: %d threads again\n", T.pick);
+            }
         }
     }
-    if (T.cand.empty()) return;
-    if (!decode) {
-        T.skip = kLtSkip;
-        return;
+    if (!decode) return;
+    if (T.cand.empty()) {
+        if (T.next_check > 0 && T.n_dec >= T.next_check) lane_tune_begin(true), T.next_check = T.n_dec + T.gap;
+        if (T.cand.empty()) return;
     }
-    if (T.busy || (sampled && T.others >= 1.0)) {   // a busy PC: no trial now
-        if (T.i >= 0) {
-            lane_tune_reset();
-            std::fprintf(stderr, "lane size: the trial put off - other programs use %.1f CPUs\n", T.others);
-            if (++T.aborts >= kLtAborts) T.cand.clear();
-        }
-        T.skip = kLtSkip;
-        return;
+    const double o2 = lane_tune_others(2.0), o3 = lane_tune_others(3.0);
+    if (!T.beside && !T.waiting && (o2 >= kLtBusy || T.dirty >= 3)) {   // a busy PC: the trial waits (its rounds so far stay)
+        T.waiting = true, T.pos = -1, T.dirty = 0;
+        lane_tune_size(T.pick);
+        std::fprintf(stderr, "lane size: the trial of the lane's size waits - other programs use %.1f CPUs; it goes on "
+                             "when they stop\n", std::max(0.0, o2));
     }
-    if (T.i < 0) {   // the trial's start, a few tokens into the answer
-        if (dt < 0) T.skip = std::max(T.skip, 1);
-        if (T.skip > 0) {
-            --T.skip;
+    if (T.waiting) {
+        if (o3 >= 0 && o3 < kLtQuiet) {
+            std::fprintf(stderr, "lane size: the PC is quiet again - the trial goes on\n");
+        } else if (++T.waited >= kLtWaitMax && !T.check) {   // (never quiet: this PC's usual state - measured in it)
+            T.beside = true;
+            std::fprintf(stderr, "lane size: other programs keep using %.1f CPUs - the trial runs beside them\n",
+                         std::max(0.0, o2));
+        } else {
             return;
         }
-        T.i = 0, T.pass = 0, T.left = kLtTok, T.settle = 1;
-        lane_tune_size(T.cand[0]);
+        T.waiting = false;
+    }
+    if (T.pos < 0) {   // a round's start (the first: once the other programs' CPUs are known)
+        if (dt < 0 || (T.known && o2 < 0)) return;
+        if (!T.said && !T.check) {
+            std::string s;
+            for (int n : T.cand) s += (s.empty() ? "" : ", ") + std::to_string(n);
+            std::fprintf(stderr, "lane size: trying %s threads on the answers' own tokens (the same answers; once for "
+                                 "this PC and layout)\n", s.c_str());
+        }
+        T.said = true;
+        lane_tune_round_begin(t);
         return;
     }
-    // a pause (a new request, a prompt between) is no token's time: this size's turn again
-    if (dt < 0 || dt > 2.0 || (T.n_mean >= 4 && dt > 4.0 * T.mean)) {
-        T.left = kLtTok, T.settle = 1;
+    if (dt < 0) {   // (the run of tokens was cut: the next ones settle)
+        T.settle = std::max(T.settle, kLtAfterBreak);
         return;
     }
-    if (T.settle) {
-        T.settle = 0;
+    if (T.settle > 0) {
+        --T.settle;
         return;
     }
-    T.sum[(size_t) T.i] += dt, ++T.cnt[(size_t) T.i];
-    T.mean = (T.mean * T.n_mean + dt) / (T.n_mean + 1), ++T.n_mean;
-    if (--T.left > 0) return;
-    const int n = (int) T.cand.size();
-    if (T.pass == 0 && T.i + 1 < n) ++T.i;
-    else if (T.pass == 0) T.pass = 1;   // (the second pass back down: the last size twice in a row)
-    else if (T.i > 0) --T.i;
-    else {
-        lane_tune_done();
-        T.i = -1;
+    T.smp.push_back(dt), ++T.tokens;
+    if ((int) T.smp.size() < kLtTok) return;
+    // a block's end: its value, the next size's turn
+    const int R = (int) T.val[0].size();
+    int n = (int) T.cand.size();
+    const int j = R % 2 ? n - 1 - T.pos : T.pos;
+    std::vector<double> srt = T.smp;
+    std::sort(srt.begin(), srt.end());
+    const double cap = 3.0 * 0.5 * (srt[(size_t) kLtTok / 2 - 1] + srt[(size_t) kLtTok / 2]);
+    double v = 0;
+    for (double x : T.smp) v += std::min(x, cap);
+    T.rv[(size_t) j] = v / kLtTok;
+    T.smp.clear();
+    if (R == 0 && !T.check && j > 0) {   // (the first round climbs: no further than a size far slower than a smaller one)
+        const double low = *std::min_element(T.rv.begin(), T.rv.begin() + j);
+        if (T.rv[(size_t) j] > kLtCut * low) {
+            for (int q = n - 1; q >= j; --q) lane_tune_drop(q, q > j ? -1.0 : T.rv[(size_t) q]);
+            n = j;
+        }
+    }
+    if (++T.pos < n) {
+        T.settle = 1;
+        lane_tune_size(T.cand[(size_t) (R % 2 ? n - 1 - T.pos : T.pos)]);
         return;
     }
-    T.left = kLtTok, T.settle = 1;
-    lane_tune_size(T.cand[(size_t) T.i]);
+    T.pos = -1;
+    double a = 0, s = 0;
+    if (!T.beside && T.known && lane_tune_cpu(a, s) && t > T.r_at &&
+        T.share * std::max(0.0, (a - T.r_all) - (s - T.r_self)) / ((t - T.r_at) * 1e6) >= kLtRound)
+        ++T.dirty;   // (other programs took a CPU of this round: measured again)
+    else
+        T.dirty = 0, lane_tune_round();
+    if (!T.cand.empty() && T.dirty < 3) lane_tune_round_begin(t);
+    else lane_tune_size(T.pick);
 }
 
 bool lane_init(Model& M, const std::string& want, int threads) {
@@ -7507,6 +7710,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 std::vector<int>* argmax_out) {
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
+    lane_tune_break();
     lend_check(M, pos0 + T, true);
     wl_token(M);
     if (g_off) off_tables(M);
@@ -8712,6 +8916,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
     }
+    lane_tune_break();   // (a prompt's chunk: no token's time runs over it)
     // (IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a window - a
     //  window's rows are the one-token path's to the bit, its dense weights read once for its tokens.  On a PC bound
     //  by its memory bus the chunk path below reads such a prompt no faster than it decodes: 48 tokens 5.1 s on a
@@ -14129,6 +14334,7 @@ int main(int argc, char** argv) {
                 }
                 const bool geni = cmd == "GENI";
                 if (cmd != "GEN" && !geni) return;
+                lane_tune_break();   // (a request's start)
                 Req r;
                 r.abl = abl::loaded && abl::dflt;   // (--ablate: GEN ablate= overrides)
                 std::string w, ids_s, emb_path;
@@ -14379,6 +14585,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            lane_tune_break();   // (a request's start)
             std::vector<int> stops;
             Starts starts;   // (GEN's starts=: the answer's opening, one of these sequences)
             ThinkCut tc;     // (GEN's think_*: the thinking budget, closed in the decode)
