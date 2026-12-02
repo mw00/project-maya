@@ -6392,9 +6392,10 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
 // (and the first after a change of size) are not measured.  A size is tried kLtTok tokens at a time (a block: the
 // mean of its tokens, a token counted at 3x the block's median at most); a round tries every size once, in turns up
 // and down, so a drift meets every size alike; the sizes are compared by their differences round by round.  A size
-// far behind in the first rounds, or behind the best by more than kLtCap with 2.5 standard errors to spare, leaves
-// the trial (its tokens are slow ones); the first round also stops climbing at a size kLtCut times slower than a
-// smaller one (a many-core PC's sizes past its cores).  The trial ends when every size left is either as good as
+// kLtFar behind in the first rounds (best block against best block, from the second round), or behind the best by
+// more than kLtCap with 2.5 standard errors to spare, leaves the trial (its tokens are slow ones); the first round
+// also stops climbing at a size kLtCut times slower than a smaller one in two blocks running (a many-core PC's
+// sizes past its cores).  The first trial starts kLtWarm decoded tokens into the process: its first are slow.  The trial ends when every size left is either as good as
 // the best within kLtTol for sure or measured to kLtRes, or after kLtMaxR rounds; it runs over as many answers as
 // that takes - the sizes still in it are within a few percent of each other, so it costs next to nothing by then.
 // Kept: the SMALLEST size not behind the best by more than twice its own measured noise (kLtTol at least, kLtCap
@@ -6414,8 +6415,8 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
 // half second: at once), half of its size at most, and takes them again when 1.5 s were quiet.  A process kept to
 // part of the CPUs (taskset, a container, an affinity mask) counts its share of the others' work: where they run
 // is not known.  A PC that is never quiet for kLtWaitMax decoded tokens is measured as it is.
-constexpr int kLtTok = 6, kLtAfterBreak = 2, kLtMinR = 4, kLtMaxR = 40, kLtCheckR = 16;
-constexpr double kLtCut = 1.15, kLtFar1 = 1.12, kLtFar2 = 1.08, kLtCap = 0.015, kLtTol = 0.0075, kLtRes = 0.004, kLtTop = 0.02;
+constexpr int kLtTok = 6, kLtAfterBreak = 2, kLtWarm = 32, kLtMinR = 4, kLtMaxR = 40, kLtCheckR = 16;
+constexpr double kLtCut = 1.15, kLtFar = 1.08, kLtCap = 0.015, kLtTol = 0.0075, kLtRes = 0.004, kLtTop = 0.02;
 constexpr double kLtBusy = 1.25, kLtQuiet = 0.75, kLtRound = 1.0;
 constexpr long long kLtCheck = 2000, kLtCheckWeak = 300;
 constexpr int kLtWaitMax = 1500;
@@ -6429,7 +6430,7 @@ struct LaneTune {
     std::vector<double> rv, smp;            // this round's values; this block's token times
     int pos = -1, settle = 0, tokens = 0, max_rounds = 0, dirty = 0, waited = 0;
     bool beside = false;                    // (a PC that is never quiet: the trial run beside the other programs)
-    bool check = false, waiting = false, said = false;
+    bool check = false, waiting = false, said = false, twice = false;
     double r_all = 0, r_self = 0, r_at = 0;   // the round's start: the CPU times
     double t_last = 0;                      // the last decoded token's start (0: none to measure from)
     unsigned long long e_last = 0;
@@ -6612,7 +6613,9 @@ void lane_tune_round() {
             if (j == best || (T.check && R < kLtMinR && T.cand[(size_t) j] == T.pick)) continue;
             double md, se;
             lane_tune_diff(j, best, md, se);
-            if (R < kLtMinR ? m[j] > (R == 1 ? kLtFar1 : kLtFar2) * m[best] : md - 2.5 * se > kLtCap * m[best])
+            // (the first rounds: by each size's best block, so one slow block drops none; never after one round)
+            const auto low = [&](int q) { return *std::min_element(T.val[(size_t) q].begin(), T.val[(size_t) q].end()); };
+            if (R < kLtMinR ? R > 1 && low(j) > kLtFar * low(best) : md - 2.5 * se > kLtCap * m[best])
                 lane_tune_drop(j, m[j]), again = true;
         }
     }
@@ -6635,7 +6638,7 @@ void lane_tune_round() {
 void lane_tune_round_begin(double t) {
     LaneTune& T = g_lt;
     const int R = (int) T.val[0].size(), n = (int) T.cand.size(), first = T.cand[(size_t) (R % 2 ? n - 1 : 0)];
-    T.pos = 0, T.settle = first != T.active, T.smp.clear(), T.rv.assign(T.cand.size(), 0.0);
+    T.pos = 0, T.settle = first != T.active, T.twice = false, T.smp.clear(), T.rv.assign(T.cand.size(), 0.0);
     T.r_at = t;
     if (T.known) lane_tune_cpu(T.r_all, T.r_self);
     lane_tune_size(first);
@@ -6707,7 +6710,7 @@ void lane_tune_token(bool decode) {
         T.waiting = false;
     }
     if (T.pos < 0) {   // a round's start (the first: once the other programs' CPUs are known)
-        if (dt < 0 || (T.known && o2 < 0)) return;
+        if (dt < 0 || (T.known && o2 < 0) || T.n_dec < kLtWarm) return;   // (a start's first tokens are slow ones)
         if (!T.said && !T.check) {
             std::string s;
             for (int n : T.cand) s += (s.empty() ? "" : ", ") + std::to_string(n);
@@ -6741,10 +6744,15 @@ void lane_tune_token(bool decode) {
     T.smp.clear();
     if (R == 0 && !T.check && j > 0) {   // (the first round climbs: no further than a size far slower than a smaller one)
         const double low = *std::min_element(T.rv.begin(), T.rv.begin() + j);
+        if (T.rv[(size_t) j] > kLtCut * low && !T.twice) {   // (one slow block proves nothing: this size once more)
+            T.twice = true;
+            return;
+        }
         if (T.rv[(size_t) j] > kLtCut * low) {
             for (int q = n - 1; q >= j; --q) lane_tune_drop(q, q > j ? -1.0 : T.rv[(size_t) q]);
             n = j;
         }
+        T.twice = false;
     }
     if (++T.pos < n) {
         T.settle = 1;
