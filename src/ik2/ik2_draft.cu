@@ -747,7 +747,7 @@ void bench_q8(Drafter* d) {
     {
         cu(cudaStreamSynchronize(d->s), "bench");
         const double t0 = now();
-        for (int i = 0; i < 1000; ++i) iota_kernel<<<1, 256, 0, d->s>>>(d->pos, 0, 1);
+        for (int i = 0; i < 1000; ++i) MAYA_LAUNCH(1, 256, d->s, iota_kernel)(d->pos, 0, 1);
         const double t1 = now();
         cu(cudaStreamSynchronize(d->s), "bench");
         std::fprintf(stderr, "drafter bench: a short launch %.1f us queued, %.1f us run\n", (t1 - t0) * 1e3,
@@ -913,7 +913,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         d->sub_ids = dalloc<int>(d->sub_n);
         d->sub_head = dalloc<uint16_t>((size_t) d->sub_n * C);
         cu(cudaMemcpy(d->sub_ids, d->sub_h.data(), (size_t) d->sub_n * sizeof(int), cudaMemcpyHostToDevice), "vocab");
-        gather_rows_f16_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) d->sub_n), 256, 0, d->s>>>(
+        MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) d->sub_n), 256, d->s, gather_rows_f16_kernel)(
             lm_f16, d->sub_ids, C, d->sub_head);
         cu(cudaStreamSynchronize(d->s), "vocab");
         d->vram += (size_t) d->sub_n * C * 2;
@@ -1086,7 +1086,7 @@ void markov_launches(Drafter* d, int t0, int proposals, int n_rows, int n_vocab,
             k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
                            d->toks + t + 1, d->s);
         }
-        if (d->sub_n) map_id_kernel<<<1, 1, 0, d->s>>>(d->toks + t + 1, d->sub_ids);   // (the row -> its token)
+        if (d->sub_n) MAYA_LAUNCH(1, 1, d->s, map_id_kernel)(d->toks + t + 1, d->sub_ids);   // (the row -> its token)
     }
 }
 

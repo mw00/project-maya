@@ -6046,7 +6046,8 @@ __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld,
         argmax_better(score(d + __ldg(base + v) + h2f(__ldg(bias_f16 + v)), v), v, best, idx);
     }
     if (want_conf) {
-        __shared__ float cm[128], cs[128];
+        MAYA_SHARED(float, cm, 128);
+        MAYA_SHARED(float, cs, 128);
         cm[threadIdx.x] = lm, cs[threadIdx.x] = lsum;
         __syncthreads();
         if (threadIdx.x == 0) {
