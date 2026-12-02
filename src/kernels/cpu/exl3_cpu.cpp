@@ -1319,7 +1319,8 @@ int vbmi2_k8_env() {
     return cpu_avx512_vbmi2() ? 1 : 0;
 }
 bool use_vbmi2_k8() {
-    if (!cpu_avx512_vbmi2()) return false;
+    static const bool has_vbmi2 = cpu_avx512_vbmi2();   // (once: this runs for every K2=8 piece)
+    if (!has_vbmi2) return false;
     int v = g_vbmi2_k8.load(std::memory_order_relaxed);
     if (v < 0) {
         static const int env = vbmi2_k8_env();
