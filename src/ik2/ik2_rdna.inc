@@ -650,11 +650,17 @@ void rm_launch(int ty, dim3 g, cudaStream_t s, A... a) {
     }
 }
 }  // namespace
+#include "ik2_rdna_pf.inc"   // (tiles of up to 64 rows, empty groups skipped: the same sums)
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                      uint16_t* h16, cudaStream_t s) {
     if (n_tiles <= 0) return;
     const dim3 g((unsigned) (F / 64), (unsigned) n_tiles);
+    if (rp_run<true>(ty, g, s, eptr, (const int4*) tiles, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap,
+                     ucap, h16, (float*) nullptr)) {
+        check("experts_rdna_gu");
+        return;
+    }
     rm_launch<true>(ty, g, s, eptr, (const int4*) tiles, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap, ucap,
                     h16, (float*) nullptr);
     check("experts_rdna_gu");
@@ -663,6 +669,11 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s) {
     if (n_tiles <= 0) return;
     const dim3 g((unsigned) (C / 128), (unsigned) n_tiles);
+    if (rp_run<false>(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
+                      (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32)) {
+        check("experts_rdna_down");
+        return;
+    }
     rm_launch<false>(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
                      (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32);
     check("experts_rdna_down");

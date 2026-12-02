@@ -2766,6 +2766,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 RdnaMoe& R = rdna_moe(S, c.E, C, F);
                 int* th = R.tiles_h[ps];
                 const int half = std::max(1, ring_n / 2);
+                int n32 = 0, n64 = 0;
+                for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+                const int tr = k::experts_rdna_tile_rows(n32, n64);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
@@ -2795,8 +2798,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
                         R.eptr_h[ps][e] = X.slot_ptrs[e];
                         e_lo = std::min(e_lo, e), e_hi = std::max(e_hi, e);
-                        for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                        for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                             th[4 * nt + 3] = 0;
                     }
                     if (nt == nt0) continue;
@@ -2946,10 +2949,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             RdnaMoe& R = rdna_moe(S, c.E, C, F);
             int* th = R.tiles_h[ps];
             int nt = 0;
+            int n32 = 0, n64 = 0;
+            for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+            const int tr = k::experts_rdna_tile_rows(n32, n64);
             for (int e = 0; e < c.E; ++e) {
                 R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
-                for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                     th[4 * nt + 3] = 0;
             }
             CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));

@@ -133,6 +133,12 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
 constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// The rows a tile holds in the launches that follow, for a layer whose rows make n32 tiles of up to 32 rows or n64
+/// of up to 64: 64 on ik2_rdna_pf.inc's kernels when n64 is at most three quarters of n32 (a wave two groups of 16
+/// rows, empty groups skipped; the old kernel's sums to the bit), else 32; always 32 on the old kernel
+/// (IK2_RDNA_PF=0) and with IK2_RDNA_PF=1.  experts_rdna_pf_set: 0 / 1 / 2 as the setting, -1 the default.
+int experts_rdna_tile_rows(int n32, int n64);
+void experts_rdna_pf_set(int mode);
 /// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
 /// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
 void experts_rdna_iq_set(int on);
