@@ -495,3 +495,5 @@ void experts_rdna_iq_probe(const uint8_t* wg, const uint8_t* wu, int ty, const f
     check("rq_probe");
 }
 #endif
+
+#include "ik2_rdna_rg.inc"   // (a short prompt's IQ1_S / IQ2_XXS expert groups)

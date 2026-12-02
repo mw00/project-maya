@@ -187,6 +187,54 @@ int main() {
             run(0, true, true);
             const auto h_old = host(h[0], (size_t) S * F);
             const auto y_old = host(y[0], (size_t) S * C);
+            if (T > 1 && !probe) {   // a short prompt's groups (experts_*_g): the groups that hold a row, packed
+                const auto hb = host(gblob, (size_t) S);
+                const auto ht = host(gtok, (size_t) S * k::kGroupMax), hr = host(grow, (size_t) S * k::kGroupMax);
+                std::vector<const uint8_t*> cb;
+                std::vector<int> cn, ct, cr;
+                for (int g = 0; g < S; ++g) {
+                    if (hn[g] <= 0) continue;
+                    cb.push_back(hb[g]), cn.push_back(hn[g]);
+                    for (int m = 0; m < k::kGroupMax; ++m) {
+                        ct.push_back(m < hn[g] ? ht[(size_t) g * k::kGroupMax + m] : 0);
+                        cr.push_back(m < hn[g] ? hr[(size_t) g * k::kGroupMax + m] : 0);
+                    }
+                }
+                const int NG = (int) cb.size();
+                const uint8_t** dcb = dev(cb);
+                int *dcn = dev(cn), *dct = dev(ct), *dcr = dev(cr);
+                std::vector<uint16_t> hg[2];
+                std::vector<float> yg[2];
+                float tg_[2][2] = {{1e9f, 1e9f}, {1e9f, 1e9f}};
+                for (int w = 0; w < 2; ++w) {
+                    k::experts_rdna_iq_set(w);
+                    CU(cudaMemset(h[1], 0xEE, (size_t) S * F * 2));
+                    CU(cudaMemset(y[1], 0xEE, (size_t) S * C * 4));
+                    k::experts_gate_up_swiglu_g(dcb, dcn, dct, dcr, NG, tg, tu, bg, dx, C, F, gsg, gsu, 20, 20, h[1], 0);
+                    hg[w] = host(h[1], (size_t) S * F);
+                    CU(cudaMemcpy(h[1], h[0], (size_t) S * F * 2, cudaMemcpyDeviceToDevice));
+                    k::experts_down_g(dcb, dcn, dcr, NG, td, bg + bu, h[1], C, F, y[1], 0);
+                    yg[w] = host(y[1], (size_t) S * C);
+                    if (timing)
+                        for (int rep = 0; rep < 3; ++rep) {
+                            tg_[w][0] = std::min(tg_[w][0], timed([&] { k::experts_gate_up_swiglu_g(dcb, dcn, dct, dcr, NG, tg, tu, bg, dx, C, F, gsg, gsu, 20, 20, h[1], 0); }));
+                            tg_[w][1] = std::min(tg_[w][1], timed([&] { k::experts_down_g(dcb, dcn, dcr, NG, td, bg + bu, h[1], C, F, y[1], 0); }));
+                        }
+                }
+                size_t d0h = 0, d0y = 0, d1h = 0, d1y = 0;
+                for (size_t i = 0; i < h_old.size(); ++i) d0h += hg[0][i] != h_old[i], d1h += hg[1][i] != hg[0][i];
+                for (size_t i = 0; i < y_old.size(); ++i)
+                    d0y += std::memcmp(&yg[0][i], &y_old[i], 4) != 0, d1y += std::memcmp(&yg[1][i], &yg[0][i], 4) != 0;
+                std::printf("  %d tokens by groups (%d): generic groups against the one-token rows h %zu, y %zu differ; "
+                            "these kernels against the generic groups h %zu, y %zu differ%s\n",
+                            T, NG, d0h, d0y, d1h, d1y, d1h + d1y ? "" : "  - the same bits");
+                if (timing)
+                    std::printf("  time by groups, %d tokens: gate/up %.3f -> %.3f ms, down %.3f -> %.3f ms\n", T,
+                                tg_[0][0], tg_[1][0], tg_[0][1], tg_[1][1]);
+                bad += d1h + d1y != 0;
+                for (void* p : {(void*) dcb, (void*) dcn, (void*) dct, (void*) dcr}) CU(cudaFree(p));
+                k::experts_rdna_iq_set(0);
+            }
             auto compare = [&](int var) {
                 k::experts_rdna_iq_set(1);
                 CU(cudaMemset(h[1], 0xEE, (size_t) S * F * 2));
