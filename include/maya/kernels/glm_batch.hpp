@@ -25,6 +25,10 @@ void embed_rows(const float* emb, float* R, int T, int n_embd, cudaStream_t s);
 ///   R[t][d] = post[t][d] * block_out[t] + sum_s comb[t][d][s] * R[t][s];  then ss[t] = sum R[t]^2 (ss may be null).
 void hc_update(const float* block_out, float* R, const float* post, const float* comb, float* ss, int T, int n_embd,
                cudaStream_t s);
+/// Fused mHC write half + ss[t] + mix[t][24] = R[t] . fn^T (BF16 fn, pure FP32 FMA): eliminates the 2.15 GB R re-read
+/// of sgemm_bf16(fn, ...). Requires n_embd % 64 == 0.
+void hc_update_mix(const float* block_out, float* R, const float* post, const float* comb, const uint16_t* fn,
+                   float* ss, float* mix, int T, int n_embd, cudaStream_t s);
 /// The mHC read half's tail per token, from mix[t][24] (the hc_fn dots of R[t]) and ss[t]: pre/post/comb (the
 /// Sinkhorn), x[t] = rms_norm(sum_s pre_s R[t][s]) * norm_w as F32 and FP16.  n_embd <= 4096.
 struct HcFinishArgs {

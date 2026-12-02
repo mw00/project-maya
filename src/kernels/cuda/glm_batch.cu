@@ -180,6 +180,137 @@ __global__ void __launch_bounds__(256) hc_update_kernel(const float* __restrict_
     if (threadIdx.x == 0) ss[t] = acc;
 }
 
+#if !defined(MAYA_USE_HIP)
+// Fused hc_update + mix = R * fn^T (pure FP32, TB=16 tokens/block, BE=64 cols/strip, float4 IO):
+// Updates R in place (if block_out != nullptr), computes ss[t], and multiplies updated R (from smem) by BF16 fn[24][4*E]
+// in one pass over R (eliminating the separate sgemm_bf16 DRAM read of R).
+__global__ void __launch_bounds__(256) hc_update_mix_kernel(
+    const float* __restrict__ block_out, float* __restrict__ R,
+    const float* __restrict__ post, const float* __restrict__ comb,
+    const uint16_t* __restrict__ fn, float* __restrict__ ss, float* __restrict__ mix,
+    int T, int E) {
+    constexpr int TB = 16, BE = 64;
+    const int t0 = blockIdx.x * TB;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tb = tid >> 4, c4 = tid & 15;
+
+    __shared__ float s_R[TB][4][BE];
+    __shared__ float s_post[TB][4];
+    __shared__ float s_comb[TB][16];
+
+    if (block_out != nullptr) {
+        if (tid < TB * 4) {
+            const int tt = t0 + (tid >> 2);
+            s_post[tid >> 2][tid & 3] = tt < T ? post[(size_t) tt * 4 + (tid & 3)] : 0.0f;
+        }
+        const int tt = t0 + tb;
+        s_comb[tb][c4] = tt < T ? comb[(size_t) tt * 16 + c4] : 0.0f;
+    }
+    __syncthreads();
+
+    float ss_acc = 0.0f;
+    float m_acc[3][TB];
+#pragma unroll
+    for (int mi = 0; mi < 3; ++mi)
+#pragma unroll
+        for (int b = 0; b < TB; ++b) m_acc[mi][b] = 0.0f;
+
+    const int tok = t0 + tb;
+    const bool tok_ok = tok < T;
+    const float p0 = block_out ? s_post[tb][0] : 0.0f, p1 = block_out ? s_post[tb][1] : 0.0f;
+    const float p2 = block_out ? s_post[tb][2] : 0.0f, p3 = block_out ? s_post[tb][3] : 0.0f;
+    float sc[16];
+    if (block_out != nullptr) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sc[i] = s_comb[tb][i];
+    }
+
+    const int s_k = lane >> 3;
+    const int c8 = (lane & 7) * 8;
+    const int m0 = warp * 3;
+    auto bf16_f = [](uint16_t b) { return __uint_as_float((uint32_t) b << 16); };
+
+    for (int e0 = 0; e0 < E; e0 += BE) {
+        if (tok_ok) {
+            const int e = e0 + c4 * 4;
+            float* Rt = R + (size_t) tok * 4 * E + e;
+            float4 r0 = *(const float4*) (Rt + 0 * E);
+            float4 r1 = *(const float4*) (Rt + 1 * E);
+            float4 r2 = *(const float4*) (Rt + 2 * E);
+            float4 r3 = *(const float4*) (Rt + 3 * E);
+            if (block_out != nullptr) {
+                const float4 bv = *(const float4*) (block_out + (size_t) tok * E + e);
+                const float4 n0 = make_float4(
+                    fmaf(bv.x, p0, fmaf(sc[0], r0.x, fmaf(sc[1], r1.x, fmaf(sc[2], r2.x, sc[3] * r3.x)))),
+                    fmaf(bv.y, p0, fmaf(sc[0], r0.y, fmaf(sc[1], r1.y, fmaf(sc[2], r2.y, sc[3] * r3.y)))),
+                    fmaf(bv.z, p0, fmaf(sc[0], r0.z, fmaf(sc[1], r1.z, fmaf(sc[2], r2.z, sc[3] * r3.z)))),
+                    fmaf(bv.w, p0, fmaf(sc[0], r0.w, fmaf(sc[1], r1.w, fmaf(sc[2], r2.w, sc[3] * r3.w)))));
+                const float4 n1 = make_float4(
+                    fmaf(bv.x, p1, fmaf(sc[4], r0.x, fmaf(sc[5], r1.x, fmaf(sc[6], r2.x, sc[7] * r3.x)))),
+                    fmaf(bv.y, p1, fmaf(sc[4], r0.y, fmaf(sc[5], r1.y, fmaf(sc[6], r2.y, sc[7] * r3.y)))),
+                    fmaf(bv.z, p1, fmaf(sc[4], r0.z, fmaf(sc[5], r1.z, fmaf(sc[6], r2.z, sc[7] * r3.z)))),
+                    fmaf(bv.w, p1, fmaf(sc[4], r0.w, fmaf(sc[5], r1.w, fmaf(sc[6], r2.w, sc[7] * r3.w)))));
+                const float4 n2 = make_float4(
+                    fmaf(bv.x, p2, fmaf(sc[8], r0.x, fmaf(sc[9], r1.x, fmaf(sc[10], r2.x, sc[11] * r3.x)))),
+                    fmaf(bv.y, p2, fmaf(sc[8], r0.y, fmaf(sc[9], r1.y, fmaf(sc[10], r2.y, sc[11] * r3.y)))),
+                    fmaf(bv.z, p2, fmaf(sc[8], r0.z, fmaf(sc[9], r1.z, fmaf(sc[10], r2.z, sc[11] * r3.z)))),
+                    fmaf(bv.w, p2, fmaf(sc[8], r0.w, fmaf(sc[9], r1.w, fmaf(sc[10], r2.w, sc[11] * r3.w)))));
+                const float4 n3 = make_float4(
+                    fmaf(bv.x, p3, fmaf(sc[12], r0.x, fmaf(sc[13], r1.x, fmaf(sc[14], r2.x, sc[15] * r3.x)))),
+                    fmaf(bv.y, p3, fmaf(sc[12], r0.y, fmaf(sc[13], r1.y, fmaf(sc[14], r2.y, sc[15] * r3.y)))),
+                    fmaf(bv.z, p3, fmaf(sc[12], r0.z, fmaf(sc[13], r1.z, fmaf(sc[14], r2.z, sc[15] * r3.z)))),
+                    fmaf(bv.w, p3, fmaf(sc[12], r0.w, fmaf(sc[13], r1.w, fmaf(sc[14], r2.w, sc[15] * r3.w)))));
+                r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+                *(float4*) (Rt + 0 * E) = r0;
+                *(float4*) (Rt + 1 * E) = r1;
+                *(float4*) (Rt + 2 * E) = r2;
+                *(float4*) (Rt + 3 * E) = r3;
+            }
+            *(float4*) &s_R[tb][0][c4 * 4] = r0;
+            *(float4*) &s_R[tb][1][c4 * 4] = r1;
+            *(float4*) &s_R[tb][2][c4 * 4] = r2;
+            *(float4*) &s_R[tb][3][c4 * 4] = r3;
+            ss_acc = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, fmaf(r0.w, r0.w, ss_acc))));
+            ss_acc = fmaf(r1.x, r1.x, fmaf(r1.y, r1.y, fmaf(r1.z, r1.z, fmaf(r1.w, r1.w, ss_acc))));
+            ss_acc = fmaf(r2.x, r2.x, fmaf(r2.y, r2.y, fmaf(r2.z, r2.z, fmaf(r2.w, r2.w, ss_acc))));
+            ss_acc = fmaf(r3.x, r3.x, fmaf(r3.y, r3.y, fmaf(r3.z, r3.z, fmaf(r3.w, r3.w, ss_acc))));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int mi = 0; mi < 3; ++mi) {
+            const uint4 w8 = *(const uint4*) (fn + (size_t) (m0 + mi) * 4 * E + (size_t) s_k * E + e0 + c8);
+            const float f0 = bf16_f((uint16_t) (w8.x & 0xffffu)), f1 = bf16_f((uint16_t) (w8.x >> 16));
+            const float f2 = bf16_f((uint16_t) (w8.y & 0xffffu)), f3 = bf16_f((uint16_t) (w8.y >> 16));
+            const float f4 = bf16_f((uint16_t) (w8.z & 0xffffu)), f5 = bf16_f((uint16_t) (w8.z >> 16));
+            const float f6 = bf16_f((uint16_t) (w8.w & 0xffffu)), f7 = bf16_f((uint16_t) (w8.w >> 16));
+#pragma unroll
+            for (int b = 0; b < TB; ++b) {
+                const float4 x0 = *(const float4*) &s_R[b][s_k][c8];
+                const float4 x1 = *(const float4*) &s_R[b][s_k][c8 + 4];
+                m_acc[mi][b] = fmaf(x0.x, f0, fmaf(x0.y, f1, fmaf(x0.z, f2, fmaf(x0.w, f3, m_acc[mi][b]))));
+                m_acc[mi][b] = fmaf(x1.x, f4, fmaf(x1.y, f5, fmaf(x1.z, f6, fmaf(x1.w, f7, m_acc[mi][b]))));
+            }
+        }
+        __syncthreads();
+    }
+
+    ss_acc += __shfl_xor_sync(0xffffffffu, ss_acc, 1);
+    ss_acc += __shfl_xor_sync(0xffffffffu, ss_acc, 2);
+    ss_acc += __shfl_xor_sync(0xffffffffu, ss_acc, 4);
+    ss_acc += __shfl_xor_sync(0xffffffffu, ss_acc, 8);
+    if (c4 == 0 && tok_ok && ss != nullptr) ss[tok] = ss_acc;
+
+#pragma unroll
+    for (int mi = 0; mi < 3; ++mi) {
+#pragma unroll
+        for (int b = 0; b < TB; ++b) {
+            const float v = warp_sum(m_acc[mi][b]);
+            if (lane == 0 && t0 + b < T) mix[(size_t) (t0 + b) * 24 + m0 + mi] = v;
+        }
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(256) hc_finish_kernel(const HcFinishArgs a) {
     const int hc = 4;
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -2383,6 +2514,17 @@ void hc_update(const float* block_out, float* R, const float* post, const float*
     if (T <= 0) return;
     hc_update_kernel<<<T, 256, 0, s>>>(block_out, R, post, comb, ss, n_embd);
     check("hc_update");
+}
+
+void hc_update_mix(const float* block_out, float* R, const float* post, const float* comb, const uint16_t* fn,
+                   float* ss, float* mix, int T, int n_embd, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    if (T <= 0) return;
+    hc_update_mix_kernel<<<(unsigned) ((T + 15) / 16), 256, 0, s>>>(block_out, R, post, comb, fn, ss, mix, T, n_embd);
+    check("hc_update_mix");
+#else
+    (void) block_out; (void) R; (void) post; (void) comb; (void) fn; (void) ss; (void) mix; (void) T; (void) n_embd; (void) s;
+#endif
 }
 
 void hc_finish(const HcFinishArgs& a, cudaStream_t s) {

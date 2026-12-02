@@ -2337,8 +2337,19 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // (--ablate: the chunk's rows are the bound conversation's - the write they join loses the direction first)
         if (block_out != nullptr) ablate(const_cast<float*>(block_out), (int) T, s);
         if (!g.mhc()) { glmpf::res_read(pio, block_out, norm, err); return; }   // glm-dsa B9.1: plain residual
-        gb::hc_update(block_out, S->R, S->post, S->comb, S->ss, T, E, s);
-        sgemm_bf16(fn, 24, 4 * E, S->R, 4 * E, S->mix, 24, T, 1.0f);
+#if !defined(MAYA_USE_HIP)
+        static const bool hc_fuse = [] {
+            const char* v = getenv("MAYA_GLM_HC_FUSE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (hc_fuse && (E % 64) == 0) {
+            gb::hc_update_mix(block_out, S->R, S->post, S->comb, fn, S->ss, S->mix, T, E, s);
+        } else
+#endif
+        {
+            gb::hc_update(block_out, S->R, S->post, S->comb, S->ss, T, E, s);
+            sgemm_bf16(fn, 24, 4 * E, S->R, 4 * E, S->mix, 24, T, 1.0f);
+        }
         gb::HcFinishArgs h;
         h.mix = S->mix;
         h.ss = S->ss;
