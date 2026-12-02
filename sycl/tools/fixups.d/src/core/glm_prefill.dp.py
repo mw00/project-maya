@@ -11,6 +11,26 @@ MIN_CHUNKS_DEFAULT = (
     "            std::fprintf(stderr, \"glm prefill: on a split a prompt-path call is cut into %d chunks at least, none under \"\n"
     "                                 \"%d tokens (MAYA_GLM_PREFILL_MIN_CHUNKS is %s), so the parts pipeline it\\n\", s.n,\n"
     "                         s.min_tokens, v != nullptr && v[0] != '\\0' ? v : \"unset: the port's default, 4\");\n")
+BLAS_DEFAULT = (
+    "            static int blas_dev[16] = {};   // rows + 1 per device, 0: not looked at yet\n"
+    "            int dev = 0;\n"
+    "            dev = dpct::get_current_device_id();\n"
+    "            if (dev < 0 || dev >= 16) dev = 0;\n"
+    "            if (blas_dev[dev] == 0) {\n"
+    "                int major = 0, minor = 0;\n"
+    "                major = dpct::get_device(dev).get_major_version();\n"
+    "                minor = dpct::get_device(dev).get_minor_version();\n"
+    "                blas_dev[dev] = (major == 7 && minor == 0 ? 128 : 0) + 1;\n"
+    "            }\n"
+    "            return blas_dev[dev] - 1;\n",
+    "            // the port's default is 128 rows (BLAS_DEFAULT, sycl/tools/fixups.d), as maya's on a 7.0 device\n"
+    "            static const int port_rows = [] {\n"
+    "                std::fprintf(stderr, \"glm prefill: the FP16 expert path is on, the port's default: experts routed by \"\n"
+    "                                     \"128 rows of a chunk at least go through FP16 and BLAS, the rest on MMQ \"\n"
+    "                                     \"(MAYA_GLM_PREFILL_BLAS unset; 0 is MMQ only)\\n\");\n"
+    "                return 128;\n"
+    "            }();\n"
+    "            return port_rows;\n")
 
 
 def apply(edit, sub, replaced, calls):
@@ -21,6 +41,14 @@ def apply(edit, sub, replaced, calls):
     # tokens 134 tokens/s against 105 to 116 (61 s of wall against 70.6), of 2K tokens as before; the decode the same.
     # So the port's default on a split is 4, as if the setting were 4; the environment's word is still maya's.
     edit(replaced(*MIN_CHUNKS_DEFAULT))
+    # Maya's FP16 expert path for a prompt (MAYA_GLM_PREFILL_BLAS): an expert that many rows of a chunk route to is
+    # dequantized to FP16 once and multiplied by BLAS; the rest stay on MMQ. Maya's default is 128 rows on a device of
+    # compute capability 7.0 and MMQ only elsewhere, so the port never took it. Measured on the PC of G007 (2026-12-02,
+    # maya.py --bench, one row each): one B60 on PCIe x8 reads the prompt of 8K tokens at 158 tokens/s against 120 and
+    # of 2K at 94 against 90; two B60s with an MI50 beside each 143 against 105 to 116 and 97 against 90 to 92, the x8
+    # card's part of an 8K prompt in 21 s instead of 33; the x4 card's part little faster, its copies the limit there.
+    # So the port's default is 128 rows when the setting is unset; the environment's word is still maya's.
+    edit(replaced(*BLAS_DEFAULT))
     # The cuBLAS warm-up's scratch is maya's void* buffers (wa, wb, wc), and the oneMKL call the tool made of
     # cublasSgemm has no overload for them. The tool library's gemm() is the call, as it is for the warm-up's second
     # one right below it; its type is the float cublasSgemm is.

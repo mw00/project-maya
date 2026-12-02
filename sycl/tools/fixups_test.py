@@ -1824,6 +1824,37 @@ class EngineHostCode(unittest.TestCase):
                                        "\"unset: the port")):
                 self.assertLessEqual(len(line), 118, line)
 
+    BLAS_DEV = ("            static int blas_dev[16] = {};   // rows + 1 per device, 0: not looked at yet\n"
+                "            int dev = 0;\n"
+                "            dev = dpct::get_current_device_id();\n"
+                "            if (dev < 0 || dev >= 16) dev = 0;\n"
+                "            if (blas_dev[dev] == 0) {\n"
+                "                int major = 0, minor = 0;\n"
+                "                major = dpct::get_device(dev).get_major_version();\n"
+                "                minor = dpct::get_device(dev).get_minor_version();\n"
+                "                blas_dev[dev] = (major == 7 && minor == 0 ? 128 : 0) + 1;\n"
+                "            }\n"
+                "            return blas_dev[dev] - 1;\n")
+
+    def test_a_prompts_experts_go_through_fp16_and_blas_by_default(self):
+        # maya's FP16 expert path (MAYA_GLM_PREFILL_BLAS): an expert that many rows of a chunk route to is dequantized
+        # to FP16 once and multiplied by BLAS, the rest stay on MMQ. maya's default takes it on a device of compute
+        # capability 7.0 only, so the port never took it; on the Arc Pro B60 it is the faster path wherever copies are
+        # not the limit (one B60 on PCIe x8, the prompt of 8K tokens: 158 tokens/s against 120). The port's default is
+        # 128 rows when the setting is unset; the environment's word is maya's.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))
+        rule = helpers["replaced"](*pairs["BLAS_DEFAULT"])
+        fixed = rule(self.BLAS_DEV)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertNotIn("blas_dev", fixed)
+        self.assertNotIn("get_major_version", fixed)
+        for kept, n in (("static const int port_rows = [] {\n", 1), ("return 128;\n", 1), ("return port_rows;\n", 1),
+                        ("(MAYA_GLM_PREFILL_BLAS unset; 0 is MMQ only)", 1)):
+            self.assertEqual(fixed.count(kept), n, kept)
+        for line in fixed.splitlines():
+            if any(t in line for t in ("BLAS_DEFAULT", "port_rows", "FP16 expert path", "rows of a chunk", "MMQ only")):
+                self.assertLessEqual(len(line), 118, line)
+
     STALL_LINE = ("                std::fprintf(stderr, \"glm fast: token %lld waiting > 10 s - CUDA%d last route seq %u, "
                    "last answer %u\\n\",\n"
                    "                             (long long) p, m->dev_, last, (unsigned int) Fm->resp_h->seq);\n")
@@ -1939,7 +1970,7 @@ class EngineHostCode(unittest.TestCase):
     def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
         F = "dpct::library_data_t::real_float"
         first, again, fixed = self.with_fragment(
-            self.MIN_CHUNKS + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS), "src/core/glm_prefill.dp.cpp")
+            self.MIN_CHUNKS + self.BLAS_DEV + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         self.assertIn(
             "    const int w1 =\n"
@@ -1956,7 +1987,7 @@ class EngineHostCode(unittest.TestCase):
         # cublasSgemmStridedBatched computed nothing for a prompt of more than one token. The port's
         # gemm_batch_interleaved is the batch, and its header comes in under the tool's own.
         twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + \
-            self.MIN_CHUNKS
+            self.MIN_CHUNKS + self.BLAS_DEV
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.PRODUCTS:

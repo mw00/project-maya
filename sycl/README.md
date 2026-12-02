@@ -528,6 +528,12 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   rule `MIN_CHUNKS_DEFAULT`) and the start's line says so; the environment's word is maya's. With two Arc Pro B60s the
   prompt of 8K tokens read at 134 tokens/s with an MI50 beside each (105 to 116 without the setting) and at 117
   without helpers (105 to 110); a prompt on one card is not cut.
+- The FP16 expert path of a prompt (`glm_prefill.dp.py`, 2026-12-02): maya dequantizes to FP16 once an expert that
+  `MAYA_GLM_PREFILL_BLAS` rows of a chunk route to, and multiplies it by BLAS; the rest stay on MMQ. Its default is 128
+  rows on a device of compute capability 7.0 and MMQ only elsewhere, so the port never took the path. On the port the
+  default is 128 rows when the setting is unset (the rule `BLAS_DEFAULT`) and the start's line says so; the
+  environment's word is maya's. On the Arc Pro B60 it is the faster path wherever copies are not the limit: one B60
+  on PCIe x8 reads the prompt of 8K tokens at 158 tokens/s against 120 (94 against 90 at 2K).
 - The RAM tier's host memory (`glm_fast_path.dp.py`, 2026-12-01): maya pins it as page-locked memory, one address
   for the card and for the processor's lane, and the port took the runtime's host allocation for it. On an Intel card
   under the xe driver that is a buffer object of system memory, and every such object of a process is the driver's

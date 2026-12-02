@@ -4495,17 +4495,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
 #if defined(MAYA_USE_HIP)
             return 0;   // (MMQ only: the FP16 path is measured on Volta)
 #else
-            static int blas_dev[16] = {};   // rows + 1 per device, 0: not looked at yet
-            int dev = 0;
-            dev = dpct::get_current_device_id();
-            if (dev < 0 || dev >= 16) dev = 0;
-            if (blas_dev[dev] == 0) {
-                int major = 0, minor = 0;
-                major = dpct::get_device(dev).get_major_version();
-                minor = dpct::get_device(dev).get_minor_version();
-                blas_dev[dev] = (major == 7 && minor == 0 ? 128 : 0) + 1;
-            }
-            return blas_dev[dev] - 1;
+            // the port's default is 128 rows (BLAS_DEFAULT, sycl/tools/fixups.d), as maya's on a 7.0 device
+            static const int port_rows = [] {
+                std::fprintf(stderr, "glm prefill: the FP16 expert path is on, the port's default: experts routed by "
+                                     "128 rows of a chunk at least go through FP16 and BLAS, the rest on MMQ "
+                                     "(MAYA_GLM_PREFILL_BLAS unset; 0 is MMQ only)\n");
+                return 128;
+            }();
+            return port_rows;
 #endif
         }();
         const bool use_blas = blas_rows > 0 && !Ly.exl3 && mmq::to_f16_supported(Ly.gu_type) &&
