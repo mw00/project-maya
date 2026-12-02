@@ -4,6 +4,18 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Unreleased
+
+Maya's engine on Intel Arc Pro B60 cards: a SYCL backend, `--backend sycl`.
+
+- **Intel Arc Pro B60: `./setup.sh --backend sycl`** (Linux, the `xe` driver). The setup compiles the engine with oneAPI's DPC++ compiler, ahead of time for the card, and runs GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 Maya-XS on one card or with the model's layers split over two (`--gpus 0,1`): [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
+- **The port is the `sycl` folder of the source**: the CUDA engine's sources migrated to SYCL with Intel's SYCLomatic and corrected by a tool of the port's own, on what Strata's SYCL port found out about these cards. `sycl/README.md` is its documentation for developers. No source of the CUDA, HIP and Metal builds changed.
+- **GLM's prompts read in batches on the B60** (`--prefill auto`, as the CUDA and HIP builds read them): the port's SYCL twin of Maya's MMQ kernels, the prompt's expert products on the card's matrix units. On one B60 a 2K prompt reads at 52 tokens/s and an 8K prompt at 87, against 8 and 10 token by token; the decode is the same (5.9 against 6.1 tokens/s). Three known-answer patterns whose first token this model near-ties (two sums, one formatting) can come out differently from token by token, as they do between the two prompt paths of Maya's own HIP build.
+- **An AMD card as the expert helper of one B60** (`MAYA_GLM_EXPERT_HELPER=link`, Linux, opt-in and experimental as in Maya's other builds): the lead's RAM tier is memory the helper program maps over PCIe. What a start takes on a PC and what it measured are in [docs/INTEL_ARC.md](docs/INTEL_ARC.md), "An AMD card as the expert helper"; on the PC measured it decoded slower than without the helper, because the experts that fit neither card are read from disk, and it changed three near-tied answers of the known-answer set. Two B60s take no helper: the engine's link is for one trunk card.
+- **Checked against Maya's HIP build on an AMD MI50**, the same weights: GLM-5.3-Flash's distance from it is within what one build's distance from itself allows; known-answer patterns and real requests over the server hold beside it for both models, prompts read token by token; the port repeats itself from one start to the next. No two implementations of these models agree token for token, as before.
+- **Settings:** rows in [docs/SETTINGS.md](docs/SETTINGS.md) for the port's own (`MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`) and for `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_KDA_GRAPH` and `ONEAPI_DEVICE_SELECTOR` on this backend.
+- **Not yet:** one conversation at a time, EXL3's multi-token expert kernels and the tensor-core paths.
+
 ## v1.1.80 - 2026-11-25
 
 Inkling 2 Mini's thinking budget is now an option, not a default.

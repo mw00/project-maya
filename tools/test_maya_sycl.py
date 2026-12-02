@@ -3,6 +3,8 @@ import os
 import json
 import sys
 import tempfile
+import contextlib
+import io
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -390,6 +392,39 @@ class SyclSetupTests(unittest.TestCase):
             self.assertEqual(maya.main(), 0)
         self.assertIn("Run ./maya.sh --backend sycl --gpus 0,2 to set it up.", said(say))
 
+
+class SyclLinkModeTests(unittest.TestCase):
+    """--mixed-gpus on for a GLM config on the SYCL backend: the link mode is the user's choice there (no speed check
+    starts on its own, as it may on an AMD GPU's config), and the message says who leads."""
+
+    def test_the_link_mode_is_opt_in_on_a_sycl_lead_and_says_who_leads(self):
+        cfg = {"exe": "/b/build-sycl/maya", "backend": "sycl", "gpu": [0], "args": ["--glm-pack", "/m/pack"]}
+        with patch.object(maya, "mixed_why_not", return_value=None):
+            self.assertFalse(maya.needs_link_calibration(dict(cfg)))
+            self.assertTrue(maya.needs_link_calibration(dict(cfg, backend="hip", exe="/b/build-hip/maya")))
+        said = io.StringIO()
+        with patch.object(maya, "warn"), contextlib.redirect_stdout(said):
+            maya.set_glm_mixed_gpus(cfg, "on")
+        self.assertIs(cfg["mixed_gpus"], True)
+        self.assertIn("--mixed-gpus on: the Intel card(s) lead, the AMD GPU computes the other experts", said.getvalue())
+
+
+class SyclBenchCardsTests(unittest.TestCase):
+    """maya.py --bench names this backend's cards as the runtime numbers them (a config's numbers), with the kernel's
+    driver; sysfs numbers them otherwise (card2, card10 here)."""
+
+    def test_the_bench_names_the_cards_as_the_runtime_numbers_them(self):
+        cards = [{"index": 2, "sysfs": 2, "pci": "0000:13:00.0", "name": "Intel Arc Pro B60", "vram_gb": 24.0,
+                  "arch": "xe", "devid": "e211"},
+                 {"index": 10, "sysfs": 10, "pci": "0000:03:00.0", "name": "Intel Arc Pro B60", "vram_gb": 24.0,
+                  "arch": "xe", "devid": "e211"}]
+        with patch.object(maya, "intel_gpus", return_value=cards), \
+             patch.object(maya, "sycl_level_zero_gpus", return_value=[(0, "0000:03:00.0", "e211"),
+                                                                      (1, "0000:13:00.0", "e211")]):
+            found = maya.sycl_runtime_cards()
+        self.assertEqual([(g["index"], g["pci"], g["name"], g["vram_gb"]) for g in found],
+                         [(0, "0000:03:00.0", "Intel Arc Pro B60", 24.0), (1, "0000:13:00.0", "Intel Arc Pro B60", 24.0)])
+        self.assertTrue(all(g["driver"].startswith("Linux ") for g in found), found[0]["driver"])
 
 
 if __name__ == "__main__":

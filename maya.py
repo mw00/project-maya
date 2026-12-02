@@ -1645,6 +1645,17 @@ def sycl_level_zero_gpus() -> list:
     return found if len(found) == len(numbers) else []
 
 
+def sycl_runtime_cards() -> list:
+    """Intel cards for a speed test's header: as the SYCL runtime numbers them (a config's numbers are those), named
+    from sysfs, each with the kernel's version and its xe driver's where the module has one - sycl-ls names a driver
+    version maya does not read."""
+    by_pci = {g["pci"]: g for g in intel_gpus()}
+    xe = Path("/sys/module/xe/version")
+    driver_text = " ".join(x for x in ("Linux " + os.uname().release, "xe " + xe.read_text().strip() if xe.exists() else "")
+                            if x)
+    return [dict(by_pci[pci], index=n, driver=driver_text) for n, pci, _ in sycl_level_zero_gpus() if pci in by_pci]
+
+
 def oneapi_root() -> Path | None:
     """Where oneAPI is installed, as the SYCL backend needs it: MAYA_ONEAPI_ROOT, ONEAPI_ROOT, else /opt/intel/oneapi -
     with its setvars.sh and its DPC++ compiler (icpx).  None when there is none."""
@@ -6609,22 +6620,28 @@ def set_glm_mixed_gpus(cfg: dict, value: str | None) -> None:
     """--mixed-gpus on|off into a GLM config ("mixed_gpus": true / false; serve/glm_link.py reads it at each start)."""
     if value is None:
         return
+    on_sycl = cfg.get("backend") == "sycl"
+    leads, alone = (("the Intel card(s) lead", "the Intel card(s) alone") if on_sycl
+                    else ("the NVIDIA card leads", "the AMD GPU alone"))
     if value == "off":
         cfg["mixed_gpus"] = False
-        ok("both GPUs: off (--mixed-gpus off: the model runs on the AMD GPU alone; --mixed-gpus on turns it on again)")
+        ok(f"both GPUs: off (--mixed-gpus off: the model runs on {alone}; --mixed-gpus on turns it on again)")
         return
     why = GL.why_not(cfg)
     cfg["mixed_gpus"] = True
-    ok("both GPUs: on (--mixed-gpus on: the NVIDIA card leads, the AMD GPU computes the other experts; answers can be "
-       "worded slightly differently from the AMD GPU alone; --mixed-gpus off turns it off)")
+    ok(f"both GPUs: on (--mixed-gpus on: {leads}, the AMD GPU computes the other experts; answers can be "
+       f"worded slightly differently from {alone}; --mixed-gpus off turns it off)")
     if why:
-        warn(f"both GPUs: not possible on this PC yet ({why}) - until then the model runs on the AMD GPU alone")
+        warn(f"both GPUs: not possible on this PC yet ({why}) - until then the model runs on {alone}")
 
 
 def needs_link_calibration(cfg: dict) -> bool:
     """A GLM or DeepSeek config on an AMD GPU with an NVIDIA card and the builds beside it, never measured both ways
     and with no "mixed_gpus" of the user's: its next attended start measures (link_calibration).  Not GLM-5.3 (744B)
-    while G53_BOTH_AUTO is off: it starts on the AMD GPU alone, --mixed-gpus on turns both on."""
+    while G53_BOTH_AUTO is off: it starts on the AMD GPU alone, --mixed-gpus on turns both on.  Not a SYCL lead: the link
+    mode is opt-in there (--mixed-gpus on), and this speed check is the NVIDIA lead's."""
+    if cfg.get("backend") == "sycl":
+        return False
     if not G53_BOTH_AUTO and mixed_family(cfg) == "glm" and G53.config_is_glm_dsa(cfg):
         return False
     return "mixed_gpus" not in cfg and "mixed_gpus_calibration" not in (cfg.get("installer") or {}) and \
@@ -7605,7 +7622,12 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
-        found = S.amd_gpus() if backend == "hip" else S.gpus()
+        if backend == "hip":
+            found = S.amd_gpus()
+        elif backend == "sycl":
+            found = sycl_runtime_cards()
+        else:
+            found = S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]

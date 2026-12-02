@@ -2,9 +2,8 @@
 
 The CUDA engine's sources, migrated to SYCL with Intel's SYCLomatic (dpct) and corrected by a tool, `tools/fixups.py`,
 where the tool is wrong: nothing under `src/` is edited by hand. This file is the port's documentation for developers:
-its layout, how it is built and tested, and the rules that keep it a port. The user-facing `../docs/INTEL_ARC.md` still
-describes the route through llama.cpp's backend and says maya has none for Intel; it is rewritten once the engine runs
-on this port.
+its layout, how it is built and tested, and the rules that keep it a port. The user-facing `../docs/INTEL_ARC.md` is for
+the people who run the engine on this port: what runs, how it is built and started, the PC it was measured on, its limits.
 
 ## Layout
 
@@ -51,8 +50,9 @@ on this port.
   maya's build.
 - `src/` - the migrated twins, mirroring the tree: `src/X.cu` becomes `src/X.dp.cpp`, a host `src/X.cpp` keeps its
   name, and the kernel-local headers a twin includes come along as `src/kernels/cuda/X.dp.hpp`. A host file has a twin
-  where the tool changed it, or where it reaches a migrated header lying beside it; any other stays in maya's tree,
-  compiled as it is. `tools/migrate.sh` writes the twins; nobody edits them by hand.
+  where the tool changed it, where it reaches a migrated header lying beside it, or where it has a rule file of its
+  own under `tools/fixups.d` (then maya's text, for the rules to run on: `src/core/glm_helper_link.cpp`); any other
+  stays in maya's tree, compiled as it is. `tools/migrate.sh` writes the twins; nobody edits them by hand.
 - `tests/` - the twins of maya's GPU test programs under `tests/`, made the same way (`tests/X.cu` becomes
   `tests/X.dp.cpp`): the GLM engine's, which the build registers under the label `sycl_glm`. Written for the port, not
   migrated: `glm_agreement.py`, the reference agreement on the real pack ("Build and test"), and its test on the host,
@@ -115,7 +115,9 @@ ctest --test-dir build-sycl -R stream_wait_event_test --output-on-failure    # w
   synthetic model of `data/glm5-synth.gguf` against its oracle dumps, run from maya's root), `glmd_ref_parity` and
   `glmd_width_gpu_test`. Each ends with 77, a skip to ctest, when no GPU is visible to it. The port's own
   `held_memory_test` has the label too: the RAM tier's held host memory on the card (odd sizes, the card's read of a
-  pattern against the processor's sum, freed and taken again), which ends with 77 where that memory cannot be held.
+  pattern against the processor's sum, freed and taken again; and a shared block of the expert helper link: the card's
+  read of it, a second program's read through the descriptor it inherits, the export's descriptor not inherited, more
+  than one import refused), which ends with 77 where that memory cannot be held.
   So does the port's own `stream_wait_event_test`: a stream's wait on another card's event (`stream_wait_event`,
   what a layer split's hop between two parts stands on), four hand-overs of 64 MiB - one card's second stream, two
   cards from the recording thread, two cards from another thread, and the other way round - whose rows must be the
@@ -216,7 +218,9 @@ python3 sycl/tools/coverage.py
   in its output, `sycl/src/X.cpp` in the tree); one it had nothing to change is compiled from maya's tree, and a twin
   an earlier run left of it is removed. The exceptions are a unit that reaches a migrated header lying under its
   own directory (`src/core/glm_req_knobs.cpp` includes `src/core/glm_layer_graphs.hpp`, CUDA runtime throughout):
-  from maya's tree that quoted include finds the original, so maya's file is the unit's twin, beside the shadow.
+  from maya's tree that quoted include finds the original, so maya's file is the unit's twin, beside the shadow; and
+  a unit with a rule file of its own under `tools/fixups.d` (`src/core/glm_helper_link.cpp`): its twin is maya's
+  file as it is, for the rules.
 - **One run makes every twin, and a repair works on that run's output.** The tool's text for a header is not a
   function of the header: it depends on the units of the run. Over the 19 CUDA units of the glm-dsa family, and
   again over those and their 27 host units, `glmd_rope.cuh` came out with the names of its two host copies swapped
@@ -242,7 +246,8 @@ python3 sycl/tools/coverage.py
   - `sycl/src/...` - a twin written, from the tool's text.
   - `unchanged, compiled as it is: <unit>` - a host unit the tool had nothing to change. `no longer changed, twin
     removed:` is the same for a unit an earlier run had left a twin of; `unchanged, beside its migrated header: <unit>
-    (<header>)` for one that has a twin for the sake of a header next to it.
+    (<header>)` for one that has a twin for the sake of a header next to it; `unchanged, twinned for its rules:
+    <unit>` for one with a rule file of its own under `tools/fixups.d`.
   - `migrated headers: ...` - the headers whose text differs from maya's: written under `sycl/` as shadows, in the
     tool's text (a kernel-local `X.cuh` as `sycl/src/kernels/cuda/X.dp.hpp`).
   - `unchanged, a link to maya's file: ...` - the headers the tool did not change: a symlink to maya's file, so a
@@ -527,14 +532,26 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   the card once the card has read them, and the processor reading while the card first takes a page costs the card
   its job). So the tier comes from `maya::gpuport::held_malloc()` (`include/maya/sycl_held_memory.hpp`): the pages
   of a memory file, held by the kernel's exporter (`/dev/udmabuf`) and imported by the runtime as host memory, which
-  binds it at the processor's address as it binds its own - one address still, so no kernel, table or the helper
-  link changes. An import may not be larger than the card's largest allocation, so a tier is pinned in pieces of
+  binds it at the processor's address as it binds its own - one address still, so no kernel or table changes. An
+  import may not be larger than the card's largest allocation, so a tier is pinned in pieces of
   `held_piece_mb()` (16 GiB at most). Each allocation asks the card to read back a page the processor wrote; where
   any of it is missing the tier is the runtime's memory as before, and the engine says so once (`MAYA_HOST_HELD=0`
   asks for that). In the engine the prompt takes 115 to 122 s and the decode 172 to 216 ms a token, as on the
   runtime's memory, and its driver objects are 1.2 to 1.6 GiB where they were 48.7 GB; under a provoker that presses
   until 1.5 GiB is left and stands there for 90 s, 800 tokens came in 95.7 s with the held files, the other objects
   and the shared memory unmoved by a sample (`tests/held_memory_test` is the test; 2026-12-01).
+- The expert helper link's tier (`src/core/glm_helper_link.cpp`, `glm_helper_link.py`; `glm_fast_path.dp.py`,
+  2026-12-02): maya gives the link's shared tier to its lead's card by registering the mapping and letting the card
+  fault on the pages of a memory file. The tool wrote 0 for the registration, and on this driver a card cannot read a
+  memory file's pages that way: the first expert the MI50 helper was to read in place took the lead's card its job
+  (G006). So the link's block is the same held memory (`held_shared_malloc()`), of a file whose descriptor the
+  helper program inherits at its start as before; and as one block is one import, the tier is taken in pieces through
+  the engine's own piece mechanism (`shared_tier`), which is also what hands the helper its regions, one a piece. A
+  block that cannot be held is refused with the reason, for the runtime's memory has no descriptor to inherit and the
+  file without the import is the plain memory the entry above rules out. The control block and the prompt exchange
+  stay maya's: only the processors touch them. The shared block's half of `tests/held_memory.cpp` is its test. What
+  a start with the helper takes on a PC, and what it measured there, is in `../docs/INTEL_ARC.md`, "An AMD card as the
+  expert helper".
 - A header is not a function of its source either ("Regenerating a twin"): where the tool's text for one is broken,
   the twin's file under `tools/fixups.d/` puts it right (`glmd_rope.dp.hpp.py`: the `#elif` and `#else` the tool
   leaves dangling in a device copy, and CUDA's `sincosf`).
