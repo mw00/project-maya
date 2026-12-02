@@ -344,6 +344,14 @@ if(MAYA_ENABLE_SYCL)
   target_include_directories(maya BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
   target_link_libraries(maya PRIVATE glm_sycl_engine glm_sycl_prefill maya_spec)
   set_target_properties(maya PROPERTIES CXX_STANDARD 20)
+  # The GLM engine has over a thousand kernels: split into a device image a kernel (the build's default: the driver
+  # compiles only what a run uses) the link's split step alone takes more than an hour.  per_source makes an image a
+  # source file - a link of minutes, and the driver compiles a file's kernels together at the first use of one.
+  set(MAYA_SYCL_GLM_SPLIT "per_source" CACHE STRING "Intel GPUs, the GLM engine: device images per_source or per_kernel")
+  foreach(_t glm_model_test maya)
+    # (as a link item: after the runtime target's own split option on the link line - the last one is taken)
+    target_link_libraries(${_t} PRIVATE "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+  endforeach()
 endif()
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_maya_tests_default OFF)
