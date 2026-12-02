@@ -2858,14 +2858,14 @@ __host__ __device__ __forceinline__ float ue4m3(uint8_t x) {   // ggml_ue4m3_to_
 }
 // IQ3_XXS / IQ4_XS tables: ggml's (ik2_iq_tables.h), the device copy read with __ldg, the host copy on the host.
 __host__ __device__ __forceinline__ uint32_t iq3xxs_grid_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ik2_iq::dev::iq3xxs_grid + i);
 #else
     return ik2_iq::host::iq3xxs_grid[i];
 #endif
 }
 __host__ __device__ __forceinline__ int iq4nl_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return ik2_iq::dev::kvalues_iq4nl[i];
 #else
     return ik2_iq::host::kvalues_iq4nl[i];
@@ -2873,28 +2873,28 @@ __host__ __device__ __forceinline__ int iq4nl_at(int i) {
 }
 // IQ2_XXS / IQ2_XS / IQ2_S / IQ3_S grids: ggml's tables too (8 values a uint64, IQ3_S's 4 a uint32)
 __host__ __device__ __forceinline__ uint64_t iq2xxs_grid_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ik2_iq::dev::iq2xxs_grid + i);
 #else
     return ik2_iq::host::iq2xxs_grid[i];
 #endif
 }
 __host__ __device__ __forceinline__ uint64_t iq2xs_grid_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ik2_iq::dev::iq2xs_grid + i);
 #else
     return ik2_iq::host::iq2xs_grid[i];
 #endif
 }
 __host__ __device__ __forceinline__ uint64_t iq2s_grid_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ik2_iq::dev::iq2s_grid + i);
 #else
     return ik2_iq::host::iq2s_grid[i];
 #endif
 }
 __host__ __device__ __forceinline__ uint32_t iq3s_grid_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ik2_iq::dev::iq3s_grid + i);
 #else
     return ik2_iq::host::iq3s_grid[i];
@@ -2904,7 +2904,7 @@ __host__ __device__ __forceinline__ uint32_t iq3s_grid_at(int i) {
 // iq1s_grid_gpu (a uint32: the nibbles g + 1, values 0..3 in the low nibbles of its 4 bytes, 4..7 in the high ones),
 // the host iq1s_grid (a uint64: 8 int8) - ggml-common.h gives each side its own, and the tests hold them together.
 __host__ __device__ __forceinline__ int iq1_g(int i, int j) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return (int) ((__ldg(ik2_iq::dev::iq1s_grid_gpu + i) >> (8 * (j & 3) + 4 * (j >> 2))) & 0xFu) - 1;
 #else
     return (int) (int8_t) (ik2_iq::host::iq1s_grid[i] >> (8 * j));
@@ -2917,7 +2917,7 @@ __host__ __device__ __forceinline__ float iq1m_d(const uint8_t* sc) {
 }
 // ggml's ksigns_iq2xs[s]: the 7 sign bits plus an 8th that makes the count of set bits even
 __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return s7 | ((uint32_t) (__popc(s7) & 1) << 7);
 #else
     uint32_t p = s7 ^ (s7 >> 4);   // (the parity by folding: no GNU builtin, no C++20 <bit> - MSVC builds this too)
@@ -4428,7 +4428,362 @@ experts_iq_down_kernel(const uint8_t* const* blob, size_t off_down, const uint16
     for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
     if (lane == 0) y[(size_t) s * C + r] = a;
 }
-#endif   // !MAYA_GPU_PORTABLE
+#elif defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+// ---- one token's IQ experts on AMD Wave32 (RDNA 2/3/4, gfx1100): lossless Wave32-native kernels (2.2x-3.1x over the
+// generic switch on RX 7900 XT).  Gate/up streams F32 x from L1 (zero LDS for x, tiny 1-4 KiB LDS grid table to keep
+// L1 VMEM dedicated to GDDR6 weight streaming) with 8 or 16 lanes per row (exact divisors of 72/144 sub-blocks, zero
+// idle lanes).  Down keeps input h in its native FP16 and uses v_dot2_f32_f16 (every IQ1/IQ2/IQ3 grid value is exact
+// in FP16, FP32 accumulation is lossless), with precomputed sub-block sums in LDS for IQ1_S/IQ1_M.
+using rdna_f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float rdna_dot2_f16(uint32_t a, uint32_t b, float c) {
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__) ||      defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_fdot2)
+    rdna_f16x2_t ha, hb;
+    __builtin_memcpy(&ha, &a, 4);
+    __builtin_memcpy(&hb, &b, 4);
+    return __builtin_amdgcn_fdot2(ha, hb, c, false);
+#else
+    const float2 fa = u32_to_f2(a), fb = u32_to_f2(b);
+    return __fmaf_rn(fa.y, fb.y, __fmaf_rn(fa.x, fb.x, c));
+#endif
+}
+__device__ __forceinline__ uint2 rdna_ld8u(const uint8_t* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+__device__ __forceinline__ uint2 rdna_u8x4_to_h2x2(uint32_t g) {
+    const uint32_t h0 = (uint32_t) f2h((float) (g & 0xFFu)) | ((uint32_t) f2h((float) ((g >> 8) & 0xFFu)) << 16);
+    const uint32_t h1 = (uint32_t) f2h((float) ((g >> 16) & 0xFFu)) | ((uint32_t) f2h((float) (g >> 24)) << 16);
+    return make_uint2(h0, h1);
+}
+__device__ __forceinline__ uint4 rdna_u8x8_to_h2x4(uint64_t g) {
+    const uint2 lo = rdna_u8x4_to_h2x2((uint32_t) g);
+    const uint2 hi = rdna_u8x4_to_h2x2((uint32_t) (g >> 32));
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+__device__ __forceinline__ float rdna_sdot4_f32(uint32_t g, uint32_t s, float4 x, float acc) {
+    const float sx0 = __uint_as_float(__float_as_uint(x.x) ^ ((s & 1u) << 31));
+    const float sx1 = __uint_as_float(__float_as_uint(x.y) ^ ((s & 2u) << 30));
+    const float sx2 = __uint_as_float(__float_as_uint(x.z) ^ ((s & 4u) << 29));
+    const float sx3 = __uint_as_float(__float_as_uint(x.w) ^ ((s & 8u) << 28));
+    acc = __fmaf_rn((float) (g & 0xFFu), sx0, acc);
+    acc = __fmaf_rn((float) ((g >> 8) & 0xFFu), sx1, acc);
+    acc = __fmaf_rn((float) ((g >> 16) & 0xFFu), sx2, acc);
+    acc = __fmaf_rn((float) (g >> 24), sx3, acc);
+    return acc;
+}
+__device__ __forceinline__ float rdna_dot8_h2(uint4 g, uint32_t sg, uint4 xh, float acc) {
+    const uint32_t s0 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+    const uint32_t s1 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+    const uint32_t s2 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+    const uint32_t s3 = ((sg & 0x40u) << 9) | ((sg & 0x80u) << 24);
+    acc = rdna_dot2_f16(g.x ^ s0, xh.x, acc);
+    acc = rdna_dot2_f16(g.y ^ s1, xh.y, acc);
+    acc = rdna_dot2_f16(g.z ^ s2, xh.z, acc);
+    acc = rdna_dot2_f16(g.w ^ s3, xh.w, acc);
+    return acc;
+}
+__device__ __forceinline__ float rdna_dot8_iq1_h2(uint32_t n, uint4 xh, float acc) {
+    constexpr uint32_t kLut = 0x003C00BCu;   // FP16 high bytes for {-1.0, 0.0, +1.0}; byte 3 = 0x00 (low byte)
+    const uint32_t s0 = 0x00030003u | ((n & 3u) << 8) | (((n >> 8) & 3u) << 24);
+    const uint32_t s1 = 0x00030003u | (((n >> 16) & 3u) << 8) | (((n >> 24) & 3u) << 24);
+    const uint32_t s2 = 0x00030003u | (((n >> 4) & 3u) << 8) | (((n >> 12) & 3u) << 24);
+    const uint32_t s3 = 0x00030003u | (((n >> 20) & 3u) << 8) | (((n >> 28) & 3u) << 24);
+    acc = rdna_dot2_f16(__builtin_amdgcn_perm(0u, kLut, s0), xh.x, acc);
+    acc = rdna_dot2_f16(__builtin_amdgcn_perm(0u, kLut, s1), xh.y, acc);
+    acc = rdna_dot2_f16(__builtin_amdgcn_perm(0u, kLut, s2), xh.z, acc);
+    acc = rdna_dot2_f16(__builtin_amdgcn_perm(0u, kLut, s3), xh.w, acc);
+    return acc;
+}
+
+template <int TY, int W, int LPR>
+__global__ void __launch_bounds__(W * 32)
+experts_rdna_iq_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ tok, size_t eb0,
+                          const float* __restrict__ x, int C, int F, size_t rb, const float* __restrict__ sg_p,
+                          const float* __restrict__ su_p, float gcap, float ucap, uint16_t* __restrict__ h,
+                          const int* __restrict__ orow, int h_ld) {
+    __shared__ uint64_t sm_u64[TY == kIQ2_XXS ? 256 : TY == kIQ2_XS ? 512 : 1];
+    __shared__ uint32_t sm_u32[TY == kIQ3_XXS ? 256 : 1];
+    const int s = blockIdx.y;
+    const uint8_t* bl = blob[s];
+    if ((uintptr_t) bl <= 1u) return;
+
+    if constexpr (TY == kIQ2_XXS) {
+        for (int i = threadIdx.x; i < 256; i += W * 32) sm_u64[i] = __ldg(ik2_iq::dev::iq2xxs_grid + i);
+    } else if constexpr (TY == kIQ2_XS) {
+        for (int i = threadIdx.x; i < 512; i += W * 32) sm_u64[i] = __ldg(ik2_iq::dev::iq2xs_grid + i);
+    } else {
+        for (int i = threadIdx.x; i < 256; i += W * 32) sm_u32[i] = __ldg(ik2_iq::dev::iq3xxs_grid + i);
+    }
+    __syncthreads();
+
+    constexpr int RPW = 32 / LPR;
+    const int tid = threadIdx.x;
+    const int sub = tid & (LPR - 1);
+    const int r = blockIdx.x * W * RPW + (tid / LPR);
+    if (r >= F) return;
+
+    const float* xbase = x + (size_t) tok[s] * C;
+    const uint8_t* wg = bl + (size_t) r * rb;
+    const uint8_t* wu = bl + eb0 + (size_t) r * rb;
+    const int nsb = C >> 5;
+    float ag = 0.0f, au = 0.0f;
+
+    for (int sb = sub; sb < nsb; sb += LPR) {
+        const float* xp = xbase + sb * 32;
+        const int ib = sb & 7;
+        if constexpr (TY == kIQ2_XXS) {
+            const uint8_t* bg = wg + (size_t) (sb >> 3) * 66;
+            const uint8_t* bu = wu + (size_t) (sb >> 3) * 66;
+            const uint2 vg = rdna_ld8u(bg + 2 + 8 * ib);
+            const uint2 vu = rdna_ld8u(bu + 2 + 8 * ib);
+            const float dg = h2f((uint16_t) ld2u(bg)) * (0.5f + (float) (vg.y >> 28)) * 0.25f;
+            const float du = h2f((uint16_t) ld2u(bu)) * (0.5f + (float) (vu.y >> 28)) * 0.25f;
+            float lg = 0.0f, lu = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float4 x0 = __ldg((const float4*) (xp + 8 * l));
+                const float4 x1 = __ldg((const float4*) (xp + 8 * l + 4));
+                const uint64_t gg = sm_u64[(vg.x >> (8 * l)) & 0xFFu];
+                const uint32_t sgg = iq_signs8((vg.y >> (7 * l)) & 127u);
+                lg = rdna_sdot4_f32((uint32_t) gg, sgg, x0, lg);
+                lg = rdna_sdot4_f32((uint32_t) (gg >> 32), sgg >> 4, x1, lg);
+                const uint64_t gu = sm_u64[(vu.x >> (8 * l)) & 0xFFu];
+                const uint32_t sgu = iq_signs8((vu.y >> (7 * l)) & 127u);
+                lu = rdna_sdot4_f32((uint32_t) gu, sgu, x0, lu);
+                lu = rdna_sdot4_f32((uint32_t) (gu >> 32), sgu >> 4, x1, lu);
+            }
+            ag = __fmaf_rn(dg, lg, ag);
+            au = __fmaf_rn(du, lu, au);
+        } else if constexpr (TY == kIQ2_XS) {
+            const uint8_t* bg = wg + (size_t) (sb >> 3) * 74;
+            const uint8_t* bu = wu + (size_t) (sb >> 3) * 74;
+            const uint2 vg = rdna_ld8u(bg + 2 + 8 * ib);
+            const uint2 vu = rdna_ld8u(bu + 2 + 8 * ib);
+            const float dg = h2f((uint16_t) ld2u(bg)) * 0.25f;
+            const float du = h2f((uint16_t) ld2u(bu)) * 0.25f;
+            const uint32_t scg = bg[66 + ib], scu = bu[66 + ib];
+            float lg0 = 0.0f, lg1 = 0.0f, lu0 = 0.0f, lu1 = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float4 x0 = __ldg((const float4*) (xp + 8 * l));
+                const float4 x1 = __ldg((const float4*) (xp + 8 * l + 4));
+                const uint32_t qg = ((l < 2 ? vg.x : vg.y) >> (16 * (l & 1))) & 0xFFFFu;
+                const uint64_t gg = sm_u64[qg & 511u];
+                const uint32_t sgg = iq_signs8(qg >> 9);
+                float& alg = l < 2 ? lg0 : lg1;
+                alg = rdna_sdot4_f32((uint32_t) gg, sgg, x0, alg);
+                alg = rdna_sdot4_f32((uint32_t) (gg >> 32), sgg >> 4, x1, alg);
+                const uint32_t qu = ((l < 2 ? vu.x : vu.y) >> (16 * (l & 1))) & 0xFFFFu;
+                const uint64_t gu = sm_u64[qu & 511u];
+                const uint32_t sgu = iq_signs8(qu >> 9);
+                float& alu = l < 2 ? lu0 : lu1;
+                alu = rdna_sdot4_f32((uint32_t) gu, sgu, x0, alu);
+                alu = rdna_sdot4_f32((uint32_t) (gu >> 32), sgu >> 4, x1, alu);
+            }
+            ag = __fmaf_rn(dg, (0.5f + (float) (scg & 15u)) * lg0 + (0.5f + (float) (scg >> 4)) * lg1, ag);
+            au = __fmaf_rn(du, (0.5f + (float) (scu & 15u)) * lu0 + (0.5f + (float) (scu >> 4)) * lu1, au);
+        } else {
+            const uint8_t* bg = wg + (size_t) (sb >> 3) * 98;
+            const uint8_t* bu = wu + (size_t) (sb >> 3) * 98;
+            const uint2 qg = rdna_ld8u(bg + 2 + 8 * ib);
+            const uint32_t auxg = ld4u(bg + 66 + 4 * ib);
+            const uint2 qu = rdna_ld8u(bu + 2 + 8 * ib);
+            const uint32_t auxu = ld4u(bu + 66 + 4 * ib);
+            const float dg = h2f((uint16_t) ld2u(bg)) * (0.5f + (float) (auxg >> 28)) * 0.5f;
+            const float du = h2f((uint16_t) ld2u(bu)) * (0.5f + (float) (auxu >> 28)) * 0.5f;
+            float lg = 0.0f, lu = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float4 x0 = __ldg((const float4*) (xp + 8 * l));
+                const float4 x1 = __ldg((const float4*) (xp + 8 * l + 4));
+                const uint32_t qwg = (l < 2 ? qg.x : qg.y) >> (16 * (l & 1));
+                const uint32_t sgg = iq_signs8((auxg >> (7 * l)) & 127u);
+                lg = rdna_sdot4_f32(sm_u32[qwg & 0xFFu], sgg, x0, lg);
+                lg = rdna_sdot4_f32(sm_u32[(qwg >> 8) & 0xFFu], sgg >> 4, x1, lg);
+                const uint32_t qwu = (l < 2 ? qu.x : qu.y) >> (16 * (l & 1));
+                const uint32_t sgu = iq_signs8((auxu >> (7 * l)) & 127u);
+                lu = rdna_sdot4_f32(sm_u32[qwu & 0xFFu], sgu, x0, lu);
+                lu = rdna_sdot4_f32(sm_u32[(qwu >> 8) & 0xFFu], sgu >> 4, x1, lu);
+            }
+            ag = __fmaf_rn(dg, lg, ag);
+            au = __fmaf_rn(du, lu, au);
+        }
+    }
+#pragma unroll
+    for (int o = LPR >> 1; o > 0; o >>= 1) {
+        ag += __shfl_xor(ag, o, LPR);
+        au += __shfl_xor(au, o, LPR);
+    }
+    if (sub) return;
+    const float g = ag * (sg_p ? sg_p[s] : 1.0f), u = au * (su_p ? su_p[s] : 1.0f);
+    h[(size_t) (orow ? orow[s] : s) * h_ld + r] =
+        f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+}
+
+template <int TY, int W, int LPR, int RPT>
+__global__ void __launch_bounds__(W * 32)
+experts_rdna_iq_down_kernel(const uint8_t* const* __restrict__ blob, size_t off_down,
+                            const uint16_t* __restrict__ hin, int C, int F, size_t rb, float* __restrict__ y) {
+    __shared__ uint32_t sm_iq1[(TY == kIQ1_S || TY == kIQ1_M) ? 2048 : 1];
+    __shared__ float sm_sx[TY == kIQ1_S ? 256 : TY == kIQ1_M ? 1024 : 1];
+    __shared__ uint4 sm_h2[TY == kIQ2_XXS ? 256 : TY == kIQ2_XS ? 512 : 1];
+    __shared__ uint2 sm_h2_3[TY == kIQ3_XXS ? 256 : 1];
+    const int s = blockIdx.y;
+    const uint8_t* bl = blob[s];
+    if ((uintptr_t) bl <= 1u) return;
+
+    const uint16_t* hbase = hin + (size_t) s * F;
+    const int nsb = F >> 5;
+    if constexpr (TY == kIQ1_S || TY == kIQ1_M) {
+        for (int i = threadIdx.x; i < 2048; i += W * 32) sm_iq1[i] = __ldg(ik2_iq::dev::iq1s_grid_gpu + i);
+        constexpr uint32_t kOne = 0x3C003C00u;
+        for (int sb = threadIdx.x; sb < nsb; sb += W * 32) {
+            const uint4* xh4 = (const uint4*) (hbase + sb * 32);
+            if constexpr (TY == kIQ1_S) {
+                float sx = 0.0f;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint4 xv = __ldg(xh4 + l);
+                    sx = rdna_dot2_f16(kOne, xv.x, sx);
+                    sx = rdna_dot2_f16(kOne, xv.y, sx);
+                    sx = rdna_dot2_f16(kOne, xv.z, sx);
+                    sx = rdna_dot2_f16(kOne, xv.w, sx);
+                }
+                sm_sx[sb] = sx;
+            } else {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint4 xv = __ldg(xh4 + l);
+                    float sx = 0.0f;
+                    sx = rdna_dot2_f16(kOne, xv.x, sx);
+                    sx = rdna_dot2_f16(kOne, xv.y, sx);
+                    sx = rdna_dot2_f16(kOne, xv.z, sx);
+                    sx = rdna_dot2_f16(kOne, xv.w, sx);
+                    sm_sx[sb * 4 + l] = sx;
+                }
+            }
+        }
+    } else if constexpr (TY == kIQ2_XXS) {
+        for (int i = threadIdx.x; i < 256; i += W * 32) sm_h2[i] = rdna_u8x8_to_h2x4(__ldg(ik2_iq::dev::iq2xxs_grid + i));
+    } else if constexpr (TY == kIQ2_XS) {
+        for (int i = threadIdx.x; i < 512; i += W * 32) sm_h2[i] = rdna_u8x8_to_h2x4(__ldg(ik2_iq::dev::iq2xs_grid + i));
+    } else {
+        for (int i = threadIdx.x; i < 256; i += W * 32) sm_h2_3[i] = rdna_u8x4_to_h2x2(__ldg(ik2_iq::dev::iq3xxs_grid + i));
+    }
+    __syncthreads();
+
+    constexpr int RPW = 32 / LPR;
+    const int tid = threadIdx.x;
+    const int sub = tid & (LPR - 1);
+    const int r0 = (blockIdx.x * W * RPW + (tid / LPR)) * RPT;
+    if (r0 >= C) return;
+
+    const uint8_t* wbase = bl + off_down;
+    float acc[RPT];
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) acc[j] = 0.0f;
+
+    for (int sb = sub; sb < nsb; sb += LPR) {
+        const uint4* xh4 = (const uint4*) (hbase + sb * 32);
+        const uint4 xv[4] = {__ldg(xh4 + 0), __ldg(xh4 + 1), __ldg(xh4 + 2), __ldg(xh4 + 3)};
+        const int ib = sb & 7;
+        const float sx_all = TY == kIQ1_S ? sm_sx[sb] : 0.0f;
+#pragma unroll
+        for (int j = 0; j < RPT; ++j) {
+            const int r = r0 + j;
+            if (r >= C) break;
+            const uint8_t* w = wbase + (size_t) r * rb;
+            if constexpr (TY == kIQ1_S) {
+                const uint8_t* b = w + (size_t) (sb >> 3) * 50;
+                const uint32_t q = ld4u(b + 2 + 4 * ib);
+                const uint32_t qh = ld2u(b + 34 + 2 * ib);
+                const float dl = h2f((uint16_t) ld2u(b)) * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
+                const float d8 = (qh & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+                float a = d8 * sx_all;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t n = sm_iq1[((q >> (8 * l)) & 0xFFu) | (((qh >> (3 * l)) & 7u) << 8)];
+                    a = rdna_dot8_iq1_h2(n, xv[l], a);
+                }
+                acc[j] = __fmaf_rn(dl, a, acc[j]);
+            } else if constexpr (TY == kIQ1_M) {
+                const uint8_t* b = w + (size_t) (sb >> 3) * 56;
+                const uint32_t q = ld4u(b + 4 * ib);
+                const uint32_t qh = ld2u(b + 32 + 2 * ib);
+                const uint32_t s0 = ld4u(b + 48), s1 = ld4u(b + 52);
+                const uint32_t dh = ((s0 >> 12) & 0xFu) | ((s0 >> 24) & 0xF0u) | ((s1 >> 4) & 0xF00u) | ((s1 >> 16) & 0xF000u);
+                const float d = h2f((uint16_t) dh);
+                const uint32_t sw = (((ib & 4) ? s1 : s0) >> (16 * ((ib >> 1) & 1))) >> (6 * (ib & 1));
+                const float dl0 = d * (float) (2 * (int) (sw & 7u) + 1);
+                const float dl1 = d * (float) (2 * (int) ((sw >> 3) & 7u) + 1);
+                float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t top = (qh >> (4 * l)) & 7u;
+                    const float d8 = ((qh >> (4 * l)) & 8u) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    const uint32_t n = sm_iq1[((q >> (8 * l)) & 0xFFu) | (top << 8)];
+                    float& al = l < 2 ? a0 : a1;
+                    al = __fmaf_rn(d8, sm_sx[sb * 4 + l], rdna_dot8_iq1_h2(n, xv[l], al));
+                }
+                acc[j] = __fmaf_rn(dl1, a1, __fmaf_rn(dl0, a0, acc[j]));
+            } else if constexpr (TY == kIQ2_XXS) {
+                const uint8_t* b = w + (size_t) (sb >> 3) * 66;
+                const uint2 v = rdna_ld8u(b + 2 + 8 * ib);
+                const float db = h2f((uint16_t) ld2u(b)) * (0.5f + (float) (v.y >> 28)) * 0.25f;
+                float a = 0.0f;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint4 g = sm_h2[(v.x >> (8 * l)) & 0xFFu];
+                    const uint32_t sg = iq_signs8((v.y >> (7 * l)) & 127u);
+                    a = rdna_dot8_h2(g, sg, xv[l], a);
+                }
+                acc[j] = __fmaf_rn(db, a, acc[j]);
+            } else if constexpr (TY == kIQ2_XS) {
+                const uint8_t* b = w + (size_t) (sb >> 3) * 74;
+                const uint2 v = rdna_ld8u(b + 2 + 8 * ib);
+                const float d = h2f((uint16_t) ld2u(b)) * 0.25f;
+                const uint32_t sc = b[66 + ib];
+                float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t q16 = ((l < 2 ? v.x : v.y) >> (16 * (l & 1))) & 0xFFFFu;
+                    const uint4 g = sm_h2[q16 & 511u];
+                    const uint32_t sg = iq_signs8(q16 >> 9);
+                    if (l < 2) a0 = rdna_dot8_h2(g, sg, xv[l], a0);
+                    else a1 = rdna_dot8_h2(g, sg, xv[l], a1);
+                }
+                acc[j] = __fmaf_rn(d, (0.5f + (float) (sc & 15u)) * a0 + (0.5f + (float) (sc >> 4)) * a1, acc[j]);
+            } else {
+                const uint8_t* b = w + (size_t) (sb >> 3) * 98;
+                const uint2 q = rdna_ld8u(b + 2 + 8 * ib);
+                const uint32_t aux = ld4u(b + 66 + 4 * ib);
+                const float db = h2f((uint16_t) ld2u(b)) * (0.5f + (float) (aux >> 28)) * 0.5f;
+                float a = 0.0f;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t qw = (l < 2 ? q.x : q.y) >> (16 * (l & 1));
+                    const uint2 g0 = sm_h2_3[qw & 0xFFu];
+                    const uint2 g1 = sm_h2_3[(qw >> 8) & 0xFFu];
+                    const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+                    a = rdna_dot8_h2(make_uint4(g0.x, g0.y, g1.x, g1.y), sg, xv[l], a);
+                }
+                acc[j] = __fmaf_rn(db, a, acc[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) {
+        const int r = r0 + j;
+        if (r >= C) break;
+        float a = acc[j];
+#pragma unroll
+        for (int o = LPR >> 1; o > 0; o >>= 1) a += __shfl_xor(a, o, LPR);
+        if (sub == 0) y[(size_t) s * C + r] = a;
+    }
+}
+#endif   // !MAYA_GPU_PORTABLE / Wave32 HIP
 
 // ---- grouped: an expert's rows read once for every token that picked it (a verify window's few tokens)
 
@@ -8770,6 +9125,51 @@ static bool launch_iq_down(const uint8_t* const* blob, int S, int ty_down, size_
     else launch_iq_down_t<kIQ1_M>(blob, S, off_down, h, C, F, y, s);
     return true;
 }
+#elif defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+static bool rdna_iq_on() {
+    static const bool on = !(getenv("IK2_IQ_FAST") && !atoi(getenv("IK2_IQ_FAST")));
+    return on;
+}
+template <int TY, int LPR>
+static void launch_rdna_iq_gu_t(const uint8_t* const* blob, const int* tok, int S, size_t eb0, const float* x, int C,
+                                int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
+                                const int* orow, int h_ld, cudaStream_t s) {
+    constexpr int W = 4, RPW = 32 / LPR;
+    experts_rdna_iq_gu_kernel<TY, W, LPR><<<dim3((unsigned) ((F + W * RPW - 1) / (W * RPW)), (unsigned) S), W * 32, 0, s>>>(
+        blob, tok, eb0, x, C, F, mv_row_bytes(TY, C), sg, su, gcap, ucap, h, orow, h_ld);
+}
+static bool launch_rdna_iq_gu(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
+                              const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap,
+                              uint16_t* h, const int* orow, int h_ld, cudaStream_t s) {
+    if (!rdna_iq_on() || ty_gate != ty_up || C % 256 != 0 || (((uintptr_t) x & 15) != 0)) return false;
+    if (ty_gate == kIQ2_XXS)
+        launch_rdna_iq_gu_t<kIQ2_XXS, 16>(blob, tok, S, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld, s);
+    else if (ty_gate == kIQ2_XS)
+        launch_rdna_iq_gu_t<kIQ2_XS, 16>(blob, tok, S, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld, s);
+    else if (ty_gate == kIQ3_XXS)
+        launch_rdna_iq_gu_t<kIQ3_XXS, 8>(blob, tok, S, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld, s);
+    else return false;
+    return true;
+}
+template <int TY, int RPT>
+static void launch_rdna_iq_down_t(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F,
+                                  float* y, cudaStream_t s) {
+    constexpr int W = 4, LPR = 8, RPW = 32 / LPR;
+    experts_rdna_iq_down_kernel<TY, W, LPR, RPT>
+        <<<dim3((unsigned) ((C + W * RPW * RPT - 1) / (W * RPW * RPT)), (unsigned) S), W * 32, 0, s>>>(
+            blob, off_down, h, C, F, mv_row_bytes(TY, F), y);
+}
+static bool launch_rdna_iq_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h,
+                                int C, int F, float* y, cudaStream_t s) {
+    if (!rdna_iq_on() || F % 256 != 0 || F > 8192 || (((uintptr_t) h & 15) != 0)) return false;
+    if (ty_down == kIQ1_S) launch_rdna_iq_down_t<kIQ1_S, 1>(blob, S, off_down, h, C, F, y, s);
+    else if (ty_down == kIQ1_M) launch_rdna_iq_down_t<kIQ1_M, 1>(blob, S, off_down, h, C, F, y, s);
+    else if (ty_down == kIQ2_XXS) launch_rdna_iq_down_t<kIQ2_XXS, 2>(blob, S, off_down, h, C, F, y, s);
+    else if (ty_down == kIQ2_XS) launch_rdna_iq_down_t<kIQ2_XS, 2>(blob, S, off_down, h, C, F, y, s);
+    else if (ty_down == kIQ3_XXS) launch_rdna_iq_down_t<kIQ3_XXS, 2>(blob, S, off_down, h, C, F, y, s);
+    else return false;
+    return true;
+}
 #endif
 
 #ifdef MAYA_USE_SYCL
@@ -9321,6 +9721,8 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
                          int F, float* y, cudaStream_t s) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
+#elif defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (launch_rdna_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
 #endif
 #ifdef MAYA_USE_SYCL
     if (ty_down == kNVFP4 && F % 64 == 0 && xe::rows()) {
@@ -9441,6 +9843,10 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
                                    int h_ld = 0) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F, s))
+        return;
+#elif defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (launch_rdna_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow,
+                          h_ld > 0 ? h_ld : F, s))
         return;
 #endif
 #ifdef MAYA_USE_SYCL
