@@ -7766,7 +7766,8 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
         g_blk.pos_h[t] = pos0 + t;
     }
-    if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
+    if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
+                                                   //  pointers; IK2_WIN_PROF waits inside the launches)
         fast_block_launches(M, W, T, out_mode);
     } else {
         if (g_bgraph_abl != abl::cur()) {   // (--ablate: the windows' graphs hold the launches of one setting)

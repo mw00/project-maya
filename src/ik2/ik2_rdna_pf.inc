@@ -12,7 +12,8 @@
 // Every sum is the old kernel's: the same FP16 values (rm_iq1_group / rm_iq2_group on the same lut), the same
 // matrix-core products in the same order (a row's sum does not see its neighbours), the SwiGLU line as written there -
 // the same bits (tests/ik2_rdna_pf_test.cu holds them together).  IK2_RDNA_PF=0: the old kernel; 1: 32-row tiles
-// always (the default: 64-row tiles for a layer whose experts mostly hold more than 32 of the chunk's rows).
+// always; 3: 64-row tiles always (the default, 2: 64-row tiles for a layer whose experts mostly hold well over 32 of
+// the chunk's rows - experts_rdna_tile_rows).
 // (ik2_rdna.inc includes this before its launchers; AMD builds only)
 
 namespace {
@@ -249,7 +250,7 @@ int g_rp_set = -1;   // (the tests' setting; -1: the default)
 int rp_mode() {
     static const int def = [] {
         const char* v = std::getenv("IK2_RDNA_PF");
-        return v ? std::max(0, std::min(2, std::atoi(v))) : 2;
+        return v ? std::max(0, std::min(3, std::atoi(v))) : 2;
     }();
     return g_rp_set >= 0 ? g_rp_set : def;
 }
@@ -266,10 +267,17 @@ bool rp_run(int ty, dim3 g, cudaStream_t s, A... a) {
 
 }  // namespace
 
-void experts_rdna_pf_set(int mode) { g_rp_set = mode < 0 ? -1 : std::min(2, mode); }
-// (64-row tiles when they are at most three quarters as many: a block of them costs more than a 32-row one when its
-//  second half is empty - a 400-token chunk's layer 29.8 against 27.5 ms, a 2,048-token one's 53.2 against 58.8)
+void experts_rdna_pf_set(int mode) { g_rp_set = mode < 0 ? -1 : std::min(3, mode); }
+// (64-row tiles when they are at most three quarters as many as 32-row ones, from the chunk's own counts: a block of
+//  64 rows costs more than one of 32 when its second half is empty.  IK2_RDNA_PF_Q: the rule in twelfths, a
+//  measurement (default 9).  A layer timed on its own - ik2_rdna_pf_test, IQ1_S, IQ2_XXS and NVFP4 over chunk
+//  lengths - has the two tilings cross near 7 twelfths since the small tiles share their products; whole prompts of
+//  400 to 12,000 tokens read the same with 7, with 9 and with 32-row tiles always, so the rule was left as it was)
 int experts_rdna_tile_rows(int n32, int n64) {
-    g_rp_tr = rp_mode() == 2 && (long long) n64 * 4 <= (long long) n32 * 3 ? 64 : 32;
+    static const int q = [] {
+        const char* v = std::getenv("IK2_RDNA_PF_Q");
+        return v ? std::max(0, std::min(12, std::atoi(v))) : 9;
+    }();
+    g_rp_tr = rp_mode() == 3 || (rp_mode() == 2 && (long long) n64 * 12 <= (long long) n32 * q) ? 64 : 32;
     return g_rp_tr;
 }

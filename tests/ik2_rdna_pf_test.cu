@@ -104,11 +104,12 @@ static void free_layer(Layer& L) {
 }
 static int g_tr = 32;
 // the tiles of a chunk's rows (cnt[e] rows of expert e, in expert order) for the kernel in use
+static int g_n32 = 0, g_n64 = 0;
 static std::vector<int> make_tiles(const std::vector<int>& cnt) {
     int n32 = 0, n64 = 0;
     for (int n : cnt) n32 += (n + 31) / 32, n64 += (n + 63) / 64;
     const int tr = k::experts_rdna_tile_rows(n32, n64);
-    g_tr = tr;
+    g_tr = tr, g_n32 = n32, g_n64 = n64;
     std::vector<int> t;
     int row = 0;
     for (size_t e = 0; e < cnt.size(); ++e) {
@@ -199,12 +200,24 @@ int main() {
         free_layer(L);
     }
     if (timing) {
-        const int C = 4608, F = 2304, E = 384, K = 8;
+        // IK2_RP_SHAPE=1: Inkling 2 Mini's layer (NVFP4, 128 experts); IK2_RP_T: the chunk's tokens (a list, a,b,c)
+        const bool mini = std::getenv("IK2_RP_SHAPE") && std::atoi(std::getenv("IK2_RP_SHAPE")) == 1;
+        const int C = mini ? 2304 : 4608, F = mini ? 1152 : 2304, E = mini ? 128 : 384, K = 8;
+        std::vector<int> Ts = {2048, 400};
+        if (const char* v = std::getenv("IK2_RP_T")) {
+            Ts.clear();
+            for (const char* p = v; *p;) {
+                Ts.push_back(std::atoi(p));
+                while (*p && *p != ',') ++p;
+                if (*p) ++p;
+            }
+        }
+        const std::vector<int> tys = mini ? std::vector<int>{k::kNVFP4} : std::vector<int>{k::kIQ1_S, k::kIQ2_XXS};
         cudaEvent_t e0, e1;
         CU(cudaEventCreate(&e0));
         CU(cudaEventCreate(&e1));
-        for (int tg : {k::kIQ1_S, k::kIQ2_XXS})
-        for (int T : {2048, 400}) {
+        for (int tg : tys)
+        for (int T : Ts) {
             Layer L = make_layer(tg, tg, C, F, E);
             // the picks: 8 different experts a token, an expert's weight log-normal (some experts loved, some rare)
             std::vector<double> wt(E);
@@ -231,7 +244,7 @@ int main() {
             std::printf("a layer, %d tokens (%d rows, %d of %d experts used, the most rows %d), type %d:\n", T, S, used, E,
                         mx, tg);
             for (int rep = 0; rep < 3; ++rep)
-                for (int mode = 0; mode < 3; ++mode) {
+                for (int mode = 0; mode < 4; ++mode) {
                     k::experts_rdna_pf_set(mode);
                     const std::vector<int> tiles = make_tiles(cnt);
                     int* dt = dev(tiles);
@@ -246,8 +259,8 @@ int main() {
                         CU(cudaEventSynchronize(e1));
                         CU(cudaEventElapsedTime(&ms[part], e0, e1));
                     }
-                    std::printf("  kernel %d (%d tiles of up to %d rows): gate/up %.1f ms, down %.1f ms, both %.1f ms\n",
-                                mode, nt, g_tr, ms[0], ms[1], ms[0] + ms[1]);
+                    std::printf("  kernel %d (%d tiles of up to %d rows; n32 %d n64 %d): gate/up %.1f ms, down %.1f ms, both %.1f ms\n",
+                                mode, nt, g_tr, g_n32, g_n64, ms[0], ms[1], ms[0] + ms[1]);
                     CU(cudaFree(dt));
                 }
             for (void* p : {(void*) dx, (void*) dsg, (void*) dsu, (void*) dh, (void*) dy}) CU(cudaFree(p));
@@ -293,6 +306,43 @@ int main() {
             std::printf("dense %s: %.1f MB, %.3f ms a product, %.0f GB/s of weights\n", sh.nm, bytes / 1e6, best,
                         bytes / 1e6 / best);
             for (void* p : {(void*) dw, (void*) dx, (void*) dy}) CU(cudaFree(p));
+        }
+        // Inkling 2 Mini's dense matrices: Q8_0 held planar (mv_q8p: the values, then a block's scales)
+        struct P8 {
+            int N, K;
+            const char* nm;
+        };
+        for (const P8& sh : {P8{3072, 2304, "3072 x 2304 (q, gate)"}, P8{1024, 2304, "1024 x 2304 (k, v)"},
+                             P8{2304, 3072, "2304 x 3072 (o)"}, P8{201024, 2304, "201024 x 2304 (the head)"}}) {
+            const size_t nv = (size_t) sh.N * sh.K;
+            std::vector<int8_t> q(nv);
+            for (size_t i = 0; i + 8 <= nv; i += 8) {
+                const uint64_t v = rnd();
+                std::memcpy(q.data() + i, &v, 8);
+            }
+            std::vector<uint16_t> d(nv / 32);
+            for (auto& v : d) v = rnd_h16();
+            int8_t* dq = dev(q);
+            uint16_t* dd = dev(d);
+            std::vector<float> x(sh.K);
+            for (auto& v : x) v = frnd();
+            float* dx = dev(x);
+            float* dy = dev_n<float>(sh.N);
+            float best = 1e9f;
+            for (int rep = 0; rep < 5; ++rep) {
+                CU(cudaDeviceSynchronize());
+                CU(cudaEventRecord(e0));
+                for (int i = 0; i < 4; ++i) k::mv_q8p(dq, dd, sh.N, sh.K, dx, dy, 0);
+                CU(cudaEventRecord(e1));
+                CU(cudaEventSynchronize(e1));
+                float ms = 0;
+                CU(cudaEventElapsedTime(&ms, e0, e1));
+                best = std::min(best, ms / 4);
+            }
+            const double mb = (double) (nv + nv / 16) / 1e6;
+            std::printf("dense Q8_0 planar %s: %.1f MB, %.3f ms a product, %.0f GB/s of weights\n", sh.nm, mb, best,
+                        mb / best);
+            for (void* p : {(void*) dq, (void*) dd, (void*) dx, (void*) dy}) CU(cudaFree(p));
         }
     }
     k::experts_rdna_pf_set(-1);
