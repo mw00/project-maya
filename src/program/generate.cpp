@@ -82,6 +82,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -1052,10 +1053,10 @@ double probe_pcie_h2d_gbps() {
 // penalties too (#273): the request's history (its prompt, then what it wrote) rides in
 // SamplerParams::host_history, and every pick counts its last penalty_last_n tokens
 // (Glm5Model::pick_tokens; a verify window's row t: those, then the drafts before it).
-// The stop set is GLM's own, from the GGUF metadata (the ids llama.cpp marks EOG): 154820
-// <|endoftext|> (eos), 154827 <|user|> (eot, the assistant yields the floor) and 154829 <|observation|> (a tool
-// call waits for its result); --eos-ids
-// overrides it.  Serve stops on them by default; non-serve stops only when asked (--stop-eos or
+// The stop set is GLM's own: 154820 <|endoftext|> (eos), 154826 <|system|>, 154827 <|user|> (eot, the assistant yields
+// the floor), 154828 <|assistant|> (spurious next-turn boundary emitted after a completed answer) and 154829
+// <|observation|> (a tool call waits for its result).  MAYA_GLM_LEGACY_STOP=1 restores the legacy {154820, 154827,
+// 154829} set; --eos-ids overrides it.  Serve stops on them by default; non-serve stops only when asked (--stop-eos or
 // --eos-ids), like the qwen path.
 // a variable of this process's environment (the GLM model reads its switches from there)
 static void set_env(const char* k, const char* v) {
@@ -1189,7 +1190,16 @@ static int glm_pack_generate(const Options& o) {
     sp.temperature = o.temperature;
     sp.seed = o.seed;
 
-    const std::vector<int64_t> glm_eos = {154820, 154827, 154829};
+    const bool glm_legacy_stop = [] {
+        const char* v = std::getenv("MAYA_GLM_LEGACY_STOP");
+        if (v == nullptr || v[0] == '\0') return false;
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        return s != "0" && s != "false" && s != "off" && s != "no";
+    }();
+    const std::vector<int64_t> glm_eos = glm_legacy_stop
+        ? std::vector<int64_t>{154820, 154827, 154829}
+        : std::vector<int64_t>{154820, 154826, 154827, 154828, 154829};
     const std::vector<int64_t>& eos = o.eos_given ? o.eos_ids : glm_eos;
     // MAYA_GLM_KL_DUMP=<file>,<n> (a test of the K/V cache formats): --tokens-file's tokens teacher-forced - all but
     // the last n through the prompt path, those n one at a time through the decode - and the logits after each of the
