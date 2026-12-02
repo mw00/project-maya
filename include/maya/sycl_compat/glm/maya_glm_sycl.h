@@ -11,6 +11,11 @@
 #ifdef small
 #undef small   // (a Windows header's name for char, met through the products' header; the engine has variables of that name)
 #endif
+#if !defined(_WIN32)
+#include <cmath>
+using std::isfinite;   // (the kernels name these two without std::, as CUDA's and Windows' headers let them;
+using std::isnan;      //  Linux' C++ library has them in std only - WSL2 / Linux build)
+#endif
 
 #include <cfloat>
 #include <cmath>
