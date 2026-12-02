@@ -4,5 +4,6 @@
 if(MAYA_BUILD_TESTS)
   enable_testing()
   add_executable(glm_verify_commit_test tests/glm_dsa/glm_verify_commit_test.cpp)
+  target_include_directories(glm_verify_commit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME glm_verify_commit_test COMMAND glm_verify_commit_test)
 endif()
