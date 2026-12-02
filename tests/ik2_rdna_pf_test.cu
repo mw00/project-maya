@@ -2,7 +2,8 @@
 // empty groups skipped) against ik2_rdna.inc's experts_rdna_kernel they stand in for, bit for bit, at Inkling 2
 // Small's and Mini's sizes: h16 (gate / up / SwiGLU, zero signs too) and y32 (down) for experts with 1 .. 200 rows,
 // every block type the prompt path takes.  IK2_RP_TIME=1: also a layer's time for a 2,048-token and a 400-token
-// chunk (384 experts, 8 picks a token), the three kernels alternated.
+// chunk (384 experts, 8 picks a token), the three kernels alternated.  IK2_RP_DENSE=1: a plain token's dense products
+// (mv_blocks over Q6_K / Q8_0 / NVFP4 matrices), the weights read against the memory bus.
 #include "../src/ik2/ik2_kernels.cuh"
 
 #include <algorithm>
@@ -289,8 +290,7 @@ int main() {
                 CU(cudaEventElapsedTime(&ms, e0, e1));
                 best = std::min(best, ms / 4);
             }
-            std::printf("dense %s: %.1f MB, %.3f ms a product, %.0f GB/s of weights
-", sh.nm, bytes / 1e6, best,
+            std::printf("dense %s: %.1f MB, %.3f ms a product, %.0f GB/s of weights\n", sh.nm, bytes / 1e6, best,
                         bytes / 1e6 / best);
             for (void* p : {(void*) dw, (void*) dx, (void*) dy}) CU(cudaFree(p));
         }
