@@ -500,6 +500,15 @@ void host_gate_fetch(cudaStream_t s, const D& d, const R* resp) {
 }
 }  // namespace maya::sycl_compat::glm
 
+// ---- the drive's look-ahead reads (MAYA_GLM_AHEAD, the engine's own; off by default elsewhere): every route also
+// names the likely experts of the next layers, and those the drive holds are read before their layer asks.  On an
+// Arc PC part of the experts always comes from the drive (the card is small beside the model), and two layers ahead
+// measured +11% decode with the CPU lane and the same tokens without it - so two layers unless the setting says
+// otherwise (MAYA_GLM_AHEAD=0: off).  (tools/intel_src_pass.py, LINE_PATCH.)
+namespace maya::sycl_compat::glm {
+inline const char* ahead_default(const char* set) { return set != nullptr ? set : "2"; }
+}  // namespace maya::sycl_compat::glm
+
 // ---- the batched prompt path's attention over the selected cells in an Intel shape, the same sums
 // (src/platform/sycl_glm_prompt_attn.cpp; tools/intel_src_pass.py, LINE_PATCH: asked in front of the engine's launch)
 namespace maya::sycl_compat::glm {
