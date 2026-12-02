@@ -7,12 +7,15 @@
      model's size - an NVIDIA setup still asks glm_fit_gate;
   d) the config written on Intel: the backend, the four engine settings, the cache in VRAM as int8, no --parallel,
      no drafter, no pictures;
-  e) the config of the same model on an NVIDIA card or an AMD GPU is what it was.
+  e) the config of the same model on an NVIDIA card or an AMD GPU is what it was;
+  f) under WSL2 only: files on a Windows drive copied once to the Linux disk (asked; --yes copies), a copy made
+     before used, one line when there is no room; the WSL2 memory line with the setting to raise.
 No GPU, no model.
 
     python -m unittest tools.test_intel_glm_setup -v
 """
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -205,6 +208,114 @@ class Fit(unittest.TestCase):
         self.assertIsNone(maya.intel_model_dir(args(model=QUANT)))
         self.assertIsNone(maya.intel_model_dir(args(model=QUANT, backend="cuda", model_dir=str(d))))
         self.assertIsNone(maya.intel_model_dir(args(model=QUANT, backend="hip", model_dir=str(d))))
+
+
+class Wsl(unittest.TestCase):
+    """GLM-5.3-Flash on Intel under WSL2: files on a Windows drive copied once to the Linux disk (asked), the WSL2
+    memory line - and nothing of it anywhere else."""
+    MOUNTS = ("/dev/sdd / ext4 rw,relatime 0 0\n"
+              "C:\\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\\;uid=0 0 0\n"
+              "none /mnt/wsl tmpfs rw 0 0\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.win = self.root / "win" / QUANT
+        self.win.mkdir(parents=True)
+        for s in maya.local_shards(maya.MODELS[QUANT], self.win):
+            s.write_bytes(b"model bytes " + s.name.encode())
+
+    def test_windows_drive_by_mounts(self):
+        self.assertTrue(maya.S.wsl_windows_drive("/mnt/c/Users/x/models", self.MOUNTS))
+        self.assertTrue(maya.S.wsl_windows_drive("/mnt/c", self.MOUNTS))
+        self.assertFalse(maya.S.wsl_windows_drive("/root/models", self.MOUNTS))
+        self.assertFalse(maya.S.wsl_windows_drive("/mnt/cc/x", self.MOUNTS))
+        self.assertFalse(maya.S.wsl_windows_drive("/mnt/wsl/x", self.MOUNTS))
+        with patch.object(maya.S, "is_wsl", return_value=False):
+            self.assertFalse(maya.S.wsl_windows_drive("/mnt/c/x"))
+
+    def run_wsl(self, a, pick=0, wsl=True, host=0.0, vm=31.0, free_gb=500.0):
+        on_win = lambda p: str(self.root / "win") in str(p)   # noqa: E731
+        with patch.object(maya.S, "is_wsl", return_value=wsl), patch.object(maya.S, "wsl_windows_drive", on_win), \
+                patch.object(maya.S, "wsl_host_ram_gb", return_value=host), \
+                patch.object(maya, "mem_gb", return_value=(vm, vm / 2)), \
+                patch.object(maya, "file_incomplete", return_value=None), \
+                patch.object(maya, "choose", return_value=pick) as choose, \
+                patch.object(maya, "wsl_copy_files") as copy, patch.object(maya, "ok") as ok, \
+                patch.object(maya, "warn") as warn, \
+                patch.object(maya.shutil, "disk_usage", return_value=SimpleNamespace(free=free_gb * 1e9)):
+            maya.intel_glm_wsl(a, self.root / "models", QUANT)
+        return choose, copy, ok, warn
+
+    def test_nothing_outside_wsl(self):
+        a = args(model=QUANT, model_dir=str(self.win))
+        choose, copy, ok, warn = self.run_wsl(a, wsl=False, host=64.0)
+        choose.assert_not_called(), copy.assert_not_called(), warn.assert_not_called(), ok.assert_not_called()
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_files_on_a_windows_drive_are_copied_when_asked(self):
+        a = args(model=QUANT, model_dir=str(self.win))
+        choose, copy, _, warn = self.run_wsl(a, pick=0)
+        self.assertEqual(choose.call_count, 1)
+        self.assertEqual(choose.call_args.args[3], 0)                 # (copying is the default, --yes's answer)
+        dst = self.root / "models" / QUANT
+        self.assertEqual(copy.call_args.args[1], dst)
+        self.assertEqual(a.model_dir, str(dst))
+        warn.assert_not_called()
+
+    def test_no_room_for_a_copy_is_a_line(self):
+        a = args(model=QUANT, model_dir=str(self.win))
+        choose, copy, _, warn = self.run_wsl(a, free_gb=50.0)
+        choose.assert_not_called(), copy.assert_not_called()
+        self.assertIn("no room to copy them", warn.call_args_list[0].args[0])
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_files_used_where_they_are_on_the_other_answer(self):
+        a = args(model=QUANT, model_dir=str(self.win))
+        _, copy, _, _ = self.run_wsl(a, pick=1)
+        copy.assert_not_called()
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_a_copy_made_before_is_used(self):
+        dst = self.root / "models" / QUANT
+        dst.mkdir(parents=True)
+        for s in maya.local_shards(maya.MODELS[QUANT], self.win):
+            (dst / s.name).write_bytes(s.read_bytes())
+        a = args(model=QUANT, model_dir=str(self.win))
+        choose, copy, ok, _ = self.run_wsl(a)
+        choose.assert_not_called(), copy.assert_not_called()
+        self.assertEqual(a.model_dir, str(dst))
+        self.assertIn("copy on the Linux disk is used", ok.call_args.args[0])
+
+    def test_files_on_the_linux_disk_are_left_alone(self):
+        lin = self.root / "lin"
+        a = args(model=QUANT, model_dir=str(lin))
+        choose, copy, _, warn = self.run_wsl(a)
+        choose.assert_not_called(), copy.assert_not_called(), warn.assert_not_called()
+
+    def test_memory_line(self):
+        _, _, _, warn = self.run_wsl(args(model=QUANT), host=63.7, vm=31.0)
+        self.assertEqual(warn.call_count, 1)
+        self.assertIn("31 GB of this PC's 64 GB", warn.call_args.args[0])
+        self.assertIn("memory=55GB", warn.call_args.args[0])
+        self.assertIn(".wslconfig", warn.call_args.args[0])
+        _, _, _, warn = self.run_wsl(args(model=QUANT), host=63.7, vm=55.0)   # (raised already: no line)
+        warn.assert_not_called()
+        _, _, _, warn = self.run_wsl(args(model=QUANT), host=0.0, vm=31.0)    # (Windows' RAM unknown: no line)
+        warn.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "pread"), "WSL2's copy: Linux only")
+    def test_copy_files(self):
+        dst = self.root / "lin" / QUANT
+        files = maya.local_shards(maya.MODELS[QUANT], self.win)
+        big = files[0]
+        big.write_bytes(bytes(range(256)) * 1000 + b"end")
+        with patch.object(maya.S, "progress"):
+            maya.wsl_copy_files(files, dst, threads=3, block=4096)
+        for f in files:
+            self.assertEqual((dst / f.name).read_bytes(), f.read_bytes())
+        self.assertEqual([p for p in dst.iterdir() if p.name.endswith(".part")], [])
 
 
 class Config(unittest.TestCase):

@@ -1603,11 +1603,128 @@ def choose_intel_model(a, prev: dict) -> str:
     return INTEL_GLM_QUANT if pick == 1 else IK2
 
 
+INTEL_GLM_WSL_KEEP_GB = 8      # (RAM left to Windows in the WSL2 memory line's suggestion)
+
+
+def intel_glm_wsl(a, models: Path, quant: str) -> None:
+    """GLM-5.3-Flash on Intel under WSL2 (nothing anywhere else): the engine reads the experts that are in neither
+    VRAM nor RAM from the model's files on every token, so two things of WSL2 decide its speed there.
+    (1) Files on a Windows drive (/mnt/c ...) are read through WSL's file-sharing layer (~0.6 GB/s, against several
+    GB/s from the Linux disk): files given by --model-dir there are copied once to the models folder on the Linux
+    disk (asked; --yes copies) and used from it; a models folder on a Windows drive gets one line.
+    (2) WSL2 gives Linux half of the PC's RAM by default: one line with the setting that gives it more (the user's
+    own .wslconfig - the setup never writes it)."""
+    if not S.is_wsl():
+        return
+    m = glm_downloads()[quant]
+    shown = Q.shown("glm", quant)
+    src, dst = intel_model_dir(a), download_dir(models, quant)
+    if src is not None and S.wsl_windows_drive(src) and not S.wsl_windows_drive(dst) and src != dst.resolve():
+        shards = local_shards(m, src)
+        if shards and not any(file_incomplete(m, s) for s in shards):
+            size = sum(s.stat().st_size for s in shards)
+            there = [dst / s.name for s in shards]
+            if all(t.is_file() and t.stat().st_size == s.stat().st_size and not file_incomplete(m, t)
+                   for s, t in zip(shards, there)):
+                ok(f"{shown}: the copy on the Linux disk is used ({dst}), not the files on the Windows drive")
+                a.model_dir = str(dst)
+            else:
+                free = shutil.disk_usage(existing(dst)).free
+                if Path("/mnt/c").is_dir():        # (WSL's own disk is a file on a Windows drive, C: by default)
+                    free = min(free, shutil.disk_usage("/mnt/c").free)
+                gb = size / 1e9
+                if free / 1e9 < gb + INTEL_GLM_DISK_SPARE_GB:
+                    warn(f"{shown}'s files are on a Windows drive ({src}): Linux under WSL2 reads them several times "
+                         f"slower than its own disk, and there is no room to copy them there ({gb:.0f} GB and "
+                         f"{INTEL_GLM_DISK_SPARE_GB} GB to spare are needed, {free / 1e9:.0f} GB are free)")
+                elif choose("Copy the model to the Linux disk?",
+                            [f"{shown}'s files are on a Windows drive ({src}). Linux under WSL2 reads them through "
+                             "WSL's file sharing, several times slower than its own disk - and the engine reads "
+                             "from them while it answers."],
+                            [(f"Copy them to {dst} ({gb:.0f} GB, once)", None,
+                              "A few minutes. The files on the Windows drive stay; delete them yourself later."),
+                             ("Use them where they are", "slower", None)], 0, a.yes) == 0:
+                    wsl_copy_files(shards, dst)
+                    ok(f"{shown}: copied to {dst} - used from there")
+                    a.model_dir = str(dst)
+    elif S.wsl_windows_drive(intel_model_dir(a) or dst):
+        warn(f"the model's folder is on a Windows drive ({intel_model_dir(a) or dst}): Linux under WSL2 reads it "
+             f"several times slower than its own disk - for {shown}, use a folder in Linux: "
+             f"{ME} --setup --models-dir ~/maya-models")
+    host, vm = S.wsl_host_ram_gb(), mem_gb()[0]
+    size = m["download_gb"] / 1.073741824
+    want = int(min(host - INTEL_GLM_WSL_KEEP_GB, size + 16))
+    if host and vm and vm < size and want > vm + 4:
+        warn(f"WSL2 gives Linux {vm:.0f} GB of this PC's {host:.0f} GB of RAM, so more of {shown} is read from the "
+             f"drive while it answers. To give Linux more: on Windows, put the line memory={want}GB under [wsl2] "
+             "in %UserProfile%\\.wslconfig (create the file if needed), run 'wsl --shutdown', then start Maya again")
+
+
+def wsl_copy_files(files: list, dst: Path, threads: int = 8, block: int = 16 << 20) -> None:
+    """Copies `files` into `dst` with several reads at once (WSL's file sharing serves one read at a time slowly),
+    each file under a .part name until whole; the page cache is told to drop what was copied (the VM's memory is
+    the model's RAM tier later).  An error leaves no whole-looking file."""
+    import threading
+    dst.mkdir(parents=True, exist_ok=True)
+    total = sum(f.stat().st_size for f in files) or 1
+    done = [0]
+    lock = threading.Lock()
+    for f in files:
+        part = dst / (f.name + ".part")
+        n = f.stat().st_size
+        si = os.open(f, os.O_RDONLY)
+        so = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        errs = []
+        try:
+            os.ftruncate(so, n)
+            nxt = [0]
+
+            def work():
+                try:
+                    while True:
+                        with lock:
+                            off = nxt[0]
+                            nxt[0] += block
+                        if off >= n or errs:
+                            return
+                        buf = os.pread(si, min(block, n - off), off)
+                        if not buf:
+                            raise OSError(f"{f}: short read at {off}")
+                        os.pwrite(so, buf, off)
+                        if hasattr(os, "posix_fadvise"):
+                            os.posix_fadvise(si, off, len(buf), os.POSIX_FADV_DONTNEED)
+                        with lock:
+                            done[0] += len(buf)
+                except OSError as e:
+                    errs.append(e)
+            ts = [threading.Thread(target=work, daemon=True) for _ in range(threads)]
+            for t in ts:
+                t.start()
+            while any(t.is_alive() for t in ts):
+                ts[0].join(1.0) if ts[0].is_alive() else time.sleep(1.0)
+                S.progress(f"copying {f.name}: {done[0] / 1e9:.1f} / {total / 1e9:.1f} GB", done[0] / total)
+            if errs:
+                raise errs[0]
+            os.fsync(so)
+        except OSError as e:
+            os.close(so)
+            part.unlink(missing_ok=True)
+            S.progress(None)
+            fail(f"the copy to {dst} failed ({e})", "free some space there, or use the files where they are: "
+                 "answer the copy question with the second choice")
+        finally:
+            os.close(si)
+        os.close(so)
+        os.replace(part, dst / f.name)
+    S.progress(None)
+
+
 def intel_glm_fit(a, models: Path, quant: str) -> None:
     """GLM-5.3-Flash on Intel, before the tools, the build and the download: no memory check (the engine holds what
     fits in VRAM and RAM and reads the rest from the drive) - the disk alone: files still to download need their size
     and INTEL_GLM_DISK_SPARE_GB free; files already there need nothing.  A PC with less RAM than the model: one line."""
     m = glm_downloads()[quant]
+    intel_glm_wsl(a, models, quant)
     d = intel_model_dir(a) or download_dir(models, quant)
     shards = local_shards(m, d)
     if any(file_incomplete(m, s) for s in shards):
