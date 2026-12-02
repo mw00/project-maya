@@ -6,11 +6,11 @@
 #ifndef MAYA_GPU_PORTABLE
 #define MAYA_GPU_PORTABLE 1   // (as include/maya/gpu_kernel.h: the plain C++ forms of the kernels)
 #endif
-#ifdef small
-#undef small   // (a Windows header's name for char; the engine has variables of that name)
-#endif
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
+#ifdef small
+#undef small   // (a Windows header's name for char, met through the products' header; the engine has variables of that name)
+#endif
 
 #include <cfloat>
 #include <cmath>
@@ -124,6 +124,9 @@ __forceinline__ int syncthreads_count(int pred) {
 #define __shfl_sync(mask, ...) MAYA_SYCL_SHFL3_(__VA_ARGS__, MAYA_SYCL_SHFL4_F, MAYA_SYCL_SHFL3_F)(__VA_ARGS__)
 #define __reduce_add_sync(mask, v) ::maya::sycl_compat::reduce_add((v))
 #define __syncthreads_count(pred) ::maya::sycl_compat::syncthreads_count((pred))
+// (a load that another block's write, published with a fence, is seen by: every load is that here)
+template <class T>
+__forceinline__ T __ldcg(const T* p) { return *(const volatile T*) p; }
 #define __threadfence_block() ::sycl::atomic_fence(::sycl::memory_order::seq_cst, ::sycl::memory_scope::work_group)
 #define atomicOr(p, v) (::maya::sycl_compat::atomic_or((p), (v)))
 #define atomicMax(p, v) (::maya::sycl_compat::atomic_max((p), (v)))
@@ -135,6 +138,7 @@ __forceinline__ int syncthreads_count(int pred) {
 constexpr cudaError_t cudaErrorInvalidConfiguration = 9;
 constexpr cudaStream_t cudaStreamLegacy = nullptr;   // (the default stream)
 constexpr unsigned cudaDeviceScheduleSpin = 1, cudaDeviceMapHost = 8;
+constexpr cudaDeviceAttr cudaDevAttrClockRate = (cudaDeviceAttr) 6;             // (no answer either: the caller's default)
 constexpr cudaDeviceAttr cudaDevAttrMemoryClockRate = (cudaDeviceAttr) 6;       // (not among the compat layer's:
 constexpr cudaDeviceAttr cudaDevAttrGlobalMemoryBusWidth = (cudaDeviceAttr) 7;  //  its cudaDeviceGetAttribute's default)
 inline cudaError_t cudaInitDevice(int, unsigned, unsigned) { return cudaSuccess; }

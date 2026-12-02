@@ -210,16 +210,58 @@ def split_top_decl(s: str) -> list:
 
 KERNEL_DIRS = ("src/kernels/cuda", "src/prefill", "include/maya/kernels")
 # host files whose every "AMD" condition is "not NVIDIA's API" (CUDA's virtual memory calls, ...): read as the kernels'
-PORTABLE_FILES = ("src/core/expert_cache.cpp",)
+PORTABLE_FILES = ("src/core/expert_cache.cpp", "include/maya/core/expert_cache.hpp")
 GUARD_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|elif|ifdef|ifndef)\b.*$", re.M)
 AMD_ONLY = re.compile(r"gfx|GFX|HIPBLASLT|MAYA_HIP_|BPERMUTE|udmabuf|kfd_|_WIN32|__linux__")
 # a table in device memory with its values in the source (`__device__ int8_t t[16] = {`): a constant on Intel
-DEVICE_TABLE = re.compile(r"^__device__(?=[^\n;]*\[[^\]\n]*\][ \t]*=[ \t]*\{)", re.M)
+DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?(?=[^\n;]*\[[^\]\n]*\][ \t]*=[ \t]*\{)", re.M)
 
 
 # kernel-folder conditions that stay AMD's (whole AMD kernels and AMD API calls behind a plain MAYA_USE_HIP): by line,
 # checked to be such a condition - a source that moved stops the pass instead of changing what Intel compiles
-KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1656,), "src/kernels/cuda/glm_fast.cu": (4835, 5860, 7283, 7412)}
+KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1656, 2778), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
+            "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
+            "src/kernels/cuda/glm_fast.cu": (11, 37, 1463, 2188, 4835, 4851, 4871, 4904, 4924, 4952, 4962, 4991, 5012, 5041,
+                                             5860, 6065, 6349, 6365, 7283, 7372, 7412, 7494, 7533, 7545)}
+# single lines Intel reads differently, in the copy only: (line, text the line must hold today, Intel's text).  A
+# directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A source that moved stops the
+# pass.  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
+# properties that has no Intel answer.
+LINE_PATCH = {
+    "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
+        (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
+        (901, "const int halves = ", "    const int halves = 0;", True),
+        (903, "glmd::q8_mmq_clamp(xq, ", "    (void) cols, (void) type, glmd::q8_mmq_clamp(xq, 0, 0,", True),
+    ),
+    "src/kernels/cuda/glmd_mixer.cu": (   # (a kernel picked through a pointer: named at the launch on Intel)
+        (123, "kern<<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);",
+         "if (a.key_f16) idx_score_kernel<true><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a); "
+         "else idx_score_kernel<false><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);"),
+    ),
+    "src/kernels/cuda/glm_fast.cu": (   # (a counter in device memory: no Intel form yet - the count reads 0)
+        (5790, "atomicAdd(&g_argmax_nonfinite, 1u);", "(void) 0;"),
+        (7903, "cudaMemcpyFromSymbol(&n, g_argmax_nonfinite, sizeof n) != cudaSuccess", "true"),
+    ),
+    "src/core/glm_fast_path.cu": (
+        (181, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
+        (182, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
+        (183, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
+        (8105, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+    ),
+}
+
+
+def line_patch(t: str, name: str) -> str:
+    lines = t.split("\n")
+    for n, old, new, *whole in LINE_PATCH[name]:
+        cur = lines[n - 1]
+        if old not in cur:
+            raise ValueError(f"{name}:{n}: LINE_PATCH expects '{old}' there")
+        if whole or cur.lstrip().startswith(("#", "//")):
+            lines[n - 1] = new + ("\r" if cur.endswith("\r") else "")
+        else:
+            lines[n - 1] = cur.replace(old, new)
+    return "\n".join(lines)
 
 
 def guards(t: str, kernel_dir: bool, name: str = "") -> str:
@@ -246,10 +288,12 @@ def guards(t: str, kernel_dir: bool, name: str = "") -> str:
 
 
 def convert(t: str, name: str, kernel_dir: bool = False) -> str:
+    if name in LINE_PATCH:
+        t = line_patch(t, name)
     if "MAYA_USE_HIP" in t or "__HIPCC__" in t:
         t = guards(t, kernel_dir, name)                        # (within a line: the line count cannot change)
     if "__device__" in t:
-        t = DEVICE_TABLE.sub("static const", t)
+        t = DEVICE_TABLE.sub(lambda m: (f"alignas({m.group(1)}) " if m.group(1) else "") + "static const ", t)
     if "<<<" not in t and "__shared__" not in t:
         return t
     r = shared(launches(t, name), name)

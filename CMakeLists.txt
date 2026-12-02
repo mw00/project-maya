@@ -222,7 +222,8 @@ if(MAYA_ENABLE_SYCL)
   # build is configured, and again whenever one of the sources changes.
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   set(_glm_sycl_src ${CMAKE_BINARY_DIR}/intel_src)
-  set(_glm_sycl_dirs src/core src/kernels/cuda src/prefill src/program src/platform include/maya/kernels)
+  set(_glm_sycl_dirs src/core src/kernels/cuda src/prefill src/program src/platform include/maya/kernels
+      include/maya/core)
   execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
                           --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_glm_sycl_dirs}
                   RESULT_VARIABLE _glm_sycl_pass)
@@ -291,15 +292,38 @@ if(MAYA_ENABLE_SYCL)
     list(APPEND _glm_sycl_kernel_files kernels/cuda/${_k}.cu)
   endforeach()
   maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files} platform/direct_file.cpp)
+  # (EXL3 is not part of the Intel build yet: its entry points answer "not here", src/platform/sycl_glm_exl3_none.cpp)
   add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
-                                                       src/ngram/ple_reader.cpp)
+                                                       src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp)
   target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
   maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
                         core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
                         core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu
                         core/glm_prefill.cu core/glm_multi.cu core/glm_rows.cu core/glm_window.cu core/glm_dflash.cu
-                        core/glm_mtp.cu core/glm_mtp_rows.cu core/glm_ablate.cu core/glm_tp.cu)
-  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine})
+                        core/glm_mtp.cu core/glm_mtp_rows.cu core/glm_ablate.cu core/glm_tp.cu
+                        # (what cmake/glm_dsa.d adds to maya_engine on a GPU build)
+                        core/glm_residual.cu core/glm_dsa_fast.cu core/glm_dsa_fast_plan.cpp core/glm_dsa_ref.cu
+                        core/glm_dsa_ref_host.cpp core/glm_dsa_split.cpp core/glm_dsa_cpu_fast_twin.cpp
+                        core/glm_state_layout.cpp core/glm_state_bind.cpp core/glm_dsa_mixer.cu
+                        core/glm_tier_plan.cpp core/glm_tier_lane.cpp core/glm_tier_numa.cu
+                        core/glm_dsa_prompt_plan.cpp core/glm_prefill_dsa.cu core/glm_dsa_cpu_volta_twin.cpp
+                        core/glm_dsa_spec.cpp core/glm_dsa_prefill_stream_plan.cpp core/glm_dsa_prefill_share.cpp
+                        core/glm_dsa_prefill_stream.cpp core/glm_pool_classes.cpp core/glm_prompt_cache.cpp
+                        core/glm_ngram_draft.cpp core/glm_prompt_cache_engine.cpp core/glm_prompt_cache_model.cu
+                        core/glm_guards_host.cpp core/glm_mtp_state.cpp core/glm_heat_evict.cpp
+                        core/glm_mtp_state_model.cu core/glm_maya_sync.cpp core/glm_req_knobs.cpp
+                        core/glm_warm_seq.cpp core/glm_warm_seq_model.cu
+                        kernels/cuda/glmd_fast.cu kernels/cuda/glmd_mixer.cu kernels/cuda/glmd_batch.cu
+                        kernels/cuda/glmd_volta_mla.cu kernels/cuda/glmd_volta_idx.cu kernels/cuda/glmd_graph.cu
+                        kernels/cuda/glmd_dec.cu kernels/cuda/glmd_guards.cu
+                        # (cmake/glm_dsa.cmake's own lists)
+                        kernels/cuda/glmd_stub.cu kernels/cuda/glmd_ref.cu core/glm_dsa_cpu_ref.cpp
+                        core/glm_dsa_geometry.cpp core/glm_geometry_check.cpp)
+  # (no quantized tile products for the prompt path yet: src/platform/sycl_glm_mmq_none.cpp)
+  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine} src/platform/sycl_glm_mmq_none.cpp)
+  if(WIN32)
+    target_link_libraries(glm_sycl_engine PRIVATE dxgi)
+  endif()
   target_link_libraries(glm_sycl_engine PUBLIC glm_sycl_core glm_sycl_kernels maya_kernels_cpu)
   maya_glm_sycl_sources(_glm_sycl_prefill prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp)
   add_library(glm_sycl_prefill STATIC EXCLUDE_FROM_ALL ${_glm_sycl_prefill})
@@ -314,6 +338,12 @@ if(MAYA_ENABLE_SYCL)
   add_executable(glm_model_test EXCLUDE_FROM_ALL ${_glm_sycl_model_test})
   target_link_libraries(glm_model_test PRIVATE glm_sycl_engine glm_sycl_prefill)
   set_target_properties(glm_model_test PROPERTIES CXX_STANDARD 20)
+  # step 3: the program itself
+  maya_glm_sycl_sources(_glm_sycl_maya program/generate.cpp)
+  add_executable(maya EXCLUDE_FROM_ALL ${_glm_sycl_maya})
+  target_include_directories(maya BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+  target_link_libraries(maya PRIVATE glm_sycl_engine glm_sycl_prefill maya_spec)
+  set_target_properties(maya PROPERTIES CXX_STANDARD 20)
 endif()
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_maya_tests_default OFF)
