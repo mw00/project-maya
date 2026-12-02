@@ -425,6 +425,17 @@ class GpuMap(unittest.TestCase):
         merged = self.gm.merge([r, dict(dev=2, helper=1024, free=5 * GB)])
         self.assertEqual(merged[0]["helper"], helper + 1024)
 
+    def test_expert_worker_memory_is_attributed_only_to_its_own_pid(self):
+        known = self.card(12 * GB, {100: 10 * GB, 200: GB}, index=0)
+        unknown = self.card(11 * GB, {100: 10 * GB}, index=1)
+        unused = self.card(12 * GB, {300: 10 * GB}, index=2)
+        g, fallback = self.gm.worker_view([known, unknown, unused], {0: 100, 1: 200})
+        self.assertTrue(g["expert_worker"])
+        self.assertEqual(g["parts"], {"worker": 10 * GB, "other": GB, "rest": GB})
+        self.assertEqual(fallback["parts"], {"used": 11 * GB})
+        for row in (g, fallback):
+            self.assertEqual(sum(row["parts"].values()) + row["free"], row["total"])
+
     def test_helper_pool_and_primary_pool_on_one_card_do_not_overlap(self):
         r = dict(self.r, helper=2 * GB)
         engine = sum(r[k] for k in ("weights", "kv", "act", "drafter", "window", "pool", "helper"))
@@ -881,6 +892,25 @@ console.log(JSON.stringify({set: m.tierSet(q).find((x) => x.key === "disk"), glm
         self.assertTrue(got["glm"].startswith("Many experts are read from the SSD"))
         self.assertEqual(got["stale"], "")
         self.assertTrue(got["cfCpu"].startswith("Most experts run on the CPU"))
+
+    def test_shared_pool_expert_tiers_are_exclusive_and_available_before_decode(self):
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const e = {engine_kind: "ds4", pool_experts: 100, pool_workers: 2, pool_workers_ready: 2,
+           pool_primary_slots: 25, pool_primary_gb: "2.50", pool_slots: 60, pool_bytes: 6000000000};
+const live = {vram_used: 25, vram_gb: 2.5, ram_used: 55, disk_gb: 2, pool_slots: 30,
+              pool_bytes: 3000000000, pool_workers_ready: 1};
+console.log(JSON.stringify({startup: sv.expertPoolShares({}, e), live: sv.expertPoolShares(live, e),
+  failed: sv.expertPoolShares({...live, pool_slots: 0, pool_bytes: 0, pool_workers_ready: 0}, e),
+  keys: m.tierSet(e).map(x => x.key), tip: m.tierTip({vram_hit: 0.3}, e)}));""")
+        self.assertEqual(got["startup"], dict(total=100, primary=25, workers=60, fallback=15,
+                                              primaryGb=2.5, workerGb=6, ready=2))
+        self.assertEqual(got["live"], dict(total=100, primary=25, workers=30, fallback=45, primaryGb=2.5,
+                                           workerGb=3, ready=1))
+        self.assertEqual((got["failed"]["workers"], got["failed"]["workerGb"], got["failed"]["fallback"],
+                          got["failed"]["ready"]), (0, 0, 75, 0))
+        self.assertEqual(got["keys"], ["pool_picks", "cpu", "disk_mb", "engram_ms"])
+        self.assertEqual(got["tip"], "")
 
     def test_hy4_its_two_levels_its_own_settings_and_its_monitor_tiers(self):
         # Hy4-Flash ("hy4-flash", maya-hy4): the two levels it is made for (High, Off), High the default; chat settings of

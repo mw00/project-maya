@@ -1288,13 +1288,14 @@ class _CpuRamFallback:
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None):
+                 start=True, busy=None, expert_worker_indices=()):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
         PCIe traffic), mean (load) or hottest (temperature), and "gpus" has each card's own.  `amd`: the cards are
         AMD ones read from the sysfs files (the HIP backend); when False and NVML finds no card at all, AMD is
         tried anyway (auto-detection), so the Monitor works on a HIP setup that runs this file's older caller.
+        `expert_worker_indices`: NVIDIA expert workers alongside the HIP heads, numbered by NVML.
         `reader`: the NVML reader process (the server's own by default); `start`: sample in a thread of its own
         (else sample() only); `busy()` -> whether a request is running: while none is and nobody has read the numbers
         for WATCH_S, the sampler pauses IDLE_S between readings instead of 1 s (issue #685: every reading wakes the
@@ -1328,6 +1329,13 @@ class Telemetry:
             cards = [{"index": i, "pci": g.pci(), "name": g.name()} for i, g in self.amd]
         self.idx = [int(g["index"]) for g in cards]
         self.cards = [(int(g["index"]), g.get("pci"), g.get("name")) for g in cards]   # (the GPU map's)
+        self.workers = []
+        if amd and expert_worker_indices:
+            self.nv = reader or _reader()
+            info = self.nv.call({"op": "info", "idx": list(expert_worker_indices)}) or {}
+            self.workers = [(int(g["index"]), g.get("pci"), g.get("name"))
+                            for g in info.get("gpus") or [] if g and g.get("ok")]
+        all_cards = self.cards + self.workers
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
@@ -1335,8 +1343,8 @@ class Telemetry:
             self.ps = None
         self.fallback = _CpuRamFallback()
         self.static = {
-            "gpu_name": " + ".join(g.get("name") or "?" for g in cards) if cards else None,
-            "gpu_count": len(cards) or 1,
+            "gpu_name": " + ".join(name or "?" for _, _, name in all_cards) if all_cards else None,
+            "gpu_count": len(all_cards) or 1,
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
@@ -1367,17 +1375,23 @@ class Telemetry:
             return []
         if self.amd is not None:
             return [(i, dict(g.read(), procs=None)) for i, g in self.amd]
-        rep = self.nv.call({"op": "read", "idx": self.idx}) or {}
-        return [(i, r) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
+        return self._nv_reads(self.idx)
+
+    def _nv_reads(self, indices):
+        if not indices:
+            return []
+        rep = self.nv.call({"op": "read", "idx": indices}) or {}
+        return [(i, r) for i, r in zip(indices, rep.get("gpus") or []) if isinstance(r, dict)]
 
     def sample(self):
         s = {}
-        reads = self._gpu_reads()
+        reads = [(False, i, r) for i, r in self._gpu_reads()]
+        reads.extend((True, i, r) for i, r in self._nv_reads([i for i, _, _ in self.workers]))
         if reads:
-            g = {k: v for k, v in reads[0][1].items() if k != "procs"}
+            g = {k: v for k, v in reads[0][2].items() if k != "procs"}
             if len(reads) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads if r.get(k) is not None]
+                    return [r[k] for _, _, r in reads if r.get(k) is not None]
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
@@ -1385,19 +1399,27 @@ class Telemetry:
                 g["util"] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
-                s["gpus"] = [{"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
+            if len(reads) > 1 or self.workers:
+                s["gpus"] = [{"index": i, **({"expert_worker": True} if worker else {}),
+                              "util": r.get("util"), "mem_used": r.get("mem_used"),
                               "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
                               "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
                               "pcie_rx_mb": r.get("pcie_rx_mb")}
-                             for i, r in reads]
+                             for worker, i, r in reads]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             # each card's memory and the processes holding it, for the Monitor's map of a GPU (serve/gpu_map.py)
-            by = dict(reads)
-            s["vram"] = [{"index": i, "pci": pci, "name": name, "used": by[i].get("mem_used"),
-                          "total": by[i].get("mem_total"),
-                          "procs": None if by[i].get("procs") is None else {int(p): b for p, b in by[i]["procs"]}}
-                         for i, pci, name in self.cards if i in by]
+            by = {(worker, i): r for worker, i, r in reads}
+            s["vram"] = []
+            for worker, cards in ((False, self.cards), (True, self.workers)):
+                for i, pci, name in cards:
+                    r = by.get((worker, i))
+                    if r is None:
+                        continue
+                    procs = r.get("procs")
+                    s["vram"].append({"index": i, **({"expert_worker": True} if worker else {}),
+                                      "pci": pci, "name": name, "used": r.get("mem_used"), "total": r.get("mem_total"),
+                                      "procs": None if procs is None else {int(p): b for p, b in procs}})
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)

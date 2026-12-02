@@ -129,6 +129,28 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
     return tp_rooms(out)
 
 
+def worker_view(cards: list[dict], worker_pids: dict[int, int]) -> list[dict]:
+    """An expert worker has no head VRAM report. Attribute only its own NVML bytes to the worker."""
+    out = []
+    for c in cards:
+        pid = worker_pids.get(c["index"])
+        total, used = c.get("total"), c.get("used")
+        if pid is None or not total or used is None:
+            continue
+        used = min(total, used)
+        procs = c.get("procs") or {}
+        own = procs.get(pid)
+        if own is None:
+            parts = {"used": used}  # NVML could not say which process holds the memory
+        else:
+            own = min(own, used)
+            other = min(used - own, sum(b for p, b in procs.items() if p != pid and b is not None))
+            parts = {"worker": own, "other": other, "rest": used - own - other}
+        out.append({"index": c["index"], "name": c.get("name"), "expert_worker": True,
+                    "total": total, "free": total - used, "parts": parts, "measured": "nvml"})
+    return out
+
+
 def tp_rooms(gpus: list[dict]) -> list[dict]:
     """A tensor-parallel group's members (tp_n > 1, the same layers) hold the same expert slots: a slot more takes room
     on every member, so the room the next start's pool can use is the group's least free.  Each member gets

@@ -23597,6 +23597,34 @@ struct Model::Impl {
         cudaSetDevice(cur);
     }
 
+    Model::Tiers expert_placement() const {
+        Model::Tiers t;
+        std::vector<bool> ready;
+        t.pool_workers = (int) rh_peers.size();
+        for (const auto& p : rh_peers) {
+            const bool live = p.hdr != nullptr && p.healthy->load() && !p.hdr->dead;
+            ready.push_back(live);
+            t.pool_workers_ready += live;
+        }
+        double cpu_bytes = 0;
+        for (const Layer& l : L) {
+            if (l.mtp) continue;
+            t.vram += l.n_vram;
+            t.vram_gb += (double) l.n_vram * (double) l.blob / 1e9;
+            t.cpu += l.n_exp - l.n_vram;
+            cpu_bytes += (double) (l.n_exp - l.n_vram) * (double) l.blob;
+            if (rh_owners.empty()) continue;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int i = rh_owners[(size_t) l.il * g.n_exp + e];
+                if (i < 0 || !ready[(size_t) i] || l.slot[(size_t) e] >= 0) continue;
+                ++t.pool_slots;
+                t.pool_bytes += l.blob;
+            }
+        }
+        t.cpu_blob = t.cpu > 0 ? cpu_bytes / t.cpu : 0;
+        return t;
+    }
+
     std::vector<std::string> info_lines() const {
         std::vector<std::string> v;
         int nh = 0;
@@ -23608,6 +23636,14 @@ struct Model::Impl {
                       (long long) o.max_context, (long long) o.max_context, g.nl * g.n_exp - nh, nh, ram_held,
                       cpu_threads());
         v.push_back(b);
+        if (!rh_peers.empty()) {
+            const auto t = expert_placement();
+            std::snprintf(b, sizeof b, "INFO pool_workers=%d pool_workers_ready=%d pool_slots=%d pool_bytes=%zu "
+                                      "pool_experts=%d pool_primary_slots=%d pool_primary_gb=%.2f",
+                          t.pool_workers, t.pool_workers_ready, t.pool_slots, t.pool_bytes,
+                          t.vram + t.cpu, t.vram, t.vram_gb);
+            v.push_back(b);
+        }
         // The helper is allocated separately from Dev::experts, including its recent-expert slots.
         const size_t helper_bytes = helper_pool != nullptr ? helper_used : 0;
         if (helper_bytes > 0) {
@@ -24144,16 +24180,7 @@ std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }
 Model::Tiers Model::tiers() const {
     const Impl& m = *p_;
-    Tiers t;
-    double cb = 0;
-    for (const Layer& l : m.L) {
-        if (l.mtp) continue;
-        t.vram += l.n_vram;
-        t.vram_gb += (double) l.n_vram * (double) l.blob / 1e9;
-        t.cpu += l.n_exp - l.n_vram;
-        cb += (double) (l.n_exp - l.n_vram) * (double) l.blob;
-    }
-    t.cpu_blob = t.cpu > 0 ? cb / t.cpu : 0;
+    Tiers t = m.expert_placement();
     // in RAM: the copies (copy_experts / the RAM tier); in place, the read-ahead's share of the page cache; not in
     // place (the experts copied whole into RAM): every CPU-lane expert
     if (m.ram_held > 0) t.ram = m.ram_held;

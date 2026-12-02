@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, reqAll, speculationView, tierShares} from "./server.js";
+import {expertPoolShares, fetchReport, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -39,7 +39,7 @@ function Banners({m}) {
   }
   const gpus = (m.hardware || {}).gpus || [{index: null, temp: (m.hardware || {}).gpu_temp}];
   for (const g of gpus) {
-    if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
+    if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null ? "The GPU" : gpuLabel(g)} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
   }
   if (!out.length) return null;
   return html`<div class="banners">${out.map(([k, t]) => html`<div class=${`callout callout--${k}`} role=${k === "danger" ? "alert" : "status"}>
@@ -113,7 +113,7 @@ function Throughput({m}) {
     </div>
     <div class="stats">
       <div class="stat"><span class="stat__label">Time per token</span><${Num} v=${ms == null ? null : fmt(ms, 1)} unit="ms"/></div>
-      <div class="stat"><span class="stat__label">VRAM hit</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>
+      <div class="stat"><span class="stat__label">${eng.pool_workers ? "Head VRAM hit" : "VRAM hit"}</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>
       <div class="stat" title="Answers finished since the server started: the one being written counts when it ends"><span class="stat__label">Requests served</span><${Num} v=${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : null}/></div>
       <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
           : "Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet."}>
@@ -224,6 +224,12 @@ const TIER_SETS = {
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
     {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "n-gram lookups"},
   ],
+  ds4Pool: [
+    {key: "pool_picks", label: "On the CUDA workers", unit: "/tok", digits: 2, sub: "expert selections handled per evaluated decode token"},
+    {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, tone: "info", sub: "expert selections handled per evaluated decode token"},
+    {key: "disk_mb", label: "Storage read", unit: " MB/tok", digits: 2, tone: "warn", sub: "engine storage reads, including n-gram lookups"},
+    {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "n-gram lookups"},
+  ],
   mm3: [
     {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from pinned RAM"},
     {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
@@ -249,7 +255,8 @@ const TIER_SETS = {
     {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, sub: "experts the CPU lane computed from RAM"},
   ],
 };
-export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds4" : eng && eng.engine_kind === "mm3" ? "mm3"
+export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? (eng.pool_workers ? "ds4Pool" : "ds4")
+                                           : eng && eng.engine_kind === "mm3" ? "mm3"
                                            : eng && eng.engine_kind === "qwen" ? "qwen"
                                            : eng && eng.engine_kind === "ik2" ? "ik2"
                                            : eng && eng.engine_kind === "hy4" ? "hy4" : "glm"];
@@ -259,7 +266,7 @@ export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds
 export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) {
   const ds4 = !!(eng && eng.engine_kind === "ds4"), mm3 = !!(eng && eng.engine_kind === "mm3");
   const qwen = !!(eng && eng.engine_kind === "qwen"), hy4 = !!(eng && eng.engine_kind === "hy4");
-  if (stale) return "";
+  if (stale || eng?.pool_workers) return "";
   if (ds4) {
     if (n.disk_mb != null && n.disk_mb >= 500) return "Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and answers get faster.";
     if (n.vram_hit != null && n.vram_hit < 0.5)
@@ -277,12 +284,12 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
   return "";
 }
 function Tiers({t, eng}) {
-  if (!t || !t.now) return null;
+  const pool = eng?.pool_workers > 0 && eng.pool_experts > 0;
+  const n = t?.now || {}, h = t?.history || {};
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!(eng && eng.engine_kind === "hy4") && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!pool && (!t?.now || (eng?.engine_kind !== "hy4" && n.vram_used == null && n.ram_used == null))) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4"), hy4 = !!(eng && eng.engine_kind === "hy4");
   const set = tierSet(eng);
-  const n = t.now, h = t.history || {};
   const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
   const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
   const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
@@ -291,10 +298,22 @@ function Tiers({t, eng}) {
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
   const tip = tierTip(n, eng, {stale, disk, helper});
   const pc = (x) => (100 * x) / total;
+  const p = pool ? expertPoolShares(n, eng) : null;
+  const tiers = p ? [
+    {key: "vram", label: "Head VRAM", n: p.primary, gb: p.primaryGb},
+    {key: "worker", label: "CUDA pool VRAM", n: p.workers, gb: p.workerGb},
+    {key: "ram", label: "Not resident in VRAM", n: p.fallback},
+  ] : [];
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? "" : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
-    <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
+      <span class="card__sub">${p ? `${fmt(p.total)} routed experts · ${fmt(p.ready)} of ${fmt(eng.pool_workers)} workers available`
+        : age == null ? "" : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
+    ${p ? html`<div class="tierbar" role="img" aria-label=${tiers.map((x) => `${x.label}: ${fmt(x.n)} experts`).join(", ")}>
+      ${tiers.filter((x) => x.n > 0).map((x) => html`<span class=${`tierbar__${x.key}`} style=${`flex-grow:${x.n}`}></span>`)}</div>
+      <div class="legend">${tiers.map((x) => html`<span><i class=${`sw sw--${x.key}`}></i>${x.label}
+        <b class="num">${fmt(x.n)}${x.gb == null ? "" : ` · ${fmt(x.gb, 1)} GB`}</b></span>`)}</div>
+      <p class="card__note">Each routed expert is counted once. The CPU can use RAM or model files for fallback, including for experts assigned to the CUDA pool.</p>`
+    : html`<div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
       <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
@@ -303,8 +322,8 @@ function Tiers({t, eng}) {
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
       <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
       <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
-    <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
+       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}`}
+    ${!t?.now ? null : html`<div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
         let sub = x.sub, tip = null;
@@ -321,7 +340,7 @@ function Tiers({t, eng}) {
           <span class="tile__sub">${stale ? "last answer: " : ""}${sub}</span>
           <${Spark} values=${(h[x.key] || []).map((y) => (y == null ? 0 : y))} tone=${x.tone || ""}/></div>`;
       })}
-    </div>
+    </div>`}
     ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
       : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
       The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}
@@ -337,12 +356,13 @@ const GPU_PARTS = [
   {key: "weights", label: "Model weights"}, {key: "kv", label: "KV cache"}, {key: "act", label: "Activations"},
   {key: "prompt", label: "Prompt buffers"}, {key: "tp", label: "Tensor parallel"},
   {key: "drafter", label: "Drafter"}, {key: "pool", label: "Expert pool"}, {key: "helper", label: "Helper experts"},
+  {key: "worker", label: "Expert workers"}, {key: "used", label: "In use"},
   {key: "vision", label: "Vision encoder"},
   {key: "rest", label: "CUDA and the rest"}, {key: "other", label: "Other programs"},
 ];
 const GPU_PLAIN_FROM = 5;
-const gpuKey = (g) => String(g.index != null ? g.index : `d${g.dev}`);
-const gpuLabel = (g) => `GPU ${g.index ?? g.dev}`;
+const gpuKey = (g) => g.expert_worker ? `cuda:${g.index}` : String(g.index ?? `d${g.dev}`);
+const gpuLabel = (g) => `${g.expert_worker ? "CUDA " : ""}GPU ${g.index ?? g.dev}`;
 const gpuName = (g) => (g.name || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon /, "");
 const gpuGb = (b) => `${gb(b, b < GIB ? 2 : 1)} GB`;
 const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
@@ -359,7 +379,7 @@ function gpuLayers(g, eng) {
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
 function gpuSegs(g, eng) {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
-  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
+  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || (!g.expert_worker && (d.key === "pool" || d.key === "kv")))
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
@@ -389,6 +409,7 @@ function gpuDetail(g, segs, m) {
     drafter: [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
     pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
+    worker: "VRAM held by the shared expert-pool worker, including its working buffers",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
     rest: "the driver's reserve and context, conversation snapshots and small buffers",
     other: "processes that are not Maya's",
@@ -416,22 +437,26 @@ export function freeAdvice(frees, map, eng, where, pools, more) {
   }
   return out.join(" ");
 }
-function GpuMap({m}) {
-  const [open, setOpen] = useState(store.get("gpu-open", null));   // the row opened (several GPUs), remembered here
+function GpuMap({m, workers = false}) {
+  const openKey = workers ? "worker-gpu-open" : "gpu-open";
+  const [open, setOpen] = useState(store.get(openKey, null));   // the row opened (several GPUs), remembered here
   const [focus, setFocus] = useState(null), [tip, setTip] = useState(null);
   const card = useRef(null);
-  let map = m.gpu_map;
-  const reads = (m.hardware || {}).gpus || [];
-  const plain = !map || !map.length;   // (no VRAM lines: NVML's memory in use, from five GPUs)
-  if (plain && reads.length >= GPU_PLAIN_FROM) {
+  let map = (m.gpu_map || []).filter((g) => !!g.expert_worker === workers);
+  const allReads = (m.hardware || {}).gpus || [];
+  const reads = allReads.filter((g) => !!g.expert_worker === workers);
+  const split = allReads.some((g) => g.expert_worker);
+  const plain = !map.length;   // (no VRAM lines: telemetry's memory in use)
+  if (plain && !workers && (reads.length >= GPU_PLAIN_FROM || split)) {
     const names = ((m.hardware_static || {}).gpu_name || "").split(" + ");
-    map = reads.map((r, i) => ({index: r.index, name: names.length === reads.length ? names[i] : "", total: r.mem_total || 0,
+    map = reads.map((r, i) => ({index: r.index, name: names.length === allReads.length ? names[i] : "", total: r.mem_total || 0,
                                 free: Math.max(0, (r.mem_total || 0) - (r.mem_used || 0)), parts: {used: r.mem_used || 0}}));
   }
-  if (!map || !map.length) return null;
+  if (!map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
-  const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
-  const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
+  const perRow = !one || split;
+  const byKey = Object.fromEntries(reads.map((r) => [gpuKey(r), r]));
+  const rows = map.map((g) => ({g, key: gpuKey(g), read: byKey[gpuKey(g)],
                                 segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng)}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
@@ -461,7 +486,7 @@ function GpuMap({m}) {
   } else if (frees.length) {
     advice = freeAdvice(frees, map, eng, where, pools, more);
   }
-  const pick = (k) => { const v = open === k ? null : k; setOpen(v); store.set("gpu-open", v); };
+  const pick = (k) => { const v = open === k ? null : k; setOpen(v); store.set(openKey, v); };
   const move = (e, r) => {
     const seg = e.target.closest(".gpubar__seg");
     const s = seg && r.segs.find((x) => x.key === seg.dataset.k);
@@ -471,8 +496,9 @@ function GpuMap({m}) {
     setTip({x: Math.min(Math.max(e.clientX - c.left, 130), c.width - 130), y: bar.top - c.top,
             text: `${rows.length > 1 ? `${gpuLabel(r.g)} · ` : ""}${s.label} · ${gpuGb(s.bytes)} · ${fmt((100 * s.bytes) / (r.g.total || 1), 1)}% of the card`});
   };
-  return html`<section ref=${card} class=${`card gpumap${one ? " is-one" : ""}`} aria-label=${plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs"}>
-    <div class="card__head"><span class="card__title">${plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs"}</span>
+  const title = workers ? "CUDA expert pool" : split ? "AMD heads" : plain ? "GPUs" : one ? "What fills the GPU" : "What fills the GPUs";
+  return html`<section ref=${card} class=${`card gpumap${one ? " is-one" : ""}`} aria-label=${title}>
+    <div class="card__head"><span class="card__title">${title}</span>
       <span class="card__sub">${[one ? "" : `${map.length} GPUs`, `${gb(used)} of ${gb(total, 0)} GB in use`,
                                  map.some((g) => g.measured === "start") ? "as measured at the start" : ""].filter(Boolean).join(" · ")}</span></div>
     ${one || plain ? null : html`<div class="legend legend--sm" onPointerLeave=${() => setFocus(null)}>
@@ -484,12 +510,12 @@ function GpuMap({m}) {
         const g = r.g, p = g.parts || {}, o = isOpen(r);
         const lent = reading && !g.vision_lent && g.borrow > 0 && p.pool > 0 ? Math.min(100, (100 * g.borrow) / p.pool) : 0;
         const line = html`
-          <span class="gpurow__name"><b>${gpuLabel(g)}</b><span>${[gpuName(g), gpuLayers(g, eng)].filter(Boolean).join(" · ")}</span></span>
+          <span class="gpurow__name"><b>${gpuLabel(g)}</b><span>${[gpuName(g), g.expert_worker ? "Pool worker" : gpuLayers(g, eng)].filter(Boolean).join(" · ")}</span></span>
           <span class="gpurow__track"><span class="gpubar" role="img" onPointerMove=${(e) => move(e, r)}
               aria-label=${`${gpuLabel(g)}: ` + r.segs.map((s) => `${s.label} ${gpuGb(s.bytes)}`).join(", ")}>
               ${r.segs.map((s) => html`<span class="gpubar__seg" data-k=${s.key} style=${`--gm-c:var(--gm-${s.key});flex-grow:${s.bytes / (g.total || 1)}`}>
                 ${s.key === "pool" ? html`<i class="gpubar__lent" style=${`width:${lent}%`}></i>` : null}</span>`)}</span>
-            ${one ? null : html`<${GpuStats} r=${r.read}/>`}</span>
+            ${perRow ? html`<${GpuStats} r=${r.read}/>` : null}</span>
           <span class="gpurow__used num"><b>${gb(Math.max(0, g.total - (g.free || 0)))}</b><span> / ${gb(g.total, 0)} GB</span>
             ${fold ? html`<${Icon} name="chevron" sm cls=${o ? "chev" : "chev is-closed"}/>` : null}</span>`;
         return html`<div class=${`gpurow${o ? " is-open" : ""}`} key=${r.key}>
@@ -525,7 +551,7 @@ function Hardware({m, gpuEach}) {
   // unless the GPU card's rows have them (gpuEach), each figure shown once
   const gpus = hw.gpus || [];
   const multi = gpus.length > 1, each = multi && !gpuEach;
-  const per = (f) => gpus.map((g) => `GPU ${g.index} ${f(g)}`.replace(/ /g, " ")).join(" · ");
+  const per = (f) => gpus.map((g) => `${gpuLabel(g)} ${f(g)}`).join(" · ");
   const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
   const link = (g) => `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;
   const sameLink = gpus.every((g) => link(g) === link(gpus[0]));
@@ -583,6 +609,7 @@ function totalsLine(t, lg = {}) {
 function Requests({m}) {
   const requests = m.requests || [], kept = m.requests_kept == null ? requests.length : m.requests_kept;
   const rows = requests.slice(0, reqAll.on ? requests.length : 12);
+  const pool = m.engine?.pool_workers > 0;
   return html`<section class="card" aria-label="Recent requests">
     <div class="card__head"><span class="card__title">Recent requests</span>
       ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
@@ -590,7 +617,7 @@ function Requests({m}) {
     <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
       <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
         <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
-        <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
+        <th title="Answer tokens written per second">Decode</th><th title=${pool ? "Share found in the AMD heads’ VRAM, excluding the CUDA workers" : "While writing the answer: the share of the routed experts that were already in VRAM"}>${pool ? "Head VRAM hit" : "VRAM hit"}</th><th>Took</th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
@@ -640,8 +667,9 @@ export function MonitorPage() {
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
         <${ContextCard} m=${m}/>
-        <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
+        ${m.live?.state === "unloaded" && m.engine?.pool_workers ? null : html`<${Tiers} t=${m.tiers} eng=${m.engine || {}}/>`}
         <${GpuMap} m=${m}/>
+        <${GpuMap} m=${m} workers=${true}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>
         <${Requests} m=${m}/>`
       : html`<div class="card mon__wait">${S.conn === "down" ? "The server is not reachable. It may be starting, or stopped."

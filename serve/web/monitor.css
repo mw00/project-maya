@@ -107,6 +107,7 @@
 .tierbar { display: flex; gap: 2px; height: 14px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }
 .tierbar > span { flex: 0 1 0; min-width: 0; transition: flex-grow 400ms var(--st-ease); }
 .tierbar__vram { background: var(--st-accent); }
+.tierbar__worker { background: #a273d1; }
 .tierbar__ram { background: var(--st-info); }
 .tierbar__disk { background: var(--st-warn); }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 28px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
@@ -115,6 +116,7 @@
 .legend b { color: var(--st-ink); font-weight: 600; }
 .sw { width: 10px; height: 10px; flex: none; border-radius: 3px; background: var(--gm-c, var(--st-ink-muted)); }
 .sw--vram { background: var(--st-accent); } .sw--ram { background: var(--st-info); } .sw--disk { background: var(--st-warn); }
+.sw--worker { background: #a273d1; }
 .sw--free { background: transparent; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .tiles--4 { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
@@ -126,7 +128,8 @@
    blindnesses, on both themes); the expert pool keeps the experts' VRAM colour, the CUDA context a neutral grey, free the
    bare track */
 .gpumap { --gm-weights: #3987e5; --gm-kv: #199e70; --gm-act: #c98500; --gm-prompt: #1aa3be; --gm-tp: #5566d0; --gm-drafter: #d55181;
-          --gm-pool: var(--st-accent); --gm-helper: #a273d1; --gm-vision: #008300; --gm-other: #d95926; --gm-used: var(--st-accent);
+          --gm-pool: var(--st-accent); --gm-helper: #a273d1; --gm-worker: var(--gm-helper);
+          --gm-vision: #008300; --gm-other: #d95926; --gm-used: var(--st-accent);
           --gm-rest: color-mix(in srgb, var(--st-ink-muted) 60%, var(--st-surface-3)); }
 [data-theme="light"] .gpumap { --gm-weights: #2a78d6; --gm-kv: #1baf7a; --gm-act: #eda100; --gm-prompt: #0b8fa8; --gm-tp: #3c4bb4;
                                --gm-drafter: #e87ba4; --gm-other: #eb6834; }
@@ -155,7 +158,7 @@ button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var
 .gpurows[data-focus="weights"] .gpubar__seg[data-k="weights"], .gpurows[data-focus="kv"] .gpubar__seg[data-k="kv"],
 .gpurows[data-focus="act"] .gpubar__seg[data-k="act"], .gpurows[data-focus="drafter"] .gpubar__seg[data-k="drafter"],
 .gpurows[data-focus="prompt"] .gpubar__seg[data-k="prompt"], .gpurows[data-focus="tp"] .gpubar__seg[data-k="tp"],
-.gpurows[data-focus="helper"] .gpubar__seg[data-k="helper"],
+.gpurows[data-focus="helper"] .gpubar__seg[data-k="helper"], .gpurows[data-focus="worker"] .gpubar__seg[data-k="worker"],
 .gpurows[data-focus="pool"] .gpubar__seg[data-k="pool"], .gpurows[data-focus="vision"] .gpubar__seg[data-k="vision"],
 .gpurows[data-focus="rest"] .gpubar__seg[data-k="rest"], .gpurows[data-focus="other"] .gpubar__seg[data-k="other"],
 .gpurows[data-focus="used"] .gpubar__seg[data-k="used"] { opacity: 1; }

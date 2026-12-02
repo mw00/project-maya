@@ -1387,6 +1387,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::signal(SIGBREAK, SIG_IGN);
 #endif
     }
+    const bool shared_pool = m.tiers().pool_workers > 0;
+    const auto decode_cpu = [&](const strata::ds4::Stats& s, const strata::ds4::Stats& start) {
+        return s.cpu_experts - start.cpu_experts + (shared_pool ? s.helper_fallback - start.helper_fallback : 0);
+    };
+    const auto done_hits = [&](const strata::ds4::Stats& s, const strata::ds4::Stats& start) {
+        // For a shared pool, match STAT's head-resident hit rate in the completed request too.
+        const auto outside = shared_pool ? (s.stream_experts - start.stream_experts) +
+                                           (s.helper_experts - start.helper_experts) : 0;
+        return std::max<int64_t>(0, s.experts - start.experts - decode_cpu(s, start) - outside);
+    };
     // STAT for the Monitor over a decode so far (from t1, the counters s_dec and the storage's io_dec then): the GLM
     // engine's keys (speed, the VRAM hit, promotions a token) and DeepSeek's own - experts a token on the CPU lane, MB
     // a token the storage read (Linux), the n-gram memory's (Engram) read time a token, the drafts' acceptance
@@ -1395,7 +1405,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const strata::ds4::Stats& s = m.stats();
         const double ms = now_ms() - t1;
         const double fed = (double) std::max<int64_t>(1, s.tokens - s_dec.tokens);
-        const double ex = (double) (s.experts - s_dec.experts), cx = (double) (s.cpu_experts - s_dec.cpu_experts),
+        const double ex = (double) (s.experts - s_dec.experts), cx = (double) decode_cpu(s, s_dec),
                      sx = (double) (s.stream_experts - s_dec.stream_experts),
                      hx = (double) (s.helper_experts - s_dec.helper_experts);
         std::string out = "STAT";
@@ -1431,6 +1441,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::snprintf(b, sizeof b, " vram_used=%d ram_used=%d cpu_n=%d vram_gb=%.2f ram_gb=%.2f disk_gb=%.2f",
                       tr.vram, tr.ram, tr.cpu, tr.vram_gb, tr.ram_gb, tr.disk_gb);
         out += b;
+        if (tr.pool_workers > 0) {
+            std::snprintf(b, sizeof b, " pool_slots=%d pool_bytes=%zu pool_workers_ready=%d pool_picks=%.3f",
+                          tr.pool_slots, tr.pool_bytes, tr.pool_workers_ready, hx / fed);
+            out += b;
+        }
         std::snprintf(b, sizeof b, " eg_cache_rows=%lld eg_cache_cap=%lld eg_cache_row_bytes=%lld eg_lookup_rows=%lld",
                       (long long) s.eg_cached, (long long) s.eg_cache_cap, (long long) s.eg_cache_row_bytes,
                       (long long) s.eg_rows);
@@ -2037,7 +2052,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const strata::ds4::Stats& se = m.stats();   // (hits / lookups: the decode's routed experts in VRAM / all)
         end_note();
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
-                    finish, d_acc, d_off, from, (long long) ((se.experts - sd.experts) - (se.cpu_experts - sd.cpu_experts)),
+                     finish, d_acc, d_off, from, (long long) done_hits(se, sd),
                     (long long) (se.experts - sd.experts));
         std::fflush(stdout);
         const auto& s = m.stats();
@@ -2195,7 +2210,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             end_note();
             std::printf("DONE %lld %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", a.r.rid, a.produced, a.r.ids.size(),
                         a.t1 - a.P.t0, t2 - a.t1, a.finish, a.d_acc, a.d_off, a.P.from,
-                        (long long) ((se.experts - a.sd.experts) - (se.cpu_experts - a.sd.cpu_experts)),
+                         (long long) done_hits(se, a.sd),
                         (long long) (se.experts - a.sd.experts));
             std::fflush(stdout);
             std::fprintf(stderr,

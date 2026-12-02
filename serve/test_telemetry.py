@@ -313,6 +313,23 @@ class Sampler(unittest.TestCase):
         self.assertIn("cpu_temp", s)
         json.dumps(t.snapshot())
 
+    def test_expert_workers_share_telemetry_without_overwriting_hip_indices(self):
+        r = reader()
+        self.addCleanup(r._stop)
+        amd = mock.Mock()
+        amd.pci.return_value, amd.name.return_value = "0000:0a:00", "AMD head"
+        amd.read.return_value = {"util": 18, "mem_used": 10 << 30, "temp": 50, "power": 100.0}
+        with mock.patch.object(T, "amd_card", return_value=amd):
+            t = T.Telemetry(amd=True, expert_worker_indices=[0], reader=r, start=False)
+        s = t.sample()
+        self.assertEqual(t.static["gpu_name"], "AMD head + Fake V100")
+        self.assertEqual(t.static["gpu_count"], 2)
+        self.assertEqual((s["gpu_util"], s["gpu_mem_used"], s["gpu_temp"], s["gpu_power"]), (30, 18 << 30, 60, 250.0))
+        self.assertEqual([(g["index"], g.get("expert_worker"), g["util"]) for g in s["gpus"]],
+                         [(0, None, 18), (0, True, 42)])
+        self.assertEqual([(g["pci"], g["procs"]) for g in s["vram"]],
+                         [("0000:0a:00", None), ("0000:01:00", {4242: 1 << 30})])
+
     def test_without_nvml(self):
         r = reader(absent=True)
         # (nor an AMD card: AmdSysfs and AmdWindows have those)

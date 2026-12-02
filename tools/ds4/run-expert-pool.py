@@ -20,14 +20,14 @@ PACK = ROOT.parent / "maya-data/deepseek-iq2_xxs"
 MAX_HIP_HEADS = 8
 
 
-def t10_ordinals():
-    """Match CUDA_DEVICE_ORDER=PCI_BUS_ID, not a fixed host's old GPU numbering."""
+def t10_indices():
+    """Map PCI-ordered CUDA ordinals to the NVML indices used by the Monitor."""
     rows = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader"],
+        ["nvidia-smi", "--query-gpu=index,pci.bus_id,name", "--format=csv,noheader"],
         text=True, timeout=10,
     ).splitlines()
-    devices = sorted((row.split(",", 1) for row in rows), key=lambda row: row[0].strip().lower())
-    return [i for i, (_, name) in enumerate(devices) if name.strip() == "Tesla T10"]
+    devices = sorted((row.split(",", 2) for row in rows), key=lambda row: row[1].strip().lower())
+    return {i: int(index) for i, (index, _, name) in enumerate(devices) if name.strip() == "Tesla T10"}
 
 
 def main():
@@ -58,15 +58,16 @@ def main():
         heads = [int(x) for x in a.hip_heads.split(",")] if a.hip_heads is not None else [0]
     except ValueError:
         p.error("GPU lists must contain comma-separated ordinals")
+    detected = {}
     if a.helpers:
         try:
-            detected = t10_ordinals()
+            detected = t10_indices()
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             p.error(f"could not enumerate T10 helpers: {exc}")
         if a.helpers == "auto":
-            ids = detected
+            ids = list(detected)
         if not ids or len(set(ids)) != len(ids) or not set(ids).issubset(detected):
-            p.error(f"each helper must be a distinct detected T10 ordinal; detected: {detected}")
+            p.error(f"each helper must be a distinct detected T10 ordinal; detected: {list(detected)}")
     if not 1 <= len(heads) <= MAX_HIP_HEADS or len(set(heads)) != len(heads) or min(heads) < 0:
         p.error(f"select up to {MAX_HIP_HEADS} distinct nonnegative HIP ordinals")
     if len(heads) > 1 and a.kv_dir is not None:
@@ -132,7 +133,6 @@ def main():
                      "--expert-profile", str(front_profile), "--max-context", str(a.context),
                      "--dspark", a.dspark, "--prefill-chunk", str(a.prefill_chunk)])
     config = state / "runtime.json"
-    config.write_text(json.dumps(cfg, indent=2) + "\n")
 
     def stop(signum, _frame):
         raise SystemExit(128 + signum)
@@ -160,12 +160,15 @@ def main():
                      "--expert-profile", str(profile), "--serve"],
                     cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                     start_new_session=True))
-        api = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--engine", "maya",
-                                "--config", str(config), "--port", str(a.port), "--api-key", "", "--parent-pipe"],
-                               cwd=ROOT, env=clean, stdin=subprocess.PIPE, start_new_session=True)
         for worker in workers:
             if worker.poll() is not None:
                 raise RuntimeError(f"helper exited during startup: see {state}")
+        if workers:
+            cfg["expert_pool_workers"] = {detected[idx]: worker.pid for idx, worker in zip(ids, workers)}
+        config.write_text(json.dumps(cfg, indent=2) + "\n")
+        api = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--engine", "maya",
+                                 "--config", str(config), "--port", str(a.port), "--api-key", "", "--parent-pipe"],
+                                cwd=ROOT, env=clean, stdin=subprocess.PIPE, start_new_session=True)
         return api.wait()
     finally:
         for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):

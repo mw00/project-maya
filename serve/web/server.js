@@ -116,6 +116,18 @@ export function tierShares(n, eng = {}) {
   return {vu, ru, total, disk, vramGb: gbOf(n.vram_gb), ramGb: gbOf(n.ram_gb), diskGb: gbOf(n.disk_gb)};
 }
 
+// The head's RAM/read-ahead counts include backing for some of the worker-owned experts.
+// Don't add them to a residency bar or assume that unassigned experts are SSD-only.
+export function expertPoolShares(n, eng) {
+  const total = eng.pool_experts;
+  const primary = n.vram_used ?? eng.pool_primary_slots;
+  const workers = n.pool_slots ?? eng.pool_slots;
+  const bytes = n.pool_bytes ?? eng.pool_bytes;
+  return {total, primary, workers, fallback: Math.max(0, total - primary - workers),
+          primaryGb: n.vram_gb ?? +eng.pool_primary_gb, workerGb: bytes / 1e9,
+          ready: n.pool_workers_ready ?? eng.pool_workers_ready};
+}
+
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config: the chat offers them to the model (opt-in per request, "strata_mcp":
 // true, which only this page sends); Settings lists the servers and what they offer.

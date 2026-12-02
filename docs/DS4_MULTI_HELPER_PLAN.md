@@ -69,6 +69,13 @@ selection on 116. Maya's existing layer placement assigns trunk layers and KV
 state to the heads and pipelines prompt chunks across them. There is one helper
 list and one residency map, with no head-to-helper assignment.
 
+The web Monitor gives the selected CUDA workers their own GPU card. The
+workers' VRAM, load, power, and temperature come from NVML; the worker segment
+shows memory held by the worker process, not just expert weights. “Where the
+experts live” uses the lead's assigned, non-overlapping resident expert counts
+and weight bytes, not NVML memory use. RAM and model files can back both the
+CUDA workers and unassigned experts, so they are not separate residency tiers.
+
 The scheduler keeps resident picks on the layer's head and prefers resident
 helper experts for the remaining picks. During multi-head prefill it can
 dispatch misses to any healthy helper with swap capacity, favoring the
