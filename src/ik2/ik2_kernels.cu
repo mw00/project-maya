@@ -9367,7 +9367,7 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
                          int F, float* y, cudaStream_t s) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
-#else
+#elif defined(MAYA_USE_HIP)   // (AMD's own kernels; an Intel build takes the ones below)
     if (rq_down(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
 #endif
 #ifdef MAYA_USE_SYCL
@@ -9493,7 +9493,7 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F, s))
         return;
-#else
+#elif defined(MAYA_USE_HIP)   // (AMD's own kernels; an Intel build takes the ones below)
     if (rq_gu(blob, nullptr, tok, nullptr, orow, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h,
               h_ld > 0 ? h_ld : F, s))
         return;
