@@ -270,7 +270,8 @@ class SyclSetupTests(unittest.TestCase):
         quant = ("download", "GLM-5.3-Maya-XS")
         self.assertEqual(maya.sycl_reserve_mib(), 2048)
         self.assertEqual(maya.sycl_env(), {"MAYA_GLM_RESERVE_MB": "2048", maya.VRAM_RESERVE_SETUP: "2048",
-                                           "MAYA_GLM_RAM_HEADROOM_GB": "16"})
+                                           "MAYA_GLM_RAM_HEADROOM_GB": "8"})
+        self.assertEqual(maya.sycl_env(2)["MAYA_GLM_RAM_HEADROOM_GB"], "16")     # two or more cards
         self.assertEqual(maya.g53_cache_plan(a, intel, quant)["reserve_mib"], 2048)
         env = SimpleNamespace(**{**vars(a), "env": ["MAYA_GLM_RESERVE_MB=4096"]})
         self.assertEqual(maya.g53_cache_plan(env, intel, quant)["reserve_mib"], 4096)
@@ -280,15 +281,23 @@ class SyclSetupTests(unittest.TestCase):
     def test_the_setup_leaves_ram_free_for_the_linux_desktop(self):
         """The engine sizes its expert tier from the free RAM less MAYA_GLM_RAM_HEADROOM_GB, 6 GB by default, and pins
         it. On the B60's PC (62 GB) a quiet start pinned 50.2 GB and the host thrashed (3,918 major faults a second,
-        612 MB of the engine on swap). The SYCL setup writes the HIP setup's 16 GB; the user's --env still wins."""
+        612 MB of the engine on swap). The SYCL setup writes the HIP setup's 16 GB with two or more cards and 8 with
+        one (three interleaved pairs on one B60: 8.2 to 8.5 against 5.5 to 6.0 tokens/s, 6.1 to 7.8 GB of RAM still
+        available to the system); the user's --env still wins."""
         m = self.machine()
         self.oneapi_installed(m)
         pc = maya.check_pc(m.a, "glm")
         self.assertEqual(pc["backend"], "sycl")
         p = maya.write_config(m.a, pc, {}, m.root / "pack", "test", 8192, m.root / "data", None)
         env = maya.read_json(p)["env"]
-        self.assertEqual(env["MAYA_GLM_RAM_HEADROOM_GB"], "16")
+        self.assertEqual(env["MAYA_GLM_RAM_HEADROOM_GB"], "8")
         self.assertEqual(env["MAYA_GLM_RESERVE_MB"], "2048")
+        m.a.gpu, m.a.gpus = None, "0,2"                         # two cards: the HIP setup's 16
+        with patch.object(maya, "say"), patch.object(maya, "ok"):
+            two = maya.check_pc(m.a, "glm")
+        p = maya.write_config(m.a, two, {}, m.root / "pack", "test", 8192, m.root / "data", None)
+        self.assertEqual(maya.read_json(p)["env"]["MAYA_GLM_RAM_HEADROOM_GB"], "16")
+        m.a.gpu, m.a.gpus = None, None                          # one card again for the user's setting
         given = SimpleNamespace(**{**vars(m.a), "env": ["MAYA_GLM_RAM_HEADROOM_GB=10"]})
         p = maya.write_config(given, pc, {}, m.root / "pack", "test", 8192, m.root / "data", None)
         self.assertEqual(maya.read_json(p)["env"]["MAYA_GLM_RAM_HEADROOM_GB"], "10")

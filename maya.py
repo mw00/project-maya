@@ -1150,21 +1150,26 @@ def sycl_reserve_mib() -> int:
     return 2048
 
 
-def sycl_ram_headroom_gb() -> int:
+def sycl_ram_headroom_gb(cards: int = 1) -> int:
     """The system RAM (GB) an engine on an Intel GPU leaves free when it sizes its expert tier.  The engine's own default
     is 6, and a Linux desktop wants more (the tier is pinned and cannot be swapped; settings' row says the same for a
     128 GB desktop).  Measured on the Arc Pro B60's PC (62 GB, KDE, 2026-12-01): started on a quiet machine, the GLM
     engine pinned a 50.2 GB tier and the host thrashed - 3,918 major faults a second, 612 MB of the engine's own pages
     on swap, and an 8,662-token prompt read in 183 s where 120 to 155 s were usual with a headroom of 10 or 16 GB.
-    16, as the HIP setup writes for the same reason."""
-    return 16
+    16, as the HIP setup writes for the same reason; with one card 8.  Measured on the same PC on 2026-12-02, three
+    interleaved pairs on one B60: the tier holds every expert the card lacks (47.9 GB against 39.7), a decode token
+    reads from disk a thirtieth as often, and the card decodes at 8.2 to 8.5 tokens/s against 5.5 to 6.0 with the
+    prompts the same; 6.1 to 7.8 GB of RAM was still available to the system with the engine up, usually 7 to 7.8, and
+    nothing was swapped.  With two or more cards 16 stays: both read nothing from disk at 16, and their tiers are what
+    an MI50 helper maps."""
+    return 16 if cards > 1 else 8
 
 
-def sycl_env() -> dict[str, str]:
+def sycl_env(cards: int = 1) -> dict[str, str]:
     """The engine settings the SYCL setup writes by itself: its reserve (the setup's own, #1156) and the RAM tier's
     headroom."""
     return {"MAYA_GLM_RESERVE_MB": str(sycl_reserve_mib()), VRAM_RESERVE_SETUP: str(sycl_reserve_mib()),
-            "MAYA_GLM_RAM_HEADROOM_GB": str(sycl_ram_headroom_gb())}
+            "MAYA_GLM_RAM_HEADROOM_GB": str(sycl_ram_headroom_gb(cards))}
 
 
 def mark_reserve(env: dict, mib: int | None, hip: bool = True) -> None:
@@ -5236,7 +5241,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         env = {**hip_env, **env}
     if pc.get("backend") == "sycl":                      # the server names the card to the SYCL runtime (its "gpu")
         cfg["backend"] = "sycl"
-        env = {**sycl_env(), **env}                      # (the reserve is the setup's own: #1156)
+        env = {**sycl_env(len(pc["gpus"])), **env}         # (the reserve is the setup's own: #1156)
     cfg_path = glm_config_path(pc, quant)
     old_cfg = read_json(cfg_path)
     # the config before's own variables (set by hand, on the Models page or with --env then) stay, as the DeepSeek,
