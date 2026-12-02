@@ -3272,9 +3272,9 @@ class Service:
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
-            if getattr(self, "_lit_memo", None) is None:
-                self._lit_memo = LiteralMemo(self.literals)
+            if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)
+                self._lit_memo = LiteralMemo(self.literals)
             marked, marked_tools, changed = self._lit_memo.mark_literals(messages, tools)
         else:
             marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
