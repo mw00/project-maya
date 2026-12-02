@@ -12366,8 +12366,11 @@ int main(int argc, char** argv) {
         return all > 0 ? hit / all : 0.0;
     };
     if (g_off_want && d == 0 && !off_value.empty()) {
-        int want = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
-        if (want < 0) {   // (the decode mode the load below will choose - its own rules)
+        // (the decode mode the load below will choose - its own rules - worked out under a forced order too: the
+        //  recent experts follow the mode, not the order)
+        const int forced = ik2::tier::forced_order(getenv("IK2_TIER_ORDER"));
+        int want = 0;
+        {
             const char* le = getenv("IK2_LANE");
 #ifdef MAYA_GPU_PORTABLE
             const char* lane_def = "0";
@@ -12401,14 +12404,15 @@ int main(int argc, char** argv) {
                                       : ik2::tier::lane_estimate(g_tier_h_picks, c.K, cal.lat, cal.cpu[0], cal.fetch[0],
                                                                  cal.gpu[0], g_keep_f).lane;
                 } else
-                    want = 1, tier_guess = true;
+                    want = 1, tier_guess = forced < 0;
             }
             mode_pred = want;
+            if (forced >= 0) want = forced;
 #ifdef MAYA_USE_SYCL
             // (Intel: the GPU fetches every miss itself - a looped layer whole in VRAM saves its three visits' copies;
             //  B580, 12 GB: decode 1.2x the picks order's, the same tokens.  Past the looped layers the room goes to
             //  the other layers' most picked experts, not to those layers whole: the looped order.)
-            if (c.n_pass > 1) want = 2;
+            if (forced < 0 && c.n_pass > 1) want = 2;
 #endif
         }
         if (want >= 1) {
