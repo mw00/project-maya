@@ -254,7 +254,11 @@ LINE_PATCH = {
          "while (((maya::sycl_compat::glm::host_written(r->ready[i]) >> bit) & 1u) == 0u) {"),
         (4820, "while (a->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(a->seq) != s_need) {"),
         # (the launching thread waits for the host's answer, then the wait kernel starts - maya_glm_sycl.h, host_gate)
-        (7188, "moe_wait_kernel<<<", "maya::sycl_compat::glm::host_gate(s, d.wait_seq, &((const MoeResponse*) d.resp)->seq); moe_wait_kernel<<<"),
+        # (... and, where the caller named the plan, copies the experts to fetch itself: host_gate_fetch)
+        (7188, "moe_wait_kernel<<<",
+         "maya::sycl_compat::glm::host_gate_fetch(s, d, (const MoeResponse*) d.resp); moe_wait_kernel<<<"),
+        (7261, "moe_fetch_kernel<<<",
+         "if (maya::sycl_compat::glm::host_fetch_done(d.fetch_src)) return; moe_fetch_kernel<<<"),
         (7194, "moe_cpu_wait_streams_kernel<<<",
          "maya::sycl_compat::glm::host_gate(s, d.cpu_seq, &((const CpuAnswer*) d.cpu_ans)->seq); moe_cpu_wait_streams_kernel<<<"),
         (7204, "moe_cpu_wait_kernel<<<", "maya::sycl_compat::glm::host_gate(s, d.cpu_seq, &((const CpuAnswer*) d.cpu_ans)->seq); moe_cpu_wait_kernel<<<"),
@@ -273,6 +277,9 @@ LINE_PATCH = {
         (182, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
         (183, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
         (8105, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        # (the token path's layer step: the fetch after this wait is the host's - maya_glm_sycl.h, host_gate_fetch)
+        (7425, "gf::moe_wait(md, g.n_embd, s);",
+         "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
     ),
 }
 

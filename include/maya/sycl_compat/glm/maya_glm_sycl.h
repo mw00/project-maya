@@ -313,4 +313,95 @@ inline void host_gate(cudaStream_t s, const unsigned int* need_dev, const volati
         }
     }
 }
+
+// ---- a decoded token's fetch by the host.  After a layer's route the experts that are not in VRAM are copied into
+// their planned slots: the RAM tier's by their host address (the route wrote it to fetch_src), the drive's from where
+// the host's answer says it read them.  The engine's fetch kernel reads host memory from inside a kernel - on an Arc
+// B580 7.9 GiB/s, with the card doing nothing else, and only after the drive's answer.  Here the launching thread,
+// which already waits for the stream at the gate, reads the plan back with the asked number and issues the copies
+// itself as queue copies (12 - 13 GiB/s): the RAM tier's at once - they run while the host waits for the drive -,
+// the drive's as soon as the answer is there.  The same bytes land in the same slots before the experts' kernels
+// run (the stream is in order), so the tokens are the fetch kernel's.  The caller names the plan and the size of an
+// expert first (host_fetch_hint, the token path's layer step); a wait without a hint is the plain gate and the
+// fetch kernel.  MAYA_GLM_INTEL_HFETCH=0: the fetch kernel everywhere.  (tools/intel_src_pass.py, LINE_PATCH.)
+struct HostFetch {
+    const void* key = nullptr;   // the plan the hint and the done mark belong to (its fetch_src)
+    int k = 0;
+    size_t bytes = 0;
+    bool done = false;
+};
+inline HostFetch& host_fetch_state() {
+    static thread_local HostFetch h;
+    return h;
+}
+inline bool host_fetch_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_GLM_INTEL_HFETCH");
+        const char* sf = std::getenv("MAYA_GLM_STREAM_FETCH");   // (chunks sent on as they land: the kernel's own way)
+        return (e == nullptr || std::atoi(e) != 0) && (sf == nullptr || std::atoi(sf) == 0);
+    }();
+    return on;
+}
+inline void host_fetch_hint(const void* key, int k, size_t blob_bytes) {
+    HostFetch& h = host_fetch_state();
+    h.key = key, h.k = k < 8 ? k : 8, h.bytes = (blob_bytes + 15) / 16 * 16, h.done = false;
+}
+// the fetch kernel's launch asks: did the gate copy this plan's experts already?
+inline bool host_fetch_done(const void* key) {
+    HostFetch& h = host_fetch_state();
+    const bool done = h.done && h.key == key;
+    h.key = nullptr, h.done = false;
+    return done;
+}
+template <class D, class R>
+void host_gate_fetch(cudaStream_t s, const D& d, const R* resp) {
+    HostFetch& h = host_fetch_state();
+    if (!host_fetch_on() || h.key != (const void*) d.fetch_src || h.bytes == 0 || h.k <= 0 || d.wait_seq == nullptr ||
+        d.plan_ptr == nullptr || resp == nullptr) {
+        h.key = nullptr, h.done = false;
+        host_gate(s, d.wait_seq, resp ? &resp->seq : nullptr);
+        return;
+    }
+    sycl::queue& q = queue_of(s);
+    Prof& P = prof();
+    unsigned int need = 0;
+    unsigned long long src[8] = {}, dst[8] = {};
+    const double p0 = P.mode ? Prof::now() : 0.0;
+    q.memcpy(&need, d.wait_seq, sizeof need);
+    q.memcpy(src, d.fetch_src, (size_t) h.k * sizeof src[0]);
+    q.memcpy(dst, d.plan_ptr, (size_t) h.k * sizeof dst[0]).wait();
+    const double p1 = P.mode ? Prof::now() : 0.0;
+    if (P.mode) P.add("(gate) the stream awaited, the asked number and the plan read back", 0, p1 - p0);
+    const auto copy = [&](unsigned long long from, unsigned long long to) {
+        const double c0 = P.mode ? Prof::now() : 0.0;
+        q.memcpy((void*) (uintptr_t) to, (const void*) (uintptr_t) from, h.bytes);
+        if (P.mode) P.add("(copy) a decoded token's fetch by the host", Prof::now() - c0, 0, h.bytes);
+    };
+    for (int i = 0; i < h.k; ++i)
+        if (src[i] != 0ull) copy(src[i], dst[i]);
+    if (need != 0u) {
+        const volatile R* r = resp;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (unsigned n = 0; r->seq != need; ++n) {
+            if ((n & 1023u) == 1023u) {
+                std::this_thread::yield();
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(120)) {
+                    std::fprintf(stderr, "maya (Intel): the host's answer %u did not come in 120 s (it holds %u)\n",
+                                 need, (unsigned) r->seq);
+                    std::fflush(stderr);
+                    std::abort();
+                }
+            }
+        }
+        if (P.mode) P.add("(gate) the host's answer awaited", 0, Prof::now() - p1);
+        // (the drive's experts: the answer's sources - the wait kernel writes the same into fetch_src)
+        const unsigned int pm = r->ptr_mask;
+        for (int i = 0; i < h.k; ++i)
+            if ((pm >> i) & 1u) {
+                const unsigned long long from = r->ptr[i];
+                if (from != 0ull) copy(from, dst[i]);
+            }
+    }
+    h.done = true;
+}
 }  // namespace maya::sycl_compat::glm
