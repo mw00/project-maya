@@ -4,11 +4,14 @@
 The GLM engine's kernels spell a launch and a block's shared array the CUDA way (k<<<grid, block, bytes, stream>>>(...),
 __shared__ float v[N];).  Those are the two things include/maya/sycl_compat cannot map by itself
 (include/maya/gpu_kernel.h).  This pass writes a copy of the source folders in which exactly those two spellings are
-the compat layer's forms, line for line (every line keeps its number), and nothing else changes.  Only the Intel build
-runs it (CMakeLists.txt, MAYA_ENABLE_SYCL) and compiles the copy; the NVIDIA and AMD builds read the sources as they
-are.
+the compat layer's forms, line for line (every line keeps its number).  One more thing is decided here, for Intel
+alone: which side of a "not NVIDIA's compiler" condition it takes.  In the kernel folders (KERNEL_DIRS) a condition
+on MAYA_USE_HIP or __HIPCC__ picks the plain C++ form of a kernel (no PTX, no tensor-core instructions) - Intel's
+form too - so there it reads MAYA_GPU_PORTABLE in the copy, unless the line names something that is AMD's alone
+(AMD_ONLY).  In the host folders only "a GPU compiler" (__CUDACC__ or __HIPCC__) is widened.  Only the Intel build runs
+this (CMakeLists.txt, MAYA_ENABLE_SYCL) and compiles the copy; the NVIDIA and AMD builds read the sources as they are.
 
-    python tools/intel_src_pass.py --src src --out build-sycl/intel_src core kernels/cuda prefill
+    python tools/intel_src_pass.py --root . --out build-sycl/intel_src src/core src/kernels/cuda include/maya/kernels
     python tools/intel_src_pass.py --selftest
 """
 import argparse
@@ -205,7 +208,48 @@ def split_top_decl(s: str) -> list:
     return out
 
 
-def convert(t: str, name: str) -> str:
+KERNEL_DIRS = ("src/kernels/cuda", "src/prefill", "include/maya/kernels")
+# host files whose every "AMD" condition is "not NVIDIA's API" (CUDA's virtual memory calls, ...): read as the kernels'
+PORTABLE_FILES = ("src/core/expert_cache.cpp",)
+GUARD_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|elif|ifdef|ifndef)\b.*$", re.M)
+AMD_ONLY = re.compile(r"gfx|GFX|HIPBLASLT|MAYA_HIP_|BPERMUTE|udmabuf|kfd_|_WIN32|__linux__")
+# a table in device memory with its values in the source (`__device__ int8_t t[16] = {`): a constant on Intel
+DEVICE_TABLE = re.compile(r"^__device__(?=[^\n;]*\[[^\]\n]*\][ \t]*=[ \t]*\{)", re.M)
+
+
+# kernel-folder conditions that stay AMD's (whole AMD kernels and AMD API calls behind a plain MAYA_USE_HIP): by line,
+# checked to be such a condition - a source that moved stops the pass instead of changing what Intel compiles
+KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1656,), "src/kernels/cuda/glm_fast.cu": (4835, 5860, 7283, 7412)}
+
+
+def guards(t: str, kernel_dir: bool, name: str = "") -> str:
+    keep = set(KEEP_AMD.get(name, ()))
+
+    def fix(m):
+        line = m.group(0)
+        if keep:
+            n = t.count("\n", 0, m.start()) + 1
+            if n in keep:
+                keep.discard(n)
+                if "MAYA_USE_HIP" not in line:
+                    raise ValueError(f"{name}:{n}: KEEP_AMD names a line that is no MAYA_USE_HIP condition")
+                return line
+        if AMD_ONLY.search(line):
+            return line
+        if kernel_dir:
+            return re.sub(r"\b(?:MAYA_USE_HIP|__HIPCC__)\b", "MAYA_GPU_PORTABLE", line)
+        return line.replace("__HIPCC__", "MAYA_GPU_PORTABLE") if "__CUDACC__" in line else line
+    r = GUARD_LINE.sub(fix, t)
+    if keep:
+        raise ValueError(f"{name}: KEEP_AMD lines {sorted(keep)} are no conditions any more")
+    return r
+
+
+def convert(t: str, name: str, kernel_dir: bool = False) -> str:
+    if "MAYA_USE_HIP" in t or "__HIPCC__" in t:
+        t = guards(t, kernel_dir, name)                        # (within a line: the line count cannot change)
+    if "__device__" in t:
+        t = DEVICE_TABLE.sub("static const", t)
     if "<<<" not in t and "__shared__" not in t:
         return t
     r = shared(launches(t, name), name)
@@ -220,7 +264,8 @@ def selftest() -> int:
            '    __shared__ __align__(16) half2 w[A < B ? A : B];\n}\n'
            '// not a launch: k<<<1, 2>>>(x)\n'
            'void f() {\n    k<<<(n + T - 1) / T, T, 0, (cudaStream_t) s>>>(x);\n    ns::kk<4, true><<<g, dim3(8, 8),\n'
-           '        bytes, st>>>(x,\n        y);\n    k<<<1, T>>>(x);\n}\n')
+           '        bytes, st>>>(x,\n        y);\n    k<<<1, T>>>(x);\n}\n'
+           '#if !defined(MAYA_USE_HIP)\n#elif defined(__HIPCC__) && defined(__GFX11__)\n#endif\n')
     want = ('__global__ void k(float* x) {\n'
             '    MAYA_SHARED_AS_(auto& smem_maya_dyn, ::maya::sycl_compat::DynShared); float* const smem = (float*) '
             '&smem_maya_dyn.b[0];   // a, b\n'
@@ -230,8 +275,9 @@ def selftest() -> int:
             '// not a launch: k<<<1, 2>>>(x)\n'
             'void f() {\n    MAYA_LAUNCH((n + T - 1) / T, T, (cudaStream_t) s, k)(x);\n'
             '    MAYA_LAUNCH_DYN(g, dim3(8, 8), bytes, st, ns::kk<4, true>)\n(x,\n        y);\n'
-            '    MAYA_LAUNCH0(1, T, k)(x);\n}\n')
-    got = convert(src, "selftest")
+            '    MAYA_LAUNCH0(1, T, k)(x);\n}\n'
+            '#if !defined(MAYA_GPU_PORTABLE)\n#elif defined(__HIPCC__) && defined(__GFX11__)\n#endif\n')
+    got = convert(src, "selftest", True)
     if got != want:
         sys.stderr.write("intel_src_pass selftest FAILED\n--- got\n" + got + "--- want\n" + want)
         return 1
@@ -241,7 +287,7 @@ def selftest() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src")
+    ap.add_argument("--root")
     ap.add_argument("--out")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("dirs", nargs="*")
@@ -250,7 +296,7 @@ def main() -> int:
         return selftest()
     files = changed = written = 0
     for d in a.dirs:
-        sd, od = os.path.join(a.src, d), os.path.join(a.out, d)
+        sd, od = os.path.join(a.root, d), os.path.join(a.out, d)
         os.makedirs(od, exist_ok=True)
         for fn in sorted(os.listdir(sd)):
             p = os.path.join(sd, fn)
@@ -258,7 +304,7 @@ def main() -> int:
                 continue
             with open(p, "r", encoding="utf-8", newline="") as f:
                 t = f.read()
-            r = convert(t, d + "/" + fn)
+            r = convert(t, d + "/" + fn, d.replace("\\", "/") in KERNEL_DIRS or d.replace("\\", "/") + "/" + fn in PORTABLE_FILES)
             files += 1
             changed += r != t
             q = os.path.join(od, fn)
@@ -270,7 +316,7 @@ def main() -> int:
                 with open(q, "w", encoding="utf-8", newline="") as f:
                     f.write(r)
                 written += 1
-    print(f"intel_src_pass: {files} files, {changed} with launches or shared arrays, {written} written")
+    print(f"intel_src_pass: {files} files, {changed} changed, {written} written")
     return 0
 
 
