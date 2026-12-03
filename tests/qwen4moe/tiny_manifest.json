@@ -37,12 +37,7 @@
       "n_head_kv": 2,
       "head_dim": 32,
       "n_rot": 16,
-      "rope_sections": [
-        3,
-        3,
-        2,
-        0
-      ],
+      "rope_sections": [3, 3, 2, 0],
       "rope_freq_base": 10000000.0,
       "rms_eps": 1e-06,
       "n_expert": 8,
@@ -59,24 +54,17 @@
       "hc": 4,
       "hc_low_rank": 8,
       "hc_extra_keys": false,
+      "hc_norm_layout": "1-D [hc * n_embd]",
+      "ffn_gate_inp_shexp_layout": "2-D [n_embd, 1]",
       "indexer_heads": 2,
       "indexer_key_length": 32,
       "indexer_top_k": 131072,
       "compress_ratio": 4,
-      "full_attention_layers": [
-        3,
-        7,
-        8
-      ],
+      "full_attention_layers": [3, 7, 8],
       "layer_pattern_keys": "attention.recurrent_layers + full_attention_interval",
       "full_attention_interval": 4,
       "tied_output": false,
-      "merged_tensors": [
-        "attn_qkv_gate",
-        "ffn_gate_up_exps",
-        "hc_down_inject",
-        "ssm_beta_alpha"
-      ],
+      "merged_tensors": ["attn_qkv_gate", "ffn_gate_up_exps", "hc_down_inject", "ssm_beta_alpha"],
       "ple": {
         "layer": 0,
         "ngram_size": 3,
@@ -84,23 +72,9 @@
         "n_heads": 4,
         "head_dim": 16,
         "conv_kernel": 4,
-        "layer_multipliers": [
-          "11400714819323198485",
-          "13787848793156543929",
-          "10723151780598845931"
-        ],
-        "head_offsets": [
-          0,
-          97,
-          198,
-          301
-        ],
-        "head_vocab_sizes": [
-          97,
-          101,
-          103,
-          107
-        ],
+        "layer_multipliers": ["11400714819323198485", "13787848793156543929", "10723151780598845931"],
+        "head_offsets": [0, 97, 198, 301],
+        "head_vocab_sizes": [97, 101, 103, 107],
         "table_rows": 416,
         "image_token_id_written": true
       },
@@ -110,8 +84,8 @@
     "q4tiny-split": {
       "file": "q4tiny-split.gguf",
       "type": "F32",
-      "sha256": "a26103b0aa515ade6309503e6d49779ece333cfbeed7dea90efbfcf6dffa5899",
-      "size": 2838944,
+      "sha256": "b9d4b2da91048edc40f40f67f74fb0d0849be28f958d80da079cd214bd39f6fd",
+      "size": 2839008,
       "n_tensors": 156,
       "n_kv": 50,
       "n_params": 700272,
@@ -126,12 +100,7 @@
       "n_head_kv": 2,
       "head_dim": 16,
       "n_rot": 8,
-      "rope_sections": [
-        2,
-        1,
-        1,
-        0
-      ],
+      "rope_sections": [2, 1, 1, 0],
       "rope_freq_base": 1000000.0,
       "rms_eps": 1e-06,
       "n_expert": 4,
@@ -148,14 +117,13 @@
       "hc": 2,
       "hc_low_rank": 4,
       "hc_extra_keys": true,
+      "hc_norm_layout": "2-D [n_embd, hc]",
+      "ffn_gate_inp_shexp_layout": "1-D [n_embd]",
       "indexer_heads": 3,
       "indexer_key_length": 16,
       "indexer_top_k": 131072,
       "compress_ratio": 8,
-      "full_attention_layers": [
-        1,
-        4
-      ],
+      "full_attention_layers": [1, 4],
       "layer_pattern_keys": "attention.recurrent_layers + full_attention_interval",
       "full_attention_interval": 4,
       "tied_output": true,
@@ -183,12 +151,7 @@
       "n_head_kv": 2,
       "head_dim": 32,
       "n_rot": 8,
-      "rope_sections": [
-        2,
-        1,
-        1,
-        0
-      ],
+      "rope_sections": [2, 1, 1, 0],
       "rope_freq_base": 10000000.0,
       "rms_eps": 1e-06,
       "n_expert": 16,
@@ -205,23 +168,17 @@
       "hc": 4,
       "hc_low_rank": 16,
       "hc_extra_keys": false,
+      "hc_norm_layout": "1-D [hc * n_embd]",
+      "ffn_gate_inp_shexp_layout": "2-D [n_embd, 1]",
       "indexer_heads": 4,
       "indexer_key_length": 32,
       "indexer_top_k": 8,
       "compress_ratio": 4,
-      "full_attention_layers": [
-        2,
-        5,
-        6
-      ],
+      "full_attention_layers": [2, 5, 6],
       "layer_pattern_keys": "full_attention_interval only",
       "full_attention_interval": 3,
       "tied_output": false,
-      "merged_tensors": [
-        "attn_qkv_gate",
-        "hc_down_inject",
-        "ssm_beta_alpha"
-      ],
+      "merged_tensors": ["attn_qkv_gate", "hc_down_inject", "ssm_beta_alpha"],
       "ple": null,
       "llama_cpp_loads": true,
       "maya_expect": "load"
@@ -229,7 +186,7 @@
     "q4tiny-wide": {
       "file": "q4tiny-wide.gguf",
       "type": "F32",
-      "sha256": "d90afbac30d7371066819e656f3f527555a3be5331e37e32e1b49c803ec4ec0f",
+      "sha256": "88756342cabc99ff00941e24614b97d174d0f2c4aee7ac520e203385283d99a7",
       "size": 41743968,
       "n_tensors": 129,
       "n_kv": 58,
@@ -245,12 +202,7 @@
       "n_head_kv": 2,
       "head_dim": 64,
       "n_rot": 16,
-      "rope_sections": [
-        3,
-        3,
-        2,
-        0
-      ],
+      "rope_sections": [3, 3, 2, 0],
       "rope_freq_base": 10000000.0,
       "rms_eps": 1e-06,
       "n_expert": 4,
@@ -267,39 +219,27 @@
       "hc": 2,
       "hc_low_rank": 256,
       "hc_extra_keys": false,
+      "hc_norm_layout": "1-D [hc * n_embd]",
+      "ffn_gate_inp_shexp_layout": "2-D [n_embd, 1]",
       "indexer_heads": 2,
       "indexer_key_length": 64,
       "indexer_top_k": 131072,
       "compress_ratio": 4,
-      "full_attention_layers": [
-        3,
-        4
-      ],
+      "full_attention_layers": [3, 4],
       "layer_pattern_keys": "attention.recurrent_layers + full_attention_interval",
       "full_attention_interval": 4,
       "tied_output": false,
-      "merged_tensors": [
-        "attn_qkv_gate",
-        "hc_down_inject",
-        "ssm_beta_alpha"
-      ],
+      "merged_tensors": ["attn_qkv_gate", "hc_down_inject", "ssm_beta_alpha"],
       "ple": {
-        "layer": 0,
+        "layer": 1,
         "ngram_size": 2,
         "heads_per_ngram": 1,
         "n_heads": 1,
         "head_dim": 256,
         "conv_kernel": 4,
-        "layer_multipliers": [
-          "34335520365341",
-          "14479667137695"
-        ],
-        "head_offsets": [
-          0
-        ],
-        "head_vocab_sizes": [
-          1021
-        ],
+        "layer_multipliers": ["34335520365341", "14479667137695"],
+        "head_offsets": [0],
+        "head_vocab_sizes": [1021],
         "table_rows": 1021,
         "image_token_id_written": false
       },
@@ -325,12 +265,7 @@
       "n_head_kv": 1,
       "head_dim": 32,
       "n_rot": 16,
-      "rope_sections": [
-        3,
-        3,
-        2,
-        0
-      ],
+      "rope_sections": [3, 3, 2, 0],
       "rope_freq_base": 10000000.0,
       "rms_eps": 1e-06,
       "n_expert": 0,
@@ -347,21 +282,17 @@
       "hc": 2,
       "hc_low_rank": 8,
       "hc_extra_keys": false,
+      "hc_norm_layout": "1-D [hc * n_embd]",
+      "ffn_gate_inp_shexp_layout": "2-D [n_embd, 1]",
       "indexer_heads": 1,
       "indexer_key_length": 32,
       "indexer_top_k": 131072,
       "compress_ratio": 4,
-      "full_attention_layers": [
-        3
-      ],
+      "full_attention_layers": [3],
       "layer_pattern_keys": "attention.recurrent_layers + full_attention_interval",
       "full_attention_interval": 4,
       "tied_output": false,
-      "merged_tensors": [
-        "attn_qkv_gate",
-        "hc_down_inject",
-        "ssm_beta_alpha"
-      ],
+      "merged_tensors": ["attn_qkv_gate", "hc_down_inject", "ssm_beta_alpha"],
       "ple": null,
       "llama_cpp_loads": true,
       "maya_expect": "refuse (dense FFN, expert_count 0)"
@@ -373,7 +304,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q8_0",
       "ok": true,
-      "sha256": "ec6fa1fa07c26759931067a77a9893e858c7dd69f8ce058b8c6d998ac3a9c071",
+      "sha256": "cf9446eedee0a1e2af990e7ab94abec0185077343924158f95bbdba477fb194b",
       "size": 11469600,
       "tensor_types": {
         "F16": 1,
@@ -387,7 +318,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q4_0",
       "ok": true,
-      "sha256": "ac8492fc521cb17c44b30cf6b1cc9370b7dae929ef989e79409e6c56c09fd75b",
+      "sha256": "a17c1ef4060107ac31c9849959bd8b51e72bb951b582c761b0cbd843114c1f0a",
       "size": 6359456,
       "tensor_types": {
         "F16": 1,
@@ -402,7 +333,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q4_1",
       "ok": true,
-      "sha256": "e938154b6c5e9934f0b17ce3bc074d9d31a70530ab52f69da4b81c40c19373cf",
+      "sha256": "75b1f023b131a5eda1ef5599062841200803142f53afe4b89eff5a8ca65d3466",
       "size": 6993248,
       "tensor_types": {
         "F16": 1,
@@ -417,7 +348,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q5_0",
       "ok": true,
-      "sha256": "b46b18719930dd84bf57285c633eca23e9e72a5ba76aaeebc5cc64804856f246",
+      "sha256": "943434d0b3ebd356faef922536abba00355cbb3998aaf85018c9723cf9f682b4",
       "size": 7627072,
       "tensor_types": {
         "F16": 1,
@@ -432,7 +363,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q5_1",
       "ok": true,
-      "sha256": "1faeead62ae8d01fefa356f07a647a6f04e636d89223ef58e4283f388c6e7903",
+      "sha256": "050c3a1e4750fa477cbb476eec5b0bf5e05365c71057b710cfc9b4d5acf33a45",
       "size": 8260864,
       "tensor_types": {
         "F16": 1,
@@ -447,7 +378,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q2_K",
       "ok": true,
-      "sha256": "aede2f2b9a35474000c743160064b01904937fd617bdc0727f506cbd576f9b11",
+      "sha256": "85afbfbc831641965f38e097789c330199a33f37381d259c7f3414d239178ae7",
       "size": 4296160,
       "tensor_types": {
         "F16": 1,
@@ -463,7 +394,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q3_K_M",
       "ok": true,
-      "sha256": "024dfe30ec59d349596333b765d1a237c51351f028f2358991bfa632bf2de9fa",
+      "sha256": "1243e3cc0425b66ae8045d47c5741e991a02809a1f4c2248b8533c208412b23a",
       "size": 5471616,
       "tensor_types": {
         "F16": 1,
@@ -480,7 +411,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q4_K_M",
       "ok": true,
-      "sha256": "9d6d5e6cea00970c7ff968550c2aba04907387a4aa634e179c912f22d360c036",
+      "sha256": "c8085de2966006a02204d2c7cdbc6f7f391ec319d955357d71e49d1eb551c29e",
       "size": 6655712,
       "tensor_types": {
         "F16": 1,
@@ -495,7 +426,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q5_K_M",
       "ok": true,
-      "sha256": "e56a097063c6bf4babbd19f0d0d7cd2890c3b9d269d8635e4e8f85995b09984a",
+      "sha256": "489dc6be7abe84a4149fc6a6bf7b8373d30fa3c133a440e03a590d35556569d1",
       "size": 7779712,
       "tensor_types": {
         "F16": 1,
@@ -510,7 +441,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "Q6_K",
       "ok": true,
-      "sha256": "cb5d9e662c8078bfcbea6e317388140d16e6581dd32fb8a2c577ec15689069e1",
+      "sha256": "71becae8c00c80fb2be7cf0f7f5bbc02ed2bfea8b3dfe74b8a3f0297b03ff896",
       "size": 8974208,
       "tensor_types": {
         "F16": 1,
@@ -524,7 +455,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "IQ4_NL",
       "ok": true,
-      "sha256": "4df7c5d5566918e85f027c2c05dc0488961cfe9e1e5f4e2244113a004ea919d3",
+      "sha256": "b0c8a820660d1d6b59cb4fd443d2f41c560a2153a21ff311718212b74ac06fd2",
       "size": 6359456,
       "tensor_types": {
         "F16": 1,
@@ -539,7 +470,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "IQ4_XS",
       "ok": true,
-      "sha256": "77e1a97743924a050222763ebf6c0094a8bee9bea747949ee1b604ed0c89fe05",
+      "sha256": "37fa78ff6c14e6e9ad2fb68d75444dfead068bffc7aeaa33794b8c0fdf231dd1",
       "size": 6042560,
       "tensor_types": {
         "F16": 1,
@@ -554,7 +485,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "MXFP4_MOE",
       "ok": true,
-      "sha256": "82ebab0b35f741620c964cd8d9a80c3d9c6ac789f6c2a6b8e1ef9cc65750a26e",
+      "sha256": "85d73d0f140ae7b163790cd037cacea14ca7fd772ce777e56b884e9b0a0594de",
       "size": 9380640,
       "tensor_types": {
         "F16": 1,
@@ -569,7 +500,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "F16",
       "ok": true,
-      "sha256": "f9136c5764e6351c739f5c562b38080ba034dbb78c1b8d6015f982c478fd1b6a",
+      "sha256": "54392f845dd62325fe96d1704aedc1fae55efaef00c7ec2ecbae2b2cb6aedb78",
       "size": 21130304,
       "tensor_types": {
         "F16": 78,
@@ -582,7 +513,7 @@
       "source": "q4tiny-wide.gguf",
       "quantize_type": "BF16",
       "ok": true,
-      "sha256": "6a632f357e49a42dc3bd6f67ea487346c7ff14ec2cc776c89267b2608377d6ff",
+      "sha256": "ea9f134f7bed46e43e10363756e40f5d4899b96c96f90c8f8c9359eee3d4cbab",
       "size": 21130304,
       "tensor_types": {
         "BF16": 78,
