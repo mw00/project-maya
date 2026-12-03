@@ -14160,9 +14160,26 @@ int main(int argc, char** argv) {
             std::vector<std::vector<float>> h;              // [visit * 4 + conv]
             std::vector<std::vector<uint8_t>> kv_k, kv_v;   // [visit]: a full layer's rows 0 .. pos - 1, a window's Snap copy
             std::vector<uint8_t> draft;
+            // the session's earlier snapshots (pos ascending, each before `pos`): a request that leaves the session
+            // before its end goes back to the latest of them at or before where it leaves, as the session on the GPU
+            // does to its own snapshots (#1497) - the convs' histories and the windows there, the full layers' rows
+            // before it out of kv_k / kv_v above
+            struct Pt {
+                int pos = 0;
+                std::vector<std::vector<float>> h;               // [visit * 4 + conv]
+                std::vector<std::vector<uint8_t>> kv_k, kv_v;    // [visit]: a window's Snap copy (a full layer: none)
+                size_t bytes() const {
+                    size_t b = 0;
+                    for (const auto& v : h) b += v.size() * 4;
+                    for (size_t l = 0; l < kv_k.size(); ++l) b += kv_k[l].size() + kv_v[l].size();
+                    return b;
+                }
+            };
+            std::vector<Pt> pts;
             size_t bytes = 0;
             uint64_t used = 0;
         };
+        constexpr int kStashPts = 16;   // (the earlier snapshots an entry keeps at most: the latest ones)
         std::list<Stash> stash;
         size_t sc_budget = getenv("IK2_SESSION_CACHE_GB")
                                ? (size_t) (std::max(0.0, std::atof(getenv("IK2_SESSION_CACHE_GB"))) * 1073741824.0)
@@ -14191,13 +14208,28 @@ int main(int argc, char** argv) {
             const Snap& sn = snaps[b];
             const int pos = sn.pos;
             auto sig_at = [&](const std::vector<uint64_t>& s, int i) { return i < (int) s.size() ? s[i] : (uint64_t) 0; };
-            // (an entry of this session at an earlier turn: a prefix of it, superseded)
+            // (an entry of this session at an earlier turn: a prefix of it, superseded - its points go on in the new
+            //  entry: the full layers' rows before them are the new entry's too)
+            std::vector<Stash::Pt> old_pts;
             for (auto it = stash.begin(); it != stash.end();) {
                 bool prefix = it != keep && it->pos <= pos;
                 for (int i = 0; prefix && i < it->pos; ++i)
                     prefix = it->tok[i] == hist[i] && sig_at(it->sig, i) == sig_at(hist_sig, i);
-                if (prefix) sc_bytes -= it->bytes, it = stash.erase(it);
-                else ++it;
+                if (prefix) {
+                    for (auto& q : it->pts) old_pts.push_back(std::move(q));
+                    if (it->pos < pos) {
+                        Stash::Pt q;
+                        q.pos = it->pos, q.h = std::move(it->h);
+                        q.kv_k.resize(it->kv_k.size()), q.kv_v.resize(it->kv_v.size());
+                        for (size_t l = 0; l < it->kv_k.size(); ++l)
+                            if (!full_kv(bind_visit(M, (int) l)))
+                                q.kv_k[l] = std::move(it->kv_k[l]), q.kv_v[l] = std::move(it->kv_v[l]);
+                        old_pts.push_back(std::move(q));
+                    }
+                    sc_bytes -= it->bytes, it = stash.erase(it);
+                } else {
+                    ++it;
+                }
             }
             const double ts = now();
             Stash s;
@@ -14224,11 +14256,37 @@ int main(int argc, char** argv) {
                                        cudaMemcpyDeviceToHost, g_s));
                 }
             }
+            // the session's other snapshots (all of them before pos, in this session's tokens) as its points
+            for (int i = 0; i < (int) snaps.size(); ++i) {
+                const Snap& o = snaps[i];
+                if (i == b || o.pos <= 0 || o.pos >= pos) continue;
+                Stash::Pt q;
+                q.pos = o.pos;
+                q.h.resize(M.V.size() * 4), q.kv_k.resize(M.V.size()), q.kv_v.resize(M.V.size());
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    Layer& Ly = bind_visit(M, (int) l);
+                    use_dev(Ly.dev);
+                    for (int k = 0; k < 4; ++k) {
+                        q.h[l * 4 + k].resize(3 * cc[k]);
+                        CU(cudaMemcpyAsync(q.h[l * 4 + k].data(), o.h[l * 4 + k], 3 * cc[k] * 4, cudaMemcpyDeviceToHost, g_s));
+                    }
+                    if (!full_kv(Ly)) q.kv_k[l] = o.kv_k[l], q.kv_v[l] = o.kv_v[l];
+                }
+                old_pts.push_back(std::move(q));
+            }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            std::sort(old_pts.begin(), old_pts.end(), [](const Stash::Pt& a, const Stash::Pt& z) { return a.pos > z.pos; });
+            for (auto& q : old_pts)   // (the latest first; one a position)
+                if ((int) s.pts.size() < kStashPts && (s.pts.empty() || q.pos < s.pts.back().pos))
+                    s.pts.push_back(std::move(q));
+            std::reverse(s.pts.begin(), s.pts.end());
             if (drafter) ik2::draft::save_context(drafter, pos, s.draft);
             s.bytes = s.tok.size() * 4 + s.sig.size() * 8 + s.draft.size();
             for (auto& v : s.h) s.bytes += v.size() * 4;
             for (size_t l = 0; l < s.kv_k.size(); ++l) s.bytes += s.kv_k[l].size() + s.kv_v[l].size();
+            for (const auto& q : s.pts) s.bytes += q.bytes();
+            while (s.bytes > sc_budget && !s.pts.empty())   // (the earliest points give way first)
+                s.bytes -= s.pts.front().bytes(), s.pts.erase(s.pts.begin());
             if (s.bytes > sc_budget) return;
             while (sc_bytes + s.bytes > sc_budget) {   // (the least recently used first)
                 auto lru = stash.end();
@@ -14244,55 +14302,98 @@ int main(int argc, char** argv) {
                          s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0);
             stash.push_back(std::move(s));
         };
-        // the cached session a request starts with (its tokens, then at least one more): the longest
+        // the cached session a request starts with (its tokens, then at least one more), or one it leaves after one of
+        // the session's earlier points (#1497): -> (the entry, the position it gives), the latest such position
         auto stash_find = [&](const std::vector<int>& ids, const std::vector<uint64_t>& sig) {
             auto best = stash.end();
+            int bp = 0;
             for (auto it = stash.begin(); it != stash.end(); ++it) {
-                if (it->pos >= (int) ids.size() || (best != stash.end() && it->pos <= best->pos)) continue;
-                bool match = true;
-                for (int i = 0; match && i < it->pos; ++i)
-                    match = it->tok[i] == ids[i] && (i < (int) it->sig.size() ? it->sig[i] : (uint64_t) 0) == sig[i];
-                if (match) best = it;
+                if (std::min(it->pos, (int) ids.size() - 1) <= bp) continue;
+                int m = 0;   // (the tokens the request shares with it)
+                while (m < it->pos && m < (int) ids.size() && it->tok[m] == ids[m] &&
+                       (m < (int) it->sig.size() ? it->sig[m] : (uint64_t) 0) == sig[m])
+                    ++m;
+                int p = m == it->pos && it->pos < (int) ids.size() ? it->pos : 0;
+                if (!p)
+                    for (const auto& q : it->pts)
+                        if (q.pos <= m && q.pos < (int) ids.size()) p = std::max(p, q.pos);
+                if (p > bp) best = it, bp = p;
             }
-            return best;
+            return std::make_pair(best, bp);
         };
-        // a cached session back on the GPU, as the session there (it leaves the cache)
-        auto stash_take = [&](std::list<Stash>::iterator it) {
+        // a cached session back on the GPU, as the session there: at its end (it leaves the cache), or at one of its
+        // points p (the request leaves it there: it stays in the cache for a request that goes on with it)
+        auto stash_take = [&](std::list<Stash>::iterator it, int p) {
             const double ts = now();
             Stash& s = *it;
-            lend_check(M, s.pos);   // (experts lent the K / V rows it writes given back first)
-            Snap& sn = snaps[snap_next];
+            const bool whole = p == s.pos;
+            const Stash::Pt* pt = nullptr;
+            for (const auto& q : s.pts)
+                if (q.pos == p) pt = &q;
+            if (!whole && !pt) die("session cache: no point at " + std::to_string(p));
+            lend_check(M, p);   // (experts lent the K / V rows it writes given back first)
+            const int si = snap_next;
+            Snap& sn = snaps[si];
             snap_next = (snap_next + 1) % (int) snaps.size();
             const size_t cc[4] = {KD, KD, C, C};
             const size_t row_b = (size_t) KD * kv_elem_b;
             for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 Layer& Ly = bind_visit(M, (int) l);
                 use_dev(Ly.dev);
+                const auto& hh = whole ? s.h : pt->h;
                 for (int i = 0; i < 4; ++i)
-                    CU(cudaMemcpyAsync(sn.h[l * 4 + i], s.h[l * 4 + i].data(), 3 * cc[i] * 4, cudaMemcpyHostToDevice, g_s));
+                    CU(cudaMemcpyAsync(sn.h[l * 4 + i], hh[l * 4 + i].data(), 3 * cc[i] * 4, cudaMemcpyHostToDevice, g_s));
                 if (!full_kv(Ly)) {
-                    sn.kv_k[l] = std::move(s.kv_k[l]), sn.kv_v[l] = std::move(s.kv_v[l]);
+                    if (whole) sn.kv_k[l] = std::move(s.kv_k[l]), sn.kv_v[l] = std::move(s.kv_v[l]);
+                    else sn.kv_k[l] = pt->kv_k[l], sn.kv_v[l] = pt->kv_v[l];
                 } else {
-                    CU(cudaMemcpyAsync(g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc, s.kv_k[l].data(), (size_t) s.pos * row_b,
+                    CU(cudaMemcpyAsync(g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc, s.kv_k[l].data(), (size_t) p * row_b,
                                        cudaMemcpyHostToDevice, g_s));
-                    CU(cudaMemcpyAsync(g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc, s.kv_v[l].data(), (size_t) s.pos * row_b,
+                    CU(cudaMemcpyAsync(g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc, s.kv_v[l].data(), (size_t) p * row_b,
                                        cudaMemcpyHostToDevice, g_s));
                 }
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
             for (auto& o : snaps) o.pos = -1;
-            sn.pos = s.pos;
+            // (the entry's points before p: the GPU's other snapshots, the latest first - the session can still go
+            //  back to them, and a later put aside keeps them)
+            int j = 0;
+            for (int k = (int) s.pts.size() - 1; k >= 0; --k) {
+                const auto& q = s.pts[k];
+                if (q.pos >= p) continue;
+                if (j == si) ++j;
+                if (j >= (int) snaps.size()) break;
+                Snap& o = snaps[j++];
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    Layer& Ly = bind_visit(M, (int) l);
+                    use_dev(Ly.dev);
+                    for (int i = 0; i < 4; ++i)
+                        CU(cudaMemcpyAsync(o.h[l * 4 + i], q.h[l * 4 + i].data(), 3 * cc[i] * 4, cudaMemcpyHostToDevice, g_s));
+                    if (!full_kv(Ly)) o.kv_k[l] = q.kv_k[l], o.kv_v[l] = q.kv_v[l];
+                }
+                o.pos = q.pos;
+            }
+            for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+            sn.pos = p;
             snap_copy(sn, false);   // (the convs' histories and the windows, as a snapshot of this session's)
-            if (drafter) ik2::draft::load_context(drafter, s.pos, s.draft);
-            hist = std::move(s.tok);
-            hist_sig = std::move(s.sig);
+            if (drafter) {
+                if (whole) ik2::draft::load_context(drafter, s.pos, s.draft);
+                else ik2::draft::load_context_prefix(drafter, s.pos, p, s.draft);
+            }
             last.clear();
-            const int pos = sn.pos;
-            sc_bytes -= s.bytes;
-            stash.erase(it);
-            std::fprintf(stderr, "session cache: took up %d tokens in %.0f ms; %zu sessions, %.1f GiB left\n", pos,
-                         (now() - ts) * 1e3, stash.size(), sc_bytes / 1073741824.0);
-            return pos;
+            if (whole) {
+                hist = std::move(s.tok);
+                hist_sig = std::move(s.sig);
+                sc_bytes -= s.bytes;
+                stash.erase(it);
+            } else {
+                hist.assign(s.tok.begin(), s.tok.begin() + p);
+                hist_sig.assign(s.sig.begin(), s.sig.begin() + std::min((size_t) p, s.sig.size()));
+            }
+            std::fprintf(stderr, "session cache: took up %d tokens%s in %.0f ms; %zu sessions, %.1f GiB %s\n", p,
+                         whole ? "" : (" (of " + std::to_string(s.pos) + ": the request leaves it there)").c_str(),
+                         (now() - ts) * 1e3, stash.size(), sc_bytes / 1073741824.0, whole ? "left" : "kept");
+            return p;
         };
         auto parse_ints = [](const std::string& t) {
             std::vector<int> v;
@@ -15204,11 +15305,11 @@ int main(int argc, char** argv) {
                     for (const auto& sn : snaps)
                         if (sn.pos >= 0 && sn.pos <= (int) L && sn.pos < (int) ids.size()) here = std::max(here, (size_t) sn.pos);
                 }
-                auto it = stash_find(ids, sig);
-                if (it != stash.end() && (size_t) it->pos > here) {
+                const auto [it, sp] = stash_find(ids, sig);
+                if (it != stash.end() && (size_t) sp > here) {
                     it->used = ++sc_clock;
                     stash_put(it);   // (the session on the GPU first: this request replaces it)
-                    L = (size_t) stash_take(it);
+                    L = (size_t) stash_take(it, sp);
                 }
             }
             if (L < hist.size() || L == ids.size()) {
