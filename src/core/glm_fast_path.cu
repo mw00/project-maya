@@ -5402,14 +5402,8 @@ void Glm5Model::fast_destroy() {
                          100.0 * e.first / tot);
     }
     for (auto e : F->pev) cudaEventDestroy(e);
-    if (snap_pool_) {
-        cudaFree(snap_pool_);
-        snap_pool_ = nullptr;
-    }
-    if (snap_) {
-        cudaFree(snap_);
-        snap_ = nullptr;
-    }
+    snap_buf_free(snap_pool_, snap_host_);
+    snap_buf_free(snap_, snap_host_);
     if (kda_bak_) {
         cudaFree(kda_bak_);
         kda_bak_ = nullptr;
@@ -9525,24 +9519,39 @@ std::vector<int> Glm5Model::dsa_layers() const {
 
 // the open pool's ik / ig rows at snap_pos_ (pool start .. + kpool - 2: contiguous in the ring, which is a multiple
 // of kpool) <-> snap_pool_; on fast_->cs
+bool Glm5Model::snap_buf_alloc(float** p, size_t floats, bool host) {
+    if (*p != nullptr || floats == 0) return true;
+    const cudaError_t e = host
+        ? cudaHostAlloc((void**) p, floats * sizeof(float), cudaHostAllocDefault)
+        : cudaMalloc((void**) p, floats * sizeof(float));
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        *p = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void Glm5Model::snap_buf_free(float*& p, bool host) {
+    if (p == nullptr) return;
+    if (host) cudaFreeHost(p);
+    else cudaFree(p);
+    p = nullptr;
+}
+
 void Glm5Model::snap_pool_copy(bool restore) {
     const Glm5Geometry& g = g_;
     const std::vector<int> ls = dsa_layers();
     const int64_t rows = lay_.open_rows();   // floats per cache (glm-dsa B4.2: 0 on a pool-less layout)
     if (ls.empty() || rows <= 0 || snap_pos_ < 0) return;
-    if (snap_pool_ == nullptr &&
-        cudaMalloc(&snap_pool_, (size_t) ls.size() * 2 * rows * sizeof(float)) != cudaSuccess) {
-        cudaGetLastError();
-        snap_pool_ = nullptr;
-        return;
-    }
+    if (!snap_buf_alloc(&snap_pool_, (size_t) ls.size() * 2 * (size_t) rows, snap_host_)) return;
     const int64_t at = (int64_t) g.idx_key * ((snap_pos_ - snap_pos_ % g.idx_kpool) % ik_ring_);
     for (size_t i = 0; i < ls.size(); ++i) {
         float* ring[2] = {state_ + dsa_ik_[(size_t) ls[i]] + at, state_ + dsa_ig_[(size_t) ls[i]] + at};
         for (int c = 0; c < 2; ++c) {
             float* keep = snap_pool_ + (i * 2 + (size_t) c) * rows;
             cudaMemcpyAsync(restore ? ring[c] : keep, restore ? keep : ring[c], (size_t) rows * sizeof(float),
-                            cudaMemcpyDeviceToDevice, fast_->cs);
+                            cudaMemcpyDefault, fast_->cs);
         }
     }
 }
@@ -9556,10 +9565,7 @@ bool Glm5Model::snapshot_save() {
         int n_rec = 0;
         for (int il = m->l0_; il < m->l1_; ++il) n_rec += g.is_recr(il);
         cudaSetDevice(m->dev_);
-        if (m->snap_ == nullptr && n_rec > 0 &&
-            cudaMalloc(&m->snap_, (size_t) n_rec * run * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            m->snap_ = nullptr;
+        if (!snap_buf_alloc(&m->snap_, (size_t) n_rec * run, m->snap_host_)) {
             cudaSetDevice(dev_);
             return false;
         }
@@ -9567,7 +9573,7 @@ bool Glm5Model::snapshot_save() {
         for (int il = m->l0_; il < m->l1_; ++il)
             if (g.is_recr(il))
                 cudaMemcpyAsync(m->snap_ + (size_t) k++ * run, m->state_ + m->kda_S_[(size_t) il], run * sizeof(float),
-                                cudaMemcpyDeviceToDevice, m->fast_->cs);
+                                cudaMemcpyDefault, m->fast_->cs);
         m->snap_pos_ = pos_;
         m->mtp_carry_snapshot(false);   // glm-dsa B15.3: the NextN carrier's copy
         m->snap_pool_copy(false);
@@ -9592,7 +9598,7 @@ bool Glm5Model::snapshot_restore() {
         for (int il = m->l0_; il < m->l1_; ++il)
             if (g.is_recr(il))
                 cudaMemcpyAsync(m->state_ + m->kda_S_[(size_t) il], m->snap_ + (size_t) k++ * run, run * sizeof(float),
-                                cudaMemcpyDeviceToDevice, m->fast_->cs);
+                                cudaMemcpyDefault, m->fast_->cs);
         m->snap_pool_copy(true);
         m->mtp_carry_snapshot(true);   // glm-dsa B15.3: the NextN carrier's copy
         cudaStreamSynchronize(m->fast_->cs);
@@ -9676,11 +9682,11 @@ bool Glm5Model::ckpt_save_snapshot(int slot, std::string& err) {
             ok = ok && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess;
             // the snapshot's layout is the checkpoint's: the KDA runs in layer order, then snap_pool_copy's rows
             if (ok && n_rec > 0)
-                ok = cudaMemcpyAsync(b.data(), m->snap_, (size_t) n_rec * run * sizeof(float), cudaMemcpyDeviceToHost,
+                ok = cudaMemcpyAsync(b.data(), m->snap_, (size_t) n_rec * run * sizeof(float), cudaMemcpyDefault,
                                      st) == cudaSuccess;
             if (ok && pool > 0)
                 ok = cudaMemcpyAsync(b.data() + (size_t) n_rec * run, m->snap_pool_, pool * sizeof(float),
-                                     cudaMemcpyDeviceToHost, st) == cudaSuccess;
+                                     cudaMemcpyDefault, st) == cudaSuccess;
             if (st) {
                 ok = cudaStreamSynchronize(st) == cudaSuccess && ok;
                 cudaStreamDestroy(st);
@@ -10001,10 +10007,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         }
         cudaSetDevice(m->dev_);
         cudaStreamSynchronize(m->fast_->cs);
-        if (m->snap_ == nullptr && n_rec > 0 &&
-            cudaMalloc(&m->snap_, (size_t) n_rec * run * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            m->snap_ = nullptr;
+        if (!snap_buf_alloc(&m->snap_, (size_t) n_rec * run, m->snap_host_)) {
             cudaSetDevice(dev_);
             err = "the snapshot did not allocate";
             return false;
@@ -10013,9 +10016,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
         if (n_rec > 0) dst.push_back({m->snap_, (int64_t) n_rec * run});
         const int64_t pool_rows = m->lay_.snap_pool_floats();   // glm-dsa B4.2
         if (pool_rows > 0) {
-            if (m->snap_pool_ == nullptr && cudaMalloc(&m->snap_pool_, (size_t) pool_rows * sizeof(float)) != cudaSuccess) {
-                cudaGetLastError();
-                m->snap_pool_ = nullptr;
+            if (!snap_buf_alloc(&m->snap_pool_, (size_t) pool_rows, m->snap_host_)) {
                 cudaSetDevice(dev_);
                 err = "the snapshot did not allocate";
                 return false;
@@ -10205,10 +10206,7 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
         }
         cudaSetDevice(m->dev_);
         cudaStreamSynchronize(m->fast_->cs);
-        if (m->snap_ == nullptr && n_rec > 0 &&
-            cudaMalloc(&m->snap_, (size_t) n_rec * run * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            m->snap_ = nullptr;
+        if (!snap_buf_alloc(&m->snap_, (size_t) n_rec * run, m->snap_host_)) {
             cudaSetDevice(dev_);
             err = "the snapshot did not allocate";
             return false;
@@ -10217,9 +10215,7 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
         if (n_rec > 0) dst.push_back({m->snap_, (int64_t) n_rec * run});
         const int64_t pool_rows = (int64_t) m->dsa_layers().size() * 2 * (g.idx_kpool - 1) * g.idx_key;
         if (pool_rows > 0) {
-            if (m->snap_pool_ == nullptr && cudaMalloc(&m->snap_pool_, (size_t) pool_rows * sizeof(float)) != cudaSuccess) {
-                cudaGetLastError();
-                m->snap_pool_ = nullptr;
+            if (!snap_buf_alloc(&m->snap_pool_, (size_t) pool_rows, m->snap_host_)) {
                 cudaSetDevice(dev_);
                 err = "the snapshot did not allocate";
                 return false;
