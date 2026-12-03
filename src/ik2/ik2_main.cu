@@ -5177,7 +5177,10 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
     size_t reserve = 0;
     {
         const char* pf = getenv("IK2_SPLIT_FETCH");
-        bool want = !(pf && *pf && !std::atoi(pf)) && !g_offs.tab && !g_offs.stage.empty();
+        // (g_pfetch allocates each peer-s stage ring at 5588 regardless of tab mode: the ring-room must be
+        //  reserved whenever the stage exists - an unreserved share filled GPU 1 to 31.0 of 31.86 GiB and the
+        //  first st.data OOMed (test 2026-12-03, trace line 5588, free 312 MiB).)
+        bool want = !(pf && *pf && !std::atoi(pf)) && !g_offs.stage.empty();
         for (int d = 1; want && d <= g_peer_want; ++d) {
             CU(cudaSetDevice(d));
             want = k::arch_class() == cls0;
@@ -5236,7 +5239,9 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
 size_t two_room(int cls0, bool whole_gib, size_t* free_out) {
     size_t fr = 0, tot = 0;
     CU(mem_info(&fr, &tot));
-    const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 256.0) * 1048576.0 +
+    // (2026-12-03 two-R9700 runs: 256 MB left no room for the peer-s stage rings + the timing copies after a
+    //  31.0 GiB share - the first st.data OOMed at 312 MiB free; 1 GiB headroom on each peer card.)
+    const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 1024.0) * 1048576.0 +
                         ((size_t) 8 << 20);
     size_t room = fr > keep ? fr - keep : 0;
     if (cls0 != k::arch_class() || whole_gib) room &= ~(((size_t) 1 << 30) - 1);
