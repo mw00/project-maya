@@ -2009,8 +2009,9 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
         say("  The first start then prepares the card's programs for about 1.5 minutes, once.")
     else:
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
-            "the kernels happens once more at the first start, about a minute)")
-    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+            "the kernels happens once more at the first start, " +
+            ("up to ten minutes, once)" if target == "maya-hy4" else "about a minute)"))
+    build =[cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
     #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
     conf += ["-UMAYA_MKL_*"]
@@ -2040,7 +2041,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     # (the Intel backend's other engine, compiled from this same source before and still there: kept in the stamp,
     #  so a start of its model does not compile it again - the two share one stamp)
     was = read_json(STAMP)
-    others = [t for t in (was.get("targets") or []) if t != target and t in ("maya", "maya-ik2")
+    others = [t for t in (was.get("targets") or []) if t != target and t in ("maya", "maya-ik2", "maya-hy4")
               and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
@@ -2324,6 +2325,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "what to use instead")
     if a.backend == "intel":
         if intel_glm_asked(a, family):                 # (GLM-5.3-Flash Maya-XS: experimental there)
+            return check_intel_pc(a, glm=True)
+        if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
             return check_intel_pc(a, glm=True)
         if not ik2 or ik2_small(a):
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -8383,7 +8386,7 @@ def _set_up(a, prev: dict) -> Path | None:
     if intel and not a.model and not (a.model_dir or a.gguf_dir or a.draft):
         a.model = choose_intel_model(a, prev)          # (Inkling 2 Mini, or GLM-5.3-Flash Maya-XS as an experiment)
     family = choose_family(a, prev)
-    if intel and (family != "ik2" or ik2_small(a)) and not intel_glm_asked(a, family):
+    if intel and (family != "ik2" or ik2_small(a)) and not intel_glm_asked(a, family) and family != "hy4":
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     if intel and family == "glm":                      # (said before anything is checked or built)
         if getattr(a, "parallel", None) and int(a.parallel) > 1:
@@ -11566,9 +11569,14 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
            "model_name": HY4_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
-           **({"backend": "hip"} if pc.get("backend") == "hip" else {})}
+           **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {})}
     kept += keep_server_settings(cfg, old, a)
     env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if pc.get("backend") == "intel":   # (the Arc card through Level Zero, the driver's compiled kernels kept)
+        for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
+                     ("ZES_ENABLE_SYSMAN", "1")):
+            env.setdefault(k, v)
+        inst["experimental"] = True
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     if env:
@@ -11619,7 +11627,7 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
     #  too - the engine counts the room of the drafter the pack holds either way, so on and off keep one start)
     de = hy4_dfly2_entry(quant)
     dg = hy4_dfly2_gib(quant) if de and de["published"] and len(pc["gpus"] or []) == 1 and \
-        getattr(a, "drafting", None) != "mtp" else 0.0
+        getattr(a, "drafting", None) != "mtp" and pc.get("backend") != "intel" else 0.0
     fit = hy4_fit(q, pc["gpus"], a.context, layout=forced, pictures=not a.no_vision, name=name, ram_gb=ram, drafter=dg)
     if "error" not in fit and hy4_layouts(q)[fit["layout"]].get("published") == "hub" and not forced and \
             read_json(HY4_MANIFEST).get("revision") and \
@@ -11728,6 +11736,54 @@ def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = Fa
     return fast, None
 
 
+def hy4_intel_wsl(a, d: Path, files: list, models: Path, quant: str, layout: str) -> tuple:
+    """Hy4-Flash on Intel under WSL2: a model folder on a Windows drive (/mnt/c ...) is read through WSL's file
+    sharing, several times slower than the Linux disk - and the engine reads its experts from the trunk while it
+    answers.  The files are copied once to the models folder on the Linux disk (asked; --yes copies), the trunk first;
+    a file there is no room for (the n-gram table: a few rows a token) is linked to the Windows copy instead.  The pack
+    is then made in that folder (its model folder line is the Linux one).  (folder, files) to go on with."""
+    if not S.is_wsl() or not S.wsl_windows_drive(d):
+        return d, files
+    dst = models / hy4_entry(quant, layout)["dir"]
+    name = Q.shown("hy4", quant)
+    if S.wsl_windows_drive(dst) or dst.resolve() == d.resolve():
+        warn(f"the model's folder is on a Windows drive ({d}): Linux under WSL2 reads it several times slower than its "
+             f"own disk - for {name}, use a folder in Linux: {ME} --setup --models-dir ~/maya-models")
+        return d, files
+    srcs = [Path(f) for f in files]
+    same = lambda s: (dst / s.name).exists() and (dst / s.name).stat().st_size == s.stat().st_size  # noqa: E731
+    todo = [s for s in srcs if not same(s)]
+    if not todo:
+        ok(f"{name}: the copy on the Linux disk is used ({dst}), not the files on the Windows drive")
+        return dst, [dst / s.name for s in srcs]
+    gb = sum(s.stat().st_size for s in todo) / 1e9
+    if choose("Copy the model to the Linux disk?",
+              [f"{name}'s files are on a Windows drive ({d}). Linux under WSL2 reads them through WSL's file sharing, "
+               "several times slower than its own disk - and the engine reads experts from them while it answers."],
+              [(f"Copy them to {dst} (up to {gb:.0f} GB, once)", None,
+                "A few minutes. A file there is no room for is read from the Windows drive. The files there stay."),
+               ("Use them where they are", "slower", None)], 0, a.yes) != 0:
+        return d, files
+    dst.mkdir(parents=True, exist_ok=True)
+    for s in todo:
+        free = shutil.disk_usage(existing(dst)).free
+        if Path("/mnt/c").is_dir():                    # (WSL's own disk is a file on a Windows drive, C: by default)
+            free = min(free, shutil.disk_usage("/mnt/c").free)
+        t = dst / s.name
+        if free / 1e9 >= s.stat().st_size / 1e9 + INTEL_GLM_DISK_SPARE_GB:
+            if t.is_symlink():
+                t.unlink()
+            wsl_copy_files([s], dst)
+            ok(f"{s.name}: copied to {dst}")
+        else:
+            if t.exists() or t.is_symlink():
+                t.unlink()
+            t.symlink_to(s)
+            warn(f"{s.name}: no room on the Linux disk ({free / 1e9:.0f} GB free) - read from the Windows drive ({s})")
+    a.model_dir = str(dst)
+    return dst, [dst / s.name for s in srcs]
+
+
 def set_up_hy4(a, prev: dict) -> Path | None:
     """Hy4-Flash's steps 1-8: the files (Maya's sizes, or Tencent's own Q4_K_M), the PC (NVIDIA from V100 on; AMD on
     Linux - under Windows experimental: hy4_usable_gib counts a unified-memory APU's memory, hy4_apu_note says what
@@ -11746,6 +11802,14 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     name = Q.shown("hy4", quant)
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
     pc = check_pc(a, "hy4")                            # 1
+    intel = pc.get("backend") == "intel"
+    if intel:   # (an Arc card: text only, plain decoding - pictures and the drafters not run there yet)
+        if quant == HY4_Q4:
+            fail(f"{name} on Intel: only Maya's sizes are run there for now",
+                 f"{ME} --backend intel --setup --model {Q.setup_id('hy4', 'maya-xs')}")
+        warn(f"{name} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet on other Arc cards: "
+             "experimental, text only, no drafting - tell us how it goes in an issue")
+        a.no_vision, a.drafting = True, "off"
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     room = hy4_engine_room(pc)                         # (Windows: what the engine's CUDA gets on each card, measured)
@@ -11809,6 +11873,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     files = hy4_model_step(a, d, quant, fit["layout"], models)   # 5
     if files is None:
         return None
+    if intel:   # (WSL2: files on a Windows drive copied to the Linux disk; the pack then made there)
+        d, files = hy4_intel_wsl(a, d, files, models, quant, fit["layout"])
     vis = hy4_vision_step(a, d, quant, models)
     # a Maya size's drafts: the block where it fits on the main GPU beside the model's own parts at this context
     # (pictures take no VRAM of their own) - a small-card layout has no room for it, and it is not fetched there;
@@ -11821,7 +11887,9 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     usable = float(fit.get("usable") or 0)
     # (the engine loads the block only where its room leaves the start as it is but for the experts' places - the
     #  cache's rows, KV streaming - and counts that room with drafting off too: hy4_mtp_need_gib)
-    if quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
+    if intel:
+        mtp_why = "drafting is not run on Intel GPUs yet"
+    elif quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
         room = hy4_mtp_need_gib(quant, f0)
         if f0["layout"] != HY4_STANDARD:
             mtp_why = (f"the draft block needs about {hy4_mtp_gib():.1f} GB of VRAM beside the model's own parts, "
@@ -11849,7 +11917,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     #  calibration's short A/B at the first start - and until then the faster for this size where it was measured)
     #  The engine loads the drafter only where its room leaves the start as it is but for the experts' places (the
     #  cache's rows, the prompt chunk, KV streaming): elsewhere it decodes without drafts, and the setup says so
-    if how != "mtp" and hy4_dfly2_entry(quant) is not None:
+    if how != "mtp" and hy4_dfly2_entry(quant) is not None and not intel:
         room = hy4_dfly2_need_gib(quant, fit)
         if len(pc["gpus"]) > 1:
             dfly_why = f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})"
@@ -13802,6 +13870,9 @@ def main() -> int:
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
             say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")
+        elif a.backend == "intel" and hy4:
+            say(f"This PC can run {Q.shown('hy4', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
+                f"intel --model {Q.setup_id('hy4', quant)} to set it up.")
         elif a.backend == "intel":
             say(f"This PC can run {IK2_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
                 f"--model {IK2_MODEL_NAME} to set it up.")

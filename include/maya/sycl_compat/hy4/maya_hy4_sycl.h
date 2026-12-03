@@ -52,6 +52,18 @@ inline bool cpu_f16c_avx2() {
     return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx2");
 #endif
 }
+// ---- host: the prompt route's measuring (hy4_model.cu route_add, the Intel copy).  Two windows settle when their
+// break-evens agree within 8 % - or, here, when both put this PC's prompt chunks clearly on one side: the window's
+// typical lane entries a MB of unique experts (its lane turns' entries a call over its streamed turns' MB a call -
+// the same layers' chunks, in turns) at least twice both break-evens, or at most half of both.  On an Arc card the
+// two routes differ several times over (streamed 2.6x the lane's speed on a B580 PC), and the timings of the turns
+// themselves move by more than 8 % from window to window - the route would take both until the windows ran out.
+inline bool route_clear(double lane_entries, double lane_calls, double stream_mb, double stream_calls, double be,
+                        double prev_be) {
+    if (lane_calls <= 0 || stream_calls <= 0 || stream_mb <= 0 || be <= 0 || prev_be <= 0) return false;
+    const double per_mb = (lane_entries / lane_calls) / (stream_mb / stream_calls);
+    return (per_mb >= 2.0 * be && per_mb >= 2.0 * prev_be) || (per_mb <= 0.5 * be && per_mb <= 0.5 * prev_be);
+}
 }  // namespace maya::sycl_compat::hy4
 // Windows' old pointer words (minwindef.h: `far`, `near` as empty macros) - the sources use them as names
 #if defined(_WIN32)
