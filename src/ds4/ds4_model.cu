@@ -19298,10 +19298,21 @@ struct Model::Impl {
     // A window's all-reduce: the pair's VRAM (DS4_HIP_PEER_AR_DECODE) where the group has the window pool - windows of
     // two rows or more, with =2 a single token's too - else the window's ArGroup (AR2 with DS4_AR2_DECODE, the host's
     // otherwise).  The same exact two-rank sums either way.
+    // (window_peer: whether it takes the pair's VRAM - also asked by DS4_AR_POST, whose fused hc_post is AR2's kernel's)
+    bool window_peer(const Dev& d, int n) const {
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        const Group& G = groups[(size_t) d.grp];
+        return G.peer_ar_on && (n > g.dim || peer_window_mode() >= 2);
+#else
+        (void) d;
+        (void) n;
+        return false;
+#endif
+    }
     void window_allreduce(Dev& d, float* buf, int n, int mi, const ArGroup& ag, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         Group& G = groups[(size_t) d.grp];
-        if (G.peer_ar_on && (n > g.dim || peer_window_mode() >= 2)) {
+        if (window_peer(d, n)) {
             // A failed launch cannot silently switch a single rank to another transport.
             if (!allreduce_peer(buf, n, G.peer_ar[(size_t) mi], mi, ++d.ar_seq, s))
                 peer_ar_failed.store(true, std::memory_order_relaxed);
@@ -23608,7 +23619,8 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
+            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
