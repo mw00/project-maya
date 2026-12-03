@@ -2092,7 +2092,26 @@ struct Model::Impl {
         for (const auto& [n, t] : pk.t)
             if (n.compare(0, pre.size(), pre) == 0 && t.type != "BF16" && t.type != "F32" && t.type != "F16")
                 kept += (double) t.bytes + 256;
-        return mtp_block_bytes((double) layer_bytes(g.n_layer), kept) + mtp_rows_bytes(Tc, g.n_embd);
+        return mtp_block_bytes((double) layer_bytes(g.n_layer), kept, mtp_q4k_saved()) + mtp_rows_bytes(Tc, g.n_embd);
+    }
+    // HY4_MTP_Q4K: the MTP block's BF16 routed experts are rounded to Q4_K at load instead of Q8_0 (load_layer's
+    // `q4`), so the plan's room for them is the difference between the two smaller; without it the experts the plan
+    // left on the CPU lane would have fit in the ~1.8 GB the rounding frees
+    double mtp_q4k_saved() const {
+        if (!mtp_q4k_on() || g.n_mtp <= 0 || g.n_expert <= 0) return 0;
+        const int lat = g.n_lat, ff = g.n_ff_exp;
+        if (lat % 256 || ff % 256) return 0;
+        const std::string p = "blk." + std::to_string(g.n_layer) + ".";
+        for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            const Tensor* t = pk.get(p + n);
+            if (!t || t->type != "BF16") return 0;
+        }
+        auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+        auto blob = [&](int type) {
+            const size_t gb = iq::row_bytes(type, lat) * (size_t) ff, db = iq::row_bytes(type, ff) * (size_t) lat;
+            return (double) al(2 * al(gb) + db);
+        };
+        return std::max(0.0, (blob(8) - blob(iq::kQ4_K)) * (double) g.n_expert);
     }
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
