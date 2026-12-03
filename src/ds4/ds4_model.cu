@@ -30,6 +30,7 @@
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
+#include "ds4_loop.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_multi_attn.hpp"
@@ -665,6 +666,8 @@ struct Dev {
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
+    // (a looped core) the anchor's streams and pre, LoopCD's reference streams, the loop kernels' scratch
+    float *lp_anchor = nullptr, *lp_pre = nullptr, *lp_ref = nullptr, *lp_part = nullptr;
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
@@ -1009,6 +1012,9 @@ struct Layer {
     // the window's raw rows (kv, then score) to replay the accepted ones
     uint8_t* ring_bak = nullptr;
     float *c_snap = nullptr, *c_rows = nullptr;
+    std::vector<uint8_t*> lp_win, lp_bak;   // (a looped core layer) pass p's window ring and its backups at p - 1
+    std::array<LoraSite, loop::kSites> lora{};   // (a looped adapter's layer) its LoRA sites, a null a: none
+    bool lora_any = false;
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
     std::vector<std::array<x3::Mat, 3>> vm;     // expert -> its gate, up, down as EXL3 views of its VRAM blob
     std::vector<uint64_t> region_off;           // expert -> file region (offset, bytes, file)
@@ -1158,6 +1164,15 @@ struct Model::Impl {
     std::vector<Dev> devs;
     std::vector<Layer> L;
     std::vector<int> vis;   // the trunk's layer visits a window runs, in order (layer ids)
+    std::vector<int> vis_pass;   // (a looped core) each visit's pass, 0 outside the core
+    // --loop-adapter: the adapter's numbers, the passes a window runs (1: the stock model), the entries on the trunk's GPU
+    loop::Adapter lp;
+    int lp_T = 1;
+    struct LoopEntry {
+        float *gs = nullptr, *gm = nullptr, *a = nullptr, *b = nullptr;
+        bool zero = false;
+    };
+    std::vector<LoopEntry> lp_entry;   // pass q's at q - 1
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
@@ -4247,6 +4262,8 @@ struct Model::Impl {
             if (chunk > 4096) std::fprintf(stderr, "ds4: prompt chunk %d (about %.0f%% of the experts on the CPU lane)\n", chunk, cpu_share * 100.0);
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
+        const bool loop_win = !o.loop_adapter.empty() && o.loop_passes != 1;
+        if (loop_win) chunk = 0;   // (a looped core: prompts in windows)
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
         // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM)
         recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land)) ? 32.0f : 0.0f));
@@ -4254,7 +4271,9 @@ struct Model::Impl {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
             tap_cap = std::max(kWin, 128);
-        } else   // (only as asked for: --prefill-chunk 0, or --tp 1 with --threads off)
+        } else if (loop_win)
+            std::fprintf(stderr, "ds4: prompts run in windows of %d tokens (--loop-adapter)\n", kWin);
+        else   // (only as asked for: --prefill-chunk 0, or --tp 1 with --threads off)
             std::fprintf(stderr,
                          "ds4: prompts run in windows of %d tokens (%s): long prompts prefill far slower than in\n"
                          "     chunks (a 7-GPU RTX 3090 rig, Maya-S read in place: 8K / 32K tokens 115 / 99 tokens/s,\n"
@@ -4328,6 +4347,8 @@ struct Model::Impl {
             if (!expert_layout(l, err)) return false;
         }
 
+        if (!loop_setup(err)) return false;
+
         // the split: each layer's dense weights + its experts, the head on the last GPU
         for (Layer& l : L) {
             const std::string& P = l.name;
@@ -4339,7 +4360,7 @@ struct Model::Impl {
                 b += mat_bytes(P + m);
             for (int gi = 0; gi < g.o_groups; ++gi) b += mat_bytes(P + "attn.wo_a.slice." + std::to_string(gi));
             b += tensor_bytes(P + "hc_attn_fn") + tensor_bytes(P + "hc_ffn_fn") + tensor_bytes(P + "ffn.gate.weight");
-            b += (size_t) g.win * win_rb() + (2u << 20);
+            b += (size_t) g.win * win_rb() + (2u << 20) + loop_bytes(l);
             l.dense_bytes = b;
         }
         const size_t head_b = mat_bytes("head") + (size_t) g.vocab * 4 + (16u << 20);
@@ -4845,6 +4866,7 @@ struct Model::Impl {
                 CK(cudaEventRecord(d.ev_seed, d.st));
             }
         }
+        if (!loop_placed(err)) return false;
         // the dense weights, each device's layers by a thread of its own
         {
             std::vector<std::string> errs(devs.size());
@@ -4861,6 +4883,8 @@ struct Model::Impl {
                     return false;
                 }
         }
+        std::vector<loop::Entry>().swap(lp.entry);   // (on the GPU now: the host's copies given back)
+        std::vector<std::array<loop::Pair, loop::kSites>>().swap(lp.lora);
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
         // the markov steps over a head group of two or more (DS4_MK_SPLIT=0: the lead's whole rows, as before): E
@@ -7228,7 +7252,125 @@ struct Model::Impl {
                  !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
                 return false;
         }
+        if (!loop_alloc(d, l, err)) return false;
         return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
+    }
+
+    // --loop-adapter: the adapter read and checked against the layers' roles, and the visits of a looped window
+    bool loop_setup(std::string& err) {
+        if (o.loop_adapter.empty()) return true;
+        loop::Shapes m;
+        m.dim = g.dim, m.hc = g.hc, m.nl = g.nl, m.q_lora = g.q_lora, m.hd = g.hd, m.heads = g.heads;
+        m.o_groups = g.o_groups, m.o_lora = g.o_lora, m.ff = g.ff;
+        if (!loop::load(o.loop_adapter, m, lp, err)) return false;
+        const auto bad = [&](const std::string& why) {
+            err = "--loop-adapter " + o.loop_adapter + ": " + why;
+            return false;
+        };
+        if (lp.rank != kLoraRank || lp.entry_rank > kEntryRankMax)
+            return bad("LoRA rank " + std::to_string(lp.rank) + ", entry rank " + std::to_string(lp.entry_rank) +
+                       " (the kernels take rank " + std::to_string(kLoraRank) + ", entry rank up to " +
+                       std::to_string(kEntryRankMax) + ")");
+        for (int il = lp.core_first; il < lp.core_end; ++il) {
+            const Layer& l = L[(size_t) il];
+            if (l.kv_src || l.ratio > 1 || l.eg >= 0)
+                return bad("core layer " + std::to_string(il) + " holds a compressor, a KV source or Engram");
+            if (std::find(g.d_targets.begin(), g.d_targets.end(), il) != g.d_targets.end())
+                return bad("core layer " + std::to_string(il) + " is a DSpark tap");
+        }
+        if (!L[(size_t) lp.core_first].ix_src || g.cand_src >= lp.core_first)
+            return bad("the core's first layer takes its selection from an earlier layer");
+        if (o.seqs > 1 || o.part_from > 0 || !o.remote_part.empty())
+            return bad("a looped core runs with --parallel 1 and without the pool");
+        lp_T = o.loop_passes > 0 ? o.loop_passes : lp.passes;
+        std::fprintf(stderr, "ds4: loop adapter %s (%s, digest %.12s): core %d..%d, coda %d..%d, %d passes (trained %d)%s\n",
+                     o.loop_adapter.c_str(), lp.source.c_str(), lp.digest.c_str(), lp.core_first, lp.core_end - 1,
+                     lp.core_end, lp.coda_end - 1, lp_T, lp.passes,
+                     lp_T < 2 ? " - the stock model" : o.loop_cd_omega > 0 ? ", LoopCD on" : "");
+        if (lp_T < 2) {
+            std::vector<loop::Entry>().swap(lp.entry);
+            std::vector<std::array<loop::Pair, loop::kSites>>().swap(lp.lora);
+            return true;
+        }
+        if (o.loop_cd_omega > 0) std::fprintf(stderr, "ds4: LoopCD omega %g before layer %d\n", o.loop_cd_omega, lp.core_end);
+        vis.clear();
+        vis_pass.clear();
+        const auto add = [this](int il, int p) {
+            vis.push_back(il);
+            vis_pass.push_back(p);
+        };
+        for (int il = 0; il < lp.core_end; ++il) add(il, 0);
+        for (int p = 1; p < lp_T; ++p)
+            for (int il = lp.core_first; il < lp.core_end; ++il) add(il, p);
+        for (int il = lp.core_end; il < g.nl; ++il) add(il, 0);
+        if (vis.size() > (size_t) kMaxL) return bad(std::to_string(lp_T) + " passes: more layer visits than a plan holds");
+        return true;
+    }
+    // (a looped core) every trunk layer alone on one GPU, the passes' streams on one device
+    bool loop_placed(std::string& err) const {
+        if (lp_T < 2) return true;
+        for (int il = 0; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            if (l.nm != 1 || l.back || l.dev != L[0].dev) {
+                err = "--loop-adapter needs every trunk layer on one GPU with --tp 1 (layer " + std::to_string(il) +
+                      ": GPU " + std::to_string(l.dev) + ", " + std::to_string(l.nm) + " member(s))";
+                return false;
+            }
+        }
+        return true;
+    }
+    // (a looped adapter) the device bytes layer l adds: pass rings and backups, LoRA sites, at the core's first the entries
+    size_t loop_bytes(const Layer& l) const {
+        if (lp_T < 2 || l.mtp || l.il < lp.core_first) return 0;
+        size_t b = 0;
+        if (l.il < lp.core_end) b += (size_t) (lp_T - 1) * ((size_t) g.win + kWin) * win_rb();
+        for (const loop::Pair& p : lp.lora[(size_t) (l.il - lp.core_first)])
+            if (!p.zero) b += (p.a.size() + p.b.size()) * 4;
+        if (l.il == lp.core_first)
+            for (const loop::Entry& e : lp.entry) b += (e.gs.size() + e.gm.size() + e.a.size() + e.b.size()) * 4;
+        return b;
+    }
+    // (a looped adapter) layer l's pass rings and LoRA sites; at the core's first layer the loop buffers and entries
+    bool loop_alloc(Dev& d, Layer& l, std::string& err) {
+        if (lp_T < 2 || l.mtp || l.il < lp.core_first) return true;
+        if (l.il < lp.core_end) {
+            l.lp_win.assign((size_t) lp_T - 1, nullptr);
+            l.lp_bak.assign(spec_bufs() ? (size_t) lp_T - 1 : 0, nullptr);
+            for (uint8_t*& w : l.lp_win)
+                if (!dalloc(d, w, (size_t) g.win * win_rb(), err, &d.caches)) return false;
+            for (uint8_t*& b : l.lp_bak)
+                if (!dalloc(d, b, (size_t) kWin * win_rb(), err)) return false;
+        }
+        const auto put = [&](float*& p, const std::vector<float>& v) {
+            if (!dalloc(d, p, v.size(), err, &d.weights)) return false;
+            CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+            return true;
+        };
+        const std::array<loop::Pair, loop::kSites>& ps = lp.lora[(size_t) (l.il - lp.core_first)];
+        for (int s = 0; s < loop::kSites; ++s) {
+            const loop::Pair& p = ps[(size_t) s];
+            if (p.zero) continue;   // (a zero B: the projection's bytes as they are)
+            float *a = nullptr, *b = nullptr;
+            if (!put(a, p.a) || !put(b, p.b)) return false;
+            l.lora[(size_t) s] = LoraSite{a, b, p.in, p.out, p.groups};
+            l.lora_any = true;
+        }
+        if (l.il != lp.core_first) return true;
+        const size_t W = kWin, HD = (size_t) g.hc * g.dim;
+        size_t part = entry_part_floats(kWin * g.hc, g.dim, lp.entry_rank);
+        for (const auto& lay : lp.lora)
+            for (const loop::Pair& p : lay) part = std::max(part, lora_part_floats(kWin, p.in, p.groups));
+        if (!dalloc(d, d.lp_anchor, W * HD, err) || !dalloc(d, d.lp_pre, W * 8, err) ||
+            !dalloc(d, d.lp_ref, W * HD, err) || !dalloc(d, d.lp_part, part, err))
+            return false;
+        lp_entry.assign(lp.entry.size(), LoopEntry());
+        for (size_t q = 0; q < lp.entry.size(); ++q) {
+            const loop::Entry& e = lp.entry[q];
+            LoopEntry& de = lp_entry[q];
+            de.zero = e.zero;
+            if (!e.zero && (!put(de.gs, e.gs) || !put(de.gm, e.gm) || !put(de.a, e.a) || !put(de.b, e.b))) return false;
+        }
+        return true;
     }
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
@@ -9404,6 +9546,11 @@ struct Model::Impl {
         const int w = env_tri("DS4_STREAM_WIN"), d = env_tri("DS4_LAND");
         ln_win = w < 0 ? one : w != 0;
         ln_land = d < 0 ? one : d != 0;
+        if (ln_land && !o.loop_adapter.empty() && o.loop_passes != 1) {   // (a looped core)
+            ln_land = false;
+            std::fprintf(stderr, "ds4: landings off (--loop-adapter: a later pass of a window may route to the expert a "
+                                 "landing wrote over)\n");
+        }
         const int r1 = env_tri("DS4_IQ1S_ROWS");   // (1: IQ1_S own multi-token rows off the one-GPU path too)
         gg::iq_cpu_iq1s_rows(r1 < 0 ? one : r1 != 0);
         if (pk.gguf)
@@ -10488,6 +10635,7 @@ struct Model::Impl {
                 Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
                 cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st);
+                for (uint8_t* w : l.lp_win) cudaMemsetAsync(w, 0, (size_t) g.win * win_rb(), d.st);
                 if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
                 if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
             }
@@ -10577,6 +10725,7 @@ struct Model::Impl {
 
     // the checkpoint or mark at or before position limit (the state's tokens agree with a new prompt up to there), or -1
     int best_check(int64_t limit) const {
+        if (lp_T > 1) return -1;   // (a looped core: its pass rings live outside the checkpoints)
         std::vector<int64_t> at(3 + mk.size());
         for (size_t i = 0; i < at.size(); ++i) at[i] = check_at((int) i).pos;
         return latest_point(at, limit, pos);
@@ -10675,6 +10824,10 @@ struct Model::Impl {
     }
 
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
+        if (lp_T > 1) {
+            err = "a looped core's pass rings are kept by no slot";
+            return 0;
+        }
         if (slot_held) {
             err = "it is already set aside";
             return 0;
@@ -10794,6 +10947,10 @@ struct Model::Impl {
     }
 
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
+        if (lp_T > 1) {
+            err = "a looped core's pass rings are kept by no slot";
+            return false;
+        }
         size_t off = 0;
         bool wrote = false, ok = false;
         // a load that stops after some of another conversation's state went into the layers leaves a state no
@@ -17793,8 +17950,11 @@ struct Model::Impl {
         return nj;
     }
     // the shared expert's swiglu on d.sg / d.su (rows of FF) and its down GEMV into d.sh_out: DS4_DECODE_TRIM 1 rounds
-    // the swiglu's output to int8 where it is made, for the GEMV (swiglu_q8, PreQ8); else as before
-    bool shared_down(Dev& d, const Layer& l, int T, int FF, std::string& err) {
+    // the swiglu's output to int8 where it is made, for the GEMV (swiglu_q8, PreQ8); else as before.  lr: a looped
+    // adapter's sites, w1 / w3 onto d.sg / d.su first and w2 onto d.sh_out last
+    bool shared_down(Dev& d, const Layer& l, int T, int FF, std::string& err, const LoraSite* lr = nullptr) {
+        lora(d, lr, loop::kS1, d.x, g.dim, 0, d.sg, FF, 0, T);
+        lora(d, lr, loop::kS3, d.x, g.dim, 0, d.su, FF, 0, T);
         const bool q8 = (decode_trim & 1) && FF % 32 == 0 && T <= kWin && d.shq8 != nullptr;
         gg::PreQ8 pq;
         if (q8) {
@@ -17810,7 +17970,9 @@ struct Model::Impl {
         } else
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, d.st);
         x3::MvJob j = job(l.s2, d.sh, d.sh_out, T, FF, g.dim);
-        return mv_n(d, &j, 1, err, q8 ? &pq : nullptr);
+        if (!mv_n(d, &j, 1, err, q8 ? &pq : nullptr)) return false;
+        lora(d, lr, loop::kS2, d.sh, FF, 0, d.sh_out, g.dim, 0, T);
+        return true;
     }
     // (DS4_HC_FUSE) hc_split_pre_norm's arguments for layer l's attention (ffn false) or FFN: its split weights and
     // norm, the model's constants, these buffers (a decoded token's)
@@ -18700,13 +18862,17 @@ struct Model::Impl {
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
                 Layer& l = member(L[(size_t) il], m);
                 RingBatch& b = rb[(size_t) l.dev];
-                if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
-                    cudaSetDevice(devs[(size_t) l.dev].id);
-                    ring_restore(l.win, l.ring_bak, p0, g.win, keep, T, g.hd, devs[(size_t) l.dev].st);
-                    continue;
+                for (size_t r = 0; r <= l.lp_bak.size(); ++r) {   // (a looped core layer: each pass's ring too)
+                    uint8_t* ring = r == 0 ? l.win : l.lp_win[r - 1];
+                    uint8_t* bak = r == 0 ? l.ring_bak : l.lp_bak[r - 1];
+                    if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
+                        cudaSetDevice(devs[(size_t) l.dev].id);
+                        ring_restore(ring, bak, p0, g.win, keep, T, g.hd, devs[(size_t) l.dev].st);
+                        continue;
+                    }
+                    b.ring[b.n] = ring;
+                    b.bak[b.n++] = bak;
                 }
-                b.ring[b.n] = l.win;
-                b.bak[b.n++] = l.ring_bak;
             }
         for (size_t di = 0; di < devs.size(); ++di)
             if (rb[di].n > 0) {
@@ -22618,6 +22784,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
             }
+            if (!loop_visit(devs[(size_t) l.dev], v, T, err)) return false;
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
             if (!layer(l, 0, p0, T, wplan, (int) v, err)) return false;
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
@@ -22738,6 +22905,7 @@ struct Model::Impl {
                 }
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
+            if (!loop_visit(d, v, T, err)) return false;
             if (mi == 0 && !tap(d, il, T, err)) return false;
             if (!layer(L0, mi, p0, T, wp, (int) v, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
@@ -22782,6 +22950,7 @@ struct Model::Impl {
     // buffers), or a multi step row's own conversation's (--parallel)
     struct AttnSeq {
         uint8_t* win = nullptr;
+        uint8_t* bak = nullptr;   // a verify window's ring backups
         float *c_kv = nullptr, *c_score = nullptr;
         std::vector<uint8_t*>* ckv = nullptr;   // [device]: the layer's source's compressed KV (null: none)
         std::vector<uint8_t*>* ik = nullptr;    // [device]: its index keys' source's
@@ -22789,6 +22958,7 @@ struct Model::Impl {
     AttnSeq attn_bound(Layer& l) {
         AttnSeq A;
         A.win = l.win;
+        A.bak = l.ring_bak;
         A.c_kv = l.c_kv;
         A.c_score = l.c_score;
         A.ckv = l.src >= 0 ? &srcs[(size_t) l.src].ckv : nullptr;
@@ -22801,6 +22971,7 @@ struct Model::Impl {
         const size_t k = (size_t) sq_base[(size_t) L0.il] + (size_t) mi;
         AttnSeq A;
         A.win = q.win[k];
+        A.bak = l.ring_bak;
         A.c_kv = q.c_kv[k];
         A.c_score = q.c_score[k];
         A.ckv = l.src >= 0 ? &q.ckv[(size_t) l.src] : nullptr;
@@ -23045,13 +23216,13 @@ struct Model::Impl {
         d.q_fin_on = false;
         if (!(kv_one && !l.mtp &&
               kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk,
-                      spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr, s, qp ? d.q : nullptr,
+                      spec_win ? A.bak + (size_t) r0 * win_rb() : nullptr, s, qp ? d.q : nullptr,
                       qp ? d.q_fin_n : 0, HD, qp ? &d.q_fin : nullptr))) {
             if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s);
             ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
             finish(kvr, T, HD, HD, fk, s);
             if (!l.mtp)
-                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? A.bak + (size_t) r0 * win_rb() : nullptr);
         }
         AttnRows ar;
         for (int t = 0; t < T; ++t) {
@@ -23276,6 +23447,46 @@ struct Model::Impl {
         return true;
     }
 
+    // attn_bound with pass p's ring and backups of a looped core layer
+    AttnSeq attn_pass(Layer& l, int pass) {
+        AttnSeq A = attn_bound(l);
+        if (pass > 0) {
+            A.win = l.lp_win[(size_t) pass - 1];
+            A.bak = l.lp_bak.empty() ? nullptr : l.lp_bak[(size_t) pass - 1];
+        }
+        return A;
+    }
+    // layer l's LoRA sites in pass `pass` of a looped window: the core's from pass 1 on, the coda's always (null: none)
+    const LoraSite* loop_lora(const Layer& l, int pass) const {
+        return l.lora_any && (l.il >= lp.core_end || pass >= 1 || lp.control) ? l.lora.data() : nullptr;
+    }
+    // site s's LoRA delta onto y (lr null, or the site unbound: nothing)
+    void lora(Dev& d, const LoraSite* lr, int site, const float* x, long long ldx, long long x_gs, float* y,
+              long long ldy, long long y_gs, int T) const {
+        if (lr == nullptr || lr[site].a == nullptr) return;
+        lora_add(lr[site], lp.scale, x, ldx, x_gs, y, ldy, y_gs, T, d.lp_part, d.st);
+    }
+    // (a looped core) before visit v: the anchor kept ahead of pass 0, a later pass's entry, LoopCD ahead of the coda
+    bool loop_visit(Dev& d, size_t v, int T, std::string& err) {
+        if (lp_T < 2) return true;
+        const int il = vis[v], p = vis_pass[v];
+        cudaStream_t s = d.st;
+        const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4;
+        if (il == lp.core_first && p == 0) {
+            CK(cudaMemcpyAsync(d.lp_anchor, d.h, nh, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(d.lp_pre, d.pre, np, cudaMemcpyDeviceToDevice, s));
+        } else if (il == lp.core_first) {
+            if (p == lp_T - 1 && o.loop_cd_omega > 0) CK(cudaMemcpyAsync(d.lp_ref, d.h, nh, cudaMemcpyDeviceToDevice, s));
+            const LoopEntry& e = lp_entry[(size_t) std::min(p, lp.passes - 1) - 1];
+            if (e.zero) CK(cudaMemcpyAsync(d.h, d.lp_anchor, nh, cudaMemcpyDeviceToDevice, s));
+            else
+                loop_entry(d.lp_anchor, d.h, T * g.hc, g.hc, g.dim, e.gs, e.gm, e.a, e.b, lp.entry_rank, d.h, d.lp_part, s);
+            CK(cudaMemcpyAsync(d.pre, d.lp_pre, np, cudaMemcpyDeviceToDevice, s));
+        } else if (il == lp.core_end && o.loop_cd_omega > 0)
+            loop_cd(d.h, d.lp_ref, o.loop_cd_omega, T * g.hc, g.dim, d.h, s);
+        return true;
+    }
+
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
     // (v: the layer's slot in wp - the trunk's visit index, the drafter's layer id)
@@ -23285,6 +23496,8 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int nm = L0.nm;
+        const int pass = l.mtp || vis_pass.empty() ? 0 : vis_pass[(size_t) v];   // (a looped core: the visit's pass)
+        const LoraSite* lr = loop_lora(l, pass);
         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
         // window's rows too)
         const bool fuse = hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin));
@@ -23360,6 +23573,8 @@ struct Model::Impl {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
             if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
+            lora(d, lr, loop::kWqA, d.x, D, 0, d.qr, g.q_lora, 0, T);
+            lora(d, lr, loop::kWkv, d.x, D, 0, d.kvr, HD, 0, T);
         }
         Finish fq;
         fq.w = l.q_norm;
@@ -23379,6 +23594,7 @@ struct Model::Impl {
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
+            lora(d, lr, loop::kWqB, d.qr, g.q_lora, 0, d.q, HQ, 0, T);
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
@@ -23405,7 +23621,7 @@ struct Model::Impl {
                 }
         }
         if (wp.nrow == 0) {
-            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_pass(l, pass), err)) return false;
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
             if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
             if (!multi_put(l, mi, d, wp, err)) return false;
@@ -23425,7 +23641,9 @@ struct Model::Impl {
             for (int gi = 0; gi < OG; ++gi)
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
+            lora(d, lr, loop::kWoA, d.o, HQ, per, d.oa, (long long) OG * g.o_lora, g.o_lora, T);
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            lora(d, lr, loop::kWoB, d.oa, (long long) OG * g.o_lora, 0, d.ao, D, 0, T);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
@@ -23558,7 +23776,7 @@ struct Model::Impl {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
             }
-            if (!shared_down(d, l, T, FF, err)) return false;
+            if (!shared_down(d, l, T, FF, err, lr)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
@@ -23750,7 +23968,7 @@ struct Model::Impl {
             x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)};
             if (!mv_n(d, js, 2, err, ffn_q8)) return false;
         }
-        if (!shared_down(d, l, T, g.ff, err)) return false;
+        if (!shared_down(d, l, T, g.ff, err, lr)) return false;
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
