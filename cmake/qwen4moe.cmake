@@ -29,7 +29,9 @@ if(MAYA_QWEN4MOE)
     target_compile_options(q4_core PRIVATE /W4 /permissive- /utf-8)
     target_compile_definitions(q4_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   else()
-    target_compile_options(q4_core PRIVATE -Wall -Wextra)
+    # -ffp-contract=off: no fused a*b+c, so the CPU reference rounds like the specification (bit-exact decoders,
+    # the same results on x86 and ARM)
+    target_compile_options(q4_core PRIVATE -Wall -Wextra -ffp-contract=off)
   endif()
 
   set(_q4_backend_libs "")
