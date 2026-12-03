@@ -4732,6 +4732,9 @@ class Service:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
+        if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
+            reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
         room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
         return (budget + grace, budget) if grace > 0 else (budget, None)
@@ -7902,7 +7905,7 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
