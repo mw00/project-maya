@@ -931,6 +931,10 @@ struct Glm5Model::FastState {
         float* wh = nullptr;                // EXL3: [tmax * 8][n_ff] each entry's h (F32)
         unsigned long long* grp_ptr = nullptr;
         int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
+        unsigned long long* grp_ptr2 = nullptr;
+        int *grp_start2 = nullptr, *grp_ent2 = nullptr, *n_groups2 = nullptr;
+        cudaStream_t fetch_s = nullptr;
+        cudaEvent_t ev_routed = nullptr, ev_fetched = nullptr;
         float* hc_part = nullptr;           // [tmax][hc_part_n]: each token's own hc partials (win_hc_rows: the
         size_t hc_part_n = 0;               // window's tokens' hyper-connections in one launch, gf::hc_rows)
         uint8_t* hc_ctr = nullptr;          // [tmax] barrier counters 64 bytes apart, zeroed once
@@ -1031,6 +1035,7 @@ struct Glm5Model::FastState {
     bool timing = false;
     bool ram_resident = false;   // MAYA_GLM_RAM_RESIDENT=1 / --glm-ram-resident: the RAM tier holds EVERY expert
                                  // VRAM does not, nothing ever drops to disk; the start fails if the tier is small
+    bool ram_resident_warm = false;   // true once the post-warm check confirms every expert is in VRAM or pinned RAM
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)

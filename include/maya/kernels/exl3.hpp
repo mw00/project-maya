@@ -166,6 +166,8 @@ struct WinArgs {
     const unsigned* wait_ptr = nullptr;
     unsigned wait_val = 0;
     int max_groups = 0;
+    bool do_experts = true;
+    bool do_combine = true;
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does
