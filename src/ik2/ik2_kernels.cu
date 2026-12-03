@@ -9196,8 +9196,7 @@ void down_q8(sycl::queue& q, const uint8_t* const* blob, int S, size_t off_down,
 // heads' running sums in registers; the first sub-group folds the four rows of each head.  A head's arithmetic is the
 // portable kernel's term by term (a lane's four products, the lanes folded 16, 8, 4, 2, 1, a row's running softmax in
 // the order of its keys, the rows folded 0, 1, 2, 3): its bits.  IK2_XE_ATTN: the heads a thread carries (1 to 4,
-// 0: the portable kernel; unset: a group's heads up to 4, the portable kernel where a group is one head - nothing to
-// share there, and the narrow rows alone were measured slower).
+// 0: the portable kernel; unset: attn_tile_heads below, the default).
 inline int& attn_heads_ref() {
     static int v = env_int("IK2_XE_ATTN", -1);
     return v;
@@ -9299,6 +9298,213 @@ void attn_split_heads(sycl::queue& q, const float* qv, const float* r, const KV*
         }
     });
 }
+// The default (IK2_XE_ATTN unset): a token's attention in tiles of 16 keys.  A work-group is a chunk for HS heads of
+// one K / V group, a sub-group of 16 threads its keys 16 at a time (tiles w, w + NSG, .. of the chunk), a thread a
+// key of the tile: it reads the key's whole K row and takes the HS dot products by itself - the query's 128 values
+// a head held 8 a thread and broadcast from the thread holding them - so a logit needs no sum across lanes.  The
+// softmax runs a tile at a time: one maximum across the sub-group, one rescale of the running sums and one exp a
+// thread per head and tile.  Then P V: a thread owns 8 of the 128 values of each head and reads them from the
+// tile's 16 V rows (one coalesced row a key), the 16 weights broadcast from their threads.  The K and V words of a
+// tile are read at its start, together.  An FP8 byte is read as FP16 times 2^-8 (e4m3x4_h4_s8's halves; 0x7F, which
+// no cache holds, comes out finite), the 2^8 in the logit scale and in the output - exact.  A head's sums run in
+// another order than the kernels above: the same values to float rounding.  Needs 16-byte aligned caches.
+template <class KV>
+struct XeTileKv;
+__forceinline__ sycl::float2 h2_f2(uint32_t u) { return sycl::bit_cast<sycl::half2>(u).convert<float>(); }
+template <>
+struct XeTileKv<uint8_t> {   // a word's 4 values, times 2^-8
+    static constexpr int kVals = 4;
+    static constexpr float kScale = 256.0f;
+    static __forceinline__ void dec(uint32_t w, float (&f)[4]) {
+        const uint32_t ev = ((w << 8) & 0x80008000u) | ((w << 7) & 0x3F803F80u);   // (bytes 0 and 2)
+        const uint32_t od = (w & 0x80008000u) | ((w >> 1) & 0x3F803F80u);          // (1 and 3)
+        const sycl::float2 e = h2_f2(ev), d = h2_f2(od);
+        f[0] = e[0], f[1] = d[0], f[2] = e[1], f[3] = d[1];
+    }
+};
+template <>
+struct XeTileKv<uint16_t> {   // a word's 2 values
+    static constexpr int kVals = 2;
+    static constexpr float kScale = 1.0f;
+    static __forceinline__ void dec(uint32_t w, float (&f)[2]) {
+        const sycl::float2 e = h2_f2(w);
+        f[0] = e[0], f[1] = e[1];
+    }
+};
+// a kernel of 16-thread sub-groups; GRF 256: in the large register file (0: the compiler's choice)
+template <class F, unsigned GRF>
+struct XeKernel {
+    F f;
+    void operator()(sycl::nd_item<2> it) const { f(it); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace sx = sycl::ext::oneapi::experimental;
+        if constexpr (GRF > 0)
+            return sx::properties{sx::sub_group_size<16>, sycl::ext::intel::experimental::grf_size<GRF>};
+        else
+            return sx::properties{sx::sub_group_size<16>};
+    }
+};
+template <class KV, int HS, int NSG>
+void attn_tile_heads(sycl::queue& q, const float* qv, const float* r, const KV* kc, const KV* vc, int kv_cap, int H,
+                     int Hkv, int P, float qk_scale, const float* proj, int d_rel, int extent, int window,
+                     float* part, const int* pos_d) {
+    using C = XeTileKv<KV>;
+    constexpr int NV = C::kVals, KW = 128 / NV / 4, VW = 8 / NV;   // (a K row in 4-word loads; a thread's V words)
+    using kvec = sycl::vec<uint32_t, 4>;
+    using vvec = sycl::vec<uint32_t, VW>;
+    // (the K / V groups the fastest of the work-groups' order: the work-groups running together read whole rows)
+    const sycl::nd_range<2> rg({(size_t) P, (size_t) (H / HS) * NSG * 16}, {1, (size_t) NSG * 16});
+    auto body = [=](sycl::nd_item<2> it) {
+        const auto sub = it.get_sub_group();
+        const int lane = (int) sub.get_local_linear_id(), w = (int) sub.get_group_linear_id();
+        const int h0 = (int) it.get_group(1) * HS, p = (int) it.get_group(0);
+        const int qpos = *pos_d;
+        const int k0 = window < (1 << 30) ? (qpos - window + 1 > 0 ? qpos - window + 1 : 0) : 0;
+        const int nk = qpos + 1 - k0;
+        const int g = h0 / (H / Hkv), KD = Hkv * 128;
+        const int len = (nk + P - 1) / P, j0 = p * len, j1 = nk < j0 + len ? nk : j0 + len;
+        const float ls = qk_scale * C::kScale;
+        float qr[HS][8], o[HS][8], m[HS], l[HS];
+#pragma unroll
+        for (int i = 0; i < HS; ++i) {
+            const float* qh = qv + (size_t) (h0 + i) * 128 + lane * 8;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) qr[i][e] = qh[e], o[i][e] = 0.0f;
+            m[i] = -INFINITY, l[i] = 0.0f;
+        }
+        const KV* kg = kc + (size_t) g * 128;
+        const KV* vg = vc + (size_t) g * 128 + lane * 8;
+        for (int t0 = j0 + 16 * w; t0 < j1; t0 += 16 * NSG) {
+            const int jl = t0 + 15 < j1 - 1 ? t0 + 15 : j1 - 1;     // (the tile's last key)
+            const int pos = k0 + (t0 + lane < jl ? t0 + lane : jl);  // (past the chunk: its last key again, weight 0)
+            const int dist = qpos - pos;
+            const bool ok = t0 + lane <= jl && dist >= 0 && dist < window;
+            // the K row of the thread's key, the V words of its 8 values of each of the tile's keys
+            const size_t off = (size_t) (kv_cap > 0 ? pos % kv_cap : pos) * KD;
+            const kvec* kp = (const kvec*) (kg + off);
+            kvec kw[KW];
+#pragma unroll
+            for (int c = 0; c < KW; ++c) kw[c] = kp[c];
+            vvec vw[16];
+#pragma unroll
+            for (int k = 0; k < 16; ++k) vw[k] = *(const vvec*) (vg + sycl::select_from_group(sub, off, k));
+            float a0[HS], a1[HS];
+#pragma unroll
+            for (int i = 0; i < HS; ++i) a0[i] = a1[i] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < KW; ++c) {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    float f[NV];
+                    C::dec(kw[c][u], f);
+#pragma unroll
+                    for (int e = 0; e < NV; ++e) {
+                        const int d = (c * 4 + u) * NV + e;
+#pragma unroll
+                        for (int i = 0; i < HS; ++i) {
+                            const float qd = sycl::select_from_group(sub, qr[i][d & 7], d >> 3);
+                            if (e & 1) a1[i] = sycl::fma(qd, f[e], a1[i]);
+                            else a0[i] = sycl::fma(qd, f[e], a0[i]);
+                        }
+                    }
+                }
+            }
+            float s[HS];
+#pragma unroll
+            for (int i = 0; i < HS; ++i) s[i] = (a0[i] + a1[i]) * ls;
+            if (qpos - (k0 + jl) < extent && dist < extent) {   // (the relative bias: the tile's nearest keys)
+                float b[HS];
+#pragma unroll
+                for (int i = 0; i < HS; ++i) b[i] = 0.0f;
+                for (int e = 0; e < d_rel; ++e) {
+                    const float pe = proj[(size_t) dist * d_rel + e];
+#pragma unroll
+                    for (int i = 0; i < HS; ++i) b[i] += r[(size_t) (h0 + i) * d_rel + e] * pe;
+                }
+#pragma unroll
+                for (int i = 0; i < HS; ++i) s[i] += b[i];
+            }
+            float pr[HS];
+#pragma unroll
+            for (int i = 0; i < HS; ++i) {
+                const float x = ok && s[i] > -INFINITY ? s[i] : -INFINITY;   // (a NaN logit: the key skipped)
+                const float mt = sycl::reduce_over_group(sub, x, sycl::maximum<float>());
+                pr[i] = 0.0f;
+                if (mt > -INFINITY) {
+                    const float mn = fmaxf(m[i], mt);
+                    const float al = m[i] == -INFINITY ? 0.0f : expf(m[i] - mn);
+                    pr[i] = expf(x - mn);
+                    m[i] = mn;
+                    l[i] = l[i] * al + pr[i];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) o[i][e] *= al;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                float f[8];
+#pragma unroll
+                for (int u = 0; u < VW; ++u) {
+                    float fu[NV];
+                    C::dec(vw[k][u], fu);
+#pragma unroll
+                    for (int e = 0; e < NV; ++e) f[u * NV + e] = fu[e];
+                }
+#pragma unroll
+                for (int i = 0; i < HS; ++i) {
+                    const float pk = sycl::select_from_group(sub, pr[i], k);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) o[i][e] = sycl::fma(pk, f[e], o[i][e]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < HS; ++i) l[i] = sycl::reduce_over_group(sub, l[i], sycl::plus<float>());
+        if constexpr (NSG == 1) {
+#pragma unroll
+            for (int i = 0; i < HS; ++i) {
+                float* pp = part + ((size_t) (h0 + i) * P + p) * 130;
+                if (lane == 0) pp[0] = m[i], pp[1] = l[i];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) pp[2 + lane * 8 + e] = o[i][e] * C::kScale;
+            }
+        } else {
+            auto lm = sycl::ext::oneapi::group_local_memory_for_overwrite<float[NSG][HS][130]>(it.get_group());
+            float (&sm)[NSG][HS][130] = *lm;   // (a sub-group, a head: its maximum, its sum, its 128 values)
+#pragma unroll
+            for (int i = 0; i < HS; ++i) {
+                if (lane == 0) sm[w][i][0] = m[i], sm[w][i][1] = l[i];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sm[w][i][2 + lane * 8 + e] = o[i][e];
+            }
+            sycl::group_barrier(it.get_group());
+            if (w) return;
+#pragma unroll
+            for (int i = 0; i < HS; ++i) {
+                float M = sm[0][i][0];
+#pragma unroll
+                for (int u = 1; u < NSG; ++u) M = fmaxf(M, sm[u][i][0]);
+                float sum = 0.0f, t[8] = {};
+                if (M > -INFINITY) {
+#pragma unroll
+                    for (int u = 0; u < NSG; ++u) {
+                        if (sm[u][i][0] == -INFINITY) continue;
+                        const float f = expf(sm[u][i][0] - M);
+                        sum += sm[u][i][1] * f;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) t[e] += sm[u][i][2 + lane * 8 + e] * f;
+                    }
+                }
+                float* pp = part + ((size_t) (h0 + i) * P + p) * 130;
+                if (lane == 0) pp[0] = M, pp[1] = sum;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) pp[2 + lane * 8 + e] = t[e] * C::kScale;
+            }
+        }
+    };
+    // (FP16: a tile's 128 words a thread - in the large register file, else spilled)
+    q.parallel_for(rg, XeKernel<decltype(body), sizeof(KV) == 2 ? 256u : 0u>{body});
+}
 // the heads a thread carries for H heads on Hkv K / V heads: IK2_XE_ATTN, down to a divisor of a group's heads
 inline int attn_heads(int H, int Hkv, int d_rel) {
     int hs = attn_heads_ref();
@@ -9314,9 +9520,43 @@ template <class KV>
 bool attn_split_launch(cudaStream_t s, const float* qv, const float* r, const KV* kc, const KV* vc, int kv_cap, int H,
                        int Hkv, int P, float qk_scale, const float* proj, int d_rel, int extent, int window,
                        float* part, const int* pos_d) {
+    sycl::queue& xq = maya::sycl_compat::queue_of(s);
+    if (attn_heads_ref() < 0 && Hkv > 0 && H % Hkv == 0 && (((uintptr_t) kc | (uintptr_t) vc) & 15) == 0) {
+        int hs = 4;   // (a group's heads, up to 4 a work-group)
+        while (hs > 1 && (H / Hkv) % hs) --hs;
+        // the sub-groups a chunk: 2, 4, 8 while the launch has fewer than 4 a vector engine of the card (B580: 160,
+        // 640) and a chunk that many tiles - the layers with a window, few chunks of few keys (Inkling 2 Mini:
+        // 8 x 16 chunks of 64 keys, 4 sub-groups a chunk); one for the layers without (8 x 128 chunks)
+        static const int eus = (int) xq.get_device().get_info<sycl::info::device::max_compute_units>();
+        const int tiles = window < (1 << 30) ? ((window + P - 1) / P + 15) / 16 : 1 << 30;
+        int nsg = 1;
+        while (nsg < 8 && H / hs * P * nsg < 4 * eus && nsg * 2 <= tiles) nsg *= 2;
+        timed(xq, "a token's attention, keys in tiles of 16 (a thread a key)", [&] {
+#define IK2_XE_TILE(HS_)                                                                                          \
+    do {                                                                                                         \
+        if (nsg == 8)                                                                                            \
+            attn_tile_heads<KV, HS_, 8>(xq, qv, r, kc, vc, kv_cap, H, Hkv, P, qk_scale, proj, d_rel, extent,     \
+                                        window, part, pos_d);                                                    \
+        else if (nsg == 4)                                                                                       \
+            attn_tile_heads<KV, HS_, 4>(xq, qv, r, kc, vc, kv_cap, H, Hkv, P, qk_scale, proj, d_rel, extent,     \
+                                        window, part, pos_d);                                                    \
+        else if (nsg == 2)                                                                                       \
+            attn_tile_heads<KV, HS_, 2>(xq, qv, r, kc, vc, kv_cap, H, Hkv, P, qk_scale, proj, d_rel, extent,     \
+                                        window, part, pos_d);                                                    \
+        else                                                                                                     \
+            attn_tile_heads<KV, HS_, 1>(xq, qv, r, kc, vc, kv_cap, H, Hkv, P, qk_scale, proj, d_rel, extent,     \
+                                        window, part, pos_d);                                                    \
+    } while (0)
+            if (hs == 4) IK2_XE_TILE(4);
+            else if (hs == 3) IK2_XE_TILE(3);
+            else if (hs == 2) IK2_XE_TILE(2);
+            else IK2_XE_TILE(1);
+#undef IK2_XE_TILE
+        });
+        return true;
+    }
     const int hs = attn_heads(H, Hkv, d_rel);
     if (!hs) return false;
-    sycl::queue& xq = maya::sycl_compat::queue_of(s);
     timed(xq, "a token's attention, a key read once for a group's heads", [&] {
         if (hs == 4)
             attn_split_heads<KV, 4>(xq, qv, r, kc, vc, kv_cap, H, Hkv, P, qk_scale, proj, d_rel, extent, window, part,
