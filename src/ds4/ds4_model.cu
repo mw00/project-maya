@@ -16601,9 +16601,10 @@ struct Model::Impl {
     // while that shortens the longer side) and publishes the pair's share before the lane starts on the rest; each member
     // reads its share's parts in place through the window path (their down before the wait for the lane's answer), as it
     // reads a VRAM expert, and the MoE all-reduce sums the halves.  1: that split; 2: every CPU-lane expert to the pair
-    // (tests: no CPU lane in decode); 0 / unset: off.  Needs DS4_EXL3_PACKED_HOST=1 (the members' GPU-ready parts in each
-    // host slot), the CPU lane's experts pinned (--prefill-chunk > 0) and host pointers the GPUs can use (Linux): the load
-    // refuses otherwise.  MAYA_DS4_TPS_GPU_MS (0.27): a streamed expert's time on the pair; MAYA_DS4_TPS_CPU_MS (0.26):
+    // (tests: no CPU lane in decode); 0 / unset: off.  Needs an EXL3 pack with DS4_EXL3_PACKED_HOST=1 (the members'
+    // GPU-ready parts in each host slot), the CPU lane's experts copied into RAM (--mmap-experts off, or auto where it
+    // copies them all) and pinned (--prefill-chunk > 0), and host pointers the GPUs can use (Linux): the load refuses
+    // otherwise.  MAYA_DS4_TPS_GPU_MS (0.27): a streamed expert's time on the pair; MAYA_DS4_TPS_CPU_MS (0.26):
     // the lane's time for one expert of one token to start with (then learned from its calls); MAYA_DS4_TPS_REPORT_S (60):
     // a stats line on stderr at most this often while decoding.
     int tps_mode = 0;
@@ -16637,13 +16638,27 @@ struct Model::Impl {
 #else
         const bool hip = false;
 #endif
+        // (the CPU lane's experts the load left in the model's files: its plan, not the flag - --mmap-experts auto
+        //  copies them all where the RAM holds them, and then none is read in place; a GGUF's copies may be a part)
+        size_t in_place = 0;
+        if (file_experts)
+            for (const Layer& l : L)
+                for (int e = 0; e < l.n_exp; ++e)
+                    in_place += l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) ? 1 : 0;
         if (hip) why = "CUDA builds only so far (the in-place reads of pinned host memory are not measured on HIP)";
+        else if (pk.gguf)   // (its experts never get packed host slots: DS4_EXL3_PACKED_HOST is an EXL3 pack's)
+            why = "a GGUF pack - the pair streams an EXL3 pack's experts only (DS4_EXL3_PACKED_HOST's GPU-ready parts)";
         else if (!host_pinned) why = "the CPU lane's experts are not pinned (--prefill-chunk 0, or the OS refused)";
         else if (!zc_host_ptr()) why = "a GPU cannot use the pinned pages' host addresses";
         else if (helper_id >= 0 || rh_lead) why = "a helper GPU";
         else if (lane_par) why = "MAYA_DS4_LANE_PARITY";
         else if (store) why = "the RAM store";
-        else if (file_experts) why = "in-place experts (--mmap-experts on)";
+        else if (in_place > 0)
+            why = std::to_string(in_place) + " of the CPU lane's experts are read in place from the model's files (" +
+                  (o.mmap_experts > 0    ? "--mmap-experts on"
+                   : o.mmap_experts == 0 ? "--mmap-experts off: the RAM holds only part of them"
+                                         : "--mmap-experts auto: the RAM does not hold them all") +
+                  "); the pair streams copies in RAM only: --mmap-experts off, or auto where it copies them all";
         tps_layer.assign(L.size(), 0);
         int n_on = 0, nm_max = 1;
         size_t part_b = 0;

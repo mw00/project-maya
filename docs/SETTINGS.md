@@ -1971,7 +1971,7 @@ start without it only as they do whenever experts move between the CPU lane and 
 
 | Setting | Default | Effect |
 |---|---|---|
-| `MAYA_DS4_TPS` | off (`0`) | `1`: the split above. `2`: every CPU-lane expert of a decode request to the pair (tests: on the measured machine no faster than the CPU lane alone - the split is what pays). Needs `DS4_EXL3_PACKED_HOST=1` (the members' GPU-ready parts in each host slot), the CPU lane's experts pinned (`--prefill-chunk` above 0, and the OS lets them all be locked), GPUs that can use the pinned pages' host addresses, a CUDA build, and no helper GPU, lane parity, RAM store or in-place experts: otherwise the load stops and says which. The DSpark drafter's blocks (on one GPU) are never streamed |
+| `MAYA_DS4_TPS` | off (`0`) | `1`: the split above. `2`: every CPU-lane expert of a decode request to the pair (tests: on the measured machine no faster than the CPU lane alone - the split is what pays). Needs an EXL3 pack with `DS4_EXL3_PACKED_HOST=1` (the members' GPU-ready parts in each host slot), the CPU lane's experts copied into RAM (`--mmap-experts off`, or `auto` where it copies them all) and pinned (`--prefill-chunk` above 0, and the OS lets them all be locked), GPUs that can use the pinned pages' host addresses, a CUDA build, and no helper GPU, lane parity or RAM store: otherwise the load stops and says which. The DSpark drafter's blocks (on one GPU) are never streamed |
 | `MAYA_DS4_TPS_GPU_MS` | `0.27` | a streamed expert's time on the pair, ms (each member reads its half over its own link: 6.7 MB at ~26 GB/s on PCIe 4.0 x16) |
 | `MAYA_DS4_TPS_CPU_MS` | `0.26` | the CPU lane's time for one expert of one token to start with, ms; then learned from the lane's own calls |
 | `MAYA_DS4_TPS_REPORT_S` | `60` | at most this often while decoding, a `ds4 TPS:` line on stderr: requests, CPU-lane experts, how many streamed, the lane's time a call and a single-token expert |
@@ -1985,7 +1985,7 @@ DeepSeek-V4.1-Flash EXL3 2.9 bpw at `--tp 2 --parallel 2` with DSpark:
   alternating over four starts): decode median 94.1 against 65.6 tok/s, total decode time 134.4 against 189.6 s
   (-29%); the prompt read unchanged (3,012-3,117 tok/s either way).
 - **Two requests at once** (two fresh 32K prompts released together, 2,048 tokens each; the same batches without and
-  with it, alternating starts): 45.1 ??? 59.7 tok/s aggregate (+32%; +22%, +33%, +43% by batch), the first tokens
+  with it, alternating starts): 45.1 -> 59.7 tok/s aggregate (+32%; +22%, +33%, +43% by batch), the first tokens
   unchanged.
 - **16-token verify windows:** 56-65% faster.
 - **Quality:** KL divergence against the same start without it is 0.0142 nats, equal to that start's own pass-to-pass
