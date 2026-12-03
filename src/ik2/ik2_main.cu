@@ -3255,8 +3255,9 @@ bool g_graph_full = false;  // the card has no device memory left for one more g
 bool graph_exec(FastGraph& G) {
     size_t fr = 0, tot = 0;
     const bool low = cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < ((size_t) 256 << 20);
+    cudaError_t e = cudaErrorMemoryAllocation;
     if (!low) {
-        const cudaError_t e = cudaGraphInstantiate(&G.exec, G.graph, 0);
+        e = cudaGraphInstantiate(&G.exec, G.graph, 0);
         if (e == cudaSuccess) return true;
         if (e != cudaErrorMemoryAllocation) CU(e);
         (void) cudaGetLastError();
@@ -3264,7 +3265,8 @@ bool graph_exec(FastGraph& G) {
     cudaGraphDestroy(G.graph);
     G.graph = nullptr, G.exec = nullptr;
     if (!g_graph_full)
-        std::fprintf(stderr, "maya-ik2: no device memory left for more CUDA graphs: the other steps run one by one\n");
+        std::fprintf(stderr, "maya-ik2: no CUDA graph could be instantiated (%s): the other steps run one by one\n",
+                     low ? "the card is low on memory" : cudaGetErrorString(e));
     g_graph_full = true;
     return false;
 }
@@ -5725,6 +5727,20 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         }
     }
     const bool part = part_setup(M, tier, us);   // (IK2_PART: every expert in host memory fetched in parts by every GPU)
+    if (!part && g_n_peer > 0)
+        std::printf("note: the split's parts are off - host-memory experts are fetched whole by one GPU each (%s)\n",
+                    (getenv("IK2_PART") && std::atoi(getenv("IK2_PART")) == 0) ? "IK2_PART=0"
+                        : "no mutual peer access (or a build/alignment constraint)");
+#ifdef MAYA_USE_HIP
+    if (g_n_peer > 0) {
+        const char* tg = getenv("IK2_TWO_GRAPH");
+        std::printf("AMD split (experimental): %d peer GPU(s); link: %s; parts: %s; mail: off (NVIDIA-only); "
+                    "lane parity: off (RDNA); IK2_TWO_GRAPH: %s\n",
+                    g_n_peer, g_peer[0].link.say.c_str(), g_mpart.on ? "on" : "off",
+                    tg && *tg ? tg : "default (on only if IK2_PART and every link is a peer copy)");
+        std::fflush(stdout);
+    }
+#endif
     // the peers' token tables: their own blocks, kFetchHere for the experts they fetch
     for (int p = 0; p < g_n_peer; ++p) {
         TwoGpu& T = g_peer[p];
