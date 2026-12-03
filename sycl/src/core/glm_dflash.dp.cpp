@@ -25,6 +25,7 @@
 #include "glm_fast_state.hpp"
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 
@@ -108,6 +109,79 @@ inline float block_sum(float v, float *red) {
     return t;
 }
 
+struct BlkQ8_1 {
+    sycl::half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(BlkQ8_1) == 36, "q8_1 block layout");
+
+__dpct_inline__ float dflash_warp_max(float v) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false)));
+    return v;
+#else
+#pragma unroll
+    /* DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked sub_group function which may not be supported by all compilers or runtimes. You may need to adjust the code. */
+    for (int o = 16; o > 0; o >>= 1) v = sycl::fmax(
+        v, dpct::experimental::permute_sub_group_by_xor(
+               0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
+               v, o));
+    return v;
+#endif
+}
+
+__dpct_inline__ void dflash_q8_1_store_warp(float v, BlkQ8_1 *dst, int lane) {
+    const float amax = dflash_warp_max(sycl::fabs(v));
+    const float sum = warp_sum(v);
+    const float d = sycl::fmin(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f
+                         ? 0
+                         : (int8_t)sycl::fmax(
+                               -127.0f, sycl::fmin(127.0f, sycl::round(v / d)));
+    dst->qs[lane] = q;
+    if (lane == 0) dst->ds =
+        sycl::half2(d, sycl::fmax(-65504.0f, sycl::fmin(65504.0f, sum)));
+}
+
+static bool dflash_fused_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_FUSED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+static bool dflash_dump_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_DUMP");
+        return v != nullptr && v[0] != '\0';
+    }();
+    return on;
+}
+
+static bool dflash_graph_on() {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_GRAPH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+#endif
+}
+
+struct DraftDyn {
+    int64_t n_past;
+    int32_t anchor;
+    int32_t per_split;
+    int32_t splits;
+};
+
 // ---- the trunk side: a pass's rows -> the mean of their hc streams (the drafter's feature of that layer)
 __dpct_inline__ void hc_mean_kernel(const float *__restrict__ R, int hc, int E,
                                     float *__restrict__ out) {
@@ -143,6 +217,35 @@ auto &red = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
          i += item_ct1.get_local_range(2)) yr[i] = xr[i] * r * w[i];
 }
 
+// fused rms + q8_1 (n % 256 == 0, blockDim.x == 256): exact same ss sum order as rms_rows_kernel
+__dpct_inline__ void rms_rows_q8_1_kernel(const float *__restrict__ x, int ldx,
+                                          const float *__restrict__ w,
+                                          float eps, int n,
+                                          float *__restrict__ y, int ldy,
+                                          BlkQ8_1 *__restrict__ yq) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+auto &red = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
+    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const float *xr = x + (size_t)item_ct1.get_group(2) * ldx;
+    float *yr =
+        y != nullptr ? y + (size_t)item_ct1.get_group(2) * ldy : nullptr;
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = item_ct1.get_local_id(2); i < n;
+         i += item_ct1.get_local_range(2)) ss += xr[i] * xr[i];
+    const float r = sycl::rsqrt(block_sum(ss, red) / (float)n + eps);
+    const int lane = item_ct1.get_local_id(2) & 31,
+              wid = item_ct1.get_local_id(2) >> 5,
+              nw = item_ct1.get_local_range(2) >> 5;
+    BlkQ8_1 *yqr = yq + (size_t)item_ct1.get_group(2) * (n / 32);
+    for (int base = wid * 32; base < n; base += nw * 32) {
+        const int idx = base + lane;
+        const float v = xr[idx] * r * w[idx];
+        if (yr != nullptr) yr[idx] = v;
+        dflash_q8_1_store_warp(v, yqr + base / 32, lane);
+    }
+}
+
 // per head (blockIdx.x) of row blockIdx.y: rms over the head * w, then NeoX rope at position pos0 + row
 __dpct_inline__ void head_norm_rope_kernel(float *__restrict__ v, int n_heads,
                                            const float *__restrict__ w,
@@ -160,6 +263,39 @@ auto &red = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
     const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
     const float theta =
         (float)(pos0 + row) *
+        dpct::pow(theta_base, -2.0f * (float)j / (float)kHeadDim);
+    float sn, cs;
+    /* DPCT1017: The sycl::sin/cos call is used instead of the sincosf call. These two calls do not provide exactly the same functionality. Check the potential precision and/or performance issues for the generated code. */
+    sn = sycl::sin(theta);
+    cs = sycl::cos(theta);
+    p[j] = a * cs - b * sn;
+    p[j + kHeadDim / 2] = a * sn + b * cs;
+}
+
+// fused q + k head_norm_rope: grid (n_head + n_kv, B), kHeadDim / 2 threads
+__dpct_inline__ void
+qk_norm_rope_kernel(float *__restrict__ q, int n_head,
+                    const float *__restrict__ qw, float *__restrict__ k,
+                    int n_kv, const float *__restrict__ kw, float eps,
+                    int64_t pos0, float theta_base,
+                    const DraftDyn *__restrict__ dyn = nullptr) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+auto &red = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
+    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const bool is_q = (int)item_ct1.get_group(2) < n_head;
+    const int h =
+        is_q ? (int)item_ct1.get_group(2) : (int)item_ct1.get_group(2) - n_head;
+    const int nh = is_q ? n_head : n_kv, row = item_ct1.get_group(1),
+              j = item_ct1.get_local_id(2);
+    const int64_t p0 = dyn != nullptr ? dyn->n_past : pos0;
+    float* p = (is_q ? q : k) + ((size_t) row * nh + h) * kHeadDim;
+    const float* w = is_q ? qw : kw;
+    const float x0 = p[j], x1 = p[j + kHeadDim / 2];
+    const float r =
+        sycl::rsqrt(block_sum(x0 * x0 + x1 * x1, red) / (float)kHeadDim + eps);
+    const float a = x0 * r * w[j], b = x1 * r * w[j + kHeadDim / 2];
+    const float theta =
+        (float)(p0 + row) *
         dpct::pow(theta_base, -2.0f * (float)j / (float)kHeadDim);
     float sn, cs;
     /* DPCT1017: The sycl::sin/cos call is used instead of the sincosf call. These two calls do not provide exactly the same functionality. Check the potential precision and/or performance issues for the generated code. */
@@ -189,6 +325,47 @@ __dpct_inline__ void conv_kernel(const float *__restrict__ x,
     }
 }
 
+// fused conv (side 0) + q8_1 across grid (E / 256, B), 256 threads
+__dpct_inline__ void
+conv_q8_1_kernel(const float *__restrict__ x, const float *__restrict__ c,
+                 int ldc, const float *__restrict__ base, int E, int taps,
+                 int group, float *__restrict__ out, BlkQ8_1 *__restrict__ yq) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = item_ct1.get_group(1),
+              e = item_ct1.get_group(2) * 256 + item_ct1.get_local_id(2),
+              ng = E / group;
+    const float* ct = c + (size_t) t * ldc;
+    float acc = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < taps && tap <= t; ++tap)
+        acc += (ct[tap * ng + e / group] + base[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
+    if (out != nullptr) out[(size_t) t * E + e] = acc;
+    dflash_q8_1_store_warp(acc,
+                           yq + (size_t)t * (E / 32) +
+                               item_ct1.get_group(2) * 8 +
+                               (item_ct1.get_local_id(2) >> 5),
+                           item_ct1.get_local_id(2) & 31);
+}
+
+// fused conv (side 1) + add across grid (E / 256, B), 256 threads
+__dpct_inline__ void conv_add_kernel(const float *__restrict__ x,
+                                     const float *__restrict__ c, int ldc,
+                                     const float *__restrict__ base, int E,
+                                     int taps, int group,
+                                     float *__restrict__ h) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = item_ct1.get_group(1),
+              e = item_ct1.get_group(2) * 256 + item_ct1.get_local_id(2),
+              ng = E / group;
+    const float* ct = c + (size_t) t * ldc + (size_t) taps * ng;
+    const float* bs = base + (size_t) taps * E;
+    float acc = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < taps && tap <= t; ++tap)
+        acc += (ct[tap * ng + e / group] + bs[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
+    h[(size_t) t * E + e] += acc;
+}
+
 __dpct_inline__ void add_kernel(float *__restrict__ h,
                                 const float *__restrict__ a, int n) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -207,6 +384,20 @@ __dpct_inline__ void silu_mul_kernel(const float *__restrict__ g,
         const float x = g[i];
         o[i] = x / (1.0f + sycl::native::exp(-x)) * u[i];
     }
+}
+
+// fused silu_mul + q8_1 (n % 256 == 0, 256 threads)
+__dpct_inline__ void silu_mul_q8_1_kernel(const float *__restrict__ g,
+                                          const float *__restrict__ u,
+                                          float *__restrict__ o,
+                                          BlkQ8_1 *__restrict__ yq) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int i = item_ct1.get_group(2) * 256 + item_ct1.get_local_id(2);
+    const float x = g[i];
+    const float v = x / (1.0f + sycl::native::exp(-x)) * u[i];
+    if (o != nullptr) o[i] = v;
+    dflash_q8_1_store_warp(v, yq + (size_t)i / 32,
+                           item_ct1.get_local_id(2) & 31);
 }
 
 // the context's K / V rows (positions pos0 + r) into a layer's ring (FP16), kvd values a row
@@ -377,11 +568,17 @@ __dpct_inline__ void attn_split_kernel(
     const sycl::half *__restrict__ Vr, const long long *__restrict__ kv_pos,
     const float *__restrict__ Kb, const float *__restrict__ Vb, int rows,
     int n_head, int n_kv, int64_t n_past, int ring, int window, float scale,
-    int per_split, float *__restrict__ part) {
+    int per_split, float *__restrict__ part,
+    const DraftDyn *__restrict__ dyn = nullptr) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
-    float[kAttnQ * (kHeadDim + 1)]>(
-    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const int ns =
+        dyn != nullptr ? dyn->splits : (int)item_ct1.get_group_range(1);
+    if ((int)item_ct1.get_group(1) >= ns) return;
+    const int64_t np = dyn != nullptr ? dyn->n_past : n_past;
+    const int ps = dyn != nullptr ? dyn->per_split : per_split;
+    auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
+        float[kAttnQ * (kHeadDim + 1)]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &ks = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         float[kAttnKeys * (kHeadDim + 1)]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -404,12 +601,16 @@ auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         long long[kAttnKeys]>(
         sycl::ext::oneapi::this_work_item::get_work_group<
             3>()); // the key's position, -1 a block key, -2 none
+    auto &kslot =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kAttnKeys]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<
+                3>()); // ring or block slot for kp[t], avoiding 64-bit % per
+                       // element
     const int t = item_ct1.get_local_id(2), kvh = item_ct1.get_group(2),
               G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
-    const int64_t lo0 = n_past - window + 1 > 0 ? n_past - window + 1 : 0;
-    const int nc = n_past > lo0 ? (int) (n_past - lo0) : 0, nk = nc + rows;
-    const int k0 = item_ct1.get_group(1) * per_split,
-              k1 = sycl::min(nk, k0 + per_split);
+    const int64_t lo0 = np - window + 1 > 0 ? np - window + 1 : 0;
+    const int nc = np > lo0 ? (int) (np - lo0) : 0, nk = nc + rows;
+    const int k0 = item_ct1.get_group(1) * ps, k1 = sycl::min(nk, k0 + ps);
     // query q = g x rows + i: head kvh x G + g at row i
     for (int e = t; e < kAttnQ * kHeadDim; e += item_ct1.get_local_range(2)) {
         const int q = e / kHeadDim, d = e % kHeadDim;
@@ -427,49 +628,99 @@ auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     for (int c = k0; c < k1; c += kAttnKeys) {
         /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
-        item_ct1.barrier(
-            sycl::access::fence_space::local_space); // the previous chunk read
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
+        item_ct1.barrier(); // the previous chunk read
         if (t < kAttnKeys) {
             const int k = c + t;
             long long pos = -2;
+            int slot = -2;
             if (k < k1 && k >= nc) {
                 pos = -1;
+                slot = c + t - nc;
             } else if (k < k1) {
                 const int64_t p = lo0 + k;
-                if (kv_pos[p % ring] == (long long) p) pos = (long long) p;
+                const int sl = (int) (p % ring);
+                if (kv_pos[sl] == (long long) p) {
+                    pos = (long long) p;
+                    slot = sl;
+                }
             }
             kp[t] = pos;
+            kslot[t] = slot;
         }
         /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
-        item_ct1.barrier(sycl::access::fence_space::local_space);
-        for (int e = t; e < kAttnKeys * kHeadDim;
-             e += item_ct1.get_local_range(2)) {
-            const int jj = e / kHeadDim, dd = e % kHeadDim;
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
+        item_ct1.barrier();
+        static_assert(kAttnKeys * kHeadDim == 256 * 8, "attn_split vectorized load assumes 256*8 elements");
+        {
+            const int jj = t >> 4, dd = (t & 15) << 3;
             const long long pos = kp[jj];
-            float kv = 0.0f, vv = 0.0f;
+            const int sl = kslot[jj];
+            float kv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float vv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             if (pos >= 0) {
-                const size_t off = (size_t) (pos % ring) * kvd + (size_t) kvh * kHeadDim + dd;
-                kv = sycl::vec<sycl::half, 1>(Kr[off])
-                         .convert<float, sycl::rounding_mode::automatic>()[0];
-                vv = sycl::vec<sycl::half, 1>(Vr[off])
-                         .convert<float, sycl::rounding_mode::automatic>()[0];
+                const size_t off = (size_t) sl * kvd + (size_t) kvh * kHeadDim + dd;
+                const sycl::uint4 kr4 =
+                    *reinterpret_cast<const sycl::uint4 *>(Kr + off);
+                const sycl::uint4 vr4 =
+                    *reinterpret_cast<const sycl::uint4 *>(Vr + off);
+                const sycl::half2 *kh =
+                    reinterpret_cast<const sycl::half2 *>(&kr4);
+                const sycl::half2 *vh =
+                    reinterpret_cast<const sycl::half2 *>(&vr4);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const sycl::float2 kf =
+                        kh[u]
+                            .template convert<float,
+                                              sycl::rounding_mode::automatic>();
+                    const sycl::float2 vf =
+                        vh[u]
+                            .template convert<float,
+                                              sycl::rounding_mode::automatic>();
+                    kv[2 * u] = kf.x();
+                    kv[2 * u + 1] = kf.y();
+                    vv[2 * u] = vf.x();
+                    vv[2 * u + 1] = vf.y();
+                }
             } else if (pos == -1) {
-                const size_t off = (size_t) (c + jj - nc) * kvd + (size_t) kvh * kHeadDim + dd;
-                kv = Kb[off];
-                vv = Vb[off];
+                const size_t off = (size_t) sl * kvd + (size_t) kvh * kHeadDim + dd;
+                const sycl::float4 kf0 =
+                    *reinterpret_cast<const sycl::float4 *>(Kb + off);
+                const sycl::float4 kf1 =
+                    *reinterpret_cast<const sycl::float4 *>(Kb + off + 4);
+                const sycl::float4 vf0 =
+                    *reinterpret_cast<const sycl::float4 *>(Vb + off);
+                const sycl::float4 vf1 =
+                    *reinterpret_cast<const sycl::float4 *>(Vb + off + 4);
+                kv[0] = kf0.x(); kv[1] = kf0.y(); kv[2] = kf0.z();
+                    kv[3] = kf0.w();
+                kv[4] = kf1.x(); kv[5] = kf1.y(); kv[6] = kf1.z();
+                    kv[7] = kf1.w();
+                vv[0] = vf0.x(); vv[1] = vf0.y(); vv[2] = vf0.z();
+                    vv[3] = vf0.w();
+                vv[4] = vf1.x(); vv[5] = vf1.y(); vv[6] = vf1.z();
+                    vv[7] = vf1.w();
             }
-            ks[jj * (kHeadDim + 1) + dd] = kv;
-            vs[jj * kHeadDim + dd] = vv;
+            float* kdst = ks + jj * (kHeadDim + 1) + dd;
+            float* vdst = vs + jj * kHeadDim + dd;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) kdst[u] = kv[u];
+            *reinterpret_cast<sycl::float4 *>(vdst) =
+                sycl::float4(vv[0], vv[1], vv[2], vv[3]);
+            *reinterpret_cast<sycl::float4 *>(vdst + 4) =
+                sycl::float4(vv[4], vv[5], vv[6], vv[7]);
         }
         /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
+        item_ct1.barrier();
         const long long pos = kp[j];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const int q = (t >> 4) + 16 * r;
             float sv = -INFINITY;
             // row i reads the context at or past its own window's start
-            if (q < nq && pos != -2 && (pos == -1 || pos >= n_past + q % rows - window + 1)) {
+            if (q < nq && pos != -2 && (pos == -1 || pos >= np + q % rows - window + 1)) {
                 float a = 0.0f;
 #pragma unroll 8
                 for (int e = 0; e < kHeadDim; ++e) a += qs[q * (kHeadDim + 1) + e] * ks[j * (kHeadDim + 1) + e];
@@ -492,7 +743,8 @@ auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             }
         }
         /* DPCT1118: SYCL group functions and algorithms must be encountered in converged control flow. You may need to adjust the code. */
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
+        item_ct1.barrier();
 #pragma unroll
         for (int r = 0; r < 16; ++r) {
             const int q = qh * 16 + r;
@@ -502,7 +754,8 @@ auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             acc[r] = a;
         }
     }
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
+    item_ct1.barrier();
     float *P = part + ((size_t)item_ct1.get_group(1) * n_kv + kvh) * kAttnQ *
                           kAttnPart;
 #pragma unroll
@@ -514,27 +767,32 @@ auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
 }
 
 // block (head, row), kHeadDim threads: the splits' partials of that query into its attention output
-__dpct_inline__ void attn_merge_kernel(const float *__restrict__ part,
-                                       int splits, int rows, int n_head,
-                                       int n_kv, float *__restrict__ out) {
+__dpct_inline__ void
+attn_merge_kernel(const float *__restrict__ part, int splits, int rows,
+                  int n_head, int n_kv, float *__restrict__ out,
+                  BlkQ8_1 *__restrict__ aq = nullptr,
+                  const DraftDyn *__restrict__ dyn = nullptr) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int h = item_ct1.get_group(2), i = item_ct1.get_group(1),
               d = item_ct1.get_local_id(2), G = n_head / n_kv;
     const int kvh = h / G, q = (h % G) * rows + i;
+    const int ns = dyn != nullptr ? dyn->splits : splits;
     float M = -INFINITY;
 #pragma unroll
-    for (int s = 0; s < splits; ++s) M = sycl::fmax(
+    for (int s = 0; s < ns; ++s) M = sycl::fmax(
         M, part[(((size_t)s * n_kv + kvh) * kAttnQ + q) * kAttnPart]);
     float L = 0.0f, a = 0.0f;
     if (M != -INFINITY)
-        for (int s = 0; s < splits; ++s) {
+        for (int s = 0; s < ns; ++s) {
             const float* P = part + (((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart;
             if (P[0] == -INFINITY) continue;
             const float f = sycl::native::exp(P[0] - M);
             L += f * P[1];
             a += f * P[2 + d];
         }
-    out[((size_t) i * n_head + h) * kHeadDim + d] = L > 0.0f ? a / L : 0.0f;
+    const float v = L > 0.0f ? a / L : 0.0f;
+    if (out != nullptr) out[((size_t) i * n_head + h) * kHeadDim + d] = v;
+    if (aq != nullptr) dflash_q8_1_store_warp(v, aq + ((size_t) i * n_head + h) * (kHeadDim / 32) + (d >> 5), d & 31);
 }
 
 // the top k of each row (descending; ties by the lower id) in two steps: each of kTopKSlices blocks takes a slice
@@ -756,7 +1014,8 @@ walk_kernel(const int *__restrict__ cand, const float *__restrict__ lg,
             const float *__restrict__ gate, int k, int rank,
             const uint8_t *__restrict__ prev_tab,
             const uint8_t *__restrict__ next_tab, int tab_type, int anchor,
-            int n, int *__restrict__ tok, float *__restrict__ conf) {
+            int n, int *__restrict__ tok, float *__restrict__ conf,
+            const DraftDyn *__restrict__ dyn = nullptr) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &as = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[1024]>(
     sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -767,7 +1026,7 @@ auto &as = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[1024]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int r = item_ct1.get_local_id(2), lane = r & 31, w = r >> 5,
               nw = (int)(item_ct1.get_local_range(2) >> 5);
-    if (r == 0) pred = anchor;
+    if (r == 0) pred = dyn != nullptr ? dyn->anchor : anchor;
     /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     for (int i = 0; i < n; ++i) {
@@ -900,6 +1159,20 @@ struct GlmDflash::Impl {
     float* conf_h = nullptr;
     float* emb_h = nullptr;            // pinned: the block's embedding rows
     dpct::event_ptr emb_ev = nullptr;  // ... their last copy to the device
+    DraftDyn* dyn_d = nullptr;         // dynamic per-round scalars (n_past, anchor, per_split, splits)
+    DraftDyn* dyn_h = nullptr;         // pinned mirror updated alongside emb_h under emb_ev
+#if !defined(MAYA_USE_HIP)
+    struct DraftGraph {
+        int B = 0, head_type = 0, head_mma = 0;
+        const void* head_w = nullptr;
+        dpct::queue_ptr s = &dpct::get_in_order_queue();
+        dpct::experimental::command_graph_exec_ptr exec[3] = {nullptr, nullptr,
+                                                              nullptr};
+    };
+    std::vector<DraftGraph> graphs;
+    dpct::queue_ptr graph_warm_s = &dpct::get_in_order_queue();
+    bool graph_disabled = false;
+#endif
     std::vector<float> mask_row;
     int head_mma = -1;                 // the head's several columns on the tensor cores (-1: not decided yet)
     const void* head_mma_w = nullptr;  // ... for this head's weights
@@ -927,6 +1200,14 @@ struct GlmDflash::Impl {
 
 GlmDflash::GlmDflash() : d_(new Impl) {}
 
+static bool dflash_gpu_stage() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 GlmDflash::~GlmDflash() {
     if (!d_) return;
     int cur = 0;
@@ -938,11 +1219,21 @@ GlmDflash::~GlmDflash() {
     if (d_->Kr) sycl::free((void *) d_->Kr, dpct::get_in_order_queue());
     if (d_->Vr) sycl::free((void *) d_->Vr, dpct::get_in_order_queue());
     if (d_->kv_pos) sycl::free((void *) d_->kv_pos, dpct::get_in_order_queue());
-    if (d_->stage) sycl::free((void *) d_->stage, dpct::get_in_order_queue());
+    if (d_->stage) {
+        if (dflash_gpu_stage())
+            sycl::free((void *) d_->stage, dpct::get_in_order_queue());
+        else sycl::free((void *) d_->stage, dpct::get_in_order_queue());
+    }
     if (d_->tok_h) sycl::free((void *) d_->tok_h, dpct::get_in_order_queue());
     if (d_->conf_h) sycl::free((void *) d_->conf_h, dpct::get_in_order_queue());
     if (d_->emb_h) sycl::free((void *) d_->emb_h, dpct::get_in_order_queue());
+    if (d_->dyn_h) sycl::free((void *) d_->dyn_h, dpct::get_in_order_queue());
     if (d_->emb_ev) dpct::destroy_event(d_->emb_ev);
+#if !defined(MAYA_USE_HIP)
+    for (auto& g : d_->graphs)
+        for (dpct::experimental::command_graph_exec_ptr e : g.exec)
+            if (e) delete (e);
+#endif
     for (dpct::event_ptr e : d_->head_ev)
         if (e) dpct::destroy_event(e);
     if (d_->ds) dpct::get_current_device().destroy_queue(d_->ds);
@@ -991,7 +1282,9 @@ size_t GlmDflash::bytes() const {
     return m.arena_bytes + m.buf_bytes +
            (size_t)2 * m.n_layer * m.ring * m.n_kv * kHeadDim *
                sizeof(sycl::half) +
-           (size_t)m.ring * sizeof(long long);
+           (size_t)m.ring * sizeof(long long) +
+           (dflash_gpu_stage() ? (size_t)m.ring * m.K * m.E * sizeof(float)
+                               : 0u);
 }
 
 std::string GlmDflash::describe() const {
@@ -1006,7 +1299,7 @@ std::string GlmDflash::describe() const {
     return b;
 }
 
-bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
+bool GlmDflash::load(const std::string &path, int dev, std::string &err) try {
     Impl& m = *d_;
     m.dev = dev;
     m.path = path;
@@ -1214,7 +1507,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
                         al((size_t) B * m.q8(qd)) + al((size_t) B * m.q8(m.n_ff)) + al((size_t) B * m.top_k * f4) +
                         al((size_t) B * m.top_k * sizeof(int)) + al((size_t) B * kTopKSlices * m.top_k * f4) +
                         al((size_t) B * kTopKSlices * m.top_k * sizeof(int)) + al((size_t) B * sizeof(int)) + al((size_t) B * f4) +
-                        al((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart * f4);
+                        al((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart * f4) + al(sizeof(DraftDyn));
     if (!ck(DPCT_CHECK_ERROR(m.buf = (void *)sycl::malloc_device(
                                  need, dpct::get_in_order_queue())),
             "buffers", err)) return false;
@@ -1261,15 +1554,21 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.tok = (int*) tb((size_t) B * sizeof(int));
     m.conf = tf((size_t) B);
     m.attn_part = tf((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart);
+    m.dyn_d = (DraftDyn*) tb(sizeof(DraftDyn));
     if ((size_t) (p - (uint8_t*) m.buf) > need) {
         err = "glm dflash: the buffers overflowed their estimate";
         return false;
     }
-    /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
-    if (!ck(DPCT_CHECK_ERROR(
-                m.stage = (float *)sycl::malloc_host(
-                    (size_t)m.ring * KE * f4, dpct::get_in_order_queue())),
-            "the staging", err) ||
+    const dpct::err0 st_e =
+        dflash_gpu_stage()
+            ? DPCT_CHECK_ERROR(
+                  m.stage = (float *)sycl::malloc_device(
+                      (size_t)m.ring * KE * f4, dpct::get_in_order_queue()))
+            /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
+            : DPCT_CHECK_ERROR(
+                  m.stage = (float *)sycl::malloc_host(
+                      (size_t)m.ring * KE * f4, dpct::get_in_order_queue()));
+    if (!ck(st_e, "the staging", err) ||
         /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
         !ck(DPCT_CHECK_ERROR(m.tok_h = sycl::malloc_host<int>(
                                  (size_t)B, dpct::get_in_order_queue())),
@@ -1282,6 +1581,10 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
         !ck(DPCT_CHECK_ERROR(
                 m.emb_h = (float *)sycl::malloc_host(
                     (size_t)B * m.E * f4, dpct::get_in_order_queue())),
+            "pinned", err) ||
+        /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
+        !ck(DPCT_CHECK_ERROR(m.dyn_h = sycl::malloc_host<DraftDyn>(
+                                 1, dpct::get_in_order_queue())),
             "pinned", err))
         return false;
     m.kv_pos_h.assign((size_t) m.ring, -1);
@@ -1293,6 +1596,11 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
                     .wait()),
             "ring reset", err)) return false;
     return true;
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
 }
 
 bool GlmDflash::bind(int target_embd, int target_vocab, int target_layers, std::string& err) {
@@ -1317,6 +1625,7 @@ bool GlmDflash::bind(int target_embd, int target_vocab, int target_layers, std::
 }
 
 int GlmDflash::ring_size() const { return d_->ring; }
+bool GlmDflash::stage_on_device() const { return dflash_gpu_stage(); }
 size_t GlmDflash::stage_pitch() const { return (size_t) d_->K * d_->E * sizeof(float); }
 
 float* GlmDflash::stage_row(int64_t p, int k) const {
@@ -1465,7 +1774,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, dpct::queue_ptr s,
                 auto m_ring_ct2 = m.ring;
                 auto m_kv_pos_ct3 = m.kv_pos;
 
-                cgh.parallel_for<dpct_kernel_name<class kv_pos_kernel_49e2b2>>(
+                cgh.parallel_for<dpct_kernel_name<class kv_pos_kernel_45bd0c>>(
                     sycl::nd_range<3>(sycl::range(1, 1, (n + 127) / 128) *
                                           sycl::range(1, 1, 128),
                                       sycl::range(1, 1, 128)),
@@ -1480,7 +1789,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, dpct::queue_ptr s,
             err = "glm dflash: fc";
             return false;
         }
-        {
+        if (dflash_fused_on() && !dflash_dump_on() && m.E % 256 == 0) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -1492,22 +1801,51 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, dpct::queue_ptr s,
                 auto m_E_ct4 = m.E;
                 auto m_gn_ct5 = m.gn;
                 auto m_E_ct6 = m.E;
+                auto m_gq_ct7 = (BlkQ8_1 *)m.gq;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_rows_kernel_b8f089>>(
+                    dpct_kernel_name<class rms_rows_q8_1_kernel_7c1dc1>>(
                     sycl::nd_range<3>(sycl::range(1, 1, n) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
                     exp_props,
                     [=](sycl::nd_item<3> item_ct1)
                         [[sycl::reqd_sub_group_size(32)]] {
-                            rms_rows_kernel(m_g_ct0, m_E_ct1, m_enc_norm_ct2,
-                                            m_eps_ct3, m_E_ct4, m_gn_ct5,
-                                            m_E_ct6);
+                            rms_rows_q8_1_kernel(
+                                m_g_ct0, m_E_ct1, m_enc_norm_ct2, m_eps_ct3,
+                                m_E_ct4, m_gn_ct5, m_E_ct6, m_gq_ct7);
                         });
             });
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_g_ct0 = m.g;
+                    auto m_E_ct1 = m.E;
+                    auto m_enc_norm_ct2 = m.enc_norm;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_E_ct4 = m.E;
+                    auto m_gn_ct5 = m.gn;
+                    auto m_E_ct6 = m.E;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class rms_rows_kernel_eabc40>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, n) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                rms_rows_kernel(m_g_ct0, m_E_ct1,
+                                                m_enc_norm_ct2, m_eps_ct3,
+                                                m_E_ct4, m_gn_ct5, m_E_ct6);
+                            });
+                });
+            }
+            gf::quantize_q8_1(m.gn, m.gq, n * m.E, s);
         }
-        gf::quantize_q8_1(m.gn, m.gq, n * m.E, s);
         for (int il = 0; il < m.n_layer; ++il) {
             const auto& Ly = m.L[(size_t) il];
             if (!mv_cols({Ly.k.w, m.gq, xf_for(Ly.k.type, m.gn), m.kc, nullptr, 1.0f, Ly.k.type, m.E, kvd}, n,
@@ -1528,7 +1866,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, dpct::queue_ptr s,
                     auto m_rope_base_ct5 = m.rope_base;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class head_norm_rope_kernel_c32e84>>(
+                        dpct_kernel_name<class head_norm_rope_kernel_1e2a58>>(
                         sycl::nd_range<3>(sycl::range(1, n, m.n_kv) *
                                               sycl::range(1, 1, kHeadDim / 2),
                                           sycl::range(1, 1, kHeadDim / 2)),
@@ -1556,7 +1894,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, dpct::queue_ptr s,
                     auto m_Vr_lay_ct6 = m.Vr + lay;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class kv_store_kernel_303e7c>>(
+                        dpct_kernel_name<class kv_store_kernel_32df50>>(
                         sycl::nd_range<3>(sycl::range(1, 1, n) *
                                               sycl::range(1, 1, 256),
                                           sycl::range(1, 1, 256)),
@@ -1584,7 +1922,8 @@ catch (sycl::exception const &exc) {
 
 bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
                             float p_min, const WSlot &head, const uint8_t *emb,
-                            int emb_type, dpct::queue_ptr s, std::string &err) {
+                            int emb_type, dpct::queue_ptr s,
+                            std::string &err) try {
     Impl& m = *d_;
     m.pend_n = 0;
     n_max = std::min(n_max, m.block - 1);
@@ -1602,15 +1941,6 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
         m.mask_row.resize((size_t) E);
         tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
     }
-    // emb_h may still feed the previous draft's copy: wait for that copy alone (the whole stream would wait for the
-    // injection queued just before - the host then enqueued the draft ~0.3 ms late each round)
-    if (m.emb_ev == nullptr) m.emb_ev = new sycl::event();
-    m.emb_ev->wait_and_throw();
-    tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
-    for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
-    /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-    s->memcpy(m.h, m.emb_h, (size_t)B * E * sizeof(float));
-    dpct::sync_barrier(m.emb_ev, s);
     // (x: the float rows xq was quantized from, w.n_in apart - what F32 / BF16 weights read: xf_for)
     const auto job = [](const Impl::Mat& w, const void* xq, const float* x, float* y) {
         gf::MvJob j{w.w, xq, xf_for(w.type, x), y, nullptr, 1.0f, w.type, w.n_in, w.n_out};
@@ -1650,403 +1980,16 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
             return false;
         }
     }
-    for (int il = 0; il < m.n_layer; ++il) {
-        const auto& Ly = m.L[(size_t) il];
-        // attention
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_h_ct0 = m.h;
-                auto m_eps_ct3 = m.eps;
-                auto m_x_ct5 = m.x;
-
-                cgh.parallel_for<
-                    dpct_kernel_name<class rms_rows_kernel_6ec2cd>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, B) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props,
-                    [=](sycl::nd_item<3> item_ct1)
-                        [[sycl::reqd_sub_group_size(32)]] {
-                            rms_rows_kernel(m_h_ct0, E, Ly.attn_norm, m_eps_ct3,
-                                            E, m_x_ct5, E);
-                        });
-            });
-        }
-        if (il == 0) dump("h0", m.h, (size_t) B * E, s), dump("x0", m.x, (size_t) B * E, s);
-        gf::quantize_q8_1(m.x, m.xq, B * E, s);
-        gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
-        if (!gf::mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_x_ct0 = m.x;
-                const float *m_cbuf_ct1 = m.cbuf;
-                auto m_taps_ct6 = m.taps;
-                auto m_group_ct7 = m.group;
-                auto m_xc_ct8 = m.xc;
-
-                cgh.parallel_for<dpct_kernel_name<class conv_kernel_fbe3cc>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, B) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        conv_kernel(m_x_ct0, m_cbuf_ct1, cd, Ly.attn_base, 0, E,
-                                    m_taps_ct6, m_group_ct7, m_xc_ct8);
-                    });
-            });
-        }
-        if (il == 0) dump("c0", m.cbuf, (size_t) B * cd, s), dump("xc0", m.xc, (size_t) B * E, s);
-        gf::quantize_q8_1(m.xc, m.xq, B * E, s);
-        gf::MvJob j3[3] = {cols(job(Ly.q, m.xq, m.xc, m.q), B, m.q8(E), qd),
-                           cols(job(Ly.k, m.xq, m.xc, m.kb), B, m.q8(E), kvd),
-                           cols(job(Ly.v, m.xq, m.xc, m.vb), B, m.q8(E), kvd)};
-        if (!gf::mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                auto m_q_ct0 = m.q;
-                auto m_n_head_ct1 = m.n_head;
-                auto m_eps_ct3 = m.eps;
-                auto m_rope_base_ct5 = m.rope_base;
-
-                cgh.parallel_for<
-                    dpct_kernel_name<class head_norm_rope_kernel_787078>>(
-                    sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
-                                          sycl::range(1, 1, kHeadDim / 2),
-                                      sycl::range(1, 1, kHeadDim / 2)),
-                    exp_props,
-                    [=](sycl::nd_item<3> item_ct1)
-                        [[sycl::reqd_sub_group_size(32)]] {
-                            head_norm_rope_kernel(m_q_ct0, m_n_head_ct1,
-                                                  Ly.q_norm, m_eps_ct3, n_past,
-                                                  m_rope_base_ct5);
-                        });
-            });
-        }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                auto m_kb_ct0 = m.kb;
-                auto m_n_kv_ct1 = m.n_kv;
-                auto m_eps_ct3 = m.eps;
-                auto m_rope_base_ct5 = m.rope_base;
-
-                cgh.parallel_for<
-                    dpct_kernel_name<class head_norm_rope_kernel_e723b2>>(
-                    sycl::nd_range<3>(sycl::range(1, B, m.n_kv) *
-                                          sycl::range(1, 1, kHeadDim / 2),
-                                      sycl::range(1, 1, kHeadDim / 2)),
-                    exp_props,
-                    [=](sycl::nd_item<3> item_ct1)
-                        [[sycl::reqd_sub_group_size(32)]] {
-                            head_norm_rope_kernel(m_kb_ct0, m_n_kv_ct1,
-                                                  Ly.k_norm, m_eps_ct3, n_past,
-                                                  m_rope_base_ct5);
-                        });
-            });
-        }
-        if (il == 0) dump("q0", m.q, (size_t) B * qd, s), dump("k0", m.kb, (size_t) B * kvd, s), dump("v0", m.vb, (size_t) B * kvd, s);
-        const size_t lay = (size_t) il * m.ring * kvd;
-        if (m.inj_pending) maya::gpuport::stream_wait_event(s, m.ev_kv[(size_t)il]); // (this layer's context rows: inject)
-        if (split) {
-            {
-                auto exp_props = sycl::ext::oneapi::experimental::properties{
-                    sycl::ext::oneapi::experimental::use_root_sync};
-                dpct::has_capability_or_fail(s->get_device(),
-                                             {sycl::aspect::fp16});
-
-                s->submit([&](sycl::handler &cgh) {
-                    const float *m_q_ct0 = m.q;
-                    const sycl::half *m_Kr_lay_ct1 = m.Kr + lay;
-                    const sycl::half *m_Vr_lay_ct2 = m.Vr + lay;
-                    const long long *m_kv_pos_ct3 = m.kv_pos;
-                    const float *m_kb_ct4 = m.kb;
-                    const float *m_vb_ct5 = m.vb;
-                    auto m_n_head_ct7 = m.n_head;
-                    auto m_n_kv_ct8 = m.n_kv;
-                    auto m_ring_ct10 = m.ring;
-                    auto m_window_ct11 = m.window;
-                    auto m_attn_part_ct14 = m.attn_part;
-
-                    cgh.parallel_for<
-                        dpct_kernel_name<class attn_split_kernel_5376cb>>(
-                        sycl::nd_range<3>(sycl::range(1, splits, m.n_kv) *
-                                              sycl::range(1, 1, 256),
-                                          sycl::range(1, 1, 256)),
-                        exp_props,
-                        [=](sycl::nd_item<3> item_ct1)
-                            [[sycl::reqd_sub_group_size(32)]] {
-                                attn_split_kernel(
-                                    m_q_ct0, m_Kr_lay_ct1, m_Vr_lay_ct2,
-                                    m_kv_pos_ct3, m_kb_ct4, m_vb_ct5, B,
-                                    m_n_head_ct7, m_n_kv_ct8, n_past,
-                                    m_ring_ct10, m_window_ct11, scale,
-                                    per_split, m_attn_part_ct14);
-                            });
-                });
-            }
-            {
-                auto exp_props = sycl::ext::oneapi::experimental::properties{
-                    sycl::ext::oneapi::experimental::use_root_sync};
-
-                s->submit([&](sycl::handler &cgh) {
-                    const float *m_attn_part_ct0 = m.attn_part;
-                    auto m_n_head_ct3 = m.n_head;
-                    auto m_n_kv_ct4 = m.n_kv;
-                    auto m_a_ct5 = m.a;
-
-                    cgh.parallel_for<
-                        dpct_kernel_name<class attn_merge_kernel_a7e940>>(
-                        sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
-                                              sycl::range(1, 1, kHeadDim),
-                                          sycl::range(1, 1, kHeadDim)),
-                        exp_props, [=](sycl::nd_item<3> item_ct1) {
-                            attn_merge_kernel(m_attn_part_ct0, splits, B,
-                                              m_n_head_ct3, m_n_kv_ct4,
-                                              m_a_ct5);
-                        });
-                });
-            }
-        } else {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-            dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
-
-            s->submit([&](sycl::handler &cgh) {
-                sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
-                    sycl::range(smem), cgh);
-
-                const float *m_q_ct0 = m.q;
-                const sycl::half *m_Kr_lay_ct1 = m.Kr + lay;
-                const sycl::half *m_Vr_lay_ct2 = m.Vr + lay;
-                const long long *m_kv_pos_ct3 = m.kv_pos;
-                const float *m_kb_ct4 = m.kb;
-                const float *m_vb_ct5 = m.vb;
-                auto m_n_head_ct7 = m.n_head;
-                auto m_n_kv_ct8 = m.n_kv;
-                auto m_ring_ct10 = m.ring;
-                auto m_window_ct11 = m.window;
-                auto m_a_ct13 = m.a;
-
-                cgh.parallel_for<dpct_kernel_name<class attn_kernel_5503b7>>(
-                    sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
-                                          sycl::range(1, 1, kHeadDim),
-                                      sycl::range(1, 1, kHeadDim)),
-                    exp_props,
-                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(
-                        32)]] {
-                        attn_kernel(
-                            m_q_ct0, m_Kr_lay_ct1, m_Vr_lay_ct2, m_kv_pos_ct3,
-                            m_kb_ct4, m_vb_ct5, B, m_n_head_ct7, m_n_kv_ct8,
-                            n_past, m_ring_ct10, m_window_ct11, scale, m_a_ct13,
-                            dpct_local_acc_ct1
-                                .get_multi_ptr<sycl::access::decorated::no>()
-                                .get());
-                    });
-            });
-        }
-        if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
-        gf::quantize_q8_1(m.a, m.aq, B * qd, s);
-        gf::MvJob jo = cols(job(Ly.o, m.aq, m.a, m.o), B, m.q8(qd), E);
-        if (!gf::mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_o_ct0 = m.o;
-                const float *m_cbuf_ct1 = m.cbuf;
-                auto m_taps_ct6 = m.taps;
-                auto m_group_ct7 = m.group;
-                auto m_xc_ct8 = m.xc;
-
-                cgh.parallel_for<dpct_kernel_name<class conv_kernel_31772a>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, B) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        conv_kernel(m_o_ct0, m_cbuf_ct1, cd, Ly.attn_base, 1, E,
-                                    m_taps_ct6, m_group_ct7, m_xc_ct8);
-                    });
-            });
-        }
-        if (il == 0) dump("o0", m.o, (size_t) B * E, s), dump("oc0", m.xc, (size_t) B * E, s);
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                auto m_h_ct0 = m.h;
-                const float *m_xc_ct1 = m.xc;
-                auto B_E_ct2 = B * E;
-
-                cgh.parallel_for<dpct_kernel_name<class add_kernel_e98996>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, (B * E + 255) / 256) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        add_kernel(m_h_ct0, m_xc_ct1, B_E_ct2);
-                    });
-            });
-        }
-        // feed-forward
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_h_ct0 = m.h;
-                auto m_eps_ct3 = m.eps;
-                auto m_x_ct5 = m.x;
-
-                cgh.parallel_for<
-                    dpct_kernel_name<class rms_rows_kernel_1bbacf>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, B) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props,
-                    [=](sycl::nd_item<3> item_ct1)
-                        [[sycl::reqd_sub_group_size(32)]] {
-                            rms_rows_kernel(m_h_ct0, E, Ly.ffn_norm, m_eps_ct3,
-                                            E, m_x_ct5, E);
-                        });
-            });
-        }
-        gf::quantize_q8_1(m.x, m.xq, B * E, s);
-        gf::MvJob jf = cols(job(Ly.ffn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
-        if (!gf::mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_x_ct0 = m.x;
-                const float *m_cbuf_ct1 = m.cbuf;
-                auto m_taps_ct6 = m.taps;
-                auto m_group_ct7 = m.group;
-                auto m_xc_ct8 = m.xc;
-
-                cgh.parallel_for<dpct_kernel_name<class conv_kernel_2aac99>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, B) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        conv_kernel(m_x_ct0, m_cbuf_ct1, cd, Ly.ffn_base, 0, E,
-                                    m_taps_ct6, m_group_ct7, m_xc_ct8);
-                    });
-            });
-        }
-        gf::quantize_q8_1(m.xc, m.xq, B * E, s);
-        gf::MvJob j2[2] = {cols(job(Ly.gate, m.xq, m.xc, m.gt), B, m.q8(E), m.n_ff),
-                           cols(job(Ly.up, m.xq, m.xc, m.up), B, m.q8(E), m.n_ff)};
-        if (!gf::mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_gt_ct0 = m.gt;
-                const float *m_up_ct1 = m.up;
-                auto B_m_n_ff_ct2 = B * m.n_ff;
-                auto m_act_ct3 = m.act;
-
-                cgh.parallel_for<
-                    dpct_kernel_name<class silu_mul_kernel_75fefb>>(
-                    sycl::nd_range<3>(
-                        sycl::range(1, 1, (B * m.n_ff + 255) / 256) *
-                            sycl::range(1, 1, 256),
-                        sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        silu_mul_kernel(m_gt_ct0, m_up_ct1, B_m_n_ff_ct2,
-                                        m_act_ct3);
-                    });
-            });
-        }
-        gf::quantize_q8_1(m.act, m.actq, B * m.n_ff, s);
-        gf::MvJob jd = cols(job(Ly.down, m.actq, m.act, m.o), B, m.q8(m.n_ff), E);
-        if (!gf::mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                const float *m_o_ct0 = m.o;
-                const float *m_cbuf_ct1 = m.cbuf;
-                auto m_taps_ct6 = m.taps;
-                auto m_group_ct7 = m.group;
-                auto m_xc_ct8 = m.xc;
-
-                cgh.parallel_for<dpct_kernel_name<class conv_kernel_3c0e23>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, B) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        conv_kernel(m_o_ct0, m_cbuf_ct1, cd, Ly.ffn_base, 1, E,
-                                    m_taps_ct6, m_group_ct7, m_xc_ct8);
-                    });
-            });
-        }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->submit([&](sycl::handler &cgh) {
-                auto m_h_ct0 = m.h;
-                const float *m_xc_ct1 = m.xc;
-                auto B_E_ct2 = B * E;
-
-                cgh.parallel_for<dpct_kernel_name<class add_kernel_b3fb52>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, (B * E + 255) / 256) *
-                                          sycl::range(1, 1, 256),
-                                      sycl::range(1, 1, 256)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        add_kernel(m_h_ct0, m_xc_ct1, B_E_ct2);
-                    });
-            });
-        }
-        if (il == 0) dump("l0", m.h, (size_t) B * E, s);
-    }
-    m.inj_pending = false;
-    // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
+    const bool fused = dflash_fused_on() && !dflash_dump_on();
+    const bool can_e = fused && (E % 256 == 0);
+    // head geometry and MMA/dp4a decision computed upfront so CUDA graph capture knows (hsplit, timed, jh.approx)
     const int n = B - 1;
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->submit([&](sycl::handler &cgh) {
-            const float *m_h_E_ct0 = m.h + E;
-            auto m_out_norm_ct2 = m.out_norm;
-            auto m_eps_ct3 = m.eps;
-            auto m_x_ct5 = m.x;
-
-            cgh.parallel_for<dpct_kernel_name<class rms_rows_kernel_1d9711>>(
-                sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 256),
-                                  sycl::range(1, 1, 256)),
-                exp_props,
-                [=](sycl::nd_item<3> item_ct1)
-                    [[sycl::reqd_sub_group_size(32)]] {
-                        rms_rows_kernel(m_h_E_ct0, E, m_out_norm_ct2, m_eps_ct3,
-                                        E, m_x_ct5, E);
-                    });
-        });
-    }
-    gf::quantize_q8_1(m.x, m.xq, n * E, s);
-    // the head split (split_head): the helper's columns there while this half runs here, each side its slices' top k
     Impl::HeadSplit& hs = m.hs;
     const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
     const int s_lo = hs.lo != nullptr ? hs.c0 / slice : 0, s_hi = kTopKSlices - s_lo;
     const size_t cand_n = (size_t) n * s_hi * m.top_k;
     const bool hsplit = hs.lo != nullptr && n <= hs.rows && hs.c0 % slice == 0 && s_lo > 0 && s_lo < kTopKSlices &&
-                       cand_n * (sizeof(int) + sizeof(float)) <= hs.cand_bytes;
+                        cand_n * (sizeof(int) + sizeof(float)) <= hs.cand_bytes;
     gf::MvJob jh{hsplit ? hs.lo->q : head.q, m.xq, m.x, m.logits, nullptr, 1.0f, head.type, E, hsplit ? hs.c0 : m.V};
     if (head.type == 0) jh.w = head.f32;
     jh.ncol = n;
@@ -2081,6 +2024,1224 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
             jh.approx = m.head_mma == 1;
         }
     }
+#if !defined(MAYA_USE_HIP)
+    const bool can_graph =
+        dflash_graph_on() && !m.graph_disabled && m.graph_warm_s == s &&
+        fused && can_e && split && !hsplit && !timed && m.n_layer >= 2 &&
+        splits <= kAttnSplits && (n < 5 || m.head_mma >= 0) &&
+        (B * m.n_ff) % 256 == 0 && m.dyn_d != nullptr && m.dyn_h != nullptr;
+#else
+    const bool can_graph = false;
+#endif
+    // emb_h (and dyn_h) may still feed the previous draft's copy: wait for that copy alone (the whole stream would wait
+    // for the injection queued just before - the host then enqueued the draft ~0.3 ms late each round)
+    if (m.emb_ev == nullptr) m.emb_ev = new sycl::event();
+    m.emb_ev->wait_and_throw();
+    tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
+    for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
+    /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+    s->memcpy(m.h, m.emb_h, (size_t)B * E * sizeof(float));
+    if (can_graph) {
+        *m.dyn_h = DraftDyn{n_past, anchor, per_split, splits};
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        s->memcpy(m.dyn_d, m.dyn_h, sizeof(DraftDyn));
+    }
+    dpct::sync_barrier(m.emb_ev, s);
+
+#if !defined(MAYA_USE_HIP)
+    if (can_graph) {
+        /* DPCT1110: The total declared local variable size in device function operator() exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
+        const auto emit_pre = [&](int il, const DraftDyn *dyn) -> bool {
+            const auto& Ly = m.L[(size_t) il];
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_h_ct0 = m.h;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_x_ct5 = m.x;
+                    auto m_xq_ct7 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class rms_rows_q8_1_kernel_cb2c4e>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                rms_rows_q8_1_kernel(m_h_ct0, E, Ly.attn_norm,
+                                                     m_eps_ct3, E, m_x_ct5, E,
+                                                     m_xq_ct7);
+                            });
+                });
+            }
+            gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
+            if (!gf::mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
+            const bool need_qkv_xf = xf_for(Ly.q.type, m.xc) != nullptr || xf_for(Ly.k.type, m.xc) != nullptr ||
+                                     xf_for(Ly.v.type, m.xc) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_x_ct0 = m.x;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct5 = m.taps;
+                    auto m_group_ct6 = m.group;
+                    auto need_qkv_xf_m_xc_nullptr_ct7 =
+                        need_qkv_xf ? m.xc : nullptr;
+                    auto m_xq_ct8 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_q8_1_kernel_e08926>>(
+                        sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                conv_q8_1_kernel(
+                                    m_x_ct0, m_cbuf_ct1, cd, Ly.attn_base, E,
+                                    m_taps_ct5, m_group_ct6,
+                                    need_qkv_xf_m_xc_nullptr_ct7, m_xq_ct8);
+                            });
+                });
+            }
+            gf::MvJob j3[3] = {cols(job(Ly.q, m.xq, m.xc, m.q), B, m.q8(E), qd),
+                               cols(job(Ly.k, m.xq, m.xc, m.kb), B, m.q8(E), kvd),
+                               cols(job(Ly.v, m.xq, m.xc, m.vb), B, m.q8(E), kvd)};
+            if (!gf::mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    auto m_q_ct0 = m.q;
+                    auto m_n_head_ct1 = m.n_head;
+                    auto m_kb_ct3 = m.kb;
+                    auto m_n_kv_ct4 = m.n_kv;
+                    auto m_eps_ct6 = m.eps;
+                    auto m_rope_base_ct8 = m.rope_base;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class qk_norm_rope_kernel_c8bec5>>(
+                        sycl::nd_range<3>(sycl::range(1, B, m.n_head + m.n_kv) *
+                                              sycl::range(1, 1, kHeadDim / 2),
+                                          sycl::range(1, 1, kHeadDim / 2)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                qk_norm_rope_kernel(
+                                    m_q_ct0, m_n_head_ct1, Ly.q_norm, m_kb_ct3,
+                                    m_n_kv_ct4, Ly.k_norm, m_eps_ct6, n_past,
+                                    m_rope_base_ct8, dyn);
+                            });
+                });
+            }
+            return true;
+        };
+        /* DPCT1110: The total declared local variable size in device function operator() exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
+        const auto emit_post = [&](int il, const DraftDyn *dyn) -> bool {
+            const auto& Ly = m.L[(size_t) il];
+            const size_t lay = (size_t) il * m.ring * kvd;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+                dpct::has_capability_or_fail(s->get_device(),
+                                             {sycl::aspect::fp16});
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_q_ct0 = m.q;
+                    const sycl::half *m_Kr_lay_ct1 = m.Kr + lay;
+                    const sycl::half *m_Vr_lay_ct2 = m.Vr + lay;
+                    const long long *m_kv_pos_ct3 = m.kv_pos;
+                    const float *m_kb_ct4 = m.kb;
+                    const float *m_vb_ct5 = m.vb;
+                    auto m_n_head_ct7 = m.n_head;
+                    auto m_n_kv_ct8 = m.n_kv;
+                    auto m_ring_ct10 = m.ring;
+                    auto m_window_ct11 = m.window;
+                    auto m_attn_part_ct14 = m.attn_part;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class attn_split_kernel_6d2a27>>(
+                        sycl::nd_range<3>(
+                            sycl::range(1,
+                                        dyn != nullptr ? kAttnSplits : splits,
+                                        m.n_kv) *
+                                sycl::range(1, 1, 256),
+                            sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                attn_split_kernel(
+                                    m_q_ct0, m_Kr_lay_ct1, m_Vr_lay_ct2,
+                                    m_kv_pos_ct3, m_kb_ct4, m_vb_ct5, B,
+                                    m_n_head_ct7, m_n_kv_ct8, n_past,
+                                    m_ring_ct10, m_window_ct11, scale,
+                                    per_split, m_attn_part_ct14, dyn);
+                            });
+                });
+            }
+            const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_attn_part_ct0 = m.attn_part;
+                    auto m_n_head_ct3 = m.n_head;
+                    auto m_n_kv_ct4 = m.n_kv;
+                    auto need_o_xf_m_a_nullptr_ct5 = need_o_xf ? m.a : nullptr;
+                    auto m_aq_ct6 = (BlkQ8_1 *)m.aq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class attn_merge_kernel_5eefe2>>(
+                        sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
+                                              sycl::range(1, 1, kHeadDim),
+                                          sycl::range(1, 1, kHeadDim)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                attn_merge_kernel(m_attn_part_ct0, splits, B,
+                                                  m_n_head_ct3, m_n_kv_ct4,
+                                                  need_o_xf_m_a_nullptr_ct5,
+                                                  m_aq_ct6, dyn);
+                            });
+                });
+            }
+            gf::MvJob jo = cols(job(Ly.o, m.aq, m.a, m.o), B, m.q8(qd), E);
+            if (!gf::mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_o_ct0 = m.o;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct5 = m.taps;
+                    auto m_group_ct6 = m.group;
+                    auto m_h_ct7 = m.h;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_add_kernel_29a1bf>>(
+                        sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            conv_add_kernel(m_o_ct0, m_cbuf_ct1, cd,
+                                            Ly.attn_base, E, m_taps_ct5,
+                                            m_group_ct6, m_h_ct7);
+                        });
+                });
+            }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_h_ct0 = m.h;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_x_ct5 = m.x;
+                    auto m_xq_ct7 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class rms_rows_q8_1_kernel_16beca>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                rms_rows_q8_1_kernel(m_h_ct0, E, Ly.ffn_norm,
+                                                     m_eps_ct3, E, m_x_ct5, E,
+                                                     m_xq_ct7);
+                            });
+                });
+            }
+            gf::MvJob jf = cols(job(Ly.ffn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
+            if (!gf::mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
+            const bool need_gu_xf = xf_for(Ly.gate.type, m.xc) != nullptr || xf_for(Ly.up.type, m.xc) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_x_ct0 = m.x;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct5 = m.taps;
+                    auto m_group_ct6 = m.group;
+                    auto need_gu_xf_m_xc_nullptr_ct7 =
+                        need_gu_xf ? m.xc : nullptr;
+                    auto m_xq_ct8 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_q8_1_kernel_f489b6>>(
+                        sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                conv_q8_1_kernel(
+                                    m_x_ct0, m_cbuf_ct1, cd, Ly.ffn_base, E,
+                                    m_taps_ct5, m_group_ct6,
+                                    need_gu_xf_m_xc_nullptr_ct7, m_xq_ct8);
+                            });
+                });
+            }
+            gf::MvJob j2[2] = {cols(job(Ly.gate, m.xq, m.xc, m.gt), B, m.q8(E), m.n_ff),
+                               cols(job(Ly.up, m.xq, m.xc, m.up), B, m.q8(E), m.n_ff)};
+            if (!gf::mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
+            const bool need_dn_xf = xf_for(Ly.down.type, m.act) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_gt_ct0 = m.gt;
+                    const float *m_up_ct1 = m.up;
+                    auto need_dn_xf_m_act_nullptr_ct2 =
+                        need_dn_xf ? m.act : nullptr;
+                    auto m_actq_ct3 = (BlkQ8_1 *)m.actq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class silu_mul_q8_1_kernel_938e3f>>(
+                        sycl::nd_range<3>(
+                            sycl::range(1, 1, (B * m.n_ff) / 256) *
+                                sycl::range(1, 1, 256),
+                            sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                silu_mul_q8_1_kernel(
+                                    m_gt_ct0, m_up_ct1,
+                                    need_dn_xf_m_act_nullptr_ct2, m_actq_ct3);
+                            });
+                });
+            }
+            gf::MvJob jd = cols(job(Ly.down, m.actq, m.act, m.o), B, m.q8(m.n_ff), E);
+            if (!gf::mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_o_ct0 = m.o;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct5 = m.taps;
+                    auto m_group_ct6 = m.group;
+                    auto m_h_ct7 = m.h;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_add_kernel_984c34>>(
+                        sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            conv_add_kernel(m_o_ct0, m_cbuf_ct1, cd,
+                                            Ly.ffn_base, E, m_taps_ct5,
+                                            m_group_ct6, m_h_ct7);
+                        });
+                });
+            }
+            return true;
+        };
+        const auto emit_tail = [&](const DraftDyn* dyn) -> bool {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_h_E_ct0 = m.h + E;
+                    auto m_out_norm_ct2 = m.out_norm;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_x_ct5 = m.x;
+                    auto m_xq_ct7 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class rms_rows_q8_1_kernel_9329b7>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, n) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                rms_rows_q8_1_kernel(m_h_E_ct0, E,
+                                                     m_out_norm_ct2, m_eps_ct3,
+                                                     E, m_x_ct5, E, m_xq_ct7);
+                            });
+                });
+            }
+            const bool head_ok = gf::mv(&jh, 1, s);
+            gf::MvJob jg = cols(job(m.sel_hidden, m.xq, m.x, m.sg), n, m.q8(E), m.rank);
+            if (!head_ok || !gf::mv(&jg, 1, s)) {
+                err = "glm dflash: the head / the selector gate (head type " + std::to_string(head.type) + ")";
+                return false;
+            }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
+                    sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
+                        sycl::range((size_t)slice * sizeof(float)), cgh);
+
+                    const float *m_logits_ct0 = m.logits;
+                    auto m_V_ct1 = m.V;
+                    auto m_top_k_ct2 = m.top_k;
+                    auto m_part_id_ct4 = m.part_id;
+                    auto m_part_lg_ct5 = m.part_lg;
+                    auto kTopKSlices_ct6 = kTopKSlices;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class topk_part_kernel_90ec70>>(
+                        sycl::nd_range<3>(sycl::range(1, n, kTopKSlices) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                topk_part_kernel(
+                                    m_logits_ct0, m_V_ct1, m_top_k_ct2, slice,
+                                    m_part_id_ct4, m_part_lg_ct5,
+                                    kTopKSlices_ct6, 0,
+                                    dpct_local_acc_ct1
+                                        .get_multi_ptr<
+                                            sycl::access::decorated::no>()
+                                        .get());
+                            });
+                });
+            }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    /* DPCT1083: The size of local memory in the migrated code may be different from the original code. Check that the allocated memory size in the migrated code is correct. */
+                    sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
+                        sycl::range((size_t)kTopKSlices * m.top_k *
+                                    (sizeof(float) + sizeof(int))),
+                        cgh);
+
+                    const int *m_part_id_ct0 = m.part_id;
+                    const float *m_part_lg_ct1 = m.part_lg;
+                    auto m_top_k_ct2 = m.top_k;
+                    auto m_sel_id_ct3 = m.sel_id;
+                    auto m_sel_lg_ct4 = m.sel_lg;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class topk_merge_kernel_79817f>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, n) *
+                                              sycl::range(1, 1, 32),
+                                          sycl::range(1, 1, 32)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                topk_merge_kernel(
+                                    m_part_id_ct0, m_part_lg_ct1, m_top_k_ct2,
+                                    m_sel_id_ct3, m_sel_lg_ct4,
+                                    dpct_local_acc_ct1
+                                        .get_multi_ptr<
+                                            sycl::access::decorated::no>()
+                                        .get());
+                            });
+                });
+            }
+            /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+                dpct::has_capability_or_fail(s->get_device(),
+                                             {sycl::aspect::fp16});
+
+                s->submit([&](sycl::handler &cgh) {
+                    const int *m_sel_id_ct0 = m.sel_id;
+                    const float *m_sel_lg_ct1 = m.sel_lg;
+                    const float *m_sg_ct2 = m.sg;
+                    auto m_top_k_ct3 = m.top_k;
+                    auto m_rank_ct4 = m.rank;
+                    auto m_sel_prev_ct5 = m.sel_prev;
+                    auto m_sel_next_ct6 = m.sel_next;
+                    auto m_sel_type_ct7 = m.sel_type;
+                    auto m_tok_ct10 = m.tok;
+                    auto m_conf_ct11 = m.conf;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class walk_kernel_81316a>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, m.rank),
+                                          sycl::range(1, 1, m.rank)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                walk_kernel(m_sel_id_ct0, m_sel_lg_ct1,
+                                            m_sg_ct2, m_top_k_ct3, m_rank_ct4,
+                                            m_sel_prev_ct5, m_sel_next_ct6,
+                                            m_sel_type_ct7, anchor, n,
+                                            m_tok_ct10, m_conf_ct11, dyn);
+                            });
+                });
+            }
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+            s->memcpy(m.tok_h, m.tok, (size_t)n * sizeof(int));
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+            s->memcpy(m.conf_h, m.conf, (size_t)n * sizeof(float));
+            return true;
+        };
+        const int hm = jh.approx ? 1 : 0;
+        Impl::DraftGraph* dg = nullptr;
+        for (auto& g : m.graphs) {
+            if (g.B == B && g.head_type == head.type && g.head_mma == hm && g.head_w == jh.w && g.s == s) {
+                dg = &g;
+                break;
+            }
+        }
+        sycl::ext::oneapi::experimental::queue_state cs =
+            sycl::ext::oneapi::experimental::queue_state::executing;
+        if (dg == nullptr && m.graphs.size() < 16 &&
+            DPCT_CHECK_ERROR((cs = s->ext_oneapi_get_state())) == 0 &&
+            cs == sycl::ext::oneapi::experimental::queue_state::executing) {
+            Impl::DraftGraph cand{};
+            cand.B = B;
+            cand.head_type = head.type;
+            cand.head_mma = hm;
+            cand.head_w = jh.w;
+            cand.s = s;
+            const auto capture_seg =
+                [&](auto &&fn,
+                    dpct::experimental::command_graph_exec_ptr &out_exec)
+                -> bool {
+                if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(s)) !=
+                    0) {
+                    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+                    return false;
+                }
+                /* DPCT1084: The function call "::operator()" has multiple migration results in different template instantiations that could not be unified. You may need to adjust the code. */
+                const bool body_ok = fn();
+                dpct::experimental::command_graph_ptr g = nullptr;
+                const dpct::err0 ee =
+                    DPCT_CHECK_ERROR(dpct::experimental::end_recording(s, &g));
+                if (!body_ok || ee != 0 || g == nullptr) {
+                    if (g != nullptr) delete (g);
+                    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+                    return false;
+                }
+                const dpct::err0 ie = DPCT_CHECK_ERROR(
+                    out_exec =
+                        new sycl::ext::oneapi::experimental::command_graph<
+                            sycl::ext::oneapi::experimental::graph_state::
+                                executable>(g->finalize()));
+                delete (g);
+                if (ie != 0 || out_exec == nullptr) {
+                    out_exec = nullptr;
+                    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+                    return false;
+                }
+                return true;
+            };
+            bool ok = capture_seg([&] { return emit_pre(0, m.dyn_d); }, cand.exec[0]);
+            ok = ok && capture_seg([&] { return emit_post(0, m.dyn_d) && emit_pre(1, m.dyn_d); }, cand.exec[1]);
+            ok = ok && capture_seg([&] {
+                     if (!emit_post(1, m.dyn_d)) return false;
+#pragma unroll
+                     for (int il = 2; il < m.n_layer; ++il)
+                         if (!emit_pre(il, m.dyn_d) || !emit_post(il, m.dyn_d)) return false;
+                     return emit_tail(m.dyn_d);
+                 }, cand.exec[2]);
+            if (ok) {
+                m.graphs.push_back(cand);
+                dg = &m.graphs.back();
+                std::fprintf(stderr, "glm dflash: captured 3-part CUDA graph (B=%d, head_type=%d, mma=%d)\n",
+                             B, head.type, hm);
+            } else {
+                for (dpct::experimental::command_graph_exec_ptr e : cand.exec)
+                    if (e) delete (e);
+                m.graph_disabled = true;
+            }
+        }
+        if (dg != nullptr) {
+            m.head_timed = false;
+            s->ext_oneapi_graph(*dg->exec[0]);
+            if (m.inj_pending && !m.ev_kv.empty())
+                maya::gpuport::stream_wait_event(s, m.ev_kv[0]);
+            s->ext_oneapi_graph(*dg->exec[1]);
+            if (m.inj_pending) {
+                if ((size_t) m.n_layer <= m.ev_kv.size())
+                    maya::gpuport::stream_wait_event(s, m.ev_kv[(size_t)(m.n_layer - 1)]);
+                m.inj_pending = false;
+            }
+            s->ext_oneapi_graph(*dg->exec[2]);
+            m.pend_s = s;
+            m.pend_n = n;
+            m.pend_p_min = p_min;
+            return true;
+        }
+    }
+#endif
+
+    for (int il = 0; il < m.n_layer; ++il) {
+        const auto& Ly = m.L[(size_t) il];
+        // attention
+        if (can_e) {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            s->submit([&](sycl::handler &cgh) {
+                const float *m_h_ct0 = m.h;
+                auto m_eps_ct3 = m.eps;
+                auto m_x_ct5 = m.x;
+                auto m_xq_ct7 = (BlkQ8_1 *)m.xq;
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class rms_rows_q8_1_kernel_32f907>>(
+                    sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                          sycl::range(1, 1, 256),
+                                      sycl::range(1, 1, 256)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1)
+                        [[sycl::reqd_sub_group_size(32)]] {
+                            rms_rows_q8_1_kernel(m_h_ct0, E, Ly.attn_norm,
+                                                 m_eps_ct3, E, m_x_ct5, E,
+                                                 m_xq_ct7);
+                        });
+            });
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_h_ct0 = m.h;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_x_ct5 = m.x;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class rms_rows_kernel_d4f334>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                rms_rows_kernel(m_h_ct0, E, Ly.attn_norm,
+                                                m_eps_ct3, E, m_x_ct5, E);
+                            });
+                });
+            }
+            if (il == 0) dump("h0", m.h, (size_t) B * E, s), dump("x0", m.x, (size_t) B * E, s);
+            gf::quantize_q8_1(m.x, m.xq, B * E, s);
+        }
+        gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
+        if (!gf::mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
+        if (can_e) {
+            const bool need_qkv_xf = xf_for(Ly.q.type, m.xc) != nullptr || xf_for(Ly.k.type, m.xc) != nullptr ||
+                                     xf_for(Ly.v.type, m.xc) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_x_ct0 = m.x;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct5 = m.taps;
+                    auto m_group_ct6 = m.group;
+                    auto need_qkv_xf_m_xc_nullptr_ct7 =
+                        need_qkv_xf ? m.xc : nullptr;
+                    auto m_xq_ct8 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_q8_1_kernel_867195>>(
+                        sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                conv_q8_1_kernel(
+                                    m_x_ct0, m_cbuf_ct1, cd, Ly.attn_base, E,
+                                    m_taps_ct5, m_group_ct6,
+                                    need_qkv_xf_m_xc_nullptr_ct7, m_xq_ct8);
+                            });
+                });
+            }
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_x_ct0 = m.x;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct6 = m.taps;
+                    auto m_group_ct7 = m.group;
+                    auto m_xc_ct8 = m.xc;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_kernel_e5cb4c>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            conv_kernel(m_x_ct0, m_cbuf_ct1, cd, Ly.attn_base,
+                                        0, E, m_taps_ct6, m_group_ct7,
+                                        m_xc_ct8);
+                        });
+                });
+            }
+            if (il == 0) dump("c0", m.cbuf, (size_t) B * cd, s), dump("xc0", m.xc, (size_t) B * E, s);
+            gf::quantize_q8_1(m.xc, m.xq, B * E, s);
+        }
+        gf::MvJob j3[3] = {cols(job(Ly.q, m.xq, m.xc, m.q), B, m.q8(E), qd),
+                           cols(job(Ly.k, m.xq, m.xc, m.kb), B, m.q8(E), kvd),
+                           cols(job(Ly.v, m.xq, m.xc, m.vb), B, m.q8(E), kvd)};
+        if (!gf::mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
+        if (fused) {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            s->submit([&](sycl::handler &cgh) {
+                auto m_q_ct0 = m.q;
+                auto m_n_head_ct1 = m.n_head;
+                auto m_kb_ct3 = m.kb;
+                auto m_n_kv_ct4 = m.n_kv;
+                auto m_eps_ct6 = m.eps;
+                auto m_rope_base_ct8 = m.rope_base;
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class qk_norm_rope_kernel_c22e88>>(
+                    sycl::nd_range<3>(sycl::range(1, B, m.n_head + m.n_kv) *
+                                          sycl::range(1, 1, kHeadDim / 2),
+                                      sycl::range(1, 1, kHeadDim / 2)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1)
+                        [[sycl::reqd_sub_group_size(32)]] {
+                            qk_norm_rope_kernel(m_q_ct0, m_n_head_ct1,
+                                                Ly.q_norm, m_kb_ct3, m_n_kv_ct4,
+                                                Ly.k_norm, m_eps_ct6, n_past,
+                                                m_rope_base_ct8, nullptr);
+                        });
+            });
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    auto m_q_ct0 = m.q;
+                    auto m_n_head_ct1 = m.n_head;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_rope_base_ct5 = m.rope_base;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class head_norm_rope_kernel_95a2d9>>(
+                        sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
+                                              sycl::range(1, 1, kHeadDim / 2),
+                                          sycl::range(1, 1, kHeadDim / 2)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                head_norm_rope_kernel(m_q_ct0, m_n_head_ct1,
+                                                      Ly.q_norm, m_eps_ct3,
+                                                      n_past, m_rope_base_ct5);
+                            });
+                });
+            }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    auto m_kb_ct0 = m.kb;
+                    auto m_n_kv_ct1 = m.n_kv;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_rope_base_ct5 = m.rope_base;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class head_norm_rope_kernel_91c6fe>>(
+                        sycl::nd_range<3>(sycl::range(1, B, m.n_kv) *
+                                              sycl::range(1, 1, kHeadDim / 2),
+                                          sycl::range(1, 1, kHeadDim / 2)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                head_norm_rope_kernel(m_kb_ct0, m_n_kv_ct1,
+                                                      Ly.k_norm, m_eps_ct3,
+                                                      n_past, m_rope_base_ct5);
+                            });
+                });
+            }
+            if (il == 0) dump("q0", m.q, (size_t) B * qd, s), dump("k0", m.kb, (size_t) B * kvd, s), dump("v0", m.vb, (size_t) B * kvd, s);
+        }
+        const size_t lay = (size_t) il * m.ring * kvd;
+        if (m.inj_pending) maya::gpuport::stream_wait_event(s, m.ev_kv[(size_t)il]); // (this layer's context rows: inject)
+        if (split) {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+                dpct::has_capability_or_fail(s->get_device(),
+                                             {sycl::aspect::fp16});
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_q_ct0 = m.q;
+                    const sycl::half *m_Kr_lay_ct1 = m.Kr + lay;
+                    const sycl::half *m_Vr_lay_ct2 = m.Vr + lay;
+                    const long long *m_kv_pos_ct3 = m.kv_pos;
+                    const float *m_kb_ct4 = m.kb;
+                    const float *m_vb_ct5 = m.vb;
+                    auto m_n_head_ct7 = m.n_head;
+                    auto m_n_kv_ct8 = m.n_kv;
+                    auto m_ring_ct10 = m.ring;
+                    auto m_window_ct11 = m.window;
+                    auto m_attn_part_ct14 = m.attn_part;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class attn_split_kernel_1f550d>>(
+                        sycl::nd_range<3>(sycl::range(1, splits, m.n_kv) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                attn_split_kernel(
+                                    m_q_ct0, m_Kr_lay_ct1, m_Vr_lay_ct2,
+                                    m_kv_pos_ct3, m_kb_ct4, m_vb_ct5, B,
+                                    m_n_head_ct7, m_n_kv_ct8, n_past,
+                                    m_ring_ct10, m_window_ct11, scale,
+                                    per_split, m_attn_part_ct14, nullptr);
+                            });
+                });
+            }
+            const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_attn_part_ct0 = m.attn_part;
+                    auto m_n_head_ct3 = m.n_head;
+                    auto m_n_kv_ct4 = m.n_kv;
+                    auto fused_need_o_xf_m_a_nullptr_ct5 =
+                        (!fused || need_o_xf) ? m.a : nullptr;
+                    auto fused_BlkQ8_1_m_aq_nullptr_ct6 =
+                        fused ? (BlkQ8_1 *)m.aq : nullptr;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class attn_merge_kernel_5c2669>>(
+                        sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
+                                              sycl::range(1, 1, kHeadDim),
+                                          sycl::range(1, 1, kHeadDim)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                attn_merge_kernel(
+                                    m_attn_part_ct0, splits, B, m_n_head_ct3,
+                                    m_n_kv_ct4, fused_need_o_xf_m_a_nullptr_ct5,
+                                    fused_BlkQ8_1_m_aq_nullptr_ct6, nullptr);
+                            });
+                });
+            }
+            if (!fused) {
+                if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
+                gf::quantize_q8_1(m.a, m.aq, B * qd, s);
+            }
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+                dpct::has_capability_or_fail(s->get_device(),
+                                             {sycl::aspect::fp16});
+
+                s->submit([&](sycl::handler &cgh) {
+                    sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
+                        sycl::range(smem), cgh);
+
+                    const float *m_q_ct0 = m.q;
+                    const sycl::half *m_Kr_lay_ct1 = m.Kr + lay;
+                    const sycl::half *m_Vr_lay_ct2 = m.Vr + lay;
+                    const long long *m_kv_pos_ct3 = m.kv_pos;
+                    const float *m_kb_ct4 = m.kb;
+                    const float *m_vb_ct5 = m.vb;
+                    auto m_n_head_ct7 = m.n_head;
+                    auto m_n_kv_ct8 = m.n_kv;
+                    auto m_ring_ct10 = m.ring;
+                    auto m_window_ct11 = m.window;
+                    auto m_a_ct13 = m.a;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class attn_kernel_2bccf6>>(
+                        sycl::nd_range<3>(sycl::range(1, B, m.n_head) *
+                                              sycl::range(1, 1, kHeadDim),
+                                          sycl::range(1, 1, kHeadDim)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                attn_kernel(
+                                    m_q_ct0, m_Kr_lay_ct1, m_Vr_lay_ct2,
+                                    m_kv_pos_ct3, m_kb_ct4, m_vb_ct5, B,
+                                    m_n_head_ct7, m_n_kv_ct8, n_past,
+                                    m_ring_ct10, m_window_ct11, scale, m_a_ct13,
+                                    dpct_local_acc_ct1
+                                        .get_multi_ptr<
+                                            sycl::access::decorated::no>()
+                                        .get());
+                            });
+                });
+            }
+            if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
+            gf::quantize_q8_1(m.a, m.aq, B * qd, s);
+        }
+        gf::MvJob jo = cols(job(Ly.o, m.aq, m.a, m.o), B, m.q8(qd), E);
+        if (!gf::mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
+        if (can_e) {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            s->submit([&](sycl::handler &cgh) {
+                const float *m_o_ct0 = m.o;
+                const float *m_cbuf_ct1 = m.cbuf;
+                auto m_taps_ct5 = m.taps;
+                auto m_group_ct6 = m.group;
+                auto m_h_ct7 = m.h;
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class conv_add_kernel_65124d>>(
+                    sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                          sycl::range(1, 1, 256),
+                                      sycl::range(1, 1, 256)),
+                    exp_props, [=](sycl::nd_item<3> item_ct1) {
+                        conv_add_kernel(m_o_ct0, m_cbuf_ct1, cd, Ly.attn_base,
+                                        E, m_taps_ct5, m_group_ct6, m_h_ct7);
+                    });
+            });
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_o_ct0 = m.o;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct6 = m.taps;
+                    auto m_group_ct7 = m.group;
+                    auto m_xc_ct8 = m.xc;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_kernel_de939c>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            conv_kernel(m_o_ct0, m_cbuf_ct1, cd, Ly.attn_base,
+                                        1, E, m_taps_ct6, m_group_ct7,
+                                        m_xc_ct8);
+                        });
+                });
+            }
+            if (il == 0) dump("o0", m.o, (size_t) B * E, s), dump("oc0", m.xc, (size_t) B * E, s);
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    auto m_h_ct0 = m.h;
+                    const float *m_xc_ct1 = m.xc;
+                    auto B_E_ct2 = B * E;
+
+                    cgh.parallel_for<dpct_kernel_name<class add_kernel_9a03d8>>(
+                        sycl::nd_range<3>(
+                            sycl::range(1, 1, (B * E + 255) / 256) *
+                                sycl::range(1, 1, 256),
+                            sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            add_kernel(m_h_ct0, m_xc_ct1, B_E_ct2);
+                        });
+                });
+            }
+        }
+        // feed-forward
+        if (can_e) {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            s->submit([&](sycl::handler &cgh) {
+                const float *m_h_ct0 = m.h;
+                auto m_eps_ct3 = m.eps;
+                auto m_x_ct5 = m.x;
+                auto m_xq_ct7 = (BlkQ8_1 *)m.xq;
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class rms_rows_q8_1_kernel_2f2723>>(
+                    sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                          sycl::range(1, 1, 256),
+                                      sycl::range(1, 1, 256)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1)
+                        [[sycl::reqd_sub_group_size(32)]] {
+                            rms_rows_q8_1_kernel(m_h_ct0, E, Ly.ffn_norm,
+                                                 m_eps_ct3, E, m_x_ct5, E,
+                                                 m_xq_ct7);
+                        });
+            });
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_h_ct0 = m.h;
+                    auto m_eps_ct3 = m.eps;
+                    auto m_x_ct5 = m.x;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class rms_rows_kernel_7add7a>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                rms_rows_kernel(m_h_ct0, E, Ly.ffn_norm,
+                                                m_eps_ct3, E, m_x_ct5, E);
+                            });
+                });
+            }
+            gf::quantize_q8_1(m.x, m.xq, B * E, s);
+        }
+        gf::MvJob jf = cols(job(Ly.ffn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
+        if (!gf::mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
+        if (can_e) {
+            const bool need_gu_xf = xf_for(Ly.gate.type, m.xc) != nullptr || xf_for(Ly.up.type, m.xc) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_x_ct0 = m.x;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct5 = m.taps;
+                    auto m_group_ct6 = m.group;
+                    auto need_gu_xf_m_xc_nullptr_ct7 =
+                        need_gu_xf ? m.xc : nullptr;
+                    auto m_xq_ct8 = (BlkQ8_1 *)m.xq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_q8_1_kernel_8e395e>>(
+                        sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                conv_q8_1_kernel(
+                                    m_x_ct0, m_cbuf_ct1, cd, Ly.ffn_base, E,
+                                    m_taps_ct5, m_group_ct6,
+                                    need_gu_xf_m_xc_nullptr_ct7, m_xq_ct8);
+                            });
+                });
+            }
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_x_ct0 = m.x;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct6 = m.taps;
+                    auto m_group_ct7 = m.group;
+                    auto m_xc_ct8 = m.xc;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_kernel_f19324>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            conv_kernel(m_x_ct0, m_cbuf_ct1, cd, Ly.ffn_base, 0,
+                                        E, m_taps_ct6, m_group_ct7, m_xc_ct8);
+                        });
+                });
+            }
+            gf::quantize_q8_1(m.xc, m.xq, B * E, s);
+        }
+        gf::MvJob j2[2] = {cols(job(Ly.gate, m.xq, m.xc, m.gt), B, m.q8(E), m.n_ff),
+                           cols(job(Ly.up, m.xq, m.xc, m.up), B, m.q8(E), m.n_ff)};
+        if (!gf::mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
+        if (fused && (B * m.n_ff) % 256 == 0) {
+            const bool need_dn_xf = xf_for(Ly.down.type, m.act) != nullptr;
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_gt_ct0 = m.gt;
+                    const float *m_up_ct1 = m.up;
+                    auto need_dn_xf_m_act_nullptr_ct2 =
+                        need_dn_xf ? m.act : nullptr;
+                    auto m_actq_ct3 = (BlkQ8_1 *)m.actq;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class silu_mul_q8_1_kernel_145a0c>>(
+                        sycl::nd_range<3>(
+                            sycl::range(1, 1, (B * m.n_ff) / 256) *
+                                sycl::range(1, 1, 256),
+                            sycl::range(1, 1, 256)),
+                        exp_props,
+                        [=](sycl::nd_item<3> item_ct1)
+                            [[sycl::reqd_sub_group_size(32)]] {
+                                silu_mul_q8_1_kernel(
+                                    m_gt_ct0, m_up_ct1,
+                                    need_dn_xf_m_act_nullptr_ct2, m_actq_ct3);
+                            });
+                });
+            }
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_gt_ct0 = m.gt;
+                    const float *m_up_ct1 = m.up;
+                    auto B_m_n_ff_ct2 = B * m.n_ff;
+                    auto m_act_ct3 = m.act;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class silu_mul_kernel_b540d4>>(
+                        sycl::nd_range<3>(
+                            sycl::range(1, 1, (B * m.n_ff + 255) / 256) *
+                                sycl::range(1, 1, 256),
+                            sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            silu_mul_kernel(m_gt_ct0, m_up_ct1, B_m_n_ff_ct2,
+                                            m_act_ct3);
+                        });
+                });
+            }
+            gf::quantize_q8_1(m.act, m.actq, B * m.n_ff, s);
+        }
+        gf::MvJob jd = cols(job(Ly.down, m.actq, m.act, m.o), B, m.q8(m.n_ff), E);
+        if (!gf::mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
+        if (can_e) {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            s->submit([&](sycl::handler &cgh) {
+                const float *m_o_ct0 = m.o;
+                const float *m_cbuf_ct1 = m.cbuf;
+                auto m_taps_ct5 = m.taps;
+                auto m_group_ct6 = m.group;
+                auto m_h_ct7 = m.h;
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class conv_add_kernel_88a046>>(
+                    sycl::nd_range<3>(sycl::range(1, B, E / 256) *
+                                          sycl::range(1, 1, 256),
+                                      sycl::range(1, 1, 256)),
+                    exp_props, [=](sycl::nd_item<3> item_ct1) {
+                        conv_add_kernel(m_o_ct0, m_cbuf_ct1, cd, Ly.ffn_base, E,
+                                        m_taps_ct5, m_group_ct6, m_h_ct7);
+                    });
+            });
+        } else {
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    const float *m_o_ct0 = m.o;
+                    const float *m_cbuf_ct1 = m.cbuf;
+                    auto m_taps_ct6 = m.taps;
+                    auto m_group_ct7 = m.group;
+                    auto m_xc_ct8 = m.xc;
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class conv_kernel_c64d0e>>(
+                        sycl::nd_range<3>(sycl::range(1, 1, B) *
+                                              sycl::range(1, 1, 256),
+                                          sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            conv_kernel(m_o_ct0, m_cbuf_ct1, cd, Ly.ffn_base, 1,
+                                        E, m_taps_ct6, m_group_ct7, m_xc_ct8);
+                        });
+                });
+            }
+            {
+                auto exp_props = sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::oneapi::experimental::use_root_sync};
+
+                s->submit([&](sycl::handler &cgh) {
+                    auto m_h_ct0 = m.h;
+                    const float *m_xc_ct1 = m.xc;
+                    auto B_E_ct2 = B * E;
+
+                    cgh.parallel_for<dpct_kernel_name<class add_kernel_4c33e7>>(
+                        sycl::nd_range<3>(
+                            sycl::range(1, 1, (B * E + 255) / 256) *
+                                sycl::range(1, 1, 256),
+                            sycl::range(1, 1, 256)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            add_kernel(m_h_ct0, m_xc_ct1, B_E_ct2);
+                        });
+                });
+            }
+            if (il == 0) dump("l0", m.h, (size_t) B * E, s);
+        }
+    }
+    m.inj_pending = false;
+    // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
+    if (can_e) {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        s->submit([&](sycl::handler &cgh) {
+            const float *m_h_E_ct0 = m.h + E;
+            auto m_out_norm_ct2 = m.out_norm;
+            auto m_eps_ct3 = m.eps;
+            auto m_x_ct5 = m.x;
+            auto m_xq_ct7 = (BlkQ8_1 *)m.xq;
+
+            cgh.parallel_for<
+                dpct_kernel_name<class rms_rows_q8_1_kernel_368747>>(
+                sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 256),
+                                  sycl::range(1, 1, 256)),
+                exp_props,
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                        rms_rows_q8_1_kernel(m_h_E_ct0, E, m_out_norm_ct2,
+                                             m_eps_ct3, E, m_x_ct5, E,
+                                             m_xq_ct7);
+                    });
+        });
+    } else {
+        {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            s->submit([&](sycl::handler &cgh) {
+                const float *m_h_E_ct0 = m.h + E;
+                auto m_out_norm_ct2 = m.out_norm;
+                auto m_eps_ct3 = m.eps;
+                auto m_x_ct5 = m.x;
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class rms_rows_kernel_be59ae>>(
+                    sycl::nd_range<3>(sycl::range(1, 1, n) *
+                                          sycl::range(1, 1, 256),
+                                      sycl::range(1, 1, 256)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1)
+                        [[sycl::reqd_sub_group_size(32)]] {
+                            rms_rows_kernel(m_h_E_ct0, E, m_out_norm_ct2,
+                                            m_eps_ct3, E, m_x_ct5, E);
+                        });
+            });
+        }
+        gf::quantize_q8_1(m.x, m.xq, n * E, s);
+    }
     bool hi_ok = true;
     if (hsplit) {
         const int nc = m.V - hs.c0;
@@ -2112,7 +3273,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
                 auto m_top_k_ct2 = m.top_k;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class topk_part_kernel_a906c9>>(
+                    dpct_kernel_name<class topk_part_kernel_40c3d4>>(
                     sycl::nd_range<3>(sycl::range(1, n, s_hi) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
@@ -2159,7 +3320,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
             auto m_part_lg_ct5 = m.part_lg;
             auto kTopKSlices_ct6 = kTopKSlices;
 
-            cgh.parallel_for<dpct_kernel_name<class topk_part_kernel_457bf8>>(
+            cgh.parallel_for<dpct_kernel_name<class topk_part_kernel_5c9cd9>>(
                 sycl::nd_range<3>(
                     sycl::range(1, n, hsplit ? s_lo : kTopKSlices) *
                         sycl::range(1, 1, 256),
@@ -2207,7 +3368,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
             auto m_sel_id_ct3 = m.sel_id;
             auto m_sel_lg_ct4 = m.sel_lg;
 
-            cgh.parallel_for<dpct_kernel_name<class topk_merge_kernel_3295b5>>(
+            cgh.parallel_for<dpct_kernel_name<class topk_merge_kernel_7b8068>>(
                 sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 32),
                                   sycl::range(1, 1, 32)),
                 exp_props,
@@ -2240,7 +3401,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
             auto m_tok_ct10 = m.tok;
             auto m_conf_ct11 = m.conf;
 
-            cgh.parallel_for<dpct_kernel_name<class walk_kernel_fa5ad1>>(
+            cgh.parallel_for<dpct_kernel_name<class walk_kernel_a9fec7>>(
                 sycl::nd_range<3>(sycl::range(1, 1, m.rank),
                                   sycl::range(1, 1, m.rank)),
                 exp_props,
@@ -2249,7 +3410,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
                         walk_kernel(m_sel_id_ct0, m_sel_lg_ct1, m_sg_ct2,
                                     m_top_k_ct3, m_rank_ct4, m_sel_prev_ct5,
                                     m_sel_next_ct6, m_sel_type_ct7, anchor, n,
-                                    m_tok_ct10, m_conf_ct11);
+                                    m_tok_ct10, m_conf_ct11, nullptr);
                     });
         });
     }
@@ -2257,12 +3418,19 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max,
     s->memcpy(m.tok_h, m.tok, (size_t)n * sizeof(int));
     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
     s->memcpy(m.conf_h, m.conf, (size_t)n * sizeof(float));
+#if !defined(MAYA_USE_HIP)
+    m.graph_warm_s = s;
+#endif
     m.pend_s = s;
     m.pend_n = n;
     m.pend_p_min = p_min;
     return true;
 }
-
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
 bool GlmDflash::draft_finish(std::vector<int32_t>& out, std::string& err, std::vector<float>* conf, int n_min,
                              float p_cum) {
     Impl& m = *d_;
@@ -2566,7 +3734,7 @@ void Glm5Model::dflash_capture(int il, const float *R, int n, int64_t p0,
                 auto R_size_t_a_g_hc_E_ct0 = R + (size_t)a * g.hc * E;
                 auto g_hc_ct1 = g.hc;
 
-                cgh.parallel_for<dpct_kernel_name<class hc_mean_kernel_a8f742>>(
+                cgh.parallel_for<dpct_kernel_name<class hc_mean_kernel_d05c4f>>(
                     sycl::nd_range<3>(sycl::range(1, 1, m) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
@@ -2585,7 +3753,8 @@ void Glm5Model::dflash_capture(int il, const float *R, int n, int64_t p0,
             dpct::async_dpct_memcpy(
                 cap_d_->stage_row(p, k), (size_t)cap_d_->stage_pitch(),
                 scratch + (size_t)i * E, (size_t)E * sizeof(float),
-                (size_t)E * sizeof(float), (size_t)len, dpct::device_to_host,
+                (size_t)E * sizeof(float), (size_t)len,
+                dflash_gpu_stage() ? dpct::automatic : dpct::device_to_host,
                 *s);
             for (int j = 0; j < len; ++j) cap_d_->staged(p + j, k);
             i += len;
@@ -2739,6 +3908,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams &sp, int64_t max_new,
     DraftAhead ahead;
     bool ahead_queued = false;
     uint64_t rng = 0x9e3779b97f4a7c15ull ^ (uint64_t) pos_;
+    bool win_fresh = true;
     for (;;) {
         const int64_t N = pos_;
         tnow = std::chrono::steady_clock::now();
@@ -2817,6 +3987,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams &sp, int64_t max_new,
             dpct::select_device(tail->dev_);
             if (!D.inject(N, N + 1, ts, err)) return false;
             lap(t_rest);
+            win_fresh = true;
             sp.counter += 1;
             ++produced;
             last_tok_ = y2;
@@ -2873,7 +4044,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams &sp, int64_t max_new,
                 ph_pushed += T - 1;
                 ph_end += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hq1).count();
             }
-        } else if (!window(tok.data(), T, out.data(), err, &sp)) {
+        } else if (!window(tok.data(), T, out.data(), err, &sp, win_fresh)) {
             return false;
         }
         lap(t_win);
@@ -2896,21 +4067,14 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams &sp, int64_t max_new,
         ++rounds;
         drafted += T - 1;
         accepted += acc;
-        bool more = true;
-        int kept = 0;   // drafts emitted
-        for (; kept < acc; ++kept) {
-            sp.counter += 1;
-            ++produced;
-            // (the kept draft, through forced() as every emitted token: --spec-follow's continuation moves on and
-            //  counts the model's own pick here)
-            more = emit(forced(out[(size_t) kept])) && produced < max_new;
-            if (!more || force_tok_ >= 0) {
-                ++kept;
-                break;
-            }
-        }
-        const int keep = 1 + kept;
-        const int y2 = forced(out[(size_t) keep - 1]);
+        // (each kept draft goes through forced() as every emitted token: --spec-follow's continuation moves on and
+        //  counts the model's own pick here)
+        const auto vc = commit_verify_window_tokens(
+            acc, out.data(), max_new, sp.counter, produced, last_tok_, force_tok_,
+            [this](int32_t s) { return forced(s); }, emit);
+        const bool more = vc.more;
+        const int keep = vc.keep;
+        const int y2 = vc.y2;
         if (pipe && more && ahead_on) {   // the next round's injection and draft (see ahead)
             const int64_t N2 = N + keep;
             const int room2 = (int) std::min<int64_t>(n_max, max_ctx_ - N2 - 1);
@@ -2934,6 +4098,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams &sp, int64_t max_new,
             return v != nullptr && std::atoi(v) != 0;
         }();
         if (!window_commit(keep, err, !pipe || commit_wait || !more)) return false;
+        win_fresh = false;
         if (!pipe) {
             /* DPCT1093: The "tail->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
             dpct::select_device(tail->dev_);

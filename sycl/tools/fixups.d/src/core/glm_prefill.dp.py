@@ -1,3 +1,42 @@
+import re
+
+
+def spread(text):
+    # The tool wraps a call as it likes between runs: whitespace that comes or goes around a parenthesis, a comma or
+    # the like does not make another call, and two words the text keeps apart stay apart (long long).
+    parts = re.findall(r"[^\W\s]+|\s+|.", text)
+    out = []
+    for k, part in enumerate(parts):
+        if part.isspace():
+            if parts[k - 1].isidentifier() and parts[k + 1].isidentifier():
+                out.append(r"\s+")
+            continue
+        if k:
+            out.append(r"\s*")
+        out.append(re.escape(part))
+        if k + 1 < len(parts):
+            out.append(r"\s*")
+    return re.compile("".join(out))
+
+
+def either(port, *forms):
+    # What the tool writes of one call: forms, the first of them the migrated call, a later one the call left as it
+    # was under a DPCT1020 note, where the tool takes the code around it for device code. The port's call is one for
+    # all of them.
+    done = spread(port)
+
+    def rule(s):
+        if done.search(s):
+            return s
+        for form in forms:
+            m = form.search(s)
+            if m:
+                return s[:m.start()] + port + s[m.end():]
+        raise SystemExit(f"fixups: neither what the tool writes of {port.strip().splitlines()[-1]} nor the port's call "
+                         "is in the twin: the rule is stale")
+    return rule
+
+
 BLAS_DEFAULT = (
     "            static int blas_dev[16] = {};   // rows + 1 per device, 0: not looked at yet\n"
     "            int dev = 0;\n"
@@ -54,31 +93,62 @@ def apply(edit, sub, replaced, calls):
     # matrix's span: it answered "Illegal value supplied for parameter stride_c" and computed nothing, for every
     # prompt of more than one token (2026-12-01, the batched prompt path's first prompt; one token hides it). The
     # port's gemm_batch_interleaved is the batch as one GEMM a head (sycl/include/maya/sycl_blas.hpp).
-    edit(replaced(
-        "                blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, "
-        "oneapi::mkl::transpose::nontrans, g.kv_lora, tn, g.qk_nope, &one, S->w32, dpct::library_data_t::real_float, "
-        "g.qk_nope, (long long)g.kv_lora * g.qk_nope, B.q, dpct::library_data_t::real_float, g.n_head * g.qk_nope, "
-        "g.qk_nope, &zero, B.q_abs, dpct::library_data_t::real_float, g.n_head * g.kv_lora, g.kv_lora, g.n_head, "
-        "dpct::library_data_t::real_float)),\n"
-        "                        \"q_abs\");",
+    # The tool writes each in either of two forms: migrated to dpct::blas::gemm_batch, or, since maya's 0c3538a1 set
+    # it in a block after an #if (maya's own BF16 route above it), left as it was under a DPCT1020 note.
+    edit(either(
         "                blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved((S->blas)->get_queue(),\n"
         "                                oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.kv_lora, tn, "
         "g.qk_nope, one, S->w32,\n"
         "                                g.qk_nope, (long long) g.kv_lora * g.qk_nope, B.q, g.n_head * g.qk_nope, "
         "g.qk_nope, zero, B.q_abs,\n"
         "                                g.n_head * g.kv_lora, g.kv_lora, g.n_head)),\n"
-        "                        \"q_abs\");"))
-    edit(replaced(
-        "                blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, "
-        "oneapi::mkl::transpose::nontrans, g.v_head, tn, g.kv_lora, &one, S->w32, dpct::library_data_t::real_float, "
-        "g.kv_lora, (long long)g.v_head * g.kv_lora, B.ctx, dpct::library_data_t::real_float, g.n_head * g.kv_lora, "
-        "g.kv_lora, &zero, B.attn, dpct::library_data_t::real_float, g.n_head * g.v_head, g.v_head, g.n_head, "
-        "dpct::library_data_t::real_float)),\n"
-        "                        \"mla out\");",
+        "                        \"q_abs\");",
+        spread("blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, "
+               "oneapi::mkl::transpose::nontrans, g.kv_lora, tn, g.qk_nope, &one, S->w32, dpct::library_data_t::real_float, "
+               "g.qk_nope, (long long)g.kv_lora * g.qk_nope, B.q, dpct::library_data_t::real_float, g.n_head * g.qk_nope, "
+               "g.qk_nope, &zero, B.q_abs, dpct::library_data_t::real_float, g.n_head * g.kv_lora, g.kv_lora, g.n_head, "
+               "dpct::library_data_t::real_float)), \"q_abs\");"),
+        spread("blas_ck(cublasSgemmStridedBatched(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, "
+               "g.kv_lora, tn, g.qk_nope, &one, S->w32, g.qk_nope, (long long)g.kv_lora * g.qk_nope, B.q, "
+               "g.n_head * g.qk_nope, g.qk_nope, &zero, B.q_abs, g.n_head * g.kv_lora, g.kv_lora, g.n_head), \"q_abs\");")))
+    edit(either(
         "                blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved((S->blas)->get_queue(),\n"
         "                                oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.v_head, tn, "
         "g.kv_lora, one, S->w32,\n"
         "                                g.kv_lora, (long long) g.v_head * g.kv_lora, B.ctx, g.n_head * g.kv_lora, "
         "g.kv_lora, zero, B.attn,\n"
         "                                g.n_head * g.v_head, g.v_head, g.n_head)),\n"
-        "                        \"mla out\");"))
+        "                        \"mla out\");",
+        spread("blas_ck(DPCT_CHECK_ERROR(dpct::blas::gemm_batch(S->blas, oneapi::mkl::transpose::trans, "
+               "oneapi::mkl::transpose::nontrans, g.v_head, tn, g.kv_lora, &one, S->w32, dpct::library_data_t::real_float, "
+               "g.kv_lora, (long long)g.v_head * g.kv_lora, B.ctx, dpct::library_data_t::real_float, g.n_head * g.kv_lora, "
+               "g.kv_lora, &zero, B.attn, dpct::library_data_t::real_float, g.n_head * g.v_head, g.v_head, g.n_head, "
+               "dpct::library_data_t::real_float)), \"mla out\");"),
+        spread("blas_ck(cublasSgemmStridedBatched(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, "
+               "g.v_head, tn, g.kv_lora, &one, S->w32, g.kv_lora, (long long)g.v_head * g.kv_lora, B.ctx, "
+               "g.n_head * g.kv_lora, g.kv_lora, &zero, B.attn, g.n_head * g.v_head, g.v_head, g.n_head), \"mla out\");")))
+    # Maya's opt-in route MAYA_GLM_PREFILL_BF16_TC (its 0c3538a1): the same two products from BF16 matrices to an F32
+    # product, cublasGemmStridedBatchedEx. The tool leaves both as they were, and the product interleaves the heads the
+    # same way: the port's batch again, in mixed precision (maya::gpuport::gemm_batch_interleaved_bf16).
+    edit(either(
+        "                    blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved_bf16((S->blas)->get_queue(),\n"
+        "                            oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.kv_lora, tn, g.qk_nope, one, Ly.k_b,\n"
+        "                            g.qk_nope, (long long) g.kv_lora * g.qk_nope, hp_q, g.qk_nope, (long long) tn * g.qk_nope, zero, B.q_abs,\n"
+        "                            g.n_head * g.kv_lora, g.kv_lora, g.n_head)),\n"
+        "                            \"q_abs bf16\");",
+        spread("blas_ck(cublasGemmStridedBatchedEx(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, "
+               "g.kv_lora, tn, g.qk_nope, &one, Ly.k_b, dpct::library_data_t::real_bfloat16, g.qk_nope, "
+               "(long long)g.kv_lora * g.qk_nope, hp_q, dpct::library_data_t::real_bfloat16, g.qk_nope, "
+               "(long long)tn * g.qk_nope, &zero, B.q_abs, dpct::library_data_t::real_float, g.n_head * g.kv_lora, g.kv_lora, "
+               "g.n_head, dpct::compute_type::f32, 99), \"q_abs bf16\");")))
+    edit(either(
+        "                    blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved_bf16((S->blas)->get_queue(),\n"
+        "                            oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, g.v_head, tn, g.kv_lora, one, Ly.v_b,\n"
+        "                            g.kv_lora, (long long) g.v_head * g.kv_lora, hp_c, g.kv_lora, (long long) tn * g.kv_lora, zero, B.attn,\n"
+        "                            g.n_head * g.v_head, g.v_head, g.n_head)),\n"
+        "                            \"mla out bf16\");",
+        spread("blas_ck(cublasGemmStridedBatchedEx(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, "
+               "g.v_head, tn, g.kv_lora, &one, Ly.v_b, dpct::library_data_t::real_bfloat16, g.kv_lora, "
+               "(long long)g.v_head * g.kv_lora, hp_c, dpct::library_data_t::real_bfloat16, g.kv_lora, "
+               "(long long)tn * g.kv_lora, &zero, B.attn, dpct::library_data_t::real_float, g.n_head * g.v_head, g.v_head, "
+               "g.n_head, dpct::compute_type::f32, 99), \"mla out bf16\");")))

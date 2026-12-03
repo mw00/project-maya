@@ -94,6 +94,21 @@ class StripSyclExternal(unittest.TestCase):
             self.assertIn("fixups: 0 file(s) changed", again.stdout)
             self.assertEqual((root / "src/x.cpp").read_text(), once)
 
+    def test_takes_the_tool_s_suffix_off_a_lambda_s_parameter(self):
+        # The tool names the parameter jobSYCL_EXTERNAL and leaves the body's job as it was
+        s = ("#include <dpct/dpct.hpp>\n"
+             "SYCL_EXTERNAL int elsewhere(int x);\n"
+             "void h(Pool& pool) {\n"
+             "    pool.run(4, [&](int jobSYCL_EXTERNAL) { return job + jobSYCL_EXTERNAL; });\n"
+             "}\n")
+        with scratch_sycl(s) as root:
+            first = run_fixups(root, "src/x.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((root / "src/x.cpp").read_text(), s.replace("jobSYCL_EXTERNAL", "job"))
+            again = run_fixups(root, "src/x.cpp")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
 
 class Replaced(unittest.TestCase):
     def test_is_the_same_again_when_what_it_writes_holds_what_it_reads(self):
@@ -329,8 +344,54 @@ class LdgThroughCast(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("x.dp.cpp: __ldg((const float *) blk) of x.cu is at 0 of 1 sites", r.stderr)
 
+    OPERAND_CUDA = "__device__ float4 g(const float *x) { return __ldg((const float4 *) (x + 1)); }\n"
+
+    def test_puts_back_the_cast_the_tool_dropped_where_the_operand_is_in_parentheses(self):
+        output = self.TOOL_OUTPUT + "__dpct_inline__ sycl::float4 g(const float *x) {\n" + self.NOTE + \
+            "    return *(x + 1);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=self.CUDA + self.OPERAND_CUDA) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((root / self.PATH).read_text().count("return *((const sycl::float4 *)(x + 1));"), 1)
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+    def test_stops_on_a_parenthesized_operand_the_twin_does_not_have(self):
+        output = self.TOOL_OUTPUT + "__dpct_inline__ sycl::float4 g(const float *x) {\n" + self.NOTE + \
+            "    return *(x + 2);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=self.CUDA + self.OPERAND_CUDA) as root:
+            r = run_fixups(root, self.PATH)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("x.dp.cpp: __ldg((const float4 *) (x + 1)) of x.cu is at 0 of 1 sites", r.stderr)
+
+    def test_reads_a_load_through_another_of_cuda_s_caches_the_same_way(self):
+        # __ldcg and its kin: the tool rewrites them as it does __ldg, cast and all
+        cuda = self.CUDA + "__device__ float4 g(const uint8_t *x) { return __ldcg((const float4 *) (x + 1)); }\n"
+        output = self.TOOL_OUTPUT + "__dpct_inline__ sycl::float4 g(const uint8_t *x) {\n" + self.NOTE + \
+            "    return *(x + 1);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=cuda) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((root / self.PATH).read_text().count("return *((const sycl::float4 *)(x + 1));"), 1)
+            again = run_fixups(root, self.PATH)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+    def test_reads_a_streaming_load_through_a_cast_the_tool_kept_as_it_wrote_it(self):
+        # __ldcs: the tool keeps the cast, without the outer parentheses: that is the kept site, counted and left alone
+        cuda = self.CUDA + "__device__ int2 g(const uint8_t *x) { return __ldcs((const int2 *) (x + 1)); }\n"
+        output = self.TOOL_OUTPUT + "__dpct_inline__ sycl::int2 g(const uint8_t *x) {\n" + self.NOTE + \
+            "    return *(const sycl::int2 *)(x + 1);\n}\n"
+        with scratch_sycl(output, twin_path=self.PATH, cuda=cuda) as root:
+            first = run_fixups(root, self.PATH)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual((root / self.PATH).read_text().count("return *(const sycl::int2 *)(x + 1);"), 1)
+            again = run_fixups(root, self.PATH)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
     def test_stops_on_an_ldg_of_a_shape_it_does_not_read(self):
-        cuda = self.CUDA + "__device__ float4 g(const uint8_t *x) { return __ldg((const float4 *) (x + 1)); }\n"
+        cuda = self.CUDA + "__device__ float4 g(const uint8_t *x) { return __ldg((const float4 *) ((const uint8_t *)x + 1)); }\n"
         with scratch_sycl(self.TOOL_OUTPUT, twin_path=self.PATH, cuda=cuda) as root:
             r = run_fixups(root, self.PATH)
             self.assertEqual(r.returncode, 1, r.stderr)
@@ -1089,6 +1150,16 @@ class EngineHostCode(unittest.TestCase):
             "}\n",
             "maya::gpuport::q_of(gs ? gs->adapt_stream : adapt_stream)->memcpy(\n")
 
+    def test_a_copy_whose_stream_was_a_choice_on_a_comparison_gets_the_whole_choice(self):
+        # maya's `s != nullptr ? s : d.st` (ds4_model's copy of the penalties' rows, main of 2026-12-02): the choice is
+        # from the comparison on, not from nullptr
+        self.assert_made(
+            "void g(Dev& d, dpct::queue_ptr s, int32_t* d_pen, const int32_t* h_pen, size_t n) {\n"
+            "    s != nullptr ? s\n"
+            "                 : d.st->memcpy(d_pen, h_pen, n);\n"
+            "}\n",
+            "maya::gpuport::q_of(s != nullptr ? s : d.st)->memcpy(d_pen, h_pen, n);\n")
+
     def test_the_device_sync_and_the_attributes_without_a_counterpart(self):
         self.assert_made(
             "void h(float* tab, std::vector<float>& host, int n, int d) {\n"
@@ -1462,7 +1533,7 @@ class EngineHostCode(unittest.TestCase):
     def with_fragment(self, body: str, twin_path: str) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str], str]:
         """The fixups on a twin with the fragment this port has for it (tools/fixups.d/<the twin>.py): the first run,
         the second one, and the text."""
-        fragment = twin_path[:-len(".cpp")] + ".py"
+        fragment = twin_path[:-len(".cpp")] + ".py" if twin_path.endswith(".cpp") else twin_path + ".py"
         with scratch_sycl(self.HEAD + body, twin_path=twin_path) as root:
             into = root / "tools" / "fixups.d" / fragment
             into.parent.mkdir(parents=True)
@@ -1944,13 +2015,80 @@ class EngineHostCode(unittest.TestCase):
                 "                                g.n_head * " + m + ", " + m + ", g.n_head)),\n"
                 "                        \"" + label + "\");\n")
 
+    def raw_batch(self, m, k, b, c, label):
+        # The same call as the tool leaves it under a DPCT1020 note, the form it writes since maya's 0c3538a1 set the
+        # call in a block after an #if: the CUDA name kept, the transpose arguments rewritten
+        return ("                /*\n"
+                "                DPCT1020:1629: Migration of cublasSgemmStridedBatched, if it is\n"
+                "                called from __global__ or __device__ function, is not supported.\n"
+                "                */\n"
+                "                blas_ck(cublasSgemmStridedBatched(\n"
+                "                            S->blas, oneapi::mkl::transpose::trans,\n"
+                "                            oneapi::mkl::transpose::nontrans, " + m + ", tn, " + k + ", &one, S->w32, " + k + ",\n"
+                "                            (long long)" + m + " * " + k + ", " + b + ", g.n_head * " + k + ", " + k + ", &zero, " + c + ",\n"
+                "                            g.n_head * " + m + ", " + m + ", g.n_head),\n"
+                "                        \"" + label + "\");\n")
+
     PRODUCTS = (("g.kv_lora", "g.qk_nope", "B.q", "B.q_abs", "q_abs"),
                 ("g.v_head", "g.kv_lora", "B.ctx", "B.attn", "mla out"))
+    # Maya's opt-in route MAYA_GLM_PREFILL_BF16_TC (its 0c3538a1): the same two products from BF16 matrices to an F32
+    # product, which the tool leaves as it was
+    BF16 = "dpct::library_data_t::real_bfloat16"
+    BF16_PRODUCTS = (("g.kv_lora", "g.qk_nope", "Ly.k_b", "hp_q", "B.q_abs", "q_abs bf16"),
+                     ("g.v_head", "g.kv_lora", "Ly.v_b", "hp_c", "B.attn", "mla out bf16"))
+
+    def raw_bf16(self, m, k, a, b, c, label):
+        return ("                    blas_ck(cublasGemmStridedBatchedEx(\n"
+                "                                S->blas, oneapi::mkl::transpose::trans,\n"
+                "                                oneapi::mkl::transpose::nontrans, " + m + ", tn,\n"
+                "                                " + k + ", &one, " + a + ",\n"
+                "                                " + self.BF16 + ", " + k + ",\n"
+                "                                (long long)" + m + " * " + k + ", " + b + ",\n"
+                "                                " + self.BF16 + ", " + k + ",\n"
+                "                                (long long)tn * " + k + ", &zero, " + c + ",\n"
+                "                                dpct::library_data_t::real_float,\n"
+                "                                g.n_head * " + m + ", " + m + ", g.n_head,\n"
+                "                                dpct::compute_type::f32, 99),\n"
+                "                            \"" + label + "\");\n")
+
+    def port_bf16(self, m, k, a, b, c, label):
+        return ("                    blas_ck(DPCT_CHECK_ERROR(maya::gpuport::gemm_batch_interleaved_bf16((S->blas)->get_queue(),\n"
+                "                            oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, " + m + ", tn, " + k
+                + ", one, " + a + ",\n"
+                "                            " + k + ", (long long) " + m + " * " + k + ", " + b + ", " + k + ", (long long) tn * " + k
+                + ", zero, " + c + ",\n"
+                "                            g.n_head * " + m + ", " + m + ", g.n_head)),\n"
+                "                            \"" + label + "\");\n")
+
+    def bf16_calls(self):
+        return "".join(self.raw_bf16(*p) for p in self.BF16_PRODUCTS)
+
+    def test_the_opt_in_bf16_products_are_the_ports_batch_too(self):
+        twin = self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + self.bf16_calls() + \
+            self.MIN_CHUNKS + self.BLAS_DEV
+        first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for p in self.BF16_PRODUCTS:
+            self.assertIn(self.port_bf16(*p), fixed)
+        self.assertNotIn("cublasGemmStridedBatchedEx(", fixed)
+
+    def test_a_batch_the_tool_left_as_it_was_is_the_ports_too(self):
+        # One product in each of the tool's two forms: the port's call is the same for both
+        first_product, second_product = self.PRODUCTS
+        twin = "#include <dpct/dpct.hpp>\n" + self.raw_batch(*first_product) + self.tool_batch(*second_product) + \
+            self.bf16_calls() + self.WARM_GEMM + self.MIN_CHUNKS + self.BLAS_DEV
+        first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for product in self.PRODUCTS:
+            self.assertIn(self.port_batch(*product), fixed)
+        self.assertNotIn("cublasSgemmStridedBatched(S->blas", fixed)
+        self.assertNotIn("gemm_batch(S->blas", fixed)
 
     def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
         F = "dpct::library_data_t::real_float"
         first, again, fixed = self.with_fragment(
-            self.MIN_CHUNKS + self.BLAS_DEV + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS), "src/core/glm_prefill.dp.cpp")
+            self.MIN_CHUNKS + self.BLAS_DEV + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+            + self.bf16_calls(), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         self.assertIn(
             "    const int w1 =\n"
@@ -1967,13 +2105,20 @@ class EngineHostCode(unittest.TestCase):
         # cublasSgemmStridedBatched computed nothing for a prompt of more than one token. The port's
         # gemm_batch_interleaved is the batch, and its header comes in under the tool's own.
         twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + \
-            self.MIN_CHUNKS + self.BLAS_DEV
+            self.bf16_calls() + self.MIN_CHUNKS + self.BLAS_DEV
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.PRODUCTS:
             self.assertIn(self.port_batch(*p), fixed)
         self.assertNotIn("gemm_batch(S->blas", fixed)
         self.assertIn("#include <dpct/dpct.hpp>\n#include \"maya/sycl_blas.hpp\"\n", fixed)
+
+    def test_a_rule_that_meets_no_form_of_its_call_stops_the_tool(self):
+        twin = "#include <dpct/dpct.hpp>\n" + self.raw_batch(*self.PRODUCTS[0]) + self.bf16_calls() + self.WARM_GEMM + \
+            self.MIN_CHUNKS + self.BLAS_DEV
+        first = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")[0]
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("the rule is stale", first.stderr + first.stdout)
 
     WAKE = (
         "namespace maya::core {\n"
@@ -2045,6 +2190,22 @@ class EngineHostCode(unittest.TestCase):
             self.assertIn(text, fixed)
         for gone in ("asm volatile", "glm_link_wake", "globaltimer", "cuda", "exp_props"):
             self.assertNotIn(gone, fixed)
+
+    NSYS = (
+        "    for (;;) {\n"
+        "        if (np == nsys_from) cudaProfilerStart();\n"
+        "        if (np == nsys_to) cudaProfilerStop();\n"
+        "        int y2 = -1;\n"
+        "        lap(5);\n"
+        "    }\n")
+
+    def test_maya_s_window_for_nvidia_s_profiler_is_not_opened(self):
+        first, again, fixed = self.with_fragment(
+            self.GRAPH_SAID + self.GRAPH_WANTED + self.PIN_FREE + self.PIN_ALLOC + self.PIN_PIECES + self.PIN_TEARDOWN + self.LINK_TIER + self.UNPIN_TIER + self.STALL_LINE + self.WATCHDOG_LINES + self.WAKE + self.NSYS,
+            "src/core/glm_fast_path.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertNotIn("cudaProfiler", fixed)
+        self.assertIn("    for (;;) {\n        int y2 = -1;\n", fixed)
 
     def test_a_numa_arena_nobody_can_register_for_the_device_is_not_made(self):
         first, _, fixed = self.with_fragment(
@@ -2148,6 +2309,147 @@ class EngineHostCode(unittest.TestCase):
             r = run_fixups(root)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual((root / "src/x.cpp").read_text(), twin[:12] + insertion + twin[12:])
+
+    # maya's ds4_peer_vmm.hpp (main, 2026-12-02): CUDA's virtual memory management, looked up in the driver by name
+    VMM_PATH = "src/ds4/ds4_peer_vmm.hpp"
+    VMM_LOOKUP = (
+        "#define DPCT_COMPAT_RT_VERSION 12050\n"
+        "#include <dpct/dpct.hpp>\n"
+        "#include <mutex>\n"
+        "namespace maya::ds4::vmm {\n"
+        "struct Api {\n"
+        "    int (*create)(dpct::experimental::physical_mem_ptr *, size_t) = nullptr;\n"
+        "    bool ok = false;\n"
+        "    std::string why;\n"
+        "};\n"
+        "inline const Api &api() {\n"
+        "    static Api a;\n"
+        "    static std::once_flag once;\n"
+        "    std::call_once(once, [] {\n"
+        "        auto get = [](const char* name, void** fn, std::string& why) {\n"
+        "            cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;\n"
+        "#if DPCT_COMPAT_RT_VERSION >= 12050\n"
+        "            /*\n"
+        "            DPCT1007: Migration of cudaGetDriverEntryPointByVersion is not\n"
+        "            supported.\n"
+        "            */\n"
+        "            const dpct::err0 e = cudaGetDriverEntryPointByVersion(\n"
+        "                name, fn, 12000, cudaEnableDefault, &q);\n"
+        "#else\n"
+        "            const cudaError_t e = cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q);\n"
+        "#endif\n"
+        "            if (e != 0 || q != cudaDriverEntryPointSuccess || *fn == nullptr) {\n"
+        "                /*\n"
+        "                DPCT1010: SYCL uses exceptions to report errors and does\n"
+        "                not use the error codes. The cudaGetLastError function call was\n"
+        "                replaced with 0. You need to rewrite this code.\n"
+        "                */\n"
+        "                (void)0;\n"
+        "                if (why.empty()) why = std::string(\"the driver has no \") + name;\n"
+        "                return false;\n"
+        "            }\n"
+        "            return true;\n"
+        "        };\n"
+        "        a.ok = get(\"cuMemCreate\", (void**) &a.create, a.why);\n"
+        "    });\n"
+        "    return a;\n"
+        "}\n"
+        "}\n")
+
+    def test_the_driver_s_virtual_memory_is_not_found_on_this_backend(self):
+        # No VMM here: each lookup fails with its reason, as on a CUDA machine whose driver lacks the functions
+        first, again, fixed = self.with_fragment(self.VMM_LOOKUP, self.VMM_PATH)
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertNotIn("cuda", fixed)
+        self.assertIn('            if (why.empty()) why = std::string("the driver has no ") + name;\n'
+                      "            return false;\n        };\n", fixed)
+
+    # maya's glm_prompt_dsa.cuh (main, 2026-12-02): the prompt's indexer in one pass, for sm_80 cards
+    PDSA_NOTE = ("    /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not "
+                 "support corresponding setting. */\n")
+    PDSA_OPTIN = (
+        "inline dpct::err0 init(Plan &pl) try {\n"
+        "    dpct::err0 e;\n"
+        "    const int sm = (int) score_smem(pl.half), ss = (int) select_smem();\n"
+        "    const cudaFuncAttribute at = cudaFuncAttributeMaxDynamicSharedMemorySize;\n" + PDSA_NOTE +
+        "    if ((e = pl.half ? 0 : 0) != 0)\n"
+        "        return e;\n" + (PDSA_NOTE + "    if ((e = 0) != 0) return e;\n") * 4 + PDSA_NOTE +
+        "    return 0;\n"
+        "}\n"
+        "catch (sycl::exception const &exc) {\n"
+        "  std::exit(1);\n"
+        "}\n"
+        "template <int MODE, int NB, bool HALF = false> inline dpct::err0 allow_score() {\n"
+        "    return cudaFuncSetAttribute(score_kernel<MODE, NB, HALF>, cudaFuncAttributeMaxDynamicSharedMemorySize,\n"
+        "                                (int) score_smem(HALF));\n"
+        "}\n"
+        "__dpct_inline__ unsigned smem_u32(const void *p) {\n"
+        "    return (unsigned)__cvta_generic_to_shared(p);\n"
+        "}\n"
+        "__dpct_inline__ unsigned f(unsigned k) {\n"
+        "    for (int o = 8; o > 0; o >>= 1) k = sycl::max(\n"
+        "            k, (int)(dpct::experimental::permute_sub_group_by_xor(\n"
+        "                   0xffffffffu,\n"
+        "                   sycl::ext::oneapi::this_work_item::get_sub_group(), k, o)));\n"
+        "    return k;\n"
+        "}\n")
+    PDSA_COUNT = (
+        "__dpct_inline__ void h(unsigned *s_hist, unsigned bin, bool act) {\n"
+        "#if defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP < 700\n"
+        "                if (act) atomicAdd(&s_hist[bin], 1u);\n"
+        "#else\n"
+        "                dpct::match_any_over_sub_group(sycl::ext::oneapi::this_work_item::get_sub_group(), 0xffffffffu, bin);\n"
+        "#endif\n"
+        "}\n")
+
+    def test_the_prompt_indexer_s_shared_memory_opt_in_is_taken_out_whole(self):
+        first, again, fixed = self.with_fragment(self.PDSA_OPTIN, "src/kernels/cuda/glm_prompt_dsa.dp.hpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        for gone in ("cudaFunc", "DPCT1027", "smem(pl.half)", "cvta_generic_to_shared",
+                     "(int)(dpct::experimental::permute"):
+            self.assertNotIn(gone, fixed)
+        self.assertIn("    dpct::err0 e;\n    return 0;\n}\ncatch", fixed)
+        self.assertIn("    return 0;\n}\n__dpct_inline__ unsigned smem_u32", fixed)
+        self.assertIn("    return (unsigned) (uintptr_t) p;\n", fixed)
+        self.assertIn("k, (unsigned)(dpct::experimental::permute_sub_group_by_xor(", fixed)
+
+    def test_an_opt_in_text_the_twin_has_too_few_of_stops_the_tool(self):
+        twin = self.PDSA_OPTIN.replace("    if ((e = 0) != 0) return e;\n", "", 1)
+        first = self.with_fragment(twin, "src/kernels/cuda/glm_prompt_dsa.dp.hpp")[0]
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("is at 3 of 4 sites: the rule is stale", first.stderr + first.stdout)
+
+    def test_the_bin_count_of_the_branch_this_backend_compiles_is_an_atomic_of_the_port(self):
+        first, again, fixed = self.with_fragment(self.PDSA_COUNT, "src/kernels/cuda/glm_dsa_indexer.dp.hpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertNotIn("atomicAdd(", fixed)
+        self.assertIn("if (act) dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(&s_hist[bin], 1u);\n",
+                      fixed)
+
+    # maya's glm_dflash.cu: the lambdas of the draft graph's capture
+    DFLASH_LAMBDAS = (
+        "        const auto emit_tail = [&](const DraftDyn* dyn, uint8_t *dpct_local) -> bool {\n"
+        "            return dyn != nullptr;\n"
+        "        };\n"
+        "        const auto capture_seg = [&](auto&& fn, int& out_exec) -> bool { return fn(); };\n"
+        "        int exec[3] = {};\n"
+        "            bool ok = capture_seg([&] { return emit_pre(0, m.dyn_d); }, exec[0]);\n"
+        "            ok = ok && capture_seg([&] uint8_t *dpct_local{\n"
+        "                     if (!emit_post(1, m.dyn_d)) return false;\n"
+        "#pragma unroll\n"
+        "                     for (int il = 2; il < m.n_layer; ++il)\n"
+        "                         if (!emit_pre(il, m.dyn_d) || !emit_post(il, m.dyn_d)) return false;\n"
+        "                     return emit_tail(m.dyn_d, dpct_local);\n"
+        "                 }, exec[2]);\n")
+
+    def test_the_draft_graph_s_lambdas_are_maya_s_again(self):
+        # The tool gave emit_tail a parameter nothing reads and made its caller declare one: `[&] uint8_t *x{` is no lambda
+        first, again, fixed = self.with_fragment(self.DFLASH_LAMBDAS, "src/core/glm_dflash.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertNotIn("dpct_local", fixed)
+        self.assertIn("        const auto emit_tail = [&](const DraftDyn* dyn) -> bool {\n", fixed)
+        self.assertIn("capture_seg([&] {\n                     if (!emit_post(1, m.dyn_d)) return false;\n", fixed)
+        self.assertIn("                     return emit_tail(m.dyn_d);\n", fixed)
 
 
 class PlainFetchLaunch(unittest.TestCase):

@@ -133,7 +133,7 @@ Digest part_digest(Glm5Model& m) {
         const std::vector<int>& key = rkey[c];
         std::vector<uint64_t> hv(key.size(), 0);
         if (R.base != nullptr)
-            F->workers->run((int) key.size(), [&](int s) {
+            F->workers->run((int)key.size(), [&](int s) {
                 const int k = key[(size_t) s];
                 if (k < 0) return;
                 const int il = k / (int) g.n_expert;

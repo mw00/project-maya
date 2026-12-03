@@ -262,3 +262,7 @@ def apply(edit, sub, replaced, calls):
     edit(replaced("    if (wake != &dpct::get_in_order_queue()) {\n        wake->wait();\n",
                   "    if (wake_thread.joinable()) wake_thread.join();\n"
                   "    if (wake != &dpct::get_in_order_queue()) {\n        wake->wait();\n"))
+    # MAYA_GLM_NSYS=<from>,<to> is maya's window for NVIDIA's profiler, opened and closed in the decode loop by the CUDA
+    # profiler API. There is no SYCL call for either, as there was none for the NVTX range the tool removed above them,
+    # so both go and the setting does nothing on the port.
+    edit(sub(r"^[ \t]*if \(np == nsys_(?:from|to)\) cudaProfiler(?:Start|Stop)\(\);\n", "", flags=re.M))

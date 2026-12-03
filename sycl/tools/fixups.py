@@ -657,6 +657,13 @@ def strip_sycl_external(s):
 for rel in all_sources():
     edit(rel, strip_sycl_external)
 
+# 3d. The tool's word on a lambda's parameter: it gives the parameter the name <name>SYCL_EXTERNAL, and the body keeps
+#     the name the source gave it (`[&](int jobSYCL_EXTERNAL) { ... job ... }`, the lambdas of glmfast::Workers::run in
+#     glm_fast_path, glm_tier_numa and glm_warm_seq_model on maya's main of 2026-12-02), which names nothing. The
+#     suffix is the tool's own, on parameters: maya's sources hold no identifier that ends in it.
+for rel in all_sources():
+    edit(rel, sub(r"\b([A-Za-z_]\w*)SYCL_EXTERNAL\b", r"\1"))
+
 # 4a. (Before pass 4: it gives it the operand.) `cudaStreamSynchronize((cudaStream_t) s)` came out as
 #     `(cudaStream_t)s->wait()`, a cast of the wait's result. The cast is written as the tool's own, which pass 4
 #     takes through q_of(); so is every other cast or type the tool left as cudaStream_t (glm_model destroying a
@@ -683,9 +690,11 @@ for rel in all_sources():
 
 # 4b. A call whose stream was a choice (`gs ? gs->adapt_stream : adapt_stream`): dpct bound the call's -> to the
 #     second operand alone (generate.cpp's copy into an expert slot). The choice is the stream again, through q_of().
+#     The condition may be a comparison with a word on each side (`s != nullptr ? s : d.st`, ds4_model's copy of the
+#     penalties' rows on main, 2026-12-02): the choice is from the comparison on.
 def chosen_streams(s):
     return over_code(s, lambda code: re.sub(
-        r"(\w+) \? ([^?\n:]+?)\s*:\s*([\w.>\-]+?)\s*->(memcpy|memset|fill|submit|parallel_for|wait)\(",
+        r"(\w+(?:\s*[!=]=\s*\w+)?) \? ([^?\n:]+?)\s*:\s*([\w.>\-]+?)\s*->(memcpy|memset|fill|submit|parallel_for|wait)\(",
         r"maya::gpuport::q_of(\1 ? \2 : \3)->\4(", code))
 for rel in all_sources():
     edit(rel, chosen_streams)
@@ -1106,15 +1115,19 @@ left = [rel for rel in all_sources() if "dpct_placeholder" in (root / rel).read_
 if left:
     raise SystemExit(f"fixups: a dpct_placeholder is left, for a person to fill in: {' '.join(left)}")
 
-# 20. __ldg through a C-style cast. The tool replaces __ldg(p) by *p, and for a cast to float it prints the operand
+# 20. __ldg through a C-style cast, and the loads through CUDA's other caches (__ldcg, __ldcs, __ldca, __ldlu,
+#     __ldcv, __ld), which the tool rewrites the same way. The tool replaces __ldg(p) by *p, and for a cast to float it prints the operand
 #     without the cast: `__ldg((const float*) blk)` became `*blk`, the block's first byte read as its scale (s_gemv's
 #     Q8_K activation, thousands off, and no diagnostic: a byte converts to float). The CUDA source says what each
 #     site reads; a site in neither form stops the tool, as does an __ldg of a shape this pass does not know. Where
 #     something follows the name, `__ldg((const float4 *) x + q)`, the tool keeps the cast and puts the operand in
 #     parentheses: `*((const sycl::float4 *)x + q)`. Nothing is put back there, and the twin must have the cast at as
-#     many such sites as the source has.
-LDG_THROUGH_CAST = re.compile(r"__ldg\s*\(\s*\(\s*(?:const\s+)?([A-Za-z_][\w \t]*?)\s*\*\s*\)\s*([A-Za-z_]\w*)\s*([^()]*)\)")
-LDG_ANY_PAREN = re.compile(r"__ldg\s*\(\s*\(")
+#     many such sites as the source has. Where the operand is in parentheses, `__ldg((const float4 *) (x0 + o))` (maya's
+#     glm_fast since 2026-12), the tool drops the cast again, `*(x0 + o)`, and the cast goes back the same way.
+LDG_CALL = r"__ld(?:g|cg|ca|cs|lu|cv)?"
+LDG_THROUGH_CAST = re.compile(LDG_CALL + r"\s*\(\s*\(\s*(?:const\s+)?([A-Za-z_][\w \t]*?)\s*\*\s*\)\s*([A-Za-z_]\w*)\s*([^()]*)\)")
+LDG_PAREN_OPERAND = re.compile(LDG_CALL + r"\s*\(\s*\(\s*(?:const\s+)?([A-Za-z_][\w \t]*?)\s*\*\s*\)\s*\(\s*([A-Za-z_]\w*[^()]*)\s*\)\s*\)")
+LDG_ANY_PAREN = re.compile(LDG_CALL + r"\s*\(\s*\(")
 LDG_KEPT = re.compile(r"\*\s*\(\s*const\s+([\w \t]+?)\*\s*\)\s*(\w+)\b")
 LDG_NOTE = r"/\*\s*DPCT1098:(?:[^*]|\*(?!/))*\*/\s*"
 LDG_TYPE_NAMES = {"unsigned short": "uint16_t", "unsigned int": "uint32_t", "unsigned long long": "uint64_t",
@@ -1125,19 +1138,40 @@ def ldg_type(ty):
     return LDG_TYPE_NAMES.get(" ".join(ty.split()), " ".join(ty.split()))
 
 
+def ldg_spellings(ty):
+    return "|".join(re.escape(t) for t in dict.fromkeys((ldg_type(ty), f"sycl::{ldg_type(ty)}")))
+
+
+def ldg_operand(expr):
+    return r"\s*".join(re.escape(t) for t in re.findall(r"\w+|[^\w\s]", expr))
+
+
 def ldg_cast_kept_with_offset(ty, var, off):
-    spellings = "|".join(re.escape(t) for t in dict.fromkeys((ldg_type(ty), f"sycl::{ldg_type(ty)}")))
-    return re.compile(rf"\*\s*\(\s*\(\s*(?:const\s+)?(?:{spellings})\s*\*\s*\)\s*{var}\s*{r'\s*'.join(re.escape(c) for c in off)}\s*\)")
+    return re.compile(rf"\*\s*\(\s*\(\s*(?:const\s+)?(?:{ldg_spellings(ty)})\s*\*\s*\)\s*{var}\s*{r'\s*'.join(re.escape(c) for c in off)}\s*\)")
+
+
+def ldg_cast_kept_with_operand(ty, expr):
+    # As the tool writes it for __ldcs, without the outer parentheses, and as pass 20 writes it, with them
+    return re.compile(rf"\*\s*(?:\(\s*)?\(\s*(?:const\s+)?(?:{ldg_spellings(ty)})\s*\*\s*\)\s*\(\s*{ldg_operand(expr)}\s*\)\s*\)?")
 
 
 def ldg_cast(twin, cuda):
     text = cuda.read_text(errors="replace")
     sites = [(ldg_type(ty), var, "".join(off.split())) for ty, var, off in LDG_THROUGH_CAST.findall(text)]
-    unknown = len(LDG_ANY_PAREN.findall(text)) - len(sites)
+    operands = [(ldg_type(ty), " ".join(expr.split())) for ty, expr in LDG_PAREN_OPERAND.findall(text)]
+    unknown = len(LDG_ANY_PAREN.findall(text)) - len(sites) - len(operands)
     if unknown:
         raise SystemExit(f"fixups: {cuda.name} has {unknown} __ldg(...) of a parenthesized operand in a shape pass 20 does not read")
 
     def rule(s):
+        for ty, expr in sorted(set(operands)):
+            count = operands.count((ty, expr))
+            kept = len(ldg_cast_kept_with_operand(ty, expr).findall(s))
+            cast = f"sycl::{ty}" if f"sycl::{ty}" in s else ty
+            s, restored = re.compile(rf"\*\s*\(\s*{ldg_operand(expr)}\s*\)").subn(f"*((const {cast} *)({expr}))", s)
+            if kept + restored != count:
+                raise SystemExit(f"fixups: {twin}: __ldg((const {ty} *) ({expr})) of {cuda.name} is at {kept + restored} of "
+                                 f"{count} sites")
         for ty, var, off in sorted(set(sites)):
             count = sites.count((ty, var, off))
             if off:
@@ -1157,8 +1191,12 @@ def ldg_cast(twin, cuda):
 
 
 for rel in all_sources():
-    cuda = root.parent / (rel[:-len(".dp.cpp")] + ".cu") if rel.startswith("src/") and rel.endswith(".dp.cpp") else None
-    if cuda is not None and cuda.exists():
+    # A header's twin has the same name under .dp.hpp, from the header the tool read (.cuh, or .hpp / .h)
+    cuda = None
+    for twin, sources in ((".dp.cpp", (".cu",)), (".dp.hpp", (".cuh", ".hpp", ".h"))):
+        if rel.endswith(twin):
+            cuda = next((p for p in (root.parent / (rel[:-len(twin)] + ext) for ext in sources) if p.exists()), None)
+    if cuda is not None:
         edit(rel, ldg_cast(rel, cuda))
 
 # 21. `volatile` in device code is the source's word for an access to memory itself: a word another work-group, the

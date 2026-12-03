@@ -1200,13 +1200,13 @@ static int glm_pack_generate(const Options& o) {
         // threads a request's cpu_threads gets - its pool's size)
         std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld engine_kind=glm-fast "
                     "experts=%d vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f mtp=%d dflash=%d vision_lend=%zu "
-                    "cpu_threads=%d cpu_threads_max=%d pcie_share=%.2f logit_bias=1\n",
+                    "cpu_threads=%d cpu_threads_max=%d pcie_share=%.2f logit_bias=1 prefill_batched=%d\n",
                     (long long) o.max_context, model.kv_int8() ? "int8" : "fp16", (long long) model.kv_resident(),
                     (long long) st.pool_slots,
                     (long long) (st.pool_gb * 1024.0), model.geometry().n_expert * (model.geometry().n_layers - model.geometry().dense_lead),
                     (long long) st.pool_slots, st.pool_gb, (long long) st.ram_slots, st.ram_gb, model.has_mtp() ? 1 : 0,
                     model.dflash_ready() ? 1 : 0, model.vision_lend_bytes(), model.cpu_lane_threads(),
-                    model.cpu_lane_threads_max(), model.pcie_share());
+                    model.cpu_lane_threads_max(), model.pcie_share(), !model.tp_on() && model.prefill_chunk_for(256) > 1);
         if (model.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
             std::printf("INFO ablate=1 ablate_default=%d\n", o.ablate_default ? 1 : 0);
         // the Monitor's map of each GPU: what each part holds on its card, in bytes (Glm5Model::VramReport) - the
@@ -1997,6 +1997,18 @@ static int glm_pack_generate(const Options& o) {
             if (abl_flip && reuse == 0) snap_tokens.clear();   // (the other setting's snapshot: never restored again)
         }
         ckpt_drop_past(reuse);   // this prompt writes the state from `reuse` on (all of it after a reset)
+        // ... and so does the snapshot past `reuse`: a snapshot (like a checkpoint) restores the running state only,
+        // the positional cells below it are this code's to guarantee.  A read that ends before it saves its own - a
+        // cancel in the token path, which reads a fresh prompt shorter than the prompt path's minimum (8 tokens on one
+        // GPU, 32 on a split) - left the previous conversation's snap_tokens standing over cells this prompt had
+        // overwritten, and that conversation's next request restored a stale snapshot over this prompt's tokens: it
+        // read the cancelled prompt as its own start (another client's words in its context).  The conversation itself
+        // was set aside above (slot_put / engine_put) when those are on and comes back from there; without them it is
+        // read again, as after any other conversation.
+        if (snap_tokens.size() > reuse) {
+            snap_tokens.clear();
+            snap_in_slot = false;
+        }
         // THE TURN'S START: a prompt that goes on from the snapshot and opens its last turn (<|user|> / <|observation|>)
         // within 512 tokens of it gets no checkpoint there from ckpt_marks - so an edit of that turn's message read the
         // whole conversation again (13.5K tokens: 20.8 s).  The snapshot itself (the previous prompt but its last
@@ -4153,7 +4165,7 @@ static int glm_pack_generate(const Options& o) {
         // before: mean NLL, perplexity, top-1 hits.  MAYA_GLM_SCORE_DUMP=<file> writes each scored position's
         // log-softmax (n_vocab floats); MAYA_GLM_SCORE_REF=<file> reads such a dump and reports KL(ref || this) and
         // how often both pick the same top token - the quality yardstick for engine changes and for quants.
-        // MAYA_GLM_SCORE_TOPK=<file> is the compact reference (the FP8 model's, tools/maya_quant): an int32 k, then
+        // MAYA_GLM_SCORE_TOPK=<file> is the compact reference (the FP8 model's): an int32 k, then
         // per scored position k int32 token ids (best first) and their k float log-probs.  KL over those k tokens plus
         // one bucket for the rest of the vocabulary.
         if (const char* sc = getenv("MAYA_GLM_SCORE")) {
@@ -4438,8 +4450,7 @@ static int glm_pack_generate(const Options& o) {
             }
         } busy_scope;
         // LOGP <n_ctx> <id,id,...>: the summed log-probability of the tokens from n_ctx on given those before
-        // ("LP <sum> <n> <1 if every one was the most likely>") - the multiple-choice scoring of the zero-shot suite
-        // (tools/maya_quant/zs_tasks.py).  A context identical to the previous request's is restored, not read again
+        // ("LP <sum> <n> <1 if every one was the most likely>") - the multiple-choice scoring of the zero-shot suite.  A context identical to the previous request's is restored, not read again
         // (the choices of one question share it).
         // VLEND / VRECLAIM (between requests): the on-demand vision encoder is about to start on the first GPU - the
         // expert pool's tail is emptied and freed for it ("VLENT <bytes>") - and has ended ("VRECLAIMED"; an ERR while

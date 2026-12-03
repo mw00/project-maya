@@ -17,6 +17,7 @@
 #include <dpct/dpct.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace maya::kernels::glmf {
 
@@ -157,6 +158,10 @@ void kda_rec(const float *q, const float *k, const float *v, const float *g1,
              const float *beta_raw, float *state, const float *g2,
              const float *norm_w, float eps, int n_head, int head_dim,
              void *out_q8_1, dpct::queue_ptr s);
+/// Fused multi-token KDA prep + register-resident recurrence for n_tok consecutive window tokens (1..8, head_dim=128).
+void kda_win(const KdaPrepArgs &a, const float *beta_raw, float *state,
+             const float *norm_w, float eps, float *tmp, void *out_q8_1,
+             size_t out_stride_bytes, int n_tok, dpct::queue_ptr s);
 /// kda_prep then kda_rec of one token through n <= kKdaLayers recurrent layers at once (two launches; each layer's
 /// arithmetic the one-layer kernels' bit for bit), the states only unless rec[i].out (a window commit's replay) - or of
 /// n rows' tokens through one layer (the batched rows, each row its own scratch and output; the same block
@@ -204,6 +209,8 @@ struct DsaPrepArgs {
     float eps = 1e-5f;
 };
 void dsa_prep(const DsaPrepArgs &a, dpct::queue_ptr s);
+void dsa_prep_win(const DsaPrepArgs &a0, int T, size_t qrq_stride,
+                  dpct::queue_ptr s);
 /// score[p] = sum_h relu(iq_h . pooled_p) * iw_h for the n_pools completed pools.
 /// token: a decode token (fast_dsa, a decode row) - only it takes the take-two kernel MAYA_GLM_DSA_SCORE2 names (a
 /// prompt's windows keep the original: their per-token calls run beside the expert copies; glm_attn_bench's override
@@ -214,6 +221,13 @@ void dsa_score(const float *iq, const float *pooled, const float *iw,
 /// The stable top-k of the pools (ties by lower index) expanded to cells, then the tail cells.
 void dsa_select(const float *score, int n_vis, int kpool, int top_pools,
                 int n_sel, int pos, int *cells, dpct::queue_ptr s);
+/// dsa_score + dsa_select for one decode token in one call (src/kernels/cuda/glm_dsa_indexer.cuh): the same cells in the
+/// same order; `score` may hold upper bounds instead of scores past 12,288 pools (~49K tokens). false: not taken (MAYA_GLM_DSA_INDEXER=0,
+/// before sm_80, HIP, another shape, no VRAM for its plan) - call the pair.
+bool dsa_indexer(const float *iq, const float *pooled, const float *iw,
+                 int key_dim, int idx_heads, int n_pools, int kpool,
+                 int top_pools, int n_sel, int pos, float *score, int *cells,
+                 dpct::queue_ptr s);
 /// dsa_score of up to kMaxMvNt rows of different sequences (the batched rows) in one launch: row r's query, pools,
 /// weights, scores and pool count as dsa_score's arguments - each row's scores dsa_score's
 struct DsaScoreRows {
@@ -241,6 +255,8 @@ void dsa_select_rows(const DsaSelectRows &a, int n, int kpool,
 bool dsa_select_all_on();
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int *cells,
                     dpct::queue_ptr s);
+void dsa_select_all_win(int p0, int t_count, int kpool, int tail,
+                        int64_t cells_stride, int *cells, dpct::queue_ptr s);
 /// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
 /// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
 /// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.
@@ -442,6 +458,14 @@ struct MoeResponse {
 constexpr int kRouteNormClamp = 0, kRouteNormHf = 1;
 /// Router (sigmoid + bias, stable top-k, normalised weights - router_sigmoid's arithmetic), the plan
 /// lookup in `tab`, the request publish, and the shared expert's swiglu + q8_1.
+/// Verify-window GPU scratch slot count: 8 by default, 16 when MAYA_GLM_WIN_SCRATCH_16 is set non-zero.
+inline int win_scratch_slots() {
+    static const int n = [] {
+        const char* v = std::getenv("MAYA_GLM_WIN_SCRATCH_16");
+        return (v != nullptr && std::atoi(v) != 0) ? 16 : 8;
+    }();
+    return n;
+}
 void moe_route(const float *logits, const float *bias, int n_expert, int k,
                float w_scale, bool norm_w, int layer, const float *x,
                int n_embd, const MoeDev &d, const float *sh_gate,
@@ -455,7 +479,8 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
                int win = 0, unsigned int *scr_used = nullptr, int win_n = 0,
                int disk_skip_from = 8, float disk_skip_w = 0.0f,
                float miss_skip_w = 0.0f, int win_rows = 0,
-               bool resident_ok = true, int norm_mode = kRouteNormClamp);
+               bool resident_ok = true, int norm_mode = kRouteNormClamp,
+               int scr_slots = 8);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
@@ -489,6 +514,21 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
 /// other formats (EXL3: exl3::win_experts)
 /// par: a thread an entry instead of one thread for all (the same groups, order and members, value for value)
 void moe_win_group(const MoeWin &w, dpct::queue_ptr s, bool par = false);
+/// Partition window MoE entries into already-resident VRAM groups vs currently-fetching (fetch_src != 0) groups.
+struct MoeWinSplit {
+    const unsigned long long* plan_ptr = nullptr;   // [T][8]
+    const unsigned long long* fetch_src = nullptr;  // [T][8]
+    unsigned long long* grp_ptr_res = nullptr;      // [T * 8]
+    int* grp_start_res = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_res = nullptr;                     // [T * 8]
+    int* n_groups_res = nullptr;                    // [1]
+    unsigned long long* grp_ptr_fet = nullptr;      // [T * 8]
+    int* grp_start_fet = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_fet = nullptr;                     // [T * 8]
+    int* n_groups_fet = nullptr;                    // [1]
+    int T = 0, k = 0;
+};
+void moe_win_group_split(const MoeWinSplit &w, dpct::queue_ptr s);
 /// The CPU LANE's split: of f RAM-tier experts in a route, cpu_take(plan, f) go to the host (4 bits per f, f = 0..8).
 inline int cpu_take(unsigned long long plan, int f) { return (int) ((plan >> (4 * f)) & 15ull); }
 /// Waits (on the device) for the host's CPU-lane answer of the last route when it had CPU experts, then adds it to
@@ -508,6 +548,10 @@ void moe_pf_wait(const unsigned int *need, const unsigned int *flag,
 void moe_wait(const MoeDev &d, int n_embd, dpct::queue_ptr s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev &d, int k, size_t blob_bytes, dpct::queue_ptr s);
+/// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
+void moe_fetch_win(const unsigned long long *fetch_src,
+                   const unsigned long long *plan_ptr, int n_ent,
+                   size_t blob_bytes, dpct::queue_ptr s, int max_blocks = 0);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev &d, int n_embd, int k, size_t blob_bytes,

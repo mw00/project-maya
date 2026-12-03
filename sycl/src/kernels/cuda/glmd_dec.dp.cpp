@@ -403,10 +403,11 @@ catch (sycl::exception const &exc) {
 
 }  // namespace
 
-bool mla_dec_ok(int n_head, int kv_lora, int qk_rope) {
+bool mla_dec_ok(int n_head, int kv_lora, int qk_rope, bool any_device) {
     if (kv_lora != kLora || qk_rope != kRope || n_head <= 0) return false;
     const DevCfg& c = dev_cfg();
-    return c.on && n_head % (kWarps * c.hpw) == 0;
+    // (any_device: where it fits - hpw > 0 - whatever auto_device and MAYA_GLMD_MLA_DEC say)
+    return (c.on || (any_device && c.hpw > 0)) && n_head % (kWarps * c.hpw) == 0;
 }
 
 int mla_dec_splits(int n_head) {
@@ -420,10 +421,10 @@ size_t mla_dec_part_bytes(int n_head) { return (size_t) kMaxSplits * n_head * kP
 
 bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
              const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head, int kv_lora,
-             int qk_rope, float scale, float* part, float* ctx, void* stream) {
-    if (!mla_dec_ok(n_head, kv_lora, qk_rope) || !q_abs || !q || !lat || !k_pe || !part || !ctx || n_sel < 0 ||
-        (n_sel > 0 && !cells) || q_stride % 4 || q_pe_off % 4 || ((uintptr_t) lat & 15u) || ((uintptr_t) k_pe & 15u) ||
-        ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))
+             int qk_rope, float scale, float* part, float* ctx, void* stream, bool any_device) {
+    if (!mla_dec_ok(n_head, kv_lora, qk_rope, any_device) || !q_abs || !q || !lat || !k_pe || !part || !ctx ||
+        n_sel < 0 || (n_sel > 0 && !cells) || q_stride % 4 || q_pe_off % 4 || ((uintptr_t) lat & 15u) ||
+        ((uintptr_t) k_pe & 15u) || ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))
         return false;
     dpct::queue_ptr s = maya::gpuport::q_of(stream);
     const DevCfg& c = dev_cfg();
@@ -445,7 +446,7 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
                         sycl::range(sm), cgh);
 
                     cgh.parallel_for<dpct_kernel_name<
-                        class mla_dec_kernel_bce516, dpct_kernel_scalar<1>,
+                        class mla_dec_kernel_388c04, dpct_kernel_scalar<1>,
                         dpct_kernel_scalar<2>>>(
                         sycl::nd_range<3>(grid * sycl::range(1, 1, kThreads),
                                           sycl::range(1, 1, kThreads)),
@@ -473,7 +474,7 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
                         sycl::range(sm), cgh);
 
                     cgh.parallel_for<dpct_kernel_name<
-                        class mla_dec_kernel_1c9dbe, dpct_kernel_scalar<0>,
+                        class mla_dec_kernel_4a7d15, dpct_kernel_scalar<0>,
                         dpct_kernel_scalar<2>>>(
                         sycl::nd_range<3>(grid * sycl::range(1, 1, kThreads),
                                           sycl::range(1, 1, kThreads)),
@@ -504,7 +505,7 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
                         sycl::range(sm), cgh);
 
                     cgh.parallel_for<dpct_kernel_name<
-                        class mla_dec_kernel_bfdbde, dpct_kernel_scalar<1>,
+                        class mla_dec_kernel_ccb2c8, dpct_kernel_scalar<1>,
                         dpct_kernel_scalar<1>>>(
                         sycl::nd_range<3>(grid * sycl::range(1, 1, kThreads),
                                           sycl::range(1, 1, kThreads)),
@@ -532,7 +533,7 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
                         sycl::range(sm), cgh);
 
                     cgh.parallel_for<dpct_kernel_name<
-                        class mla_dec_kernel_8fd850, dpct_kernel_scalar<0>,
+                        class mla_dec_kernel_f68d74, dpct_kernel_scalar<0>,
                         dpct_kernel_scalar<1>>>(
                         sycl::nd_range<3>(grid * sycl::range(1, 1, kThreads),
                                           sycl::range(1, 1, kThreads)),
@@ -556,7 +557,7 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class mla_dec_combine_kernel_d146f6>>(
+        s->parallel_for<dpct_kernel_name<class mla_dec_combine_kernel_142643>>(
             sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                   sycl::range(1, 1, kThreads),
                               sycl::range(1, 1, kThreads)),
