@@ -1384,6 +1384,12 @@ class StrataEngine:
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
                     + " report it at github.com/mw00/project-maya/issues.")
+        if rc == 1:   # (#1306: an engine that stops itself names why in its last line, "maya-ik2: ..." - not a lack of RAM)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"maya-[\w.-]+: \S", hit):
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/mw00/project-maya/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -5298,7 +5304,11 @@ class Service:
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
                 budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
-                ink_think = bool(thinking) and bool(self.think_close_ids) and self.think_budget > 0 and \
+                # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
+                #  so that a reserve is kept for the answer; without it a small max_tokens or a JSON reply could be
+                #  thought away whole and come back empty, #1397)
+                ink_tiny = not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
+                ink_think = bool(thinking) and bool(self.think_close_ids) and (self.think_budget > 0 or ink_tiny) and \
                     (getattr(self.engine, "info", None) or {}).get("think") == 1
                 budgeted = budgeted or ink_think
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
@@ -5308,7 +5318,7 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget
+                think_budget = self.think_budget or (int(max_new) if ink_think else 0)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the

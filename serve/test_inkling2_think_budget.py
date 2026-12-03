@@ -142,6 +142,17 @@ class Keys(unittest.TestCase):
         run(svc, {"messages": ASK})
         self.assertFalse([x for x in self.keys(eng) if x.startswith("think_")])
 
+    def test_no_budget_tiny_limit_keeps_a_reserve(self):   # #1397: max_tokens 64 and JSON, no budget set
+        svc, eng, tok = service("Ok." + END + EOS, budget=0)
+        eng.info["think"] = 1
+        run(svc, {"messages": ASK, "response_format": {"type": "json_object"}}, max_new=64)
+        k = {x.split("=")[0]: int(x.split("=")[1]) for x in self.keys(eng) if x.split("=")[0] in ("think_soft", "think_hard")}
+        self.assertEqual(k, {"think_soft": 29, "think_hard": 29})    # 64 - a reserve of 32 - the three forced tokens
+        svc, eng, _ = service("Ok." + END + EOS, budget=0)
+        eng.info["think"] = 1
+        run(svc, {"messages": ASK}, max_new=server.THINK_TINY_LIMIT + 1)   # (a larger limit: still none)
+        self.assertFalse([x for x in self.keys(eng) if x.startswith("think_")])
+
     def test_no_thinking_no_keys(self):
         svc, eng, _ = service(TEXT + "Hello." + END + EOS, budget=1000)
         eng.info["think"] = 1

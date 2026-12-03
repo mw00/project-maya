@@ -1281,4 +1281,29 @@ void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
     cu(cudaStreamSynchronize(d->s), "load_context");
 }
 
+void load_context_prefix(Drafter* d, int saved, int pos, const std::vector<uint8_t>& in) {
+    const size_t KD = (size_t) d->KV * 128;
+    size_t at = 0;
+    for (const auto& l : d->L) {
+        const int w = std::min(saved, l.cap);
+        if (w <= 0) continue;
+        const size_t row = KD * (l.kc8 ? 1 : l.kc16 ? 2 : 4);
+        uint8_t* kc = l.kc8 ? l.kc8 : l.kc16 ? (uint8_t*) l.kc16 : (uint8_t*) l.kc;
+        uint8_t* vc = l.kc8 ? l.vc8 : l.kc16 ? (uint8_t*) l.vc16 : (uint8_t*) l.vc;
+        const int r0 = saved - w;                       // (the first row saved: the rows in order from it on)
+        const int a = std::max(r0, pos - l.cap), z = pos;   // (the rows wanted that were saved)
+        for (uint8_t* c : {kc, vc}) {
+            if (at + (size_t) w * row > in.size()) break;   // (not this drafter's rows)
+            for (int r = a; r < z;) {
+                const int s = r % l.cap, n = std::min(z - r, l.cap - s);
+                cu(cudaMemcpyAsync(c + (size_t) s * row, in.data() + at + (size_t) (r - r0) * row, (size_t) n * row,
+                                   cudaMemcpyHostToDevice, d->s), "load_context_prefix");
+                r += n;
+            }
+            at += (size_t) w * row;
+        }
+    }
+    cu(cudaStreamSynchronize(d->s), "load_context_prefix");
+}
+
 }  // namespace ik2::draft

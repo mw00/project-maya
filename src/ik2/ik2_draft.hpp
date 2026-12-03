@@ -88,5 +88,8 @@ size_t bytes(const Drafter* d);
 /// cache).  Synchronous.
 void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out);
 void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in);
+// rows 0 .. pos - 1 out of a context saved at `saved` >= pos: a window's rows no longer in it at `saved` stay as they
+// are (the drafts only worse there)
+void load_context_prefix(Drafter* d, int saved, int pos, const std::vector<uint8_t>& in);
 
 }  // namespace ik2::draft
