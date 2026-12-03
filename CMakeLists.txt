@@ -390,7 +390,8 @@ if(MAYA_ENABLE_CUDA)
   # default (sm_75 on CUDA 13) when it is unset, so a check after it never fires. A plain `cmake -S . -B build`
   # then built for sm_75 without a word, and on an RTX 3090 (sm_86) that build loaded and answered short chats but
   # gave wrong answers past a couple of thousand tokens of context.
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  # (a CUDAARCHS environment variable is CMake's own way to name them and is read by enable_language: it is kept)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
   endif()
   enable_language(CUDA)
