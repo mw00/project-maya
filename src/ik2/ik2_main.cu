@@ -29,6 +29,9 @@
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 #include "ik2_tier.hpp"
+#ifdef IK2_EXL3
+#include "ik2_exl3.hpp"   // (EXL3 experts: maya-ik2's own copy of the EXL3 kernels)
+#endif
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -206,6 +209,7 @@ struct Shards {
 size_t tensor_bytes(const maya::TensorInfo& t) {
     // (the blocks decoded here first: strata's block_geometry names NVFP4 but has no geometry for it)
     if (k::block_values((int) t.type)) return (size_t) (t.elements() / k::block_values((int) t.type)) * k::block_bytes((int) t.type);
+    if (t.type == 24) return (size_t) t.elements();   // (I8: an EXL3 pack's expert bytes)
     int e = 0, b = 0;
     if (!maya::block_geometry(t.type, e, b)) die(std::string("type ") + t.type_name() + " of " + t.name);
     return (size_t) (t.elements() / e) * b;
@@ -218,6 +222,19 @@ float bf16_to_f32(uint16_t b) {
     return f;
 }
 
+// the embedding's row of a token: GGUF blocks, or (an EXL3 pack) the release's BF16 as it is
+constexpr int kGgBF16 = 30;
+inline size_t embd_row_bytes(int type, int C) {
+    return type == kGgBF16 ? (size_t) C * 2 : (size_t) C / k::block_values(type) * k::block_bytes(type);
+}
+inline void embd_decode(int type, const uint8_t* p, int C, float* out) {
+    if (type == kGgBF16) {
+        for (int i = 0; i < C; ++i) out[i] = bf16_to_f32((uint16_t) (p[2 * i] | (p[2 * i + 1] << 8)));
+        return;
+    }
+    k::decode_host(type, p, C, out);
+}
+
 // ---- the model
 
 struct Config {
@@ -227,7 +244,14 @@ struct Config {
     int n_visit = 0, n_pass = 1, core0 = 0, core1 = 0, rank = 0;
     float eps, route_scale, qk_clip, rel_clip, alpha, n_floor, gate_cap, up_cap, logit_cap;
     std::vector<bool> sliding;   // by layer
+    // an EXL3 pack (tools/ik2/pack_exl3.py: inkling2.exl3): the routed experts as EXL3 blocks (ty kEXL3), each layer's
+    // gate / up and down at one bitrate each (k2: twice the bits a weight) and one codebook; the dense matrices F16
+    bool exl3 = false;
+    int exl3_cb = 2;
+    std::vector<int> exl3_k2_gu, exl3_k2_dn;
 };
+// the experts' type of an EXL3 pack (ik2::exl3's kTypeEXL3: no GGUF block type has this id)
+constexpr int kEXL3 = 200;
 
 // a dense matrix as the GGUF holds it, in VRAM: its blocks [N][K]
 struct Mat {
@@ -277,6 +301,10 @@ struct Layer {
     uint16_t *sc_k_dyn16 = nullptr, *sc_v_dyn16 = nullptr;   // F16 [KV * 4][C] (used in g_dense_q8; fused in !g_dense_q8)
     // the experts: types, bytes an expert, host blocks, scales (host)
     int ty[3];
+    int k2[3] = {0, 0, 0};   // (ty kEXL3) each role's bitrate, twice its bits a weight
+#ifdef IK2_EXL3
+    ik2::exl3::ExpertLayout x3;   // (ty kEXL3) the parts of a slot: gate's, up's and down's suh | svh | trellis
+#endif
     size_t eb[3];            // bytes of a role's part of an expert
     size_t stride[3];        // bytes between two experts' parts in host[r] (eb, or 2 eb in a fused gate_up, or slot_bytes)
     const uint8_t* host[3];
@@ -656,10 +684,18 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
     return true;
 }
 
+constexpr int kGgF16 = 1;   // (the GGUF's F16: an EXL3 pack's dense matrices - kept as FP16, products by mv_f16 / GEMMs)
 Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
     const auto* t = S.info(n);
     if (!t) die("no tensor " + n);
     if (t->elements() != (uint64_t) N * Kd) die(n + ": " + std::to_string(t->elements()) + " values");
+    if ((int) t->type == kGgF16) {
+        Mat m;
+        m.type = kGgF16, m.N = N, m.K = Kd;
+        m.f16 = dalloc<uint16_t>((size_t) N * Kd);
+        CU(cudaMemcpy(m.f16, S.data(n), (size_t) N * Kd * 2, cudaMemcpyHostToDevice));
+        return m;
+    }
     if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
         die(n + ": type " + t->type_name() + " not read here");
     Mat m;
@@ -760,7 +796,10 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
     m.f16 = dalloc<uint16_t>((size_t) N_tot * Kd);
     int row = 0;
     for (const auto& pt : parts) {
-        if (pt.f32.empty()) {
+        if (pt.f32.empty() && (int) S.info(pt.name)->type == kGgF16) {
+            if (S.info(pt.name)->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": shape");
+            CU(cudaMemcpy(m.f16 + (size_t) row * Kd, S.data(pt.name), (size_t) pt.N * Kd * 2, cudaMemcpyHostToDevice));
+        } else if (pt.f32.empty()) {
             const auto* t = S.info(pt.name);
             if (!t) die("no tensor " + pt.name);
             if (t->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": " + std::to_string(t->elements()) + " values");
@@ -785,6 +824,15 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
 bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int Kd, Mat& out) {
     int ty = -1, N_tot = 0;
     size_t nb_tot = 0;
+    {   // (an EXL3 pack: every part F16 - one FP16 matrix, as load_fused_f16 makes it)
+        bool all16 = true;
+        for (const auto& pt : parts) all16 = all16 && pt.f32.empty() && S.info(pt.name) && (int) S.info(pt.name)->type == kGgF16;
+        if (all16) {
+            out = load_fused_f16(S, parts, Kd);
+            out.type = kGgF16;
+            return true;
+        }
+    }
     for (const auto& pt : parts) {
         if (!pt.f32.empty()) return false;
         const auto* t = S.info(pt.name);
@@ -831,7 +879,8 @@ void mv1(const Mat& m, const float* x, float* y) {
         for_segs(m, 0, m.N, [&](const Mat& part, int r) { mv1(part, x, y + r); });
         return;
     }
-    if (m.q8) k::mv_q8p(m.q8, m.q8d, m.N, m.K, x, y, g_s);
+    if (m.f16) k::mv_f16(m.f16, m.N, m.K, x, y, g_s);   // (an EXL3 pack's dense matrices)
+    else if (m.q8) k::mv_q8p(m.q8, m.q8d, m.N, m.K, x, y, g_s);
     else k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
 }
 // ... with up to two short convs on its rows: the planar Q8 product has them as its epilogue (a launch less each;
@@ -853,7 +902,8 @@ void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::
         k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, x, y, c0, c1, g_s);
         return;
     }
-    k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
+    if (m.f16) k::mv_f16(m.f16, m.N, m.K, x, y, g_s);
+    else k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
     for (const k::MvConv* cv : {&c0, &c1})
         if (cv->n) k::conv4_res(y + cv->r0, cv->hist, cv->w, cv->dyn, cv->heads, 1, cv->n, cv->res, cv->y, g_s);
 }
@@ -1500,6 +1550,8 @@ struct Work {
     // the experts
     uint16_t *ex16, *w16, *h16;
     float *gu32, *y32, *sg, *su, *wt;
+    const uint8_t** x3plan = nullptr;   // (an EXL3 pack: a window's / prompt's picks' slots, [S])
+    float* x3part = nullptr;            // (... their down rows in pick order, [S][C] - then scattered to y32's rows)
     int *gidx, *inv;
     const uint8_t** blob;
     int* tok;
@@ -1772,6 +1824,43 @@ void combine_write(const Work& W, const Layer& Ly, int K, int C, bool ablating) 
     k::moe_combine_conv(W.y32, W.inv, W.wt, K, C, Ly.h_mlp, Ly.sc_mlp, ablating ? nullptr : W.r, W.h, g_s);
     if (ablating) abl_write(W.h, W.r, 1, C);
 }
+
+#ifdef IK2_EXL3
+// An EXL3 pack's routed experts of one token: plan[i] the slot (VRAM) of pick i (route_token's W.blob, the offload's
+// staging for its misses), x the MoE's input (F32 [C]) -> each pick's down rows, unweighted, at y + i C (the rows
+// combine_write / moe_combine_f32 weigh and add up, as experts_down writes them).  ik2_exl3's kernels, part mode: gate
+// and up through Inkling 2's softcapped SwiGLU into their own scratch, then down.
+void exl3_experts(const Layer& Ly, const Config& c, const uint8_t* const* plan, const float* x, float* y, cudaStream_t s) {
+    ik2::exl3::MoeArgs a;
+    a.plan_ptr = (const unsigned long long*) plan;
+    a.lay = Ly.x3;
+    a.k = c.K, a.n_embd = c.C, a.n_ff = c.F;
+    a.gcap = c.gate_cap, a.ucap = c.up_cap;
+    a.part = y;
+    ik2::exl3::moe_gate_up(a, x, nullptr, s);
+    ik2::exl3::moe_down(a, nullptr, nullptr, nullptr, s);
+}
+// role r (0 gate, 1 up, 2 down) of the expert whose slot is at sl: a k x n EXL3 matrix (y = x W, W [k][n])
+ik2::exl3::Mat exl3_mat(const Layer& Ly, const uint8_t* sl, int r, int k, int n) {
+    ik2::exl3::Mat m;
+    m.suh = (const uint16_t*) (sl + Ly.x3.suh[r]);
+    m.svh = (const uint16_t*) (sl + Ly.x3.svh[r]);
+    m.trellis = (const uint32_t*) (sl + Ly.x3.trellis[r]);
+    m.k = k, m.n = n, m.k2 = Ly.x3.k2[r], m.cb = Ly.x3.cb;
+    return m;
+}
+// (a window's or a prompt's tokens through the one-token kernels: token t's picks' slots from the layer's table)
+__global__ void exl3_plan_kernel(const int* top, int n, const uint8_t* const* tab, const uint8_t** plan) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) plan[i] = tab[top[i]];
+}
+// rows in pick order (src [n][C]) to the rows the combine reads (dst[inv[i]] = src[i])
+__global__ void exl3_scatter_kernel(const float* src, const int* inv, int n, int C, float* dst) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n * C) return;
+    dst[(size_t) inv[i / C] * C + i % C] = src[i];
+}
+#endif
 
 // The pictures of the request running (GENI): the image encoder's rows (maya-vision's SVE1 records, [n][C] F32), each
 // in place of one image token of the prompt - the model reads them as they are, without the embedding's norm.
@@ -2646,9 +2735,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     }
 
     std::vector<char> p1skip;
-    const bool p1 = g_off && !g_ep && !g_tp && pf1_pick(l, c, W.cnt, EC, T, p1skip);
+    const bool p1 = g_off && !g_ep && !g_tp && Ly.ty[0] != kEXL3 && pf1_pick(l, c, W.cnt, EC, T, p1skip);
     if (p1) pf1_run(M, l, T, xq16, W, p1skip, gidx, sg, su, wtr);
-    const bool px = !p1 && g_off && !g_ep && !g_tp && pfx_plan(M, l, T, W.cnt, EC, W);
+    const bool px = !p1 && g_off && !g_ep && !g_tp && Ly.ty[0] != kEXL3 && pfx_plan(M, l, T, W.cnt, EC, W);
     if (px) pfx_begin(M, l, T, xq16, gidx, sg, su);
 
     // the experts on a GPU: d -1 all of them (one GPU), else the ones it owns (IK2_EP), into X.tmp
@@ -2712,6 +2801,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         // an expert's gate / up ([n][2 F] F32 from n FP16 rows of C) and down ([n][C] from n rows of F)
         auto gate_up = [&](int e, const uint16_t* x16, int n, float* gu) {
             const uint8_t* sl = X.slot_ptrs[e];
+#ifdef IK2_EXL3
+            if (Ly.ty[0] == kEXL3) {   // (an EXL3 pack: gate's and up's rows decoded - the Hadamards with them - to FP16)
+                ik2::exl3::reconstruct_rows(exl3_mat(Ly, sl, 0, C, F), X.w16, false, g_s);
+                ik2::exl3::reconstruct_rows(exl3_mat(Ly, sl, 1, C, F), X.w16 + (size_t) F * C, false, g_s);
+                gemm16(X.w16, 2 * F, C, x16, n, gu, 2 * F);
+                return;
+            }
+#endif
             if (Ly.ty[0] == Ly.ty[1]) {
                 k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, X.w16, g_s);
             } else {
@@ -2721,6 +2818,10 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             gemm16(X.w16, 2 * F, C, x16, n, gu, 2 * F);
         };
         auto down = [&](int e, const uint16_t* h16, int n, float* y) {
+#ifdef IK2_EXL3
+            if (Ly.ty[2] == kEXL3) ik2::exl3::reconstruct_rows(exl3_mat(Ly, X.slot_ptrs[e], 2, F, C), X.w16, false, g_s);
+            else
+#endif
             k::decode_f16(Ly.ty[2], X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1], (size_t) C * F, X.w16, g_s);
             gemm16(X.w16, C, F, h16, n, y, C);
         };
@@ -4964,6 +5065,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (xp_done) {
         } else
 #endif
+#ifdef IK2_EXL3
+        if (Ly.ty[0] == kEXL3) exl3_experts(Ly, c, W.blob, W.xq, W.y32, g_s);
+        else
+#endif
         if (exp_tc) {
             k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
@@ -7059,8 +7164,8 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         }
         if (moved) CU(cudaMemcpyAsync(g_offs.cost, &g_offs.cost_h, sizeof(k::LaneCost), cudaMemcpyHostToDevice, g_s));
     }
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-    k::decode_host(M.embd_type, M.embd + (size_t) tok * rb, c.C, W.emb_h);
+    const size_t rb = embd_row_bytes(M.embd_type, c.C);
+    embd_decode(M.embd_type, M.embd + (size_t) tok * rb, c.C, W.emb_h);
     W.pos_h[0] = pos;
     kv_swing(M, false, pos);
     if (g_graph && (g_fgraph_slot != g_slot_cur || g_fgraph_abl != abl::cur())) {   // (--parallel: the graphs hold a
@@ -7243,6 +7348,11 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
     }
     if (m.q8) {
         k::mv_q8p_cols(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x, x_ld, T, y, ldy, g_s);
+        return;
+    }
+    if (m.f16) {   // (FP16: mv1 a token at a time - the one-token path's bits)
+        const Mat part = mat_rows(m, r0, n);
+        for (int t = 0; t < T; ++t) mv1(part, x + (size_t) t * x_ld, y + (size_t) t * ldy);
         return;
     }
     const Mat part = mat_rows(m, r0, n);   // (not planar Q8_0: mv1's row dots for each token, its blocks read once;
@@ -7727,6 +7837,16 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 two_send_win(M, l, W, T, use_tc, g_peer[p]);
             }
         }
+#ifdef IK2_EXL3
+        if (Ly.ty[0] == kEXL3) {   // (an EXL3 pack: each token through the one-token kernels - their bits - then
+                                   //  its picks' rows where the combine reads them)
+            if (g_off) die("EXL3 experts: drafting windows on the offload path are not supported yet (--drafting off)");
+            exl3_plan_kernel<<<(unsigned) ((S + 127) / 128), 128, 0, g_s>>>(rtop, S, Ly.tab_blob, W.x3plan);
+            for (int t = 0; t < T; ++t)
+                exl3_experts(Ly, c, W.x3plan + (size_t) t * c.K, W.xq + (size_t) t * C, W.x3part + (size_t) t * c.K * C, g_s);
+            exl3_scatter_kernel<<<(unsigned) (((size_t) S * C + 255) / 256), 256, 0, g_s>>>(W.x3part, g_blk.inv, S, C, W.y32);
+        } else
+#endif
         if (ex && !(exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F))) {
             // (the window kernels' rows - by the one-token kernels a pick at a time where those apply: win_experts)
             win_experts(Ly, c, 0, 0, g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.eb[0], c.F, W.xq, g_blk.sg,
@@ -7821,9 +7941,9 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     if (g_off) off_tables(M);
     if (!g_blk.ready) block_init(M);
     Work& W = dev_work(0);
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+    const size_t rb = embd_row_bytes(M.embd_type, c.C);
     for (int t = 0; t < T; ++t) {
-        k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
+        embd_decode(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
         g_blk.pos_h[t] = pos0 + t;
     }
     if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
@@ -8253,10 +8373,10 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
     if (T < 1 || T > kParMax) die("par_step: 1 .. 8 rows");
     if (!g_parb.ready) par_init(M);
     Work& W = dev_work(0);
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+    const size_t rb = embd_row_bytes(M.embd_type, c.C);
     int key = cand ? 1 : 0;
     for (int t = 0; t < T; ++t) {
-        k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_parb.emb_h + (size_t) t * c.C);
+        embd_decode(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_parb.emb_h + (size_t) t * c.C);
         g_parb.pos_h[t] = pos[t];
         key |= 2 << sl[t];
         if (abl::row(sl[t])) key |= 1 << (12 + sl[t]);   // (--ablate: the rows that project - their launches)
@@ -9137,9 +9257,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     if (g_off) EC.scan = T > 1 && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
     // the embedding rows, normed (pinned host staging, no stream sync needed)
     {
-        const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+        const size_t rb = embd_row_bytes(M.embd_type, C);
         for (int t = 0; t < T; ++t)
-            k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, C, W.emb_h + (size_t) t * C);
+            embd_decode(M.embd_type, M.embd + (size_t) tok[t] * rb, C, W.emb_h + (size_t) t * C);
         CU(cudaMemcpyAsync(W.tmp, W.emb_h, (size_t) T * C * 4, cudaMemcpyHostToDevice, g_s));
         k::rms(W.tmp, M.embd_norm, T, C, c.eps, W.h, g_s);
         place_pictures(W.h, T, pos0, C, g_s);
@@ -9470,7 +9590,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
 #else
         const bool rg_off = false;
 #endif
-        if ((g_fast || rg_off) && T > 1 && S <= W.rg_slots && (rg_off || !Ly.tab_h.empty())) {
+        if ((g_fast || rg_off) && T > 1 && S <= W.rg_slots && (rg_off || !Ly.tab_h.empty()) && Ly.ty[0] != kEXL3) {
             // Every expert in VRAM and a prompt of a few tokens (a chat turn): the experts straight over their
             // blocks, an expert's blocks read once for up to kGroupMax of the tokens that picked it.  (The GEMM path
             // below decodes a whole expert to FP16 for the two or three tokens it has: a 47-token prompt took 0.34 s.)
@@ -9899,11 +10019,11 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
 
     // Embed and norm all T tokens in sub-chunks of <= W.Tm
     {
-        const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+        const size_t rb = embd_row_bytes(M.embd_type, C);
         for (int off = 0; off < T; off += W.Tm) {
             const int ts = std::min(W.Tm, T - off);
             for (int t = 0; t < ts; ++t)
-                k::decode_host(M.embd_type, M.embd + (size_t) tok[off + t] * rb, C, W.emb_h + (size_t) t * C);
+                embd_decode(M.embd_type, M.embd + (size_t) tok[off + t] * rb, C, W.emb_h + (size_t) t * C);
             CU(cudaMemcpyAsync(W.tmp, W.emb_h, (size_t) ts * C * 4, cudaMemcpyHostToDevice, g_s));
             k::rms(W.tmp, M.embd_norm, ts, C, c.eps, W.h + (size_t) off * C, g_s);
             place_pictures(W.h + (size_t) off * C, ts, pos0 + off, C, g_s);
@@ -10052,8 +10172,8 @@ void rollback(Model& M, int n) {
 void embed_row(Model& M, int t, float* raw, float* out) {
     const int C = M.c.C;
     float* e = dev_work(M.L[0].dev).emb_h;
-    const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-    k::decode_host(M.embd_type, M.embd + (size_t) t * rb, C, e);
+    const size_t rb = embd_row_bytes(M.embd_type, C);
+    embd_decode(M.embd_type, M.embd + (size_t) t * rb, C, e);
     CU(cudaMemcpyAsync(raw, e, (size_t) C * 4, cudaMemcpyHostToDevice, g_s));
     k::rms(raw, M.embd_norm, 1, C, M.c.eps, out, g_s);
 }
@@ -11346,6 +11466,19 @@ int main(int argc, char** argv) {
     c.gate_cap = (float) key("mlp_gate_softcap", "activation.situ_beta");
     c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
     c.logit_cap = (float) key("final_logit_softcapping");
+    if (S.get(a + "exl3")) {   // an EXL3 pack (tools/ik2/pack_exl3.py)
+#ifndef IK2_EXL3
+        die("an EXL3 pack: this build has no EXL3 kernels (NVIDIA builds have them)");
+#endif
+        c.exl3 = true;
+        if (const auto* v = S.get(a + "exl3.codebook")) c.exl3_cb = (int) v->num();
+        const auto* g = S.get(a + "exl3.k2_gate_up");
+        const auto* d = S.get(a + "exl3.k2_down");
+        if (!g || !d) die("an EXL3 pack without its bitrates (inkling2.exl3.k2_gate_up / k2_down)");
+        for (const auto& it : g->items) c.exl3_k2_gu.push_back((int) it.num());
+        for (const auto& it : d->items) c.exl3_k2_dn.push_back((int) it.num());
+        if (const auto* al = S.get(a + "exl3.align"); al && (int) al->num() != 256) die("an EXL3 pack aligned other than 256");
+    }
     // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
     if (S.get(a + "num_loops") || S.get(a + "loop.count")) c.n_pass = (int) key("num_loops", "loop.count");
     if (c.n_pass > 1) {
@@ -11526,6 +11659,19 @@ int main(int argc, char** argv) {
 #endif
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
     g_block_exact = !(getenv("IK2_BLOCK_EXACT") && !std::atoi(getenv("IK2_BLOCK_EXACT")));
+#ifdef IK2_EXL3
+    if (c.exl3) {   // (an EXL3 pack: what its experts' path covers so far - one GPU, no CPU lane, the exact window)
+        auto on = [](const char* e) { return getenv(e) && std::atoi(getenv(e)); };
+        if (n_gpu != 1 || dual() || g_two.want) die("EXL3 experts: one GPU so far (--gpus 1, no IK2_EP / IK2_TP)");
+        if (g_cpu || on("IK2_LANE")) die("EXL3 experts: no CPU lane (IK2_CPU / IK2_LANE) - the lane reads GGUF blocks");
+        if (on("IK2_PART") || on("IK2_DRAFT_GPU")) die("EXL3 experts: IK2_PART / IK2_DRAFT_GPU are not supported yet");
+        if (!g_block_exact) die("EXL3 experts: the exact window only (no IK2_BLOCK_EXACT=0)");
+        if (!ik2::exl3::prepare(g_s)) die("EXL3 kernels: the stream's scratch could not be allocated");
+        std::printf("EXL3 experts: codebook %d, gate/up %s bits, down %s bits by layer\n", c.exl3_cb,
+                    [&] { std::string t; for (int v : c.exl3_k2_gu) t += (t.empty() ? "" : ",") + std::to_string(v / 2) + (v & 1 ? ".5" : ""); return t; }().c_str(),
+                    [&] { std::string t; for (int v : c.exl3_k2_dn) t += (t.empty() ? "" : ",") + std::to_string(v / 2) + (v & 1 ? ".5" : ""); return t; }().c_str());
+    }
+#endif
     g_window_check = getenv("IK2_WINDOW_CHECK") ? std::atoi(getenv("IK2_WINDOW_CHECK")) : 0;
     if (g_block_exact && !k::experts_block_exact()) {   // (IK2_EXPERT_MMA_SPLIT* not the defaults: no exact window)
         if (!draft_path.empty())
@@ -11576,7 +11722,9 @@ int main(int argc, char** argv) {
         std::map<std::string, size_t> exp_layer;   // (a layer's experts: "blk.N" -> bytes)
         for (const auto& kv : S.by_name) {
             const auto& t = *kv.second.second;
-            if (!k::block_values((int) t.type)) continue;
+            // (an EXL3 pack: the experts' I8 blocks and the F16 dense matrices count too)
+            const bool x3 = c.exl3 && (int) t.type == 24 && t.name.find("_exps.weight") != std::string::npos;
+            if (!k::block_values((int) t.type) && !x3 && (int) t.type != kGgF16) continue;
             if (t.name.find("_exps.weight") != std::string::npos)
                 exp_b += tensor_bytes(t), exp_layer[t.name.substr(0, t.name.find('.', 4))] += tensor_bytes(t);
             else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
@@ -11811,7 +11959,8 @@ int main(int argc, char** argv) {
             //  the drafter where every expert stays in VRAM, or on the offload path out of the experts' tier, where it
             //  has the room (head_f16_b, counted below); the model's own logits still come from the blocks, so its
             //  answers are the same with the drafter and without.  Inkling 2 Mini's heads are Q8_0: no copy)
-            const bool head_q8 = head && (int) head->type == k::kQ8_0 && c.C % 128 == 0;
+            // (an EXL3 pack's F16 head: the fold reads it as it is, M.out_w.f16 - no copy either)
+            const bool head_q8 = head && (((int) head->type == k::kQ8_0 && c.C % 128 == 0) || (int) head->type == kGgF16);
             const size_t head_f16_b = model_drafter && g_dense_q8 && !head_q8 ? (size_t) head_rows * c.C * 2 : 0;
             if (head_f16_b && !(head && (g_fast_want || off_layout) && k::block_values((int) head->type))) {
                 std::printf("NOTE maya-ik2: the drafter left out: the output head is %s, and the fold reads an FP16 or a "
@@ -12043,6 +12192,27 @@ int main(int argc, char** argv) {
             const auto* ti = S.info(n);
             if (!ti) die("no " + n);
             const int nr = (int) pr.second.size();
+            if (c.exl3) {   // (an EXL3 pack: an expert's blocks as raw bytes, [E][the roles' blocks], I8)
+                if (!rw || (int) ti->type != 24) die(n + ": an EXL3 pack's experts are I8 bytes in the fused layout");
+                if ((int) c.exl3_k2_gu.size() != c.n_layer || (int) c.exl3_k2_dn.size() != c.n_layer)
+                    die("an EXL3 pack's bitrates: not one a layer");
+                const size_t per = tensor_bytes(*ti) / c.E;
+                auto up = [](size_t v) { return (v + 255) / 256 * 256; };
+                for (int i = 0; i < nr; ++i) {
+                    const int r = pr.second[i];
+                    const int k2 = r < 2 ? c.exl3_k2_gu[l] : c.exl3_k2_dn[l];
+                    const int64_t kk = r < 2 ? C : c.F, nn = r < 2 ? c.F : C;
+                    const size_t bb = up((size_t) kk * 2) + up((size_t) nn * 2) +
+                                      up((size_t) (kk / 16) * (size_t) (nn / 16) * 16u * (size_t) k2);
+                    Ly.ty[r] = kEXL3, Ly.k2[r] = k2, Ly.eb[r] = bb, Ly.stride[r] = per, Ly.scale[r].clear();
+                }
+                size_t sum = 0;
+                for (int r : pr.second) sum += Ly.eb[r];
+                if (sum != per || tensor_bytes(*ti) != per * c.E) die(n + ": not the blocks its bitrates make");
+                host_total += tensor_bytes(*ti);
+                exp_jobs.push_back({l, n, pr.second});
+                continue;
+            }
             if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
             if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
             // (a row: C values of gate / up and of a fused gate_up, F of down - the width this tensor is read with)
@@ -12064,6 +12234,22 @@ int main(int argc, char** argv) {
             host_total += tensor_bytes(*ti);
             exp_jobs.push_back({l, n, pr.second});
         }
+#ifdef IK2_EXL3
+        if (c.exl3) {   // (an expert's slot: gate | up | down, each suh | svh | trellis from a 256-byte boundary)
+            auto up = [](size_t v) { return (v + 255) / 256 * 256; };
+            size_t off = 0;
+            for (int r = 0; r < 3; ++r) {
+                const size_t kk = r < 2 ? C : c.F, nn = r < 2 ? c.F : C;
+                Ly.x3.suh[r] = off, Ly.x3.svh[r] = off + up(kk * 2), Ly.x3.trellis[r] = off + up(kk * 2) + up(nn * 2);
+                Ly.x3.k2[r] = Ly.k2[r];
+                off += Ly.eb[r];
+            }
+            Ly.x3.cb = c.exl3_cb;
+            if (Ly.k2[0] != Ly.k2[1] || !ik2::exl3::k2_supported(Ly.k2[0], c.exl3_cb) ||
+                !ik2::exl3::k2_supported(Ly.k2[2], c.exl3_cb))
+                die("layer " + std::to_string(l) + ": EXL3 bitrates the kernels do not take");
+        }
+#endif
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
             static const char* mod_ml[4] = {"q", "k", "v", "ffn"};   // (master's *_ctrl)
@@ -12165,7 +12351,7 @@ int main(int argc, char** argv) {
     M.out_res_score = load_f32(S, rw ? "output_res_query.weight" : "output_res_score.weight", C);
     M.embd = S.data("token_embd.weight");
     M.embd_type = (int) S.info("token_embd.weight")->type;
-    if (!k::block_values(M.embd_type)) die("token_embd's type");
+    if (!k::block_values(M.embd_type) && M.embd_type != kGgBF16) die("token_embd's type");
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
     {
         size_t kv_bytes = 0;
@@ -12596,6 +12782,10 @@ int main(int argc, char** argv) {
     W.qkv = W.gu32;
     W.lg16 = (uint16_t*) W.gu32;
     W.y32 = dalloc<float>(std::max<size_t>(64, T_buf) * C);
+    if (c.exl3) {   // (the EXL3 window: its picks' slots and their rows in pick order)
+        W.x3plan = dalloc<const uint8_t*>(std::max<size_t>(64, S_buf));
+        W.x3part = dalloc<float>(std::max<size_t>(64, T_buf) * C);
+    }
     if (g_tp) W.tp_h = dalloc<uint16_t>(std::max<size_t>(64, S_buf) * c.F);   // (one expert's tokens; the token path's <= 64 rows)
     W.wtr = dalloc<float>(S_buf);
     W.sg = dalloc<float>(S_buf), W.su = dalloc<float>(S_buf), W.wt = dalloc<float>(S_buf);
@@ -13797,7 +13987,7 @@ int main(int argc, char** argv) {
                     "failed - IK2_OFF=0 runs the cache path)");
             g_offs.host[l] = (const uint8_t*) dp;
         }
-        auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg; };
+        auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg || m.f16; };   // (f16: an EXL3 pack's)
         bool raw = blocks(M.out_w);
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
@@ -13970,7 +14160,7 @@ int main(int argc, char** argv) {
         hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
-        auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg; };   // (kept as the GGUF's blocks: whole, planar or in parts)
+        auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg || m.f16; };   // (the GGUF's blocks: whole, planar or in parts; an EXL3 pack's F16)
         bool all = !EC.pools.empty(), raw = blocks(M.out_w);
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
         for (const auto& Ly : M.L)
