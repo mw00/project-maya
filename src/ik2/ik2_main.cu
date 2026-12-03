@@ -2042,10 +2042,14 @@ __global__ void exl3_plan_kernel(const int* top, int n, const uint8_t* const* ta
 // a window's groups (group_route's: blob / n / row [g][kGroupMax], groups past the last n = 0) as win_experts takes
 // them: gptr [G], gstart [G + 1], gent (the entries t K + k), *ng = G - one warp, S <= 64: lane l the groups l and
 // l + 32, their starts a warp scan of the counts (one thread walking them took ~12 us a visit)
+// (top / tab / plan given: exl3_plan_kernel's plan[i] = tab[top[i]] for the S entries too - one launch for both)
 __global__ void exl3_groups_kernel(const uint8_t* const* blob, const int* n, const int* row, int S, int gmax,
-                                   unsigned long long* gptr, int* gstart, int* gent, int* ng) {
+                                   unsigned long long* gptr, int* gstart, int* gent, int* ng, const int* top = nullptr,
+                                   const uint8_t* const* tab = nullptr, const uint8_t** plan = nullptr) {
     const int lane = threadIdx.x;
     if (blockIdx.x != 0 || lane >= 32) return;
+    if (plan != nullptr)
+        for (int i = lane; i < S; i += 32) plan[i] = tab[top[i]];
     const int g0 = lane, g1 = lane + 32;
     const int m0 = g0 < S ? n[g0] : 0, m1 = g1 < S ? n[g1] : 0;
     // G: the first group without entries (or S)
@@ -8129,8 +8133,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                    //  at their slots t K + k, where the combine reads them: group_route's inv is the slot)
             if (g_off) die("EXL3 experts: drafting windows on the offload path are not supported yet (--drafting off)");
             static const bool per_tok = getenv("IK2_EXL3_WIN") && atoi(getenv("IK2_EXL3_WIN")) == 0;
-            exl3_plan_kernel<<<(unsigned) ((S + 127) / 128), 128, 0, g_s>>>(rtop, S, Ly.tab_blob, W.x3plan);
             if (per_tok) {   // (IK2_EXL3_WIN=0, a check: each token through moe_gate_up / moe_down)
+                exl3_plan_kernel<<<(unsigned) ((S + 127) / 128), 128, 0, g_s>>>(rtop, S, Ly.tab_blob, W.x3plan);
                 for (int t = 0; t < T; ++t)
                     exl3_experts(Ly, c, W.x3plan + (size_t) t * c.K, W.xq + (size_t) t * C, W.y32 + (size_t) t * c.K * C, g_s);
             } else {
@@ -8138,7 +8142,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 int* gstart = (int*) (W.x3grp + 64);
                 int* gent = gstart + 65;
                 int* ng = gent + 64;
-                exl3_groups_kernel<<<1, 32, 0, g_s>>>(g_blk.blob, g_blk.n, g_blk.row, S, k::kGroupMax, gptr, gstart, gent, ng);
+                exl3_groups_kernel<<<1, 32, 0, g_s>>>(g_blk.blob, g_blk.n, g_blk.row, S, k::kGroupMax, gptr, gstart, gent, ng,
+                                                      rtop, Ly.tab_blob, W.x3plan);   // (and the plan)
                 ik2::exl3::WinArgs a;
                 a.grp_ptr = gptr, a.grp_start = gstart, a.grp_ent = gent, a.n_groups = ng;
                 a.plan_ptr = (const unsigned long long*) W.x3plan;
