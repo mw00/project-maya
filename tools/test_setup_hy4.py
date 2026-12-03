@@ -1224,8 +1224,13 @@ class Config(unittest.TestCase):
         self.assertNotIn("backend", self.write(backend="cuda"))
 
     def test_intel_config(self):
-        # (an Arc card: the backend, Level Zero's runtime settings, experimental; text only, no drafting - the args
-        #  as NVIDIA's for the same fit)
+        # (an Arc card: the backend, Level Zero's runtime settings, experimental; text only - the args as NVIDIA's
+        #  for the same fit; with the DFly2 drafter in the pack: --drafting auto, measured at the first start)
+        pc = {"gpus": [{"index": 0}], "backend": "intel"}
+        p = maya.write_config_hy4(args(backend="intel", no_vision=True), pc, {}, self.pack, 16384, Path("/models"),
+                                  self.pack.parent, True, quant="maya-xs", drafter="dfly2")
+        self.assertEqual(json.loads(p.read_text())["args"][-2:], ["--drafting", "auto"])
+        p.unlink()
         c = self.write(args(backend="intel", no_vision=True, drafting="off"), backend="intel")
         self.assertEqual(c["backend"], "intel")
         self.assertEqual(c["env"], maya.INTEL_RUNTIME_ENV)

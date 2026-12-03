@@ -11627,7 +11627,7 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
     #  too - the engine counts the room of the drafter the pack holds either way, so on and off keep one start)
     de = hy4_dfly2_entry(quant)
     dg = hy4_dfly2_gib(quant) if de and de["published"] and len(pc["gpus"] or []) == 1 and \
-        getattr(a, "drafting", None) != "mtp" and pc.get("backend") != "intel" else 0.0
+        getattr(a, "drafting", None) != "mtp" else 0.0
     fit = hy4_fit(q, pc["gpus"], a.context, layout=forced, pictures=not a.no_vision, name=name, ram_gb=ram, drafter=dg)
     if "error" not in fit and hy4_layouts(q)[fit["layout"]].get("published") == "hub" and not forced and \
             read_json(HY4_MANIFEST).get("revision") and \
@@ -11808,8 +11808,10 @@ def set_up_hy4(a, prev: dict) -> Path | None:
             fail(f"{name} on Intel: only Maya's sizes are run there for now",
                  f"{ME} --backend intel --setup --model {Q.setup_id('hy4', 'maya-xs')}")
         warn(f"{name} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet on other Arc cards: "
-             "experimental, text only, no drafting - tell us how it goes in an issue")
-        a.no_vision, a.drafting = True, "off"
+             "experimental, text only, drafting with the DFly2 drafter - tell us how it goes in an issue")
+        a.no_vision = True
+        if getattr(a, "drafting", None) == "mtp":   # (the MTP block: not run on Intel yet - the DFly2 drafter is)
+            a.drafting = "dfly2"
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     room = hy4_engine_room(pc)                         # (Windows: what the engine's CUDA gets on each card, measured)
@@ -11888,7 +11890,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     # (the engine loads the block only where its room leaves the start as it is but for the experts' places - the
     #  cache's rows, KV streaming - and counts that room with drafting off too: hy4_mtp_need_gib)
     if intel:
-        mtp_why = "drafting is not run on Intel GPUs yet"
+        mtp_why = "the MTP block is not run on Intel GPUs yet (the DFly2 drafter is)"
     elif quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
         room = hy4_mtp_need_gib(quant, f0)
         if f0["layout"] != HY4_STANDARD:
@@ -11917,7 +11919,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     #  calibration's short A/B at the first start - and until then the faster for this size where it was measured)
     #  The engine loads the drafter only where its room leaves the start as it is but for the experts' places (the
     #  cache's rows, the prompt chunk, KV streaming): elsewhere it decodes without drafts, and the setup says so
-    if how != "mtp" and hy4_dfly2_entry(quant) is not None and not intel:
+    if how != "mtp" and hy4_dfly2_entry(quant) is not None:
         room = hy4_dfly2_need_gib(quant, fit)
         if len(pc["gpus"]) > 1:
             dfly_why = f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})"

@@ -279,6 +279,11 @@ LINE_PATCH = {
          "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
         (2435, "__device__ float g_top1_part[kTop1Blocks * 3];",
          "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
+        # (the DFly2 drafter's 8-wide prefix: a sub-group shuffle inside `if (tid < 8)` is undefined in SYCL - the
+        #  whole first sub-group runs the branch, lanes 8+ add zeros and write nothing)
+        (3013, "if (tid < 8) {", "if (tid < 32) {"),
+        (3014, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
+        (3027, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
         (3905, "__device__ unsigned g_wait_timeouts = 0;",
          "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
         (4137, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
