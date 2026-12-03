@@ -500,7 +500,7 @@ class Gate(unittest.TestCase):
 
     def test_cmake_builds_it_for_cuda_and_hip(self):
         text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        at = text.index("add_executable(maya-hy4 ")
+        at = text.rindex("add_executable(maya-hy4 ")   # (the first one is the Intel build's, under MAYA_ENABLE_SYCL)
         self.assertIn("if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)", text[at - 60:at])
         # (its vision tower's BF16 type on HIP: the compat header, not CUDA's own)
         self.assertTrue((ROOT / "include" / "maya" / "hip_compat" / "cuda_bf16.h").exists())
@@ -1223,6 +1223,33 @@ class Config(unittest.TestCase):
         self.assertEqual(self.write(backend="hip")["backend"], "hip")
         self.assertNotIn("backend", self.write(backend="cuda"))
 
+    def test_intel_config(self):
+        # (an Arc card: the backend, Level Zero's runtime settings, experimental; text only - the args as NVIDIA's
+        #  for the same fit; with the DFly2 drafter in the pack: --drafting auto, measured at the first start)
+        pc = {"gpus": [{"index": 0}], "backend": "intel"}
+        p = maya.write_config_hy4(args(backend="intel", no_vision=True), pc, {}, self.pack, 16384, Path("/models"),
+                                  self.pack.parent, True, quant="maya-xs", drafter="dfly2")
+        self.assertEqual(json.loads(p.read_text())["args"][-2:], ["--drafting", "auto"])
+        p.unlink()
+        c = self.write(args(backend="intel", no_vision=True, drafting="off"), backend="intel")
+        self.assertEqual(c["backend"], "intel")
+        self.assertEqual(c["env"], maya.INTEL_RUNTIME_ENV)
+        self.assertTrue(c["installer"].get("experimental"))
+        self.assertEqual(c["args"], ["--pack", str(self.pack), "--max-context", "32768"])
+        for absent in ("--mtp", "--dfly2", "--drafting"):
+            self.assertNotIn(absent, c["args"])
+        # (a setup again keeps an env given before; one given now wins over the runtime's default)
+        c = self.write(args(backend="intel", env=["SYCL_CACHE_PERSISTENT=0"]), backend="intel",
+                       old={"args": ["--pack", "/old"], "env": {"MAYA_X": "1"}})
+        self.assertEqual((c["env"]["MAYA_X"], c["env"]["SYCL_CACHE_PERSISTENT"]), ("1", "0"))
+        self.assertEqual(c["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+        # (NVIDIA / AMD: none of it)
+        for b in ("cuda", "hip"):
+            (self.root / "maya-hy4-flash-maya-xs.json").unlink()
+            c = self.write(backend=b)
+            self.assertNotIn("env", c)
+            self.assertNotIn("experimental", c["installer"])
+
     def test_fresh(self):
         c = self.write()
         self.assertNotIn("backend", c)
@@ -1303,6 +1330,90 @@ class Config(unittest.TestCase):
         self.assertEqual((c["port"], c["api_key"], c["host"], c["model_management"]), (9002, "k2", "0.0.0.0", False))
         self.assertEqual(ports, [9001, 9002])                         # (the start script: the config's port)
         self.assertEqual(self.write(old={"args": ["--pack", "/old"]})["port"], 8080)
+
+
+class IntelWsl(unittest.TestCase):
+    """Hy4-Flash on Intel under WSL2 (maya.hy4_intel_wsl): a model folder on a Windows drive copied once to the Linux
+    models folder (asked; --yes copies), a file there is no room for linked to the Windows copy, a copy made before
+    used - and nothing of it outside WSL2 or for a folder already on the Linux disk."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.win = self.root / "win" / "Hy4-Flash-Maya-XS"
+        self.win.mkdir(parents=True)
+        self.files = [self.win / TRUNK, self.win / NGRAM]
+        for f in self.files:
+            f.write_bytes(b"model bytes " + f.name.encode())
+        self.dst = self.root / "models" / "Hy4-Flash-Maya-XS"
+
+    def run_wsl(self, d=None, pick=0, wsl=True, free_gb=500.0):
+        d = d or self.win
+        a = args(backend="intel", model_dir=str(d))
+        on_win = lambda p: str(self.root / "win") in str(p)   # noqa: E731
+        with patch.object(maya.S, "is_wsl", return_value=wsl), patch.object(maya.S, "wsl_windows_drive", on_win), \
+                patch.object(maya, "hy4_entry", return_value={"dir": "Hy4-Flash-Maya-XS"}), \
+                patch.object(maya, "choose", return_value=pick) as choose, \
+                patch.object(maya, "wsl_copy_files") as copy, patch.object(maya, "ok") as ok, \
+                patch.object(maya, "warn") as warn, patch.object(maya.Path, "symlink_to") as link, \
+                patch.object(maya.shutil, "disk_usage", return_value=SimpleNamespace(free=free_gb * 1e9)):
+            got = maya.hy4_intel_wsl(a, d, list(d.glob("*.gguf")) if d != self.win else self.files,
+                                     self.root / "models", "maya-xs", maya.HY4_STANDARD)
+        return a, got, choose, copy, ok, warn, link
+
+    def test_nothing_outside_wsl(self):
+        a, got, choose, copy, ok, warn, link = self.run_wsl(wsl=False)
+        self.assertEqual(got, (self.win, self.files))
+        for m in (choose, copy, ok, warn, link):
+            m.assert_not_called()
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_files_on_a_windows_drive_are_copied_when_asked(self):
+        a, got, choose, copy, _, warn, link = self.run_wsl(pick=0)
+        self.assertEqual(choose.call_count, 1)
+        self.assertEqual(choose.call_args.args[3], 0)                 # (copying is the default, --yes's answer)
+        self.assertEqual([c.args for c in copy.call_args_list], [([f], self.dst) for f in self.files])
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))
+        self.assertEqual(a.model_dir, str(self.dst))                  # (the pack's model folder line: the Linux one)
+        warn.assert_not_called(), link.assert_not_called()
+
+    def test_the_drafter_beside_them_is_taken_along(self):
+        dr = self.win / maya.hy4_dfly2_entry("maya-xs")["name"]
+        dr.write_bytes(b"drafter")
+        a, got, _, copy, _, _, _ = self.run_wsl(pick=0)
+        self.assertEqual([c.args for c in copy.call_args_list], [([f], self.dst) for f in self.files + [dr]])
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))   # (the set's files only)
+
+    def test_no_room_links_to_the_windows_copy(self):
+        a, got, _, copy, _, warn, link = self.run_wsl(free_gb=50.0)  # (under a file + the spare kept free)
+        copy.assert_not_called()
+        self.assertEqual(link.call_count, 2)
+        self.assertIn("no room on the Linux disk", warn.call_args.args[0])
+        self.assertEqual(got[0], self.dst)
+        self.assertEqual(a.model_dir, str(self.dst))
+
+    def test_files_used_where_they_are_on_the_other_answer(self):
+        a, got, _, copy, _, _, _ = self.run_wsl(pick=1)
+        copy.assert_not_called()
+        self.assertEqual(got, (self.win, self.files))
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_a_copy_made_before_is_used(self):
+        self.dst.mkdir(parents=True)
+        for f in self.files:
+            (self.dst / f.name).write_bytes(f.read_bytes())
+        a, got, choose, copy, ok, _, _ = self.run_wsl()
+        choose.assert_not_called(), copy.assert_not_called()
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))
+        self.assertIn("copy on the Linux disk is used", ok.call_args.args[0])
+
+    def test_files_on_the_linux_disk_are_left_alone(self):
+        lin = self.root / "lin"
+        lin.mkdir()
+        a, got, choose, copy, _, warn, _ = self.run_wsl(d=lin)
+        choose.assert_not_called(), copy.assert_not_called(), warn.assert_not_called()
+        self.assertEqual(got[0], lin)
 
 
 class Steps(unittest.TestCase):
