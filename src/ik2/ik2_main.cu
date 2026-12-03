@@ -5847,6 +5847,8 @@ void lend_init(Model& M) {
     if (!g_off || g_kv_swing >= 0) return;
     // (--parallel never meets it: its slots need every expert resident, no offload; multi-GPU lends GPU 0's own
     //  uncached misses into GPU 0's unused KV rows, skipping IK2_PART in lend_grow)
+    // (two GPUs or more: only when asked, IK2_LEND=1 - the default there stays as it was)
+    if (g_two.want && !(getenv("IK2_LEND") && std::atoi(getenv("IK2_LEND")) > 0)) return;
     const size_t KD = (size_t) c.KV * c.D;
     for (const auto& Vi : M.V) {
         if (Vi.kv_host) return;
@@ -11627,7 +11629,8 @@ int main(int argc, char** argv) {
         // experts; where the offload path does not run, where the cache does not fit beside every expert.  The rows
         // in RAM are pinned: never more than the RAM has free.
         // (KV streaming: GPU 0 owns all KV buffers even on multi-GPU splits; the CPU lane stays off beside it below)
-        if (g_kv_stream != 0) {
+        // (two GPUs or more: only when asked, --kv-streaming on - auto leaves the cache in VRAM there, as it was)
+        if (g_kv_stream == 1 || (g_kv_stream != 0 && !g_two.want)) {
             const size_t eb = g_kv_fp8 ? 1 : 2, vis_b = (size_t) ctx * c.KV * c.D * eb * 2;
             size_t slide_b = 0;
             int n_full = 0;
