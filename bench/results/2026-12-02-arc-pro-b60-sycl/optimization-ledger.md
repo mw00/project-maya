@@ -476,3 +476,43 @@ main. Its test binaries link for over an hour each on this PC (the AOT fat binar
 was interrupted; the suite is not among the final goal's criteria - it was run and recorded on the tree of the goal
 that wrote it (the parity and engine tests, G002 and G004), and `mmq_parity` was run again on the B60 for row 1. The
 tests that run from source (the fixups, the setup, the server, the tools) are run on main in the final gate.
+
+## The merge of main (2026-12-03)
+
+Maya's main of 4c85ea5b (450 commits after the port's base, 1d0f8c59) was merged into the port (7010f993) and the
+migrated sources regenerated against it (96fb9a4c). What changed for the port: nineteen units whose source main
+changed have new twins; main added three device headers for a one-pass prompt indexer (sm_80 cards: compiled to
+nothing where it needs cp.async or mma, and its gate closed on the port, a card reporting compute capability 6.1) and
+`ds4_peer_vmm.hpp` (every lookup fails here, and `api()` is not ok); the headers under `sycl/include/maya` are copies
+where the tool's text now differs from Maya's and links where it does not (124 links, none pointing elsewhere). The
+rules the repair tool learned are in 96fb9a4c's message. (The engine's build string says 543b7d85 in the logs of the
+rows below: the same tree, before that commit's message gained its attribution line and it was made again.)
+
+Checked on that tree: the full AOT build; `ctest -L sycl_glm`, 11 of 11 on each B60 alone and the hand-over with both
+cards named; Maya's serve and tools suites fail the same three tests as on main (1238 and 1494 tests); the CPU
+configure and the HIP kernel library for gfx906 build; the port's procedure replayed from a clean checkout gives these
+files (a second run of the rules changes nothing). The 23-check QA of both engines through Maya's server: 21 of 23
+each - the two that fail expect the base's behaviour, which main changed since (`--backend`'s list without main's
+`intel`; an empty `messages` list accepted, where main now answers 400 and its own test requires that).
+
+Main's own Intel backend (`--backend intel`) came with the merge: GLM-5.3-Flash Maya-XS on one card as an experiment,
+and by its own notes 391 tokens/s on an 8K prompt on an Arc B580 with oneMKL installed - another machine, but ahead of
+every row here. It has kernels of its own for the prompt (`src/platform/sycl_glm_prompt_f16.cpp`,
+`sycl_glm_prompt_attn.cpp`, `sycl_glm_prompt_q8.cpp`), where the port runs its twin of the MMQ kernels at 2.1 TMAC/s.
+That is the lead for the prompt's speed: the port's kernels hold the rows above, not the card.
+
+The rows, once each, 15:02 to 15:23 UTC, the final configurations, the agent's process idle; beside them the frozen
+tree's rows before the merge (96ee8263, one start each):
+
+| configuration | decode (tokens/s) | prompt 2K (tokens/s) | prompt 8K (tokens/s) | the frozen tree, one start: decode, 2K, 8K |
+|---|---|---|---|---|
+| one B60, PCIe x4 | 8.3 (7.9 to 9.1) | 61 | 107 | 9.0, 58, 97 |
+| one B60, PCIe x8 | 11.7 (11.0 to 13.3) | 99 | 145 | 9.2, 89, 142 |
+| two B60s, a layer split | 17.1 (17.0 to 17.3) | 87 | 135 | 16.6, 86, 130 |
+| two B60s, an MI50 beside each | 29.6 (27.9 to 34.5) | 97 | 146 | 33.4, 97, 141 |
+
+Against the frozen tree's rows the prompts are faster or level in all four and the decodes are up on the x8 card and
+on two cards, down on the x4 card and with the helpers. Against the README's ranges ("Against the targets") two decodes
+are above every figure of their configuration and two below it, the prompts within the ranges or at their top but the
+helper row's 2K. One start each, and the spread between starts is the one named above, 22 ms on the cards in some
+starts and 26 to 42 ms in others, which is not explained.

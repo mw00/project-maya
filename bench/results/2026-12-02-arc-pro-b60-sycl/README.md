@@ -75,6 +75,38 @@ against Maya's own HIP build on the same weights; the rule is that no answer the
 The helpers compute the experts they own in the HIP build's numerics, which is how they come as close to that build as
 it comes to itself; a first token that the model holds weakly follows where the experts sit.
 
+## On main of 2026-12-02: the merge of 2026-12-03
+
+Maya's main of 4c85ea5b (450 commits after the port's base) was merged into the port (7010f993) and the migrated
+sources regenerated against it (96fb9a4c): nineteen units whose source main changed, three device headers main added
+(the prompt's indexer in one pass, for sm_80 cards: compiled to nothing where it needs cp.async or mma, and its gate
+closed on the port, a card reporting compute capability 6.1), and `ds4_peer_vmm.hpp` (no virtual memory management on
+this backend: every lookup fails, and `api()` is not ok). On that tree, 2026-12-03: the full AOT build; `ctest -L
+sycl_glm`, 11 of 11 on each B60 alone and the hand-over with both cards named; Maya's serve and tools suites fail the
+same three tests as on main; the CPU configure and the HIP kernel library for gfx906 build; the port's procedure
+replayed from a clean checkout gives the same files.
+
+The four rows once each, 15:02 to 15:23 UTC, the configurations of the final table, the agent's process idle; beside
+them the frozen tree's rows before the merge (96ee8263, one start each) and this record's ranges over the runs of each
+configuration:
+
+| configuration | decode (tokens/s) | prompt, 2K tokens | prompt, 8K tokens | the frozen tree, one start: decode, 2K, 8K | this record's ranges: decode, 2K, 8K |
+|---|---|---|---|---|---|
+| one B60, PCIe x4 | 8.3 (7.9 to 9.1) | 61 | 107 | 9.0, 58, 97 | 8.5 to 9.2, 60 to 62, 100 to 107 |
+| one B60, PCIe x8 | 11.7 (11.0 to 13.3) | 99 | 145 | 9.2, 89, 142 | 9.2 to 9.3, 89 to 99, 127 to 147 |
+| two B60s, a layer split | 17.1 (17.0 to 17.3) | 87 | 135 | 16.6, 86, 130 | 14.6 to 16.0, 85 to 87, 127 to 137 |
+| two B60s, an MI50 beside each | 29.6 (27.9 to 34.5) | 97 | 146 | 33.4, 97, 141 | 32 to 34, 98, 141 to 147 |
+
+Against the frozen tree's rows the prompts are faster or level in all four (of 8K tokens: 107, 145, 135 and 146
+against 97, 142, 130 and 141), and the decodes are up on the x8 card and on two cards, down on the x4 card and with
+the helpers. Against the record's ranges two decodes are above every figure of their configuration (the x8 card's and
+the two cards') and two below it (the x4 card's and the helper row's); the prompts sit within the ranges or at their
+top in every row but one, the helper row's 2K (97 against 98). What differs between a fast and a slow start is not
+explained above, so one start each says nothing about the merge's own part in it.
+The known-answer patterns in two starts on that tree: twelve of fifteen each, as in most starts before - one B60 (x8):
+`count-primes-10-to-30` "11"; two B60s: `remainder-2027-by-7` "1" - and the other fourteen answers the engine of the
+rows above gave, pattern for pattern.
+
 ## How it was measured
 
 - One GPU job at a time; three runs a row, interleaved in one session where a setting is compared with another, the

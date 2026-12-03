@@ -7,6 +7,15 @@ Maya's source, and `sycl/README.md` is its documentation for developers: the lay
 made and corrected, what is ported and what is not. This page is for running it. Everything measured here is from
 one PC, described below.
 
+Maya has two backends for Intel cards in this tree. `--backend sycl` is this page's: the engine's sources migrated to
+SYCL whole, built ahead of time for the B60 on Linux's `xe` driver. `--backend intel` is Maya's own, a preview from
+v1.1.90 for Inkling 2 Mini and from v1.1.93 for GLM-5.3-Flash Maya-XS on one card as an experiment (text only, no
+drafting; Windows, and Linux through WSL2). By each one's own numbers on different machines the `intel` backend reads
+a prompt faster than the `sycl` backend: 236 tokens/s on a 2K prompt and 391 on an 8K one on an Arc B580 with oneMKL
+installed (v1.1.93's notes), against 60 to 62 and 100 to 107 on a B60 on PCIe x4 and 89 to 99 and 127 to 147 on x8
+below. The `sycl` backend is the one that runs DeepSeek-V4.1-Flash, two cards by a layer split, drafting, and an AMD
+card as the expert helper.
+
 ## What runs (December 2026)
 
 - **GLM-5.3-Flash Maya-XS on one Arc Pro B60**, and on two with the model's layers split over them (`--gpus 0,1`).
@@ -106,6 +115,15 @@ The rows, with how they were measured, are in the record of the work:
 | one B60, PCIe x8 | 9.2 to 9.3 | missed: 46 to 47 % of 20 | 89 to 99 | 127 to 147 | missed: 32 to 37 % | 0.5 to 1.3 |
 | two B60s, a layer split | 14.6 to 16.0 | missed: 32 to 36 % of 45 | 85 to 87 | 127 to 137 | - | 0.0 |
 | two B60s, an MI50 beside each (opt-in) | 32 to 34 | missed: 71 to 74 % of 45 | 98 | 141 to 147 | - | 0.0 |
+
+On main of 2026-12-03 (4c85ea5b), with the port's migrated sources regenerated against it (96fb9a4c), one start each
+on that day: decode 8.3, 11.7, 17.1 and 29.6 tokens/s in the four rows, and prompts of 8K tokens at 107, 145, 135 and
+146 tokens/s - against the ranges above two decodes higher than any figure of their row (the x8 card's and the two
+cards') and two lower (the x4 card's and the helper row's), the prompts within them or at their top but the helper
+row's 2K (97 against 98). One start each, on a port whose spread between starts is not explained. The known-answer
+patterns on that tree, in two starts: twelve of fifteen each, as in most
+starts before (one B60 on x8: `count-primes-10-to-30` "11"; two B60s: `remainder-2027-by-7` "1"), and the other
+fourteen answers those of the engine the rows above were measured on.
 
 None of the three is reached. What bounds each, by measurement:
 
