@@ -253,18 +253,22 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
     const double pw = (double) (s.prof_tokens - s0.prof_tokens);           // windows
     const double pr = std::max(1.0, (double) (s.prof_rows - s0.prof_rows));  // their rows
     double sum = 0;
-    for (int i = 0; i < 6; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pw;
+    for (int i = 0; i < 12; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pw;   // (6-7 the prompt chunks' own, 0 here)
+    // (the attention whole: stage 1 the output projections alone, 8 the hc entry / engram, 9 the input GEMVs and q's
+    //  norm, 10 the core - the KV rows' finish, the compressor, the indexer, the sparse attention)
+    const double att_w = (s.prof_ms[1] - s0.prof_ms[1]) + (s.prof_ms[8] - s0.prof_ms[8]) +
+                         (s.prof_ms[9] - s0.prof_ms[9]) + (s.prof_ms[10] - s0.prof_ms[10]);
     const double rw = pr / pw;   // rows a window
     std::fprintf(stderr, "GPU per window (DS4_PROF): %.2f ms (%.2f rows: %.2f ms a row) - between layers %.2f, "
                          "attention %.2f, routing + shared expert %.2f, experts gate/up %.2f, waiting for the CPU "
                          "lane %.2f, down + post %.2f; %lld windows, %.2f rows a window\n",
-                 sum, rw, sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pw, (s.prof_ms[1] - s0.prof_ms[1]) / pw,
+                 sum, rw, sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pw, att_w / pw,
                  (s.prof_ms[2] - s0.prof_ms[2]) / pw, (s.prof_ms[3] - s0.prof_ms[3]) / pw,
                  (s.prof_ms[4] - s0.prof_ms[4]) / pw, (s.prof_ms[5] - s0.prof_ms[5]) / pw,
                  (long long) (s.prof_tokens - s0.prof_tokens), rw);
     std::fprintf(stderr, "GPU per row (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
                          "expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f\n",
-                 sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pr, (s.prof_ms[1] - s0.prof_ms[1]) / pr,
+                 sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pr, att_w / pr,
                  (s.prof_ms[2] - s0.prof_ms[2]) / pr, (s.prof_ms[3] - s0.prof_ms[3]) / pr,
                  (s.prof_ms[4] - s0.prof_ms[4]) / pr, (s.prof_ms[5] - s0.prof_ms[5]) / pr);
     // (each GPU apart, a step - a window now, plain or verify alike - and its rows)
@@ -279,6 +283,13 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
                      dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows,
                      (long long) (s.prof_tokens - s0.prof_tokens));
     }
+    // (the attention's detail, where the whole profiled window had the stages: what the old stage 1 missed - the hc
+    //  entry and the inputs sat between the layers, the core inside it)
+    if (s.prof_ms[8] + s.prof_ms[9] + s.prof_ms[10] > s0.prof_ms[8] + s0.prof_ms[9] + s0.prof_ms[10])
+        std::fprintf(stderr, "GPU per window, attention detail (DS4_PROF): hc entry / engram %.2f, in GEMVs + q's norm "
+                             "+ wq_b %.2f, core (kv + indexer + sparse) %.2f, out projections %.2f\n",
+                     (s.prof_ms[8] - s0.prof_ms[8]) / pw, (s.prof_ms[9] - s0.prof_ms[9]) / pw,
+                     (s.prof_ms[10] - s0.prof_ms[10]) / pw, (s.prof_ms[1] - s0.prof_ms[1]) / pw);
 }
 
 // The drafts between two stats: each draft position (1st, 2nd, ..) - how often it was verified with every draft
