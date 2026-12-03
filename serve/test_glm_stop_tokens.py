@@ -1,4 +1,4 @@
-"""Unit tests for GLM <|assistant|> / <|system|> token-ID stop handling and MAYA_GLM_LEGACY_STOP."""
+"""Unit tests for GLM <|assistant|> / <|system|> token-ID stop handling (opt-in MAYA_GLM_ROLE_STOP)."""
 from __future__ import annotations
 
 import json
@@ -166,22 +166,22 @@ class GlmRoleStopTokenTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._td.cleanup()
 
-    def _service(self, seq: list[int], stop_on: set[int] | None = None, legacy: bool = False):
-        old = os.environ.get("MAYA_GLM_LEGACY_STOP")
+    def _service(self, seq: list[int], stop_on: set[int] | None = None, role_stop: bool = True):
+        old = os.environ.get("MAYA_GLM_ROLE_STOP")
         try:
-            if legacy:
-                os.environ["MAYA_GLM_LEGACY_STOP"] = "1"
+            if role_stop:
+                os.environ["MAYA_GLM_ROLE_STOP"] = "1"
             else:
-                os.environ.pop("MAYA_GLM_LEGACY_STOP", None)
+                os.environ.pop("MAYA_GLM_ROLE_STOP", None)
             eng = FakeEngine(seq, stop_on=stop_on)
             return SV.Service(eng, self.tok, self.tpl, "glm-5.3-test"), eng
         finally:
             if old is None:
-                os.environ.pop("MAYA_GLM_LEGACY_STOP", None)
+                os.environ.pop("MAYA_GLM_ROLE_STOP", None)
             else:
-                os.environ["MAYA_GLM_LEGACY_STOP"] = old
+                os.environ["MAYA_GLM_ROLE_STOP"] = old
 
-    def test_stop_ids_and_legacy_toggle(self):
+    def test_stop_ids_and_opt_in_switch(self):
         svc, _ = self._service([])
         self.assertTrue({self.ID_EOS, self.ID_SYS, self.ID_USER, self.ID_ASST, self.ID_OBS}.issubset(svc.stop_ids))
         self.assertTrue({self.ID_EOS, self.ID_SYS, self.ID_USER, self.ID_ASST, self.ID_OBS}.issubset(svc.eos_ids))
@@ -189,10 +189,11 @@ class GlmRoleStopTokenTests(unittest.TestCase):
         self.assertNotIn("<|assistant|>", svc.stop_texts)
         self.assertNotIn("<|system|>", svc.stop_texts)
 
-        svc_leg, _ = self._service([], legacy=True)
-        self.assertNotIn(self.ID_ASST, svc_leg.stop_ids)
-        self.assertNotIn(self.ID_SYS, svc_leg.stop_ids)
-        self.assertTrue({self.ID_EOS, self.ID_USER, self.ID_OBS}.issubset(svc_leg.stop_ids))
+        # the default (switch off): the stop set as before
+        svc_def, _ = self._service([], role_stop=False)
+        self.assertNotIn(self.ID_ASST, svc_def.stop_ids)
+        self.assertNotIn(self.ID_SYS, svc_def.stop_ids)
+        self.assertTrue({self.ID_EOS, self.ID_USER, self.ID_OBS}.issubset(svc_def.stop_ids))
 
     def test_special_assistant_and_system_stop_cleanly(self):
         req = {"messages": [{"role": "user", "content": "Return JSON."}], "max_tokens": 256}
@@ -267,17 +268,17 @@ class GlmRoleStopTokenTests(unittest.TestCase):
             self.assertEqual(out["finish_reason"], "stop")
             self.assertEqual(out["content"], "a <")
 
-    def test_legacy_env_in_config_propagated(self):
-        old = os.environ.get("MAYA_GLM_LEGACY_STOP")
+    def test_role_stop_env_in_config_propagated(self):
+        old = os.environ.get("MAYA_GLM_ROLE_STOP")
         try:
-            os.environ.pop("MAYA_GLM_LEGACY_STOP", None)
-            SV.apply_server_env({"env": {"MAYA_GLM_LEGACY_STOP": "1"}})
-            self.assertEqual(os.environ.get("MAYA_GLM_LEGACY_STOP"), "1")
+            os.environ.pop("MAYA_GLM_ROLE_STOP", None)
+            SV.apply_server_env({"env": {"MAYA_GLM_ROLE_STOP": "1"}})
+            self.assertEqual(os.environ.get("MAYA_GLM_ROLE_STOP"), "1")
         finally:
             if old is None:
-                os.environ.pop("MAYA_GLM_LEGACY_STOP", None)
+                os.environ.pop("MAYA_GLM_ROLE_STOP", None)
             else:
-                os.environ["MAYA_GLM_LEGACY_STOP"] = old
+                os.environ["MAYA_GLM_ROLE_STOP"] = old
 
 
 if __name__ == "__main__":
