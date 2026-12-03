@@ -553,6 +553,25 @@ __global__ void q8p_f32_kernel(const int8_t* q, const uint16_t* sc, size_t n, fl
     if (i < n) out[i] = __half2float(__float2half_rn(__half2float(__ushort_as_half(sc[i >> 5])) * (float) q[i]));
 }
 
+#ifdef MAYA_USE_HIP
+// y [m] = A [m][C] . x [C], F32: a row a block (the fold's bias, once at load). AMD: the BLAS's matrix-vector kernel
+// is not in every ROCm build for every GPU (a nightly's gfx1151 one failed to load and the start died), so ours
+constexpr int kFoldGemvThreads = 256;
+__global__ void fold_gemv_kernel(const float* A, int C, const float* x, float* y) {
+    __shared__ float part[kFoldGemvThreads];
+    const float* row = A + (size_t) blockIdx.x * C;
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < C; c += kFoldGemvThreads) s += row[c] * x[c];
+    part[threadIdx.x] = s;
+    __syncthreads();
+    for (int h = kFoldGemvThreads / 2; h > 0; h >>= 1) {
+        if ((int) threadIdx.x < h) part[threadIdx.x] += part[threadIdx.x + h];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) y[blockIdx.x] = part[0];
+}
+#endif
+
 // Y [T][N] (ldy) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums
 void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
 #ifdef MAYA_USE_HIP   // (AMD: the BLAS's kernels for 8 rows read the weights at a fifth of the bus - the drafter's
@@ -957,7 +976,12 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, q8p_f32_kernel)(q8 + (size_t) r0 * C,
                                                                                q8d + (size_t) r0 * C / 32, elems, dlm);
         cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
+#ifdef MAYA_USE_HIP
+        MAYA_LAUNCH((unsigned) m, kFoldGemvThreads, d->s, fold_gemv_kernel)(dlm, C, dhb, dfb);
+        cu(cudaGetLastError(), "fold b");
+#else
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
+#endif
         if (d->shortlist)
             MAYA_LAUNCH((m * R + 255) / 256, 256, d->s, fold_vocab_rows)(dfw, m, r0, R, d->fold_w);
         else
