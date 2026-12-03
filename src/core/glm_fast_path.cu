@@ -7682,8 +7682,10 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     if (!empty && skip_empty) {
         gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
     } else if (!empty) {
-        gf::moe_wait(md, g.n_embd, s);
-        if (F->prof_on) F->mark("moe_wait");
+        if (!F->ram_resident_warm) {
+            gf::moe_wait(md, g.n_embd, s);
+            if (F->prof_on) F->mark("moe_wait");
+        }
         gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
         if (F->prof_on) F->mark("moe_fetch");
     }

@@ -1113,6 +1113,7 @@ struct Glm5Model::FastState {
     double ms = 0;
     bool timing = false;
     bool ram_resident = false;   // MAYA_GLM_RAM_RESIDENT=1 / --glm-ram-resident: the RAM tier holds EVERY expert
+    bool ram_resident_warm = false;   // set only after warm check verifies every expert is in VRAM/RAM
                                  // VRAM does not, nothing ever drops to disk; the start fails if the tier is small
     bool ram_resident_warm = false;   // true once the post-warm check confirms every expert is in VRAM or pinned RAM
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
