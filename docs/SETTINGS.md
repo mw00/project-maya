@@ -2259,6 +2259,38 @@ conversation was answering.
 | `MAYA_DS4_PREFIX_GB` | 2 | their RAM at most (a start bigger than this is not kept) |
 | `MAYA_DS4_PREFIX_MIN` | 1024 | the shortest start kept, in tokens |
 
+### Where a prompt leaves the states held (`MAYA_DS4_REUSE_CHECK`)
+
+A prompt read again from far back although the engine held its conversation - a client that sends its history back
+changed - shows only as a slow first token. `MAYA_DS4_REUSE_CHECK=1` (or `DS4_REUSE_CHECK=1`) makes the engine write
+one line a request, once it has chosen what to reuse:
+
+```
+ds4 reuse-check rid=<id> prompt=<n> reused=<n> from=<state|slot|prefix|restore|none> best_match=<n> first_diff=<n>
+    cand_len=<n> cand=<state|seq|slot|prefix|none> cands=<n> scan_ms=<x>
+```
+
+(one line in the log). The fields:
+
+- `reused`, `from`: what the engine took - the state continued in place, a kept conversation (`slot`), a kept shared
+  start (`prefix`), one of the state's own restore points (`restore`), or nothing.
+- `first_diff`: where the prompt first differs from the held state that agrees with it longest - `cand`, of `cand_len`
+  tokens (`seq`: another `--parallel` conversation). `first_diff` equal to `cand_len`: the prompt continues it whole.
+  Every state is compared, before the prompt changes any of them: the state itself, the other `--parallel`
+  conversations, every slot (in RAM or the folder) and every kept shared start (`cands` in all).
+- `best_match`: the most any of them could give back - a state the prompt continues whole, else its latest restore
+  point at or before its first difference.
+- `first_diff - reused` is the matching history read again; `first_diff - best_match` is the part no restore point
+  held.
+
+The line goes to the engine's log and, after `NOTE`, to the server, which prints it. Positions and counts only: no
+token ids, no text. The comparisons run on the host (`scan_ms`: with ~670 slots in the folder, 0.4 ms at the median and
+1.4 ms at most over 217 requests); off, nothing is computed.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_REUSE_CHECK` | off | `1`: the engine's reuse-check line for each request (counts only) |
+
 ## DeepSeek: tensor parallel groups of 3 with a GGUF pack (experimental)
 
 A GGUF pack's tensor parallel width must divide the attention heads (64) and the output groups (8), so `--tp 3`
