@@ -1748,6 +1748,8 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
                             cudaMemcpyHostToDevice, F->cs);
         }
     }
+    // (the window's serial into the device's word, ahead of its provisional routes - gf::ProvLog)
+    if (t == 0 && F->prov_ser != 0 && F->prov_d != nullptr) gf::prov_tag(F->prov_d, F->prov_ser, F->cs);
     W.pipe_t = t;
     F->bnd_tokens.fetch_add(1, std::memory_order_relaxed);
     gf::set_skip(W.from != nullptr ? W.skip_d : nullptr);
@@ -1980,6 +1982,40 @@ bool Glm5Model::win_pipe_begin(int32_t first, std::string& err, const maya::kern
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
             m->fast_->win.from = skip_on ? WH.from_h + WH.bank : nullptr;
     }
+    // ... and since whether such a token ran is timing, the routes of every token after the first are PROVISIONAL
+    // (gf::ProvLog): no lasting tier trace until window_commit keeps or drops them - the same expert placement from
+    // start to start.  MAYA_GLM_WIN_PROV=0: their tier moves count at once, as before (A/B; not steady on a split)
+    static const bool prov_on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PROV");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (skip_on && prov_on) {
+        win_serial_ = win_serial_ % gf::kProvSerMask + 1;
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+            FastState* F = m->fast_;
+            if (F->prov_ser != 0) {   // (a window that ended without its commit - an error: its drafts' routes drop)
+                F->prov_keep[(unsigned int) F->prov_ser & 63u].store(((uint64_t) (unsigned int) F->prov_ser << 8) | 1u,
+                                                                     std::memory_order_release);
+                F->prov_ser = 0;
+            }
+            if (F->prov_d == nullptr) {
+                const int stride = g_.n_layers + 2;   // (a log entry per layer, the NextN block's included)
+                const size_t bytes = gf::prov_bytes(stride, kPipeMax);
+                cudaSetDevice(m->dev_);
+                int* d = nullptr;
+                const int head[2] = {0, stride};
+                if (cudaMalloc((void**) &d, bytes) != cudaSuccess || cudaMemset(d, 0, bytes) != cudaSuccess ||
+                    cudaMemcpy(d, head, sizeof(head), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (d != nullptr) cudaFree(d);
+                    err = "glm window: the provisional route log did not allocate";
+                    return false;
+                }
+                F->prov_d = d;
+            }
+            F->prov_ser = (int) win_serial_;
+        }
+        cudaSetDevice(dev_);
+    }
     cudaSetDevice(dev_);
     if (n_parts > 1 && win_threads_on()) {
         if (crew_ == nullptr) {
@@ -2171,6 +2207,7 @@ bool Glm5Model::win_pipe_end(int32_t* out, std::string& err) {
     for (int t = 0; t < T; ++t)
         if (!win_pipe_pick(t, out[t], err)) return false;
     if (!win_pipe_settle(err)) return false;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) m->win_prov_commit(T);   // (every token kept)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
         cudaStreamSynchronize(m->fast_->cs);
@@ -2343,6 +2380,21 @@ void Glm5Model::win_commit_part(int n_keep) {
     }
 }
 
+// this part's share of a provisional window's commit (gf::ProvLog): prov_commit on its stream, then the keep out to
+// its service thread (fast_prov_resolve) - once a window
+void Glm5Model::win_prov_commit(int keep) {
+    FastState* F = fast_;
+    if (F == nullptr || F->prov_ser == 0) return;
+    const unsigned int ser = (unsigned int) F->prov_ser;
+    F->prov_ser = 0;
+    keep = std::max(1, std::min(keep, 255));
+    if (F->prov_d != nullptr && F->win.T > 1) {
+        cudaSetDevice(dev_);
+        gf::prov_commit(F->prov_d, (int) ser, F->win.T, keep, l0_, l1_, F->md.tab, F->md.n_keys, F->md.dcnt, F->cs);
+    }
+    F->prov_keep[ser & 63u].store(((uint64_t) ser << 8) | (uint64_t) keep, std::memory_order_release);
+}
+
 void Glm5Model::win_commit_wait() {
     if (crew_ == nullptr || crew_->commit_want.empty()) return;
     for (size_t i = 0; i < crew_->w.size() && i < crew_->commit_want.size(); ++i)
@@ -2357,6 +2409,11 @@ bool Glm5Model::window_commit(int n_keep, std::string& err, bool wait) {
     }
     const int T = fast_->win.T;
     const int64_t p0 = fast_->win.p0;
+    // a pipelined window's provisional routes (gf::ProvLog): the cancelled tokens' claims undone and the kept ones'
+    // counts added on each part's stream, behind all of the window's tokens (every one is enqueued: win_pipe_settle
+    // came first), and the keep out to the service threads
+    if (fast_->win.piped)
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) m->win_prov_commit(n_keep);
     // a pipelined window's parts each enqueue their own restore and replay on their crew thread, at once (one after
     // the other here, ~0.5 ms of the round on 9 GPUs between the last pick and the next anchor); this waits for the
     // enqueues, so the state is committed in stream order when it returns, as below

@@ -551,6 +551,18 @@ namespace gf = maya::kernels::glmf;
 namespace glmdsa { struct GlmDsaFast; }   // glm-dsa B2.4: src/core/glm_dsa_fast.hpp
 namespace glmtier { struct TierState; }   // glm-dsa B8.2-B8.4: src/core/glm_tier_numa.hpp
 
+// a route's host bookkeeping (fast_book): what the request said, and the clock it was taken at
+struct Glm5Model::ProvRoute {
+    int t = 0, il = 0;
+    int ids[8] = {};
+    unsigned int miss = 0, fetch = 0, cpu = 0, skip = 0, promo = 0;
+    unsigned long long promo_ptr[8] = {};
+    int pf_n = 0;
+    int pf_ids[8] = {};
+    unsigned long long pf_ptr[8] = {};
+    uint64_t clock = 0;
+};
+
 struct Glm5Model::FastState {
     bool unified_memory = false;   // set for integrated devices on Linux (HIP APUs, CUDA's GB10 / Grace); Windows keeps the discrete policy
     cudaStream_t cs = nullptr, copy = nullptr, ps = nullptr;   // ps: the prefetch side stream
@@ -1093,6 +1105,18 @@ struct Glm5Model::FastState {
     bool spec_gate = false;          // fast_layers: a skip_gate before every layer (set while that pass is enqueued)
     std::thread svc;
     std::atomic<bool> quit{false};
+    // ---- PROVISIONAL ROUTES (gf::ProvLog): a pipelined window's tokens after its first leave no lasting tier trace
+    //      until the window is committed - whether a token past a wrong draft ran or skipped is timing.  prov_d: the
+    //      device's serial word and route log (prov_ser: the serial this part's window is enqueued under, 0: none).
+    //      The service thread keeps such a route's bookkeeping (counts, ticks, a promotion's or prefetch's slot) in
+    //      prov_pend and applies the kept tokens' in route order once the window's keep is out (prov_keep, by serial:
+    //      (serial << 8) | keep), before the next route that is not the window's, or at a tier boundary.
+    int* prov_d = nullptr;
+    int prov_ser = 0;
+    std::vector<ProvRoute> prov_pend;     // (under mu)
+    unsigned int prov_pend_ser = 0;
+    std::atomic<uint64_t> prov_keep[64] = {};
+    std::atomic<uint64_t> prov_kept{0}, prov_dropped{0};   // routes applied / dropped at their window's commit
     uint64_t clock = 0;
     uint64_t expected = 0;               // requests this half's device has issued (one per MoE layer per token)
     std::atomic<uint64_t> processed{0};  // ... and the service thread has consumed
