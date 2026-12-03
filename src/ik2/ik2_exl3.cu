@@ -781,11 +781,22 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
     __syncthreads();
     if (!last) return;
     __threadfence();
+    // (the splits' sums in split order, as before; their loads go out 8 at a time ahead of the adds - one load waiting
+    //  on the last add, nc x S of them, was a few microseconds a launch at a window's 8 activations.  ld.cg: from L2,
+    //  where the other blocks' writes are after their fence)
     if (threadIdx.x < kCols)
         for (int c = 0; c < nc; ++c) {
+            const float* p = J.part + (size_t) c * J.S * J.n + g * kCols + threadIdx.x;
             float s = 0.0f;
-            for (int i = 0; i < J.S; ++i)
-                s += *(volatile const float*) &J.part[((size_t) c * J.S + i) * J.n + g * kCols + threadIdx.x];
+            for (int i = 0; i < J.S; i += 8) {
+                const int m = min(8, J.S - i);
+                float v[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) v[u] = u < m ? __ldcg(p + (size_t) (i + u) * J.n) : 0.0f;
+#pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    if (u < m) s += v[u];
+            }
             sm.out[c * kCols + threadIdx.x] = s;
         }
     __syncthreads();
@@ -1013,7 +1024,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
     if (threadIdx.x < kCols) {
         const int r = g * kCols + threadIdx.x;
         float p[8];
-        for (int i = 0; i < a.k; ++i) p[i] = *(volatile const float*) &a.part[(size_t) i * a.n_embd + r];
+        for (int i = 0; i < a.k; ++i) p[i] = __ldcg(&a.part[(size_t) i * a.n_embd + r]);   // (L2: the other blocks' rows)
         a.out[r] = combine(a.plan_w, p, a.k, a.cpu_flag != nullptr && *a.cpu_flag ? a.cpu_part + r : nullptr,
                            a.sh_out != nullptr ? a.sh_out[r] : 0.0f);
     }
@@ -1377,7 +1388,7 @@ __global__ void EXL3_BOUNDS(2) moe_down_mix_kernel(const KMoe a, const KMix mx) 
     if (threadIdx.x < kCols) {
         const int r = g * kCols + threadIdx.x;
         float p[8];
-        for (int i = 0; i < a.k; ++i) p[i] = *(volatile const float*) &a.part[(size_t) i * a.n_embd + r];
+        for (int i = 0; i < a.k; ++i) p[i] = __ldcg(&a.part[(size_t) i * a.n_embd + r]);   // (L2: the other blocks' rows)
         a.out[r] = combine(a.plan_w, p, a.k, a.cpu_flag != nullptr && *a.cpu_flag ? a.cpu_part + r : nullptr,
                            a.sh_out != nullptr ? a.sh_out[r] : 0.0f);
     }
