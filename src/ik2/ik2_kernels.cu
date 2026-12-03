@@ -103,6 +103,21 @@ __device__ __forceinline__ uint16_t f32x2_to_e4m3fnx2(float a, float b) {
     return (uint16_t) f32_to_e4m3fn(a) | ((uint16_t) f32_to_e4m3fn(b) << 8);
 #endif
 }
+// Constant-index selector for 8-element parameter arrays: keeps by-value pointer structs in constant memory
+// without spilling the struct to a per-thread local-memory stack frame.
+template <class T>
+__device__ __forceinline__ T pick8(const T (&a)[8], int i) {
+    switch (i) {
+        case 0: return a[0];
+        case 1: return a[1];
+        case 2: return a[2];
+        case 3: return a[3];
+        case 4: return a[4];
+        case 5: return a[5];
+        case 6: return a[6];
+        default: return a[7];
+    }
+}
 __host__ __device__ __forceinline__ uint16_t e4m3fn_to_f16(uint8_t q) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return __half_as_ushort(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3)));
@@ -2603,6 +2618,27 @@ __global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* 
     float b = w0 * h0 + w1 * h1 + w2 * h2 + w3 * a;
     if (res) b += res[c];
     out[c] = b;
+    hist[c] = h1;
+    hist[(size_t) C + c] = h2;
+    hist[(size_t) 2 * C + c] = a;
+}
+// T rows of moe_combine_conv_kernel: the same k = 0 .. K-1 sum, then the same 4-tap conv, each row its own history.
+__global__ void moe_combine_conv_par_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                            const float* __restrict__ wt, int K, int C, const float* __restrict__ w,
+                                            MoeConvPar slots, const float* __restrict__ res, unsigned res_mask,
+                                            float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int T = slots.n;
+    if (i >= T * C) return;
+    const int t = i / C, c = i - t * C;
+    float a = 0.0f;
+    for (int k = 0; k < K; ++k) a += wt[t * K + k] * y[(size_t) inv[t * K + k] * C + c];
+    float* hist = pick8(slots.hist, t);
+    const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
+    const float* wc = w + (size_t) c * 4;
+    float b = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * a;
+    if (res_mask & (1u << t)) b += res[(size_t) t * C + c];
+    out[(size_t) t * C + c] = b;
     hist[c] = h1;
     hist[(size_t) C + c] = h2;
     hist[(size_t) 2 * C + c] = a;
@@ -6986,6 +7022,24 @@ __global__ void conv_block_kernel(const float* __restrict__ x, int x_ld, float* 
                                   float* rec_x) {
     conv_block_ch(x, x_ld, hist, w, dyn, d_ld, heads, T, C, res, res_ld, y, y_ld, rec_old, rec_x);
 }
+// one token of conv_block_ch a slot (blockIdx.y), K and V as blockIdx.z. The channel loop is conv_block_kernel's.
+__global__ void conv_par_kv_kernel(ConvPar k, ConvPar v, const float* __restrict__ wk, const float* __restrict__ wv,
+                                   int d_ld, int heads, int C) {
+    const int slot = blockIdx.y;
+    const bool kv = blockIdx.z != 0;
+    const float* x = kv ? pick8(v.x, slot) : pick8(k.x, slot);
+    float* hist = kv ? pick8(v.hist, slot) : pick8(k.hist, slot);
+    const float* dyn = kv ? pick8(v.dyn, slot) : pick8(k.dyn, slot);
+    float* y = kv ? pick8(v.y, slot) : pick8(k.y, slot);
+    conv_block_ch(x, C, hist, kv ? wv : wk, dyn, d_ld, heads, 1, C, nullptr, 0, y, C, nullptr, nullptr);
+}
+__global__ void conv_par_1_kernel(ConvPar j, const float* __restrict__ w, const float* __restrict__ res,
+                                  unsigned res_mask, int C) {
+    const int slot = blockIdx.y;
+    const float* r = (res_mask & (1u << slot)) && res ? res + (size_t) slot * C : nullptr;
+    conv_block_ch(pick8(j.x, slot), C, pick8(j.hist, slot), w, nullptr, 0, 1, 1, C, r, C, pick8(j.y, slot), C,
+                  nullptr, nullptr);
+}
 // two convs of the same width in one launch (a layer's k and v: a grid row each, conv_block_kernel's blocks)
 struct ConvJob {
     const float* x;
@@ -7434,11 +7488,9 @@ __global__ void two_take_rows_g_kernel(const uint8_t* const* blob, const int* n_
 // each 128 (the same FMA order), the same warp sum - its R rows a warp sharing each x load, every token's sum in its
 // own register.  TT: the most tokens (T <= TT).
 template <int WARPS, int R, int TT>
-__global__ void __launch_bounds__(WARPS * 32)
-mv_q8p_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
-                   const float* __restrict__ x, int x_ld, int T, float* __restrict__ y, int y_ld) {
-    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
-    if (row0 >= N) return;
+__device__ __forceinline__ void mv_q8p_cols_body(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N,
+                                                 int K, const float* __restrict__ xx, int x_ld, int T,
+                                                 float* __restrict__ y, int y_ld, int row0, int lane) {
     const uint32_t* qr[R];
     const uint16_t* dr[R];
 #pragma unroll
@@ -7462,7 +7514,7 @@ mv_q8p_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
                 if (t >= T) break;
-                const float4* x4 = (const float4*) (x + (size_t) t * x_ld);
+                const float4* x4 = (const float4*) (xx + (size_t) t * x_ld);
                 const float4 xa = __ldg(x4 + (it * 32 + lane) * 2), xb = __ldg(x4 + (it * 32 + lane) * 2 + 1);
 #pragma unroll
                 for (int i = 0; i < R; ++i)
@@ -7487,7 +7539,7 @@ mv_q8p_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
 #pragma unroll
         for (int t = 0; t < TT; ++t) {
             if (t >= T) break;
-            const float4 xv = __ldg((const float4*) (x + (size_t) t * x_ld) + it * 32 + lane);
+            const float4 xv = __ldg((const float4*) (xx + (size_t) t * x_ld) + it * 32 + lane);
 #pragma unroll
             for (int i = 0; i < R; ++i)
                 acc[i][t] += dv[i] * ((float) (int8_t) (w[i] & 0xFFu) * xv.x + (float) (int8_t) ((w[i] >> 8) & 0xFFu) * xv.y +
@@ -7502,6 +7554,27 @@ mv_q8p_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
             const float a = wsum(acc[i][t]);
             if (lane == 0 && row0 + i < N) y[(size_t) t * y_ld + row0 + i] = a;
         }
+}
+template <int WARPS, int R, int TT>
+__global__ void __launch_bounds__(WARPS * 32)
+mv_q8p_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
+                   const float* __restrict__ x, int x_ld, int T, float* __restrict__ y, int y_ld) {
+    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= N) return;
+    mv_q8p_cols_body<WARPS, R, TT>(q, d, N, K, x, x_ld, T, y, y_ld, row0, lane);
+}
+template <int WARPS, int R, int TT>
+__global__ void __launch_bounds__(WARPS * 32)
+mv_q8p_cols_alts_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
+                        const float* __restrict__ x, int x_ld, int T, float* __restrict__ y, int y_ld, MvAlt a0,
+                        MvAlt a1) {
+    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= N) return;
+    // (A warp's R rows share one input; the caller keeps a range on a 16-row boundary, a whole warp for R = 2/4/8.)
+    const float* __restrict__ xx = (unsigned) (row0 - a0.r0) < (unsigned) a0.n   ? a0.x
+                                   : (unsigned) (row0 - a1.r0) < (unsigned) a1.n ? a1.x
+                                                                                 : x;
+    mv_q8p_cols_body<WARPS, R, TT>(q, d, N, K, xx, x_ld, T, y, y_ld, row0, lane);
 }
 
 #ifndef MAYA_GPU_PORTABLE
@@ -8252,6 +8325,18 @@ void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, in
                       const float* res, float* out, cudaStream_t s) {
     MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel)(y, inv, wt, K, C, hist, w, res, out);
     check("moe_combine_conv");
+}
+void moe_combine_conv_par(const float* y, const int* inv, const float* wt, int T, int K, int C, const float* w,
+                          MoeConvPar slots, const float* res, unsigned res_mask, float* out, cudaStream_t s) {
+    if (T <= 0) return;
+    if (T > 8) {
+        std::fprintf(stderr, "ik2::k::moe_combine_conv_par: %d rows\n", T);
+        std::abort();
+    }
+    slots.n = T;
+    MAYA_LAUNCH((unsigned) ((T * C + 127) / 128), 128, s, moe_combine_conv_par_kernel)(y, inv, wt, K, C, w, slots, res,
+                                                                                       res_mask, out);
+    check("moe_combine_conv_par");
 }
 
 __global__ void two_take_rows_kernel(const uint8_t* const* blob, const float* other, int C, float* y, HeldBy h) {
@@ -10342,6 +10427,25 @@ void conv_block(const float* x, int x_ld, float* hist, const float* w, const flo
                                                                    T, C, res, res_ld, y, y_ld, rec_old, rec_x);
     check("conv_block");
 }
+void conv_par_kv(ConvPar k, ConvPar v, const float* wk, const float* wv, int d_ld, int heads, int C, cudaStream_t s) {
+    if (k.n <= 0) return;
+    if (k.n > 8) {
+        std::fprintf(stderr, "ik2::k::conv_par_kv: %d slots\n", k.n);
+        std::abort();
+    }
+    MAYA_LAUNCH(dim3((unsigned) ((C + 127) / 128), (unsigned) k.n, 2), 128, s, conv_par_kv_kernel)(
+        k, v, wk, wv, d_ld, heads > 0 ? heads : 1, C);
+    check("conv_par_kv");
+}
+void conv_par_1(ConvPar j, const float* w, const float* res, unsigned res_mask, int C, cudaStream_t s) {
+    if (j.n <= 0) return;
+    if (j.n > 8) {
+        std::fprintf(stderr, "ik2::k::conv_par_1: %d slots\n", j.n);
+        std::abort();
+    }
+    MAYA_LAUNCH(dim3((unsigned) ((C + 127) / 128), (unsigned) j.n), 128, s, conv_par_1_kernel)(j, w, res, res_mask, C);
+    check("conv_par_1");
+}
 void conv_block2(const float* xa, float* hist_a, const float* wa, const float* dyn_a, float* ya, float* rec_old_a,
                  float* rec_x_a, const float* xb, float* hist_b, const float* wb, const float* dyn_b, float* yb,
                  float* rec_old_b, float* rec_x_b, int x_ld, int d_ld, int heads, int T, int C, int y_ld,
@@ -10481,8 +10585,11 @@ bool mv_q8p_cols_alts(int K, int T, const MvAlt& a0, const MvAlt& a1) {
 #ifndef MAYA_GPU_PORTABLE
     static const bool ahead = !(getenv("IK2_COLS_AHEAD") && !atoi(getenv("IK2_COLS_AHEAD")));
     auto whole = [](const MvAlt& a) { return a.n == 0 || (a.r0 % 16 == 0 && a.n % 16 == 0); };
-    return ahead && T >= 2 && T <= 8 && (K == 18 * 128 || K == 24 * 128) && whole(a0) && whole(a1);
+    if (T < 2 || T > 8 || !whole(a0) || !whole(a1)) return false;
+    if (ahead) return K == 18 * 128 || K == 24 * 128;
+    return K % 128 == 0;
 #else
+    (void) K, (void) T, (void) a0, (void) a1;
     return false;
 #endif
 }
@@ -10522,7 +10629,15 @@ void mv_q8p_cols(const int8_t* q, const uint16_t* d, int N, int K, const float* 
     const int R = rr == 2 || rr == 4 || rr == 8 ? rr : (T <= 2 ? 2 : 4);
     constexpr int WARPS = 4;
     const unsigned g = (unsigned) ((N + WARPS * R - 1) / (WARPS * R));
-#define IK2_COLS(RR, TT) MAYA_LAUNCH(g, WARPS * 32, s, mv_q8p_cols_kernel<WARPS, RR, TT>)(q, d, N, K, x, x_ld, T, y, y_ld)
+    const bool has_alt = a0.n || a1.n;
+#define IK2_COLS(RR, TT)                                                                                               \
+    do {                                                                                                               \
+        if (has_alt)                                                                                                   \
+            MAYA_LAUNCH(g, WARPS * 32, s, mv_q8p_cols_alts_kernel<WARPS, RR, TT>)(q, d, N, K, x, x_ld, T, y, y_ld, a0, \
+                                                                                  a1);                                 \
+        else                                                                                                           \
+            MAYA_LAUNCH(g, WARPS * 32, s, mv_q8p_cols_kernel<WARPS, RR, TT>)(q, d, N, K, x, x_ld, T, y, y_ld);         \
+    } while (0)
 #define IK2_COLS_T(RR) \
     if (T <= 2) IK2_COLS(RR, 2); \
     else if (T <= 4) IK2_COLS(RR, 4); \

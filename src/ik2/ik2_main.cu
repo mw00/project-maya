@@ -8024,6 +8024,11 @@ std::map<int, FastGraph> g_pgraph;   // by the rows' slots (a bit each) and whet
 // Cached before any g_pgraph capture. arch_class() queries the device the first time; that must not run inside
 // a capture. 0 until par_init: the Q8 grouped kernels (class 75) are then not chosen, and the row-dot kernels are.
 static int g_par_arch = 0;
+// IK2_PAR_FUSE=0: the parallel step keeps a launch a slot. Default on.
+static bool par_fuse_on() {
+    static const bool env = !(getenv("IK2_PAR_FUSE") && !std::atoi(getenv("IK2_PAR_FUSE")));
+    return env;
+}
 // IK2_PAR_GROUP_EXP=1: opt-in to grouped expert kernels for parallel decode (only with IK2_GROUP). Default off:
 // each row's experts stay on the one-token kernels. The lane, the offload path and a split each keep the one-token
 // kernels (their rows are not this path's).
@@ -8125,7 +8130,8 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                     gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
                              Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
                 k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
-                for (int j = 0; j < 3; ++j) k::rms_f16(x3[j], nw[j], T, C, c.eps, y16[j], x3[j], g_s);
+                if (par_fuse_on()) k::rms_f16_jobs(x3, nw, y16, x3, 3, T, C, c.eps, g_s);
+                else for (int j = 0; j < 3; ++j) k::rms_f16(x3[j], nw[j], T, C, c.eps, y16[j], x3[j], g_s);
                 sep = true;
             } else if (l > 0) {
                 k::RmsOuts outs{};
@@ -8143,6 +8149,10 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             const int N = m.N;
             if (!sep) {
                 exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+            } else if (par_fuse_on() && m.q8 &&
+                       k::mv_q8p_cols_alts(m.K, T, k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD})) {
+                k::mv_q8p_cols(m.q8, m.q8d, N, m.K, W.xq, C, T, W.qkv, N, g_s, k::MvAlt{W.xk, HD, KD},
+                               k::MvAlt{W.xv, HD + KD, KD});
             } else {
                 exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
                 exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
@@ -8151,7 +8161,18 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + (size_t) c.H * c.d_rel;
             q_ld = N;
-            for (int t = 0; t < T; ++t) {
+            if (par_fuse_on()) {
+                k::ConvPar ck{}, cv{};
+                ck.n = cv.n = T;
+                for (int t = 0; t < T; ++t) {
+                    const SlotVisit& S = g_slots[sl[t]][vis];
+                    ck.x[t] = W.qkv + (size_t) t * N + HD, ck.hist[t] = S.h_k, ck.dyn[t] = nullptr;
+                    ck.y[t] = W.kconv + (size_t) t * KD;
+                    cv.x[t] = W.qkv + (size_t) t * N + HD + KD, cv.hist[t] = S.h_v, cv.dyn[t] = nullptr;
+                    cv.y[t] = W.vconv + (size_t) t * KD;
+                }
+                k::conv_par_kv(ck, cv, Ly.sc_k, Ly.sc_v, 0, 0, KD, g_s);
+            } else for (int t = 0; t < T; ++t) {
                 const SlotVisit& S = g_slots[sl[t]][vis];
                 k::conv_block(W.qkv + (size_t) t * N + HD, N, S.h_k, Ly.sc_k, nullptr, 0, 0, 1, KD, nullptr, 0,
                               W.kconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
@@ -8170,7 +8191,18 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
             exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
             exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
-            for (int t = 0; t < T; ++t) {
+            if (par_fuse_on()) {
+                k::ConvPar ck{}, cv{};
+                ck.n = cv.n = T;
+                for (int t = 0; t < T; ++t) {
+                    const SlotVisit& S = g_slots[sl[t]][vis];
+                    ck.x[t] = W.kk + (size_t) t * KD, ck.hist[t] = S.h_k, ck.dyn[t] = kd + (size_t) t * DL;
+                    ck.y[t] = W.kconv + (size_t) t * KD;
+                    cv.x[t] = W.vv + (size_t) t * KD, cv.hist[t] = S.h_v, cv.dyn[t] = vd + (size_t) t * DL;
+                    cv.y[t] = W.vconv + (size_t) t * KD;
+                }
+                k::conv_par_kv(ck, cv, Ly.sc_k, Ly.sc_v, DL, c.KV, KD, g_s);
+            } else for (int t = 0; t < T; ++t) {
                 const SlotVisit& S = g_slots[sl[t]][vis];
                 k::conv_block(W.kk + (size_t) t * KD, KD, S.h_k, Ly.sc_k, kd + (size_t) t * DL, DL, c.KV, 1, KD, nullptr,
                               0, W.kconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
@@ -8221,7 +8253,21 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
         exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
-        for (int t = 0; t < T; ++t) {
+        if (par_fuse_on()) {
+            k::ConvPar ja{};
+            ja.n = T;
+            unsigned mask = 0;
+            for (int t = 0; t < T; ++t) {
+                const bool ab = abl::row(sl[t]);
+                ja.x[t] = W.tmp + (size_t) t * C;
+                ja.hist[t] = g_slots[sl[t]][vis].h_attn;
+                ja.y[t] = W.r + (size_t) t * C;
+                if (!(first || ab)) mask |= 1u << t;
+            }
+            k::conv_par_1(ja, Ly.sc_attn, W.h, mask, C, g_s);
+            for (int t = 0; t < T; ++t)
+                if (abl::row(sl[t])) abl_write(W.r + (size_t) t * C, first ? nullptr : W.h + (size_t) t * C, 1, C);
+        } else for (int t = 0; t < T; ++t) {
             const bool ab = abl::row(sl[t]);   // (--ablate: this row's conversation asks)
             k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_attn, Ly.sc_attn, nullptr, 0, 0, 1, C,
                           first || ab ? nullptr : W.h + (size_t) t * C, C, W.r + (size_t) t * C, C, nullptr, nullptr, g_s);
@@ -8278,12 +8324,25 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                 k::experts_down_g(g_parb.blob, g_parb.n, g_parb.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
                                   W.y32, g_s);
             }
-            k::moe_combine_f32(W.y32, g_parb.inv, g_parb.wt, T, c.K, C, W.tmp, false, g_s);
-            for (int t = 0; t < T; ++t) {
-                const bool ab = abl::row(sl[t]);
-                k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, nullptr, 0, 0, 1, C,
-                              ab ? nullptr : W.r + (size_t) t * C, C, W.h + (size_t) t * C, C, nullptr, nullptr, g_s);
-                if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+            if (par_fuse_on()) {
+                k::MoeConvPar mp{};
+                mp.n = T;
+                unsigned mask = 0;
+                for (int t = 0; t < T; ++t) {
+                    mp.hist[t] = g_slots[sl[t]][vis].h_mlp;
+                    if (!abl::row(sl[t])) mask |= 1u << t;
+                }
+                k::moe_combine_conv_par(W.y32, g_parb.inv, g_parb.wt, T, c.K, C, Ly.sc_mlp, mp, W.r, mask, W.h, g_s);
+                for (int t = 0; t < T; ++t)
+                    if (abl::row(sl[t])) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+            } else {
+                k::moe_combine_f32(W.y32, g_parb.inv, g_parb.wt, T, c.K, C, W.tmp, false, g_s);
+                for (int t = 0; t < T; ++t) {
+                    const bool ab = abl::row(sl[t]);
+                    k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, nullptr, 0, 0, 1, C,
+                                  ab ? nullptr : W.r + (size_t) t * C, C, W.h + (size_t) t * C, C, nullptr, nullptr, g_s);
+                    if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
+                }
             }
         } else {
             int* rtop = W.route_d;
@@ -8347,6 +8406,7 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
         if (abl::row(sl[t])) key |= 1 << (12 + sl[t]);   // (--ablate: the rows that project - their launches)
     }
     if (par_group_rows(W, T, c.K, c.C)) key |= 1 << 20;   // (grouped experts: a different launch list)
+    if (par_fuse_on()) key |= 1 << 21;   // (fused convs: a different launch list)
     if (!g_graph) {
         par_launches(M, W, T, sl, cand);
     } else {
