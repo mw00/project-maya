@@ -3360,6 +3360,14 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("The lines above in its log name it", n)
         self.assertIn("out of RAM", self.note("maya ds4 serve: prompt read: 38 tokens in 5.3 s\n", returncode=-9))
 
+    def test_an_engine_that_stops_itself_names_why_not_ram(self):
+        # #1306: maya-ik2's own stop (exit 1) was read as a lack of RAM
+        n = self.note("[maya] done: 47 tokens in 4 s (19.8 tok/s)\nmaya-ik2: expert cache: no slot free\n", returncode=1)
+        self.assertIn("stopped itself with an error", n)
+        self.assertIn("Its log line: maya-ik2: expert cache: no slot free", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("out of RAM", self.note("[maya] done: 47 tokens in 4 s (19.8 tok/s)\n", returncode=1))
+
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
         import queue
