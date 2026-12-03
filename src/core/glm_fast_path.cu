@@ -5434,6 +5434,7 @@ void Glm5Model::fast_destroy() {
     if (F->dcnt_d) cudaFree(F->dcnt_d);
     if (F->spec_live_h) cudaFreeHost(F->spec_live_h);   // (MAYA_GLM_SPEC_CANCEL)
     if (F->spec_skip_d) cudaFree(F->spec_skip_d);
+    if (F->prov_d) cudaFree(F->prov_d);           // (provisional routes)
     if (F->defer_post) cudaFree(F->defer_post);   // (MAYA_GLM_DEFER_CPU)
     if (F->timing && F->ah_routes > 0) {
         std::string ov;
@@ -5790,6 +5791,138 @@ std::vector<Glm5Model::VramReport> Glm5Model::vram_report() const {
     return out;
 }
 
+// a route's host bookkeeping (the service thread's, F->mu held): its experts' counts and ticks, the spare slots its
+// promotions filled and the next layer's its prefetch claimed (resident from now on).  The number of its VRAM hits.
+uint64_t Glm5Model::fast_book(const ProvRoute& r) {
+    FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    const int K = g.n_exp_used;
+    const int il = r.il;
+    const int* ids = r.ids;
+    const unsigned int miss = r.miss, fetch = r.fetch, cpu = r.cpu, skip = r.skip, promo = r.promo;
+    auto& P = F->lp[(size_t) il];
+    auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+    uint64_t nh = 0;
+    glmheat::HeatTable* heat = glmheat::route(this, F->cnt.size(), il);   // glm-dsa B15.8 (null: off)
+    for (int i = 0; i < K; ++i) {
+        const int key = il * g.n_expert + ids[i];
+        if (F->cnt[(size_t) key] < (1u << 24)) ++F->cnt[(size_t) key];
+        if (heat) heat->hit((size_t) key);   // glm-dsa B15.8
+        if (++F->usage[(size_t) key] >= (1u << 30))
+            for (auto& u : F->usage) u >>= 1;
+        const bool resident = (((miss | fetch | cpu | skip) >> i) & 1u) == 0;
+        if (!F->tv_stale.empty()) {   // MAYA_GLM_TIER_VERIFY (debug): did this route read a stale RAM entry?
+            if ((miss >> i) & 1u) F->tv_taint[(size_t) key] = 0;   // (read from disk again: its own bytes)
+            const int ss = F->tv_stale[(size_t) key];
+            if (ss >= 0 && (((fetch | cpu) >> i) & 1u)) {
+                // a slot freed and not written since still has this expert's bytes; any other holds another's
+                if (ss < R.n && R.st[(size_t) ss] == FastState::kRFree) {
+                    F->tv_use_same.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    F->tv_use_wrong.fetch_add(1, std::memory_order_relaxed);
+                    if ((promo >> i) & 1u) {
+                        F->tv_taint[(size_t) key] = 1;
+                        F->tv_promo_wrong.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } else if (resident && F->tv_taint[(size_t) key] != 0) {
+                F->tv_taint_use.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (resident) {
+            const int s = F->slot_of[(size_t) key];
+            if (s >= 0) P.tick[(size_t) s] = r.clock;
+            ++nh;
+        } else {
+            const int rs0 = F->ram_of[(size_t) key];   // used from the RAM tier: recent there
+            if (rs0 >= 0) R.tick[(size_t) rs0] = r.clock;
+        }
+        if ((promo >> i) & 1u) {
+            // the device filled one of this layer's spares with it: resident from now on
+            const int s = P.slot_index(r.promo_ptr[i]);
+            if (s >= 0 && s < P.n) {
+                P.st[(size_t) s] = FastState::kResident;
+                P.key[(size_t) s] = ids[i];
+                P.tick[(size_t) s] = r.clock;
+                F->slot_of[(size_t) key] = s;
+                for (int j = 0; j < gf::kSpares; ++j)
+                    if (P.spare[j] == s) P.spare[j] = -1;
+                F->promotions.fetch_add(1, std::memory_order_relaxed);
+            }
+            // exclusive tiers: its RAM copy is released at the next boundary (the fetch reads it now)
+            const int rs = F->ram_of[(size_t) key];
+            if (rs >= 0 && R.st[(size_t) rs] == FastState::kRHold) R.st[(size_t) rs] = FastState::kRRelease;
+        } else if (((fetch | miss) >> i) & 1u) {
+            F->scratch_uses.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    F->cnt_events += (uint64_t) K;
+    if (F->cnt_events >= 32768) {
+        F->cnt_events = 0;
+        for (auto& c : F->cnt) c >>= 1;
+    }
+    // the next layer's experts this route prefetched into that layer's spares: resident from now on
+    const int npf = r.pf_n;
+    if (npf > 0 && il + 1 < (int) F->lp.size()) {
+        auto& P1 = F->lp[(size_t) il + 1];
+        auto& R1 = F->rc[(size_t) F->layer_rc[(size_t) il + 1]];
+        for (int q2 = 0; q2 < npf && q2 < 8; ++q2) {
+            const int e = r.pf_ids[q2];
+            const int key = (il + 1) * g.n_expert + e;
+            const int s = P1.slot_index(r.pf_ptr[q2]);
+            if (s < 0 || s >= P1.n) continue;
+            P1.st[(size_t) s] = FastState::kResident;
+            P1.key[(size_t) s] = e;
+            P1.tick[(size_t) s] = r.clock;
+            F->slot_of[(size_t) key] = s;
+            for (int j = 0; j < gf::kSpares; ++j)
+                if (P1.spare[j] == s) P1.spare[j] = -1;
+            const int rs = F->ram_of[(size_t) key];
+            if (rs >= 0 && R1.st[(size_t) rs] == FastState::kRHold) R1.st[(size_t) rs] = FastState::kRRelease;
+            F->prefetches.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return nh;
+}
+
+// a provisional window's pending routes (gf::ProvLog; F->mu held): the kept tokens' bookkeeping in route order, the
+// others dropped (a token past a wrong draft leaves no trace, whether it ran or skipped).  The keep comes from the
+// main thread's commit (window_commit / win_pipe_end), before anything after the window is enqueued; wait: until it is
+// out (an engine that never commits the window - an error - drops them after 10 s)
+void Glm5Model::fast_prov_resolve(bool wait) {
+    FastState* F = fast_;
+    const unsigned int ser = F->prov_pend_ser;
+    int keep = -1;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const uint64_t v = F->prov_keep[ser & 63u].load(std::memory_order_acquire);
+        if ((unsigned int) (v >> 8) == ser) {
+            keep = (int) (v & 255u);
+            break;
+        }
+        if (!wait || F->quit.load(std::memory_order_relaxed) ||
+            std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10))
+            break;
+        std::this_thread::yield();
+    }
+    if (keep < 0) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "glm window: CUDA%d - a pipelined window ended without its commit; its drafts' routes "
+                                 "are dropped\n", dev_);
+        keep = 1;
+    }
+    for (const auto& r : F->prov_pend) {
+        if (r.t < keep) {
+            fast_book(r);
+            F->prov_kept.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            F->prov_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    F->prov_pend.clear();
+}
+
 // ---------------------------------------------------------------- the service thread
 //
 // Consumes every route the device publishes, in order: LFU counts, the promotions the device made (an expert
@@ -6077,6 +6210,12 @@ void Glm5Model::fast_service() {
             const unsigned int cpu = rq->cpu_mask;   // the CPU lane's experts: not in VRAM, computed below
             const unsigned int skip = rq->skip_mask;   // DISK SKIP: left out of this token (neither hit nor read)
             if (skip != 0u) F->disk_skips.fetch_add((uint64_t) std::popcount(skip), std::memory_order_relaxed);
+            // a provisional route (gf::ProvLog: a pipelined window's token past its first) - pad_ = (serial << 4) | t:
+            // its bookkeeping waits for the window's keep.  A route that is not of the pending window applies it first
+            const unsigned int ptag = (unsigned int) rq->pad_;
+            const int pt = (int) (ptag & 15u);
+            const unsigned int pser = ptag >> 4;
+            if (!F->prov_pend.empty() && (pt == 0 || pser != F->prov_pend_ser)) fast_prov_resolve(true);
             auto& P = F->lp[(size_t) il];
             auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
             ++F->clock;
@@ -6097,64 +6236,28 @@ void Glm5Model::fast_service() {
                     std::fputc('\n', rf);
                 }
             }
-            uint64_t nh = 0;
-            glmheat::HeatTable* heat = glmheat::route(this, F->cnt.size(), il);   // glm-dsa B15.8 (null: off)
+            // its bookkeeping (fast_book), or - a provisional route - kept for its window's commit
+            ProvRoute rr;
+            rr.t = pt;
+            rr.il = il;
             for (int i = 0; i < K; ++i) {
-                const int key = il * g.n_expert + ids[i];
-                if (F->cnt[(size_t) key] < (1u << 24)) ++F->cnt[(size_t) key];
-                if (heat) heat->hit((size_t) key);   // glm-dsa B15.8
-                if (++F->usage[(size_t) key] >= (1u << 30))
-                    for (auto& u : F->usage) u >>= 1;
-                const bool resident = (((miss | fetch | cpu | skip) >> i) & 1u) == 0;
-                if (!F->tv_stale.empty()) {   // MAYA_GLM_TIER_VERIFY (debug): did this route read a stale RAM entry?
-                    if ((miss >> i) & 1u) F->tv_taint[(size_t) key] = 0;   // (read from disk again: its own bytes)
-                    const int ss = F->tv_stale[(size_t) key];
-                    if (ss >= 0 && (((fetch | cpu) >> i) & 1u)) {
-                        // a slot freed and not written since still has this expert's bytes; any other holds another's
-                        if (ss < R.n && R.st[(size_t) ss] == FastState::kRFree) {
-                            F->tv_use_same.fetch_add(1, std::memory_order_relaxed);
-                        } else {
-                            F->tv_use_wrong.fetch_add(1, std::memory_order_relaxed);
-                            if ((promo >> i) & 1u) {
-                                F->tv_taint[(size_t) key] = 1;
-                                F->tv_promo_wrong.fetch_add(1, std::memory_order_relaxed);
-                            }
-                        }
-                    } else if (resident && F->tv_taint[(size_t) key] != 0) {
-                        F->tv_taint_use.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-                if (resident) {
-                    const int s = F->slot_of[(size_t) key];
-                    if (s >= 0) P.tick[(size_t) s] = F->clock;
-                    ++nh;
-                } else {
-                    const int rs0 = F->ram_of[(size_t) key];   // used from the RAM tier: recent there
-                    if (rs0 >= 0) R.tick[(size_t) rs0] = F->clock;
-                }
-                if ((promo >> i) & 1u) {
-                    // the device filled one of this layer's spares with it: resident from now on
-                    const int s = P.slot_index(rq->promo_ptr[i]);
-                    if (s >= 0 && s < P.n) {
-                        P.st[(size_t) s] = FastState::kResident;
-                        P.key[(size_t) s] = ids[i];
-                        P.tick[(size_t) s] = F->clock;
-                        F->slot_of[(size_t) key] = s;
-                        for (int j = 0; j < gf::kSpares; ++j)
-                            if (P.spare[j] == s) P.spare[j] = -1;
-                        F->promotions.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    // exclusive tiers: its RAM copy is released at the next boundary (the fetch reads it now)
-                    const int rs = F->ram_of[(size_t) key];
-                    if (rs >= 0 && R.st[(size_t) rs] == FastState::kRHold) R.st[(size_t) rs] = FastState::kRRelease;
-                } else if (((fetch | miss) >> i) & 1u) {
-                    F->scratch_uses.fetch_add(1, std::memory_order_relaxed);
-                }
+                rr.ids[i] = ids[i];
+                rr.promo_ptr[i] = rq->promo_ptr[i];
             }
-            F->cnt_events += (uint64_t) K;
-            if (F->cnt_events >= 32768) {
-                F->cnt_events = 0;
-                for (auto& c : F->cnt) c >>= 1;
+            rr.miss = miss, rr.fetch = fetch, rr.cpu = cpu, rr.skip = skip, rr.promo = promo;
+            rr.pf_n = rq->pf_n;
+            for (int q2 = 0; q2 < rr.pf_n && q2 < 8; ++q2) {
+                rr.pf_ids[q2] = rq->pf_ids[q2];
+                rr.pf_ptr[q2] = rq->pf_ptr[q2];
+            }
+            rr.clock = F->clock;
+            uint64_t nh = 0;
+            if (pt > 0) {
+                F->prov_pend.push_back(rr);
+                F->prov_pend_ser = pser;
+                for (int i = 0; i < K; ++i) nh += (((miss | fetch | cpu | skip) >> i) & 1u) == 0;
+            } else {
+                nh = fast_book(rr);
             }
             F->hits.fetch_add(nh, std::memory_order_relaxed);
             {
@@ -6177,30 +6280,10 @@ void Glm5Model::fast_service() {
                 if (il + 1 < (int) F->pred_of.size())
                     for (int i = 0; i < K; ++i) F->pred_of[(size_t) il + 1][(size_t) i] = rq->pred[i];
             }
-            // the next layer's experts this route prefetched into that layer's spares: resident from now on
-            const int npf = rq->pf_n;
-            if (npf > 0 && il + 1 < (int) F->lp.size()) {
-                auto& P1 = F->lp[(size_t) il + 1];
-                auto& R1 = F->rc[(size_t) F->layer_rc[(size_t) il + 1]];
-                for (int q2 = 0; q2 < npf && q2 < 8; ++q2) {
-                    const int e = rq->pf_ids[q2];
-                    const int key = (il + 1) * g.n_expert + e;
-                    const int s = P1.slot_index(rq->pf_ptr[q2]);
-                    if (s < 0 || s >= P1.n) continue;
-                    P1.st[(size_t) s] = FastState::kResident;
-                    P1.key[(size_t) s] = e;
-                    P1.tick[(size_t) s] = F->clock;
-                    F->slot_of[(size_t) key] = s;
-                    for (int j = 0; j < gf::kSpares; ++j)
-                        if (P1.spare[j] == s) P1.spare[j] = -1;
-                    const int rs = F->ram_of[(size_t) key];
-                    if (rs >= 0 && R1.st[(size_t) rs] == FastState::kRHold) R1.st[(size_t) rs] = FastState::kRRelease;
-                    F->prefetches.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
             F->ram_hits.fetch_add((uint64_t) std::popcount((unsigned) (fetch)), std::memory_order_relaxed);
             F->misses.fetch_add((uint64_t) std::popcount((unsigned) (fetch | miss | cpu)), std::memory_order_relaxed);
-            if (F->n_ahead > 0) fast_ahead_route(il, ids, miss, rq->ahead);
+            // (a provisional route reads nothing ahead: what the lookahead reads stays in the RAM tier)
+            if (F->n_ahead > 0 && pt == 0) fast_ahead_route(il, ids, miss, rq->ahead);
             if (miss != 0) {
                 // ---- disk only: read each into a free RAM slot (it stays there unless it was promoted) or staging;
                 //      one the LOOKAHEAD already read (or is reading) is answered from its RAM slot
@@ -6229,7 +6312,9 @@ void Glm5Model::fast_service() {
                             }
                             ++F->ah_used;
                         }
-                        if ((promo >> mi[m]) & 1u) {   // promoted: a pure staging use, freed at the boundary
+                        if (pt > 0) {
+                            // (a provisional route leaves the RAM tier's state as it is: the read lands either way)
+                        } else if ((promo >> mi[m]) & 1u) {   // promoted: a pure staging use, freed at the boundary
                             R.st[(size_t) rs] = FastState::kRRelease;
                             R.key[(size_t) rs] = -1;
                             F->ram_of[(size_t) key] = -1;
@@ -6266,7 +6351,8 @@ void Glm5Model::fast_service() {
                     }
                     rd[nr++] = m;
                     rs = -1;
-                    for (int s2 = 0; s2 < R.n; ++s2)
+                    // (a provisional route reads into staging: a RAM slot it filled would outlive a cancelled token)
+                    for (int s2 = 0; s2 < R.n && pt == 0; ++s2)
                         if (R.st[(size_t) s2] == FastState::kRFree) {
                             rs = s2;
                             break;
@@ -6730,6 +6816,9 @@ bool Glm5Model::fast_boundary(std::string& err) {
     const Glm5Geometry& g = g_;
     while (F->processed.load(std::memory_order_acquire) < F->expected) cpu_relax();
     std::lock_guard<std::mutex> lk(F->mu);
+    // a committed window's provisional routes still pending (the service thread applies them at the next route): now,
+    // so the tier moves below see the kept tokens' counts at every boundary alike
+    if (!F->prov_pend.empty()) fast_prov_resolve(true);
     int nu = 0;
     bool ok = true;
     const auto flush = [&] {
@@ -7616,6 +7705,8 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
     const int pf_rank = glmknob::get(glmknob::PrefetchRank, pf_rank_start);
     const int max_pf = pred ? glmknob::get(glmknob::PrefetchN, F->max_pf) : 0;
     static const int near_n = getenv("MAYA_GLM_ROUTE_LOG") != nullptr ? 16 : 0;   // the route log's near misses
+    // a pipelined window's token past its first, while its skip is armed: a provisional route (gf::ProvLog)
+    const bool prov = F->prov_d != nullptr && F->win.pipe_t > 0 && F->win.from != nullptr && il != mtp_il_;
     gf::moe_route(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il, io.x,
                   g.n_embd, md, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
                   pred ? F->plog : nullptr, pred ? F->L[(size_t) il + 1].router_bias : nullptr,
@@ -7627,7 +7718,8 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
                       const int from = F->miss_from_req >= 0 ? F->miss_from_req : F->miss_from;
                       return il >= from ? w : 0.0f;
                   }(), win_rows, il != mtp_il_,
-                  g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa B5.1
+                  g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,   // glm-dsa B5.1
+                  8, prov ? F->prov_d : nullptr, prov ? F->win.pipe_t : 0);
 }
 
 bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, const float* const* ah_bias,
