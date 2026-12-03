@@ -2321,12 +2321,14 @@ struct Model::Impl {
         int dev;
         cudaEvent_t ev;
         int stage;
+        bool chunk;   // (the prompt chunks' marks: a --parallel prompt's collect must not sweep a decode window's,
+                      //  nor a window's the prompt's - they interleave on one process's streams)
     };
     std::mutex prof_mu;
     std::vector<ProfMark> prof_marks;
     std::vector<std::vector<cudaEvent_t>> prof_pool;   // CUDA events belong to the device that created them
     bool prof_failed = false;
-    bool prof_window = false;   // (decode windows only: T == 1)
+    bool prof_window = false;   // (this decode window is being profiled: every T while DS4_PROF is on)
     int prof_T = 1;             // (the profiled window's rows: Stats::prof_rows)
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
@@ -2334,11 +2336,14 @@ struct Model::Impl {
     double cprof_ms[8] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
                                // sparse attention - 1 then its output's projections)
     double hprof_ms[8] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
-    void prof_mark(const Dev& d, int stage) {
-        if (!prof_window && !prof_chunk) return;
+    // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
+    //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
+    //  rows a window the counter, the six segments read per window and per row)
+    void prof_mark(const Dev& d, int stage, bool chunk = false) {
+        if (!(chunk ? prof_chunk : prof_window)) return;
         std::lock_guard<std::mutex> lk(prof_mu);
         if (prof_failed) return;
-        if (prof_chunk) {
+        if (chunk) {   // (the host's time between the same marks: the prompt run's, the one thread that marks chunks)
             const double now = now_ms();
             if (hprof_last > 0) hprof_ms[stage] += now - hprof_last;
             hprof_last = now;
@@ -2376,11 +2381,14 @@ struct Model::Impl {
             prof_failed = true;
             return;
         }
-        prof_marks.push_back({d.id, e, stage});
+        prof_marks.push_back({d.id, e, stage, chunk});
     }
-    void prof_collect() {
-        if (!prof_window && !prof_chunk) return;
+    // chunk: collect the prompt run's marks (a --parallel prompt's run and the decode windows mark into the same
+    // vector from different threads - each collect takes its own class's marks and leaves the other's)
+    void prof_collect(bool chunk) {
+        if (!(chunk ? prof_chunk : prof_window)) return;   // (prof_mark's own gate: nothing of this class ran)
         std::lock_guard<std::mutex> lk(prof_mu);
+        if (prof_failed) return;
         // (the caller's current device given back however this returns: the loops below select each mark's device, and a
         //  tensor-parallel head group's lead (CUDA0) left on CUDA1 sent the main thread's next GPU0 work astray - the pair
         //  then hung, CUDA1 spinning in an all-reduce for a partner that never started; TP1's head is the last GPU, whose
@@ -2391,14 +2399,23 @@ struct Model::Impl {
             int d;
             ~DevBack() { cudaSetDevice(d); }
         } prof_dev_back{prof_cur_dev};
-        const bool chunk_sample = prof_chunk;
+        const bool chunk_sample = chunk;
         bool sample_ok = !prof_failed;
+        bool any = false;
         double sample_ms[8] = {};
         double dev_ms[2][8] = {};   // (CUDA0 / CUDA1 apart: a tensor-parallel pair's members run the same layer at once)
         std::vector<std::pair<int, cudaEvent_t>> last;
+        std::vector<std::pair<int, cudaEvent_t>> done;   // (the collected marks' events: every one of them, back to its pool)
+        std::vector<ProfMark> keep;   // (the other class's marks, left for their own collect)
         int current_dev = -1;
         if (sample_ok) {
             for (const ProfMark& m : prof_marks) {
+                if (m.chunk != chunk_sample) {
+                    keep.push_back(m);
+                    continue;
+                }
+                any = true;
+                done.push_back({m.dev, m.ev});
                 if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) {
                     std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", m.dev);
                     sample_ok = false;
@@ -2433,17 +2450,22 @@ struct Model::Impl {
             }
         }
         if (sample_ok) {
-            double* total = chunk_sample ? cprof_ms : st.prof_ms;
-            const int stages = chunk_sample ? 8 : 6;
-            for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
-            if (!chunk_sample) {
-                for (int dv = 0; dv < 2; ++dv)
-                    for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
-                st.prof_rows += prof_T;
+            if (any) {
+                double* total = chunk_sample ? cprof_ms : st.prof_ms;
+                const int stages = chunk_sample ? 8 : 6;
+                for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
+                if (!chunk_sample) {
+                    for (int dv = 0; dv < 2; ++dv)
+                        for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                    st.prof_rows += prof_T;
+                    ++st.prof_tokens;
+                }
             }
-            for (const ProfMark& m : prof_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
-            prof_marks.clear();
-            if (!chunk_sample) ++st.prof_tokens;
+            for (const auto& dv : done)   // (the collected marks' events alone go back: the kept ones are still
+                //  live - the other class's collect reads them, and would read a re-armed event if a later mark
+                //  took one from the pool here and recorded it anew; theirs to return is their own collect's)
+                if (dv.first >= 0 && (size_t) dv.first < prof_pool.size()) prof_pool[(size_t) dv.first].push_back(dv.second);
+            prof_marks = std::move(keep);
             return;
         }
         prof_failed = true;
@@ -2461,6 +2483,23 @@ struct Model::Impl {
             (void) cudaEventDestroy(m.ev);
         }
         prof_marks = std::move(retry);
+    }
+    // (a window that failed midway leaves its marks behind: the next window's marks would chain onto them and its
+    //  between-layers sums span the gap - the stale class's marks go back to their pool here, before a new run starts)
+    void prof_clear(bool chunk) {
+        if (!prof_window && !prof_chunk) return;   // (profiling off: nothing to clear; on, the flags show it ran)
+        std::lock_guard<std::mutex> lk(prof_mu);
+        if (prof_failed) return;
+        std::vector<ProfMark> keep;
+        for (const ProfMark& m : prof_marks) {
+            if (m.chunk == chunk) {
+                if (m.dev >= 0 && (size_t) m.dev < prof_pool.size()) prof_pool[(size_t) m.dev].push_back(m.ev);
+                else (void) cudaEventDestroy(m.ev);
+            } else {
+                keep.push_back(m);
+            }
+        }
+        prof_marks = std::move(keep);
     }
     void dump_layer(Dev& d, const float* h, int il, int64_t p0, int T) {
         std::vector<float> v((size_t) T * g.hc * g.dim);
@@ -19090,7 +19129,7 @@ struct Model::Impl {
         Chunk& c = *chunks[(size_t) l.dev];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
-        prof_mark(d, 0);
+        prof_mark(d, 0, true);
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
@@ -19133,7 +19172,7 @@ struct Model::Impl {
             return false;
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
-        prof_mark(d, 4);
+        prof_mark(d, 4, true);
         const bool snap = !kv_only && wp.snap_n > 0 && mi == 0;
         if (!kv_only) {
             Finish fq;
@@ -19305,9 +19344,9 @@ struct Model::Impl {
             }
             ckv = sr.ckv[(size_t) l.dev];
         }
-        prof_mark(d, 5);
+        prof_mark(d, 5, true);
         if (kv_only) {   // (DS4_PROF: its time the attention's - it ends where the attention would start)
-            prof_mark(d, 1);
+            prof_mark(d, 1, true);
             return true;
         }
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc; with three
@@ -19335,7 +19374,7 @@ struct Model::Impl {
             fr.vpp = NHL;
             fr.freqs = freqs;
             finish(c.q, na * NHL, HD, HD, fr, s);
-            prof_mark(d, 6);
+            prof_mark(d, 6, true);
             AttnRows ar;
             ar.gen = 1;
             ar.p0 = p0;
@@ -19346,7 +19385,7 @@ struct Model::Impl {
             sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
                         na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, na > kAttnScratchT ? kAttnWmma : 0,
                         &d.attn_scr);   // (a short last slab: the scratch)
-            prof_mark(d, 7);
+            prof_mark(d, 7, true);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) (p0 + a0);
@@ -19365,7 +19404,7 @@ struct Model::Impl {
                     return false;
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
-            prof_mark(d, 1);
+            prof_mark(d, 1, true);
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
                 CK(cudaStreamWaitEvent(c.ar_s, c.ar_go, 0));
@@ -19379,7 +19418,7 @@ struct Model::Impl {
             chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
-        prof_mark(d, 1);
+        prof_mark(d, 1, true);
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
@@ -19411,7 +19450,7 @@ struct Model::Impl {
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
-        prof_mark(d, 2);
+        prof_mark(d, 2, true);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared
         // expert: the next items (this layer's likely experts, queued when the layer before routed) go out as they
         // are ready and ring slots free, not only once the bounds are back (DS4_FLOW_PUMP_WAIT=0: wait as before)
@@ -19481,7 +19520,7 @@ struct Model::Impl {
             ablate(d, c.acc, T, wp, s);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
-            prof_mark(d, 3);
+            prof_mark(d, 3, true);
             kick(s);
             return true;
         }
@@ -19534,7 +19573,7 @@ struct Model::Impl {
             std::fflush(acc_dump);
         }
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
-        prof_mark(d, 3);
+        prof_mark(d, 3, true);
         kick(s);   // (Windows HIP: the experts and the layer's end submitted now, not at the next layer's wait)
         return true;
     }
@@ -21866,6 +21905,7 @@ struct Model::Impl {
             for (size_t i = 0; i < chunk_done.size(); ++i) chunk_rec[i].store(0);
         }
         prof_chunk = prof_on;
+        prof_clear(true);   // (a prompt run that failed midway leaves its marks)
         hprof_last = 0;
         const bool lm = lm_begin(run);
         struct LmEnd {   // (every way out: its host memory freed once the device is done with it)
@@ -22140,7 +22180,7 @@ struct Model::Impl {
                 CK(cudaStreamSynchronize(dv.st));
             }
             cudaSetDevice(d.id);
-            prof_collect();
+            prof_collect(true);
             std::fprintf(stderr,
                          "ds4 prompt GPU time, %d tokens: attention %.0f ms, routing + shared expert %.0f ms, experts %.0f ms "
                          "(with the waits for streamed ones), between layers %.0f ms\n",
@@ -22469,9 +22509,10 @@ struct Model::Impl {
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
-        static const bool prof_any_t = std::getenv("DS4_PROF_T") != nullptr;   // (DS4_PROF_T: the verify windows too)
-        prof_window = prof_on && (T == 1 || prof_any_t);
-        prof_T = T;   // (DS4_PROF: the rows of the step being profiled - per GPU and per row in the request's line)
+        prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
+        prof_window = prof_on;   // (every decode window - the verify windows too: the T==1-only gate left DSpark's
+                                 //  rare resting steps the whole profile, see prof_mark)
+        prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
@@ -22491,7 +22532,7 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
-        prof_collect();
+        prof_collect(false);
         pos += T;
         st.tokens += T;
         cache_tick(T);
@@ -24211,7 +24252,9 @@ struct Model::Impl {
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         plan_window(0, T, wp);
         if (helper_n > 0 && wp.async) helper_window(T, wp);
-        prof_window = false;
+        prof_clear(false);   // (a step that failed midway leaves its marks: they would chain onto this one's)
+        prof_window = prof_on;   // (the multi steps and their verify windows too: the C8 form's own six-segment rows)
+        prof_T = T;
         n_logits = T;
         logits_all = false;
         const double tl = now_ms();
@@ -24237,7 +24280,7 @@ struct Model::Impl {
                 seq_unpark();
                 return false;
             }
-            prof_collect();
+            prof_collect(false);
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
             cache_tick(T);

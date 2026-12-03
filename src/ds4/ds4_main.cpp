@@ -244,29 +244,40 @@ struct Lines {
     }
 };
 
-// DS4_PROF: the GPU's time a decoded token by stage between two snapshots - the CLI's run, or a serve request's
-// decode (one line a request whose decode was profiled, so a caller can count them)
+// DS4_PROF: the GPU's time by stage between two snapshots - the CLI's run, or a serve request's decode (one line a
+// request whose decode was profiled, so a caller can count them).  Every decode window counts (a verify window of
+// T rows as much as a plain step): the segments per window, and per row of them - the old per-token reading was the
+// T==1-only era's, and under DSpark it profiled the drafter's rare resting steps alone
 void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
     if (s.prof_tokens <= s0.prof_tokens) return;
-    const double pt = (double) (s.prof_tokens - s0.prof_tokens);
+    const double pw = (double) (s.prof_tokens - s0.prof_tokens);           // windows
+    const double pr = std::max(1.0, (double) (s.prof_rows - s0.prof_rows));  // their rows
     double sum = 0;
-    for (int i = 0; i < 6; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pt;
-    std::fprintf(stderr, "GPU per token (DS4_PROF): %.2f ms - between layers %.2f, attention %.2f, routing + shared "
-                         "expert %.2f, experts gate/up %.2f, waiting for the CPU lane %.2f, down + post %.2f; %lld tokens\n",
-                 sum, (s.prof_ms[0] - s0.prof_ms[0]) / pt, (s.prof_ms[1] - s0.prof_ms[1]) / pt,
-                 (s.prof_ms[2] - s0.prof_ms[2]) / pt, (s.prof_ms[3] - s0.prof_ms[3]) / pt,
-                 (s.prof_ms[4] - s0.prof_ms[4]) / pt, (s.prof_ms[5] - s0.prof_ms[5]) / pt,
-                 (long long) (s.prof_tokens - s0.prof_tokens));
-    // (each GPU apart, a step - a step being one token, or one verify window with DS4_PROF_T - and its rows)
-    const double rows = (double) (s.prof_rows - s0.prof_rows) / pt;
+    for (int i = 0; i < 6; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pw;
+    const double rw = pr / pw;   // rows a window
+    std::fprintf(stderr, "GPU per window (DS4_PROF): %.2f ms (%.2f rows: %.2f ms a row) - between layers %.2f, "
+                         "attention %.2f, routing + shared expert %.2f, experts gate/up %.2f, waiting for the CPU "
+                         "lane %.2f, down + post %.2f; %lld windows, %.2f rows a window\n",
+                 sum, rw, sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pw, (s.prof_ms[1] - s0.prof_ms[1]) / pw,
+                 (s.prof_ms[2] - s0.prof_ms[2]) / pw, (s.prof_ms[3] - s0.prof_ms[3]) / pw,
+                 (s.prof_ms[4] - s0.prof_ms[4]) / pw, (s.prof_ms[5] - s0.prof_ms[5]) / pw,
+                 (long long) (s.prof_tokens - s0.prof_tokens), rw);
+    std::fprintf(stderr, "GPU per row (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
+                         "expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f\n",
+                 sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pr, (s.prof_ms[1] - s0.prof_ms[1]) / pr,
+                 (s.prof_ms[2] - s0.prof_ms[2]) / pr, (s.prof_ms[3] - s0.prof_ms[3]) / pr,
+                 (s.prof_ms[4] - s0.prof_ms[4]) / pr, (s.prof_ms[5] - s0.prof_ms[5]) / pr);
+    // (each GPU apart, a step - a window now, plain or verify alike - and its rows)
+    const double rows = pr / pw;
     for (int dv = 0; dv < 2; ++dv) {
         double d[6], sd = 0;
-        for (int i = 0; i < 6; ++i) sd += (d[i] = (s.prof_dev_ms[dv][i] - s0.prof_dev_ms[dv][i]) / pt);
+        for (int i = 0; i < 6; ++i) sd += (d[i] = (s.prof_dev_ms[dv][i] - s0.prof_dev_ms[dv][i]) / pw);
         if (sd <= 0) continue;
-        std::fprintf(stderr, "GPU%d per step (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
-                             "expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f; %.2f rows a "
-                             "step, %lld steps\n",
-                     dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows, (long long) (s.prof_tokens - s0.prof_tokens));
+        std::fprintf(stderr, "GPU%d per window (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + "
+                             "shared expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post "
+                             "%.3f; %.2f rows a window, %lld windows\n",
+                     dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows,
+                     (long long) (s.prof_tokens - s0.prof_tokens));
     }
 }
 
@@ -814,6 +825,7 @@ std::vector<int> g_vram_gpus;   // --gpus (empty: every visible GPU): the cards 
 
 int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
           Lookup* lk, DraftCost* dc) {
+    const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
     std::vector<int> eos = parse_ids(eos_list);
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
@@ -2276,6 +2288,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
+            prof_line(a.sd, se);   // DS4_PROF: this request's decode (the multi windows', as a single request's are)
             release(a);
         };
         // its prompt read: its first token picked, and it writes from the next turn on
@@ -2959,6 +2972,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             note(msg);
         }
     }
+    prof_line(s_serve0, m.stats());   // DS4_PROF: every window the serve ran (its requests' lines are per-request)
     m.save_profile();
     return 0;
 }
