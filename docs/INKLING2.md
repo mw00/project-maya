@@ -668,6 +668,17 @@ cache, the CLI). On Windows the engine is built with ROCm's clang as the other H
 load the driver's from System32 first). The setup does not offer Inkling 2 on AMD under Windows yet (tools/ik2_fit.py):
 a config of one's own runs it, with `"lib_dirs"` naming the SDK's `bin`.
 
+**Intel Arc (SYCL): a token's attention.** The decode attention takes the cache's keys 16 at a time
+(`xe::attn_tile_heads`, `IK2_XE_ATTN`): a sub-group of 16 threads a tile, a thread a key, which reads the key's whole
+K row and takes the dot products of its K / V group's 3 heads by itself, the query broadcast from the threads holding
+it; then one maximum and one rescale a head a tile, and P V with each thread owning 8 of the 128 values, the tile's V
+rows read whole. The kernel before it summed every key's products across the lanes and rescaled at every key, and
+waited on that: 72 GB/s of the B580's 456 on a real 62K-token cache (the tiled kernel: 317). FP8 bytes are read as
+FP16 times 2^-8 (exact, the 2^8 in the logit scale and the output). Its sums run in another order, so its outputs are
+the old kernel's within float rounding (3.4e-6 of the largest value) and greedy answers part after some tokens. Arc
+B580, FP8 cache, 256 tokens after a real 62K-token prompt: 18.8 -> 24.5 tok/s; after a prompt placed deep
+(`IK2_DEPTH`): 31.2 -> 33.8 tok/s at 2K, 25.5 -> 32.0 at 30K, 22.5 -> 29.7 at 60K, 17.9 -> 26.9 at 95K.
+
 **Defaults.** Thinking Machines' `generation_config.json`: temperature 1.0 (no top_p, no top_k: 1.0 and off).
 Thinking is the template's `reasoning_effort`, a name or a number in [0.0, 0.99]: `none` 0.0, `minimal` 0.1, `low`
 0.2, `medium` 0.7, `high` 0.9 (the template's default), `xhigh` and `max` 0.99.
