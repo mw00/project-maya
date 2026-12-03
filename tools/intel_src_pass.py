@@ -275,18 +275,18 @@ KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1823, 2953), "src/kernels/cuda/glm
 # properties that has no Intel answer.
 LINE_PATCH = {
     "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (2434, "__device__ unsigned g_top1_done = 0;",
+        (2593, "__device__ unsigned g_top1_done = 0;",
          "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
-        (2435, "__device__ float g_top1_part[kTop1Blocks * 3];",
+        (2594, "__device__ float g_top1_part[kTop1Blocks * 3];",
          "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
         # (the DFly2 drafter's 8-wide prefix: a sub-group shuffle inside `if (tid < 8)` is undefined in SYCL - the
         #  whole first sub-group runs the branch, lanes 8+ add zeros and write nothing)
-        (3013, "if (tid < 8) {", "if (tid < 32) {"),
-        (3014, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
-        (3027, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
-        (3905, "__device__ unsigned g_wait_timeouts = 0;",
+        (3172, "if (tid < 8) {", "if (tid < 32) {"),
+        (3173, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
+        (3186, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
+        (4105, "__device__ unsigned g_wait_timeouts = 0;",
          "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
-        (4137, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+        (4337, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
     ),
     "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
         (57, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
@@ -294,18 +294,18 @@ LINE_PATCH = {
          True),
     ),
     "src/hy4/hy4_tp.cpp": (   # (the CPU's features without compiler-rt: include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (224, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
+        (226, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
          "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
-        (2125, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
-        (6130, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (11421, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (2161, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
+        (6165, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (11456, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
-        (6293, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
-        (6316, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+        (6328, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
+        (6351, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
          "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
@@ -409,7 +409,7 @@ LINE_PATCH = {
 }
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins
 # and the K-quants' minimum forms its ROCm build chose; Intel takes NVIDIA's plain side
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1154, 3309), "src/hy4/hy4_model.cu": (3212, 3329),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1287, 3509), "src/hy4/hy4_model.cu": (3248, 3365),
                  "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)})
 
 
