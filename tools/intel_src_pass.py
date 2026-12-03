@@ -137,6 +137,49 @@ def launches(t: str, name: str) -> str:
     return "".join(out)
 
 
+PDL = re.compile(r"\bpdl_launch\s*\(")
+
+
+def pdl_calls(t: str, name: str) -> str:
+    """maya-ds4's pdl_launch(kernel, grid, block, bytes, stream, args...) (src/ds4/ds4_pdl.cuh: a dependent launch on
+    CUDA, a plain one elsewhere) as the plain launch it is on Intel - kernel<<<grid, block, bytes, stream>>>(args...),
+    which launches() then converts: a kernel is named at its launch on Intel, never called through a pointer.  Only
+    the call's own text changes; every line break stays where it was."""
+    m = code_mask(t)
+    out, pos = [], 0
+    for mt in PDL.finditer(t):
+        a = mt.start()
+        if a < pos or not m[a] or re.search(r"\bvoid\s+$", t[max(0, a - 16):a]):   # (the template's own definition)
+            continue
+        i, depth, angle, commas = mt.end(), 0, 0, []
+        while i < len(t):
+            ch = t[i]
+            if m[i]:
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch == "<" and (t[i - 1].isalnum() or t[i - 1] == "_") and t[i + 1] not in "<=":
+                    angle += 1
+                elif ch == ">" and angle > 0 and t[i + 1] != "=":
+                    angle -= 1
+                elif ch == "," and depth == 0 and angle == 0:
+                    commas.append(i)
+            i += 1
+        if i >= len(t) or len(commas) < 4:
+            raise ValueError(f"{name}: a pdl_launch call that is not (kernel, grid, block, bytes, stream, ...)")
+        end = i                                             # (the call's closing parenthesis)
+        c5 = commas[4] if len(commas) > 4 else end
+        out.append(t[pos:a])
+        out.append(t[mt.end():commas[0]] + "<<<" + t[commas[0] + 1:c5] + ">>>(" + (t[c5 + 1:end] if c5 < end else "")
+                   + ")")
+        pos = end + 1
+    out.append(t[pos:])
+    return "".join(out)
+
+
 SHARED = re.compile(r"(?P<ext>\bextern\s+)?\b__shared__\b")
 ALIGN = re.compile(r"\b(?:__align__|alignas)\s*\(([^()]|\([^()]*\))*\)\s*")
 
@@ -208,7 +251,10 @@ def split_top_decl(s: str) -> list:
     return out
 
 
-KERNEL_DIRS = ("src/kernels/cuda", "src/prefill", "include/maya/kernels")
+KERNEL_DIRS = ("src/kernels/cuda", "src/prefill", "include/maya/kernels",
+               # (maya-hy4 and the ds4_iq kernels it runs on: AMD's side of a "not NVIDIA" condition is the plain C++ or
+               #  "no tensor cores" one in host and kernel code alike - Intel's too, unless the line is AMD's alone)
+               "src/hy4", "src/ds4")
 # host files whose every "AMD" condition is "not NVIDIA's API" (CUDA's virtual memory calls, ...): read as the kernels'
 PORTABLE_FILES = ("src/core/expert_cache.cpp", "include/maya/core/expert_cache.hpp")
 GUARD_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|elif|ifdef|ifndef)\b.*$", re.M)
@@ -222,12 +268,38 @@ DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?
 KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1823, 2953), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
             "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
             "src/kernels/cuda/glm_fast.cu": (11, 37, 1463, 2331, 5321, 5337, 5357, 5390, 5410, 5438, 5448, 5477, 5498, 5527,
-                                             6346, 6551, 6886, 6902, 7939, 8028, 8068, 8150, 8189, 8201)}
+                                             6346, 6551, 6886, 6902, 7939, 8028, 8068, 8150, 8189, 8201),
+            # (maya-hy4: AMD's device names (gcnArchName), occupancy attribute, register pins and the K-quants' minimum
+            #  forms its ROCm build chose; Intel takes NVIDIA's plain side)
+            "src/hy4/hy4_kernels.cu": (1154, 3309), "src/hy4/hy4_model.cu": (3212, 3329),
+            "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)}
 # single lines Intel reads differently, in the copy only: (line, text the line must hold today, Intel's text).  A
 # directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A source that moved stops the
 # pass.  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
 # properties that has no Intel answer.
 LINE_PATCH = {
+    "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
+        (2434, "__device__ unsigned g_top1_done = 0;",
+         "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
+        (2435, "__device__ float g_top1_part[kTop1Blocks * 3];",
+         "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
+        (3905, "__device__ unsigned g_wait_timeouts = 0;",
+         "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
+        (4137, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+    ),
+    "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
+        (57, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
+         "    static_assert(sizeof...(P) + 1 == 0, \"Intel: a kernel is named at its launch (intel_src_pass.py pdl_calls)\");",
+         True),
+    ),
+    "src/hy4/hy4_tp.cpp": (   # (the CPU's features without compiler-rt: include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
+        (224, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
+         "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
+    ),
+    "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer)
+        (6130, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (11421, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+    ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1149, "const auto st = model.fast_stats();",
          "const auto st = model.fast_stats(); maya::sycl_compat::glm::held_line(model);"),
@@ -364,6 +436,8 @@ def convert(t: str, name: str, kernel_dir: bool = False) -> str:
         t = line_patch(t, name)
     if "MAYA_USE_HIP" in t or "__HIPCC__" in t:
         t = guards(t, kernel_dir, name)                        # (within a line: the line count cannot change)
+    if "pdl_launch" in t:
+        t = pdl_calls(t, name)
     if "__device__" in t:
         t = DEVICE_TABLE.sub(lambda m: (f"alignas({m.group(1)}) " if m.group(1) else "") + "static const ", t)
     if "<<<" not in t and "__shared__" not in t:
@@ -412,9 +486,12 @@ def main() -> int:
         return selftest()
     files = changed = written = 0
     for d in a.dirs:
+        one = None
+        if os.path.isfile(os.path.join(a.root, d)):          # (a file alone: only it, into its folder's copy)
+            d, one = os.path.dirname(d), os.path.basename(d)
         sd, od = os.path.join(a.root, d), os.path.join(a.out, d)
         os.makedirs(od, exist_ok=True)
-        for fn in sorted(os.listdir(sd)):
+        for fn in ([one] if one else sorted(os.listdir(sd))):
             p = os.path.join(sd, fn)
             if not os.path.isfile(p) or not fn.endswith(EXTS):
                 continue
