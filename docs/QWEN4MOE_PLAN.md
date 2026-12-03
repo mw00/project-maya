@@ -1,6 +1,6 @@
 # qwen4moe: a new engine for Qwen4, written from scratch (plan)
 
-Status: **plan for approval; the four decisions are answered (section 6)**. No engine code lands until it is approved.
+Status: **approved on 2026-12-03 and in progress on this PR.** The decisions are in section 6, the test machines in section 8.
 
 ## 0. Ground rules
 
@@ -63,7 +63,7 @@ Each step ends with tests that pass before the next one starts. One PR (**Qwen4 
 more commits on it.
 
 ### Step 1: Specification and oracles (no GPU)
-- [ ] 1.1 Vendor the PR's reference files under `ref/llama.cpp-qwen4/` (MIT, with the commit pinned).
+- [x] 1.1 Vendor the PR's reference files under `ref/llama.cpp-qwen4/` (MIT, with the commit pinned).
 - [ ] 1.2 `tools/qwen4/make_tiny_gguf.py`: write random-weight `qwen4exp` GGUFs with Qwen4 metadata (written from scratch with
       the `gguf` Python package) in these shapes: MoE+PLE+MTP, MoE without PLE, MoE+MTP, HC 2/4, odd
       layer patterns, ratio 4/8, F32/BF16/Q8_0/Q4_K/IQ4_XS, plus one dense file that must be refused.
@@ -75,8 +75,8 @@ more commits on it.
       golden JSON.
 
 ### Step 2: Loader and geometry
-- [ ] 2.1 `src/qwen4moe/q4_gguf.*`: a new GGUF reader (mmap, every key and tensor, all quant type ids).
-- [ ] 2.2 `q4_geometry.*`: every hparam from the file, with the same validity checks as the PR (compress ratio
+- [x] 2.1 `src/qwen4moe/q4_gguf.*`: a new GGUF reader (mmap, every key and tensor, all quant type ids).
+- [x] 2.2 `q4_model.*`: every hparam from the file, with the same validity checks as the PR (compress ratio
       shared and >1 and divides top_k, PLE only on linear layers, hc > 1, array lengths) and clear errors.
 - [ ] 2.3 Detection: `qwen4exp` + (`tokenizer.ggml.pre == "qwen4"` or the layer count ≠ 48) → qwen4moe; Qwen3.8 stays
       on its engine; `expert_count == 0` (dense) is refused with a clear error. A unit test covers all three.
@@ -97,6 +97,8 @@ more commits on it.
 - [ ] 4.5 The sampler: temperature, top_p, top_k, min_p, penalties, seed, logit_bias, logprobs
 - [ ] 4.6 A parity test for each kernel against the Step 3 CPU reference, run on each backend
 - [ ] 4.7 SYCL (Intel Arc / Xe) versions of 4.1–4.5 with our own compat layer (not `include/maya/sycl_compat`)
+- [ ] 4.8 Hardware validation on jupiter, sun and uranus (section 8). Until then every kernel is compile-checked here for
+      each architecture (`tools/qwen4/gpu_compile_check.sh`).
 
 ### Step 5: The engine process and the serve protocol
 - [ ] 5.1 `maya-qwen4moe --serve` speaks the server's stdio protocol, written fresh: `READY`, `INFO`, `PP`, `T`,
@@ -241,3 +243,62 @@ A CI guard, `tools/check_qwen4moe_clean.py`, fails the build if any of these is 
   before merge. CI compiles what it can.
 - **Speed tuning needs the real model.** Kernel speed can be measured on tiny GGUFs only roughly; the numbers come in step 8.
 - **The download format is unknown** (official GGUF? unsloth? FP8 PLE table?). Step 8.1 adapts.
+- **Hardware coverage.** The test machines cover NVIDIA Volta on Linux, one AMD APU on Linux and one Intel Arc card on Windows and
+  WSL2 (section 8). Everything else is compile-checked only and is marked untested until someone runs it.
+
+## 8. Test machines and hardware validation
+
+The workspace that writes the code has no GPU and no route to the local network. Every GPU run therefore happens on the
+owner's PCs, which are reached over SSH from venus. On the night of 3 Dec they run the v1.1.94 release checks: sun until about
+23:45 UTC, jupiter until about 01:30 and uranus until about 01:45 on 4 Dec. **Nothing touches them until the owner says they are
+free.** Until then the GPU code is compile-checked here for every architecture: CUDA with the PyPI `nvcc`, HIP with Ubuntu's
+`hipcc`, and SYCL with the toolchain in `tools/qwen4/sycl_toolchain.sh`.
+
+| Machine | Hardware | OS | Covers |
+| --- | --- | --- | --- |
+| jupiter (.85) | 3× Tesla V100-PCIE-32GB (sm_70, PCIe Gen3, no NVLink); 2× Xeon Gold 6138 (AVX-512), 183 GB RAM | Ubuntu 26.04 | NVIDIA on Linux: 1, 2 and 3 GPUs |
+| sun (.76) | Radeon 8065S iGPU (gfx1151, RDNA 3.5), 192 GB unified LPDDR5X (Ryzen AI Max+ PRO 495) | Linux, ROCm 7.14 | AMD on Linux, one GPU |
+| uranus (.55 as given; the release scripts use .77, to be confirmed) | Intel Arc B580 12 GB (Xe2); i5-12600T, 64 GB RAM | Windows 11 + WSL2 (Ubuntu) | Intel on Windows (icx) and WSL2 (icpx) |
+| venus | the owner's PC | Windows 11 | **nothing heavy**: only ssh, scp and git archive |
+
+**Not covered by any machine.** These are compile-checked only and listed as untested in the release notes:
+- NVIDIA newer than Volta (sm_75 to sm_120), and NVIDIA on Windows. Uranus gains an RTX 3050 (sm_86, Windows) once the owner puts it
+  back.
+- AMD discrete cards (gfx1030, gfx1100, gfx1201, gfx9 wave64), AMD multi-GPU and AMD on Windows. Sun ran Windows 11 with the HIP SDK
+  until mid-November; booting it again needs the owner.
+- Intel on native Linux and Intel multi-GPU.
+- The AMD + NVIDIA mixed mode. It needs a V100 in a USB4 dock on sun, and whether that is still attached is unverified.
+
+**Rules per machine** (from the owner's working rules):
+- **jupiter:**
+  - Hold the lane lock of each GPU used, and only while running. Select GPUs with `CUDA_DEVICE_ORDER=PCI_BUS_ID` and
+    `CUDA_VISIBLE_DEVICES=0`, `0,1` or `0,1,2`.
+  - **Never use GPU index 3**, a 2 GB Quadro P400.
+  - Stop at once if a V100 reaches 80 °C.
+  - Keep 40 to 60 GB of disk free. Build in our own folder and delete it afterwards.
+  - Kill by PID only. No reboots. CUDA stays 12.x, which sm_70 needs.
+- **sun:**
+  - The owner's dashboard (port 8080) holds about 136 GB of the unified memory. Stop it only by PID and only when allowed, and
+    always restart it.
+  - Keep under 10 GB of our own files; about 26 GB is free.
+  - One task at a time. The hardware is expensive, so run nothing risky.
+- **uranus:**
+  - Take the GPU lock on uranus before any GPU run.
+  - Check the dashboard for clients before stopping it, and restore it afterwards.
+  - Restore `.wslconfig` and run `wsl --shutdown` at the end.
+  - The first start after a build compiles kernels for about 10 minutes.
+  - It can drop offline.
+
+**The validation run (step 4.8).** On each machine, from a `git archive` of the PR head copied into our own folder:
+1. Build `maya-qwen4moe` and its tests with that machine's backend: CUDA sm_70 on jupiter, HIP gfx1151 on sun, and on uranus SYCL with
+   icx on Windows and icpx in WSL2.
+2. `ctest`: the CPU tests, then each GPU kernel's parity test against the CPU reference.
+3. End to end on the tiny GGUFs:
+   - 256 greedy tokens identical to the llama.cpp goldens, which are stored in the repo, so llama.cpp is not built on the PCs;
+   - chunked prefill gives the same tokens as one-shot, MTP on the same as off, and a restored state the same as a fresh one.
+4. `serve/test_qwen4moe_contract.py` against a tiny model on the GPU.
+5. On jupiter only: steps 3 and 4 again on 2 and 3 GPUs (layer split).
+6. When the model arrives: step 8 on every machine that can hold it.
+
+**How the workspace reaches the PCs.** The owner shares a Remote Control folder on venus, used only for the light commands above.
+Otherwise the owner runs the steps.
