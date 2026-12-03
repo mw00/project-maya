@@ -4588,7 +4588,11 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     // gate/up and down rows for kRowCal tokens: (the fastest of 8 calls - 2 c_ms) / kRowCal, kept in the cal line
     // (" row") like the other timings.  Not where AVX-512's packed rows take a prompt's experts (kq_avx512: their own
     // cost - kRowMs0 is theirs) nor on EXL3 (0: the plan keeps kRowMs0).  MAYA_GLM_PREFILL_CPU_ROW_MS overrides it.
+    // Opt-in (MAYA_GLM_PREFILL_CPU_ROW_TIMED=1): a timed row moves the CPU share and with it the greedy answers on
+    // machines whose kRowMs0 plan was right; off, the plan takes kRowMs0 as before (a kept " row" stays in the line).
+    const bool row_timed = maya::platform::env_switch("MAYA_GLM_PREFILL_CPU_ROW_TIMED");
     const auto time_rows = [&]() -> double {
+        if (!row_timed) return 0.0;
         namespace kc = maya::kernels::cpu;
         const auto& Ly = F->L[(size_t) il_cal];
         const auto& nf = F->cpu_fmt[(size_t) il_cal];
@@ -4797,8 +4801,8 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     F->cpu_c_ms = c_ms;   // (the prompt path splits its staged experts by them too)
     F->cpu_p_ms = p_ms;
     F->cpu_ps_ms = ps_ms;
-    F->cpu_row_ms = r_ms;
-    if (r_ms > 0.0)
+    F->cpu_row_ms = row_timed ? r_ms : 0.0;
+    if (F->cpu_row_ms > 0.0)
         std::fprintf(stderr, "glm fast: CUDA%d CPU lane: a prompt row %.4f ms beyond an expert's 2 x %.4f (the prompt's "
                              "CPU share plans with it; MAYA_GLM_PREFILL_CPU_ROW_MS overrides)\n", dev_, r_ms, c_ms);
     // the split: k of f to the host minimises max(PCIe (f - k) p, lane overhead + k c) (lane_plan)
