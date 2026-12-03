@@ -627,6 +627,9 @@ THINK_LONG_RESERVE = 32768
 # at the engine's own EOS token it goes on from the quote with this note as the server's (Service.run), at most
 # THINK_RESTARTS times.  The answer's own markers still end the turn, in the answer.
 THINK_RESTARTS = 2
+# #1286: after a thinking budget's close, GLM's own second </think> in the answer ends the thinking there
+# (OutputParser.late_close; a whole Chat Completions reply moves the text before it to reasoning_content)
+LATE_CLOSE = os.environ.get("MAYA_LATE_CLOSE", "1") != "0"
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
@@ -5454,6 +5457,13 @@ class Service:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
+                            # one) goes on with its working in the answer and closes it again itself - that second
+                            # </think> ends the thinking (OutputParser.late_close).  GLM's text tag only (DeepSeek's
+                            # end is a token: #1392); MAYA_LATE_CLOSE=0 turns it off
+                            if think_budget > 0 and n > (soft if soft else think_budget) and parser.quoted_think_end \
+                                    and not parser.token_only_end and LATE_CLOSE:
+                                parser.late_close = True
                         text, stopped = detok.push(t), False
                         if t == self.think_end_id and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
@@ -5616,6 +5626,9 @@ class Service:
                                 said.append(ev.text)
                             elif ev.kind == "reasoning":
                                 reason_said.append(ev.text)
+                            elif ev.kind == "late_close":   # (#1286: the answer's text so far was thinking)
+                                reason_said += said
+                                said.clear()
                             elif ev.kind == "tool_call":
                                 called = True
                             if blocked and (pending or ev.kind.startswith("tool")):
@@ -6053,6 +6066,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     held_lp += ev.logprobs or []
                     continue
                 yield text_chunk({"content": ev.text}, ev.logprobs)
+            elif ev.kind == "late_close":
+                # #1286: the text so far was the thinking, closed late by the model itself.  Held JSON-mode text goes
+                # out as reasoning; a whole reply (openai_collect) moves what it has; a stream already sent it
+                if json_mode and held:
+                    yield text_chunk({"reasoning_content": "".join(held)}, held_lp, "reasoning_content")
+                    held.clear()
+                    held_lp = []
+                elif not req.get("stream"):
+                    c = chunk({})
+                    c["maya_late_close"] = True
+                    yield c
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
@@ -6282,6 +6306,12 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
+        if c.get("maya_late_close"):              # (#1286: the answer's text so far was the thinking)
+            reasoning += content
+            content.clear()
+            lp_reasoning += lp_content
+            lp_content = []
+            continue
         lp = c["choices"][0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []

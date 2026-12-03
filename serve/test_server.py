@@ -3541,5 +3541,58 @@ class GlmToolProtocol(unittest.TestCase):
                         self.assertEqual(json.loads(sent), want)
 
 
+class GlmLateClose(unittest.TestCase):
+    """#1286: after a thinking budget's close, GLM's own second </think> ends the thinking."""
+
+    @staticmethod
+    def run_parser(pieces, armed=True):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, quoted_think_end=True)
+        evs = p.feed("worked on it</think>")
+        p.late_close = armed
+        for s in pieces:
+            evs += p.feed(s)
+        evs += p.finish()
+        kinds = [e.kind for e in evs]
+        text = lambda k: "".join(e.text for e in evs if e.kind == k)   # noqa: E731
+        return kinds, text("reasoning"), text("content")
+
+    def test_second_close_ends_the_thinking(self):
+        for pieces in (["more 1+2=3\n</think>{\"a\": 1}"], ["more 1+2", "=3\n</th", "ink>", "{\"a\": 1}"]):
+            with self.subTest(pieces=pieces):
+                kinds, reasoning, content = self.run_parser(pieces)
+                self.assertIn("late_close", kinds)
+                self.assertEqual(reasoning, "worked on it")
+                self.assertNotIn("</think>", content)
+                i = kinds.index("late_close")
+                self.assertEqual(content, "more 1+2=3\n" + "{\"a\": 1}")
+                self.assertTrue(all(k == "content" for k in kinds[i + 1:]))
+
+    def test_quoted_tag_and_unarmed_parser_keep_the_text(self):
+        kinds, _, content = self.run_parser(["Use `</think>` to close."])
+        self.assertNotIn("late_close", kinds)
+        self.assertEqual(content, "Use `</think>` to close.")
+        kinds, _, content = self.run_parser(["a</think>b"], armed=False)
+        self.assertNotIn("late_close", kinds)
+        self.assertEqual(content, "a</think>b")
+
+    def test_a_call_first_disarms(self):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=False, quoted_think_end=True)
+        p.late_close = True
+        p.feed("<tool_call>f<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>")
+        self.assertFalse(p.late_close)
+
+    def test_whole_reply_moves_the_text(self):
+        from serve.server import openai_collect
+        mk = lambda d, **kw: {"id": "c", "created": 0, "model": "m", "usage": {},   # noqa: E731
+                              "choices": [{"index": 0, "delta": d, "finish_reason": None}], **kw}
+        chunks = [mk({"reasoning_content": "r"}), mk({"content": "late work "}), mk({}, maya_late_close=True),
+                  mk({"content": "answer"})]
+        msg = openai_collect(chunks)["choices"][0]["message"]
+        self.assertEqual(msg["content"], "answer")
+        self.assertEqual(msg["reasoning_content"], "rlate work ")
+
+
 if __name__ == "__main__":
     unittest.main()

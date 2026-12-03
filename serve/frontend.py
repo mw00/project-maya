@@ -1720,6 +1720,7 @@ class OutputParser:
         self.token_only_end = token_only_end
         self.quoted_think_end = quoted_think_end
         self._think_tail = ""
+        self.late_close = False   # (#1286) armed by the server when it closed the thinking at its budget
         self.reject_tool_protocol = reject_tool_protocol
         self.unions = unions   # GLM-5.3 (glm_dsa): a parameter whose schema allows a string stays one (_declared_type)
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
@@ -2076,11 +2077,34 @@ class OutputParser:
                         out.append(Event("content", self._track(text)))
                     self.buf, self.state = self.buf[m + len(THINK_AGAIN):], "reasoning"
                     continue
+                if self.late_close:
+                    # #1286: the thinking was closed at its budget mid-work; GLM goes on with the working in the
+                    # answer and closes it with a </think> of its own.  That tag (outside a code span, before any
+                    # call) ends the late thinking: it is dropped, and a "late_close" event tells the server that the
+                    # answer's text so far was thinking (a whole reply moves it there; a stream already sent it)
+                    k = self.buf.find(THINK_END)
+                    c = self.buf.find(CALL_START)
+                    if k >= 0 and (c < 0 or k < c):
+                        snap = (self.fence, self.line, self.ticks)
+                        self._track(self.buf[:k])
+                        in_code = self._in_code()
+                        self.fence, self.line, self.ticks = snap
+                        if not in_code:
+                            if self.buf[:k]:
+                                out.append(Event("content", self._track(self.buf[:k])))
+                            out.append(Event("late_close"))
+                            self.buf, self.late_close = self.buf[k + len(THINK_END):], False
+                            self.fence, self.line, self.ticks, self.lead = "", "", 0, True
+                            continue
+                        out.append(Event("content", self._track(self.buf[:k + len(THINK_END)])))
+                        self.buf = self.buf[k + len(THINK_END):]
+                        continue
                 i = self.buf.find(CALL_START)
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.late_close
+                                                   else (CALL_START,))
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
@@ -2109,6 +2133,7 @@ class OutputParser:
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_resume = 0
+                self.late_close = False   # (#1286: a call came first - a later </think> is not the thinking's)
             else:
                 # the body accumulates in buf until the call closes, so searching from 0 every
                 # delta is O(body) per token.  In call state buf only grows, and a failed search over
