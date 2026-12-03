@@ -9860,8 +9860,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         // (an EXL3 pack, every expert in VRAM, a short prompt: each token's picks through the one-token kernels - an
         //  expert's trellis read per pick instead of decoding every expert a visit touches to FP16 for a few tokens;
         //  a 64-token prompt's experts were 0.3 s of FP16 decodes.  Its sums are the token path's)
-        if (g_fast && T > 1 && T <= 64 && S <= W.rg_slots && !Ly.tab_h.empty() && Ly.ty[0] == kEXL3 &&
-            (size_t) S * 16 <= W.rg_bytes) {
+        if (g_fast && T <= 64 && S <= W.rg_slots && !Ly.tab_h.empty() && Ly.ty[0] == kEXL3 &&
+            (size_t) S * 16 <= W.rg_bytes) {   // (a token here too: IK2_PROF, a picture's rows, a dump of one token)
             const double te0 = now();
             const size_t o_wt = (size_t) S * 8, o_id = o_wt + (size_t) S * 4;
             auto** pb = (const uint8_t**) W.rg_h;
@@ -9950,7 +9950,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-        if (g_mv && S <= 64 && !g_off) {
+        if (g_mv && S <= 64 && !g_off && Ly.ty[0] != kEXL3) {   // (an EXL3 pack's experts: run_prefill_moe's)
             const double te0 = now();
             // the token path: each slot (token t's pick i) its expert's blob straight from the cache
             // The slots already in VRAM first, then the ones copied in now: the first group's experts run while the
