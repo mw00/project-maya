@@ -1,0 +1,167 @@
+// Project Maya - qwen4moe
+//
+// The FP32 CPU reference forward pass of the Qwen4 MoE model (architecture "qwen4exp"): the correctness baseline of
+// the engine (docs/QWEN4MOE_PLAN.md, step 3) and the parity reference of the GPU kernels.
+//
+// Specification: llama.cpp PR #33626 (commit c1ba741d), MIT - src/models/qwen4exp.cpp (graph, graph_mtp),
+// src/llama-memory-hybrid-idx.cpp (QSA k-pools), src/llama-kv-cache.cpp (n-gram predecessors, M-RoPE cells),
+// src/llama-graph.cpp (attention, MoE), common/speculative.cpp (draft-mtp) and the ggml CPU operators they use.
+// The code is written for this engine; the arithmetic follows the specification operation by operation:
+//   - every activation is FP32; weights of any GGUF type are decoded to FP32 rows (q4_quant) and dotted in FP32.
+//     ggml converts the activations of a non-F32 weight to its vec_dot type (F16, BF16, Q8_0, Q8_K), so llama.cpp
+//     and this engine agree to about 1e-5 only on F32 weights; on other types they differ by that rounding.
+//   - RMS norms, softmax normalisers and row sums accumulate in double, as the ggml CPU operators do.
+//   - expert selection (std::sort) and QSA block selection (std::partial_sort, then the swap of the first two) use
+//     the comparators of ggml on index arrays laid out as llama.cpp lays them out for one sequence, so exact ties
+//     resolve the same way with the same standard library.
+//
+// Model in one paragraph: hc parallel residual streams (hyper-connections) replace the layer norms; each block mixes
+// the streams down to one input (hc_mix), runs a gated DeltaNet (linear attention) or a QSA full-attention layer,
+// scatters the output back (hc_combine), then does the same around a MoE FFN with a gated shared expert. One linear
+// layer adds a PLE n-gram hash embedding with a gated, dilated causal convolution. QSA attends to the top-k blocks
+// of compress_ratio cells, scored by a ReLU indexer against mean-pooled keys, plus the incomplete tail. The output
+// norm is a final stream mixer. The MTP block predicts one token further from (embedding, previous hidden state).
+//
+// Sequences: each one keeps its own cells (token, M-RoPE position), the K/V and indexer keys of every QSA layer,
+// the convolution and DeltaNet states of every linear layer, the PLE convolution history, the last hc-wide hidden
+// state, and, when MTP is on, the MTP block's own cells and caches. A sequence is processed in micro-batches of
+// at most n_ubatch tokens, as llama.cpp processes a batch of one sequence.
+//
+// Positions: a token at position p is placed at the M-RoPE position [p, p, p, 0] (t, y, x, z), as llama.cpp
+// expands a text position. Embedding rows (pictures) carry their four components explicitly, in that same input
+// order; a file whose rope.section_order is "zyxt" feeds them to the rotary sections as [z, y, x, t], as llama.cpp
+// does. Positions must not decrease within a sequence; a token must come after the last stored position, an
+// embedding row may repeat it (as llama.cpp allows for M-RoPE).
+//
+// Threads: matrix products are split over output rows, attention over heads, the experts over their rows; every
+// output element is computed by one thread in a fixed order, so the results do not depend on the thread count.
+
+#pragma once
+
+#include "q4_model.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace q4 {
+
+struct ref_options {
+    int      n_threads = 0;    // 0: std::thread::hardware_concurrency()
+    uint32_t n_ubatch  = 512;  // tokens per micro-batch of a sequence
+    bool     mtp       = false;  // run the MTP block over every forwarded token, so that mtp_draft can be used
+};
+
+// One named activation, reported as llama.cpp's eval callback (llama_context_params.cb_eval) sees it: the name
+// is "name-il" for a block (il = layer index, the MTP block is il = n_layer) or "name" for the model input and
+// head; the data is in ggml order (ne[0] contiguous) and holds every row of one micro-batch of one sequence.
+// When a llama.cpp tensor is given two names, the later one is used (the head mixer's hc_mixed is "result_norm",
+// the second hc_combine of a block is "l_last-il", attention's kqv_out is "attn_pregate-il"), as in its dumps.
+// Names that llama.cpp gives to several tensors (norm-il, hc_norm-il, Kcur-il, ...) are reported once per tensor,
+// in the order of the specification's graph. Index tensors (ffn_moe_topk, indexer_top_k, ...) are reported as
+// floats. Tensors laid out over cache cells (kq_soft_max, indexer_sel, indexer_k, indexer_score) cover the cells
+// of the sequence only; llama.cpp pads them to its cache size.
+struct ref_tensor {
+    const char *  name = nullptr;
+    const float * data = nullptr;
+    int64_t       ne[4] = {1, 1, 1, 1};
+    int32_t       seq  = -1;  // the sequence of the micro-batch
+};
+using ref_dump_fn = std::function<void(const ref_tensor &)>;
+
+enum class ref_logits { none, last, all };
+
+// One span of input for one sequence: n tokens, or n embedding rows of n_embd floats.
+struct ref_span {
+    int32_t         seq    = 0;
+    int64_t         n      = 0;
+    const int32_t * tokens = nullptr;  // n token ids, or
+    const float *   embd   = nullptr;  // n x n_embd floats (a picture's patch embeddings, ...)
+    // tokens: n positions, or nullptr to continue one after the last stored position
+    // embd:   n x 4 positions (t, y, x, z per row), required
+    const int32_t * pos    = nullptr;
+    ref_logits      logits = ref_logits::last;
+};
+
+struct ref_output {
+    // per span, in call order: the logits of its output rows (n_out x n_vocab): every row for ref_logits::all,
+    // the last row for ref_logits::last, none for ref_logits::none
+    std::vector<std::vector<float>> logits;
+};
+
+// Result of an MTP draft: up to n_max greedy tokens after id_last.
+struct ref_draft {
+    std::vector<int32_t>            tokens;
+    std::vector<float>              p_top;   // probability of each drafted token among the top 10 (as draft-mtp)
+    std::vector<std::vector<float>> logits;  // the MTP logits of each step, when asked for
+};
+
+class ref_engine {
+public:
+    // The model must outlive the engine. Throws q4::error when the model or the options cannot be run.
+    explicit ref_engine(const model & m, const ref_options & opt = {});
+    ~ref_engine();
+
+    ref_engine(const ref_engine &) = delete;
+    ref_engine & operator=(const ref_engine &) = delete;
+
+    const model &   mdl() const;
+    const hparams & hp() const;
+    uint32_t        n_vocab() const;
+    uint32_t        n_embd() const;
+    uint32_t        hc_dim() const;  // width of the hidden state the MTP block reads
+    bool            mtp_enabled() const;
+    int             n_threads() const;
+
+    // --- sequences ---------------------------------------------------------------------------------------------
+    // ids are small non-negative integers; a new sequence takes the lowest free id (0, 1, ... on a fresh engine)
+    int32_t seq_new();
+    void    seq_free(int32_t seq);
+    void    seq_clear(int32_t seq);                // forget every token, keep the id
+    void    seq_copy(int32_t src, int32_t dst);    // dst (an existing sequence) becomes a copy of src
+    bool    seq_exists(int32_t seq) const;
+    int64_t seq_n_tokens(int32_t seq) const;
+    int32_t seq_pos_max(int32_t seq) const;        // -1 for an empty sequence
+
+    // The whole state of a sequence as bytes (format of this engine, tied to the model's geometry), and back.
+    std::vector<uint8_t> seq_save(int32_t seq) const;
+    void                 seq_load(int32_t seq, const void * data, size_t n_bytes);
+
+    // --- forward -----------------------------------------------------------------------------------------------
+    // Runs the spans in order (spans of one sequence in their order; sequences do not interact). Throws q4::error
+    // on bad input, before any state changes when the error is found in the input checks.
+    void forward(const std::vector<ref_span> & spans, ref_output * out = nullptr);
+
+    // convenience: tokens of one sequence, returns the logits of the requested rows
+    std::vector<float> forward_tokens(int32_t seq, const std::vector<int32_t> & tokens,
+                                      ref_logits logits = ref_logits::last);
+
+    // The hc-wide hidden state (h_nextn, hc_dim floats) of the last forwarded token of seq: the h the MTP block
+    // pairs with the next token. Zeros for an empty sequence, as draft-mtp starts.
+    std::vector<float> last_hidden(int32_t seq) const;
+
+    // --- MTP (options.mtp) -------------------------------------------------------------------------------------
+    // One MTP decode of `token` at `pos` with hidden state h (hc_dim floats), appended to the sequence's MTP block:
+    // writes the n_vocab logits and the block's own output hidden state (hc_dim floats, the next step's h).
+    void mtp_step(int32_t seq, int32_t token, int32_t pos, const float * h, float * logits, float * h_out);
+    // Removes the MTP cells at positions >= pos (draft-mtp keeps the MTP cache at the target's length).
+    void mtp_rollback(int32_t seq, int32_t pos);
+    // Greedy draft as llama.cpp's draft-mtp: step 0 decodes id_last at seq_pos_max(seq) + 1 with last_hidden(seq),
+    // step i the token of step i-1 at the next position with the h of step i-1; it stops after n_max tokens or when
+    // the top token's probability among the top 10 is below p_min. The MTP cache is rolled back afterwards.
+    ref_draft mtp_draft(int32_t seq, int32_t id_last, int n_max, float p_min = 0.0f, bool keep_logits = false);
+
+    // --- dumps -------------------------------------------------------------------------------------------------
+    // While set, every named activation is reported (see ref_tensor). Pass nullptr to stop.
+    void set_dump(ref_dump_fn fn);
+
+private:
+    struct impl;
+    std::unique_ptr<impl> p_;
+};
+
+}  // namespace q4

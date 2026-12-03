@@ -976,7 +976,7 @@ std::string what_type(uint32_t type) {
 
 const format & checked(const char * fn, uint32_t type, int64_t n, bool encode) {
     const format & f = format_of(type);
-    if (!(encode ? f.enc : f.dec)) {
+    if (encode ? f.enc == nullptr : f.dec == nullptr) {
         throw error(std::string(fn) + ": " + what_type(type) + " is not supported");
     }
     if (n < 0 || n % f.block != 0) {
