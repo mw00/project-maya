@@ -9974,6 +9974,8 @@ def main() -> int:
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
+    if ":" in a.host:   # an IPv6 host: http.server uses AF_INET, so the v6 family is set here (the check below too)
+        Server.address_family = socket.AF_INET6
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
