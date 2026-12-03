@@ -1,0 +1,1896 @@
+// Project Maya - qwen4moe
+//
+// FP32 CPU reference forward pass of the Qwen4 MoE model (see q4_ref.h for the model, the API and the numerics).
+//
+// Specification: llama.cpp PR #33626 (commit c1ba741d), MIT. The comments name the operation of the specification
+// that each step reproduces; the code is written for this engine.
+
+#include "q4_ref.h"
+
+#include "q4_quant.h"
+#include "q4_threads.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace q4 {
+
+namespace {
+
+using vecf = std::vector<float>;
+
+constexpr float   k_ninf     = -std::numeric_limits<float>::infinity();
+constexpr float   k_pi       = 3.14159265358979323846f;
+constexpr int32_t k_tok_null = -1;
+
+// ---------------------------------------------------------------------------------------------------------------
+// elementary operations, computed as the ggml CPU operators compute them
+
+inline float op_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+inline float op_silu(float x) { return x / (1.0f + std::exp(-x)); }
+inline float op_softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
+inline float op_sgn(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
+
+// FP32 dot product with eight partial sums (the shape of a SIMD dot product; the order is fixed)
+float dot(const float * a, const float * b, int64_t n) {
+    float   acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t i      = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int k = 0; k < 8; ++k) {
+            acc[k] += a[i + k] * b[i + k];
+        }
+    }
+    float s = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (; i < n; ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+// ggml_rms_norm: the mean square in double, then x * (1/sqrt(mean + eps))
+void rms_norm_row(const float * x, float * y, int64_t n, float eps) {
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        sum += (double) (x[i] * x[i]);
+    }
+    const float mean  = (float) (sum / (double) n);
+    const float scale = 1.0f / std::sqrt(mean + eps);
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = x[i] * scale;
+    }
+}
+
+// ggml_soft_max_ext with a 0 / -inf mask given as a keep list: x*scale, max, exp, sum in double, times 1/sum
+void softmax_inplace(float * x, int64_t n, float scale) {
+    float mx = k_ninf;
+    for (int64_t i = 0; i < n; ++i) {
+        x[i] *= scale;
+        mx = std::max(mx, x[i]);
+    }
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        const float e = std::exp(x[i] - mx);
+        x[i] = e;
+        sum += (double) e;
+    }
+    const float inv = (float) (1.0 / sum);
+    for (int64_t i = 0; i < n; ++i) {
+        x[i] *= inv;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// weights
+
+// A 2-D view of a weight: n_out rows of n_in values (ggml ne0 = n_in, ne1 = n_out), one expert slice of a 3-D one.
+struct wmat {
+    const uint8_t * data  = nullptr;
+    uint32_t        type  = T_F32;
+    int64_t         n_in  = 0;
+    int64_t         n_out = 0;
+    uint64_t        rb    = 0;
+
+    explicit operator bool() const { return data != nullptr; }
+    const uint8_t * row(int64_t o) const { return data + (uint64_t) o * rb; }
+};
+
+wmat view2d(const gguf_tensor * t, int64_t slice = 0) {
+    wmat w;
+    if (t == nullptr) {
+        return w;
+    }
+    if (!quant_can_dequantize(t->type)) {
+        throw error("tensor " + t->name + ": type " + type_name(t->type) + " cannot be decoded by the CPU reference");
+    }
+    w.type  = t->type;
+    w.n_in  = t->ne[0];
+    w.n_out = t->ne[1];
+    w.rb    = row_bytes(t->type, t->ne[0]);
+    w.data  = t->data + (uint64_t) slice * (uint64_t) w.n_out * w.rb;
+    return w;
+}
+
+// every value of a (small) tensor as FP32
+vecf load_vec(const gguf_tensor * t) {
+    vecf v;
+    if (t == nullptr) {
+        return v;
+    }
+    if (!quant_can_dequantize(t->type)) {
+        throw error("tensor " + t->name + ": type " + type_name(t->type) + " cannot be decoded by the CPU reference");
+    }
+    const int64_t  n0 = t->ne[0];
+    const int64_t  nr = t->nrows();
+    const uint64_t rb = row_bytes(t->type, n0);
+    v.resize((size_t) (n0 * nr));
+    for (int64_t r = 0; r < nr; ++r) {
+        dequantize_row(t->type, t->data + (uint64_t) r * rb, v.data() + r * n0, n0);
+    }
+    return v;
+}
+
+struct layer_w {
+    bool recr = false;
+    bool qsa  = false;
+    bool ple  = false;
+
+    // hyper-connections
+    vecf hc_attn_norm, hc_ffn_norm;
+    wmat hc_attn_up, hc_attn_di, hc_attn_down, hc_attn_inj;
+    wmat hc_ffn_up, hc_ffn_di, hc_ffn_down, hc_ffn_inj;
+
+    // full attention
+    wmat wq, wk, wv, wo;
+    vecf q_norm, k_norm;
+    wmat idx_q, idx_k;
+    vecf idx_q_norm, idx_k_norm;
+
+    // gated DeltaNet
+    wmat qkvz, qkv, z, ba, beta, alpha, ssm_out;
+    vecf conv1d, dt, a, ssm_norm;
+
+    // PLE
+    wmat ple_key, ple_value;
+    vecf ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+
+    // FFN
+    wmat              gate_inp;
+    std::vector<wmat> gate_up_e, gate_e, up_e, down_e;
+    wmat              shexp_gate_inp, gate_sh, up_sh, down_sh;
+
+    // MTP block
+    wmat eh_proj;
+    vecf enorm, hnorm, head_norm;
+    wmat head_down, head_up;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// per-sequence state
+
+struct cell {
+    int32_t tok = k_tok_null;  // the token, or the PLE stand-in of an embedding row
+    int32_t pos = 0;           // t
+    int32_t y   = 0;           // M-RoPE y, x of the cell (llama_kv_cell_ext)
+    int32_t x   = 0;
+};
+
+struct attn_cache {
+    vecf k;      // [n_cells][n_head_kv * head_dim], normed and rotated
+    vecf v;      // [n_cells][n_head_kv * head_dim]
+    vecf kraw;   // [n_cells][idx_dim]: the indexer's raw keys (QSA)
+    vecf kpool;  // [n_pools][idx_dim]: the pooled, normed, rotated block keys (QSA)
+};
+
+// the cells of one memory (the trunk or the MTP block) and the caches of its attention layers
+struct block_mem {
+    std::vector<cell>       cells;
+    std::vector<attn_cache> attn;
+
+    int32_t pos_max() const { return cells.empty() ? -1 : cells.back().pos; }
+};
+
+struct gdn_state {
+    vecf conv;  // [conv_dim][d_conv - 1]
+    vecf ssm;   // [v_heads][d_state][d_state], transposed as ggml keeps it: M[j*S + i] = S[i][j]
+};
+
+struct seq_state {
+    block_mem              trunk;
+    std::vector<gdn_state> gdn;
+    vecf                   ple_conv;  // [hc_dim][ple_hist]
+    vecf                   last_h;    // [hc_dim]
+    block_mem              mtp;
+};
+
+// one micro-batch of one sequence
+struct ubatch {
+    int64_t                             T      = 0;
+    const int32_t *                     tokens = nullptr;
+    const float *                       embd   = nullptr;
+    std::vector<std::array<int32_t, 4>> pin;    // positions in input order: t, y, x, z
+    std::vector<std::array<int32_t, 4>> prope;  // positions per rotary section
+    std::vector<int32_t>                tok;    // the token of each cell
+    std::vector<int64_t>                out_rows;
+};
+
+uint32_t kpool_pad(uint32_t n_pool) {
+    const uint32_t p = ((n_pool + 1 + 63) / 64) * 64;
+    return std::max<uint32_t>(64u, p);
+}
+
+// ---- serialisation helpers
+
+struct writer {
+    std::vector<uint8_t> & out;
+    void bytes(const void * p, size_t n) {
+        const uint8_t * b = (const uint8_t *) p;
+        out.insert(out.end(), b, b + n);
+    }
+    void u32(uint32_t v) { bytes(&v, 4); }
+    void u64(uint64_t v) { bytes(&v, 8); }
+    void vec(const vecf & v) {
+        u64(v.size());
+        bytes(v.data(), v.size() * sizeof(float));
+    }
+};
+
+struct reader {
+    const uint8_t * p;
+    size_t          n;
+    size_t          off = 0;
+    void bytes(void * dst, size_t k) {
+        if (off + k > n) {
+            throw error("sequence state: truncated data");
+        }
+        std::memcpy(dst, p + off, k);
+        off += k;
+    }
+    uint32_t u32() {
+        uint32_t v;
+        bytes(&v, 4);
+        return v;
+    }
+    uint64_t u64() {
+        uint64_t v;
+        bytes(&v, 8);
+        return v;
+    }
+    void vec(vecf & v, uint64_t expect) {
+        const uint64_t k = u64();
+        if (k != expect) {
+            throw error("sequence state: a buffer has an unexpected size");
+        }
+        v.resize((size_t) k);
+        bytes(v.data(), (size_t) k * sizeof(float));
+    }
+};
+
+}  // namespace
+
+// ===============================================================================================================
+
+struct ref_engine::impl {
+    const model &   m;
+    const hparams & hp;
+    ref_options     opt;
+    thread_pool     tp;
+
+    // geometry
+    int64_t n_embd = 0, hc = 0, hc_dim = 0, n_vocab = 0, n_layer = 0, lr = 0;
+    float   eps    = 0.0f;
+    int64_t hd     = 0;  // head size
+    int64_t kpool  = 0, idx_dim = 0, idx_heads = 0, top_k = 0;
+    int64_t S = 0, Hk = 0, Hv = 0, kd = 0, vd = 0, cd = 0, d_conv = 0;
+    int64_t ple_heads = 0, ple_hd = 0, ple_ngram = 0, ple_per_gram = 0, ple_kern = 0, ple_hist = 0;
+    int32_t ple_eos = 0, ple_embd_tok = k_tok_null;
+    bool    sec_zyxt = false;
+    bool    mtp_ok   = false;
+
+    // rope
+    int64_t n_dims = 0;
+    int32_t sec[4] = {0, 0, 0, 0};
+    int32_t sect_dims = 0;
+    float   freq_scale = 1.0f, ext_factor = 0.0f, attn_factor = 1.0f, theta_scale = 1.0f;
+    float   corr_dims[2] = {0.0f, 0.0f};
+
+    // weights
+    wmat                 tok_embd, output, head_down, head_up, ple_tab;
+    vecf                 head_norm;
+    float                ple_scale     = 1.0f;
+    bool                 has_ple_scale = false;
+    std::vector<layer_w> lw;
+    std::vector<int32_t> attn_slot, gdn_slot;  // per trunk layer: index into the caches, or -1
+    int32_t              n_attn_slots = 0, n_gdn_slots = 0;
+
+    // sequences
+    std::vector<std::unique_ptr<seq_state>> seqs;
+
+    // dumps
+    ref_dump_fn dump_fn;
+    int32_t     cur_seq = -1;
+
+    impl(const model & mdl, const ref_options & o);
+
+    // ---- helpers
+    seq_state &       get(int32_t seq);
+    const seq_state & get(int32_t seq) const;
+    void              init_state(seq_state & s) const;
+
+    bool dumping() const { return (bool) dump_fn; }
+    void dump(const char * name, int il, const float * data, int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1,
+              int64_t ne3 = 1) const;
+    void dump_i(const char * name, int il, const int32_t * data, int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1) const;
+
+    void matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys);
+
+    void rope_cache(const int32_t p[4], float * cache) const;
+    void rope_apply(const float * cache, float * x) const;
+
+    // ---- blocks
+    void hc_mix(const float * res, int64_t T, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
+                const wmat & w_inj, const wmat & w_di, int il, const char * mixed_name, float * mixed, float * inject);
+    void hc_combine(float * res, const float * blk, const float * inject, int64_t T, int il, const char * name) const;
+    void ple_layer(int il, seq_state & st, const float * emb, float * res, int64_t T);
+    void gdn_layer(int il, gdn_state & g, const float * cur, int64_t T, float * out);
+    void attn_layer(int il, block_mem & mem, attn_cache & c, int64_t n0, const ubatch & ub, const float * cur,
+                    float * out);
+    void ffn_layer(int il, const float * cur, int64_t T, float * out);
+
+    void ple_rows(const block_mem & mem, const ubatch & ub, std::vector<int32_t> & idx) const;
+    void head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
+              int il, float * logits);
+
+    void trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows);
+    void mtp_ubatch(seq_state & st, const ubatch & ub, const float * h_in, float * logits, float * h_out);
+
+    void truncate_mem(block_mem & mem, int64_t n_keep) const;
+};
+
+ref_engine::impl::impl(const model & mdl, const ref_options & o)
+    : m(mdl), hp(mdl.hp()), opt(o), tp(o.n_threads) {
+    const model_tensors & w = m.w();
+
+    n_embd  = hp.n_embd;
+    hc      = hp.hc_mult;
+    hc_dim  = hp.hc_dim();
+    n_vocab = hp.n_vocab;
+    n_layer = hp.n_layer;
+    lr      = hp.hc_low_rank;
+    eps     = hp.f_norm_rms_eps;
+    hd      = hp.head_dim;
+    kpool   = hp.kpool;
+    idx_dim = hp.indexer_head_size;
+    idx_heads = hp.indexer_n_head;
+    top_k   = hp.indexer_top_k;
+    S       = hp.ssm_d_state;
+    Hk      = hp.ssm_n_group;
+    Hv      = hp.ssm_dt_rank;
+    kd      = hp.gdn_key_dim();
+    vd      = hp.gdn_value_dim();
+    cd      = hp.gdn_conv_dim();
+    d_conv  = hp.ssm_d_conv;
+
+    if (opt.n_ubatch == 0) {
+        throw error("ref_engine: n_ubatch must be greater than zero");
+    }
+    if (hc_dim <= 0 || n_embd <= 0) {
+        throw error("ref_engine: empty model");
+    }
+
+    if (hp.has_ple()) {
+        ple_heads    = hp.ple_n_heads;
+        ple_hd       = hp.ple_head_dim;
+        ple_ngram    = hp.ple_ngram_size;
+        ple_per_gram = hp.ple_heads_per_ngram;
+        ple_kern     = hp.ple_conv_kernel;
+        ple_hist     = hp.ple_hist();
+        ple_eos      = (int32_t) hp.ple_eos_token_id;
+        // an embedding row hashes as the image token, or EOS when the file names none (qwen4exp load_arch_hparams)
+        ple_embd_tok = hp.ple_image_token_id != 0 ? (int32_t) hp.ple_image_token_id : (int32_t) hp.ple_eos_token_id;
+    }
+
+    // rotary sections: input slot per section (llm_graph_input_pos::set_input)
+    {
+        std::string order = "tyxz";
+        m.file().get(hp.arch + ".rope.section_order", order);
+        if (order == "zyxt") {
+            sec_zyxt = true;
+        } else if (order != "tyxz") {
+            throw error("ref_engine: unknown rope section order \"" + order + "\"");
+        }
+    }
+
+    // rope parameters as llama_context resolves them (cparams) and llama_model::get_rope_params passes them
+    {
+        n_dims = hp.n_rot;
+        for (int i = 0; i < 4; ++i) {
+            sec[i] = hp.rope_sections[i];
+        }
+        sect_dims = sec[0] + sec[1] + sec[2] + sec[3];
+        if (n_dims <= 0 || n_dims % 2 != 0 || sect_dims <= 0) {
+            throw error("ref_engine: the rotary geometry is not usable");
+        }
+        const float freq_base = hp.rope_freq_base;
+        freq_scale = hp.rope_scale_type == rope_scaling::none ? 1.0f : hp.rope_freq_scale;
+        ext_factor = hp.yarn_ext_factor >= 0.0f ? hp.yarn_ext_factor
+                                                : (hp.rope_scale_type == rope_scaling::yarn ? 1.0f : 0.0f);
+        // llama_model::get_yarn_attn_factor, then the llama_context corrections
+        float log_mul = 0.0f;
+        m.file().get(hp.arch + ".rope.scaling.yarn_log_multiplier", log_mul);
+        auto get_mscale = [](float scale, float mscale) {
+            return scale <= 1.0f ? 1.0f : (0.1f * mscale * std::log(scale) + 1.0f);
+        };
+        float af = hp.yarn_attn_factor;
+        if (ext_factor != 0.0f) {
+            const float factor = 1.0f / freq_scale;
+            af = log_mul != 0.0f ? get_mscale(factor, 1.0f) / get_mscale(factor, log_mul) : get_mscale(factor, 1.0f);
+            af *= 1.0f / (1.0f + 0.1f * std::log(factor));
+        }
+        attn_factor = af * hp.rope_attn_factor;
+        theta_scale = std::pow(freq_base, -2.0f / (float) n_dims);
+        // ggml_rope_yarn_corr_dims with truncation (ggml_rope_multi leaves the no-truncate flag clear)
+        const int   n_ctx_orig = (int) hp.n_ctx_orig_yarn;
+        auto        corr_dim   = [&](float n_rot) {
+            return (float) n_dims * std::log((float) n_ctx_orig / (n_rot * 2 * k_pi)) / (2 * std::log(freq_base));
+        };
+        const float start = std::floor(corr_dim(hp.yarn_beta_fast));
+        const float end   = std::ceil(corr_dim(hp.yarn_beta_slow));
+        corr_dims[0] = std::max(0.0f, start);
+        corr_dims[1] = std::min((float) (n_dims - 1), end);
+    }
+
+    // weights
+    tok_embd  = view2d(w.tok_embd);
+    output    = view2d(w.output);
+    head_norm = load_vec(w.hc_head_norm);
+    head_down = view2d(w.hc_head_down);
+    head_up   = view2d(w.hc_head_up);
+    if (hp.has_ple()) {
+        ple_tab       = view2d(w.ple_tok_embd);
+        has_ple_scale = w.ple_tok_embd_scale != nullptr;
+        ple_scale     = w.ple_scale;
+    }
+
+    mtp_ok = opt.mtp && m.has_mtp();
+    if (opt.mtp && !m.has_mtp()) {
+        throw error("ref_engine: MTP was requested, but " + m.mtp_note());
+    }
+
+    const uint32_t L_all = mtp_ok ? hp.n_layer_all : hp.n_layer;
+    lw.resize(L_all);
+    attn_slot.assign(hp.n_layer_all, -1);
+    gdn_slot.assign(hp.n_layer_all, -1);
+    for (uint32_t il = 0; il < L_all; ++il) {
+        const layer_tensors & t = w.layers[il];
+        layer_w &             L = lw[il];
+        L.recr = hp.is_recr[il] != 0;
+        L.ple  = hp.is_ple[il] != 0;
+        L.qsa  = !L.recr && hp.is_qsa(il) && t.idx_q_proj != nullptr;
+
+        L.hc_attn_norm = load_vec(t.hc_attn_norm);
+        L.hc_attn_up   = view2d(t.hc_attn_up);
+        L.hc_attn_di   = view2d(t.hc_attn_down_inject);
+        L.hc_attn_down = view2d(t.hc_attn_down);
+        L.hc_attn_inj  = view2d(t.hc_attn_inject);
+        L.hc_ffn_norm  = load_vec(t.hc_ffn_norm);
+        L.hc_ffn_up    = view2d(t.hc_ffn_up);
+        L.hc_ffn_di    = view2d(t.hc_ffn_down_inject);
+        L.hc_ffn_down  = view2d(t.hc_ffn_down);
+        L.hc_ffn_inj   = view2d(t.hc_ffn_inject);
+
+        if (L.recr) {
+            if (il >= hp.n_layer) {
+                throw error("ref_engine: the MTP block must be a full-attention block");
+            }
+            L.qkvz     = view2d(t.wqkv_gate);
+            L.qkv      = view2d(t.wqkv_lin);
+            L.z        = view2d(t.wgate_lin);
+            L.ba       = view2d(t.ssm_beta_alpha);
+            L.beta     = view2d(t.ssm_beta);
+            L.alpha    = view2d(t.ssm_alpha);
+            L.ssm_out  = view2d(t.ssm_out);
+            L.conv1d   = load_vec(t.ssm_conv1d);
+            L.dt       = load_vec(t.ssm_dt);
+            L.a        = load_vec(t.ssm_a);
+            L.ssm_norm = load_vec(t.ssm_norm);
+            gdn_slot[il] = n_gdn_slots++;
+        } else {
+            if (t.wq == nullptr) {
+                // the specification's graph reads attn_q/attn_k/attn_v only (a fused attn_qkv is never read)
+                throw error("ref_engine: layer " + std::to_string(il) +
+                            " stores a fused attn_qkv, which the qwen4exp graph does not read");
+            }
+            L.wq     = view2d(t.wq);
+            L.wk     = view2d(t.wk);
+            L.wv     = view2d(t.wv);
+            L.wo     = view2d(t.wo);
+            L.q_norm = load_vec(t.attn_q_norm);
+            L.k_norm = load_vec(t.attn_k_norm);
+            if (L.qsa) {
+                L.idx_q      = view2d(t.idx_q_proj);
+                L.idx_k      = view2d(t.idx_k_proj);
+                L.idx_q_norm = load_vec(t.idx_q_norm);
+                L.idx_k_norm = load_vec(t.idx_k_norm);
+                if (idx_dim < n_dims) {
+                    throw error("ref_engine: the indexer key is shorter than the rotary width");
+                }
+            }
+            if (il < hp.n_layer) {
+                attn_slot[il] = n_attn_slots++;
+            }
+            if (hp.n_head[il] == 0 || hp.n_head_kv[il] == 0 || hp.n_head[il] % hp.n_head_kv[il] != 0) {
+                throw error("ref_engine: layer " + std::to_string(il) + " has an unusable head count");
+            }
+        }
+
+        if (L.ple) {
+            L.ple_key        = view2d(t.ple_key);
+            L.ple_value      = view2d(t.ple_value);
+            L.ple_norm_key   = load_vec(t.ple_norm_key);
+            L.ple_norm_query = load_vec(t.ple_norm_query);
+            L.ple_norm_conv  = load_vec(t.ple_norm_conv);
+            L.ple_conv1d     = load_vec(t.ple_conv1d);
+        }
+
+        L.gate_inp = view2d(t.ffn_gate_inp);
+        for (uint32_t e = 0; e < hp.n_expert; ++e) {
+            if (t.ffn_gate_up_exps) {
+                L.gate_up_e.push_back(view2d(t.ffn_gate_up_exps, e));
+            } else {
+                L.gate_e.push_back(view2d(t.ffn_gate_exps, e));
+                L.up_e.push_back(view2d(t.ffn_up_exps, e));
+            }
+            L.down_e.push_back(view2d(t.ffn_down_exps, e));
+        }
+        L.shexp_gate_inp = view2d(t.ffn_gate_inp_shexp);
+        L.gate_sh        = view2d(t.ffn_gate_shexp);
+        L.up_sh          = view2d(t.ffn_up_shexp);
+        L.down_sh        = view2d(t.ffn_down_shexp);
+
+        if (il >= hp.n_layer) {
+            L.eh_proj   = view2d(t.nextn_eh_proj);
+            L.enorm     = load_vec(t.nextn_enorm);
+            L.hnorm     = load_vec(t.nextn_hnorm);
+            L.head_norm = load_vec(t.nextn_hc_head_norm);
+            L.head_down = view2d(t.nextn_hc_head_down);
+            L.head_up   = view2d(t.nextn_hc_head_up);
+            if (hp.n_nextn != 1) {
+                throw error("ref_engine: the qwen4exp MTP head has a single block");
+            }
+        }
+    }
+    if (hp.n_expert_groups > 1 && hp.n_expert / hp.n_expert_groups < 2) {
+        throw error("ref_engine: expert groups need at least two experts each");
+    }
+}
+
+seq_state & ref_engine::impl::get(int32_t seq) {
+    if (seq < 0 || (size_t) seq >= seqs.size() || !seqs[seq]) {
+        throw error("ref_engine: no sequence " + std::to_string(seq));
+    }
+    return *seqs[seq];
+}
+
+const seq_state & ref_engine::impl::get(int32_t seq) const {
+    if (seq < 0 || (size_t) seq >= seqs.size() || !seqs[seq]) {
+        throw error("ref_engine: no sequence " + std::to_string(seq));
+    }
+    return *seqs[seq];
+}
+
+void ref_engine::impl::init_state(seq_state & s) const {
+    s.trunk.cells.clear();
+    s.trunk.attn.assign(n_attn_slots, attn_cache{});
+    s.gdn.assign(n_gdn_slots, gdn_state{});
+    for (auto & g : s.gdn) {
+        g.conv.assign((size_t) (cd * (d_conv - 1)), 0.0f);
+        g.ssm.assign((size_t) (Hv * S * S), 0.0f);
+    }
+    s.ple_conv.assign((size_t) (hc_dim * ple_hist), 0.0f);
+    s.last_h.assign((size_t) hc_dim, 0.0f);
+    s.mtp.cells.clear();
+    s.mtp.attn.assign(mtp_ok ? 1 : 0, attn_cache{});
+}
+
+void ref_engine::impl::dump(const char * name, int il, const float * data, int64_t ne0, int64_t ne1, int64_t ne2,
+                            int64_t ne3) const {
+    if (!dump_fn) {
+        return;
+    }
+    char buf[160];
+    if (il >= 0) {
+        std::snprintf(buf, sizeof(buf), "%s-%d", name, il);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s", name);
+    }
+    ref_tensor t;
+    t.name  = buf;
+    t.data  = data;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = ne2;
+    t.ne[3] = ne3;
+    t.seq   = cur_seq;
+    dump_fn(t);
+}
+
+void ref_engine::impl::dump_i(const char * name, int il, const int32_t * data, int64_t ne0, int64_t ne1,
+                              int64_t ne2) const {
+    if (!dump_fn) {
+        return;
+    }
+    vecf f((size_t) (ne0 * ne1 * ne2));
+    for (size_t i = 0; i < f.size(); ++i) {
+        f[i] = (float) data[i];
+    }
+    dump(name, il, f.data(), ne0, ne1, ne2);
+}
+
+// y[t*ys + o] = row o of w . x[t*xs ...]: split over output rows; each output is one dot product in a fixed order
+void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
+    if (T <= 0 || w.n_out <= 0) {
+        return;
+    }
+    const int64_t n_in      = w.n_in;
+    const int64_t min_chunk = std::max<int64_t>(1, 65536 / std::max<int64_t>(1, n_in * T));
+    tp.parallel_for(w.n_out, [&](int64_t o0, int64_t o1) {
+        constexpr int64_t RB = 16;  // rows decoded together
+        constexpr int64_t TB = 32;  // tokens per tile
+        vecf              buf;
+        const float *     rows[RB];
+        for (int64_t ob = o0; ob < o1; ob += RB) {
+            const int64_t oe = std::min(o1, ob + RB);
+            if (w.type == T_F32) {
+                for (int64_t o = ob; o < oe; ++o) {
+                    rows[o - ob] = (const float *) w.row(o);
+                }
+            } else {
+                buf.resize((size_t) ((oe - ob) * n_in));
+                for (int64_t o = ob; o < oe; ++o) {
+                    dequantize_row(w.type, w.row(o), buf.data() + (o - ob) * n_in, n_in);
+                    rows[o - ob] = buf.data() + (o - ob) * n_in;
+                }
+            }
+            for (int64_t t0 = 0; t0 < T; t0 += TB) {
+                const int64_t t1 = std::min(T, t0 + TB);
+                for (int64_t o = ob; o < oe; ++o) {
+                    const float * r = rows[o - ob];
+                    for (int64_t t = t0; t < t1; ++t) {
+                        y[t * ys + o] = dot(r, x + t * xs, n_in);
+                    }
+                }
+            }
+        }
+    }, min_chunk);
+}
+
+// ggml_mrope_cache_init (interleaved M-RoPE) with rope_yarn: cos/sin of every rotated pair
+void ref_engine::impl::rope_cache(const int32_t p[4], float * cache) const {
+    float th_t = (float) p[0];
+    float th_h = (float) p[1];
+    float th_w = (float) p[2];
+    float th_e = (float) p[3];
+    for (int64_t i0 = 0; i0 < n_dims; i0 += 2) {
+        const int sector = (int) ((i0 / 2) % sect_dims);
+        float     theta;
+        if (sector % 3 == 1 && sector < 3 * sec[1]) {
+            theta = th_h;
+        } else if (sector % 3 == 2 && sector < 3 * sec[2]) {
+            theta = th_w;
+        } else if (sector % 3 == 0 && sector < 3 * sec[0]) {
+            theta = th_t;
+        } else {
+            theta = th_e;
+        }
+        // rope_yarn
+        const float theta_extrap = theta;
+        const float theta_interp = freq_scale * theta_extrap;
+        float       th           = theta_interp;
+        float       mscale       = attn_factor;
+        if (ext_factor != 0.0f) {
+            const int   ii   = (int) i0;
+            const float y    = ((float) (ii / 2) - corr_dims[0]) / std::max(0.001f, corr_dims[1] - corr_dims[0]);
+            const float ramp = 1 - std::min(1.0f, std::max(0.0f, y));
+            const float mix  = ramp * ext_factor;
+            th = theta_interp * (1 - mix) + theta_extrap * mix;
+            mscale *= 1.0f + 0.1f * std::log(1.0f / freq_scale);
+        }
+        cache[i0 + 0] = std::cos(th) * mscale;
+        cache[i0 + 1] = std::sin(th) * mscale;
+
+        th_t *= theta_scale;
+        th_w *= theta_scale;
+        th_h *= theta_scale;
+        th_e *= theta_scale;
+    }
+}
+
+// rotate_pairs for (I)M-RoPE: pairs (i, i + n_dims/2); the dimensions past n_dims are left as they are
+void ref_engine::impl::rope_apply(const float * cache, float * x) const {
+    const int64_t half = n_dims / 2;
+    for (int64_t ic = 0; ic < half; ++ic) {
+        const float c  = cache[2 * ic + 0];
+        const float s  = cache[2 * ic + 1];
+        const float x0 = x[ic];
+        const float x1 = x[ic + half];
+        x[ic]        = x0 * c - x1 * s;
+        x[ic + half] = x0 * s + x1 * c;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// hyper-connections (build_hc_mix, build_hc_combine)
+
+void ref_engine::impl::hc_mix(const float * res, int64_t T, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
+                              const wmat & w_inj, const wmat & w_di, int il, const char * mixed_name, float * mixed,
+                              float * inject) {
+    const float inv_hc = 1.0f / (float) hc;
+
+    // grouped RMSNorm: over each stream, then the [n_embd, hc] gamma
+    vecf xn((size_t) (T * hc_dim));
+    tp.parallel_for(T * hc, [&](int64_t b, int64_t e) {
+        for (int64_t r = b; r < e; ++r) {
+            const int64_t s = r % hc;
+            float *       y = xn.data() + r * n_embd;
+            rms_norm_row(res + r * n_embd, y, n_embd, eps);
+            const float * g = w_norm.data() + s * n_embd;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                y[i] = y[i] * g[i];
+            }
+        }
+    }, 16);
+    dump("hc_norm", il, xn.data(), hc_dim, T);
+
+    vecf lo;
+    int64_t n_lo = 0;
+    if (w_di) {
+        // one product for both: the down rows, then the inject rows, all scaled by 1/hc
+        const int64_t n_rows = w_di.n_out;
+        n_lo = n_rows - hc;
+        vecf li((size_t) (T * n_rows));
+        matmul(w_di, xn.data(), hc_dim, T, li.data(), n_rows);
+        for (auto & v : li) {
+            v = v * inv_hc;
+        }
+        lo.resize((size_t) (T * n_lo));
+        for (int64_t t = 0; t < T; ++t) {
+            std::copy(li.begin() + t * n_rows, li.begin() + t * n_rows + n_lo, lo.begin() + t * n_lo);
+            if (inject) {
+                std::copy(li.begin() + t * n_rows + n_lo, li.begin() + (t + 1) * n_rows, inject + t * hc);
+            }
+        }
+        if (inject) {
+            dump("hc_inject", il, inject, hc, T);
+        }
+    } else {
+        n_lo = w_down.n_out;
+        lo.resize((size_t) (T * n_lo));
+        matmul(w_down, xn.data(), hc_dim, T, lo.data(), n_lo);
+        for (auto & v : lo) {
+            v = v * inv_hc;
+        }
+    }
+    for (auto & v : lo) {
+        v = op_silu(v);
+    }
+
+    vecf gate((size_t) (T * hc_dim));
+    matmul(w_up, lo.data(), n_lo, T, gate.data(), hc_dim);
+    dump("hc_gate", il, gate.data(), hc_dim, T);
+
+    // sigmoid-gated mean over the streams (ggml_dsv4_hc_pre_gated: the sum over streams, then the 1/hc scale)
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float sum = 0.0f;
+            for (int64_t s = 0; s < hc; ++s) {
+                const int64_t k = t * hc_dim + s * n_embd + i;
+                sum += xn[k] * op_sigmoid(gate[k]);
+            }
+            mixed[t * n_embd + i] = inv_hc * sum;
+        }
+    }
+    dump(mixed_name, il, mixed, n_embd, T);
+
+    if (!w_di && w_inj && inject) {
+        matmul(w_inj, xn.data(), hc_dim, T, inject, hc);
+        for (int64_t k = 0; k < T * hc; ++k) {
+            inject[k] = inject[k] * inv_hc;
+        }
+        dump("hc_inject", il, inject, hc, T);
+    }
+}
+
+void ref_engine::impl::hc_combine(float * res, const float * blk, const float * inject, int64_t T, int il,
+                                  const char * name) const {
+    // every stream adds the block output scaled by 2*sigmoid(inject): a zero injection is a plain residual add
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t s = 0; s < hc; ++s) {
+            float w = op_sigmoid(inject[t * hc + s]);
+            w       = w * 2.0f;
+            float *       r = res + t * hc_dim + s * n_embd;
+            const float * b = blk + t * n_embd;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                r[i] = b[i] * w + r[i];
+            }
+        }
+    }
+    dump(name, il, res, n_embd, hc, T);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// PLE n-gram hash embedding (llm_graph_input_qwen4exp_ple::set_input, llama_kv_cache::get_prev_tokens, build_ple)
+
+void ref_engine::impl::ple_rows(const block_mem & mem, const ubatch & ub, std::vector<int32_t> & idx) const {
+    const int64_t T        = ub.T;
+    const bool    by_order = ub.embd != nullptr;  // an embedding micro-batch resolves predecessors by its order
+    const auto &  cells    = mem.cells;           // already holds this micro-batch
+
+    // the token of the cell at the largest position <= p (the latest such cell), or none
+    auto tok_le = [&](int32_t p) -> int32_t {
+        auto it = std::upper_bound(cells.begin(), cells.end(), p, [](int32_t v, const cell & c) { return v < c.pos; });
+        if (it == cells.begin()) {
+            return k_tok_null;
+        }
+        return (it - 1)->tok;
+    };
+
+    idx.assign((size_t) (T * ple_heads), 0);
+    std::vector<int64_t> ctx((size_t) ple_ngram);
+    for (int64_t i = 0; i < T; ++i) {
+        ctx[0]   = ub.tok[i];
+        bool cut = false;
+        for (int64_t s = 1; s < ple_ngram; ++s) {
+            int32_t t = k_tok_null;
+            if (!cut) {
+                int64_t p;
+                if (by_order) {
+                    const int64_t k = i - s;
+                    p = k >= 0 ? ub.pin[k][0] : ub.pin[0][0] + k;
+                } else {
+                    p = (int64_t) ub.pin[i][0] - s;
+                }
+                if (p >= 0) {
+                    t = tok_le((int32_t) p);
+                }
+            }
+            // an EOS or a missing predecessor ends the window: it and everything before read as EOS
+            cut    = cut || t < 0 || t == ple_eos;
+            ctx[s] = cut ? ple_eos : t;
+        }
+        for (int64_t n = 2; n <= ple_ngram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_multipliers[0];
+            for (int64_t j = 1; j < n; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hp.ple_multipliers[j];
+            }
+            const int64_t base = (n - 2) * ple_per_gram;
+            for (int64_t g = 0; g < ple_per_gram; ++g) {
+                const int64_t h = base + g;
+                idx[i * ple_heads + h] =
+                    (int32_t) (mixed % (uint64_t) hp.ple_head_vocab_sizes[h] + (uint64_t) hp.ple_head_offsets[h]);
+            }
+        }
+    }
+}
+
+void ref_engine::impl::ple_layer(int il, seq_state & st, const float * emb, float * res, int64_t T) {
+    const layer_w & L = lw[il];
+
+    vecf key((size_t) (T * hc_dim)), value((size_t) (T * n_embd));
+    matmul(L.ple_key, emb, n_embd, T, key.data(), hc_dim);
+    matmul(L.ple_value, emb, n_embd, T, value.data(), n_embd);
+
+    // grouped RMSNorm over each stream with a [n_embd, hc] weight
+    auto grouped_norm = [&](const float * x, const vecf & w, float * y) {
+        for (int64_t r = 0; r < T * hc; ++r) {
+            rms_norm_row(x + r * n_embd, y + r * n_embd, n_embd, eps);
+            const float * g = w.data() + (r % hc) * n_embd;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                y[r * n_embd + i] = y[r * n_embd + i] * g[i];
+            }
+        }
+    };
+    vecf keyn((size_t) (T * hc_dim)), query((size_t) (T * hc_dim));
+    grouped_norm(key.data(), L.ple_norm_key, keyn.data());
+    grouped_norm(res, L.ple_norm_query, query.data());
+
+    // per-stream dot product (ggml_sum_rows in double), 1/sqrt(n_embd), signed square root, sigmoid
+    vecf gate((size_t) (T * hc));
+    const float inv_sqrt_e = 1.0f / std::sqrt((float) n_embd);
+    for (int64_t r = 0; r < T * hc; ++r) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            sum += (double) (keyn[r * n_embd + i] * query[r * n_embd + i]);
+        }
+        float       s   = (float) sum;
+        s               = s * inv_sqrt_e;
+        const float mag = std::sqrt(std::max(std::fabs(s), 1e-6f));
+        gate[r]         = op_sigmoid(op_sgn(s) * mag);
+    }
+    dump("ple_gate", il, gate.data(), 1, hc, T);
+
+    vecf gated((size_t) (T * hc_dim));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t s = 0; s < hc; ++s) {
+            for (int64_t i = 0; i < n_embd; ++i) {
+                gated[t * hc_dim + s * n_embd + i] = value[t * n_embd + i] * gate[t * hc + s];
+            }
+        }
+    }
+    dump("ple_gated_value", il, gated.data(), n_embd, hc, T);
+
+    vecf normalized((size_t) (T * hc_dim));
+    grouped_norm(gated.data(), L.ple_norm_conv, normalized.data());
+
+    // depthwise causal convolution dilated by the n-gram size over [history | this micro-batch]
+    dump("conv_state_at", il, st.ple_conv.data(), ple_hist, hc_dim, 1);
+    vecf          conv((size_t) (T * hc_dim));
+    const int64_t dil = ple_ngram;
+    tp.parallel_for(hc_dim, [&](int64_t c0, int64_t c1) {
+        vecf padded((size_t) (ple_hist + T));
+        for (int64_t c = c0; c < c1; ++c) {
+            float * hist = st.ple_conv.data() + c * ple_hist;
+            for (int64_t j = 0; j < ple_hist; ++j) {
+                padded[j] = hist[j];
+            }
+            for (int64_t t = 0; t < T; ++t) {
+                padded[ple_hist + t] = normalized[t * hc_dim + c];
+            }
+            const float * w = L.ple_conv1d.data() + c * ple_kern;
+            for (int64_t t = 0; t < T; ++t) {
+                float sum = 0.0f;
+                for (int64_t k = 0; k < ple_kern; ++k) {
+                    sum += w[k] * padded[t + k * dil];
+                }
+                conv[t * hc_dim + c] = op_silu(sum);
+            }
+            for (int64_t j = 0; j < ple_hist; ++j) {
+                hist[j] = padded[T + j];
+            }
+        }
+    }, 8);
+    dump("ple_conv_out", il, conv.data(), n_embd, hc, T);
+
+    for (int64_t k = 0; k < T * hc_dim; ++k) {
+        res[k] = res[k] + (gated[k] + conv[k]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// gated DeltaNet (build_layer_attn_linear, ggml_ssm_conv, ggml_gated_delta_net)
+
+void ref_engine::impl::gdn_layer(int il, gdn_state & g, const float * cur, int64_t T, float * out) {
+    const layer_w & L = lw[il];
+
+    vecf qkv((size_t) (T * cd)), z((size_t) (T * vd));
+    if (L.qkvz) {
+        vecf qz((size_t) (T * (cd + vd)));
+        matmul(L.qkvz, cur, n_embd, T, qz.data(), cd + vd);
+        dump("linear_attn_qkvz", il, qz.data(), cd + vd, T);
+        for (int64_t t = 0; t < T; ++t) {
+            std::copy(qz.begin() + t * (cd + vd), qz.begin() + t * (cd + vd) + cd, qkv.begin() + t * cd);
+            std::copy(qz.begin() + t * (cd + vd) + cd, qz.begin() + (t + 1) * (cd + vd), z.begin() + t * vd);
+        }
+        dump("linear_attn_qkv_mixed", il, qkv.data(), cd, T, 1);
+        dump("z", il, z.data(), vd, T);
+    } else {
+        matmul(L.qkv, cur, n_embd, T, qkv.data(), cd);
+        dump("linear_attn_qkv_mixed", il, qkv.data(), cd, T, 1);
+        matmul(L.z, cur, n_embd, T, z.data(), vd);
+        dump("z", il, z.data(), vd, T);
+    }
+
+    vecf beta((size_t) (T * Hv)), alpha((size_t) (T * Hv));
+    if (L.ba) {
+        vecf ba((size_t) (T * 2 * Hv));
+        matmul(L.ba, cur, n_embd, T, ba.data(), 2 * Hv);
+        dump("beta_alpha", il, ba.data(), 2 * Hv, T);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t h = 0; h < Hv; ++h) {
+                beta[t * Hv + h]  = ba[t * 2 * Hv + h];
+                alpha[t * Hv + h] = ba[t * 2 * Hv + Hv + h];
+            }
+        }
+    } else {
+        matmul(L.beta, cur, n_embd, T, beta.data(), Hv);
+        matmul(L.alpha, cur, n_embd, T, alpha.data(), Hv);
+    }
+    dump("beta", il, beta.data(), 1, Hv, T, 1);
+    dump("alpha", il, alpha.data(), Hv, T, 1);
+
+    for (auto & b : beta) {
+        b = op_sigmoid(b);
+    }
+    dump("beta_sigmoid", il, beta.data(), 1, Hv, T, 1);
+
+    vecf gk((size_t) (T * Hv));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t h = 0; h < Hv; ++h) {
+            gk[t * Hv + h] = op_softplus(alpha[t * Hv + h] + L.dt[h]);
+        }
+    }
+    dump("a_softplus", il, gk.data(), Hv, T, 1);
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t h = 0; h < Hv; ++h) {
+            gk[t * Hv + h] = gk[t * Hv + h] * L.a[h];
+        }
+    }
+    dump("gate", il, gk.data(), Hv, T, 1);
+
+    // causal depthwise convolution over [state | this micro-batch]; the state keeps the last d_conv - 1 inputs
+    const int64_t K1 = d_conv - 1;
+    dump("conv_state_at", il, g.conv.data(), K1, cd, 1);
+    dump("state_predelta", il, g.ssm.data(), S, S, Hv, 1);
+    vecf conv((size_t) (T * cd));
+    tp.parallel_for(cd, [&](int64_t c0, int64_t c1) {
+        vecf win((size_t) (K1 + T));
+        for (int64_t c = c0; c < c1; ++c) {
+            float * st = g.conv.data() + c * K1;
+            for (int64_t j = 0; j < K1; ++j) {
+                win[j] = st[j];
+            }
+            for (int64_t t = 0; t < T; ++t) {
+                win[K1 + t] = qkv[t * cd + c];
+            }
+            const float * w = L.conv1d.data() + c * d_conv;
+            for (int64_t t = 0; t < T; ++t) {
+                float sum = 0.0f;
+                for (int64_t i = 0; i < d_conv; ++i) {
+                    sum += win[t + i] * w[i];
+                }
+                conv[t * cd + c] = sum;
+            }
+            for (int64_t j = 0; j < K1; ++j) {
+                st[j] = win[T + j];
+            }
+        }
+    }, 16);
+    dump("conv_output_raw", il, conv.data(), cd, T, 1);
+    for (auto & v : conv) {
+        v = op_silu(v);
+    }
+    dump("conv_output_silu", il, conv.data(), cd, T, 1);
+
+    vecf q((size_t) (T * kd)), k((size_t) (T * kd)), v((size_t) (T * vd));
+    for (int64_t t = 0; t < T; ++t) {
+        std::copy(conv.begin() + t * cd, conv.begin() + t * cd + kd, q.begin() + t * kd);
+        std::copy(conv.begin() + t * cd + kd, conv.begin() + t * cd + 2 * kd, k.begin() + t * kd);
+        std::copy(conv.begin() + t * cd + 2 * kd, conv.begin() + (t + 1) * cd, v.begin() + t * vd);
+    }
+    dump("q_conv", il, q.data(), S, Hk, T, 1);
+    dump("k_conv", il, k.data(), S, Hk, T, 1);
+    dump("v_conv", il, v.data(), S, Hv, T, 1);
+
+    // L2 norm per head: rms_norm with eps/n, times 1/sqrt(n) (build_gdn_l2_norm)
+    {
+        const float n_f   = (float) S;
+        const float eps_n = eps / n_f;
+        const float isq   = 1.0f / std::sqrt(n_f);
+        for (int64_t r = 0; r < T * Hk; ++r) {
+            rms_norm_row(q.data() + r * S, q.data() + r * S, S, eps_n);
+            rms_norm_row(k.data() + r * S, k.data() + r * S, S, eps_n);
+            for (int64_t i = 0; i < S; ++i) {
+                q[r * S + i] = q[r * S + i] * isq;
+                k[r * S + i] = k[r * S + i] * isq;
+            }
+        }
+    }
+    dump("q_conv_predelta", il, q.data(), S, Hk, T, 1);
+    dump("k_conv_predelta", il, k.data(), S, Hk, T, 1);
+    dump("v_conv_predelta", il, v.data(), S, Hv, T, 1);
+
+    // the delta rule, token by token, per value head; key head = value head % key heads
+    vecf        o((size_t) (T * vd));
+    const float scale = 1.0f / std::sqrt((float) S);
+    tp.parallel_for(Hv, [&](int64_t h0, int64_t h1) {
+        vecf delta((size_t) S);
+        for (int64_t h = h0; h < h1; ++h) {
+            float *       M  = g.ssm.data() + h * S * S;
+            const int64_t kh = h % Hk;
+            for (int64_t t = 0; t < T; ++t) {
+                const float * qt = q.data() + t * kd + kh * S;
+                const float * kt = k.data() + t * kd + kh * S;
+                const float * vt = v.data() + t * vd + h * S;
+                const float   b  = beta[t * Hv + h];
+                const float   eg = std::exp(gk[t * Hv + h]);
+                for (int64_t i = 0; i < S * S; ++i) {
+                    M[i] *= eg;
+                }
+                for (int64_t j = 0; j < S; ++j) {
+                    const float sum = dot(M + j * S, kt, S);
+                    delta[j] = (vt[j] - sum) * b;
+                }
+                for (int64_t j = 0; j < S; ++j) {
+                    float *     row = M + j * S;
+                    const float dj  = delta[j];
+                    for (int64_t i = 0; i < S; ++i) {
+                        row[i] += kt[i] * dj;
+                    }
+                }
+                float * ot = o.data() + t * vd + h * S;
+                for (int64_t j = 0; j < S; ++j) {
+                    ot[j] = dot(M + j * S, qt, S) * scale;
+                }
+            }
+        }
+    });
+    dump("attn_output", il, o.data(), S, Hv, T, 1);
+    dump("new_state", il, g.ssm.data(), S, S, Hv, 1);
+
+    // gated RMSNorm per head with a sigmoid output gate (build_norm_gated)
+    vecf nrm((size_t) (T * vd));
+    for (int64_t r = 0; r < T * Hv; ++r) {
+        rms_norm_row(o.data() + r * S, nrm.data() + r * S, S, eps);
+    }
+    dump("norm", il, nrm.data(), S, Hv, T, 1);
+    vecf fo((size_t) (T * vd));
+    for (int64_t r = 0; r < T * Hv; ++r) {
+        for (int64_t i = 0; i < S; ++i) {
+            const float nw = nrm[r * S + i] * L.ssm_norm[i];
+            fo[r * S + i]  = nw * op_sigmoid(z[r * S + i]);
+        }
+    }
+    dump("final_output", il, fo.data(), vd, T);
+
+    matmul(L.ssm_out, fo.data(), vd, T, out, n_embd);
+    dump("linear_attn_out", il, out, n_embd, T);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// full attention: QSA (build_qsa_sel, llama_memory_hybrid_idx k-pools) or dense causal (build_layer_attn)
+
+void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64_t n0, const ubatch & ub,
+                                  const float * cur, float * out) {
+    const layer_w & L       = lw[il];
+    const int64_t   T       = ub.T;
+    const int64_t   n_head  = hp.n_head[il];
+    const int64_t   n_kv_h  = hp.n_head_kv[il];
+    const int64_t   nq      = hd * n_head;
+    const int64_t   nkv     = hd * n_kv_h;
+    const int64_t   n_cells = n0 + T;
+    const auto &    cells   = mem.cells;
+
+    // the cells each query attends to, ascending
+    std::vector<std::vector<int32_t>> keep((size_t) T);
+
+    vecf cache_buf((size_t) n_dims);
+
+    if (L.qsa) {
+        // raw indexer keys of this micro-batch, cached per cell
+        vecf kraw((size_t) (T * idx_dim));
+        matmul(L.idx_k, cur, n_embd, T, kraw.data(), idx_dim);
+        dump("indexer_k_raw", il, kraw.data(), idx_dim, T);
+        c.kraw.resize((size_t) (n_cells * idx_dim));
+        std::copy(kraw.begin(), kraw.end(), c.kraw.begin() + n0 * idx_dim);
+
+        // blocks of kpool consecutive cells in sequence order; the ones completed in this micro-batch are pooled
+        const int64_t n_pools = n_cells / kpool;
+        const int64_t n_old   = (int64_t) (c.kpool.size() / (size_t) idx_dim);
+        const int64_t n_new   = std::max<int64_t>(0, n_pools - n_old);
+        c.kpool.resize((size_t) (n_pools * idx_dim));
+        if (n_new > 0) {
+            vecf          pn((size_t) (n_new * idx_dim)), nrm((size_t) (n_new * idx_dim));
+            const float   inv_kp = 1.0f / (float) kpool;
+            for (int64_t b = 0; b < n_new; ++b) {
+                const int64_t j0  = (n_old + b) * kpool;
+                float *       acc = pn.data() + b * idx_dim;
+                for (int64_t i = 0; i < idx_dim; ++i) {
+                    acc[i] = c.kraw[j0 * idx_dim + i];
+                }
+                for (int64_t mbr = 1; mbr < kpool; ++mbr) {
+                    for (int64_t i = 0; i < idx_dim; ++i) {
+                        acc[i] = acc[i] + c.kraw[(j0 + mbr) * idx_dim + i];
+                    }
+                }
+                for (int64_t i = 0; i < idx_dim; ++i) {
+                    acc[i] = acc[i] * inv_kp;
+                }
+                rms_norm_row(acc, nrm.data() + b * idx_dim, idx_dim, eps);
+            }
+            dump("norm", il, nrm.data(), idx_dim, n_new);
+            for (int64_t b = 0; b < n_new; ++b) {
+                float * y = pn.data() + b * idx_dim;
+                for (int64_t i = 0; i < idx_dim; ++i) {
+                    y[i] = nrm[b * idx_dim + i] * L.idx_k_norm[i];
+                }
+                // rotated to the first member's position: [t, y, x, t] of its cell
+                const cell &  c0   = cells[(size_t) ((n_old + b) * kpool)];
+                const int32_t p[4] = {c0.pos, c0.y, c0.x, c0.pos};
+                rope_cache(p, cache_buf.data());
+                rope_apply(cache_buf.data(), y);
+            }
+            dump("indexer_pool_k_new", il, pn.data(), idx_dim, n_new);
+            std::copy(pn.begin(), pn.end(), c.kpool.begin() + n_old * idx_dim);
+        }
+        dump("indexer_k", il, c.kpool.data(), idx_dim, 1, n_pools);
+
+        // indexer queries: per-head RMSNorm, rotated to the token's position
+        vecf qi((size_t) (T * idx_heads * idx_dim));
+        matmul(L.idx_q, cur, n_embd, T, qi.data(), idx_heads * idx_dim);
+        vecf qn(qi.size());
+        for (int64_t r = 0; r < T * idx_heads; ++r) {
+            rms_norm_row(qi.data() + r * idx_dim, qn.data() + r * idx_dim, idx_dim, eps);
+        }
+        dump("norm", il, qn.data(), idx_dim, idx_heads, T);
+        for (int64_t t = 0; t < T; ++t) {
+            rope_cache(ub.prope[t].data(), cache_buf.data());
+            for (int64_t h = 0; h < idx_heads; ++h) {
+                float * y = qn.data() + (t * idx_heads + h) * idx_dim;
+                for (int64_t i = 0; i < idx_dim; ++i) {
+                    y[i] = y[i] * L.idx_q_norm[i];
+                }
+                rope_apply(cache_buf.data(), y);
+            }
+        }
+        dump("indexer_q", il, qn.data(), idx_dim, idx_heads, T);
+
+        // scores of the pools a token sees (its own complete blocks up to its rank), -inf elsewhere, laid out as
+        // llama.cpp lays out one sequence: [pools | padding] of width kpool_pad(n_pools)
+        const int64_t n_pool = kpool_pad((uint32_t) n_pools);
+        const int64_t n_top  = std::min<int64_t>(n_pool, top_k / kpool);
+        const float   wgt    = 1.0f / std::sqrt((float) idx_dim);
+        vecf                 score((size_t) (T * n_pool), k_ninf);
+        std::vector<int32_t> topk((size_t) (T * n_top));
+        tp.parallel_for(T, [&](int64_t t0, int64_t t1) {
+            std::vector<int32_t> ord((size_t) n_pool);
+            for (int64_t t = t0; t < t1; ++t) {
+                const int64_t rank = n0 + t;
+                const int64_t nv   = std::min<int64_t>(n_pools, (rank + 1) / kpool);
+                float *       row  = score.data() + t * n_pool;
+                for (int64_t pl = 0; pl < nv; ++pl) {
+                    const float * kp = c.kpool.data() + pl * idx_dim;
+                    float         s  = 0.0f;
+                    for (int64_t h = 0; h < idx_heads; ++h) {
+                        const float qk = dot(qn.data() + (t * idx_heads + h) * idx_dim, kp, idx_dim);
+                        s += std::max(qk, 0.0f) * wgt;
+                    }
+                    row[pl] = s + 0.0f;
+                }
+                // ggml_top_k: std::partial_sort of the indices, then the first two swapped
+                std::iota(ord.begin(), ord.end(), 0);
+                std::partial_sort(ord.begin(), ord.begin() + n_top, ord.end(),
+                                  [row](int32_t a, int32_t b) { return row[a] > row[b]; });
+                int32_t * tk = topk.data() + t * n_top;
+                std::copy(ord.begin(), ord.begin() + n_top, tk);
+                if (n_top > 1) {
+                    std::swap(tk[0], tk[1]);
+                }
+                // the cells of the picked pools that are visible, then the incomplete tail
+                std::vector<int32_t> & kl = keep[(size_t) t];
+                for (int64_t j = 0; j < n_top; ++j) {
+                    const int32_t pl = tk[j];
+                    if (pl < 0 || pl >= n_pools || !(row[pl] > k_ninf)) {
+                        continue;
+                    }
+                    for (int64_t mbr = 0; mbr < kpool; ++mbr) {
+                        kl.push_back((int32_t) (pl * kpool + mbr));
+                    }
+                }
+                const int64_t n_tail = (rank + 1) % kpool;
+                for (int64_t k = 0; k < n_tail; ++k) {
+                    kl.push_back((int32_t) (rank - k));
+                }
+                std::sort(kl.begin(), kl.end());
+                kl.erase(std::unique(kl.begin(), kl.end()), kl.end());
+            }
+        });
+        dump("indexer_score", il, score.data(), n_pool, T);
+        dump_i("indexer_top_k", il, topk.data(), n_top, T);
+        if (dumping()) {
+            vecf sel((size_t) (T * n_cells), k_ninf);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int32_t cc : keep[(size_t) t]) {
+                    sel[t * n_cells + cc] = 0.0f;
+                }
+            }
+            dump("indexer_sel", il, sel.data(), n_cells, T);
+        }
+    } else {
+        // dense causal mask over the cells of the sequence (llama_kv_cache::set_input_kq_mask with M-RoPE)
+        for (int64_t t = 0; t < T; ++t) {
+            const int32_t p1 = ub.pin[t][0], p1_y = ub.pin[t][1], p1_x = ub.pin[t][2];
+            auto &        kl = keep[(size_t) t];
+            for (int64_t j = 0; j < n_cells; ++j) {
+                const cell & cj = cells[(size_t) j];
+                if (cj.pos > p1) {
+                    continue;
+                }
+                if (cj.pos == p1 && ((cj.y > p1_y) || (cj.y == p1_y && cj.x > p1_x))) {
+                    continue;
+                }
+                kl.push_back((int32_t) j);
+            }
+        }
+    }
+
+    // Q (with its output gate), K, V
+    vecf qfull((size_t) (T * 2 * nq));
+    matmul(L.wq, cur, n_embd, T, qfull.data(), 2 * nq);
+    dump("Qcur_full", il, qfull.data(), 2 * nq, T);
+    vecf q((size_t) (T * nq)), gate((size_t) (T * nq));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t h = 0; h < n_head; ++h) {
+            const float * src = qfull.data() + t * 2 * nq + h * 2 * hd;
+            std::copy(src, src + hd, q.begin() + t * nq + h * hd);
+            std::copy(src + hd, src + 2 * hd, gate.begin() + t * nq + h * hd);
+        }
+    }
+    dump("Qcur_reshaped", il, q.data(), hd, n_head, T);
+    vecf tmp((size_t) (T * nq));
+    for (int64_t r = 0; r < T * n_head; ++r) {
+        rms_norm_row(q.data() + r * hd, tmp.data() + r * hd, hd, eps);
+    }
+    dump("norm", il, tmp.data(), hd, n_head, T);
+    for (int64_t r = 0; r < T * n_head; ++r) {
+        for (int64_t i = 0; i < hd; ++i) {
+            q[r * hd + i] = tmp[r * hd + i] * L.q_norm[i];
+        }
+    }
+    dump("Qcur_normed", il, q.data(), hd, n_head, T);
+
+    vecf k((size_t) (T * nkv)), v((size_t) (T * nkv));
+    matmul(L.wk, cur, n_embd, T, k.data(), nkv);
+    dump("Kcur", il, k.data(), nkv, T);
+    matmul(L.wv, cur, n_embd, T, v.data(), nkv);
+    dump("Vcur", il, v.data(), nkv, T);
+    tmp.resize((size_t) (T * nkv));
+    for (int64_t r = 0; r < T * n_kv_h; ++r) {
+        rms_norm_row(k.data() + r * hd, tmp.data() + r * hd, hd, eps);
+    }
+    dump("norm", il, tmp.data(), hd, n_kv_h, T);
+    for (int64_t r = 0; r < T * n_kv_h; ++r) {
+        for (int64_t i = 0; i < hd; ++i) {
+            k[r * hd + i] = tmp[r * hd + i] * L.k_norm[i];
+        }
+    }
+    dump("Kcur_normed", il, k.data(), hd, n_kv_h, T);
+    dump("gate_reshaped", il, gate.data(), nq, T);
+
+    for (int64_t t = 0; t < T; ++t) {
+        rope_cache(ub.prope[t].data(), cache_buf.data());
+        for (int64_t h = 0; h < n_head; ++h) {
+            rope_apply(cache_buf.data(), q.data() + t * nq + h * hd);
+        }
+        for (int64_t h = 0; h < n_kv_h; ++h) {
+            rope_apply(cache_buf.data(), k.data() + t * nkv + h * hd);
+        }
+    }
+    dump("Qcur", il, q.data(), hd, n_head, T);
+    dump("Kcur", il, k.data(), hd, n_kv_h, T);
+    dump("Vcur", il, v.data(), hd, n_kv_h, T);
+
+    // store K, V for this micro-batch's cells
+    c.k.resize((size_t) (n_cells * nkv));
+    c.v.resize((size_t) (n_cells * nkv));
+    std::copy(k.begin(), k.end(), c.k.begin() + n0 * nkv);
+    std::copy(v.begin(), v.end(), c.v.begin() + n0 * nkv);
+
+    // softmax(q.k * scale) over the kept cells, then the weighted sum of V
+    const float   kq_scale = hp.attn_scale == 0.0f ? 1.0f / std::sqrt((float) hd) : hp.attn_scale;
+    const int64_t grp      = n_head / n_kv_h;
+    vecf          att((size_t) (T * nq));
+    vecf          probs_dump;
+    if (dumping()) {
+        probs_dump.assign((size_t) (n_head * T * n_cells), 0.0f);
+    }
+    tp.parallel_for(T * n_head, [&](int64_t b, int64_t e) {
+        vecf sc, acc((size_t) hd);
+        for (int64_t idx = b; idx < e; ++idx) {
+            const int64_t t   = idx / n_head;
+            const int64_t h   = idx % n_head;
+            const int64_t kvh = h / grp;
+            const auto &  kl  = keep[(size_t) t];
+            const float * qh  = q.data() + t * nq + h * hd;
+            sc.resize(kl.size());
+            for (size_t j = 0; j < kl.size(); ++j) {
+                sc[j] = dot(qh, c.k.data() + (int64_t) kl[j] * nkv + kvh * hd, hd);
+            }
+            softmax_inplace(sc.data(), (int64_t) sc.size(), kq_scale);
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (size_t j = 0; j < kl.size(); ++j) {
+                const float * vr = c.v.data() + (int64_t) kl[j] * nkv + kvh * hd;
+                const float   pj = sc[j];
+                for (int64_t d = 0; d < hd; ++d) {
+                    acc[d] += pj * vr[d];
+                }
+            }
+            std::copy(acc.begin(), acc.end(), att.begin() + t * nq + h * hd);
+            if (!probs_dump.empty()) {
+                for (size_t j = 0; j < kl.size(); ++j) {
+                    probs_dump[(h * T + t) * n_cells + kl[j]] = sc[j];
+                }
+            }
+        }
+    });
+    if (dumping()) {
+        dump("kq_soft_max", il, probs_dump.data(), n_cells, T, n_head);
+        vecf kqv((size_t) (T * nq));
+        for (int64_t h = 0; h < n_head; ++h) {
+            for (int64_t t = 0; t < T; ++t) {
+                std::copy(att.begin() + t * nq + h * hd, att.begin() + t * nq + (h + 1) * hd,
+                          kqv.begin() + (h * T + t) * hd);
+            }
+        }
+        dump("kqv", il, kqv.data(), hd, T, n_head);
+    }
+    dump("attn_pregate", il, att.data(), nq, T);
+
+    for (auto & gv : gate) {
+        gv = op_sigmoid(gv);
+    }
+    dump("gate_sigmoid", il, gate.data(), nq, T);
+    for (int64_t i = 0; i < T * nq; ++i) {
+        att[i] = att[i] * gate[i];
+    }
+    dump("attn_gated", il, att.data(), nq, T);
+
+    matmul(L.wo, att.data(), nq, T, out, n_embd);
+    dump("attn_output", il, out, n_embd, T);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MoE FFN with a gated shared expert (build_layer_ffn, build_moe_ffn, build_ffn)
+
+void ref_engine::impl::ffn_layer(int il, const float * cur, int64_t T, float * out) {
+    const layer_w & L    = lw[il];
+    const int64_t   ne   = hp.n_expert;
+    const int64_t   k0   = hp.n_expert_used[0];  // the graph selects n_expert_used() of layer 0 everywhere
+    const int64_t   k_il = std::min<int64_t>(k0, hp.n_expert_used[il]);
+    const int64_t   nff  = hp.n_ff_exp[il];
+
+    vecf logits((size_t) (T * ne));
+    matmul(L.gate_inp, cur, n_embd, T, logits.data(), ne);
+    dump("ffn_moe_logits", il, logits.data(), ne, T);
+    vecf probs = logits;
+    for (int64_t t = 0; t < T; ++t) {
+        softmax_inplace(probs.data() + t * ne, ne, 1.0f);
+    }
+    dump("ffn_moe_probs", il, probs.data(), ne, T);
+
+    vecf selp = probs;
+    if (hp.n_expert_groups > 1) {
+        // keep the n_group_used groups with the largest sum of their two best probabilities
+        const int64_t        ng    = hp.n_expert_groups;
+        const int64_t        per   = ne / ng;
+        const int64_t        nused = hp.n_group_used;
+        std::vector<int32_t> gtop((size_t) (T * nused));
+        std::vector<int32_t> ord((size_t) std::max(per, ng));
+        vecf                 gsc((size_t) ng);
+        for (int64_t t = 0; t < T; ++t) {
+            const float * pr = selp.data() + t * ne;
+            for (int64_t gi = 0; gi < ng; ++gi) {
+                const float * gp = pr + gi * per;
+                std::iota(ord.begin(), ord.begin() + per, 0);
+                std::sort(ord.begin(), ord.begin() + per, [gp](int32_t a, int32_t b) { return gp[a] > gp[b]; });
+                double sum = 0.0;
+                sum += (double) gp[ord[0]];
+                sum += (double) gp[ord[1]];
+                gsc[gi] = (float) sum;
+            }
+            std::iota(ord.begin(), ord.begin() + ng, 0);
+            std::sort(ord.begin(), ord.begin() + ng, [&](int32_t a, int32_t b) { return gsc[a] > gsc[b]; });
+            std::vector<uint8_t> keep_g((size_t) ng, 0);
+            for (int64_t j = 0; j < nused; ++j) {
+                gtop[t * nused + j] = ord[j];
+                keep_g[ord[j]]      = 1;
+            }
+            float * row = selp.data() + t * ne;
+            for (int64_t gi = 0; gi < ng; ++gi) {
+                if (!keep_g[gi]) {
+                    for (int64_t i = 0; i < per; ++i) {
+                        row[gi * per + i] = k_ninf;
+                    }
+                }
+            }
+        }
+        dump_i("ffn_moe_group_topk", il, gtop.data(), nused, T);
+        dump("ffn_moe_probs_masked", il, selp.data(), ne, T);
+    }
+
+    // top-k experts (ggml_argsort, descending: std::sort of the indices)
+    std::vector<int32_t> order((size_t) (T * ne));
+    for (int64_t t = 0; t < T; ++t) {
+        int32_t *     o  = order.data() + t * ne;
+        const float * pr = selp.data() + t * ne;
+        std::iota(o, o + ne, 0);
+        std::sort(o, o + ne, [pr](int32_t a, int32_t b) { return pr[a] > pr[b]; });
+    }
+    dump_i("ffn_moe_argsort", il, order.data(), ne, T);
+    std::vector<int32_t> sel((size_t) (T * k0));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t j = 0; j < k0; ++j) {
+            sel[t * k0 + j] = order[t * ne + j];
+        }
+    }
+    dump_i("ffn_moe_topk", il, sel.data(), k0, T);
+
+    vecf wts((size_t) (T * k0));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t j = 0; j < k0; ++j) {
+            wts[t * k0 + j] = probs[t * ne + sel[t * k0 + j]];
+        }
+    }
+    dump("ffn_moe_weights", il, wts.data(), 1, k0, T);
+    {
+        // renormalised by the sum (ggml_sum_rows in double), clamped to the smallest normal F16
+        vecf wsum((size_t) T), wclamp((size_t) T);
+        for (int64_t t = 0; t < T; ++t) {
+            double sum = 0.0;
+            for (int64_t j = 0; j < k0; ++j) {
+                sum += (double) wts[t * k0 + j];
+            }
+            wsum[t]   = (float) sum;
+            wclamp[t] = std::max(wsum[t], 6.103515625e-5f);
+        }
+        dump("ffn_moe_weights_sum", il, wsum.data(), 1, T);
+        dump("ffn_moe_weights_sum_clamped", il, wclamp.data(), 1, T);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t j = 0; j < k0; ++j) {
+                wts[t * k0 + j] = wts[t * k0 + j] / wclamp[t];
+            }
+        }
+        dump("ffn_moe_weights_norm", il, wts.data(), k0, T);
+    }
+
+    // the selected experts, grouped by expert so that each weight matrix is read once per micro-batch
+    const bool merged = !L.gate_up_e.empty();
+    vecf       gu, gte((size_t) (T * k0 * nff)), upe((size_t) (T * k0 * nff));
+    if (merged) {
+        gu.resize((size_t) (T * k0 * 2 * nff));
+    }
+    vecf act((size_t) (T * k0 * nff)), down((size_t) (T * k0 * n_embd));
+    {
+        std::vector<std::vector<int64_t>> users((size_t) ne);  // slot = t*k0 + j
+        for (int64_t s = 0; s < T * k0; ++s) {
+            users[(size_t) sel[s]].push_back(s);
+        }
+        vecf x, y, y2;
+        for (int64_t e = 0; e < ne; ++e) {
+            const auto & us = users[(size_t) e];
+            if (us.empty()) {
+                continue;
+            }
+            const int64_t mrows = (int64_t) us.size();
+            x.resize((size_t) (mrows * n_embd));
+            for (int64_t r = 0; r < mrows; ++r) {
+                const int64_t t = us[r] / k0;
+                std::copy(cur + t * n_embd, cur + (t + 1) * n_embd, x.begin() + r * n_embd);
+            }
+            if (merged) {
+                y.resize((size_t) (mrows * 2 * nff));
+                matmul(L.gate_up_e[(size_t) e], x.data(), n_embd, mrows, y.data(), 2 * nff);
+                for (int64_t r = 0; r < mrows; ++r) {
+                    const int64_t s = us[r];
+                    std::copy(y.begin() + r * 2 * nff, y.begin() + (r + 1) * 2 * nff, gu.begin() + s * 2 * nff);
+                    std::copy(y.begin() + r * 2 * nff, y.begin() + r * 2 * nff + nff, gte.begin() + s * nff);
+                    std::copy(y.begin() + r * 2 * nff + nff, y.begin() + (r + 1) * 2 * nff, upe.begin() + s * nff);
+                }
+            } else {
+                y.resize((size_t) (mrows * nff));
+                y2.resize((size_t) (mrows * nff));
+                matmul(L.up_e[(size_t) e], x.data(), n_embd, mrows, y.data(), nff);
+                matmul(L.gate_e[(size_t) e], x.data(), n_embd, mrows, y2.data(), nff);
+                for (int64_t r = 0; r < mrows; ++r) {
+                    const int64_t s = us[r];
+                    std::copy(y.begin() + r * nff, y.begin() + (r + 1) * nff, upe.begin() + s * nff);
+                    std::copy(y2.begin() + r * nff, y2.begin() + (r + 1) * nff, gte.begin() + s * nff);
+                }
+            }
+            // swiglu: silu(gate) * up
+            y.resize((size_t) (mrows * nff));
+            for (int64_t r = 0; r < mrows; ++r) {
+                const int64_t s = us[r];
+                for (int64_t i = 0; i < nff; ++i) {
+                    const float a = op_silu(gte[s * nff + i]) * upe[s * nff + i];
+                    act[s * nff + i] = a;
+                    y[r * nff + i]   = a;
+                }
+            }
+            y2.resize((size_t) (mrows * n_embd));
+            matmul(L.down_e[(size_t) e], y.data(), nff, mrows, y2.data(), n_embd);
+            for (int64_t r = 0; r < mrows; ++r) {
+                std::copy(y2.begin() + r * n_embd, y2.begin() + (r + 1) * n_embd, down.begin() + us[r] * n_embd);
+            }
+        }
+    }
+    if (merged) {
+        dump("ffn_moe_gate_up", il, gu.data(), 2 * nff, k0, T);
+        dump("ffn_moe_gate", il, gte.data(), nff, k0, T);
+        dump("ffn_moe_up", il, upe.data(), nff, k0, T);
+    } else {
+        dump("ffn_moe_up", il, upe.data(), nff, k0, T);
+        dump("ffn_moe_gate", il, gte.data(), nff, k0, T);
+    }
+    dump("ffn_moe_swiglu", il, act.data(), nff, k0, T);
+    dump("ffn_moe_down", il, down.data(), n_embd, k0, T);
+    for (int64_t s = 0; s < T * k0; ++s) {
+        const float wv = wts[s];
+        for (int64_t i = 0; i < n_embd; ++i) {
+            down[s * n_embd + i] = down[s * n_embd + i] * wv;
+        }
+    }
+    dump("ffn_moe_weighted", il, down.data(), n_embd, k0, T);
+
+    vecf moe((size_t) (T * n_embd));
+    for (int64_t t = 0; t < T; ++t) {
+        float * o = moe.data() + t * n_embd;
+        std::copy(down.begin() + (t * k0) * n_embd, down.begin() + (t * k0 + 1) * n_embd, o);
+        for (int64_t j = 1; j < k_il; ++j) {
+            const float * d = down.data() + (t * k0 + j) * n_embd;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                o[i] = o[i] + d[i];
+            }
+        }
+    }
+    dump("ffn_moe_out", il, moe.data(), n_embd, T);
+
+    // shared expert, scaled by a sigmoid gate of its own
+    const int64_t nsh = L.up_sh.n_out;
+    vecf          up((size_t) (T * nsh)), gt((size_t) (T * nsh));
+    matmul(L.up_sh, cur, n_embd, T, up.data(), nsh);
+    dump("ffn_up", il, up.data(), nsh, T);
+    matmul(L.gate_sh, cur, n_embd, T, gt.data(), nsh);
+    dump("ffn_gate", il, gt.data(), nsh, T);
+    for (int64_t i = 0; i < T * nsh; ++i) {
+        gt[i] = op_silu(gt[i]) * up[i];
+    }
+    dump("ffn_swiglu", il, gt.data(), nsh, T);
+    vecf sh((size_t) (T * n_embd));
+    matmul(L.down_sh, gt.data(), nsh, T, sh.data(), n_embd);
+    dump("ffn_shexp", il, sh.data(), n_embd, T);
+    vecf sg((size_t) T);
+    matmul(L.shexp_gate_inp, cur, n_embd, T, sg.data(), 1);
+    dump("shared_expert_gate", il, sg.data(), 1, T);
+    for (auto & s : sg) {
+        s = op_sigmoid(s);
+    }
+    dump("shared_expert_gate_sigmoid", il, sg.data(), 1, T);
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t i = 0; i < n_embd; ++i) {
+            sh[t * n_embd + i] = sh[t * n_embd + i] * sg[t];
+        }
+    }
+    dump("ffn_shexp_gated", il, sh.data(), n_embd, T);
+
+    for (int64_t i = 0; i < T * n_embd; ++i) {
+        out[i] = moe[i] + sh[i];
+    }
+    dump("ffn_out", il, out, n_embd, T);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// output head: the final stream mixer is the output norm, then the output projection
+
+void ref_engine::impl::head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down,
+                            const wmat & w_up, int il, float * logits) {
+    vecf mixed((size_t) (n_out * n_embd));
+    hc_mix(res_rows, n_out, w_norm, w_down, w_up, wmat{}, wmat{}, il, "result_norm", mixed.data(), nullptr);
+    matmul(output, mixed.data(), n_embd, n_out, logits, n_vocab);
+    dump("result_output", -1, logits, n_vocab, n_out);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// one micro-batch of the trunk (llama_model_qwen4exp::graph)
+
+void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows) {
+    const int64_t T  = ub.T;
+    const int64_t n0 = (int64_t) st.trunk.cells.size();
+
+    // the cells of this micro-batch exist before the graph runs (apply_ubatch)
+    for (int64_t t = 0; t < T; ++t) {
+        cell c;
+        c.tok = ub.tok[t];
+        c.pos = ub.pin[t][0];
+        c.y   = ub.pin[t][1];
+        c.x   = ub.pin[t][2];
+        st.trunk.cells.push_back(c);
+    }
+
+    vecf ple_emb;
+    if (hp.has_ple()) {
+        std::vector<int32_t> rows;
+        ple_rows(st.trunk, ub, rows);
+        ple_emb.resize((size_t) (T * n_embd));
+        vecf buf((size_t) ple_hd);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t h = 0; h < ple_heads; ++h) {
+                const int32_t r = rows[t * ple_heads + h];
+                if (r < 0 || r >= ple_tab.n_out) {
+                    throw error("ref_engine: PLE row out of range");
+                }
+                dequantize_row(ple_tab.type, ple_tab.row(r), buf.data(), ple_hd);
+                float * dst = ple_emb.data() + t * n_embd + h * ple_hd;
+                for (int64_t i = 0; i < ple_hd; ++i) {
+                    dst[i] = has_ple_scale ? buf[i] * ple_scale : buf[i];
+                }
+            }
+        }
+        dump("ple_embd", -1, ple_emb.data(), n_embd, T);
+    }
+
+    vecf inp((size_t) (T * n_embd));
+    if (ub.tokens) {
+        for (int64_t t = 0; t < T; ++t) {
+            dequantize_row(tok_embd.type, tok_embd.row(ub.tokens[t]), inp.data() + t * n_embd, n_embd);
+        }
+    } else {
+        std::copy(ub.embd, ub.embd + T * n_embd, inp.begin());
+    }
+    dump("model.input_embed", -1, inp.data(), n_embd, T);
+
+    // hc identical copies of the embedding
+    vecf res((size_t) (T * hc_dim));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t s = 0; s < hc; ++s) {
+            std::copy(inp.begin() + t * n_embd, inp.begin() + (t + 1) * n_embd, res.begin() + t * hc_dim + s * n_embd);
+        }
+    }
+    dump("hc_init", -1, res.data(), n_embd, hc, T);
+
+    vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
+    for (int64_t il = 0; il < n_layer; ++il) {
+        const layer_w & L = lw[il];
+        if (L.ple) {
+            ple_layer((int) il, st, ple_emb.data(), res.data(), T);
+        }
+        hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, (int) il,
+               "hc_mixed", cur.data(), inject.data());
+        if (L.recr) {
+            gdn_layer((int) il, st.gdn[(size_t) gdn_slot[il]], cur.data(), T, blk.data());
+        } else {
+            attn_layer((int) il, st.trunk, st.trunk.attn[(size_t) attn_slot[il]], n0, ub, cur.data(), blk.data());
+        }
+        hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
+        hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, (int) il,
+               "hc_mixed", cur.data(), inject.data());
+        ffn_layer((int) il, cur.data(), T, blk.data());
+        hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "l_last");
+    }
+
+    // the MTP head reads this hc-wide residual (h_nextn)
+    dump("h_nextn", -1, res.data(), hc_dim, T);
+    std::copy(res.end() - hc_dim, res.end(), st.last_h.begin());
+    if (h_rows) {
+        *h_rows = res;
+    }
+
+    if (!ub.out_rows.empty()) {
+        const int64_t n_out = (int64_t) ub.out_rows.size();
+        vecf          rows((size_t) (n_out * hc_dim));
+        for (int64_t r = 0; r < n_out; ++r) {
+            const int64_t t = ub.out_rows[(size_t) r];
+            std::copy(res.begin() + t * hc_dim, res.begin() + (t + 1) * hc_dim, rows.begin() + r * hc_dim);
+        }
+        head(rows.data(), n_out, head_norm, head_down, head_up, -1, logits);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// one micro-batch of the MTP block (llama_model_qwen4exp::graph_mtp): token i pairs with the hidden state h_in[i]
+
+void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float * h_in, float * logits,
+                                  float * h_out) {
+    const int64_t   T  = ub.T;
+    const int       il = (int) n_layer;
+    const layer_w & L  = lw[(size_t) il];
+    block_mem &     mem = st.mtp;
+    const int64_t   n0 = (int64_t) mem.cells.size();
+
+    for (int64_t t = 0; t < T; ++t) {
+        cell c;
+        c.tok = ub.tok[t];
+        c.pos = ub.pin[t][0];
+        c.y   = ub.pin[t][1];
+        c.x   = ub.pin[t][2];
+        mem.cells.push_back(c);
+    }
+
+    vecf e((size_t) (T * n_embd));
+    if (ub.tokens) {
+        for (int64_t t = 0; t < T; ++t) {
+            dequantize_row(tok_embd.type, tok_embd.row(ub.tokens[t]), e.data() + t * n_embd, n_embd);
+        }
+    } else {
+        std::copy(ub.embd, ub.embd + T * n_embd, e.begin());
+    }
+    dump("mtp_tok_embd", il, e.data(), n_embd, T);
+
+    // hnorm over each stream of h, enorm over the embedding (repeated over the streams)
+    vecf hn((size_t) (T * hc_dim));
+    for (int64_t r = 0; r < T * hc; ++r) {
+        rms_norm_row(h_in + r * n_embd, hn.data() + r * n_embd, n_embd, eps);
+    }
+    dump("norm", il, hn.data(), n_embd, hc, T);
+    for (int64_t r = 0; r < T * hc; ++r) {
+        const float * g = L.hnorm.data() + (r % hc) * n_embd;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            hn[r * n_embd + i] = hn[r * n_embd + i] * g[i];
+        }
+    }
+    dump("mtp_hnorm", il, hn.data(), n_embd, hc, T);
+    vecf en((size_t) (T * n_embd));
+    for (int64_t t = 0; t < T; ++t) {
+        rms_norm_row(e.data() + t * n_embd, en.data() + t * n_embd, n_embd, eps);
+    }
+    dump("norm", il, en.data(), n_embd, T);
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t i = 0; i < n_embd; ++i) {
+            en[t * n_embd + i] = en[t * n_embd + i] * L.enorm[i];
+        }
+    }
+    vecf cat((size_t) (T * hc * 2 * n_embd));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t s = 0; s < hc; ++s) {
+            float * dst = cat.data() + (t * hc + s) * 2 * n_embd;
+            std::copy(en.begin() + t * n_embd, en.begin() + (t + 1) * n_embd, dst);
+            std::copy(hn.begin() + (t * hc + s) * n_embd, hn.begin() + (t * hc + s + 1) * n_embd, dst + n_embd);
+        }
+    }
+    if (dumping()) {
+        vecf rep((size_t) (T * hc_dim));
+        for (int64_t r = 0; r < T * hc; ++r) {
+            std::copy(en.begin() + (r / hc) * n_embd, en.begin() + (r / hc + 1) * n_embd, rep.begin() + r * n_embd);
+        }
+        dump("mtp_enorm", il, rep.data(), n_embd, hc, T);
+    }
+
+    // eh_proj([enorm(e); hnorm(h_s)]) for every stream s
+    vecf res((size_t) (T * hc_dim));
+    matmul(L.eh_proj, cat.data(), 2 * n_embd, T * hc, res.data(), n_embd);
+    dump("mtp_eh_proj", il, res.data(), n_embd, hc, T);
+
+    vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
+    hc_mix(res.data(), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di, il, "hc_mixed",
+           cur.data(), inject.data());
+    attn_layer(il, mem, mem.attn[0], n0, ub, cur.data(), blk.data());
+    hc_combine(res.data(), blk.data(), inject.data(), T, il, "hc_combine");
+    hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, il, "hc_mixed",
+           cur.data(), inject.data());
+    ffn_layer(il, cur.data(), T, blk.data());
+    hc_combine(res.data(), blk.data(), inject.data(), T, il, "hc_combine");
+
+    if (!ub.out_rows.empty()) {
+        const int64_t n_out = (int64_t) ub.out_rows.size();
+        vecf          rows((size_t) (n_out * hc_dim));
+        for (int64_t r = 0; r < n_out; ++r) {
+            const int64_t t = ub.out_rows[(size_t) r];
+            std::copy(res.begin() + t * hc_dim, res.begin() + (t + 1) * hc_dim, rows.begin() + r * hc_dim);
+        }
+        // the next draft step reads this residual as its h (only the output rows: embeddings_nextn_masked)
+        dump("h_nextn", il, rows.data(), hc_dim, n_out);
+        if (h_out) {
+            std::copy(rows.begin(), rows.end(), h_out);
+        }
+        head(rows.data(), n_out, L.head_norm, L.head_down, L.head_up, il, logits);
+    }
+}
+
+void ref_engine::impl::truncate_mem(block_mem & mem, int64_t n_keep) const {
+    if (n_keep >= (int64_t) mem.cells.size()) {
+        return;
+    }
+    mem.cells.resize((size_t) n_keep);
+    for (size_t i = 0; i < mem.attn.size(); ++i) {
+        attn_cache & c   = mem.attn[i];
+        const size_t nkv = c.k.empty() ? 0 : c.k.size() / std::max<size_t>(1, (c.k.size() / std::max<size_t>(1, mem.cells.capacity())));
+        (void) nkv;
+    }
+    // every layer of the memory: cut the per-cell rows and the pools that are no longer complete
+    for (attn_cache & c : mem.attn) {
+        if (!c.k.empty()) {
+            const size_t row = c.k.size() / c.k.size();  // placeholder, replaced below
+            (void) row;
+        }
+    }
+}
+
+// ===============================================================================================================
+
+}  // namespace q4

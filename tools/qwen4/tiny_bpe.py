@@ -92,7 +92,7 @@ BOS_TOKEN = "<|endoftext|>"
 IMAGE_TOKEN = "<|image_pad|>"
 
 # Training text: English, Portuguese, Chinese, Japanese, a little Russian and Hindi, code,
-# numbers, emoji and whitespace runs. Kept in NFC.
+# numbers, emoji and whitespace runs; precomposed text plus a few decomposed combining marks.
 CORPUS = "\n".join((
     "The quick brown fox jumps over the lazy dog. The five boxing wizards jump quickly.",
     "In the beginning there was a small model, and the model learned to read and to write.",

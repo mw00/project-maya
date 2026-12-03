@@ -29,8 +29,8 @@
 // The bias comes before the penalties (c1ba741d pushes it ahead of the list), which matters for a biased token that
 // is also penalised: (logit + bias) / repeat_penalty, not logit / repeat_penalty + bias. top_p and min_p see the
 // distribution at temperature 1: the temperature only reshapes the tokens they keep.
-// GREEDY (temperature <= 0, or one so small that 1 / temperature overflows): the largest logit after steps 1-2,
-// the lowest id winning a tie; steps 3-7 do not change it and no draw is made.
+// GREEDY (temperature <= 0): the largest logit after steps 1-2, the lowest id winning a tie; steps 3-7 do not
+// change it and no draw is made. A temperature of +inf draws uniformly from what steps 3-5 keep.
 //
 // SAME SEED + SAME LOGITS = SAME TOKEN, on every OS and compiler (same parameters and history):
 //   - the generator is xoshiro256** (Blackman and Vigna, public domain) seeded with splitmix64: integer-only;

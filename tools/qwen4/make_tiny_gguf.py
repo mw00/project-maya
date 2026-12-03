@@ -60,7 +60,10 @@ QUANT_SOURCE = "q4tiny-wide"
 
 # merged tensors the converter can write (the first three by default, gate_up_exps with
 # --fuse-gate-up-exps)
-M_QKV_GATE, M_BETA_ALPHA, M_DOWN_INJECT, M_GATE_UP_EXPS = "attn_qkv_gate", "ssm_beta_alpha", "hc_down_inject", "ffn_gate_up_exps"
+M_QKV_GATE = "attn_qkv_gate"          # attn_qkv | attn_gate, linear-attention layers
+M_BETA_ALPHA = "ssm_beta_alpha"        # ssm_beta | ssm_alpha, linear-attention layers
+M_DOWN_INJECT = "hc_down_inject"       # hc_{attn,ffn}_down | hc_{attn,ffn}_inject, every layer
+M_GATE_UP_EXPS = "ffn_gate_up_exps"    # ffn_gate_exps | ffn_up_exps
 CONVERTER_DEFAULT_MERGES = (M_QKV_GATE, M_BETA_ALPHA, M_DOWN_INJECT)
 
 VARIANTS: dict[str, dict] = {
@@ -239,52 +242,53 @@ class Spec:
         if ple is not None:
             add("per_layer_token_embd.weight", (self.ple_head_dim, ple["rows"]), "table")
 
+        def hc_module(p: str, mod: str) -> None:
+            add(p + f"hc_{mod}_norm.weight", hc_norm, "norm")
+            if self.merged(M_DOWN_INJECT):
+                add(p + f"hc_{mod}_down_inject.weight", (self.hc_dim, c["hc_lr"] + H))
+            else:
+                add(p + f"hc_{mod}_down.weight", (self.hc_dim, c["hc_lr"]))
+                add(p + f"hc_{mod}_inject.weight", (self.hc_dim, H))
+            add(p + f"hc_{mod}_up.weight", (c["hc_lr"], self.hc_dim))
+
         for il in range(self.n_all):
             p = f"blk.{il}."
-            for mod in ("attn", "ffn"):
-                add(p + f"hc_{mod}_norm.weight", hc_norm, "norm")
-                if self.merged(M_DOWN_INJECT):
-                    add(p + f"hc_{mod}_down_inject.weight", (self.hc_dim, c["hc_lr"] + H))
+            hc_module(p, "attn")
+            if self.recurrent[il]:
+                if self.merged(M_QKV_GATE):
+                    add(p + "attn_qkv_gate.weight", (D, self.conv_dim + self.value_dim))
                 else:
-                    add(p + f"hc_{mod}_down.weight", (self.hc_dim, c["hc_lr"]))
-                    add(p + f"hc_{mod}_inject.weight", (self.hc_dim, H))
-                add(p + f"hc_{mod}_up.weight", (c["hc_lr"], self.hc_dim))
-                if mod == "ffn":
-                    break
-                if self.recurrent[il]:
-                    if self.merged(M_QKV_GATE):
-                        add(p + "attn_qkv_gate.weight", (D, self.conv_dim + self.value_dim))
-                    else:
-                        add(p + "attn_qkv.weight", (D, self.conv_dim))
-                        add(p + "attn_gate.weight", (D, self.value_dim))
-                    add(p + "ssm_conv1d.weight", (c["conv"], self.conv_dim), "conv")
-                    add(p + "ssm_dt.bias", (c["dt_rank"],), "dt_bias")
-                    add(p + "ssm_a", (c["dt_rank"],), "ssm_a")
-                    if self.merged(M_BETA_ALPHA):
-                        add(p + "ssm_beta_alpha.weight", (D, 2 * c["dt_rank"]))
-                    else:
-                        add(p + "ssm_beta.weight", (D, c["dt_rank"]))
-                        add(p + "ssm_alpha.weight", (D, c["dt_rank"]))
-                    add(p + "ssm_norm.weight", (c["state"],), "norm")
-                    add(p + "ssm_out.weight", (self.value_dim, D))
+                    add(p + "attn_qkv.weight", (D, self.conv_dim))
+                    add(p + "attn_gate.weight", (D, self.value_dim))
+                add(p + "ssm_conv1d.weight", (c["conv"], self.conv_dim), "conv")
+                add(p + "ssm_dt.bias", (c["dt_rank"],), "dt_bias")
+                add(p + "ssm_a", (c["dt_rank"],), "ssm_a")
+                if self.merged(M_BETA_ALPHA):
+                    add(p + "ssm_beta_alpha.weight", (D, 2 * c["dt_rank"]))
                 else:
-                    add(p + "attn_q.weight", (D, 2 * hd * nh))
-                    add(p + "attn_k.weight", (D, hd * nkv))
-                    add(p + "attn_v.weight", (D, hd * nkv))
-                    add(p + "attn_output.weight", (hd * nh, D))
-                    add(p + "attn_q_norm.weight", (hd,), "norm")
-                    add(p + "attn_k_norm.weight", (hd,), "norm")
-                    add(p + "indexer.q_proj.weight", (D, c["idx_heads"] * c["idx_dim"]))
-                    add(p + "indexer.k_proj.weight", (D, c["idx_dim"]))
-                    add(p + "indexer.q_norm.weight", (c["idx_dim"],), "norm")
-                    add(p + "indexer.k_norm.weight", (c["idx_dim"],), "norm")
-                if ple is not None and il == ple["layer"]:
-                    add(p + "ple_key.weight", (D, self.hc_dim))
-                    add(p + "ple_value.weight", (D, D))
-                    add(p + "ple_norm_key.weight", (self.hc_dim,), "norm")
-                    add(p + "ple_norm_query.weight", (self.hc_dim,), "norm")
-                    add(p + "ple_norm_conv.weight", (self.hc_dim,), "norm")
-                    add(p + "ple_conv1d.weight", (ple["kernel"], self.hc_dim), "conv")
+                    add(p + "ssm_beta.weight", (D, c["dt_rank"]))
+                    add(p + "ssm_alpha.weight", (D, c["dt_rank"]))
+                add(p + "ssm_norm.weight", (c["state"],), "norm")
+                add(p + "ssm_out.weight", (self.value_dim, D))
+            else:
+                add(p + "attn_q.weight", (D, 2 * hd * nh))
+                add(p + "attn_k.weight", (D, hd * nkv))
+                add(p + "attn_v.weight", (D, hd * nkv))
+                add(p + "attn_output.weight", (hd * nh, D))
+                add(p + "attn_q_norm.weight", (hd,), "norm")
+                add(p + "attn_k_norm.weight", (hd,), "norm")
+                add(p + "indexer.q_proj.weight", (D, c["idx_heads"] * c["idx_dim"]))
+                add(p + "indexer.k_proj.weight", (D, c["idx_dim"]))
+                add(p + "indexer.q_norm.weight", (c["idx_dim"],), "norm")
+                add(p + "indexer.k_norm.weight", (c["idx_dim"],), "norm")
+            if ple is not None and il == ple["layer"]:
+                add(p + "ple_key.weight", (D, self.hc_dim))
+                add(p + "ple_value.weight", (D, D))
+                add(p + "ple_norm_key.weight", (self.hc_dim,), "norm")
+                add(p + "ple_norm_query.weight", (self.hc_dim,), "norm")
+                add(p + "ple_norm_conv.weight", (self.hc_dim,), "norm")
+                add(p + "ple_conv1d.weight", (ple["kernel"], self.hc_dim), "conv")
+            hc_module(p, "ffn")
             if E == 0:
                 add(p + "ffn_gate.weight", (D, c["n_ff"]))
                 add(p + "ffn_up.weight", (D, c["n_ff"]))
