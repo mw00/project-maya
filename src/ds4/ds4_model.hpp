@@ -115,8 +115,8 @@ struct FeedPlan {
     int64_t at = -1;
     int n = 0, logits_rows = 0, slot = -1;
     std::vector<int> ends;
-    int skip = -1, cut_k = 0, cut_r = 0;
-    std::vector<int> cone;   // (the cone: the row each layer from `skip` on starts at, later layer by layer; empty: the cut)
+    int skip = -1, cut_k = 0, cut_r = 0;   // (skip: the skip's first layer visit)
+    std::vector<int> cone;   // (the cone: the row each visit from `skip` on starts at, later visit by visit; empty: the cut)
 };
 
 struct Stats {

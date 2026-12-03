@@ -852,10 +852,10 @@ struct Chunk {
     int S = 0;                               // staging slots, stage_stride apart
     std::vector<int64_t> stage_item;         // staging slot -> the item last read into it (-1: none)
     std::vector<cudaEvent_t> stage_ev, ring_fill, ring_free;   // a staging slot's DMA out; a ring slot's DMA in, its use
-    int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
+    int spec_k = -1, spec_v = -1, n_spec = 0;   // the likely items queued last: (chunk, visit), how many, from where
     size_t spec_begin = 0;
-    std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
-    int fl_yoco = -1;                        // Run::yoco / ck / cr: what a layer's chunk streams for
+    std::vector<int> fl_vis, fl_T;           // the device's trunk visits (vis indices) in order; the chunk sizes
+    int fl_yoco = -1;                        // Run::yoco / ck / cr: what a visit's chunk streams for
     std::vector<int> fl_ck, fl_cr;
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
@@ -1163,7 +1163,7 @@ struct Model::Impl {
     Geo g;
     std::vector<Dev> devs;
     std::vector<Layer> L;
-    std::vector<int> vis;   // the trunk's layer visits a window runs, in order (layer ids)
+    std::vector<int> vis;   // the trunk's layer visits a window or a chunk runs, in order (layer ids)
     std::vector<int> vis_pass;   // (a looped core) each visit's pass, 0 outside the core
     // --loop-adapter: the adapter's numbers, the passes a window runs (1: the stock model), the entries on the trunk's GPU
     loop::Adapter lp;
@@ -1282,7 +1282,7 @@ struct Model::Impl {
     static constexpr int kWarmRows = 32;     // (warm_after: the run's last rows whose picks it reads ahead)
     static constexpr int kPickMax = 2048;   // (from here on the flow: windows' work grows with every 16 tokens)
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
-    std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
+    std::atomic<int> lm_layers{0};           // (layer-major) the visits every chunk went through
     WinPlan wplan;
     int head_dev = 0;
     x3::Mat head;
@@ -6284,9 +6284,9 @@ struct Model::Impl {
     }
 
     // a device's streamed experts: batches of ring_n / kParts of each of its layers' CPU-lane experts, chunk by chunk
-    // in layer order; the copies run at most kParts batches ahead of the compute
+    // in visit order; the copies run at most kParts batches ahead of the compute
     struct Batch {
-        int k = 0, il = 0, j0 = 0, n = 0;   // chunk, layer, its host_list range
+        int k = 0, il = 0, v = 0, j0 = 0, n = 0;   // chunk, layer, visit, its host_list range
     };
     struct Streamer {
         std::vector<Batch> b;
@@ -6303,7 +6303,7 @@ struct Model::Impl {
                          (unsigned long long) prefill.vram_picks, (unsigned long long) prefill.unique_uses,
                          (unsigned long long) prefill.vram_unique_uses, (unsigned long long) streamed_bytes);
         }
-        int routed_layer = -1, routed_chunk = -1;
+        int routed_v = -1, routed_chunk = -1;   // (the visit whose routing routed_bounds holds)
         std::vector<char> skip_k;   // chunk k's streams only its picks (skip_unpicked_rows)
         bool skips(int k) const { return k >= 0 && (size_t) k < skip_k.size() && skip_k[(size_t) k]; }
         // chunk k skips only because the ring is shallow (its rows are more than skip_unpicked_rows): a layer's first
@@ -6492,12 +6492,12 @@ struct Model::Impl {
             //  routing is known the rest skip their unpicked experts. The same slots, batches and sums: an expert no
             //  row picked adds nothing, copied or not)
             const bool skip_unpicked = S.skips(bt.k);
-            if (skip_unpicked && (bt.il != S.routed_layer || bt.k != S.routed_chunk) && !S.spec(bt.k)) break;
+            if (skip_unpicked && (bt.v != S.routed_v || bt.k != S.routed_chunk) && !S.spec(bt.k)) break;
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
             // Preserve the original virtual slots, batches and accumulation order.
             const auto picked = [&](int i) {
-                if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
+                if (!skip_unpicked || bt.v != S.routed_v || bt.k != S.routed_chunk) return true;
                 const size_t v = (size_t) l0.pv_n + bt.j0 + i;   // (the streamed ones' virtual slots: from pv_n - slots lent
                                                                   //  to a prompt's buffers stream too, plan_streams)
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
@@ -6791,7 +6791,7 @@ struct Model::Impl {
         it.left.store(in_ram && copy_mode ? 3 * NH : 3, std::memory_order_relaxed);
         ++(in_ram ? c.it_ram : hit ? c.it_lc : from_helper ? c.it_helper : c.it_file);
     }
-    // the likely experts of (chunk k, layer il) for T tokens, first in its stream: the CPU lane's experts whose chance
+    // the likely experts of (chunk k, visit v) for T tokens, first in its stream: the CPU lane's experts whose chance
     // to be picked at least once, 1 - (1 - share)^(picks), is at least DS4_SPEC_Q (0.9: the reads are what takes the
     // time, an unpicked one costs a whole read, and the routing is known a few ms after the layer before is done -
     // early reads pay where a chunk's long attention keeps the disk otherwise idle, and there nearly every expert is
@@ -6800,13 +6800,14 @@ struct Model::Impl {
     // rest of its picks are streamed in)
     // (a tensor-parallel group's members each decide their own stream and virtual slots - the same, from the same
     // profile and the same routing - and each reads only its part of every expert)
-    void flow_spec(Chunk& c, int k, int il, int T) {
+    void flow_spec(Chunk& c, int k, int v, int T) {
         static const double spec_q = std::getenv("DS4_SPEC_Q") ? std::atof(std::getenv("DS4_SPEC_Q")) : 0.9;
-        Layer& l = L[(size_t) il];
+        Layer& l = L[(size_t) vis[(size_t) v]];
+        const int il = l.il;
         const int mi = flow_mi(c, l);
         int* vs = member(l, mi).vs_pin;
         c.spec_k = k;
-        c.spec_il = il;
+        c.spec_v = v;
         c.spec_begin = c.base + c.items.size();
         // (the likely ones lead the layer's virtual slots, and the experts' outputs are summed in that order: with
         //  --no-expert-cache from the profile as loaded, not the hits this process added since)
@@ -6858,44 +6859,44 @@ struct Model::Impl {
             if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
         }
     }
-    // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
-    // long prompt's skip leaves out its early chunks' layers from Run::yoco on (kv_only there: no experts)
-    bool flow_next(const Chunk& c, int k, int il, int& k2, int& il2) const {
-        while (flow_next1(c, k, il, k2, il2)) {
-            if (c.fl_yoco < 0 || il2 < c.fl_yoco || k2 >= c.fl_ck[(size_t) il2]) return true;
+    // the next (chunk, visit) of the device after (k, v) in the run's order that streams experts (false: none) - a
+    // long prompt's skip leaves out its early chunks' visits from Run::yoco on (kv_only there: no experts)
+    bool flow_next(const Chunk& c, int k, int v, int& k2, int& v2) const {
+        while (flow_next1(c, k, v, k2, v2)) {
+            if (c.fl_yoco < 0 || v2 < c.fl_yoco || k2 >= c.fl_ck[(size_t) v2]) return true;
             k = k2;
-            il = il2;
+            v = v2;
         }
         return false;
     }
-    // the rows chunk k runs layer il on (a long prompt's skip: the layer's cut chunk's from its cut row on, from the
-    // yoco layer on)
-    static int fl_rows(const Chunk& c, int k, int il) {
+    // the rows chunk k runs visit v on (a long prompt's skip: the visit's cut chunk's from its cut row on, from the
+    // yoco layer's visit on)
+    static int fl_rows(const Chunk& c, int k, int v) {
         const int T = c.fl_T[(size_t) k];
-        return c.fl_yoco >= 0 && il >= c.fl_yoco && k == c.fl_ck[(size_t) il] ? T - c.fl_cr[(size_t) il] : T;
+        return c.fl_yoco >= 0 && v >= c.fl_yoco && k == c.fl_ck[(size_t) v] ? T - c.fl_cr[(size_t) v] : T;
     }
-    bool flow_next1(const Chunk& c, int k, int il, int& k2, int& il2) const {
-        const auto it = std::find(c.fl_layers.begin(), c.fl_layers.end(), il);
-        const size_t i = (size_t) (it - c.fl_layers.begin());
-        if (c.lm) {   // (layer-major: the layer's next chunk, then the next layer's first)
+    bool flow_next1(const Chunk& c, int k, int v, int& k2, int& v2) const {
+        const auto it = std::find(c.fl_vis.begin(), c.fl_vis.end(), v);
+        const size_t i = (size_t) (it - c.fl_vis.begin());
+        if (c.lm) {   // (layer-major: the visit's next chunk, then the next visit's first)
             if (k + 1 < (int) c.fl_T.size()) {
                 k2 = k + 1;
-                il2 = il;
+                v2 = v;
                 return true;
             }
-            if (i + 1 >= c.fl_layers.size()) return false;
+            if (i + 1 >= c.fl_vis.size()) return false;
             k2 = 0;
-            il2 = c.fl_layers[i + 1];
+            v2 = c.fl_vis[i + 1];
             return true;
         }
-        if (i + 1 < c.fl_layers.size()) {
+        if (i + 1 < c.fl_vis.size()) {
             k2 = k;
-            il2 = c.fl_layers[i + 1];
+            v2 = c.fl_vis[i + 1];
             return true;
         }
-        if (k + 1 < (int) c.fl_T.size() && !c.fl_layers.empty()) {
+        if (k + 1 < (int) c.fl_T.size() && !c.fl_vis.empty()) {
             k2 = k + 1;
-            il2 = c.fl_layers[0];
+            v2 = c.fl_vis[0];
             return true;
         }
         return false;
@@ -7070,20 +7071,21 @@ struct Model::Impl {
         }
         return true;
     }
-    // layer L0 of chunk k routed (bounds b, the device's copy d_bounds): its streamed experts as they land, the VRAM
-    // ones in shares between them (the device works while the reads run)
-    bool flow_layer(Dev& d, Chunk& c, Layer& L0, int mi, int k, int T, const std::vector<int>& b, std::string& err,
-                    const std::vector<char>* rh_vt = nullptr) {   // (rh_vt: the slots a helper engine takes, not run here)
+    // layer L0 of chunk k routed at visit v (bounds b, the device's copy d_bounds): its streamed experts as they land,
+    // the VRAM ones in shares between them (the device works while the reads run); rh_vt: the slots a helper engine
+    // takes, not run here
+    bool flow_layer(Dev& d, Chunk& c, Layer& L0, int mi, int k, int v, int T, const std::vector<int>& b,
+                    std::string& err, const std::vector<char>* rh_vt = nullptr) {
         cudaStream_t s = d.st;
         const Layer& vx = member(L0, mi);   // (a member's: its part of each VRAM expert, L0's slots)
-        if (c.spec_k != k || c.spec_il != L0.il) {
+        if (c.spec_k != k || c.spec_v != v) {
             err = "the prompt path's expert stream is out of step (layer " + std::to_string(L0.il) + ")";
             return false;
         }
         flow_rest(c, k, L0.il, b);
         const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
-        int k2 = 0, il2 = 0;
-        if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+        int k2 = 0, v2 = 0;
+        if (flow_next(c, k, v, k2, v2)) flow_spec(c, k2, v2, fl_rows(c, k2, v2));
         const size_t R = (size_t) c.ring_n, bmax = std::max<size_t>(1, R / 2);
         int v_done = 0;
         while (c.n_comp < le) {
@@ -19323,11 +19325,12 @@ struct Model::Impl {
         else allreduce(buf, n, ab, mi, ++c.arb_seq, d.xcnt, s);
     }
 
-    // layer L0 for a chunk of T tokens at p0 as group member mi: layer()'s arithmetic over the chunk's rows (the
-    // projections as GEMMs, the attention and the indexer in slabs, the routed experts as sorted rows: the VRAM ones in
-    // place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what the layers
-    // after it read of these rows - its compressed KV and index keys - and nothing of its own attention or experts
-    bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
+    // layer L0 at visit v for a chunk of T tokens at p0 as group member mi: layer()'s arithmetic over the chunk's rows
+    // (the projections as GEMMs, the attention and the indexer in slabs, the routed experts as sorted rows: the VRAM
+    // ones in place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what
+    // the layers after it read of these rows - its compressed KV and index keys - and nothing of its own attention or
+    // experts
+    bool layer_chunk(Layer& L0, int mi, int v, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
                      bool kv_only = false) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
@@ -19708,7 +19711,7 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
-            if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
+            if (!flow_layer(d, c, L0, mi, wp.k, v, T, b, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)))
                 return false;
             if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
@@ -19733,13 +19736,13 @@ struct Model::Impl {
         // in shares between them (the device works while the copies run)
         const int di = l.dev, P = Chunk::kParts;
         if (S.skips(wp.k)) {
-            S.routed_layer = L0.il;
+            S.routed_v = v;
             S.routed_chunk = wp.k;
             S.routed_bounds = b;
             if (!copy_ahead(d, c, S, di, err)) return false;
         }
         int nb = 0;
-        for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) ++nb;
+        for (size_t q = S.kp; q < S.b.size() && S.b[q].v == v && S.b[q].k == wp.k; ++q) ++nb;
         int v_done = 0;
         if (rhp) {   // (the lead's experts but the helper's, then its sums added; no streamed batches: host_list empty)
             if (!rh_p_lead(d, c, L0, l, b, rh_vt, 0, L0.pv_n, T, err) || !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err))
@@ -19836,17 +19839,17 @@ struct Model::Impl {
                     wp.snap_ix[wp.snap_n++] = (int) i;
                 }
         }
-        // a long prompt's skip (forward_chunks): layer il's cut (il >= yoco) at row cr[il] of chunk ck[il] - the
-        // chunks before the yoco layer's cut go through the layers before `yoco` and that layer as layer_chunk's
-        // kv_only (that chunk's rows before it the same); from the yoco layer on, a layer runs its cut chunk's rows from
-        // the cut on and the chunks after it - one cut for every layer, or the cone's, later layer by layer (plan_chunks)
-        // (yoco -1: no skip)
+        // a long prompt's skip (forward_chunks): visit v's cut (v >= yoco) at row cr[v] of chunk ck[v] - the chunks
+        // before the yoco visit's cut go through the visits before `yoco` and that one as layer_chunk's kv_only (that
+        // chunk's rows before it the same); from the yoco visit on, a visit runs its cut chunk's rows from the cut on
+        // and the chunks after it - one cut for every visit, or the cone's, later visit by visit (plan_chunks)
+        // (yoco -1: no skip; a visit: an index into Impl::vis)
         int yoco = -1;
-        std::vector<int> ck, cr;   // (by layer)
-        bool runs(int k, int il) const { return yoco < 0 || il <= yoco || k >= ck[(size_t) il]; }
-        bool kv_only(int k, int il) const { return yoco >= 0 && il == yoco && k < ck[(size_t) il]; }
-        int r0(int k, int il) const {   // the first row
-            return yoco >= 0 && il >= yoco && k == ck[(size_t) il] ? cr[(size_t) il] : 0;
+        std::vector<int> ck, cr;   // (by visit)
+        bool runs(int k, int v) const { return yoco < 0 || v <= yoco || k >= ck[(size_t) v]; }
+        bool kv_only(int k, int v) const { return yoco >= 0 && v == yoco && k < ck[(size_t) v]; }
+        int r0(int k, int v) const {   // the first row
+            return yoco >= 0 && v >= yoco && k == ck[(size_t) v] ? cr[(size_t) v] : 0;
         }
     };
     // Whole-prompt Engram read-ahead: fill the ordinary row cache in consumption order, independently of the two
@@ -19997,14 +20000,14 @@ struct Model::Impl {
     // layer L0 over chunk k per a long prompt's skip (Run): its kv_only, or its rows from Run::r0 on - the chunk's
     // buffers seen from that row (the yoco layer: its kv_only over the rows before it first)
     bool run_layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
-                   const Run& run, int k, int il) {
-        if (run.kv_only(k, il)) return layer_chunk(L0, mi, p0, T, wp, S, err, true);
-        const int r0 = run.r0(k, il);
-        if (r0 <= 0) return layer_chunk(L0, mi, p0, T, wp, S, err);
-        if (il == run.yoco) {
+                   const Run& run, int k, int v) {
+        if (run.kv_only(k, v)) return layer_chunk(L0, mi, v, p0, T, wp, S, err, true);
+        const int r0 = run.r0(k, v);
+        if (r0 <= 0) return layer_chunk(L0, mi, v, p0, T, wp, S, err);
+        if (v == run.yoco) {
             WinPlan w0 = wp;
             w0.snap_n = 0;
-            if (!layer_chunk(L0, mi, p0, r0, w0, S, err, true)) return false;
+            if (!layer_chunk(L0, mi, v, p0, r0, w0, S, err, true)) return false;
         }
         Chunk& c = *chunks[(size_t) member(L0, mi).dev];
         // (the chunk's state from row r0 on - its rows' places kept, so a layer of another cut reads them where they
@@ -20024,7 +20027,7 @@ struct Model::Impl {
                 w1.snap_t[w1.snap_n] = wp.snap_t[i] - r0;
                 w1.snap_ix[w1.snap_n++] = wp.snap_ix[i];
             }
-        const bool ok = layer_chunk(L0, mi, p0 + r0, T - r0, w1, S, err);
+        const bool ok = layer_chunk(L0, mi, v, p0 + r0, T - r0, w1, S, err);
         c.h = h0;
         c.pre = pre0;
         c.topk = topk0;
@@ -20033,8 +20036,8 @@ struct Model::Impl {
     }
 
     // layer-major (c.lm: a run of several chunks, device di every trunk layer, the flow set up by run_dev_chunks):
-    // layer after layer, each through all the chunks in order - a chunk's state to host memory after each of its
-    // layers and back before the next - so a layer's experts are read from the files once for the whole run (the
+    // visit after visit, each through all the chunks in order - a chunk's state to host memory after each of its
+    // visits and back before the next - so a layer's experts are read from the files once for the whole run (the
     // layer cache keeps what a chunk read for the chunks after it), where chunk after chunk reads them once a chunk
     bool run_dev_layers(int di, const Run& run, std::string& err, double stream_start) {
         Dev& d = devs[(size_t) di];
@@ -20047,10 +20050,10 @@ struct Model::Impl {
         // the Engram rows: (layer, chunk) after (layer, chunk) in the run's order, each read on a helper thread while
         // the one before runs (slot u % 2, once unit u - 2's copy of it is done)
         std::vector<std::pair<int, int>> egu;   // (Engram layer, chunk)
-        for (int il : c.fl_layers)
-            if (L[(size_t) il].eg >= 0)
+        for (int v : c.fl_vis)
+            if (L[(size_t) vis[(size_t) v]].eg >= 0)
                 for (int k = 0; k < nk; ++k)
-                    if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
+                    if (run.runs(k, v)) egu.push_back({L[(size_t) vis[(size_t) v]].eg, k});
         const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
         auto read_eg = [this, &c, &run, &egu, eg_per](size_t u) {
             if (u >= 2) cudaEventSynchronize(c.eg_ev[u % 2]);
@@ -20062,12 +20065,12 @@ struct Model::Impl {
         size_t eg_u = 0;
         std::future<void> eg_next;
         if (!egu.empty()) eg_next = std::async(std::launch::async, read_eg, (size_t) 0);
-        for (size_t li = 0; li < c.fl_layers.size(); ++li) {
-            const int il = c.fl_layers[li];
+        for (size_t li = 0; li < c.fl_vis.size(); ++li) {
+            const int v = c.fl_vis[li], il = vis[(size_t) v];
             Layer& L0 = L[(size_t) il];
-            const bool last_l = li + 1 == c.fl_layers.size();
+            const bool last_l = li + 1 == c.fl_vis.size();
             for (int k = 0; k < nk; ++k) {
-                if (!run.runs(k, il)) continue;   // (a skipped early chunk: nothing after the yoco layer)
+                if (!run.runs(k, v)) continue;   // (a skipped early chunk: nothing after the yoco layer)
                 if (halt_now()) return halt_end(di, err);   // (a Stop: one GPU, this one)
                 const int64_t p0 = run.p0[(size_t) k];
                 const int T = run.T[(size_t) k], slot = k % 2;
@@ -20110,8 +20113,8 @@ struct Model::Impl {
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
-                const bool kvo = run.kv_only(k, il);
-                if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
+                const bool kvo = run.kv_only(k, v);
+                if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, v)) return false;
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
                 if (!last_l) {   // the chunk's state kept for the next layer
@@ -20191,15 +20194,17 @@ struct Model::Impl {
             c.base = c.n_read = c.n_dma = c.n_comp = 0;
             c.n_file = 0;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
-            c.fl_layers.clear();
-            for (int il = 0; il < g.nl; ++il)   // (a group's layers: on each member)
+            c.fl_vis.clear();
+            for (size_t v = 0; v < vis.size(); ++v) {   // (a group's layers: on each member)
+                const int il = vis[v];
                 for (int m = 0; m < L[(size_t) il].nm; ++m)
-                    if (member(L[(size_t) il], m).dev == di && !away(il)) c.fl_layers.push_back(il);   // (the pool: not another PC's)
+                    if (member(L[(size_t) il], m).dev == di && !away(il)) c.fl_vis.push_back((int) v);   // (the pool: not another PC's)
+            }
             c.fl_T = run.T;
             c.fl_yoco = run.yoco;
             c.fl_ck = run.ck;
             c.fl_cr = run.cr;
-            c.spec_k = c.spec_il = -1;
+            c.spec_k = c.spec_v = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
             c.lc_il = -1;
@@ -20217,13 +20222,13 @@ struct Model::Impl {
             int run_n = 0;
             for (int t : run.T) run_n += t;
             c.buffered = run_n <= buf_max;
-            if (!c.fl_layers.empty()) {
+            if (!c.fl_vis.empty()) {
                 // A group starting at the YOCO source has only KV work before the cut: no flow_layer to advance it.
                 // (A part of a prompt's run read before its cut, Model::feed_part: no chunk of it past the cut, so
                 // nothing for such a group to stream.)
-                const int il = c.fl_layers[0], k = run.yoco >= 0 && il >= run.yoco ? run.ck[(size_t) il] : 0;
+                const int v = c.fl_vis[0], k = run.yoco >= 0 && v >= run.yoco ? run.ck[(size_t) v] : 0;
                 if (k < nk) {
-                    flow_spec(c, k, il, fl_rows(c, k, il));
+                    flow_spec(c, k, v, fl_rows(c, k, v));
                     if (!flow_pump(c, err)) return false;
                 }
             }
@@ -20266,14 +20271,15 @@ struct Model::Impl {
             }
         }
         for (int k = 0; k < nk && !c.flow; ++k)
-            for (int il = 0; il < g.nl; ++il) {
-                if (!run.runs(k, il) || run.kv_only(k, il) || away(il)) continue;   // (the skip; the pool)
+            for (int v = 0; v < (int) vis.size(); ++v) {
+                const int il = vis[(size_t) v];
+                if (!run.runs(k, v) || run.kv_only(k, v) || away(il)) continue;   // (the skip; the pool)
                 const Layer& L0 = L[(size_t) il];
                 bool here = false;
                 for (int m = 0; m < L0.nm; ++m) here = here || member(L0, m).dev == di;
                 if (!here) continue;
                 for (int j0 = 0; j0 < (int) L0.host_list.size(); j0 += B)
-                    S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
+                    S.b.push_back({k, il, v, j0, std::min(B, (int) L0.host_list.size() - j0)});
             }
         if (!S.b.empty() && c.ring == nullptr) {
             err = "no slots to stream experts into on CUDA" + std::to_string(d.id);
@@ -20424,9 +20430,10 @@ struct Model::Impl {
             std::vector<char> got(srcs.size(), 0);
             // (this device's layers that went back to its group, DS4_SPLIT's n@g: does chunk k run any of them)
             bool back_runs = false;
-            for (int il = 0, bk = 0; il < g.nl; ++il) {
+            for (int v = 0, bk = 0; v < (int) vis.size(); ++v) {
+                const int il = vis[(size_t) v];
                 bk = bk || L[(size_t) il].back;
-                if (!bk || away(il) || !run.runs(k, il)) continue;
+                if (!bk || away(il) || !run.runs(k, v)) continue;
                 for (int m = 0; m < L[(size_t) il].nm; ++m) back_runs = back_runs || member(L[(size_t) il], m).dev == di;
             }
             const bool part_in = part_srv && part_lo < g.nl && L[(size_t) part_lo].dev == di;
@@ -20435,7 +20442,8 @@ struct Model::Impl {
                 if (!part_chunk_in(k, err)) return err == kHalted ? halt_end(di, err) : false;
                 if (!part_src_h2d(*prx_hold[k % 2], di, s, err)) return false;
             }
-            for (int il = 0; il < g.nl; ++il) {
+            for (int v = 0; v < (int) vis.size(); ++v) {
+                const int il = vis[(size_t) v];
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
                 if (away(il)) continue;   // (the pool: another PC's layer)
                 Layer& L0 = L[(size_t) il];
@@ -20450,7 +20458,7 @@ struct Model::Impl {
                 }
                 // the chunk's input: its embedding rows, or the previous group's hand-off (L0.back: the hand-off of the
                 // group between this group's two runs of layers)
-                if ((!started || L0.back) && run.runs(k, il)) {
+                if ((!started || L0.back) && run.runs(k, v)) {
                     started = true;
                     if (part_in && il == part_lo) {
                         if (!part_hand_h2d(*prx_hold[k % 2], chunk_xfer(nullptr, c, T, false), T, s, err)) return false;
@@ -20464,7 +20472,7 @@ struct Model::Impl {
                         embed(c.emb, T, c.h, D, H, s);
                         init_pre(c.pre, T, s);
                     } else {
-                        Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
+                        Chunk& a = *chunks[(size_t) L[(size_t) vis[(size_t) v - 1]].dev];
                         xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
                         set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                     }
@@ -20492,16 +20500,17 @@ struct Model::Impl {
                     }
                 }
                 // (a chunk before the cut, past the yoco layer: its sources' rows taken above, for the chunks after it)
-                if (!run.runs(k, il)) continue;
+                if (!run.runs(k, v)) continue;
                 if (trace && !c.flow && tr_ev.size() == 2 + 2 * (size_t) k) tr_rec(s);
-                if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, v)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
-                const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
+                const bool more = v + 1 < (int) vis.size();
+                const bool last = !more || L[(size_t) vis[(size_t) v + 1]].grp != L0.grp;
                 // the hand-off, once the next group took the chunk before last (the chunks it takes: past the yoco
                 // layer, those from the cut on)
-                if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
-                    const int nnext = L[(size_t) il + 1].nm;
-                    if (k >= 2 && run.runs(k - 2, il + 1))
+                if (last && mi == 0 && more && run.runs(k, v + 1)) {
+                    const int nnext = L[(size_t) vis[(size_t) v + 1]].nm;
+                    if (k >= 2 && run.runs(k - 2, v + 1))
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
                     xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
                 }
@@ -21805,24 +21814,29 @@ struct Model::Impl {
     // the chunks and the prompt skip of a run of n tokens: where each chunk ends (from the run's start) and the skip's
     // cut - one call's plan, and its parts' (Model::feed_part) alike, so the parts read the chunks one call reads.
     // A long prompt's skip: the layers from yoco_layer() on (V4.1: 20-39) read the earlier positions only through
-    // that layer's compressed KV and index keys, and each looks back one window (win - 1 positions) more than the
-    // layer before - so they need their own work only on the last keep = (nl - yoco) (win - 1) + win rows for the
-    // run's last rows and the rings the decode reads to be what the full work gives (up to the experts' summing
-    // order).  The chunks stay as they are: the ones before the cut go through the layers before yoco and its
-    // kv_only, the cut's chunk through those over all its rows and through the rest from the cut on (Run::r0, a
-    // view of its buffers), the chunks after it through every layer - each layer's experts read as without the
-    // skip.  On several GPUs the rows before the cut and the rows from it on are chunked apart (the cut a chunk's
-    // start: chunk cut_k's rows go to the other groups whole); with the suffix on one GPU of a layer split, or one
-    // tensor-parallel group under DS4_YOCO_TP (yoco_tp_group), as on one GPU.  DS4_YOCO=1 (0: off); not with every
-    // row's logits (tests)
-    // the rows at a read's end that a long prompt's skip runs through every layer (layer yl the skip's first; 0: none)
+    // that layer's compressed KV and index keys, and each visit of them looks back one window (win - 1 positions) more
+    // than the visit before - so they need their own work only on the last keep = (the visits from yoco on) (win - 1)
+    // + win rows for the run's last rows and the rings the decode reads to be what the full work gives (up to the
+    // experts' summing order).  The chunks stay as they are: the ones before the cut go through the layers before
+    // yoco and its kv_only, the cut's chunk through those over all its rows and through the rest from the cut on
+    // (Run::r0, a view of its buffers), the chunks after it through every layer - each layer's experts read as
+    // without the skip.  On several GPUs the rows before the cut and the rows from it on are chunked apart (the cut
+    // a chunk's start: chunk cut_k's rows go to the other groups whole); with the suffix on one GPU of a layer split,
+    // or one tensor-parallel group under DS4_YOCO_TP (yoco_tp_group), as on one GPU.  DS4_YOCO=1 (0: off); not with
+    // every row's logits (tests)
+    // the rows at a read's end that a long prompt's skip runs through every visit (layer yl the skip's first; 0: none)
     int yoco_keep(int yl) const {
         // (DS4_YOCO_KEEP=<rows>: fewer - DeepSeek's own serving replays the last 128 tokens through those layers
         //  (DeepInfer's "SWA bounded replay"), which shifts the answers a little; at least one window)
         static const int keep_env = std::getenv("DS4_YOCO_KEEP") ? std::atoi(std::getenv("DS4_YOCO_KEEP")) : 0;
         return yl <= 0 ? 0
                : keep_env > 0 ? std::max(keep_env, g.win)
-               : yoco_mode() == 2 ? g.win : (g.nl - yl) * (g.win - 1) + g.win;
+               : yoco_mode() == 2 ? g.win : ((int) vis.size() - visit_of(yl)) * (g.win - 1) + g.win;
+    }
+    // layer il's first visit (-1: none)
+    int visit_of(int il) const {
+        const auto it = std::find(vis.begin(), vis.end(), il);
+        return it == vis.end() ? -1 : (int) (it - vis.begin());
     }
     // DS4_YOCO_CONE=1 (default off): a long prompt's skip as a cone on one GPU -
     // each layer past the skip's first leaves out the win - 1 rows more the layer after it cannot reach (layer il runs
@@ -21840,14 +21854,14 @@ struct Model::Impl {
         }();
         return on;
     }
-    // the chunk and row a plan's layer il (from fp.skip on) starts at
-    static void plan_cut(const FeedPlan& fp, int il, int& k, int& r) {
+    // the chunk and row a plan's visit v (from fp.skip on) starts at
+    static void plan_cut(const FeedPlan& fp, int v, int& k, int& r) {
         if (fp.cone.empty()) {
             k = fp.cut_k;
             r = fp.cut_r;
             return;
         }
-        const int x = fp.cone[(size_t) (il - fp.skip)], nk = (int) fp.ends.size();
+        const int x = fp.cone[(size_t) (v - fp.skip)], nk = (int) fp.ends.size();
         k = 0;
         while (k < nk && fp.ends[(size_t) k] <= x) ++k;
         r = k < nk ? x - (k > 0 ? fp.ends[(size_t) k - 1] : 0) : 0;
@@ -21874,16 +21888,16 @@ struct Model::Impl {
         fp.cut_k = fp.cut_r = 0;
         fp.cone.clear();
         const int yl = logits_rows > kWin ? -1 : yoco_layer();
-        const int keep = yoco_keep(yl);
+        const int keep = yoco_keep(yl), yv = yl > 0 ? visit_of(yl) : -1, nv = (int) vis.size();
         // (a piece of a longer prompt, `after` more of its tokens in later feeds: the kept rows are the prompt's last,
         //  so a piece wholly before them is KV-only past yoco - as its rows are in the prompt read whole)
         int skip = std::min(n, n + after - keep);
         if (first_mark >= 0) skip = std::min(skip, first_mark - keep);
-        // the cone (cone_on): layer il's first row, from yl on (empty: none to leave out)
+        // the cone (cone_on): visit v's first row, from yl's on (empty: none to leave out)
         std::vector<int> cone;
-        if (yl > 0 && cone_on() && keep == (g.nl - yl) * (g.win - 1) + g.win && yoco_one_gpu()) {
-            for (int il = yl; il < g.nl; ++il)
-                cone.push_back(std::max(0, std::min(n, skip + (il - yl) * (g.win - 1))));
+        if (yl > 0 && cone_on() && keep == (nv - yv) * (g.win - 1) + g.win && yoco_one_gpu()) {
+            for (int v = yv; v < nv; ++v)
+                cone.push_back(std::max(0, std::min(n, skip + (v - yv) * (g.win - 1))));
             if (cone[0] < g.win) cone[0] = 0;
             if (cone.back() <= 0) cone.clear();
         }
@@ -21922,20 +21936,20 @@ struct Model::Impl {
         };
         if (a > 0 && (!cut_rows || a == n)) {   // (every row KV-only: no chunk cut)
             part(0, a);
-            fp.skip = yl;
+            fp.skip = yv;
             fp.cut_k = (int) fp.ends.size();
             fp.cut_r = 0;
             part(a, n);
         } else {
             part(0, n);
             if (a > 0) {
-                fp.skip = yl;
+                fp.skip = yv;
                 fp.cut_k = a / per;
                 fp.cut_r = a - fp.cut_k * per;
             }
         }
         if (!cone.empty()) {
-            fp.skip = yl;
+            fp.skip = yv;
             fp.cone = std::move(cone);
         }
         // MAYA_MIXED_FRONT: the run's first chunk starts with a short lead - its rows reach the part while this GPU
@@ -22026,17 +22040,17 @@ struct Model::Impl {
         }
         // (a part: the chunks before the cut skip as the whole run's do, the cut's chunk is cut where it is; past it
         //  no skip)
-        if (fp.skip >= 0) {   // (each layer's cut, from the skip's first layer on)
-            run.ck.assign((size_t) g.nl, 0);
-            run.cr.assign((size_t) g.nl, 0);
+        if (fp.skip >= 0) {   // (each visit's cut, from the skip's first visit on)
+            run.ck.assign(vis.size(), 0);
+            run.cr.assign(vis.size(), 0);
             bool any = false;
-            for (int il = fp.skip; il < g.nl; ++il) {
+            for (int v = fp.skip; v < (int) vis.size(); ++v) {
                 int gk = 0, gr = 0;
-                plan_cut(fp, il, gk, gr);
-                if (gk < k0) continue;   // (the part wholly past the layer's cut)
-                run.ck[(size_t) il] = std::min(gk, k1) - k0;
-                run.cr[(size_t) il] = gk < k1 ? gr : 0;
-                any = any || run.ck[(size_t) il] > 0 || run.cr[(size_t) il] > 0;
+                plan_cut(fp, v, gk, gr);
+                if (gk < k0) continue;   // (the part wholly past the visit's cut)
+                run.ck[(size_t) v] = std::min(gk, k1) - k0;
+                run.cr[(size_t) v] = gk < k1 ? gr : 0;
+                any = any || run.ck[(size_t) v] > 0 || run.cr[(size_t) v] > 0;
             }
             if (any) run.yoco = fp.skip;
             else run.ck.clear(), run.cr.clear();
@@ -22133,18 +22147,19 @@ struct Model::Impl {
             std::vector<std::pair<int, int>> units;
             size_t lookups = 0;
             const size_t cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads;
-            auto add = [&](int k, int il) {
-                const int li = L[(size_t) il].eg;
-                if (li < 0 || !run.runs(k, il)) return;
+            auto add = [&](int k, int v) {
+                const int li = L[(size_t) vis[(size_t) v]].eg;
+                if (li < 0 || !run.runs(k, v)) return;
                 units.push_back({li, k});
                 lookups += (size_t) run.T[(size_t) k] * cols;
             };
+            const int nv = (int) vis.size();
             if (lm) {
-                for (int il = 0; il < g.nl; ++il)
-                    for (int k = 0; k < (int) run.T.size(); ++k) add(k, il);
+                for (int v = 0; v < nv; ++v)
+                    for (int k = 0; k < (int) run.T.size(); ++k) add(k, v);
             } else {
                 for (int k = 0; k < (int) run.T.size(); ++k)
-                    for (int il = 0; il < g.nl; ++il) add(k, il);
+                    for (int v = 0; v < nv; ++v) add(k, v);
             }
             const int nk = (int) run.T.size();
             std::vector<int> eg_layer_ids;
@@ -22284,9 +22299,9 @@ struct Model::Impl {
                 halt.store(true, std::memory_order_release);
                 if (eg_pf != nullptr) eg_pf->wake();
             }
-            if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
-                const int nd = lm_layers.load(std::memory_order_acquire);
-                if (nd > 0 && nd < g.nl) progress((int64_t) n * nd / g.nl);
+            if (progress && lm) {   // (layer-major: the share of the visits every chunk went through)
+                const int nd = lm_layers.load(std::memory_order_acquire), nv = (int) vis.size();
+                if (nd > 0 && nd < nv) progress((int64_t) n * nd / nv);
             } else if (progress) {   // chunks through every layer (the last layer's device past their event)
                 while (reported < run.T.size() && chunk_rec[reported].load(std::memory_order_acquire) &&
                        cudaEventQuery(chunk_done[reported]) == cudaSuccess)
@@ -22475,8 +22490,8 @@ struct Model::Impl {
         }
         // the drafter seeded from the run's last rows - when they went through every layer: not after a yield, nor a
         // run wholly KV-only past the skip (a piece of a longer prompt, `after`: the piece that ends it seeds it)
-        int cut_kl = 0, cut_rl = 0;   // (the last layer's cut)
-        if (fp.skip >= 0) plan_cut(fp, g.nl - 1, cut_kl, cut_rl);
+        int cut_kl = 0, cut_rl = 0;   // (the last visit's cut)
+        if (fp.skip >= 0) plan_cut(fp, (int) vis.size() - 1, cut_kl, cut_rl);
         const bool kv_only = fp.skip >= 0 && cut_kl >= k1;
         const int nr = std::min(T_last, tap_cap);
         const double trc_warm = now_ms();
