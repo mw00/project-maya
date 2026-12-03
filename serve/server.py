@@ -5747,7 +5747,7 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
-                    book = (len(ids), last.get("reused") or 0, n)
+                    book = (len(ids), last.get("reused") or 0, n, (sampling or {}).get("_usage"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
@@ -5779,7 +5779,7 @@ class Service:
                     self.active -= 1
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
-                self.savings.add(*book)
+                self.savings.add(*book[:3], who=book[3])
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -6757,6 +6757,7 @@ def make_handler(svc: Service):
             svc.keep_alive_s = ka                               # (the model stays loaded that long after this request)
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
+            oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
@@ -6882,6 +6883,19 @@ def make_handler(svc: Service):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
+
+        def _usage_who(self) -> str:
+            """Token usage's name for this API client: the User-Agent's product token (serve/savings.py), with the
+            key's number when the config has more than one key ("key 2": never the key itself)."""
+            name = savings.client_name(self.headers.get("User-Agent"))
+            keys = key_list(svc.api_key) if svc.api_key else []
+            if len(keys) > 1:
+                auth = self.headers.get("Authorization", "")
+                given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+                for i, k in enumerate(keys):
+                    if given and hmac.compare_digest(given.encode(), k.encode()):
+                        return f"{name} (key {i + 1})"
+            return name
 
         def _response_owner(self):
             if not svc.api_key:
@@ -7147,6 +7161,14 @@ def make_handler(svc: Service):
                 # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
                 if self._authorized():
                     self._json(200, svc.savings.report() if svc.savings is not None else {"usd": None, "models": []})
+            elif path == "/api/usage":
+                # Settings > Token usage: ?period=today|7|30|all
+                if self._authorized():
+                    if svc.savings is None:
+                        self._json(200, {"period": None, "totals": None, "rows": [], "chart": {"unit": "day", "bars": []}})
+                    else:
+                        q = parse_qs(urlsplit(self.path).query)
+                        self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
             elif path == "/api/update":
                 # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
                 # folder can update itself
@@ -7296,6 +7318,18 @@ def make_handler(svc: Service):
                         return
                     svc.savings.reset()
                     self._json(200, svc.savings.report())
+                    return
+                if path == "/api/usage/reset":
+                    # Token usage's "Start over from 0": the app's own page only
+                    self._body()
+                    if not self._own_page("the token usage can be reset"):
+                        return
+                    if svc.savings is None:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "nothing is counted here"}})
+                        return
+                    svc.savings.usage_reset()
+                    q = parse_qs(urlsplit(self.path).query)
+                    self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
                     return
                 if path == "/api/savings/prices":
                     # Settings > Savings: a model's API prices ({"model", "price": {input, cached, output} or null:
@@ -7591,6 +7625,7 @@ def make_handler(svc: Service):
             history = input_items(req["input"]) if req.get("store") else None
             sampling = svc.with_shared(sampling, "openai")
             sampling["_api"] = "openai"
+            sampling["_usage"] = self._usage_who()
             sampling["_responses"] = True
             svc.check_request(sampling)
             if req.get("background"):
@@ -7666,6 +7701,7 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+            req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -7776,6 +7812,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
+            req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
