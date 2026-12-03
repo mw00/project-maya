@@ -416,7 +416,9 @@ int g_pa70_min = 65536;
 bool g_group = true;   // IK2_GROUP=0: 2 .. 8 tokens' experts a slot at a time, their attention a head at a time
 bool g_group_exp = true, g_group_attn = true;   // (IK2_GROUP=1: the experts grouped only, 2: the attention only)
 FILE* g_trace = nullptr;   // IK2_TRACE=FILE: each layer's picks, records of int32 (layer, T, K, T x K experts)
+int g_prof_dev = 0;   // the device the profile's time is on now (use_dev sets it)
 struct Prof {
+    double dev_t[2] = {};   // each device's share of the profiled time (layer split: where the time goes, per GPU)
     double attn = 0, route = 0, upload = 0, experts = 0, rest = 0, attn_swa = 0;
     double p0[3] = {};    // a layer's norm+residual pieces on a looped visit: attn_res, loop gates, the three norms (full layers)
     double p0s[4] = {};   // the same on sliding layers; [3]: a plain visit's fused attn_res_rms
@@ -432,6 +434,7 @@ struct Prof {
         cudaStreamSynchronize(g_s);
         const double n = now();
         acc += n - t;
+        dev_t[g_prof_dev & 1] += n - t;
         t = n;
     }
 } g_pf;
@@ -1854,7 +1857,7 @@ void use_dev(int d) {
     if (d == g_cur) return;
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;   // (the previous device's)
     CU(cudaSetDevice(d));
-    g_cur = d;
+    g_cur = d, g_prof_dev = d;
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
 }
 
@@ -2334,6 +2337,7 @@ struct OffState {
     // (Windows, only the experts the tier does not hold pinned: host[l] is the layer's row of htab_d - each expert's
     //  device address, its run's - and the fetch's stride 0 says so; null for the tier's experts)
     bool tab = false;
+    bool all_covered = false;           // every expert is in the tier or on GPU 1 (off_tables): no pick can miss
     std::vector<const uint8_t*> htab_h;  // [n_layer * E]
     const uint8_t** htab_d = nullptr;
     std::vector<int> pool;              // [n_layer] its staging pool (the cache's pool of its slot size)
@@ -2364,6 +2368,8 @@ struct OffState {
     k::OffFetch* flw = nullptr;
     k::OffCount* cnt = nullptr;         // (device)
     uint32_t* heat = nullptr;           // [n_layer * E] (device): picks since load
+    size_t mheat_n = 0;
+    uint32_t* mheat = nullptr;          // [n_layer * E] (device, IK2_MISSPROF): misses in this DPROF window
     int blocks = 0;                     // off_fetch_copy's grid
     uint64_t tick = ~0ull;              // the cache's tick the tables were made at (a prompt moves experts)
     // the lane-parity mode (IK2_LANE): the CPU lane's mailboxes (mapped host memory) and the split's figures
@@ -2386,6 +2392,7 @@ bool g_lane = false;   // IK2_LANE: the offload path's lane-parity mode (set at 
 // tier holds (the decode mode's estimate, whatever the order; -1: not worked out)
 std::vector<int> g_tier_rank;
 double g_tier_h_picks = -1;
+bool off_noplan();     // (IK2_OFF_NOPLAN: defined with off_tables)
 // The bus-fetch mode's misses as the decode mode's estimate counts them: the share of the picks outside v1.1.82's tier
 // that a token really fetches once the recent experts and the lent rows hold their part (1: none of them).  Measured
 // by this PC's own bus-fetch runs and kept beside the calibration (its file + ".keep", a line a calibration key);
@@ -3735,26 +3742,39 @@ void part_two(const Model& M, int l, int d, PartGpu& G, cudaStream_t s) {
 }
 
 // GPU 1's share of a token's MoE (after GPU 0's router GEMV on g_s): x and the logits over, routed and run there
+void dp1_mark(cudaStream_t st);   // (IK2_DPROF: GPU 1's events, defined with fast_token_launches)
 void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     const int C = c.C;
     std::string err;
+    // (IK2_TWO_PUSH=1: x and the logits stored into GPU 1's buffers by one kernel on GPU 0's stream - two copy-engine copies less a visit)
+    static const bool push = getenv("IK2_TWO_PUSH") && std::atoi(getenv("IK2_TWO_PUSH")) && pf1_peer();
+    static bool push_note = false;
+    if (push && !push_note) push_note = true, std::fprintf(stderr, "NOTE maya-ik2: IK2_TWO_PUSH=1: x and the router's logits stored into GPU 1 by a kernel\n");
+    if (push) k::two_push2(W.xq, T.xq, C, W.rlog, T.rlog, c.E, g_s);
     CU(cudaEventRecord(T.ev_x, g_s));
     CU(cudaSetDevice(T.dev));
     CU(cudaStreamWaitEvent(T.s, T.ev_x, 0));
-    if (T.link.all_peer) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
+    if (push) {
+    } else if (T.link.all_peer) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
         CU(cudaMemcpyAsync(T.xq, W.xq, (size_t) C * 4, cudaMemcpyDeviceToDevice, T.s));
         CU(cudaMemcpyAsync(T.rlog, W.rlog, (size_t) c.E * 4, cudaMemcpyDeviceToDevice, T.s));
     } else if (!T.link.copy(0, g_s, W.xq, 1, T.s, T.xq, (size_t) C * 4, T.s, err) ||
                !T.link.copy(0, g_s, W.rlog, 1, T.s, T.rlog, (size_t) c.E * 4, T.s, err)) {
         die(err);
     }
+    dp1_mark(T.s);
+    // (peer stores: GPU 1's down kernel writes the rows of its picks straight into GPU 0's y_in - no copy back; IK2_PF_PEER=1, which
+    //  checks and enables the peer link; IK2_TWO_DIRECT=0: the copy back)
+    static const bool direct_on = !(getenv("IK2_TWO_DIRECT") && !std::atoi(getenv("IK2_TWO_DIRECT")));
+    const bool direct = direct_on && pf1_peer();
     int* rtop = T.route_d;
     float* rw = (float*) (T.route_d + c.K);
     k::route_token(T.rlog, T.bias[l], c.E, c.K, c.route_scale, T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l],
                    T.sc[1][l], T.sc[2][l], rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s, T.xq, C,
                    exp_tc ? (uint16_t*) T.gu32 : nullptr);
+    dp1_mark(T.s);
     if (g_mpart.on) {   // (its parts of the misses and its whole experts; the rest in two_send_part once GPU 0's are queued)
         const int p = (int) (&T - g_peer);
         PartGpu& G = g_mpart.peer[p];
@@ -3775,12 +3795,15 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     } else if (exp_tc) {
         k::experts_gate_up_swiglu_mma(T.blob, c.K, Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su, c.gate_cap,
                                       c.up_cap, T.h16, T.s);
-        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        dp1_mark(T.s);
+        k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, direct ? T.y_in : T.y32, T.s);
     } else {
         k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap,
                                   c.up_cap, T.h16, T.s);
-        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        dp1_mark(T.s);
+        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, direct ? T.y_in : T.y32, T.s);
     }
+    dp1_mark(T.s);
     CU(cudaEventRecord(T.ev_y, T.s));
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(T.s);   // (Windows + AMD start queued work only at a host wait)
@@ -3804,7 +3827,9 @@ void two_take(const Model& M, Work& W, int l, int p) {
     TwoGpu& T = g_peer[p];
     std::string err;
     CU(cudaStreamWaitEvent(g_s, T.ev_y, 0));
-    if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
+    static const bool direct_on = !(getenv("IK2_TWO_DIRECT") && !std::atoi(getenv("IK2_TWO_DIRECT")));
+    if (direct_on && pf1_peer()) {   // (GPU 1's kernel stored its rows into y_in already)
+    } else if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!T.link.copy(1, T.s, T.y32, 0, g_s, T.y_in, (size_t) c.K * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
@@ -4579,8 +4604,383 @@ void pfx_log() {
 }
 
 // one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
+// ---- IK2_KV_SPLIT=1 (two GPUs, one token at a time): a full-attention visit's attention split by K / V head between the cards, each reading
+// half of its cache (at a long context the cache's reads are most of a token: 8 GB at 250K, the kernel at the card's bandwidth).
+// GPU 1 keeps a compact copy of the upper half of the K / V heads' rows (8 visits); before each such visit GPU 0 pushes GPU 1 the rows it
+// lacks (the new token's, after a prompt or a verify window all the missing ones) and the token's q, r, sink, gate and position, in one
+// launch, then runs the lower half itself while GPU 1 runs the upper half and stores its outputs straight into GPU 0's buffers.  The
+// same kernels on the same bytes per head: the same answers.  FP16 cache in VRAM, no CUDA graph, peer copies (IK2_PF_PEER=1).
+struct KvSplit {
+    bool on = false;
+    struct Vis {
+        uint16_t *k = nullptr, *v = nullptr;   // GPU 1's: [kv_cap][KV / 2][D]
+        int synced = 0;                         // rows [0, synced) of GPU 1's copy are GPU 0's
+    };
+    std::vector<Vis> v;                         // by visit
+    std::vector<float*> rel1;                   // by layer: GPU 1's copy of rel_proj
+    uint16_t* q1 = nullptr;
+    float *r1 = nullptr, *sink1 = nullptr, *gate1 = nullptr, *scr1 = nullptr;
+    int* pos1 = nullptr;
+    // IK2_KV_SPLIT_WIN=1: a verify window's attention (up to kWin tokens) split the same way - GPU 1's compact rows of the upper heads' q, r,
+    // sink and gate per token (its half's strides) and its partials
+    static constexpr int kWin = 8;   // (= kBlockMax)
+    bool win = false;
+    uint16_t* qw = nullptr;
+    float *rw = nullptr, *skw = nullptr, *gw = nullptr, *scrw = nullptr;
+    cudaEvent_t ev_in = nullptr, ev_out = nullptr;
+    int n_sm = 68;
+} g_kvs;
+// (the kept prefix of the cache is now `len` positions: what is past it is going to be written again)
+void kvs_invalidate(int len) {
+    if (!g_kvs.on) return;
+    for (auto& x : g_kvs.v) x.synced = std::min(x.synced, len);
+}
+void kvs_init(Model& M) {
+    if (!(getenv("IK2_KV_SPLIT") && std::atoi(getenv("IK2_KV_SPLIT")))) return;
+    auto no = [&](const char* why) { std::fprintf(stderr, "NOTE maya-ik2: IK2_KV_SPLIT=1 is off: %s\n", why); };
+    const Config& c = M.c;
+    if (!g_two.on) return no("the two-GPU split is not on");
+    if (g_kv_fp8 || g_kv_streaming || g_graph || dual()) return no("it needs the FP16 cache in VRAM and no CUDA graph");
+    if (!pf1_peer()) return no("no peer copies between the cards (IK2_PF_PEER=1 checks and enables them)");
+    if (c.KV % 2 || c.H % c.KV || (c.H / 2) % (c.KV / 2)) return no("the head counts do not split in two");
+    size_t need = 0;
+    for (const Visit& Vi : M.V)
+        if (!M.L[Vi.l].sliding && Vi.kc && !Vi.kv_host) need += (size_t) Vi.kv_cap * (c.KV / 2) * c.D * 2 * 2;
+    size_t fr = 0, tot = 0;
+    {
+        DevScope on(g_two.dev);
+        CU(cudaMemGetInfo(&fr, &tot));
+    }
+    if (need == 0 || need + ((size_t) 768 << 20) > fr) return no("GPU 1 has no room for half of the full-attention cache");
+    const int h2 = c.H / 2;
+    g_kvs.v.assign(M.V.size(), {});
+    g_kvs.rel1.assign(c.n_layer, nullptr);
+    {
+        DevScope on(g_two.dev);
+        for (size_t i = 0; i < M.V.size(); ++i) {
+            const Visit& Vi = M.V[i];
+            if (M.L[Vi.l].sliding || !Vi.kc || Vi.kv_host) continue;
+            g_kvs.v[i].k = dalloc<uint16_t>((size_t) Vi.kv_cap * (c.KV / 2) * c.D);
+            g_kvs.v[i].v = dalloc<uint16_t>((size_t) Vi.kv_cap * (c.KV / 2) * c.D);
+            float*& rp = g_kvs.rel1[Vi.l];
+            if (!rp && M.L[Vi.l].rel_proj) {
+                rp = dalloc<float>((size_t) c.extent * c.d_rel);
+                CU(cudaMemcpyPeer(rp, g_two.dev, M.L[Vi.l].rel_proj, 0, (size_t) c.extent * c.d_rel * 4));
+            }
+        }
+        g_kvs.q1 = dalloc<uint16_t>((size_t) h2 * c.D);
+        g_kvs.r1 = dalloc<float>((size_t) h2 * c.d_rel);
+        g_kvs.sink1 = dalloc<float>(h2);
+        g_kvs.gate1 = dalloc<float>((size_t) h2 * c.D);
+        g_kvs.pos1 = dalloc<int>(KvSplit::kWin);
+        if (getenv("IK2_KV_SPLIT_WIN") && std::atoi(getenv("IK2_KV_SPLIT_WIN"))) {
+            const int W8 = KvSplit::kWin;
+            g_kvs.qw = dalloc<uint16_t>((size_t) W8 * h2 * c.D);
+            g_kvs.rw = dalloc<float>((size_t) W8 * h2 * c.d_rel);
+            g_kvs.skw = dalloc<float>((size_t) W8 * h2);
+            g_kvs.gw = dalloc<float>((size_t) W8 * h2 * c.D);
+            g_kvs.scrw = dalloc<float>((size_t) W8 * k::attn_decode_mma_scratch(h2, 64));
+            g_kvs.win = true;
+        }
+        g_kvs.scr1 = dalloc<float>(k::attn_decode_mma_scratch(h2, 64));
+        CU(cudaEventCreateWithFlags(&g_kvs.ev_out, cudaEventDisableTiming));
+    }
+    {
+        DevScope on(0);
+        CU(cudaEventCreateWithFlags(&g_kvs.ev_in, cudaEventDisableTiming));
+        CU(cudaDeviceGetAttribute(&g_kvs.n_sm, cudaDevAttrMultiProcessorCount, 0));
+    }
+    g_kvs.on = true;
+    std::fprintf(stderr, "NOTE maya-ik2: IK2_KV_SPLIT=1: the full-attention visits' K / V heads split between the cards for a token's attention (%.2f GiB of cache on GPU 1)%s\n",
+                 need / 1073741824.0, g_kvs.win ? "; IK2_KV_SPLIT_WIN=1: a verify window's attention too" : "");
+}
+// one visit's attention for a token on both cards (see KvSplit); on g_s, which waits for GPU 1's half at the end
+void kvs_attention(const Config& c, int l, int vis, const Layer& Ly, Work& W, int qpos, uint16_t* q16, const float* r_p,
+                   const float* gate_p, int ns, float qk_scale, int extent, int window) {
+    KvSplit& K = g_kvs;
+    KvSplit::Vis& V = K.v[vis];
+    const int h2 = c.H / 2, g0 = c.KV / 2;
+    const int from = std::min(V.synced, qpos), rows = qpos + 1 - from;
+    k::kvs_push(Ly.kc, Ly.vc, c.KV, g0, V.k, V.v, from, rows, q16 + (size_t) h2 * c.D, K.q1, h2 * c.D,
+                r_p + (size_t) h2 * c.d_rel, K.r1, h2 * c.d_rel, W.sink + h2, K.sink1, h2, gate_p + (size_t) h2 * c.D, K.gate1,
+                h2 * c.D, W.pos, K.pos1, K.n_sm, g_s);
+    V.synced = qpos + 1;
+    static int n_calls = 0;
+    if (getenv("IK2_DPROF") && ++n_calls <= 3)
+        std::fprintf(stderr, "NOTE kvs_attention: visit %d (layer %d) at position %d: %d rows pushed, GPU 0 groups 0..%d, GPU 1 groups %d..%d\n", vis, l,
+                     qpos, rows, g0 - 1, g0, c.KV - 1);
+    CU(cudaEventRecord(K.ev_in, g_s));
+    k::attn_decode_mma_f16(q16, r_p, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, 0, ns, qk_scale, Ly.rel_proj, c.d_rel,
+                           extent, window, W.lg, W.o, gate_p, W.x16, g_s, 0, -1, 0, g0);   // (the first K / V heads' groups)
+    {
+        DevScope on(g_two.dev);
+        CU(cudaStreamWaitEvent(g_two.s, K.ev_in, 0));
+        k::attn_decode_mma_f16(K.q1, K.r1, K.sink1, V.k, V.v, 0, h2, g0, K.pos1, 0, ns, qk_scale, K.rel1[l], c.d_rel, extent,
+                               window, K.scr1, W.o + (size_t) h2 * c.D, K.gate1, W.x16 + (size_t) h2 * c.D, g_two.s);
+        CU(cudaEventRecord(K.ev_out, g_two.s));
+    }
+    CU(cudaStreamWaitEvent(g_s, K.ev_out, 0));
+}
+
+// ---- IK2_HEAD_SPLIT=1 (two GPUs, one token, greedy): the output head's rows [s, n_rows) on GPU 1 (a copy of its planar Q8 rows), the lower rows on
+// GPU 0; each card's best logit, the larger wins (a tie to the lower index, as one argmax would): the same token, the head's 0.86 ms about halved
+struct HeadSplit {
+    bool on = false;
+    int s = 0, nv1 = 0;             // rows on GPU 0; GPU 1's rows that are words
+    int8_t* q8 = nullptr;           // on GPU 1: rows [s, n_rows)
+    uint16_t* q8d = nullptr;
+    float *x1 = nullptr, *lg1 = nullptr;
+    int *am1 = nullptr, *mail = nullptr;   // am1 on GPU 1, mail on GPU 0
+    cudaEvent_t ev_in = nullptr, ev_out = nullptr;
+    int n_sm = 68;
+} g_hs;
+void hs_init(Model& M) {
+    if (!(getenv("IK2_HEAD_SPLIT") && std::atoi(getenv("IK2_HEAD_SPLIT")))) return;
+    auto no = [&](const char* why) { std::fprintf(stderr, "NOTE maya-ik2: IK2_HEAD_SPLIT=1 is off: %s\n", why); };
+    const Config& c = M.c;
+    if (!g_two.on) return no("the two-GPU split is not on");
+    if (g_graph || dual()) return no("it needs no CUDA graph");
+    if (!M.out_w.q8) return no("the output head is not planar Q8_0");
+    if (!pf1_peer()) return no("no peer copies between the cards (IK2_PF_PEER=1 checks and enables them)");
+    const int s = ((c.n_rows / 2) + 31) & ~31, n1 = c.n_rows - s;
+    if (n1 <= 0 || c.n_vocab <= s) return no("the head has too few rows");
+    const size_t qb = (size_t) n1 * M.out_w.K, db = (size_t) n1 * (M.out_w.K >> 5) * 2;
+    size_t fr = 0, tot = 0;
+    {
+        DevScope on(g_two.dev);
+        CU(cudaMemGetInfo(&fr, &tot));
+    }
+    if (qb + db + ((size_t) 256 << 20) > fr) return no("GPU 1 has no room for half of the head");
+    g_hs.s = s, g_hs.nv1 = c.n_vocab - s;
+    {
+        DevScope on(g_two.dev);
+        g_hs.q8 = dalloc<int8_t>(qb);
+        g_hs.q8d = dalloc<uint16_t>(db / 2);
+        CU(cudaMemcpyPeer(g_hs.q8, g_two.dev, M.out_w.q8 + (size_t) s * M.out_w.K, 0, qb));
+        CU(cudaMemcpyPeer(g_hs.q8d, g_two.dev, M.out_w.q8d + (size_t) s * (M.out_w.K >> 5), 0, db));
+        g_hs.x1 = dalloc<float>(c.C);
+        g_hs.lg1 = dalloc<float>(n1);
+        g_hs.am1 = dalloc<int>(4);
+        CU(cudaEventCreateWithFlags(&g_hs.ev_out, cudaEventDisableTiming));
+    }
+    {
+        DevScope on(0);
+        g_hs.mail = dalloc<int>(4);
+        CU(cudaEventCreateWithFlags(&g_hs.ev_in, cudaEventDisableTiming));
+    }
+    g_hs.on = true;
+    std::fprintf(stderr, "NOTE maya-ik2: IK2_HEAD_SPLIT=1: the output head's rows %d .. %d on GPU 1 (%.0f MiB), the greedy token's argmax merged\n", s, c.n_rows - 1,
+                 (qb + db) / 1048576.0);
+}
+// the head's product and argmax for one token (W.xq ready on g_s), the token in W.argmax_d[0] on g_s
+void hs_head(const Model& M, Work& W) {
+    const Config& c = M.c;
+    HeadSplit& H = g_hs;
+    k::hs_push(W.xq, H.x1, c.C, g_s);
+    CU(cudaEventRecord(H.ev_in, g_s));
+    {
+        DevScope on(g_two.dev);
+        CU(cudaStreamWaitEvent(g_two.s, H.ev_in, 0));
+        k::mv_q8p(H.q8, H.q8d, c.n_rows - H.s, M.out_w.K, H.x1, H.lg1, g_two.s);
+        k::argmax_sum(H.lg1, nullptr, nullptr, H.nv1, H.am1, g_two.s);
+        k::hs_finish(H.lg1, H.am1, H.s, H.mail, g_two.s);
+        CU(cudaEventRecord(H.ev_out, g_two.s));
+    }
+    k::mv_q8p(M.out_w.q8, M.out_w.q8d, H.s, M.out_w.K, W.xq, W.logits, g_s);
+    k::argmax_sum(W.logits, nullptr, nullptr, H.s, W.argmax_d, g_s);
+    CU(cudaStreamWaitEvent(g_s, H.ev_out, 0));
+    k::hs_merge(W.logits, W.argmax_d, H.mail, g_s);
+}
+
+// a window of T tokens at positions pos0 .. pos0 + T - 1 on one visit (the block path, FP16 cache, tokens' kernels): the same split.  q16 rows
+// q_ld apart, r r_ld, gate gate_ld; W.sink [T][H]; the outputs W.o and W.x16 [T][H][D] - GPU 1 stores its heads' rows in place.
+bool kvs_attention_win(const Config& c, int l, int vis, const Layer& Ly, Work& W, int pos0, int T, uint16_t* q16, int q_ld,
+                       const float* r_p, int r_ld, const float* gate_p, int gate_ld, int ns, float qk_scale, int extent, int window) {
+    KvSplit& K = g_kvs;
+    KvSplit::Vis& V = K.v[vis];
+    const int h2 = c.H / 2, g0 = c.KV / 2;
+    if ((size_t) T * k::attn_decode_mma_scratch(c.H, ns) > W.lg_cap) return false;   // (the full-width path's own limit)
+    // IK2_KV_SPLIT_WIN_CHECK=1 (debug): the full-width attention first into reference buffers, compared with the split's outputs below
+    static const bool check = getenv("IK2_KV_SPLIT_WIN_CHECK") && std::atoi(getenv("IK2_KV_SPLIT_WIN_CHECK"));
+    static float* ref_o = nullptr;
+    static uint16_t* ref_16 = nullptr;
+    static float* ref2_o = nullptr;   // (a second reference run: is the reference itself stable?)
+    const size_t HDn = (size_t) c.H * c.D;
+    if (check) {
+        if (!ref_o) {
+            ref_o = dalloc<float>((size_t) KvSplit::kWin * HDn);
+            ref_16 = dalloc<uint16_t>((size_t) KvSplit::kWin * HDn);
+            ref2_o = dalloc<float>((size_t) KvSplit::kWin * HDn);
+        }
+        if (!k::attn_decode_mma_toks_f16(q16, q_ld, r_p, r_ld, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, T, ns, qk_scale, Ly.rel_proj,
+                                         c.d_rel, extent, window, W.lg, ref_o, gate_p, gate_ld, ref_16, g_s))
+            die("IK2_KV_SPLIT_WIN_CHECK: the reference attention was not launched");
+        if (!k::attn_decode_mma_toks_f16(q16, q_ld, r_p, r_ld, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, T, ns, qk_scale, Ly.rel_proj,
+                                         c.d_rel, extent, window, W.lg, ref2_o, gate_p, gate_ld, ref_16, g_s))
+            die("IK2_KV_SPLIT_WIN_CHECK: the second reference attention was not launched");
+    }
+    const int from = std::min(V.synced, pos0), rows = pos0 + T - from;
+    k::kvs_push_win(Ly.kc, Ly.vc, c.KV, g0, V.k, V.v, from, rows, T, q16, q_ld, K.qw, h2 * c.D, r_p, r_ld, K.rw, h2 * c.d_rel, W.sink, c.H,
+                    K.skw, h2, gate_p, gate_ld, K.gw, h2 * c.D, W.pos, K.pos1, K.n_sm, g_s);
+    V.synced = pos0 + T;
+    static int n_calls = 0;
+    if (getenv("IK2_DPROF") && ++n_calls <= 3)
+        std::fprintf(stderr, "NOTE kvs_attention_win: visit %d (layer %d), %d tokens from position %d: %d rows pushed\n", vis, l, T, pos0, rows);
+    CU(cudaEventRecord(K.ev_in, g_s));
+    // GPU 0's half: the first g0 K / V heads' groups of the full cache and rows (the strides are the full path's)
+    if (!k::attn_decode_mma_toks_f16(q16, q_ld, r_p, r_ld, W.sink, Ly.kc, Ly.vc, 0, c.H, c.KV, W.pos, T, ns, qk_scale, Ly.rel_proj, c.d_rel,
+                                     extent, window, W.lg, W.o, gate_p, gate_ld, q16, g_s, -1, -1, g0))
+        die("the block path (IK2_KV_SPLIT_WIN): GPU 0's half of the window's attention was not launched");
+    {
+        DevScope on(g_two.dev);
+        CU(cudaStreamWaitEvent(g_two.s, K.ev_in, 0));
+        if (!k::attn_decode_mma_toks_f16(K.qw, h2 * c.D, K.rw, h2 * c.d_rel, K.skw, V.k, V.v, 0, h2, g0, K.pos1, T, ns, qk_scale,
+                                         K.rel1[l], c.d_rel, extent, window, K.scrw, W.o + (size_t) h2 * c.D, K.gw, h2 * c.D,
+                                         W.x16 + (size_t) h2 * c.D, g_two.s, h2, c.H * c.D))
+            die("the block path (IK2_KV_SPLIT_WIN): GPU 1's half of the window's attention was not launched");
+        CU(cudaEventRecord(K.ev_out, g_two.s));
+    }
+    CU(cudaStreamWaitEvent(g_s, K.ev_out, 0));
+    if (check) {
+        CU(cudaStreamSynchronize(g_s));
+        std::vector<float> a(T * HDn), b(T * HDn);
+        std::vector<uint16_t> a16(T * HDn), b16(T * HDn);
+        CU(cudaMemcpy(a.data(), W.o, T * HDn * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(b.data(), ref_o, T * HDn * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(a16.data(), W.x16, T * HDn * 2, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(b16.data(), ref_16, T * HDn * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> b2(T * HDn);
+        CU(cudaMemcpy(b2.data(), ref2_o, T * HDn * 4, cudaMemcpyDeviceToHost));
+        size_t r12 = 0, s2 = 0, s_lo = 0, s_hi = 0;
+        for (size_t i = 0; i < T * HDn; ++i) {
+            r12 += std::memcmp(&b[i], &b2[i], 4) != 0;
+            s2 += std::memcmp(&a[i], &b2[i], 4) != 0;
+            if (std::memcmp(&a[i], &b[i], 4)) ((i % HDn) < HDn / 2 ? s_lo : s_hi)++;
+        }
+        static int n_ref = 0;
+        if (++n_ref <= 12)
+            std::fprintf(stderr, "NOTE kvs_win_check2: visit %d: reference vs reference again %zu differ; split vs reference %zu (lower heads %zu, upper %zu); split vs 2nd reference %zu\n",
+                         vis, r12, s_lo + s_hi, s_lo, s_hi, s2);
+        size_t bad = 0, bad16 = 0, first = (size_t) -1;
+        for (size_t i = 0; i < T * HDn; ++i) {
+            if (std::memcmp(&a[i], &b[i], 4)) { if (first == (size_t) -1) first = i; ++bad; }
+            bad16 += a16[i] != b16[i];
+        }
+        static int n_bad = 0, n_all = 0;
+        ++n_all;
+        if (bad || bad16) {
+            if (++n_bad <= 12)
+                std::fprintf(stderr, "NOTE kvs_win_check: visit %d layer %d T=%d pos0=%d: %zu of %zu floats and %zu halves differ; first at token %zu head %zu dim %zu (%.9g vs ref %.9g)\n",
+                             vis, l, T, pos0, bad, (size_t) T * HDn, bad16, first / HDn, (first % HDn) / c.D, first % c.D, a[first], b[first]);
+        }
+        if (n_all % 2000 == 0) std::fprintf(stderr, "NOTE kvs_win_check: %d windows checked, %d differ\n", n_all, n_bad);
+    }
+    return true;
+}
+
+// ---- IK2_DPROF=1: where a decoded token's time goes (the two-GPU split's token path, no CUDA graph): GPU events at the phase
+// boundaries of every visit on GPU 0's stream, and a pair around GPU 1's share of each visit; a line every 100 tokens
+struct DProf {
+    bool on = false;
+    std::vector<cudaEvent_t> e0, e1;      // GPU 0's / GPU 1's, made as they are needed
+    std::vector<int> tag;                 // GPU 0's mark kinds, in order
+    size_t n0 = 0, n1 = 0;
+    double t_prev = 0, wall = 0, ms[16] = {}, g1k[3] = {}, enq = 0, t_enq0 = 0;
+    int tokens = 0, pending = 0, wall_n = 0;
+} g_dp;
+// mark kinds: 0 token start, 1 visit start, 2 attention done, 3 router done, 4 route done, 5 GPU 0's experts done, 6 visit done, 7 head done
+void dp_mark(int tg) {
+    if (!g_dp.on) return;
+    if (g_dp.n0 == g_dp.e0.size()) {
+        cudaEvent_t e;
+        CU(cudaEventCreate(&e));
+        g_dp.e0.push_back(e);
+    }
+    if (g_dp.n0 >= g_dp.tag.size()) g_dp.tag.resize(g_dp.n0 + 1);
+    g_dp.tag[g_dp.n0] = tg;
+    CU(cudaEventRecord(g_dp.e0[g_dp.n0++], g_s));
+}
+void dp1_mark(cudaStream_t st) {   // (GPU 1 current)
+    if (!g_dp.on) return;
+    if (g_dp.n1 == g_dp.e1.size()) {
+        cudaEvent_t e;
+        CU(cudaEventCreate(&e));
+        g_dp.e1.push_back(e);
+    }
+    CU(cudaEventRecord(g_dp.e1[g_dp.n1++], st));
+}
+// IK2_MISSPROF=1 (with IK2_DPROF): per 100 tokens, the misses by expert - how many, how many experts, and how much of the
+// window's misses sit on the experts that missed most in the window before (what a tier refreshed from recent use could hold)
+void missprof_note() {
+    if (!g_offs.mheat) return;
+    static std::vector<uint32_t> prev_top;   // keys of the 300 / 600 most-missed experts of the last window, best first
+    static std::vector<uint32_t> prev_all;   // counts of the last window
+    const size_t N = g_offs.mheat_n;
+    std::vector<uint32_t> m(N);
+    CU(cudaMemcpy(m.data(), g_offs.mheat, N * 4, cudaMemcpyDeviceToHost));
+    if (prev_all.size() != N) prev_all.assign(N, 0);
+    for (size_t i = 0; i < N; ++i) { const uint32_t t = m[i]; m[i] -= prev_all[i]; prev_all[i] = t; }   // (the counter only grows: tier_refresh reads it too)
+    uint64_t tot = 0, rep = 0, dist = 0;
+    for (uint32_t v : m) tot += v, dist += v > 0, rep += v > 1 ? v : 0;
+    std::vector<uint32_t> ord(N);
+    for (size_t i = 0; i < N; ++i) ord[i] = (uint32_t) i;
+    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return m[a] > m[b]; });
+    auto cover = [&](size_t top) { uint64_t s = 0; for (size_t i = 0; i < top && i < N; ++i) s += m[ord[i]]; return tot ? 100.0 * s / tot : 0.0; };
+    auto prevcover = [&](size_t top) {
+        uint64_t s = 0;
+        for (size_t i = 0; i < top && i < prev_top.size(); ++i) s += m[prev_top[i]];
+        return tot ? 100.0 * s / tot : 0.0;
+    };
+    std::fprintf(stderr, "NOTE miss profile (100 tokens): %.1f misses a token, %llu distinct experts of %zu, %.1f%% of misses on an expert missing >= 2 times | "
+                 "top 50/150/300/600 of THIS window hold %.1f/%.1f/%.1f/%.1f%% | the same from the window BEFORE: %.1f/%.1f/%.1f/%.1f%%\n",
+                 tot / 100.0, (unsigned long long) dist, N, tot ? 100.0 * rep / tot : 0.0, cover(50), cover(150), cover(300), cover(600),
+                 prevcover(50), prevcover(150), prevcover(300), prevcover(600));
+    prev_top.assign(ord.begin(), ord.begin() + std::min<size_t>(600, N));
+}
+void dp_begin() {   // (the token before is done: its events are read, then this token's first mark)
+    static const bool want = getenv("IK2_DPROF") && std::atoi(getenv("IK2_DPROF")) && !g_graph;
+    g_dp.on = want;
+    if (!want) return;
+    const double tn = now();
+    if (g_dp.pending && g_dp.n0 > 1) {
+        CU(cudaEventSynchronize(g_dp.e0[g_dp.n0 - 1]));
+        for (size_t i = 1; i < g_dp.n0; ++i) {
+            float ms = 0;
+            CU(cudaEventElapsedTime(&ms, g_dp.e0[i - 1], g_dp.e0[i]));
+            // (the time up to mark i belongs to the phase it ends: 2 attention, 3 router, 4 route, 5 experts, 6 take, 7 head)
+            const int tg = g_dp.tag[i];
+            if ((tg >= 2 && tg <= 12) || tg == 14 || tg == 15) g_dp.ms[tg] += ms;
+            if (tg == 1 && g_dp.tag[i - 1] == 6) g_dp.ms[1] += ms;   // (between visits: the launches' gap)
+        }
+        for (size_t i = 0; i + 3 < g_dp.n1; i += 4) {   // (a visit: copies done, route, gate/up, down)
+            CU(cudaEventSynchronize(g_dp.e1[i + 3]));
+            for (int j = 0; j < 3; ++j) {
+                float ms = 0;
+                CU(cudaEventElapsedTime(&ms, g_dp.e1[i + j], g_dp.e1[i + j + 1]));
+                g_dp.g1k[j] += ms;
+            }
+        }
+        if (tn - g_dp.t_prev < 0.5) g_dp.wall += (tn - g_dp.t_prev) * 1e3, ++g_dp.wall_n;   // (a prompt's time between two requests is not a token's)
+        if (++g_dp.tokens == 100) {
+            const double n = g_dp.tokens;
+            std::fprintf(stderr, "NOTE decode profile (100 tokens, ms a token): wall %.2f | GPU 0 attention %.2f, MoE input+router %.2f, route %.2f, "
+                         "its experts %.2f, take (waits for GPU 1) %.2f, head %.2f, between visits %.2f | GPU 1 kernels: route %.2f, gate/up %.2f, down %.2f | HOST enqueue %.2f"
+                         " | offload: fetch plan+copy %.2f, lane GPU compute %.2f, lane wait %.2f"
+                         " | attention phase: norm+residual %.2f (24 plain visits) + %.2f (24 with message gates), projections %.2f, prep+attention %.2f, o-proj %.2f\n",
+                         g_dp.wall / std::max(1, g_dp.wall_n), (g_dp.ms[2] + g_dp.ms[11] + g_dp.ms[12] + g_dp.ms[14] + g_dp.ms[15]) / n, g_dp.ms[3] / n, g_dp.ms[4] / n, g_dp.ms[5] / n, g_dp.ms[6] / n, g_dp.ms[7] / n,
+                         g_dp.ms[1] / n, g_dp.g1k[0] / n, g_dp.g1k[1] / n, g_dp.g1k[2] / n, g_dp.enq / n, g_dp.ms[8] / n, g_dp.ms[9] / n, g_dp.ms[10] / n, g_dp.ms[11] / n, g_dp.ms[15] / n, g_dp.ms[12] / n, g_dp.ms[14] / n, g_dp.ms[2] / n);
+            missprof_note();
+            g_dp.tokens = 0, g_dp.wall = 0, g_dp.wall_n = 0, g_dp.g1k[0] = g_dp.g1k[1] = g_dp.g1k[2] = 0, g_dp.enq = 0;
+            for (double& x : g_dp.ms) x = 0;
+        }
+    }
+    g_dp.t_prev = tn, g_dp.t_enq0 = tn, g_dp.n0 = g_dp.n1 = 0, g_dp.pending = 1;
+    dp_mark(0);
+}
+
 void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     const Config& c = M.c;
+    dp_begin();
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
     const size_t Cb = (size_t) C * 4;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
@@ -4638,6 +5038,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
+        dp_mark(1);
         // a looped core's passes (as forward()'s)
         const float* msg = nullptr;
         if (c.n_pass > 1 && l == c.core0) {
@@ -4693,6 +5094,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms(W.h, nw[j], 1, C, c.eps, x3[j], g_s);
             }
         }
+        dp_mark(msg ? 15 : 11);   // (a looped core's later pass has its message gates first: tag 15)
         // the projections, straight over the blocks
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
         // (k's and v's short convs ride their products' launches - mv1c - and the sinks the clips' launch below)
@@ -4724,6 +5126,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
             mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
         }
+        dp_mark(12);
         // the clips, the token's K and V into the cache at its position, the attention
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -4784,6 +5187,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 });
                 k::attn_decode_mma_f16(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
                                        Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s, 0, 0, 2);
+            } else if (mma && g_kvs.on && !Ly.sliding && g_kvs.v[vis].k) {
+                kvs_attention(c, l, vis, Ly, W, qpos, q16, r_p, gate_p, ns, qk_scale, extent, window);
             } else if (mma)
                 k::attn_decode_mma_f16(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
                                        Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s);
@@ -4792,6 +5197,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
         if (!mma) k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
+        dp_mark(14);
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
@@ -4800,6 +5206,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first || ab ? nullptr : W.h, W.r});
         if (ab) abl_write(W.r, first ? nullptr : W.h, 1, C);
         if (first) ++nb;
+        dp_mark(2);
         // the MoE: its input, the router and the picks' tables on the device, the experts
         {
             k::ResStates st{};
@@ -4831,6 +5238,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             CU(cudaEventRecord(g_ahead.ev_top, g_ahead.s));
         }
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
+        dp_mark(3);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
         // (NVFP4 experts go through the tensor cores, their input as two FP16 limbs the router's launch writes)
@@ -4861,10 +5269,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
                                  g_offs.ls, g_offs.cls, g_s, g_two.on);
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                dp_mark(8);
                 k::off_gate_up_x(W.blob, g_offs.cls, c.K, Ly.ty[0], Ly.eb[0], W.xq, C, c.F, W.sg, W.su, c.gate_cap,
                                  c.up_cap, g_offs.hx, g_s);
                 k::off_down_x(W.blob, g_offs.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, c.F, W.y32, g_s);
+                dp_mark(9);
                 k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
+                dp_mark(10);
                 if (g_two.on)   // (lane parity on the split: the other GPUs' rows, their exact sums)
                     for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_GPU_PORTABLE)
@@ -4874,6 +5285,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         two_take(M, W, l, p);
                     }
                 combine_write(W, Ly, c.K, C, abl::cur());
+                dp_mark(6);
                 continue;
             }
             if (g_mpart.on) {   // (IK2_PART: the misses in parts on every GPU - part_one / part_two, the rows taken)
@@ -4912,28 +5324,31 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
             }
-            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
-                              g_offs.heat, g_s);
+            if (!off_noplan()) {
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl,
+                                  g_offs.cnt, g_offs.heat, g_s);
 #ifdef MAYA_USE_SYCL
-            if (g_hf.on) {
-                size_t sb_ahead = 0;
-                if (g_hf.ahead && g_ahead.nl >= 0) {   // (the look-ahead's plan in line: one list more for the host)
-                    const Layer& Ln = M.L[g_ahead.nl];
-                    const k::OffStage& sn = g_offs.stage[g_offs.pool[g_ahead.nl]];
-                    const int cap = ahead_cap(sn, c.K);
-                    if (cap > 0) {
-                        k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
-                                          g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
-                                          g_ahead.fl, g_offs.cnt, cap, g_s);
-                        sb_ahead = Ln.slot_bytes;
+                if (g_hf.on) {
+                    size_t sb_ahead = 0;
+                    if (g_hf.ahead && g_ahead.nl >= 0) {   // (the look-ahead's plan in line: one list more for the host)
+                        const Layer& Ln = M.L[g_ahead.nl];
+                        const k::OffStage& sn = g_offs.stage[g_offs.pool[g_ahead.nl]];
+                        const int cap = ahead_cap(sn, c.K);
+                        if (cap > 0) {
+                            k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
+                                              g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
+                                              g_ahead.fl, g_offs.cnt, cap, g_s);
+                            sb_ahead = Ln.slot_bytes;
+                        }
+                        g_ahead.nl = -1;
                     }
-                    g_ahead.nl = -1;
-                }
-                hfetch_visit(c, Ly, W, sb_ahead);
-                xp_done = true;
-            } else
+                    hfetch_visit(c, Ly, W, sb_ahead);
+                    xp_done = true;
+                } else
 #endif
-            k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            }
+            dp_mark(8);
             if (g_ahead.nl >= 0) {   // (the look-ahead: GPU 0's share of the next visit's likely misses, after its copies)
                 const int nl = g_ahead.nl;
                 const Layer& Ln = M.L[nl];
@@ -4960,6 +5375,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 }
             }
         }
+        dp_mark(4);
 #ifdef MAYA_USE_SYCL
         if (xp_done) {
         } else
@@ -4973,6 +5389,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
         }
+        dp_mark(5);
         if (g_two.on)
             for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_GPU_PORTABLE)
@@ -4983,6 +5400,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
         if (g_ahead.nl >= 0) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));   // (its reads of W.xq done)
         combine_write(W, Ly, c.K, C, abl::cur());
+        dp_mark(6);
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head
@@ -4994,9 +5412,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
-        mv1(M.out_w, W.xq, W.logits);
+        const bool hsplit = g_hs.on && out_mode == OutMode::kArgmax;
+        if (hsplit) hs_head(M, W);
+        else mv1(M.out_w, W.xq, W.logits);
+        dp_mark(7);
+        if (g_dp.on) g_dp.enq += (now() - g_dp.t_enq0) * 1e3;   // (the host's time to enqueue the whole token)
         if (out_mode == OutMode::kArgmax) {
-            k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
+            if (!hsplit) k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
         } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
             k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
@@ -5089,6 +5511,7 @@ void off_tables(Model& M) {
     const Config& c = M.c;
     static std::vector<const uint8_t*> tab;
     tab.resize((size_t) c.n_layer * c.E);
+    bool missing = false;
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
@@ -5099,8 +5522,10 @@ void off_tables(Model& M) {
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
                 tab[(size_t) l * c.E + e] = g_lend.ptr[(size_t) l * c.E + e];
             if (!tab[(size_t) l * c.E + e] && g_wl.on) tab[(size_t) l * c.E + e] = g_wl.ptr[(size_t) l * c.E + e];
+            missing |= !tab[(size_t) l * c.E + e];
         }
     }
+    g_offs.all_covered = !missing;
     for (int l = 0; l < c.n_layer; ++l)   // (on the compute stream: after whatever still reads them)
         CU(cudaMemcpyAsync(M.L[l].tab_blob, tab.data() + (size_t) l * c.E, (size_t) c.E * sizeof(void*),
                            cudaMemcpyHostToDevice, g_s));
@@ -5115,6 +5540,115 @@ void off_tables(Model& M) {
     }
     CU(cudaStreamSynchronize(g_s));   // (tab is the source until then)
     g_offs.tick = EC.tick;
+}
+
+// IK2_OFF_NOPLAN=1 (two GPUs, the non-lane offload path): every expert sits in GPU 0's tier or on GPU 1, so no pick can miss - the fetch plan
+// and its copy launches (a visit's ~40 us of GPU 0's stream, a window's more) find nothing to do and are left out.  The picks counted for the
+// log line are then the tokens' (every pick found).
+bool off_noplan() {
+    static const bool want = getenv("IK2_OFF_NOPLAN") && std::atoi(getenv("IK2_OFF_NOPLAN"));
+    static bool said = false;
+    const bool on = want && g_two.on && g_offs.all_covered && !g_lane;
+    if (on && !said) said = true, std::fprintf(stderr, "NOTE maya-ik2: IK2_OFF_NOPLAN=1: every expert is on a card - the fetch plan is skipped\n");
+    return on;
+}
+
+// IK2_TIER_REFRESH=1 (one card, the offload lane; every expert pinned in RAM, as IK2_PIN_ALL=1, for an evicted one's fetches): the tier is the profile's picks, fixed at load; a long context or another
+// subject makes other experts miss.  Every IK2_TIER_REFRESH_EVERY (100) tokens the experts that missed most since the last
+// round (the lane plan's counter) replace the tier's least picked of the same slot size, at most IK2_TIER_REFRESH_N (64)
+// a round, only where the miss count beats the victim's picks.  The victims leave the tables first (a token's start: the
+// stream's order), the copies run on their own stream, the new experts enter the tables once landed - an expert is the same
+// bytes wherever it sits, so the answers are those of the layout without it.  The counters are read at a token's start.
+struct TierRefresh {
+    bool on = false;
+    int every = 100, per = 64, tokens = 0;
+    std::vector<uint32_t> m_prev, h_prev;
+    struct Sw { int cand, pool, slot; };
+    std::vector<Sw> sw;
+    bool pending = false;
+    cudaStream_t st = nullptr;
+    cudaEvent_t from = nullptr, ready = nullptr;
+    uint64_t n_swapped = 0, n_rounds = 0;
+} g_tr;
+
+void tier_refresh_init() {
+    if (!(getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH")))) return;
+    if (getenv("IK2_TIER_REFRESH_EVERY")) g_tr.every = std::max(1, std::atoi(getenv("IK2_TIER_REFRESH_EVERY")));
+    if (getenv("IK2_TIER_REFRESH_N")) g_tr.per = std::max(1, std::atoi(getenv("IK2_TIER_REFRESH_N")));
+    CU(cudaStreamCreateWithFlags(&g_tr.st, cudaStreamNonBlocking));
+    CU(cudaEventCreateWithFlags(&g_tr.from, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&g_tr.ready, cudaEventDisableTiming));
+    g_tr.on = true;
+}
+
+void tier_refresh(Model& M) {
+    if (!g_tr.on || !g_offs.mheat || g_two.on) return;
+    ExpertCache& EC = g_dev[0].EC;
+    const Config& c = M.c;
+    const bool log = getenv("IK2_TIER_REFRESH_LOG") != nullptr;
+    if (g_tr.pending) {
+        if (cudaEventQuery(g_tr.ready) != cudaSuccess) return;
+        for (const auto& w : g_tr.sw) {
+            EC.pools[w.pool].owner[w.slot] = w.cand;
+            EC.loc[w.cand] = w.slot;
+        }
+        g_tr.pending = false;
+        g_offs.tick = ~0ull;
+        off_tables(M);
+        return;
+    }
+    if (++g_tr.tokens < g_tr.every) return;
+    g_tr.tokens = 0;
+    const size_t N = g_offs.mheat_n;
+    std::vector<uint32_t> m(N), h(N);
+    CU(cudaMemcpyAsync(m.data(), g_offs.mheat, N * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaMemcpyAsync(h.data(), g_offs.heat, N * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaStreamSynchronize(g_s));
+    if (g_tr.m_prev.size() != N) g_tr.m_prev.assign(N, 0), g_tr.h_prev.assign(N, 0);
+    std::vector<uint32_t> dm(N), dh(N);
+    for (size_t i = 0; i < N; ++i) {
+        dm[i] = m[i] - g_tr.m_prev[i], dh[i] = h[i] - g_tr.h_prev[i];
+        g_tr.m_prev[i] = m[i], g_tr.h_prev[i] = h[i];
+    }
+    std::vector<int> cand;
+    for (size_t i = 0; i < N; ++i)
+        if (dm[i] >= 2 && EC.loc[i] < 0 && EC.layer_pool[i / c.E] >= 0) cand.push_back((int) i);
+    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return dm[a] > dm[b]; });
+    std::vector<std::vector<int>> vic(EC.pools.size());   // a pool's slots, the least picked first
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const auto& P = EC.pools[p];
+        for (int s = 0; s < P.n_active; ++s)
+            if (P.owner[s] >= 0) vic[p].push_back(s);
+        std::stable_sort(vic[p].begin(), vic[p].end(), [&](int a, int b) { return dh[P.owner[a]] < dh[P.owner[b]]; });
+    }
+    std::vector<size_t> vp(EC.pools.size(), 0);
+    g_tr.sw.clear();
+    for (int key : cand) {
+        if ((int) g_tr.sw.size() >= g_tr.per) break;
+        const int p = EC.layer_pool[key / c.E];
+        if (vp[p] >= vic[p].size()) continue;
+        const int s = vic[p][vp[p]];
+        if (dm[key] <= dh[EC.pools[p].owner[s]]) continue;
+        ++vp[p];
+        g_tr.sw.push_back({key, p, s});
+    }
+    ++g_tr.n_rounds;
+    if (log) std::fprintf(stderr, "NOTE tier refresh: round %llu: %zu candidates, %zu swaps\n", (unsigned long long) g_tr.n_rounds, cand.size(), g_tr.sw.size());
+    if (g_tr.sw.empty()) return;
+    for (const auto& w : g_tr.sw) EC.loc[EC.pools[w.pool].owner[w.slot]] = -1;   // (the victims out of the tables first)
+    g_offs.tick = ~0ull;
+    off_tables(M);   // (on g_s, then synced: no kernel still reads them)
+    CU(cudaEventRecord(g_tr.from, g_s));
+    CU(cudaStreamWaitEvent(g_tr.st, g_tr.from, 0));
+    for (const auto& w : g_tr.sw) {
+        auto& P = EC.pools[w.pool];
+        const uint64_t bu = EC.bytes_up;
+        EC.copy_in(M.L[w.cand / c.E], w.cand % c.E, P.data + (size_t) w.slot * P.slot_bytes, g_tr.st);
+        EC.bytes_up = bu;
+    }
+    CU(cudaEventRecord(g_tr.ready, g_tr.st));
+    g_tr.pending = true;
+    g_tr.n_swapped += g_tr.sw.size();
 }
 
 // Two GPUs, at load (GPU 0's offload tier planned, the rest of the experts pinned): GPU 1 takes the most picked a byte
@@ -7047,6 +7581,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     const Config& c = M.c;
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
+    tier_refresh(M);
     wl_token(M);
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
@@ -7261,21 +7796,21 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
 // k::kHeldElsewhere.  Every member's row is the window kernels' - the token path's to the bit - wherever its expert
 // sits: drafting on two GPUs gives plain decoding's answers there.
 static_assert(kTwoWin == kBlockMax, "the two-GPU window's buffers");
-static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc) {
+static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc, float* yout) {
     if (!tc && win_by_picks(Ly)) {   // (the one-token kernels a pick at a time: the same rows)
         win_experts(Ly, c, (int) (&G - g_peer) + 1, 0, G.wblob, G.wn, G.wtok, G.wrow, S, Ly.eb[0], c.F, G.wx, G.sg, G.su,
-                    G.h16, Ly.eb[0] + Ly.eb[1], G.h16, c.C, G.y32, G.s, true, true);
+                    G.h16, Ly.eb[0] + Ly.eb[1], G.h16, c.C, yout, G.s, true, true);
         return;
     }
     if (tc) {
         k::f16_limbs_rows(G.wx, T, c.C, G.wlimbs, G.s);
         k::experts_block_gu(G.wblob, G.wn, G.wtok, G.wrow, S, T, Ly.eb[0], c.C, c.F, G.wlimbs, G.sg, G.su, c.gate_cap,
                             c.up_cap, G.h16, G.s);
-        k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
+        k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, yout, G.s);
     } else {
         k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
                                       G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
-        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
+        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, yout, G.s);
     }
 }
 void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
@@ -7283,10 +7818,13 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     const Layer& Ly = M.L[l];
     const int C = c.C, S = T * c.K;
     std::string err;
+    static const bool push = getenv("IK2_TWO_PUSH") && std::atoi(getenv("IK2_TWO_PUSH")) && pf1_peer();
+    if (push) k::two_push2(W.xq, G.wx, T * C, W.route_d, G.wroute, 2 * S, g_s);   // (IK2_TWO_PUSH=1: the window's x and picks stored into GPU 1 by a kernel)
     CU(cudaEventRecord(G.ev_x, g_s));
     CU(cudaSetDevice(G.dev));
     CU(cudaStreamWaitEvent(G.s, G.ev_x, 0));
-    if (G.link.all_peer) {
+    if (push) {
+    } else if (G.link.all_peer) {
         CU(cudaMemcpyAsync(G.wx, W.xq, (size_t) T * C * 4, cudaMemcpyDeviceToDevice, G.s));
         CU(cudaMemcpyAsync(G.wroute, W.route_d, (size_t) 2 * S * 4, cudaMemcpyDeviceToDevice, G.s));
     } else if (!G.link.copy(0, g_s, W.xq, 1, G.s, G.wx, (size_t) T * C * 4, G.s, err) ||
@@ -7295,7 +7833,7 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     }
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
                    G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
-    two_run_win_experts(Ly, c, G, T, S, tc);
+    two_run_win_experts(Ly, c, G, T, S, tc, push ? G.y_in : G.y32);   // (push: GPU 1's down kernel stores the rows straight into y_in)
     CU(cudaEventRecord(G.ev_y, G.s));
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(G.s);   // (Windows + AMD start queued work only at a host wait)
@@ -7308,7 +7846,9 @@ void two_take_win(const Model& M, Work& W, int T, int l, int p) {
     const int S = T * c.K;
     std::string err;
     CU(cudaStreamWaitEvent(g_s, G.ev_y, 0));
-    if (G.link.all_peer) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
+    static const bool push = getenv("IK2_TWO_PUSH") && std::atoi(getenv("IK2_TWO_PUSH")) && pf1_peer();
+    if (push) {   // (GPU 1's down kernel stored the window's rows into y_in)
+    } else if (G.link.all_peer) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!G.link.copy(1, G.s, G.y32, 0, g_s, G.y_in, (size_t) S * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     k::two_take_rows_g(g_blk.blob, g_blk.n, g_blk.row, G.y_in, S, c.C, W.y32, g_s, held_by(c, l, W.route_d, p));
@@ -7376,7 +7916,7 @@ void two_send_win_part(const Model& M, int l, Work& W, int T, int p) {
                    G.wblob, G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
     PartGpu& P = g_mpart.peer[p];
     part_win_plan(M, l, p + 1, P, G.s, G.wblob, G.wn, G.wrow, G.wroute, S);
-    two_run_win_experts(Ly, c, G, T, S, false);
+    two_run_win_experts(Ly, c, G, T, S, false, G.y32);
     part_win_gu(M, l, p + 1, P, G.s, G.wn, G.wtok, G.wrow, S, G.wx, G.sg, G.su);
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(G.s);
@@ -7414,7 +7954,7 @@ void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G
                  (unsigned*) (d1 + G.ml.freed), n, G.s);
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
                    G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
-    two_run_win_experts(Ly, c, G, T, S, tc);
+    two_run_win_experts(Ly, c, G, T, S, tc, G.y32);
     k::mail_publish_g(G.wblob, G.wn, G.wrow, G.y32, S, C, (float*) (d1 + G.ml.rows),
                       (unsigned*) (d1 + G.ml.rows_word), n, G.s);
 #if defined(_WIN32)
@@ -7606,6 +8146,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                     k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T,
                                             c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
                                             c.alpha, c.n_floor, Ly.kv_cap, W.x16, g_s, Ly.sink16, W.xq, C, W.sink);
+                    if (g_kvs.win && !Ly.sliding && g_kvs.v[vis].k && T >= 2 && T <= KvSplit::kWin)
+                        toks = kvs_attention_win(c, l, vis, Ly, W, g_blk.pos_h[0], T, W.x16, HD, r_p, r_ld, gate_p, gate_ld, ns,
+                                                 qk_scale, extent, window);
+                    if (!toks)
                     toks = k::attn_decode_mma_toks_f16(W.x16, HD, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos,
                                                        T, ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o,
                                                        gate_p, gate_ld, W.x16, g_s);
@@ -7698,7 +8242,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::group_route(rtop, rw, S, c.K, wpart ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
                        g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
         if (wpart) part_win_plan(M, l, 0, g_mpart.g0, g_s, g_blk.blob, g_blk.n, g_blk.row, rtop, S);
-        if (g_off) {   // (the offload path: the groups the tier does not hold copied into the window's staging)
+        if (g_off && !off_noplan()) {   // (the offload path: the groups the tier does not hold copied into the window's staging)
             const int n_fl = (S + k::kOffMaxK - 1) / k::kOffMaxK;
             k::off_fetch_plan_win(g_blk.blob, g_blk.n, g_blk.row, k::kGroupMax, rtop, S, l * c.E, g_offs.host[l],
                                   g_offs.tab ? 0 : Ly.slot_bytes, g_offs.wstage[g_offs.pool[l]], g_offs.flw, n_fl,
@@ -12219,6 +12763,7 @@ int main(int argc, char** argv) {
     bool res_stage = false;   // (the resident path's experts read a layer at a time, not from the files' mapping)
 #ifndef _WIN32
     if (!host_mmap && g_off_want && !(getenv("IK2_PIN_ALL") && std::atoi(getenv("IK2_PIN_ALL"))) &&
+        !(getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH"))) &&   // (an evicted expert is fetched from RAM: all pinned)
         !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN"))) &&
         !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc")) {
         int dv = 0, same = 0;
@@ -12230,6 +12775,7 @@ int main(int argc, char** argv) {
     // (Windows: the GPU does not read a registered range at its own address - each run of experts registered has a
     //  device address of its own, so the fetch finds an expert through a table of them, g_offs.tab)
     if (!host_mmap && g_off_want && !(getenv("IK2_PIN_ALL") && std::atoi(getenv("IK2_PIN_ALL"))) &&
+        !(getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH"))) &&   // (an evicted expert is fetched from RAM: all pinned)
         !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN"))) &&
         !(getenv("IK2_ALLOC") && std::string(getenv("IK2_ALLOC")) == "hostalloc"))
         pin_later = g_offs.tab = true;
@@ -12803,6 +13349,13 @@ int main(int argc, char** argv) {
         CU(cudaMemsetAsync(g_offs.cnt, 0, sizeof(k::OffCount), g_s));
         CU(cudaMemsetAsync(g_offs.heat, 0, (size_t) c.n_layer * c.E * 4, g_s));
         CU(cudaStreamSynchronize(g_s));
+        if ((getenv("IK2_MISSPROF") && std::atoi(getenv("IK2_MISSPROF"))) || (getenv("IK2_TIER_REFRESH") && std::atoi(getenv("IK2_TIER_REFRESH")))) {   // (the miss counts a window, read by DPROF's note)
+            tier_refresh_init();
+            g_offs.mheat_n = (size_t) c.n_layer * c.E;
+            g_offs.mheat = dalloc<uint32_t>(g_offs.mheat_n);
+            CU(cudaMemset(g_offs.mheat, 0, (size_t) c.n_layer * c.E * 4));
+            CU(cudaMemcpy((char*) g_offs.cnt + offsetof(k::OffCount, mheat), &g_offs.mheat, sizeof(void*), cudaMemcpyHostToDevice));
+        }
         int sms = 0;
         CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         g_offs.blocks = std::max(8, 2 * sms);
@@ -13925,6 +14478,8 @@ int main(int argc, char** argv) {
             one_gpu_mode();
         }
         split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
+        if (g_two.on) kvs_init(M);
+        if (g_two.on) hs_init(M);
         ahead_setup(M);
 #ifdef MAYA_USE_SYCL
         hfetch_setup(M);
@@ -14617,7 +15172,9 @@ int main(int argc, char** argv) {
         };
         // a request's expert picks found in VRAM and all of them, as counters (DONE's last two fields: the differences)
         auto pick_counts = [&](int decoded, unsigned long long& h, unsigned long long& n) {
-            if (g_off) {
+            if (g_off && off_noplan()) {
+                h = n = (unsigned long long) decoded * c.n_visit * c.K;   // (no plan: every pick found, as the resident path counts)
+            } else if (g_off) {
                 const k::OffCount oc = off_now();
                 h = oc.tier + oc.stage, n = oc.picks;
             } else if (g_fast) {
@@ -15235,6 +15792,7 @@ int main(int argc, char** argv) {
                     reset(), L = 0;
                 }
             }
+            kvs_invalidate((int) L);   // (IK2_KV_SPLIT: GPU 1's copy of the cache keeps only the prefix that is kept)
             const int cached = (int) L;
             const double t0 = now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
@@ -15595,6 +16153,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "NOTE profile GPU 0 waited for GPU 1's experts %.2f s\n", g_pf.p1w);
                 g_pf.p1w = 0;
                 std::fprintf(stderr, "NOTE profile phase0 (norm+residual) pieces: looped visits full/sliding: attn_res %.2f/%.2f s, loop gates %.2f/%.2f s, 3x rms %.2f/%.2f s; plain sliding attn_res_rms %.2f s\n", g_pf.p0[0], g_pf.p0s[0], g_pf.p0[1], g_pf.p0s[1], g_pf.p0[2], g_pf.p0s[2], g_pf.p0s[3]);
+                std::fprintf(stderr, "NOTE profile per device: GPU 0 %.2f s, GPU 1 %.2f s (the profiled time on each; unpipelined they add up, pipelined the longer one is the floor)\n", g_pf.dev_t[0], g_pf.dev_t[1]);
+                g_pf.dev_t[0] = g_pf.dev_t[1] = 0;
                 std::memset(g_pf.p0, 0, sizeof g_pf.p0), std::memset(g_pf.p0s, 0, sizeof g_pf.p0s);
                 std::memset(g_pf.ex, 0, sizeof g_pf.ex);
                 std::memset(g_pf.ph, 0, sizeof g_pf.ph);

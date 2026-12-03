@@ -1310,6 +1310,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       if(NOT _ik2_hip)   # (AMD: no offload path there yet - its lane test is NVIDIA's)
         # the offload path's exact lane: the GPU's rows against the CPU's forms (AVX-512, AVX2, the reference) bit for
         # bit, on random NVFP4 and Q8_0 experts; the staging plan and the GPU fetch
+        add_executable(ik2_off_bench tests/ik2_off_bench.cu)
+        target_include_directories(ik2_off_bench PRIVATE include src/hy4 third_party/ggml)
+        target_link_libraries(ik2_off_bench PRIVATE ik2_kernels)
         add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})
         target_include_directories(ik2_off_test PRIVATE include src/hy4 third_party/ggml)
         target_link_libraries(ik2_off_test PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads)
