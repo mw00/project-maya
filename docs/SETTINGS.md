@@ -2259,6 +2259,53 @@ conversation was answering.
 | `MAYA_DS4_PREFIX_GB` | 2 | their RAM at most (a start bigger than this is not kept) |
 | `MAYA_DS4_PREFIX_MIN` | 1024 | the shortest start kept, in tokens |
 
+### Where a prompt leaves the states held (`MAYA_DS4_REUSE_CHECK`)
+
+A prompt read again from far back although the engine held its conversation - a client that sends its history back
+changed - shows only as a slow first token. `MAYA_DS4_REUSE_CHECK=1` (or `DS4_REUSE_CHECK=1`) makes the engine write
+one line a request, once it has chosen what to reuse:
+
+```
+ds4 reuse-check rid=<id> prompt=<n> reused=<n> from=<state|slot|prefix|restore|none> best_match=<n> first_diff=<n>
+    cand_len=<n> cand=<state|seq|slot|prefix|none> cands=<n> scan_ms=<x>
+```
+
+(one line in the log). The fields:
+
+- `reused`, `from`: what the engine took - the state continued in place, a kept conversation (`slot`), a kept shared
+  start (`prefix`), one of the state's own restore points (`restore`), or nothing.
+- `first_diff`: where the prompt first differs from the held state that agrees with it longest - `cand`, of `cand_len`
+  tokens (`seq`: another `--parallel` conversation). `first_diff` equal to `cand_len`: the prompt continues it whole.
+  Every state is compared, before the prompt changes any of them: the state itself, the other `--parallel`
+  conversations, every slot (in RAM or the folder) and every kept shared start (`cands` in all).
+- `best_match`: the most any of them could give back - a state the prompt continues whole, else its latest restore
+  point at or before its first difference.
+- `first_diff - reused` is the matching history read again; `first_diff - best_match` is the part no restore point
+  held.
+
+The line goes to the engine's log and, after `NOTE`, to the server, which prints it. Positions and counts only: no
+token ids, no text. The comparisons run on the host (`scan_ms`: with ~670 slots in the folder, 0.4 ms at the median and
+1.4 ms at most over 217 requests); off, nothing is computed.
+
+With `MAYA_REUSE_CHECK=1` the server also says which turn of the rendered conversation `first_diff` and `reused` fall
+in, for example:
+
+```
+[maya] reuse-check: first_diff token 125161 = message #2 of 15 (role user, 98290 tokens into that message);
+    reused 26871 = message #2 (role user, 0 tokens into that message)
+```
+
+(one line in the log). The turns are the prompt as the template rendered it (DeepSeek's turn tokens), not the client's
+own messages: the tool results after an answer and the user message after them are one turn (`tool` when it opens
+with a tool result), and the last turn is the open answer. In an assistant turn, `reasoning` or `answer` says which
+side of its `</think>` the token is on. The server finds the turns before it sends the request (6.5 ms for a
+190K-token prompt).
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_DS4_REUSE_CHECK` | off | `1`: the engine's reuse-check line for each request (counts only) |
+| `MAYA_REUSE_CHECK` | off | `1` (the server; a run config's `env` can set it): the turn of the rendered DeepSeek conversation that the engine's `first_diff` and `reused` fall in (needs `MAYA_DS4_REUSE_CHECK=1` in the engine) |
+
 ## DeepSeek: tensor parallel groups of 3 with a GGUF pack (experimental)
 
 A GGUF pack's tensor parallel width must divide the attention heads (64) and the output groups (8), so `--tp 3`

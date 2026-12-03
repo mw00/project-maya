@@ -397,6 +397,27 @@ const char* ds4_env(const char* name) {
     return v != nullptr ? v : std::getenv(name);
 }
 
+// DS4_REUSE_CHECK=1 (MAYA_DS4_REUSE_CHECK): one line a request saying where its prompt meets the states the engine
+// holds - `ds4 reuse-check rid=<id> prompt=<n> reused=<n> from=<state|slot|prefix|restore|none> best_match=<n>
+// first_diff=<n> cand_len=<n> cand=<state|seq|slot|prefix|none> cands=<n> scan_ms=<x>` on stderr, and the same after
+// `NOTE ` on stdout (the server prints it; with MAYA_REUSE_CHECK=1 it also names the turn of the rendered
+// conversation first_diff falls in).  first_diff: the longest common prefix of the prompt with any state held - the
+// state itself, --parallel's other conversations, the slots (their stored ids) and the kept shared starts -, i.e.
+// the token where the prompt first differs from the state that agrees with it longest (cand: which; cand_len: its
+// tokens; first_diff == cand_len: the prompt continues it whole).  best_match: the most any of them could give back -
+// a state the prompt continues whole, else its latest restore point at or before its first difference (slot_best's
+// and prefix_find's rules without their floors).  reused / from: what the engine took (restore: the state's own
+// restore point, restore()).  first_diff - reused: the matching history read again; first_diff - best_match: the
+// part no restore point held.  Host-side id compares only (at most one more pass of slot_best's), no GPU work;
+// counts only - no token ids, no text.  Off: nothing (a static bool)
+static bool reuse_check_on() {
+    static const bool on = [] {
+        const char* v = ds4_env("DS4_REUSE_CHECK");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 // DS4_DRAFT_COST=1 (MAYA_DS4_DRAFT_COST): DSpark's window by what a verified row costs on this PC, in place of the
 // fixed cut on the product of the confidences (MAYA_DS4_DSPARK_CUM) - the cost-aware window of
 // maya/spec/draft_policy.hpp.  Under the floor on each draft's own confidence (dspark_conf), a request alone verifies
@@ -1631,9 +1652,70 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         size_t slot_len = 0;
         const bool slot_covers_more = in_place && !abl && !r.cold &&
                                       slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
+        // DS4_REUSE_CHECK: where the prompt meets every state held, before this prompt changes any of them
+        struct ReuseScan {
+            size_t first_diff = 0, cand_len = 0, best_match = 0, cands = 0;
+            const char* cand = "none";
+            double ms = 0.0;
+        } rc;
+        const char* rc_from = "none";   // (the reuse taken, below)
+        if (reuse_check_on()) {
+            const double rc_t0 = now_ms();
+            const std::vector<int>& p = r.ids;
+            const size_t n = p.size();
+            const bool share = !abl && !r.cold;   // (as slot_take / prefix_find: nothing kept is taken back otherwise)
+            const auto lcp = [&p, n](const auto& t) {
+                const size_t lim = std::min(t.size(), n);
+                size_t k = 0;
+                while (k < lim && t[k] == p[k]) ++k;
+                return k;
+            };
+            // a state: its common prefix with the prompt (k), its tokens (len), what it could give back (u)
+            const auto seen = [&rc](size_t k, size_t len, size_t u, const char* kind) {
+                if (rc.cands++ == 0 || k > rc.first_diff) {
+                    rc.first_diff = k;
+                    rc.cand_len = len;
+                    rc.cand = kind;
+                }
+                rc.best_match = std::max(rc.best_match, u);
+            };
+            // the state: whole when the prompt continues it in place, else its latest restore point at or before the
+            // first difference (c: as the engine reads it - pictures, cold, ablation)
+            {
+                size_t u = 0;
+                if (in_place) u = n_state;
+                else if (c > 0) u = (size_t) std::max<int64_t>(0, m.restorable((int64_t) std::min(c, n - 1)));
+                seen(lcp(st), n_state, u, "state");
+            }
+            // --parallel's other conversations (another request's, or idle: admit bound the one that reuses most)
+            for (int s = 0; s < m.seq_count(); ++s)
+                if (s != m.seq_bound()) seen(lcp(m.seq_tokens(s)), m.seq_tokens(s).size(), 0, "seq");
+            // the slots: slot_best's rule, without its floor
+            for (const Slot& sl : slots) {
+                const auto& t = sl.tokens;
+                const size_t k = lcp(t);
+                const size_t cc = std::min(k, std::min(t.size(), n - 1));   // (a prompt always reads its last token)
+                size_t u = cc == t.size() ? cc : 0;
+                if (u == 0)
+                    for (int64_t q : sl.cks)
+                        if ((size_t) q <= cc && (size_t) q > u) u = (size_t) q;
+                if (!share || (u > 0 && !pics_match(sl.pics, pics, u))) u = 0;
+                seen(k, t.size(), u, "slot");
+            }
+            // the kept shared starts: prefix_find's rule (whole, short of the prompt's last token, no picture in it)
+            for (const Prefix& pf : prefixes) {
+                const auto& t = pf.tokens;
+                const size_t k = lcp(t);
+                bool pic = false;
+                for (const Pic& q : pics) pic = pic || (size_t) q.start < t.size();
+                seen(k, t.size(), share && k == t.size() && t.size() + 1 <= n && !pic ? t.size() : 0, "prefix");
+            }
+            rc.ms = now_ms() - rc_t0;
+        }
         if (in_place && !slot_covers_more) {
             from = n_state;
             continued = true;
+            rc_from = "state";
         }
         else {
             // CONVERSATION SLOTS: this prompt does not continue the conversation in the model - that one is set aside
@@ -1654,12 +1736,25 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (back > 0) {
                 from = back;
                 continued = whole;
+                rc_from = "slot";
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 held.clear();
-            } else if (!r.cold && rs >= 0 && m.restore(limit))
+                rc_from = "prefix";
+            } else if (!r.cold && rs >= 0 && m.restore(limit)) {
                 from = (size_t) m.pos();
-            else m.reset();
+                rc_from = from > 0 ? "restore" : "none";
+            } else m.reset();
+        }
+        if (reuse_check_on()) {   // (DS4_REUSE_CHECK: counts only)
+            char rcb[320];
+            std::snprintf(rcb, sizeof rcb, "reuse-check rid=%lld prompt=%zu reused=%zu from=%s best_match=%zu "
+                                           "first_diff=%zu cand_len=%zu cand=%s cands=%zu scan_ms=%.2f",
+                          r.rid, r.ids.size(), from, rc_from, rc.best_match, rc.first_diff, rc.cand_len, rc.cand,
+                          rc.cands, rc.ms);
+            std::fprintf(stderr, "ds4 %s\n", rcb);
+            std::printf("NOTE %s\n", rcb);
+            std::fflush(stdout);
         }
         if (abl_flip && from == 0 && m.pos() != 0) m.reset();
         m.set_ablate(abl);

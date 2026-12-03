@@ -1347,8 +1347,28 @@ class StrataEngine:
             return True
         if line.startswith("NOTE "):
             print("[maya] " + line[5:].strip(), flush=True)
+            if line.startswith("NOTE reuse-check "):
+                self._reuse_note(line)
             return True
         return False
+
+    def _reuse_note(self, line: str, turns=None) -> None:
+        """MAYA_REUSE_CHECK=1: the engine's reuse-check line (maya-ds4's DS4_REUSE_CHECK=1) read against its
+        request's turns (Service.reuse_turns; one conversation: `turns`, --parallel: by its rid) - the line that says
+        which turn its first difference falls in.  Never raises: it runs on the engine's output thread."""
+        if not reuse_check_on():
+            return
+        try:
+            f = dict(kv.split("=", 1) for kv in line.split()[2:] if "=" in kv)
+            rid = int(f.get("rid", "-1"))
+            if turns is None:
+                turns = self.__dict__.get("_reuse_turns", {}).get(rid)
+            if not turns:
+                return
+            print(reuse_check_text(turns["turns"], turns["n"], int(f["first_diff"]), rid, int(f.get("reused", "-1"))),
+                  flush=True)
+        except Exception as e:   # (a line this server does not know: said, never fatal)
+            print(f"[maya] reuse-check: the engine's line was not read ({type(e).__name__})", flush=True)
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
@@ -1827,6 +1847,8 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                    if line.startswith("NOTE reuse-check "):  # (MAYA_REUSE_CHECK: this request's own)
+                        self._reuse_note(line, (sampling or {}).get("_turns"))
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
                     self._parse_dp(line)
                 elif line.startswith("DONE"):
@@ -1953,6 +1975,9 @@ class StrataEngine:
         rid = next(self._rids)
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         q: queue.Queue = queue.Queue()
+        turns = (sampling or {}).get("_turns")             # (MAYA_REUSE_CHECK: _route reads its reuse-check line)
+        if turns is not None:
+            self.__dict__.setdefault("_reuse_turns", {})[rid] = turns
         with self._routes_lock:
             self._routes[rid] = q
         self._tls.rid = rid
@@ -2083,6 +2108,7 @@ class StrataEngine:
                 if self._routes.get(rid) is q:                # (a restarted engine's table may hold another one)
                     del self._routes[rid]
             self.__dict__.get("_paused", set()).discard(rid)
+            self.__dict__.get("_reuse_turns", {}).pop(rid, None)
             self._tls.rid = None
 
     def pause(self, keep: bool = False):
@@ -3006,6 +3032,81 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
     return out
 
 
+# MAYA_REUSE_CHECK=1: a long conversation read again from far back although the engine held it.  The DeepSeek
+# engine's DS4_REUSE_CHECK=1 says, for each request, where its prompt first differs from the states it holds
+# (`NOTE reuse-check rid=<id> ... first_diff=<n> ...`); the server names the turn of the conversation as rendered that
+# token falls in - its place among the turns, its role, how deep into it - so a change a client made to its history
+# shows without its text.  Off by default; off, nothing is computed and no line is added.
+def reuse_check_on() -> bool:
+    """MAYA_REUSE_CHECK=1: the reuse-check lines (anything else: off)."""
+    return os.environ.get("MAYA_REUSE_CHECK", "") == "1"
+
+
+def deepseek_turns(ids, openers: dict, tool_head=(), think_end=None) -> list:
+    """The turns of a DeepSeek prompt as the template rendered it -> [(start, role, think_end_at), ...] in order.  A
+    turn opens with its role's special token (openers: id -> role; <｜System｜>, <｜User｜>, <｜Assistant｜>,
+    <｜latest_reminder｜>), the template's own and never a message's text (render_ids).  So the tool results after an
+    answer and a user message after them are one user turn, as DeepSeek renders them (merge_tool_messages), and the
+    prompt's last turn is the open answer's <｜Assistant｜>.  A user turn whose first block is a tool result (its ids
+    start with tool_head, <tool_result>'s leading pieces) is "tool".  think_end_at: an assistant turn's </think> (-1:
+    none).  By list.index, a pass an opener (DeepSeek's tokenizer: 6.5 ms for 190K ids, 399 turns, measured)."""
+    ids = ids if isinstance(ids, list) else list(ids)
+    found = []
+    for oid, role in openers.items():
+        if oid is None:
+            continue
+        i = -1
+        while True:
+            try:
+                i = ids.index(oid, i + 1)
+            except ValueError:
+                break
+            found.append((i, role))
+    found.sort()
+    head, turns = list(tool_head), []
+    for k, (s, role) in enumerate(found):
+        end = found[k + 1][0] if k + 1 < len(found) else len(ids)
+        if role == "user" and head and ids[s + 1:s + 1 + len(head)] == head:
+            role = "tool"
+        te = -1
+        if role == "assistant" and think_end is not None:
+            try:
+                te = ids.index(think_end, s + 1, end)
+            except ValueError:
+                pass
+        turns.append((s, role, te))
+    return turns
+
+
+def turn_at(turns: list, pos: int) -> tuple:
+    """(k, role, into, part) of token `pos` in deepseek_turns' turns: k counts from 1 (0: before the first turn, the
+    BOS), into = pos - its turn's opener, part = "reasoning" (up to its </think>) or "answer" (after it) in an
+    assistant turn that has a </think>, else ""."""
+    k = bisect.bisect_right([t[0] for t in turns], pos)
+    if k == 0:
+        return 0, "start", pos, ""
+    s, role, te = turns[k - 1]
+    part = ("answer" if pos > te else "reasoning") if role == "assistant" and te >= 0 else ""
+    return k, role, pos - s, part
+
+
+def reuse_check_text(turns: list, n: int, first_diff: int, rid=None, reused=None) -> str:
+    """The server's reuse-check line for the engine's: where first_diff (and the reuse the engine took) fall in
+    the conversation as rendered.  Positions, roles and counts only - no text, no token ids."""
+    def where(pos, short=False):
+        if pos >= n:   # (an identical prompt sent again; or a continuation's longer prompt - the server's own call)
+            return f"the end of the {n}-token prompt or past it (no difference inside it)"
+        k, role, into, part = turn_at(turns, pos)
+        return (f"message #{k}{'' if short else f' of {len(turns)}'} (role {role}{', ' + part if part else ''}, "
+                f"{into} tokens into that message)")
+    s = f"[maya] reuse-check: first_diff token {first_diff} = {where(first_diff)}"
+    if reused is not None and reused >= 0:
+        s += f"; reused {reused} = " + (where(reused, True) if reused > 0 else "none")
+    if rid is not None and rid >= 0:
+        s += f"; rid {rid}"
+    return s
+
+
 class Detokenizer:
     """Incremental decode: each token's bytes go through an incremental UTF-8 decoder, which emits the complete
     characters and holds a multi-byte character split across tokens until it is complete (invalid bytes become
@@ -3314,6 +3415,21 @@ class Service:
             return self.tok.encode(prompt + suffix, parse_special=True)
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+
+    def reuse_turns(self, ids) -> dict:
+        """MAYA_REUSE_CHECK=1: a DeepSeek prompt's turns (deepseek_turns) for the engine's reuse-check line ->
+        {"n": len(ids), "turns": [...]}.  The openers' ids and <tool_result>'s leading pieces are found once."""
+        spec = getattr(self, "_ds_turn_spec", None)
+        if spec is None:
+            def one(s):
+                v = self.tok.encode(s, parse_special=True)
+                return v[0] if len(v) == 1 else None
+            openers = {one("<｜System｜>"): "system", one("<｜User｜>"): "user", one("<｜Assistant｜>"): "assistant",
+                       one("<｜latest_reminder｜>"): "latest_reminder"}
+            head = list(self.tok.encode("<tool_result>"))
+            spec = self._ds_turn_spec = (openers, head[:-1] or head)   # (its last piece may join the result's text)
+        openers, head = spec
+        return {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -5348,6 +5464,12 @@ class Service:
                     pts = ling_restore_points(ids, self.ling_human_seq, tail)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
+                # MAYA_REUSE_CHECK=1: the prompt's turns, which the engine's reuse-check line is read against
+                # (StrataEngine._reuse_note) - never a client's own `_turns`
+                if sampling and "_turns" in sampling:
+                    sampling = {k: v for k, v in sampling.items() if k != "_turns"}
+                if reuse_check_on() and getattr(self.template, "deepseek", False) and ids:
+                    sampling = {**(sampling or {}), "_turns": self.reuse_turns(ids)}
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
@@ -7905,7 +8027,8 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
+              "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
