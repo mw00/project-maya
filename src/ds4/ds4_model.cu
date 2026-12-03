@@ -1112,10 +1112,10 @@ struct Group {
     std::shared_ptr<HostReducer> hred;   // a chunk's all-reduces summed on the host (5 members or more)
 };
 
-constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
+constexpr int kMaxL = 128;   // plan slots: the trunk's layer visits, or the drafter's layers (by layer id)
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
-// mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
+// mailbox seq of each visit (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
     bool par = false, async = false;
@@ -1133,8 +1133,8 @@ struct WinPlan {
     int nrow = 0;
     int rseq[kWin] = {};
     int64_t rpos[kWin] = {};
-    unsigned seq[kMaxL] = {};
-    int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
+    unsigned seq[kMaxL] = {};                              // by plan slot (the trunk: the visit's index)
+    int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};   // by layer id
 };
 
 }  // namespace
@@ -1157,6 +1157,7 @@ struct Model::Impl {
     Geo g;
     std::vector<Dev> devs;
     std::vector<Layer> L;
+    std::vector<int> vis;   // the trunk's layer visits a window runs, in order (layer ids)
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
@@ -4276,6 +4277,8 @@ struct Model::Impl {
         // layers: roles and the sources they read
         if (!o.dspark) g.n_mtp = 0;
         L.resize((size_t) (g.nl + g.n_mtp));
+        vis.resize((size_t) g.nl);
+        for (int il = 0; il < g.nl; ++il) vis[(size_t) il] = il;
         int last_src = -1;
         for (int il = 0; il < g.nl + g.n_mtp; ++il) {
             Layer& l = L[(size_t) il];
@@ -15759,8 +15762,8 @@ struct Model::Impl {
         }
         {
             std::lock_guard<std::mutex> lk(hq_mu);
-            for (int il = 0; il < g.nl; ++il)
-                if (L[(size_t) il].helper_tab != nullptr) hq.push_back({il, wp.seq[il], T});
+            for (size_t v = 0; v < vis.size(); ++v)
+                if (L[(size_t) vis[v]].helper_tab != nullptr) hq.push_back({vis[v], wp.seq[v], T});
         }
         hq_cv.notify_one();
     }
@@ -18018,7 +18021,7 @@ struct Model::Impl {
                 ring_to_ext(l.win, db.ext, g.win, g.win, g.hd, db.st);
                 CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, db.ext, rs * 2, cudaMemcpyDeviceToHost, db.st));
             }
-            if (!layer(l, 0, p0, T, dp, err)) return false;
+            if (!layer(l, 0, p0, T, dp, l.il, err)) return false;
             if (dump_d != nullptr) {
                 cudaSetDevice(db.id);
                 CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, db.h, hs * 4, cudaMemcpyDeviceToHost, db.st));
@@ -18317,7 +18320,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
             }
-            if (!layer(l, 0, 0, NR, dp, err)) return false;
+            if (!layer(l, 0, 0, NR, dp, l.il, err)) return false;
         }
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
         cudaSetDevice(dl.id);
@@ -22370,7 +22373,8 @@ struct Model::Impl {
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
-        for (int il = 0; il < g.nl; ++il) {
+        for (size_t v = 0; v < vis.size(); ++v) {
+            const int il = vis[v];
             const Layer& l = L[(size_t) il];
             if (l.ratio > 0) {
                 const int R = l.ratio;
@@ -22388,10 +22392,10 @@ struct Model::Impl {
                 }
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
-            wp.seq[il] = 0;
+            wp.seq[v] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
-                wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                wp.seq[v] = ++seq_issued;
+                layer_of[wp.seq[v] % kRing].store(il, std::memory_order_release);
             }
         }
     }
@@ -22591,7 +22595,8 @@ struct Model::Impl {
         }
         std::vector<float> dump;
         if (dump_h != nullptr) dump.resize((size_t) T * g.nl * H * D);
-        for (int il = 0; il < g.nl; ++il) {
+        for (size_t v = 0; v < vis.size(); ++v) {
+            const int il = vis[v];
             Layer& l = L[(size_t) il];
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
@@ -22614,7 +22619,7 @@ struct Model::Impl {
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
-            if (!layer(l, 0, p0, T, wplan, err)) return false;
+            if (!layer(l, 0, p0, T, wplan, (int) v, err)) return false;
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
                 std::vector<float> hv((size_t) T * H * D);
@@ -22678,7 +22683,8 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc;
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
-        for (int il = 0; il < g.nl; ++il) {
+        for (size_t v = 0; v < vis.size(); ++v) {
+            const int il = vis[v];
             if (away(il)) continue;   // (the pool: another PC's layer)
             Layer& L0 = L[(size_t) il];
             int mi = -1;
@@ -22702,7 +22708,7 @@ struct Model::Impl {
                     embed(d.emb_rows, T, d.h, D, H, s);
                     init_pre(d.pre, T, s);
                 } else {
-                    const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
+                    const Dev& a = devs[(size_t) L[(size_t) vis[v - 1]].dev];
                     xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
                 }
             }
@@ -22733,11 +22739,12 @@ struct Model::Impl {
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
-            if (!layer(L0, mi, p0, T, wp, err)) return false;
+            if (!layer(L0, mi, p0, T, wp, (int) v, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
-            const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
-            if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
+            const bool more = v + 1 < vis.size();
+            const bool last = !more || L[(size_t) vis[v + 1]].grp != L0.grp;
+            if (last && mi == 0 && more) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            if (last && more && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
@@ -23271,7 +23278,8 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
-    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    // (v: the layer's slot in wp - the trunk's visit index, the drafter's layer id)
+    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, int v, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -23477,7 +23485,7 @@ struct Model::Impl {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
-            const unsigned sq = wp.seq[l.il];
+            const unsigned sq = wp.seq[v];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
             // (DS4_ROUTE_FUSE: a decoded token's lead with one layer of lookahead and a next layer to guess - the two
