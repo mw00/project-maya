@@ -3249,6 +3249,191 @@ bool dispatch(int K2, int cb, A&&... args) {
 #undef EXL3_CASE
 }
 
+#if !defined(MAYA_USE_HIP)
+// K = 6 (W = 48 words: w0_reg in lanes 0..31, w1_reg in lanes 0..15): exact frag8_int<6> windows via warp shuffle, no stage smem
+__device__ __forceinline__ void k12_v2_states6_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
+    const int q = lane >> 1;
+    const int odd = lane & 1;
+    const int idx0 = odd ? (3 * q + 1) : (q == 0 ? 47 : 3 * q - 1);
+    const int idx1 = 3 * q + 2 * odd;
+    const int idx2 = 3 * q + 1 + odd;
+    auto get_w = [&](int idx) -> uint32_t {
+        const uint32_t v0 = __shfl_sync(0xffffffffu, w0_reg, idx & 31);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, w1_reg, idx & 15);
+        return idx < 32 ? v0 : v1;
+    };
+    const uint32_t w0 = get_w(idx0);
+    const uint32_t w1 = get_w(idx1);
+    const uint32_t w2 = get_w(idx2);
+    const int s2_0 = odd ? 24 : 8;
+    const uint32_t t0 = fsh32(w1, w0, s2_0), h0 = w0 >> s2_0;
+    s[3] = t0;
+    s[2] = fsh32(t0, h0, 6);
+    s[1] = fsh32(t0, h0, 12);
+    s[0] = fsh32(t0, h0, 18);
+    const uint32_t a1 = odd ? w0 : w1;
+    const int s2_1 = odd ? 0 : 16;
+    const uint32_t t1 = fsh32(w2, a1, s2_1), h1 = a1 >> s2_1;
+    s[7] = t1;
+    s[6] = fsh32(t1, h1, 6);
+    s[5] = fsh32(t1, h1, 12);
+    s[4] = fsh32(t1, h1, 18);
+}
+
+// Low-register K2=12 (K=6) rolling-slice-prefetch mv kernel with single-pass support up to 32 tokens.
+// Preserves exact slice order s_abs=0..nq*8-1 and exact split S reduction -> 0 bit diffs vs mv_kernel<12, cb>.
+template <int Tokens, bool StageSmem>
+struct SmemK12 {
+    union {
+        struct {
+            __half xb[2 * Tokens * kCols];
+            uint32_t stage[StageSmem ? kWarps * 48 : 1];
+        };
+        float out[Tokens * kCols];
+    };
+};
+
+template <int cb, int Tokens, int PF, bool StageSmem, int MinB>
+__global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch b) {
+    __shared__ __align__(16) SmemK12<Tokens, StageSmem> sm;
+    __shared__ int last;
+    int ji = 0;
+    while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
+    const KJob& J = b.j[ji];
+    if (b.skip != nullptr && *b.skip) return;
+    const int nc = J.nc;
+    const int local = (int) blockIdx.x - (ji > 0 ? b.blk_end[ji - 1] : 0);
+    const int g = local / J.S, sp = local % J.S;
+    const int k0 = sp * J.kr, k1 = min(J.k, k0 + J.kr);
+    const int lane = threadIdx.x & 31, warp = EXL3_WARP(), g_l = lane >> 2, t = lane & 3;
+
+#if defined(EXL3_TC)
+    constexpr int W = 48;
+    const size_t sstride = (size_t) J.ld * W;
+    const uint32_t* tile = J.tr + ((size_t) (k0 / 16) * J.ld + (g * 8 + warp)) * W;
+    const int nq = (k1 - k0) / kCols;
+    const int n_slices = nq * 8;
+    uint32_t pf[PF][2];
+#pragma unroll
+    for (int d = 0; d < PF; ++d) {
+        if (d < n_slices) {
+            const uint32_t* p = tile + (size_t) d * sstride + lane;
+            pf[d][0] = __ldcs(p);
+            pf[d][1] = lane < 16 ? __ldcs(p + 32) : 0u;
+        }
+    }
+    constexpr int n_batches = (Tokens + 7) / 8;
+    float c[n_batches][4];
+#pragma unroll
+    for (int bt = 0; bt < n_batches; ++bt) c[bt][0] = c[bt][1] = c[bt][2] = c[bt][3] = 0.0f;
+
+    for (int q = 0; q < nq; ++q) {
+        __half* xq = sm.xb + (q & 1) * (Tokens * kCols);
+        for (int act = warp; act < nc; act += kWarps) {
+            Xin xa;
+            if (J.xf != nullptr) xa.f = J.xf + act * J.xf_cs;
+            else xa.q = (const Q81*) ((const uint8_t*) J.xq + act * J.xq_cs);
+            float xvl[4], xsl[4];
+            chunk_load(xa, J.suh, k0 + q * kCols, lane, xvl, xsl);
+            chunk_store(xvl, xsl, lane, xq + act * kCols);
+        }
+        __syncthreads();
+        for (int sb = 0; sb < 8; sb += PF) {
+#pragma unroll
+            for (int d = 0; d < PF; ++d) {
+                const int s = sb + d;
+                const int abs_s = q * 8 + s;
+                const uint32_t w0 = pf[d][0], w1 = pf[d][1];
+                if (abs_s + PF < n_slices) {
+                    const uint32_t* p = tile + (size_t) (abs_s + PF) * sstride + lane;
+                    pf[d][0] = __ldcs(p);
+                    pf[d][1] = lane < 16 ? __ldcs(p + 32) : 0u;
+                }
+                uint32_t f[4];
+                if constexpr (StageSmem) {
+                    uint32_t* st = sm.stage + warp * 48;
+                    __syncwarp();
+                    st[lane] = w0;
+                    if (lane < 16) st[32 + lane] = w1;
+                    __syncwarp();
+                    frag8_int<6, cb, false>(st, lane, f);
+                } else {
+                    uint32_t st[8];
+                    k12_v2_states6_shfl(w0, w1, lane, st);
+                    decode_states<cb, false>(st, f);
+                }
+#pragma unroll
+                for (int bt = 0; bt < n_batches; ++bt) {
+                    const int rb = bt * 8;
+                    uint32_t b0 = 0u, b1 = 0u;
+                    if (rb + g_l < nc) {
+                        const __half* xr = xq + (rb + g_l) * kCols + s * 16 + 2 * t;
+                        b0 = *reinterpret_cast<const uint32_t*>(xr);
+                        b1 = *reinterpret_cast<const uint32_t*>(xr + 8);
+                    }
+                    mma_f32(c[bt], f[0], f[2], f[1], f[3], b0, b1);
+                }
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int bt = 0; bt < n_batches; ++bt) {
+        const int rb = bt * 8;
+        const int o = warp * 16 + g_l;
+        if (rb + 2 * t < nc) {
+            sm.out[(rb + 2 * t) * kCols + o] = c[bt][0];
+            sm.out[(rb + 2 * t) * kCols + o + 8] = c[bt][2];
+        }
+        if (rb + 2 * t + 1 < nc) {
+            sm.out[(rb + 2 * t + 1) * kCols + o] = c[bt][1];
+            sm.out[(rb + 2 * t + 1) * kCols + o + 8] = c[bt][3];
+        }
+    }
+    __syncthreads();
+#endif
+
+    const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
+    if (J.S == 1) {
+        for (int act = warp; act < nc; act += kWarps)
+            epilogue(sm.out + act * kCols, J.svh + g * kCols, J.alpha, bias, J.y + act * J.y_cs + g * kCols);
+        return;
+    }
+    {
+        const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
+        for (int act = half; act < nc; act += 2)
+            J.part[((size_t) act * J.S + sp) * J.n + g * kCols + col] = sm.out[act * kCols + col];
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&J.cnt[g], 1u) == (unsigned) (J.S - 1);
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    {
+        const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
+        for (int act = half; act < nc; act += 2) {
+            const float* p = J.part + (size_t) act * J.S * J.n + g * kCols + col;
+            float sum = 0.0f;
+            int i = 0;
+            for (; i + 4 <= J.S; i += 4) {
+                const float v0 = *(volatile const float*) (p + (size_t) (i + 0) * J.n);
+                const float v1 = *(volatile const float*) (p + (size_t) (i + 1) * J.n);
+                const float v2 = *(volatile const float*) (p + (size_t) (i + 2) * J.n);
+                const float v3 = *(volatile const float*) (p + (size_t) (i + 3) * J.n);
+                sum = (((sum + v0) + v1) + v2) + v3;
+            }
+            for (; i < J.S; ++i) sum += *(volatile const float*) (p + (size_t) i * J.n);
+            sm.out[act * kCols + col] = sum;
+        }
+    }
+    __syncthreads();
+    for (int act = warp; act < nc; act += kWarps)
+        epilogue(sm.out + act * kCols, J.svh + g * kCols, J.alpha, bias, J.y + act * J.y_cs + g * kCols);
+    if (threadIdx.x == 0) J.cnt[g] = 0u;
+}
+#endif
+
 template <int K2, int cb> struct RunMv {
     static void run(const KBatch& b, int blocks, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
@@ -3259,6 +3444,27 @@ template <int K2, int cb> struct RunMv {
         bool single = enabled;
         for (int i = 0; i < b.n && single; ++i) single = b.j[i].nc == 1;
         if (single) { mv_kernel<K2, cb, true><<<blocks, kThreads, 0, s>>>(b); return; }
+#endif
+#if !defined(MAYA_USE_HIP)
+        if constexpr (K2 == 12 && cb == 2) {
+            static const bool mv12_opt = [] {
+                const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (mv12_opt && mma_supported()) {
+                int max_nc = 1;
+                for (int q = 0; q < b.n; ++q) max_nc = std::max(max_nc, b.j[q].nc);
+                if (blocks >= 300 && max_nc <= 12) {
+                    if (max_nc > 8) mv_kernel_k12_v2<2, 16, 2, true, 5><<<blocks, kThreads, 0, s>>>(b);
+                    else            mv_kernel_k12_v2<2,  8, 2, true, 5><<<blocks, kThreads, 0, s>>>(b);
+                } else {
+                    if (max_nc > 16)     mv_kernel_k12_v2<2, 32, 2, true, 3><<<blocks, kThreads, 0, s>>>(b);
+                    else if (max_nc > 8) mv_kernel_k12_v2<2, 16, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
+                    else                 mv_kernel_k12_v2<2,  8, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
+                }
+                return;
+            }
+        }
 #endif
         mv_kernel<K2, cb><<<blocks, kThreads, 0, s>>>(b);
     }
@@ -3645,7 +3851,6 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                          m.k2 / 2.0, m.cb, jobs[j].ncol);
             return false;
         }
-        for (int c0 = 0; c0 < jobs[j].ncol; c0 += run) units[nu++] = {j, c0, std::min(run, jobs[j].ncol - c0)};
     }
     // each job's call_groups (mv_split): the output blocks of the call's jobs of its code - of its shape too where an SM
     // keeps fewer than three
@@ -3657,6 +3862,30 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             const Mat& b = *jobs[q].m;
             if (b.k2 == a.k2 && b.cb == a.cb && (many || (b.k == a.k && b.n == a.n))) cg[j] += b.n / kCols;
         }
+    }
+    for (int j = 0; j < n; ++j) {
+        const Mat& m = *jobs[j].m;
+#if !defined(MAYA_USE_HIP)
+        static const bool mv12_opt_u = [] {
+            const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        int jrun = run;
+        if (mv12_opt_u && !use_legacy() && mma_supported() && m.k2 == 12 && m.cb == 2 && jobs[j].ncol > run) {
+            int S_chk = 1, kr_chk = 0;
+            mv_split(m, sms, mv_occ(m.k2), S_chk, kr_chk, cg[j]);
+            const int want32 = std::min(jobs[j].ncol, 32);
+            const int want16 = std::min(jobs[j].ncol, 16);
+            if (want32 > 16 && S_chk <= 16 &&
+                (S_chk == 1 || (m.n >= 4096 && (size_t) S_chk * m.n * want32 <= kPartFloats)))
+                jrun = want32;
+            else if (S_chk == 1 || (size_t) S_chk * m.n * want16 <= kPartFloats)
+                jrun = want16;
+        }
+        for (int c0 = 0; c0 < jobs[j].ncol; c0 += jrun) units[nu++] = {j, c0, std::min(jrun, jobs[j].ncol - c0)};
+#else
+        for (int c0 = 0; c0 < jobs[j].ncol; c0 += run) units[nu++] = {j, c0, std::min(run, jobs[j].ncol - c0)};
+#endif
     }
     bool done[sizeof(units) / sizeof(units[0])] = {};
     for (int i = 0; i < nu; ++i) {
