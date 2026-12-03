@@ -2347,8 +2347,9 @@ struct Model::Impl {
         const bool chunk_sample = chunk;
         bool sample_ok = !prof_failed;
         bool any = false;
-        double sample_ms[8] = {};
-        double dev_ms[2][8] = {};   // (CUDA0 / CUDA1 apart: a tensor-parallel pair's members run the same layer at once)
+        double sample_ms[16] = {};
+        double dev_ms[2][16] = {};  // (CUDA0 / CUDA1 apart: a tensor-parallel pair's members run the same layer at once;
+                                    //  16 wide for the 8-10 stages, of which the sums below read only the first six)
         std::vector<std::pair<int, cudaEvent_t>> last;
         std::vector<std::pair<int, cudaEvent_t>> done;   // (the collected marks' events: every one of them, back to its pool)
         std::vector<ProfMark> keep;   // (the other class's marks, left for their own collect)
@@ -2397,7 +2398,7 @@ struct Model::Impl {
         if (sample_ok) {
             if (any) {
                 double* total = chunk_sample ? cprof_ms : st.prof_ms;
-                const int stages = chunk_sample ? 8 : 6;
+                const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
@@ -22908,6 +22909,7 @@ struct Model::Impl {
             if (hs) CK(cudaEventRecord(d.hc_done, d.st2));
             hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         }
+        prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
@@ -22950,6 +22952,7 @@ struct Model::Impl {
                     finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
                 }
         }
+        prof_mark(d, 9);   // (DS4_PROF: the attention's input GEMVs, q's norm, wq_b and its rotation)
         if (wp.nrow == 0) {
             if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
@@ -22965,6 +22968,7 @@ struct Model::Impl {
             }
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
+        prof_mark(d, 10);   // (DS4_PROF: the KV rows' finish, the compressor and indexer, the sparse attention)
         if (NHL > 0) {
             x3::MvJob j[16];
             const int per = HQ / OG;
