@@ -90,8 +90,11 @@ part_runs() {  # part_runs PART: its main tool starts
     esac
 }
 
+MM_READY=0
 install_micromamba() {
     local mmbin="$P/micromamba/bin/micromamba"
+    [ $MM_READY -eq 0 ] || return 0
+    MM_READY=1
     if [ -x "$mmbin" ] && [ "$("$mmbin" --version 2>/dev/null)" = "$MM_VERSION" ]; then
         say "micromamba $MM_VERSION: present"
         return
