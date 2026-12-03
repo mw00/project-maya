@@ -32,6 +32,11 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from serve.response_schema import json_instruction, with_system_note
 from serve.glm_dsa_template import effort_dialect
 
+# What the chat template refuses a request with (its `raise_exception` global, ChatTemplate below).  jinja2's exception
+# is no ValueError, so an uncaught one escapes the server's except clauses and the connection is dropped with no answer:
+# the handler catches it and answers a 400 with its message.
+TemplateError = jinja2.exceptions.TemplateError
+
 
 # ------------------------------------------------------------------------------------------------ template
 class ChatTemplate:
@@ -92,20 +97,23 @@ class ChatTemplate:
         # "args"}<|end_message|> - which InklingRewriter turns into what OutputParser reads; reasoning_effort by name
         # (none .. max, its effort_map) or a number; tool call arguments must be objects
         self.inkling = "<|content_invoke_tool_json|>" in self.source and "effort_map" in self.source
+        self.ling = "<|role_end|>" in self.source and "detailed thinking on" in self.source
+        if self.ling:   # (Ling's sets enable_thinking = true only as its default when none is given: not CYBER-FROST's)
+            self.forced_thinking = False
 
     def effort_shown(self, value) -> str | None:
-        """Hy4-flash: a thinking level as given (a config's, a client's) -> the level this model really runs it at, in
-        the server's words: "none", or "high" for every other level (render's rule) - what /health and the start's
-        line report.  None for another model's template, or a value that is no level."""
-        level = effort_level(value) if self.hy4 else None
+        """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
+        runs it at, in the server's words: "none", or "high" for every other level (render's rule) - what /health and
+        the start's line report.  None for another model's template, or a value that is no level."""
+        level = effort_level(value) if (self.hy4 or self.ling) else None
         if level is None:
             return None
         return "none" if level == "none" else "high"
 
     def thinking_levels(self) -> list | None:
-        """Hy4-flash: the two levels it is made for, in the server's words (none / high) - /health's
+        """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
         "thinking_levels".  None for every other model."""
-        return ["none", "high"] if self.hy4 else None
+        return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block (Hy4-flash: its suffixed <think:..>)."""
@@ -174,12 +182,23 @@ class ChatTemplate:
             level = kwargs.pop("reasoning_effort", None)
             level = name or level
             kwargs.pop("thinking_mode", None)
-            if off:
+            if level == "minimal":   # (its template's own 0.1, not off: effort_kwargs reads it off for the others)
+                kwargs["reasoning_effort"] = level
+            elif off:
                 kwargs["reasoning_effort"] = "none"
             elif level in INKLING_EFFORT:
                 kwargs["reasoning_effort"] = level
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
+        if self.ling:
+            off = kwargs.pop("enable_thinking", None) is False
+            level = kwargs.pop("reasoning_effort", None)
+            level = name or level
+            kwargs.pop("thinking_mode", None)
+            kwargs["enable_thinking"] = not (off or level in ("none", "no_think", "off", "minimal"))
+            tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
         if self.hy4:
             # Hy4-flash thinks at one level, high, or not at all (no_think): thinking off is no_think, every other level
             # (low, max ... - the template would take them, the model is not made for them) and none named are high.
@@ -294,7 +313,8 @@ def effort_kwargs(value) -> dict:
         raise ValueError(f"unknown reasoning effort {value!r}: use {EFFORT_WORDS}")
     level = EFFORT[key]
     if level is None:
-        return {"enable_thinking": False}
+        # (Inkling 2's template has a "minimal" of its own, 0.1: the name rides along for it, the rest read off)
+        return {"enable_thinking": False, "effort_name": "minimal"} if key == "minimal" else {"enable_thinking": False}
     name = effort_name(value)
     return {"reasoning_effort": level} if name == level else {"reasoning_effort": level, "effort_name": name}
 
@@ -684,15 +704,28 @@ _JSON_KINDS = {str: "a string", bool: "a boolean", int: "a number", float: "a nu
                type(None): "null"}
 
 
-def check_messages(req: dict, key: str = "messages") -> None:
+def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> None:
     """A request's list of messages (`messages`; the Responses API's `input`, which may also be one string) has the
-    right shape: a list of objects.  Else a ValueError with plain words - the server answers 400 with them, where
-    reading the list would stop at the first item with an AttributeError."""
+    right shape: a list of objects, and with `nonempty` at least one of them.  Else a ValueError with plain words -
+    the server answers 400 with them, where reading the list would stop at the first item with an AttributeError.
+
+    `nonempty` is for the routes that always answer with a completion (OpenAI's Chat Completions, Anthropic's
+    messages): an absent or empty list reaches the chat template, which refuses it with a
+    TemplateError ('No messages provided.') that no except clause covered, so the connection simply closed - a client
+    probing the route (M3 Code asks every protocol path `POST {}` and reads only the status code) took the missing
+    400 for "this server does not serve Chat Completions".  /api/chat leaves it off: there an empty list is Maya's model
+    API's preload/unload, a call of its own that answers 200."""
     msgs = req.get(key)
-    if msgs is None or (key == "input" and isinstance(msgs, str)):
+    if key == "input" and isinstance(msgs, str):
+        return
+    if msgs is None:
+        if nonempty:
+            raise ValueError(f"`{key}` must be a nonempty array of messages")
         return
     if not isinstance(msgs, list):
         raise ValueError(f"`{key}` must be a list of messages, not {_JSON_KINDS.get(type(msgs), 'an object')}")
+    if nonempty and not msgs:
+        raise ValueError(f"`{key}` must be a nonempty array of messages")
     for i, m in enumerate(msgs):
         if not isinstance(m, dict):
             raise ValueError(f"`{key}[{i}]` must be an object (a message with its role and content), not "
@@ -700,9 +733,10 @@ def check_messages(req: dict, key: str = "messages") -> None:
 
 
 def openai_to_messages(req: dict, deepseek: bool = False,
-                       glm_dsa: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
-    ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too."""
+    ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
+    the tool call ids and a tool message's name do (its template names a tool result by them)."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -765,8 +799,10 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if glm_dsa and role == "tool" and m.get("tool_call_id"):   # GLM-5.3 orders parallel results by id
-            out["tool_call_id"] = m["tool_call_id"]
+        if (glm_dsa or inkling) and role == "tool" and m.get("tool_call_id"):   # GLM-5.3 orders parallel results by id
+            out["tool_call_id"] = m["tool_call_id"]                             # (Inkling 2 names a result by it)
+        if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
+            out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -775,7 +811,7 @@ def openai_to_messages(req: dict, deepseek: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if glm_dsa and c.get("id"):
+                if (glm_dsa or inkling) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -807,8 +843,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False,
-                          glm_dsa: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa: as openai_to_messages."""
+                          glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
+    openai_to_messages."""
     check_messages(req)
     messages = []
     system = req.get("system")
@@ -840,12 +877,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif glm_dsa and block.get("id"):
+                elif (glm_dsa or inkling) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if glm_dsa and block.get("tool_use_id"):
+                if (glm_dsa or inkling) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -1381,6 +1418,21 @@ def inkling_messages(messages: list[dict]) -> list[dict]:
 INK_THINK, INK_TEXT, INK_CALL = "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>"
 INK_MODEL, INK_END, INK_EOS = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
 INK_OTHER_TEXT = ("<|content_tool_error|>", "<|content_invoke_tool_text|>")
+# Inkling 2, thinking off with the answer's text segment opened by the prompt (InklingRewriter's `note`): how much of
+# that first segment is held while it may still be the model's note of its reasoning.  A longer one is the answer's.
+IK2_NOTE_MAX = 1024
+# ... and how such a note opens: the model writes it in English, about the request ("The user is asking ...", "The
+# user wants ..."), whatever the conversation's language - every note recorded or sampled so far.  A first segment
+# that opens any other way is the answer's own text and goes out with its first piece, so an answer's first token
+# waits for nothing but the prompt; one that opens as a note does is held as above.
+IK2_NOTE_OPENINGS = ("The user",)
+
+
+def ik2_may_be_note(text: str) -> bool:
+    """Whether a first text segment that reads `text` so far may still be the model's note of its reasoning: nothing
+    but blanks yet, or what stands there opens as a note does (or is still the beginning of such an opening)."""
+    t = text.lstrip()
+    return not t or any(t.startswith(o) or o.startswith(t) for o in IK2_NOTE_OPENINGS)
 
 
 class InklingRewriter:
@@ -1388,18 +1440,49 @@ class InklingRewriter:
     tool-call form with JSON values).  The model writes typed segments: <|content_thinking|> opens reasoning
     (THINK_AGAIN), <|content_text|> (and the tool-error / text-invoke kinds) opens answer text (</think> while
     reasoning is open), and a tool call is <|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}
-    <|end_message|>, which goes out whole at its end as <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..
-    </tool_call> with V JSON.  What stands between segments (the tool's name after <|message_model|>, <|end_message|>)
-    is dropped.  A mark split across deltas is held until it is whole."""
+    <|end_message|>, which goes out as <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>..</tool_call> with V
+    JSON.  The call streams as it is written (_stream): <tool_call>NAME once the name and the opening of "args" are
+    there, then each argument - a string value piece by piece (OutputParser's "jstr" path sends those pieces on as the
+    call's tool_args), any other value once it is whole - so a client sees a long file being written instead of a
+    reasoning that seems to have stalled for minutes.  A body of any other shape goes out whole at its end, as before.
+    What stands between segments (the tool's name after <|message_model|>, <|end_message|>) is dropped.  A mark split
+    across deltas is held until it is whole.
+
+    `note` (thinking off, the prompt opened the answer's text segment: the server's IK2_TEXT_PREFILL): at effort 0 the
+    model - the original too - may still reason first, in that text segment, then close it and answer in a message of
+    its own: "The user is asking ... Paris.<|end_message|><|message_model|><|content_text|>Paris".  The first text
+    segment is held while it may be that note.  Another model message after it makes it the reasoning, read as with
+    thinking on (open until the next segment: </think> at its text, THINK_AGAIN never twice, a call closes it).  The
+    answer's end, a line break in it or IK2_NOTE_MAX characters make it the answer's text, as it always was (release()
+    lets it go early) - and so does an opening no note has (ik2_may_be_note): an answer that does not begin as a note
+    does streams from its first token.  The answer's text is the same either way; only when it goes out differs."""
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
-    def __init__(self, thinking: bool = True):
+    def __init__(self, thinking: bool = True, note: bool = False):
         self.buf = ""
         self.mode = "lead"           # lead (before any segment) | think | text | name | call | between
         self.open = thinking         # the parser is in its reasoning state (it starts there when thinking)
         self.name = ""
         self.body = ""
+        self.streamed_calls = 0      # calls that went out as they were written (_stream)
+        self.armed = bool(note) and not thinking   # (the first segment, if it is text, is held: see the docstring)
+        self.note = None             # that segment's text while it is held, else None
+        self.noted = False           # a held segment went out as the reasoning
+        self._reset_stream()
+
+    def release(self) -> str:
+        """The held segment (`note`) as the answer's text - "" when none is held; nothing is held after it."""
+        self.armed = False
+        held, self.note = self.note, None
+        return held or ""
+
+    def _reset_stream(self):
+        self.sp = 0                  # how much of self.body the streaming scan has consumed
+        self.st = "head"             # head -> akey -> acolon -> aval -> astr -> ... -> after | off (whole at its end) | broken
+        self.streamed = False        # <tool_call>NAME has gone out: the call is being streamed
+        self.akey = ""               # the argument whose value comes next
+        self.esc = False             # (astr) the last character was a backslash
 
     def feed(self, text: str) -> str:
         self.buf += text
@@ -1424,10 +1507,17 @@ class InklingRewriter:
             return ""
         if self.mode == "call":
             self.body += s
-            return ""
+            return self._stream()
         if self.mode == "lead":      # (no segment opened: a model that answers plainly)
             self.mode = "text" if s.strip() else "lead"
+            if self.mode == "text":
+                self.armed = False   # (no segment of its own to hold)
             return (self._close() + s) if self.mode == "text" else ""
+        if self.note is not None and self.mode == "text":
+            # (the held segment: a line break, IK2_NOTE_MAX or an opening no note has makes it the answer's text)
+            self.note += s
+            done = "\n" in s or len(self.note) >= IK2_NOTE_MAX or not ik2_may_be_note(self.note)
+            return self.release() if done else ""
         return s if self.mode in ("think", "text") else ""
 
     def _close(self) -> str:
@@ -1437,6 +1527,22 @@ class InklingRewriter:
         return ""
 
     def _mark(self, m: str) -> str:
+        if self.note is not None:
+            if m == INK_END:
+                self.mode = "between"  # (still held: what comes next decides)
+                return ""
+            if m == INK_MODEL:
+                # another model message after the held segment: that segment was the model's reasoning, open until
+                # the next segment closes it (its text, a call) - as with thinking on
+                held, self.note, self.noted, self.open = self.note, None, True, True
+                self.mode, self.name = "name", ""
+                return THINK_AGAIN + held
+            return self.release() + self._mark(m)   # (any other mark: the held text is the answer's, as before)
+        if self.armed and m != INK_MODEL:
+            self.armed = False         # (the prompt's own opening: its message, then its text segment - held)
+            if m == INK_TEXT:
+                self.mode, self.note = "text", ""
+                return self._close()
         if m == INK_THINK:
             self.mode = "think"
             if self.open:
@@ -1451,20 +1557,135 @@ class InklingRewriter:
             return ""
         if m == INK_CALL:
             self.mode, self.body = "call", ""
+            self._reset_stream()
             return ""
-        out = self._call() if self.mode == "call" else ""
+        out = self._end_call(final=False) if self.mode == "call" else ""
         self.mode = "between"          # <|end_message|> / the end of sampling: the segment is over
         return out
 
     def finish(self) -> str:
         """The end of the answer: a mark's partial text held back is text; a call still open goes out as far as it is
-        whole (an unfinished one as its text)."""
+        whole (an unfinished one as its text - or, already streaming, left open for OutputParser.finish, which ends a
+        call that was announced the way it ends any model's)."""
         rest, self.buf = self.buf, ""
-        out = self._text(rest)
+        out = self._text(rest) + self.release()   # (a segment still held: the answer's text, as before)
         if self.mode == "call":
-            out += self._call()
+            out += self._end_call(final=True)
             self.mode = "between"
         return out
+
+    # The streaming scan of a call body (see the class docstring).  It starts on the usual shape only - the name first,
+    # then , "args": and its opening brace; on anything else the body waits for its end and _call reads it whole.
+    _HEAD = re.compile(r'\s*\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+    _ARGS_OPEN = re.compile(r'\s*,\s*"args"\s*:\s*\{')
+    _STR = re.compile(r'"(?:[^"\\]|\\.)*"')
+    _WS = " \t\r\n"
+
+    def _stream(self) -> str:
+        b, out = self.body, []
+        dec = json.JSONDecoder()
+        while True:
+            if self.st == "head":
+                m = self._HEAD.match(b)
+                if m is None:
+                    if len(b) > 256 or (b.lstrip() and not b.lstrip().startswith("{")):
+                        self.st = "off"          # not the usual head: the whole body at its end
+                    return ""
+                a = self._ARGS_OPEN.match(b, m.end())
+                if a is None:
+                    if len(b) - m.end() > 32:    # (', "args": {' is far shorter: another shape)
+                        self.st = "off"
+                    return ""
+                name = json.loads('"' + m.group(1) + '"') or self.name.strip()
+                if not name:
+                    self.st = "off"
+                    return ""
+                out.append(self._close() + CALL_START + name)
+                self.streamed, self.sp, self.st = True, a.end(), "akey"
+                self.streamed_calls += 1
+            elif self.st == "akey":
+                while self.sp < len(b) and (b[self.sp] in self._WS or b[self.sp] == ","):
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                if b[self.sp] == "}":
+                    self.sp += 1
+                    self.st = "after"
+                    break
+                k = self._STR.match(b, self.sp)
+                if k is None:
+                    if b[self.sp] != '"':
+                        self.st = "broken"
+                    break                        # (a key still arriving)
+                try:
+                    self.akey = json.loads(k.group())
+                except ValueError:
+                    self.st = "broken"
+                    break
+                self.sp, self.st = k.end(), "acolon"
+            elif self.st == "acolon":
+                while self.sp < len(b) and b[self.sp] in self._WS:
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                if b[self.sp] != ":":
+                    self.st = "broken"
+                    break
+                self.sp, self.st = self.sp + 1, "aval"
+            elif self.st == "aval":
+                while self.sp < len(b) and b[self.sp] in self._WS:
+                    self.sp += 1
+                if self.sp >= len(b):
+                    break
+                head = ARG_KEY + self.akey + ARG_KEY_END + ARG_VAL
+                if b[self.sp] == '"':            # a string: its JSON goes out as it is written
+                    out.append(head + '"')
+                    self.sp, self.st, self.esc = self.sp + 1, "astr", False
+                    continue
+                try:                             # anything else whole, once what ends a member follows it: "1500" may
+                    v, e = dec.raw_decode(b, self.sp)   # still become 1500.5, "tr" true (a prefix decodes, or fails)
+                except ValueError:
+                    break
+                j = e
+                while j < len(b) and b[j] in self._WS:
+                    j += 1
+                if j >= len(b) or b[j] not in ",}":
+                    break
+                out.append(head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
+                self.sp, self.st = e, "akey"
+            elif self.st == "astr":
+                j, esc = self.sp, self.esc
+                while j < len(b):
+                    c = b[j]
+                    if esc:
+                        esc = False
+                    elif c == "\\":
+                        esc = True
+                    elif c == '"':
+                        break
+                    j += 1
+                # "<" only ever stands in a string: as \u003c it can never be read as the start of a tag
+                out.append(b[self.sp:j].replace("<", "\\u003c"))
+                self.esc = esc
+                if j >= len(b):
+                    self.sp = j
+                    break
+                out.append('"' + ARG_VAL_END)
+                self.sp, self.st = j + 1, "akey"
+            else:                                # after / off / broken: nothing more streams
+                break
+        return "".join(out)
+
+    def _end_call(self, final: bool) -> str:
+        """The call's segment is over (<|end_message|>, or the end of the answer when `final`)."""
+        if not self.streamed:
+            return self._call()                  # the whole body, as before: a call, or its text
+        out = self._stream()
+        if final:
+            return out                           # (cut off inside: OutputParser.finish closes the announced call)
+        if self.st == "astr":
+            out += '"' + ARG_VAL_END             # (the message ended inside a string: it ends there)
+        return out + CALL_END
 
     def _call(self) -> str:
         try:
@@ -1486,7 +1707,8 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
-                 token_only_end: bool = False, unions: bool = False, inkling: bool = False):
+                 token_only_end: bool = False, unions: bool = False, inkling: bool = False,
+                 inkling_note: bool = False, quoted_think_end: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1494,11 +1716,13 @@ class OutputParser:
         # through close_reasoning(), at the token.  A template that spells the end as text (GLM's, Qwen's) keeps the
         # text search.
         self.token_only_end = token_only_end
+        self.quoted_think_end = quoted_think_end
+        self._think_tail = ""
         self.unions = unions   # GLM-5.3 (glm_dsa): a parameter whose schema allows a string stays one (_declared_type)
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
-            InklingRewriter(thinking) if inkling else None   # (Inkling 2: its typed segments, InklingRewriter)
+            InklingRewriter(thinking, note=inkling_note) if inkling else None   # (Inkling 2: its typed segments)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
@@ -1549,6 +1773,24 @@ class OutputParser:
             return self._in_code()
         finally:
             self.fence, self.line, self.ticks = snap
+
+    @property
+    def holding(self) -> bool:
+        """Inkling 2, thinking off: the answer's first text segment is held while it may be the model's note of its
+        reasoning (InklingRewriter's `note`)."""
+        return isinstance(self.dsml, InklingRewriter) and self.dsml.note is not None
+
+    @property
+    def noted(self) -> bool:
+        """... and a held segment went out as the reasoning (another model message followed it)."""
+        return isinstance(self.dsml, InklingRewriter) and self.dsml.noted
+
+    def release(self) -> list[Event]:
+        """A held segment (holding) goes out now, as the answer's text - where the server ends or judges the answer
+        before finish() (the loop guard's stop, an engine error).  [] when nothing is held."""
+        if self.finished or not self.holding:
+            return []
+        return self._feed(self.dsml.release())
 
     @property
     def call_opened(self) -> bool:
@@ -1753,7 +1995,11 @@ class OutputParser:
             delta = self.dsml.feed(delta)
         return self._feed(delta)
 
-    def _feed(self, delta: str) -> list[Event]:
+    def _reasoning(self, text: str) -> Event:
+        self._think_tail = (self._think_tail + text[-2:])[-2:]
+        return Event("reasoning", text)
+
+    def _feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.finished:
             return []
         self.buf += delta
@@ -1771,12 +2017,24 @@ class OutputParser:
                 if i < 0:
                     keep = self._hold(self.buf, (THINK_END,))
                     if len(self.buf) > keep:
-                        out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
+                        out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 if i:
-                    out.append(Event("reasoning", self.buf[:i]))
-                self.buf = self.buf[i + len(THINK_END):]
+                    out.append(self._reasoning(self.buf[:i]))
+                    self.buf = self.buf[i:]
+                after = self.buf[len(THINK_END):]
+                if self.quoted_think_end:
+                    # GLM can use the same token for a literal and for the protocol boundary.
+                    before, quote = self._think_tail[-2:-1], self._think_tail[-1:]
+                    if quote in ("`", '"', "'") and (not before or before.isspace() or before in "([{<=:,;"):
+                        if not after and not final:
+                            return out
+                        if after.startswith(quote):
+                            out.append(self._reasoning(THINK_END))
+                            self.buf = after
+                            continue
+                self.buf = after
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
@@ -1887,6 +2145,8 @@ class OutputParser:
         if self.finished:
             return []
         out = self._feed(self.dsml.finish()) if self.dsml is not None else []
+        if self.state == "reasoning" and self.quoted_think_end and self.buf:
+            out += self._feed("", final=True)
         if self.finished:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:

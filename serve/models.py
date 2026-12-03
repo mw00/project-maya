@@ -52,7 +52,7 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 # end yet)
 # (maya-hy4: Tencent's own Q4_K_M run end to end up to 256K; Maya's sizes up to 32K so far - the model is trained for 1M)
 # (maya-ik2: Inkling-2-Mini run to 262,144 by its contributor - every expert in VRAM with an FP8 cache)
-CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144}
+CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144}
 CONTEXT_TESTED_DEFAULT = 262144
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
@@ -90,7 +90,12 @@ HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a 
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
 # plain words when a client asks for it (each one's "off": IK2_OFF)
 import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on its card: the setup's own figures
+import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & fit planner
+LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads")
+LING_OFF = {"parallel": 1}
+LING_NOT_YET = {"parallel": "Answers at once: Ling-3.2-air answers one request at a time for now"}
 IK2_OFF: dict = {}
 IK2_NOT_YET: dict = {}   # (v1.1.74: --parallel, Answers at once, is in - the engine's resident path on one GPU)
 
@@ -164,11 +169,52 @@ def gpus_of(cfg: dict) -> list:
 def pack_of(cfg: dict) -> Path | None:
     args = cfg.get("args") or []
     p = flag(args, "--glm-pack") or flag(args, "--pack")
-    if not p and family(cfg) == "ik2" and flag(args, "--model") and cfg.get("tokenizer"):
+    # (Inkling 2 reads --model only, as before; maya-ling also reads its GGUF from --gguf or -m)
+    own_gguf = flag(args, "--model") or (family(cfg) == "ling" and (flag(args, "--gguf") or flag(args, "-m")))
+    if not p and family(cfg) in ("ik2", "ling") and own_gguf and cfg.get("tokenizer"):
         # (maya-ik2 reads its GGUF in place: the setup's folder beside it - the tokenizer and its sources.json - stands
         #  for the pack, in the model's folder)
         return Path(str(cfg["tokenizer"])).parent
     return Path(p) if p else None
+
+
+def ik2_size(cfg: dict) -> str:
+    """tools/ik2_fit.py's size of an Inkling 2 config: "mini" (Inkling-2-Mini) or "small" / "small-iq1s"
+    (Inkling-2-Small's IQ2_XXS-mix / IQ1_S-mix)."""
+    if maya_quants.is_ik2_mini(cfg):
+        return "mini"
+    return "small-iq1s" if maya_quants.config_key(cfg) == maya_quants.IK2_SMALL_IQ1S else "small"
+
+
+# (Inkling-2-Small's own lines on its card; Inkling-2-Mini's are the page's own - web/models.js)
+IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the first holds the dense weights, the "
+                      "cache and every prompt, each further one more of the experts): NVIDIA 12 GB or more, AMD 12 GB "
+                      "or more (one GPU), the experts that do not fit stay in RAM (about 150 GB of VRAM and RAM "
+                      "together, 130 GB for its IQ1_S-mix), or a Ryzen AI Max APU with 192 GB.")
+
+
+def ik2_max_gpus(cfg: dict) -> int:
+    """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
+    engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
+    if ik2_size(cfg) == "mini":
+        return 2
+    return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
+
+
+def ik2_small_verdicts(cfg: dict, vram: float, ctxs) -> dict | None:
+    """Inkling-2-Small's setup verdict (tools/ik2_fit.verdict_gpus: [word, line]) for each cache format and context on
+    the config's cards and this PC's RAM - the Models page's line where the model does not all sit on the card (RAM short
+    names the RAM; two or more cards count their experts).  None where the card is not known."""
+    if not vram:
+        return None
+    ids = gpus_of(cfg) or [0]
+    hip = cfg.get("backend") == "hip"
+    cards = {g.get("index"): float(g.get("vram_gb") or 0) for g in machine_gpus("hip" if hip else "cuda")}
+    vrams = [vram] + [cards.get(i) or vram for i in ids[1:]] if not hip else [vram]
+    ram, apu = hy4_ram_gb() or 0.0, ik2_apu(cfg)
+    z = ik2_size(cfg)                                  # (its file set's figures: IQ2_XXS-mix or IQ1_S-mix)
+    return {kv: {str(c): list(IK2F.verdict(vram, ram, c, kv, apu, z) if len(vrams) == 1 or apu else
+                              IK2F.verdict_gpus(vrams, ram, c, kv, z)) for c in ctxs} for kv in IK2F.KV_BYTES}
 
 
 def ik2_vram_gb(cfg: dict) -> float:
@@ -204,11 +250,12 @@ def ik2_apu(cfg: dict, card: dict | None = None) -> bool:
 
 # ------------------------------------------------------------------ the context a model was trained for
 def trained_context(model_dir) -> int | None:
-    """The context the model was trained for (`<arch>.context_length` in its first GGUF's header; GLM-5.3-Flash:
-    1,048,576): the top of the dashboard's Context size.  None when there is no readable GGUF."""
+    """The context the model was trained for (`<arch>.context_length` in its GGUF's header; GLM-5.3-Flash:
+    1,048,576; Ling-3.2-air: 262,144): the top of the dashboard's Context size.  None when there is no readable GGUF."""
     try:
         from gguf_reader import GGUFFile                # (tools/, on the path above)
-        shards = sorted(Path(model_dir).glob("*-00001-of-*.gguf")) or sorted(Path(model_dir).glob("*.gguf"))
+        p = Path(model_dir)
+        shards = [p] if p.is_file() else (sorted(p.glob("*-00001-of-*.gguf")) or sorted(p.glob("*.gguf")))
         if not shards:
             return None
         md = GGUFFile(shards[0]).metadata
@@ -248,6 +295,10 @@ def trained_context_of(cfg: dict) -> int | None:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
+    elif family(cfg) == "ling" and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+        f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
+        gp = Path(args[args.index(f) + 1]).resolve()
+        key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
     else:
         return None
     if key not in _trained:
@@ -342,6 +393,19 @@ def hy4_draft_of(args: list) -> str:
     if "--mtp" in args or how == "mtp":
         return "mtp"
     return "dfly2" if "--dfly2" in args or how == "dfly2" else "none"
+
+
+def ling_draft_of(args: list) -> str:
+    """A Ling-3.2-air config's drafting as the Models page shows it: "on" (--drafting on; also the setup's --drafting
+    auto - maya-ling measures once on this PC and keeps the faster - and the older --mtp / --spec-k forms) or "none"
+    (--drafting off / none, or no drafting flag: maya-ling's own default is off)."""
+    args = [str(a) for a in args]
+    how = flag(args, "--drafting")
+    if how is None:
+        k = flag(args, "--spec-k")
+        on = "--mtp" in args or k == "auto" or (_int(k) or 0) > 0
+        return "on" if on else "none"
+    return "none" if how in ("none", "off", "0") else "on"
 
 
 def hy4_has_vision(cfg: dict) -> bool:
@@ -439,6 +503,11 @@ def _choices(cfg: dict) -> dict:
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
         return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+    if family(cfg) == "ling":
+        args = cfg.get("args") or []
+        return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
+    if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
+        return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
         # (drafting: auto - measured once on this PC; the drafter by hand where the setup downloaded it; none)
         ctx = int(flag(cfg.get("args") or [], "--max-context") or 0)
@@ -446,7 +515,8 @@ def _choices(cfg: dict) -> dict:
         off = IK2F.drafting_off_reason((card or {}).get("arch"), ik2_vram_gb(cfg), ctx or IK2F.CONTEXTS[0],
                                        (cfg.get("env") or {}).get("IK2_KV") or IK2F.DEFAULT_KV,
                                        cfg.get("backend") == "hip", ik2_apu(cfg),
-                                       len(gpus_of(cfg) or []) == 2)   # (two cards: the split drafts, measured)
+                                       len(gpus_of(cfg) or []) == 2,   # (two cards: the split drafts, measured)
+                                       ik2_size(cfg))
         return {"draft": ["none"] if off else
                 ["auto"] + (["dspark"] if flag(cfg.get("args") or [], "--draft") else []) + ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
@@ -457,7 +527,9 @@ def _choices(cfg: dict) -> dict:
         # GLM-5.3 (744B): text only (no vision tower), its NextN block drafts (DFlash2's drafter is GLM-5.3-Flash's),
         # and what its engine serves today - KV streaming, answers at once decoded together (glm_dsa_product)
         return {"draft": ["mtp"], "images": False, "text_only": True, "dflash2": False,
-                "kv_streaming": G53.KV_STREAMING, "batched": G53.BATCHED_ROWS}
+                "kv_streaming": G53.kv_streaming_taken(), "batched": G53.BATCHED_ROWS}
+    if cfg.get("backend") == "intel":                  # (GLM-5.3-Flash on Intel: plain decoding, text only for now)
+        return {"draft": ["none"], "images": False}
     f = dflash_file(cfg)
     return {"draft": ["mtp", "dflash2"] if f is not None else ["mtp"],
             "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
@@ -467,7 +539,9 @@ def _choices(cfg: dict) -> dict:
 def settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
-    out = {"context": _int(flag(args, "--max-context"), 32768), "gpus": gpus_of(cfg), "env": env,
+    # (maya-ling's config may name its context --ctx; every other model reads --max-context only, as before)
+    ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if family(cfg) == "ling" else None)
+    out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
     if family(cfg) == "minimax":                       # (maya-mm3's own defaults where the config names none)
@@ -488,6 +562,14 @@ def settings_of(cfg: dict) -> dict:
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+        return out
+    if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
+        dr = ling_draft_of(args)
+        kv_raw = flag(args, "--kv", LINGF.DEFAULT_KV)
+        kv_norm = LINGF.normalize_kv(kv_raw)
+        out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
+                   kv=kv_norm, draft=dr, parallel=1,
+                   prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
         kv = str(env.pop("IK2_KV", "f16")).lower()     # (its cache: Settings' KV cache, not a variable of the page's)
@@ -523,7 +605,9 @@ def settings_of(cfg: dict) -> dict:
                parallel=_int(flag(args, "--parallel"), 1), draft="dflash2" if flag(args, "--dflash") else "mtp",
                expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                kv_streaming=glm_streams(cfg), kv_resident=_int(flag(args, "--kv-resident")))
-    if not G53.KV_STREAMING and G53.config_is_glm_dsa(cfg):   # (GLM-5.3: its whole cache in VRAM - apply() writes it)
+    if cfg.get("backend") == "intel":                  # (the Intel engine decodes without a drafter for now)
+        out["draft"] = "none"
+    if not G53.kv_streaming_taken() and G53.config_is_glm_dsa(cfg):   # (the gate closed: apply() writes it off)
         out.update(kv_streaming=False, kv_resident=None)
     return out
 
@@ -539,6 +623,16 @@ def glm53_kv_bytes(cfg: dict) -> int | None:
     int8 = int8.strip() != "0" if int8 is not None else flag(cfg.get("args") or [], "--kv") in (None, "int8")
     return G53.kv_bytes_per_token(G53.config_pack(cfg), int8,
                                   str(maya_names.lookup(env, "MAYA_GLM_IDX_FP16", "")).strip() == "1")
+
+
+def glm53_kv_index_bytes(cfg: dict) -> int | None:
+    """The part of glm53_kv_bytes that KV streaming leaves in VRAM: the indexer's keys a context token
+    (glm_dsa_product.kv_index_bytes_of; FP32 unless MAYA_GLM_IDX_FP16=1).  None for any other config."""
+    g = G53.geometry(G53.config_pack(cfg)) if G53.config_is_glm_dsa(cfg) else None
+    if g is None:
+        return None
+    env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
+    return G53.kv_index_bytes_of(g, str(maya_names.lookup(env, "MAYA_GLM_IDX_FP16", "")).strip() == "1")
 
 
 def glm_streams(cfg: dict) -> bool:
@@ -586,7 +680,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("the settings must be a JSON object")
     fam = family(cfg)
     ds4 = fam == "deepseek"
-    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS}.get(fam, GLM_KEYS)
+    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
@@ -600,6 +694,12 @@ def apply(cfg: dict, settings: dict) -> dict:
         if not_yet:
             raise ValueError(IK2_NOT_YET[not_yet[0]])
         known += tuple(IK2_NOT_YET)
+    if fam == "ling":
+        not_yet = sorted(k for k in set(settings) & set(LING_NOT_YET)
+                         if settings[k] not in (None, "") and settings[k] != LING_OFF.get(k))
+        if not_yet:
+            raise ValueError(LING_NOT_YET[not_yet[0]])
+        known += tuple(LING_NOT_YET)
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
@@ -739,12 +839,38 @@ def apply(cfg: dict, settings: dict) -> dict:
                 out["installer"][HY4_CHUNK_BY_HAND] = True
         if hy4_context_check(cfg, {**out, "args": args}) and flag(args, "--kv-streaming") is None:
             args = set_flag(args, "--kv-streaming", "auto")   # (streams only where nothing else fits, as the setup's)
+    elif fam == "ling":
+        args = drop_flag(args, "--ctx")
+        if gpus != gpus_of(cfg):
+            n = len(set(gpus))
+            args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+        kv = str(s.get("kv") or LINGF.DEFAULT_KV).lower()
+        if kv not in ("q8", "fp16", "f16", "int8"):
+            raise ValueError("KV cache: f16 or q8")
+        args = set_flag(args, "--kv", "fp16" if kv in ("fp16", "f16") else "q8")
+        # (drafting On or Off, written only where it changes: a setup's --drafting auto - measured once on this PC, the
+        #  faster kept - shows as On and stays auto until Off or On is picked)
+        if "draft" in settings and settings["draft"] != ling_draft_of(args):
+            if settings["draft"] not in ("on", "none"):
+                raise ValueError("Drafting: on or off")
+            args = set_flag(args, "--drafting", "on" if settings["draft"] == "on" else "off")
+        # (written where it changes: the Models page sends every setting back, and offers no pictures for Ling - a
+        #  config without its vision file keeps a command without --vision)
+        if "images" in settings and bool(settings["images"]) != bool(settings_of(cfg).get("images")):
+            args = set_flag(args, "--vision", "on" if s.get("images") else "off")
+        pc = _num(s, "prefill_chunk", 64, 8192, "Prefill chunk")
+        args = set_flag(args, "--prefill-chunk", pc) if pc else args
+        ct = _num(s, "cpu_threads", 1, 256, "CPU threads")
+        args = set_flag(args, "--cpu-threads", ct) if ct else args
     elif fam == "ik2":
         # (maya-ik2: --max-context above; one GPU or two - --gpus 2, the split; the cache's format, IK2_KV)
-        if len(set(gpus)) not in (1, 2):
-            raise ValueError("GPUs: Inkling 2 Mini runs on one or two GPUs for now - pick one or two")
+        most = ik2_max_gpus(cfg)                       # (Inkling-2-Mini: two; Small: what its engine takes)
+        if not 1 <= len(set(gpus)) <= most:
+            raise ValueError(f"GPUs: {IK2F.size(ik2_size(cfg))['name']} runs on one or two GPUs for now - pick one "
+                             "or two" if most == 2 else f"GPUs: {IK2F.size(ik2_size(cfg))['name']} runs on one to "
+                             f"{most} GPUs - pick up to {most}")
         if gpus != gpus_of(cfg):
-            args = set_flag(args, "--gpus", "2") if len(set(gpus)) == 2 else drop_flag(args, "--gpus")
+            args = set_flag(args, "--gpus", str(len(set(gpus)))) if len(set(gpus)) >= 2 else drop_flag(args, "--gpus")
         # (the KV cache setting; IK2_KV typed into the variables by hand where the setting itself was not sent)
         kv = str(settings.get("kv") or clean.get("IK2_KV") or s.get("kv") or IK2F.DEFAULT_KV).lower()
         kv = {"fp16": "f16", "e4m3": "fp8"}.get(kv, kv)
@@ -854,9 +980,12 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         dsa = G53.config_is_glm_dsa(cfg)                # GLM-5.3 (744B): what its engine takes (choices)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        if cfg.get("backend") == "intel" and par > 1:
+            raise ValueError("Answers at once: on Intel GPUs this model answers one request at a time for now")
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
-            raise ValueError("Drafting: GLM-5.3 drafts with its own MTP (NextN) block" if dsa else
+            raise ValueError("Drafting: not on Intel GPUs yet (plain decoding)" if cfg.get("backend") == "intel" else
+                             "Drafting: GLM-5.3 drafts with its own MTP (NextN) block" if dsa else
                              "Drafting: the DFlash2 drafter is not on this PC (the setup's --draft dflash2 downloads "
                              "it)" if s.get("draft") == "dflash2" else "Drafting: MTP or DFlash2")
         if s["draft"] == "dflash2":
@@ -881,10 +1010,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         pf = _num(s, "prefill", 64, 65536, "Prompt chunk")
         if pf is not None or "--prefill" in args:
             args = set_flag(args, "--prefill", "auto" if pf is None else pf)
-        if dsa and not G53.KV_STREAMING:
-            # GLM-5.3: the engine keeps its whole cache in VRAM for now (a window below the context does not start) -
-            # asked for, a clear no; a config with it (an older setup's "on", a window) gets it off, so every context
-            # starts
+        if dsa and not G53.kv_streaming_taken():
+            # GLM-5.3 with KV streaming not taken at all (glm_dsa_product: neither the default nor by hand) - asked
+            # for, a clear no; a config with it (an older setup's "on", a window) gets it off
             if settings.get("kv_streaming") or (_int(settings.get("kv_resident"), 0) or 0) > 0:
                 raise ValueError("KV streaming: not served on GLM-5.3 yet - its whole attention cache stays in VRAM")
             if "--kv-streaming" in args or glm_streams(cfg):
@@ -997,7 +1125,7 @@ def describe(path: Path, running: str | None) -> dict:
         used = None
     cur = shown_settings(cfg)
     rng = context_range(trained_context_of(cfg), cur.get("context"),
-                        {"deepseek": "ds4", "minimax": "mm3", "ik2": "ik2",
+                        {"deepseek": "ds4", "minimax": "mm3", "ik2": "ik2", "ling": "ling",
                          "hy4": "hy4-q4" if hy4_plain(cfg) else "hy4"}.get(family(cfg), ""))
     hy4_fits = hy4_contexts(cfg) if family(cfg) == "hy4" else []
     ik2 = family(cfg) == "ik2"
@@ -1006,8 +1134,10 @@ def describe(path: Path, running: str | None) -> dict:
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
     # GLM-5.3 (744B): its name on screen beside the quant, and its cache's bytes a context token for the Context size's
-    # line (the page's GLM_KV_BYTES is GLM-5.3-Flash's) - keys only its configs have
-    own = {"shown": G53.LABEL, "kv_bytes": glm53_kv_bytes(cfg)} if G53.config_is_glm_dsa(cfg) else {}
+    # line (the page's GLM_KV_BYTES is GLM-5.3-Flash's), with the part of it KV streaming leaves in VRAM (the
+    # indexer's keys) - keys only its configs have
+    own = {"shown": G53.LABEL, "kv_bytes": glm53_kv_bytes(cfg), "kv_index_bytes": glm53_kv_index_bytes(cfg)} \
+        if G53.config_is_glm_dsa(cfg) else {}
     if family(cfg) == "hy4":
         # (never said on the page: from which context the engine keeps its cache in the smaller rows - the Context
         #  size's GB figure counts them; and whether a context above the largest offered needs more VRAM - one line)
@@ -1025,9 +1155,42 @@ def describe(path: Path, running: str | None) -> dict:
         #  page says where the engine would run its slower path)
         vram = ik2_vram_gb(cfg)
         ctxs = sorted({*IK2F.CONTEXTS, int(cur.get("context") or 0)} - {0})
-        own.update(ik2_fit={kv: {str(c): {k: v for k, v in IK2F.plan(vram, c, kv, ik2_apu(cfg)).items() if k != "need_gib"}
+        size = ik2_size(cfg)
+        own.update(ik2_fit={kv: {str(c): {k: v for k, v in IK2F.plan(vram, c, kv, ik2_apu(cfg), size).items()
+                                          if k != "need_gib"}
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
+        if size != "mini":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
+            own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
+                       ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
+    elif family(cfg) == "ling":
+        gpus_cfg = gpus_of(cfg) or [0]
+        cards = [g for g in machine_gpus("cuda") if g.get("index") in gpus_cfg]
+        vrams = [float(g.get("vram_gb") or 0) for g in cards] or [24.0] * len(gpus_cfg)
+        ctxs = sorted({*LINGF.CONTEXTS, int(cur.get("context") or 0)} - {0})
+        args_l = [str(x) for x in cfg.get("args") or []]
+        gg_p = flag(args_l, "--gguf") or flag(args_l, "--model") or flag(args_l, "-m")
+        gguf_gib = None
+        if gg_p:
+            try:
+                gp = Path(gg_p)
+                m = re.match(r"^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$", gp.name)
+                if m and int(m.group(3)) > 1:
+                    n_sh = int(m.group(3))
+                    tot = sum((gp.parent / f"{m.group(1)}-{i:05d}-of-{n_sh:05d}.gguf").stat().st_size
+                              for i in range(1, n_sh + 1)
+                              if (gp.parent / f"{m.group(1)}-{i:05d}-of-{n_sh:05d}.gguf").is_file())
+                    if tot > 0:
+                        gguf_gib = tot / LINGF.GIB
+                else:
+                    st = gp.stat()
+                    if st.st_size > 0:
+                        gguf_gib = st.st_size / LINGF.GIB
+            except OSError:
+                pass
+        own.update(ling_fit={kv: {str(c): LINGF.plan(vrams, c, kv, gguf_gib=gguf_gib) for c in ctxs}
+                             for kv in LINGF.KV_BYTES},
+                   ling_kv_bytes=LINGF.KV_BYTES)
     return {**own, "file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
@@ -1036,7 +1199,7 @@ def describe(path: Path, running: str | None) -> dict:
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
-                         "hy4": hy4_fits, "ik2": IK2F.CONTEXTS}.get(family(cfg), CONTEXTS),
+                         "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
@@ -1413,7 +1576,8 @@ def machine_gpus(backend: str = "cuda") -> list:
     found = []
     try:
         import setup as SU                              # (the project's setup.py: nvidia-smi / the KFD topology)
-        raw = SU.amd_gpus() if backend == "hip" else SU.gpus()
+        raw = SU.amd_gpus() if backend == "hip" else \
+            [g for g in SU.intel_gpus() if g.get("discrete")] if backend == "intel" else SU.gpus()
         # (an AMD card keeps what says so: maya.py's hy4_usable_gib counts its memory another way - a unified-memory
         #  APU's is the PC's)
         found = [{"index": int(g["index"]), "name": g.get("name"), "vram_gb": g.get("vram_gb"),

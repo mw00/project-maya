@@ -171,6 +171,7 @@ uint16_t f2bf_host(float f) {   // (round to nearest even: exact for a value tha
 struct Src {
     StFile st;                              // mtp.safetensors
     std::unique_ptr<maya::GgufFile> g;    // or the GGUF
+    bool verbatim = false;                  // (a GGUF that keeps the safetensors names, under "mtp.": arch inkling2-mtp)
 };
 
 bool is_gguf(const std::string& path) {
@@ -182,7 +183,8 @@ bool is_gguf(const std::string& path) {
     return yes;
 }
 
-std::string gguf_name(const std::string& n) {
+std::string gguf_name(const std::string& n, bool verbatim) {
+    if (verbatim) return "mtp." + n;
     static const std::map<std::string, std::string> top = {
         {"fuse_weight", "dspark_fuse.weight"},
         {"mask_embed", "mask_embd.weight"},
@@ -221,7 +223,7 @@ std::string gguf_name(const std::string& n) {
 
 // the GGUF tensor of a safetensors name, its shape checked (GGUF dims run the other way: [in, out])
 const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::vector<int64_t>& shape) {
-    const std::string gn = gguf_name(n);
+    const std::string gn = gguf_name(n, s.verbatim);
     const maya::TensorInfo* t = s.g->find(gn);
     if (!t) throw std::runtime_error("drafter: no tensor " + gn + " in the GGUF");
     bool same = t->shape.size() == shape.size();
@@ -233,8 +235,8 @@ const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::
 // the first dimension (safetensors order) of a tensor
 int64_t src_dim0(const Src& s, const std::string& n) {
     if (s.g) {
-        const maya::TensorInfo* t = s.g->find(gguf_name(n));
-        if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n));
+        const maya::TensorInfo* t = s.g->find(gguf_name(n, s.verbatim));
+        if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n, s.verbatim));
         return (int64_t) t->shape[1];
     }
     const auto it = s.st.t.find(n);
@@ -295,6 +297,43 @@ void check_gguf(const maya::GgufFile& g, int C, int layers, int H, int KV, int F
         return v->num();
     };
     const auto* arch = g.get("general.architecture");
+    if (arch && arch->s == "inkling2-mtp") {   // (the original's config under its own names, the tensors BF16)
+        auto want = [&](const char* key, double v) {
+            if (num(key) != v)
+                throw std::runtime_error(std::string("drafter: the GGUF's ") + key + " is " + std::to_string(num(key)) +
+                                         ", this model's drafter has " + std::to_string(v));
+        };
+        want("inkling2-mtp.block_size", kBlock);
+        want("inkling2-mtp.hidden_size", C);
+        want("inkling2-mtp.num_hidden_layers", layers);
+        want("inkling2-mtp.num_attention_heads", H);
+        want("inkling2-mtp.num_key_value_heads", KV);
+        want("inkling2-mtp.intermediate_size", F);
+        want("inkling2-mtp.head_dim", 128);
+        want("inkling2-mtp.sliding_window_size", 1024);
+        want("inkling2-mtp.rope_theta", 1e6);
+        want("inkling2-mtp.markov_rank", 256);
+        if (std::fabs(num("inkling2-mtp.rms_norm_eps") - 1e-6) > 1e-9)
+            throw std::runtime_error("drafter: the GGUF's RMS epsilon is not 1e-6");
+        std::vector<uint64_t> expect;
+        if (taps == 4) expect = {5, 23, 41, 48};
+        else for (int l : {5, 11, 17, 23, 29, 35, 41, 48}) expect.push_back((uint64_t) l);
+        const auto* tl = g.get("inkling2-mtp.target_layer_ids");
+        bool ok = tl && tl->items.size() == expect.size();
+        for (size_t i = 0; ok && i < expect.size(); ++i) ok = tl->items[i].u == expect[i];
+        if (!ok) throw std::runtime_error("drafter: the GGUF's target_layer_ids are not the taps this engine gives");
+        const auto* loc = g.get("inkling2-mtp.local_layer_ids");
+        std::vector<bool> is_local(local.size(), false);
+        ok = loc != nullptr;
+        for (size_t i = 0; ok && i < loc->items.size(); ++i) {
+            ok = loc->items[i].u < local.size();
+            if (ok) is_local[loc->items[i].u] = true;
+        }
+        if (!ok || is_local != local) throw std::runtime_error("drafter: the GGUF's local_layer_ids are not this drafter's");
+        for (const auto& t : g.tensors())
+            if (t.type != 30) throw std::runtime_error("drafter: " + t.name + " is " + t.type_name() + " (an inkling2-mtp GGUF is read as BF16)");
+        return;
+    }
     if (!arch || arch->s != "dflash") throw std::runtime_error("drafter: the GGUF is not a DSpark drafter (architecture " +
                                                                (arch ? arch->s : std::string("?")) + ", dflash expected)");
     if (!g.find("dspark_hidden_out.weight"))
@@ -356,6 +395,11 @@ struct Drafter {
     float* ctx_tmp = nullptr;   // write_context's K and V rows before an FP16 cache, [2][kMixRows][KV * 128]
     float eps = 1e-6f, theta = 1e6f;
     bool q8 = false;   // the layers' matrices Q8_0 (a GGUF's): their inputs FP16, else BF16
+    // (a GGUF's BF16 layer matrices on an NVIDIA card before sm_80 - no BF16 arithmetic there, the BLAS's BF16 product
+    //  ~8x slower than its FP16 one: Inkling-2-Small's drafter 40 ms a step on a V100 - as FP16 (every BF16 value of
+    //  FP16's range the same value), their inputs FP16: the drafts only, never an answer.  Q8_0 GGUFs and
+    //  mtp.safetensors keep their path.)
+    bool h16 = false;
     bool kv8 = false;  // the layer without a window's context rows FP8 E4M3, K times k_scale, V times v_scale
     // (K is RMS-normed a head - |k| <= sqrt(128) x its norm's weight, 12.4 at most measured - V not: 17.7 at most
     //  measured; 448 is E4M3's largest value - powers of two, so the scaling itself rounds nothing)
@@ -386,6 +430,21 @@ struct Drafter {
     __half* x16;
     int *pos, *ctx_pos, *toks;
     int* h_out = nullptr;   // pinned host [kBlock - 1]
+    // (IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h pinned)
+    float *conf = nullptr, *conf_h = nullptr;
+    // (the block kept for redraft(), IK2_DRAFT_REUSE 1 or 2: the Markov head's state before each draft, the
+    //  block's f_rnn, the head rows it read)
+    bool keep = getenv("IK2_DRAFT_REUSE") && atoi(getenv("IK2_DRAFT_REUSE"));
+    float *st_hist = nullptr, *f_blk = nullptr;
+    int* redo_h = nullptr;   // pinned host
+    int blk_rows = 0, blk_vocab = 0, blk_n = 0;
+    bool want_conf = false;
+    // (IK2_DRAFT_VOCAB: the drafts chosen among sub_n tokens only - the head's rows of those tokens, the fold over
+    //  them; a draft outside them is never made, the model's own tokens are untouched.  0: the whole vocabulary)
+    int sub_n = 0;
+    int* sub_ids = nullptr;          // device [sub_n]: the token of each row
+    uint16_t* sub_head = nullptr;    // device FP16 [sub_n][C]
+    std::vector<int> sub_h;
     // a step's launches as a recorded CUDA graph, one a draft count (a GGUF drafter - no cuBLAS call in it): the
     // block's position and anchor go through par (pinned par_h copied in by the graph), the attention reads them there
     int* par = nullptr;     // device [8]: P, anchor, the noise's salt (2), the bits of 1 / temperature
@@ -419,6 +478,11 @@ __global__ void init_block_kernel(const float* anchor_h, const float* mask, floa
     if (c < C) res[(size_t) t * C + c] = (t == 0 ? anchor_h : mask)[c];
 }
 
+__global__ void gather_rows_f16_kernel(const uint16_t* src, const int* ids, int C, uint16_t* dst) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < C) dst[(size_t) blockIdx.y * C + c] = src[(size_t) ids[blockIdx.y] * C + c];
+}
+__global__ void map_id_kernel(int* tok, const int* ids) { *tok = ids[*tok]; }
 __global__ void f16_to_f32_kernel(const uint16_t* src, size_t n, float* dst) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
@@ -501,6 +565,9 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
        "gemm_bf");
 }
 void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, float* Y, int ldy) {
+#ifdef MAYA_USE_HIP   // (AMD: no FP16-in F32-out product in the BLAS - the kernel of gemm_bf, reading FP16; drafts only)
+    if (k::gemm_f16_cols(W, N, K, (const uint16_t*) X, T, Y, ldy, d->s)) return;
+#endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
                     CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
@@ -508,12 +575,23 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 }
 // Y [T][N] (ldy) = X [T][K] . W^T, X as act() made it: BF16 for a BF16 matrix, FP16 for a Q8_0 one
 void gemm(Drafter* d, const DMat& W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
-    if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
+    if (W.q) {
+#ifdef MAYA_USE_HIP   // (AMD: q8_tile's instruction is a stand-in there - a kernel of AMD's own, IK2_DRAFT_Q8COLS=0: off)
+        static const bool cols = !(getenv("IK2_DRAFT_Q8COLS") && !atoi(getenv("IK2_DRAFT_Q8COLS")));
+        if (cols && k::q8_f16_cols(W.q, W.qd, N, K, X, T, Y, ldy, d->s)) return;
+#endif
+        k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
+    } else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
     else gemm_bf(d, W.bf, N, K, X, T, Y, ldy);
 }
 void act(Drafter* d, const float* x, size_t n, uint16_t* y) {
-    if (d->q8) k::to_f16(x, n, y, d->s);
+    if (d->q8 || d->h16) k::to_f16(x, n, y, d->s);
     else k::to_bf16(x, n, y, d->s);
+}
+// (h16: a BF16 matrix's values as FP16, in place)
+__global__ void bf16_to_f16_kernel(uint16_t* p, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) p[i] << 16)));
 }
 
 // y [N] = W [N][K] . x [K], both BF16, F32 sums - the Markov head's projection as a kernel of ours (a warp a row, a
@@ -582,7 +660,7 @@ void layer_mlp(Drafter* d, DLayer& l, float* out) {
     const int T = kBlock;
     act(d, d->h, (size_t) T * d->C, d->hb);
     gemm(d, l.wgu, 2 * d->F, d->C, d->hb, T, d->gu, 2 * d->F);
-    if (d->q8) k::silu_mul_f16(d->gu, T, d->F, d->hb2, d->s);
+    if (d->q8 || d->h16) k::silu_mul_f16(d->gu, T, d->F, d->hb2, d->s);
     else k::silu_mul_bf16(d->gu, T, d->F, d->hb2, d->s);
     gemm(d, l.wd, d->C, d->F, d->hb2, T, out, d->C);
 }
@@ -620,8 +698,63 @@ DMat load_mat(Drafter* d, const Src& s, const std::vector<std::string>& names, c
         v.insert(v.end(), part.begin(), part.end());
     }
     m.bf = up16(d, v);
+    if (d->h16) {
+        MAYA_LAUNCH((unsigned) ((v.size() + 255) / 256), 256, d->s, bf16_to_f16_kernel)(m.bf, v.size());
+        cu(cudaStreamSynchronize(d->s), "the drafter's FP16 matrices");
+    }
     return m;
 }
+
+#ifdef MAYA_USE_HIP
+// (IK2_DRAFT_BENCH=1, a measurement at the load: a layer's two MLP products by a warp's rows and by tokens, the
+//  stand-in's time for the same, and what a short launch costs)
+void bench_q8(Drafter* d) {
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const int C = d->C, F = d->F;
+    DLayer& l = d->L[0];
+    cu(cudaMemsetAsync(d->hb, 0x3c, (size_t) kBlock * C * 2, d->s), "bench");
+    cu(cudaMemsetAsync(d->hb2, 0x3c, (size_t) kBlock * F * 2, d->s), "bench");
+    const double gb_gu = 2.0 * F * C * 1.0625 / 1e9, gb_d = 1.0 * F * C * 1.0625 / 1e9;
+    auto run = [&](int m, int T, int reps) {
+        cu(cudaStreamSynchronize(d->s), "bench");
+        const double t0 = now();
+        for (int i = 0; i < reps; ++i) {
+            if (m == 0) gemm(d, l.wgu, 2 * F, C, d->hb, T, d->gu, 2 * F);
+            else gemm(d, l.wd, C, F, d->hb2, T, d->x, C);
+        }
+        cu(cudaStreamSynchronize(d->s), "bench");
+        return (now() - t0) / reps;
+    };
+    run(0, 8, 3), run(1, 8, 3);
+    for (int r : {2, 4, 8})
+        for (int T : {4, 5, 8}) {
+            k::q8_f16_cols_rows(r);
+            const double a = run(0, T, 20), b = run(1, T, 20);
+            std::fprintf(stderr, "drafter bench: %d rows a warp, %d tokens: gate+up %.3f ms (%.0f GB/s), down %.3f ms (%.0f GB/s)\n",
+                         r, T, a * 1e3, gb_gu / a, b * 1e3, gb_d / b);
+        }
+    k::q8_f16_cols_rows(0);
+    {
+        cu(cudaStreamSynchronize(d->s), "bench");
+        const double t0 = now();
+        for (int i = 0; i < 20; ++i) {
+            k::q8_tile(l.wgu.q, l.wgu.qd, 2 * F, C, d->hb, 8, d->gu, 2 * F, d->s);
+            k::q8_tile(l.wd.q, l.wd.qd, C, F, d->hb2, 8, d->x, C, d->s);
+        }
+        cu(cudaStreamSynchronize(d->s), "bench");
+        std::fprintf(stderr, "drafter bench: the stand-in, 8 tokens: gate+up and down %.3f ms\n", (now() - t0) / 20 * 1e3);
+    }
+    {
+        cu(cudaStreamSynchronize(d->s), "bench");
+        const double t0 = now();
+        for (int i = 0; i < 1000; ++i) MAYA_LAUNCH(1, 256, d->s, iota_kernel)(d->pos, 0, 1);
+        const double t1 = now();
+        cu(cudaStreamSynchronize(d->s), "bench");
+        std::fprintf(stderr, "drafter bench: a short launch %.1f us queued, %.1f us run\n", (t1 - t0) * 1e3,
+                     (now() - t0) * 1e3);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -665,13 +798,19 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     for (int i = 0; i < layers; ++i)
         local[i] = mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids);
     if (f.g) {
+        const auto* arch = f.g->get("general.architecture");
+        f.verbatim = arch && arch->s == "inkling2-mtp";
         check_gguf(*f.g, C, layers, d->H, d->KV, d->F, d->taps, local);
-        // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile, sm_75 on; else their
-        //  values in BF16, as mtp.safetensors' are read)
-        bool all_q8 = true;
+        // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile: Volta's mma.m8n8k4
+        //  too, so a Q8_0 drafter keeps its 8 bits in VRAM on every card; else their values in BF16, as
+        //  mtp.safetensors' are read)
+        bool all_q8 = true, all_bf = true;
         for (const auto& t : f.g->tensors())
-            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8;
-        d->q8 = all_q8 && k::arch_class() >= 75;
+            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8, all_bf = all_bf && t.type == 30;
+        d->q8 = all_q8 && !f.verbatim;
+#if !defined(MAYA_GPU_PORTABLE)
+        d->h16 = !d->q8 && all_bf && k::arch_class() < 80;
+#endif
     }
     d->V = (int) src_dim0(f, "markov_head.markov_w1.weight");
     // fuse_weight [layers + 1][taps] -> softmax over each row
@@ -750,9 +889,17 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->x16 = dalloc<__half>((kBlock - 1) * (size_t) C);
     d->pos = dalloc<int>(T), d->ctx_pos = dalloc<int>(kMixRows), d->toks = dalloc<int>(kBlock);
     cu(cudaHostAlloc(&d->h_out, (kBlock - 1) * sizeof(int), cudaHostAllocDefault), "h_out");
+    d->conf = dalloc<float>(kBlock);
+    d->st_hist = dalloc<float>((size_t) kBlock * R), d->f_blk = dalloc<float>(C);
+    cu(cudaHostAlloc(&d->redo_h, 4 * sizeof(int), cudaHostAllocDefault), "redo_h");
+    cu(cudaHostAlloc(&d->conf_h, kBlock * sizeof(float), cudaHostAllocDefault), "conf_h");
+    d->want_conf = !(getenv("IK2_DRAFT_CONF") && !atoi(getenv("IK2_DRAFT_CONF")));
     d->par = dalloc<int>(8);
     cu(cudaHostAlloc(&d->par_h, 8 * sizeof(int), cudaHostAllocDefault), "par_h");
     std::memset(d->par_h, 0, 8 * sizeof(int));
+#ifdef MAYA_USE_HIP
+    if (getenv("IK2_DRAFT_BENCH") && atoi(getenv("IK2_DRAFT_BENCH")) && d->q8) bench_q8(d);
+#endif
     return d;
 }
 
@@ -760,6 +907,18 @@ namespace {
 // the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]) or from planar Q8_0 (q8, q8d)
 void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int n_rows) {
     const int C = d->C, R = d->R;
+    if (!d->sub_h.empty() && lm_f16 && (int) d->sub_h.size() < n_rows) {   // (the draft vocabulary's rows of the head)
+        Track kept(&d->mem);
+        d->sub_n = (int) d->sub_h.size();
+        d->sub_ids = dalloc<int>(d->sub_n);
+        d->sub_head = dalloc<uint16_t>((size_t) d->sub_n * C);
+        cu(cudaMemcpy(d->sub_ids, d->sub_h.data(), (size_t) d->sub_n * sizeof(int), cudaMemcpyHostToDevice), "vocab");
+        MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) d->sub_n), 256, d->s, gather_rows_f16_kernel)(
+            lm_f16, d->sub_ids, C, d->sub_head);
+        cu(cudaStreamSynchronize(d->s), "vocab");
+        d->vram += (size_t) d->sub_n * C * 2;
+        lm_f16 = d->sub_head, n_rows = d->sub_n;
+    }
     d->n_rows = n_rows;
     if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
         const int stride = (n_rows + 31) / 32;
@@ -793,16 +952,16 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         const int m = std::min(chunk, n_rows - r0);
         const size_t elems = (size_t) m * C;
         if (lm_f16)
-            f16_to_f32_kernel<<<(unsigned) ((elems + 255) / 256), 256, 0, d->s>>>(lm_f16 + (size_t) r0 * C, elems, dlm);
+            MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, f16_to_f32_kernel)(lm_f16 + (size_t) r0 * C, elems, dlm);
         else
-            q8p_f32_kernel<<<(unsigned) ((elems + 255) / 256), 256, 0, d->s>>>(q8 + (size_t) r0 * C,
+            MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, q8p_f32_kernel)(q8 + (size_t) r0 * C,
                                                                                q8d + (size_t) r0 * C / 32, elems, dlm);
         cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
         if (d->shortlist)
-            fold_vocab_rows<<<(m * R + 255) / 256, 256, 0, d->s>>>(dfw, m, r0, R, d->fold_w);
+            MAYA_LAUNCH((m * R + 255) / 256, 256, d->s, fold_vocab_rows)(dfw, m, r0, R, d->fold_w);
         else
-            pack_f16_strided_kernel<<<dim3((unsigned) ((m + 255) / 256), (unsigned) R), 256, 0, d->s>>>(
+            MAYA_LAUNCH(dim3((unsigned) ((m + 255) / 256), (unsigned) R), 256, d->s, pack_f16_strided_kernel)(
             dfw, m, n_rows, r0, d->fold_w);
         k::to_f16(dfb, (size_t) m, d->fold_b + r0, d->s);
     }
@@ -855,7 +1014,7 @@ void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos
         for (int a = 0; a < m;) {
             const int at = (pos0 + a) % l.cap;
             const int n = std::min({kMixRows, m - a, l.cap - at});   // (a ring: a chunk ends where it wraps)
-            iota_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, d->s>>>(d->ctx_pos, pos0 + a, n);
+            MAYA_LAUNCH((unsigned) ((n + 255) / 256), 256, d->s, iota_kernel)(d->ctx_pos, pos0 + a, n);
             k::mix_rms(taps + (size_t) (r0 + a) * C, d->taps, (size_t) ld * C, n, C, d->alpha + li * d->taps, l.dflare,
                        d->eps, d->mix, d->s);
             act(d, d->mix, (size_t) n * C, d->hb);
@@ -892,14 +1051,66 @@ static double pnow() {   // (steady_clock: clock_gettime is not in MSVC's runtim
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 namespace {
+// The Markov head's drafts t0 .. proposals - 1 of the block in d->h / d->base (t0 > 0: redraft()'s - the state as
+// it was before draft t0, d->toks[t0] the token really taken there, f_rnn the block's).
+void markov_launches(Drafter* d, int t0, int proposals, int n_rows, int n_vocab, const float* f_rnn, bool dyn) {
+    const int C = d->C, shortlist_n = (n_vocab + 31) / 32;
+    // the Markov head, a token at a time (note: k::rnn_gates keeps state/latent in F32, its gate/tanh steps not
+    // rounded to BF16 between them; fused argmax_gemv_f16 reads FP16 fold_w/fold_b + F32 base/latent)
+    if (t0 == 0) cu(cudaMemsetAsync(d->state, 0, d->R * 4, d->s), "state");
+    const int rk = 2 * d->R + 2 * C;
+    for (int t = t0; t < proposals; ++t) {
+        if (d->keep)
+            cu(cudaMemcpyAsync(d->st_hist + (size_t) t * d->R, d->state, (size_t) d->R * 4, cudaMemcpyDeviceToDevice,
+                               d->s), "state kept");
+        k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, f_rnn, d->R, C, d->rnn_in, d->s);
+        // (h16, and Q8_0 matrices on Volta: the BLAS's BF16 product is the slow one there)
+        if (dyn || ((d->h16 || (d->q8 && k::arch_class() == 70)) && rk % 256 == 0))
+            MAYA_LAUNCH((unsigned) ((3 * d->R + 3) / 4), 128, d->s, rnn_proj_bf_kernel)(d->rnn_w, d->rnn_in, 3 * d->R, rk,
+                                                                                  d->proj);
+        else
+            gemm_bf(d, d->rnn_w, 3 * d->R, rk, d->rnn_in, 1, d->proj, 3 * d->R);
+        k::rnn_gates(d->proj, d->rnn_b, d->R, d->state, d->latent, d->s);
+        if (d->shortlist) {
+            const int* ids = d->shortlist + t * shortlist_n;
+            MAYA_LAUNCH((shortlist_n + 3) / 4, 128, d->s, shortlist_gemv)(ids, shortlist_n, d->fold_w, d->latent,
+                d->base + (size_t)t * n_rows, d->fold_b, d->R, d->shortlist_scores);
+            k::argmax_sum(d->shortlist_scores, nullptr, nullptr, shortlist_n, d->toks + t + 1, d->s);
+            MAYA_LAUNCH(1, 1, d->s, shortlist_pick)(d->toks + t + 1, ids);
+        } else if (d->fold_q) {
+            MAYA_LAUNCH(1, 256, d->s, scale_rows_kernel)(d->latent, d->fold_sc, d->R, d->fold_xs);
+            k::argmax_gemv_i8(d->fold_q, n_rows, d->fold_xs, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
+                              d->toks + t + 1, d->s, d->par, t + 1, d->noise_cap, d->want_conf ? d->conf + t : nullptr,
+                              d->sub_n ? d->sub_ids : nullptr);
+        } else {
+            k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
+                           d->toks + t + 1, d->s);
+        }
+        if (d->sub_n) MAYA_LAUNCH(1, 1, d->s, map_id_kernel)(d->toks + t + 1, d->sub_ids);   // (the row -> its token)
+    }
+}
+
 // a step's launches; dyn: for a recorded graph - the position and the anchor read from d->par on the device
 void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
                       int n_vocab, int proposals, bool dyn) {
     const int C = d->C, T = kBlock;
+    if (d->sub_n) lm_f16 = d->sub_head, n_rows = d->sub_n, n_vocab = d->sub_n;   // (the draft vocabulary)
+    // (IK2_DRAFT_PROF=1, a measurement: the step's parts timed apart, each waited for)
+    static const bool prof = getenv("IK2_DRAFT_PROF") && atoi(getenv("IK2_DRAFT_PROF"));
+    static double pt[4] = {};
+    static long pn = 0;
+    double p0 = 0;
+    if (prof && !dyn) cudaStreamSynchronize(d->s), p0 = pnow();
+    auto lap = [&](int i) {
+        if (!prof || dyn) return;
+        cudaStreamSynchronize(d->s);
+        const double t = pnow();
+        pt[i] += t - p0, p0 = t;
+    };
     cu(cudaMemcpyAsync(d->par, d->par_h, 8 * sizeof(int), cudaMemcpyHostToDevice, d->s), "par");
     // Initialize the residual stream [anchor_h; mask x 7], block positions, and anchor token in one kernel.
     // Layer 0 reads d->res and overwrites d->x, so d->x does not need pre-filling.
-    init_block_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, 0, d->s>>>(
+    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, d->s, init_block_kernel)(
         anchor_h, d->mask, d->res, d->pos, d->toks, T, C, P, anchor, dyn ? d->par : nullptr);
     const size_t TC = (size_t) T * C;
     // pre-norm layers, the residual carried apart (res = x + res before each norm)
@@ -908,9 +1119,11 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
         if (i > 0) k::add(d->x, d->res, TC, d->res, d->s);
         k::rms(d->res, l.in_norm, T, C, d->eps, d->h, d->s);
         layer_attn(d, l, P, d->x, dyn);
+        lap(0);
         k::add(d->x, d->res, TC, d->res, d->s);
         k::rms(d->res, l.post_norm, T, C, d->eps, d->h, d->s);
         layer_mlp(d, l, d->x);
+        lap(1);
     }
     k::add(d->x, d->res, TC, d->res, d->s);
     k::rms(d->res, d->norm, T, C, d->eps, d->h, d->s);   // the draft hidden, rows 1 .. 7 used
@@ -924,42 +1137,25 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
         gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
     const int shortlist_n = (n_vocab + 31) / 32;
     if (d->shortlist)
-        draft_shortlist<<<dim3((n_vocab + 127) / 128, proposals), 128, 0, d->s>>>(
+        MAYA_LAUNCH(dim3((n_vocab + 127) / 128, proposals), 128, d->s, draft_shortlist)(
             d->base, n_rows, n_vocab, shortlist_n, d->shortlist);
-    // the Markov head, a token at a time (note: k::rnn_gates keeps state/latent in F32, its gate/tanh steps not
-    // rounded to BF16 between them; fused argmax_gemv_f16 reads FP16 fold_w/fold_b + F32 base/latent)
-    cu(cudaMemsetAsync(d->state, 0, d->R * 4, d->s), "state");
-    const int rk = 2 * d->R + 2 * C;
-    for (int t = 0; t < proposals; ++t) {
-        k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
-        if (dyn)
-            rnn_proj_bf_kernel<<<(unsigned) ((3 * d->R + 3) / 4), 128, 0, d->s>>>(d->rnn_w, d->rnn_in, 3 * d->R, rk,
-                                                                                  d->proj);
-        else
-            gemm_bf(d, d->rnn_w, 3 * d->R, rk, d->rnn_in, 1, d->proj, 3 * d->R);
-        k::rnn_gates(d->proj, d->rnn_b, d->R, d->state, d->latent, d->s);
-        if (d->shortlist) {
-            const int* ids = d->shortlist + t * shortlist_n;
-            shortlist_gemv<<<(shortlist_n + 3) / 4, 128, 0, d->s>>>(ids, shortlist_n, d->fold_w, d->latent,
-                d->base + (size_t)t * n_rows, d->fold_b, d->R, d->shortlist_scores);
-            k::argmax_sum(d->shortlist_scores, nullptr, nullptr, shortlist_n, d->toks + t + 1, d->s);
-            shortlist_pick<<<1, 1, 0, d->s>>>(d->toks + t + 1, ids);
-        } else if (d->fold_q) {
-            scale_rows_kernel<<<1, 256, 0, d->s>>>(d->latent, d->fold_sc, d->R, d->fold_xs);
-            k::argmax_gemv_i8(d->fold_q, n_rows, d->fold_xs, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
-                              d->toks + t + 1, d->s, d->par, t + 1, d->noise_cap);
-        } else {
-            k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
-                           d->toks + t + 1, d->s);
-        }
-    }
+    lap(2);
+    if (d->keep) cu(cudaMemcpyAsync(d->f_blk, d->f_rnn, (size_t) C * 4, cudaMemcpyDeviceToDevice, d->s), "f_blk");
+    markov_launches(d, 0, proposals, n_rows, n_vocab, d->f_rnn, dyn);
+    lap(3);
+    if (prof && !dyn && ++pn % 50 == 0)
+        std::fprintf(stderr, "drafter profile, ms a step: attention %.2f, mlp %.2f, head %.2f, markov %.2f\n",
+                     pt[0] / pn * 1e3, pt[1] / pn * 1e3, pt[2] / pn * 1e3, pt[3] / pn * 1e3);
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+    if (d->want_conf && d->fold_q && !d->shortlist)
+        cu(cudaMemcpyAsync(d->conf_h, d->conf, proposals * 4, cudaMemcpyDeviceToHost, d->s), "conf");
 }
 }  // namespace
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals, const Noise* noise) {
+             int* out, int proposals, const Noise* noise, float* conf_out) {
     const double t_p0 = pnow();
+    d->blk_rows = d->sub_n ? d->sub_n : n_rows, d->blk_vocab = d->sub_n ? d->sub_n : n_vocab, d->blk_n = proposals;
     {   // (the launches' parameters, read on the device: the block's position and anchor, the sampled drafts' noise)
         d->par_h[0] = P, d->par_h[1] = anchor;
         const uint64_t salt = noise ? noise->salt : 0;
@@ -994,10 +1190,28 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     cu(cudaStreamSynchronize(d->s), "propose");
     g_prop_submit += t_p1 - t_p0, g_prop_wait += pnow() - t_p1, ++g_prop_n;
     std::memcpy(out, d->h_out, proposals * sizeof(int));
+    if (conf_out)
+        for (int j = 0; j < proposals; ++j) conf_out[j] = gives_conf(d) ? d->conf_h[j] : -1.0f;
 }
 
+bool redraft(Drafter* d, int t0, int tok, int* out, float* conf_out) {
+    if (!d->keep || !d->fold_q || d->shortlist || !d->want_conf || t0 < 1 || t0 >= d->blk_n) return false;
+    d->redo_h[0] = tok;
+    cu(cudaMemcpyAsync(d->toks + t0, d->redo_h, sizeof(int), cudaMemcpyHostToDevice, d->s), "redraft");
+    cu(cudaMemcpyAsync(d->state, d->st_hist + (size_t) t0 * d->R, (size_t) d->R * 4, cudaMemcpyDeviceToDevice, d->s),
+       "redraft");
+    markov_launches(d, t0, d->blk_n, d->blk_rows, d->blk_vocab, d->f_blk, false);
+    cu(cudaMemcpyAsync(d->h_out, d->toks + 1, d->blk_n * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+    cu(cudaMemcpyAsync(d->conf_h, d->conf, d->blk_n * 4, cudaMemcpyDeviceToHost, d->s), "conf");
+    cu(cudaStreamSynchronize(d->s), "redraft");
+    for (int j = t0; j < d->blk_n; ++j) out[j] = d->h_out[j], conf_out[j] = d->conf_h[j];
+    return true;
+}
 size_t bytes(const Drafter* d) { return d->vram; }
 bool matrices_q8(const Drafter* d) { return d->q8; }
+bool gives_conf(const Drafter* d) { return d->want_conf && d->fold_q && !d->shortlist; }
+void set_vocab(Drafter* d, const int* ids, int n) { d->sub_h.assign(ids, ids + n / 32 * 32); }
+int vocab_size(const Drafter* d) { return d->sub_n; }
 bool context_fp8(const Drafter* d) { return d->kv8; }
 void destroy(Drafter* d) {
     if (!d) return;
@@ -1006,7 +1220,9 @@ void destroy(Drafter* d) {
         if (g) cudaGraphExecDestroy(g);
     for (void* p : d->mem) cudaFree(p);
     if (d->h_out) cudaFreeHost(d->h_out);
+    if (d->conf_h) cudaFreeHost(d->conf_h);
     if (d->par_h) cudaFreeHost(d->par_h);
+    if (d->redo_h) cudaFreeHost(d->redo_h);
     delete d;
 }
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
@@ -1014,11 +1230,55 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     int dev = 0, major = 0;
     cu(cudaGetDevice(&dev), "cudaGetDevice");
     cu(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cudaDeviceGetAttribute");
-#ifdef MAYA_USE_HIP
+#ifdef MAYA_GPU_PORTABLE
     d->head_tiles = false;        // (AMD: mma.sync is emulated on the shuffles - the row sums read the head once)
 #else
     d->head_tiles = major >= 8;   // (no mma.sync m16n8k16 before Ampere)
 #endif
+}
+
+namespace {
+// save_context / load_context: each layer's K then V rows of positions pos - w .. pos - 1 (w = min(pos, cap)), in
+// ring order from the oldest - the two pieces either side of the ring's end
+template <class F>
+void ctx_rows(const Drafter* d, int pos, F&& copy) {
+    const size_t KD = (size_t) d->KV * 128;
+    for (const auto& l : d->L) {
+        const int w = std::min(pos, l.cap);
+        if (w <= 0) continue;
+        const int s0 = (pos - w) % l.cap, n1 = std::min(w, l.cap - s0), n2 = w - n1;
+        // (rows FP8, FP16 or F32: load's kv8, the whole-context layer's FP16, a window's F32)
+        const size_t row = KD * (l.kc8 ? 1 : l.kc16 ? 2 : 4);
+        uint8_t* kc = l.kc8 ? l.kc8 : l.kc16 ? (uint8_t*) l.kc16 : (uint8_t*) l.kc;
+        uint8_t* vc = l.kc8 ? l.vc8 : l.kc16 ? (uint8_t*) l.vc16 : (uint8_t*) l.vc;
+        for (uint8_t* c : {kc, vc}) {
+            copy(c + (size_t) s0 * row, (size_t) n1 * row);
+            if (n2 > 0) copy(c, (size_t) n2 * row);
+        }
+    }
+}
+}  // namespace
+
+void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out) {
+    size_t n = 0;
+    ctx_rows(d, pos, [&](uint8_t*, size_t b) { n += b; });
+    out.resize(n);
+    size_t at = 0;
+    ctx_rows(d, pos, [&](uint8_t* dev, size_t b) {
+        cu(cudaMemcpyAsync(out.data() + at, dev, b, cudaMemcpyDeviceToHost, d->s), "save_context");
+        at += b;
+    });
+    cu(cudaStreamSynchronize(d->s), "save_context");
+}
+
+void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
+    size_t at = 0;
+    ctx_rows(d, pos, [&](uint8_t* dev, size_t b) {
+        if (at + b > in.size()) return;   // (not this drafter's rows: what is there stays, the drafts only worse)
+        cu(cudaMemcpyAsync(dev, in.data() + at, b, cudaMemcpyHostToDevice, d->s), "load_context");
+        at += b;
+    });
+    cu(cudaStreamSynchronize(d->s), "load_context");
 }
 
 }  // namespace ik2::draft

@@ -308,8 +308,10 @@ its helpers was left, and the kernel's log had nothing on a reset or a fault.
 
 ## The earlier route: Maya's GGUFs on llama.cpp's SYCL backend
 
-Before Maya had a backend of its own, the way to run Maya's GGUFs on an Intel Arc card was outside Maya, through
-llama.cpp's SYCL backend ([#37](https://github.com/mw00/project-maya/issues/37)). What follows is what
+Maya's own Intel backends - `--backend intel` (a preview: Inkling 2 Mini, and GLM-5.3-Flash Maya-XS as an
+experiment) and `--backend sycl`, this page (GLM-5.3-Flash and DeepSeek-V4.1-Flash on an Arc Pro B60) - do not
+cover every model: Maya's DeepSeek GGUFs run on another Intel Arc card outside Maya, through llama.cpp's SYCL
+backend ([#37](https://github.com/mw00/project-maya/issues/37)). What follows is what
 @Jumbomuffin777 reported in [#401](https://github.com/mw00/project-maya/issues/401), on other Arc cards (an Arc Pro
 B70, a B65 and a B60); we have not tested it. The setup, the dashboard, DSpark drafting and the other Maya features do
 not run on this path.

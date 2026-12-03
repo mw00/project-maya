@@ -271,6 +271,8 @@ public:
     /// window's tokens, nullptr for a lone pick; n0: the drafts before row 0, a pipelined window's token).  So a draft
     /// stands only where it is the penalized pick: drafting counts exactly the history plain decode counts.  Without
     /// penalties it is exactly the sample_tokens call the sites made before.
+    /// MAYA_GLM_DUMP_LOGITS (a test): the rows a pick is about to read, appended to the dump
+    void dump_logits(const float* logits, int T, cudaStream_t s);
     void pick_tokens(const float* logits, int T, const maya::kernels::SamplerParams& sp, const int32_t* win, int n0,
                      int* out, cudaStream_t s);
     /// Zeroes R, every KDA state and every DSA cache: the next `forward` starts a fresh sequence.
@@ -698,6 +700,9 @@ public:
     uint64_t kv_stage_bytes_ = 0;                            // the prompt path's staging copy (the first sequence's)
     void kv_stream_reset_maps();                             // nothing resident (reset, slot_load)
     float* snap_pool_ = nullptr;
+    bool snap_host_ = false;
+    static bool snap_buf_alloc(float** p, size_t floats, bool host);
+    static void snap_buf_free(float*& p, bool host);
     std::vector<int> dsa_layers() const;                   // this half's DSA layers (NextN block first), slot order
     void snap_pool_copy(bool restore);
     int64_t snap_pos_ = -1;
@@ -899,6 +904,7 @@ public:
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
         GlmStateLayout lay;   // glm-dsa B4.1
         float *snap = nullptr, *snap_pool = nullptr, *kda_bak = nullptr;
+        bool snap_host = false;
         int last_tok = -1;
         std::vector<int64_t> img_pos;
         std::vector<float> img_rows;
@@ -1053,7 +1059,7 @@ public:
     /// greedy) row t's sample at counter sp->counter + t: what token-at-a-time decode would pick there.  Leaves the
     /// position at +T; window_commit(n) keeps the first n tokens (1 <= T <= kWinMax).
     bool window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                const maya::kernels::SamplerParams* sp = nullptr);
+                const maya::kernels::SamplerParams* sp = nullptr, bool fresh = true);
     /// The same window PIPELINED over a split: the tokens go through the token path one after another, each part
     /// starting token t + 1 as soon as it has handed token t on, so the parts work on different tokens at once (a
     /// window costs about one token's pass plus (T - 1) of the slowest part's, where window() runs the parts one after
@@ -1131,7 +1137,7 @@ public:
     bool prefill_calc(const CalcJob& job, std::string& err);
     bool prefill_setup(std::string& err);                  // in fast_setup: sizes, host buffers (no device memory)
     size_t prefill_borrow_bytes() const;                   // device bytes the prompt path borrows from the pool's tail
-    size_t prefill_trim_prestage(size_t max_borrow);       // ... at most this many: a smaller prestage buffer (the new bytes)
+    size_t prefill_fit_pool(int per);                      // fit prestage and Auto's chunk to the measured slots/layer
     bool prefill_bind(uint8_t* region, size_t bytes, std::string& err);   // its buffers inside the borrowed region
     // ... laid out for chunks of T (the bytes it uses); end: the prompt's last position + 1, which the KV streaming stage
     // must hold (-1: the whole context)

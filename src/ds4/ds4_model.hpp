@@ -151,6 +151,8 @@ struct Stats {
     double store_wait_ms = 0.0;
     double prof_ms[6] = {};          // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
     int64_t prof_tokens = 0;         // shared expert, experts' gate / up, the wait for the CPU lane, down + post)
+    double prof_dev_ms[2][6] = {};   // (the same by CUDA0 / CUDA1 apart) and the profiled steps' rows in all
+    int64_t prof_rows = 0;
     // lookahead (decode windows of one): the picks of layers guessed a layer before (the next layer's gate on this
     // layer's FFN input), of them in the guess's top k / in all its guesses / in the guess two layers before; the picks
     // read from the files, of them prefetched early; experts prefetched early
@@ -323,6 +325,21 @@ public:
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
+    /// turn, so the split's GPUs run at once.  pipe_ready(): the setting is on, the model is split across GPUs and every
+    /// trunk layer is host-free on its GPU.  pipe_submit(slot, ...): one token into each of n distinct conversations
+    /// (none in the other slot's step), queued behind the other slot's step without waiting for it.  pipe_complete(slot):
+    /// waits for that step, the conversations' positions past it; then pipe_sample(slot, i, ...) for each row i as
+    /// sample_multi's.  No drafter rings are seeded (a conversation drafting alone later seeds them as it goes).  While a
+    /// slot is in flight nothing else may use the model; the bound conversation stays bound.
+    bool pipe_ready() const;
+    bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err);
+    bool pipe_complete(int slot, std::string& err);
+    // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
+    bool pipe_tick_due() const;
+    void pipe_tick();
+    int pipe_sample(int slot, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
+                    uint64_t counter);
     /// The drafter for n conversations (2 or more, distinct) in one pass: draft()'s drafts and confidences for each
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its

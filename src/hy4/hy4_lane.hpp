@@ -28,6 +28,13 @@ public:
     Lane& operator=(const Lane&) = delete;
     void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr);
     int threads() const;
+    /// only the first `workers` take part from now on (0 .. threads()), the others parked - asleep, out of the jobs:
+    /// the lane's size changed while it runs.  An item's work is the same whoever does it.  For a lane of a size asked
+    /// for (one of the default size keeps its measured reserve instead: nothing done)
+    void set_active(int workers);
+    int active() const;
+    /// the logical CPUs this process may run on (Linux: its mask as the first lane found it; elsewhere the system's)
+    static int cpus();
     int nodes() const;
     /// every worker asleep - no job for longer than the spin (between answers); false for a lane of no workers
     bool idle() const;
@@ -87,6 +94,9 @@ struct LoadWatch {
 /// The CPU time all programs and this process have used so far (microseconds, summed over the CPUs); false: not
 /// known on this system
 bool cpu_times(double& all_us, double& self_us);
+/// The same over the CPUs this process may run on (exact: each of them read - Linux under an affinity mask; else
+/// cpu_times' whole PC)
+bool cpu_times_own(double& all_us, double& self_us, bool& exact);
 
 /// A layer's routed experts in host memory: each role's tensor (the GGUF's stacked [n_exp][rows][row bytes]) and the
 /// layer's format (ds4's IqCpu: the types, the row bytes, the activations' types).
@@ -108,9 +118,12 @@ struct CpuExperts {
     // (0: g_stride / d_stride) the step from one expert's matrix to the next's - the GPU fetch's RAM store, where an
     // expert's three matrices lie side by side in one blob (gate, up, down at its offsets): the blob's bytes
     size_t step = 0;
-    const uint8_t* G(size_t e) const { return gate + e * (step ? step : g_stride); }
-    const uint8_t* U(size_t e) const { return up + e * (step ? step : g_stride); }
-    const uint8_t* D(size_t e) const { return down + e * (step ? step : d_stride); }
+    // (HY4_PSTREAM: an expert's blob in pinned RAM, gate / up / down at these offsets - null: the matrices above)
+    const uint8_t* const* blobp = nullptr;
+    size_t off_g = 0, off_u = 0, off_d = 0;
+    const uint8_t* G(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_g : gate + e * (step ? step : g_stride); }
+    const uint8_t* U(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_u : up + e * (step ? step : g_stride); }
+    const uint8_t* D(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_d : down + e * (step ? step : d_stride); }
     float limit = 0.0f;
     std::shared_ptr<Q4xSet> q4x;         // (null: no copies for this layer)
     size_t q4x_gu = 0, q4x_d = 0;        // the form's bytes of an expert's gate (= up) matrix, its down matrix
