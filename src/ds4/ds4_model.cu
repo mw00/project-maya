@@ -1014,6 +1014,7 @@ struct Layer {
     uint8_t* ring_bak = nullptr;
     float *c_snap = nullptr, *c_rows = nullptr;
     std::vector<uint8_t*> lp_win, lp_bak;   // (a looped core layer) pass p's window ring and its backups at p - 1
+    std::vector<uint8_t*> lp_snap;   // (a looped core layer) [p - 1][set]: pass p's ring as snap_win keeps the trunk's
     std::array<LoraSite, loop::kSites> lora{};   // (a looped adapter's layer) its LoRA sites, a null a: none
     bool lora_any = false;
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
@@ -1631,6 +1632,7 @@ struct Model::Impl {
         int64_t pos = -1;
         std::vector<std::vector<uint8_t>> win;
         std::vector<std::vector<float>> comp;
+        std::vector<std::vector<uint8_t>> lp;   // (a looped core) its later passes' rings, as lp_ring() numbers them
         bool shared = false;          // (a mark's: the end of a shared start, kept before the others)
         uint64_t used = 0;            // (a mark's: its last use, mark_clock)
     };
@@ -10690,6 +10692,13 @@ struct Model::Impl {
                                 cudaMemcpyDeviceToHost, d.st);
             }
         }
+        c.lp.resize(lp_rings());
+        for (size_t k = 0; k < c.lp.size(); ++k) {
+            const Dev& d = devs[(size_t) lp_layer(k).dev];
+            cudaSetDevice(d.id);
+            c.lp[k].resize((size_t) g.win * win_rb());
+            cudaMemcpyAsync(c.lp[k].data(), lp_ring(k), c.lp[k].size(), cudaMemcpyDeviceToHost, d.st);
+        }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
@@ -10742,7 +10751,6 @@ struct Model::Impl {
 
     // the checkpoint or mark at or before position limit (the state's tokens agree with a new prompt up to there), or -1
     int best_check(int64_t limit) const {
-        if (lp_T > 1) return -1;   // (a looped core: its pass rings live outside the checkpoints)
         std::vector<int64_t> at(3 + mk.size());
         for (size_t i = 0; i < at.size(); ++i) at[i] = check_at((int) i).pos;
         return latest_point(at, limit, pos);
@@ -10770,7 +10778,8 @@ struct Model::Impl {
         std::vector<int> v, m;
         for (int i = 0; i < 3 + (int) mk.size(); ++i) {
             const Check& c = check_at(i);
-            if (c.pos > 0 && c.pos <= pos && c.win.size() == L.size()) (i < 3 ? v : m).push_back(i);
+            if (c.pos > 0 && c.pos <= pos && c.win.size() == L.size() && c.lp.size() == lp_rings())
+                (i < 3 ? v : m).push_back(i);
         }
         std::stable_sort(m.begin(), m.end(), [this](int a, int b) { return check_at(a).used < check_at(b).used; });
         v.insert(v.end(), m.begin(), m.end());
@@ -10779,8 +10788,12 @@ struct Model::Impl {
     size_t check_bytes() const {
         size_t n = 16;
         for (const Layer& l : L) n += (size_t) g.win * win_rb() + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
-        return n;
+        return n + lp_rings() * (size_t) g.win * win_rb();
     }
+    // (a looped core) its later passes' window rings: k = (core layer) (T - 1) + pass - 1
+    size_t lp_rings() const { return lp_T > 1 ? (size_t) (lp.core_end - lp.core_first) * (size_t) (lp_T - 1) : 0; }
+    const Layer& lp_layer(size_t k) const { return L[(size_t) lp.core_first + k / (size_t) (lp_T - 1)]; }
+    uint8_t* lp_ring(size_t k) const { return lp_layer(k).lp_win[k % (size_t) (lp_T - 1)]; }
 
     bool restore(int64_t limit) {
         const int b = best_check(limit);
@@ -10798,6 +10811,11 @@ struct Model::Impl {
                                     cudaMemcpyHostToDevice, d.st);
                 }
             }
+        for (size_t k = 0; k < c.lp.size(); ++k) {
+            const Dev& d = devs[(size_t) lp_layer(k).dev];
+            cudaSetDevice(d.id);
+            cudaMemcpyAsync(lp_ring(k), c.lp[k].data(), c.lp[k].size(), cudaMemcpyHostToDevice, d.st);
+        }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
@@ -10835,16 +10853,13 @@ struct Model::Impl {
         size_t n = 8 + 8 + slot_identity().size() + 8 + (size_t) pos * 4;
         n += 8 + n_pics * 24;   // (a picture: start, hash, len)
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
+        n += lp_rings() * (8 + (size_t) g.win * win_rb());
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s) * (ckv_rb() + ik_rb());
         n += 8 + slot_checks().size() * check_bytes();   // (the checkpoints: what the slot can be taken back at)
         return n + 8;
     }
 
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
-        if (lp_T > 1) {
-            err = "a looped core's pass rings are kept by no slot";
-            return 0;
-        }
         if (slot_held) {
             err = "it is already set aside";
             return 0;
@@ -10916,6 +10931,16 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        for (size_t k = 0; k < lp_rings(); ++k) {
+            cudaSetDevice(devs[(size_t) lp_layer(k).dev].id);
+            const uint64_t wb = (uint64_t) g.win * win_rb();
+            put(&wb, 8);
+            if (cudaMemcpy(p + off, lp_ring(k), (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = lp_layer(k).name + "pass ring: " + cudaGetErrorString(cudaGetLastError());
+                return 0;
+            }
+            off += (size_t) wb;
+        }
         for (const Src& s : srcs) {
             const uint64_t rows = (uint64_t) src_rows(s);
             put(&rows, 8);
@@ -10952,6 +10977,7 @@ struct Model::Impl {
                         put(c.comp[2 * i + 1].data(), (size_t) L[i].ratio * g.hd * 4);
                     }
                 }
+                for (const std::vector<uint8_t>& w : c.lp) put(w.data(), w.size());
             }
         }
         if (off + 8 != out.size()) {
@@ -10964,10 +10990,6 @@ struct Model::Impl {
     }
 
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
-        if (lp_T > 1) {
-            err = "a looped core's pass rings are kept by no slot";
-            return false;
-        }
         size_t off = 0;
         bool wrote = false, ok = false;
         // a load that stops after some of another conversation's state went into the layers leaves a state no
@@ -11097,6 +11119,25 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        for (size_t k = 0; k < lp_rings(); ++k) {
+            uint64_t wb = 0;
+            if (!room(8)) {
+                err = "the slot is cut short";
+                return false;
+            }
+            std::memcpy(&wb, data + off, 8);
+            off += 8;
+            if (wb != (uint64_t) g.win * win_rb() || !room((size_t) wb)) {
+                err = lp_layer(k).name + "pass ring of another size";
+                return false;
+            }
+            cudaSetDevice(devs[(size_t) lp_layer(k).dev].id);
+            if (cudaMemcpy(lp_ring(k), data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = lp_layer(k).name + "pass ring: " + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            off += (size_t) wb;
+        }
         for (const Src& s : srcs) {
             uint64_t rows = 0;
             if (!room(8)) {
@@ -11181,6 +11222,16 @@ struct Model::Impl {
                         off += 2 * cb;
                     }
                 }
+                c.lp.resize(lp_rings());
+                for (std::vector<uint8_t>& w : c.lp) {
+                    const size_t wb = (size_t) g.win * win_rb();
+                    if (!room(wb)) {
+                        err = "the slot is cut short";
+                        return false;
+                    }
+                    w.assign(data + off, data + off + wb);
+                    off += wb;
+                }
             }
         }
         uint64_t end = 0;
@@ -11236,6 +11287,8 @@ struct Model::Impl {
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        if (lp_T > 1)   // (a looped core: the adapter, its passes and LoopCD shape the state)
+            id << " loop=" << lp.digest << " passes=" << lp_T << " cd=" << o.loop_cd_omega;
         return id.str();
     }
 
@@ -19403,7 +19456,7 @@ struct Model::Impl {
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
         prof_mark(d, 4, true);
-        const bool snap = !kv_only && wp.snap_n > 0 && mi == 0 && pass == 0;
+        const bool snap = !kv_only && wp.snap_n > 0 && mi == 0;
         if (!kv_only) {
             Finish fq;
             fq.w = l.q_norm;
@@ -19425,7 +19478,8 @@ struct Model::Impl {
             // the states kept on the way (feed_mark, feed_marks): the ring as it was before each row snap_t - the old
             // ring, then the chunk's rows before it
             for (int i = 0; snap && i < wp.snap_n; ++i) {
-                uint8_t* sw = L0.snap_win[wp.snap_ix[i]];
+                uint8_t* sw = pass > 0 ? L0.lp_snap[(size_t) (pass - 1) * kSnapN + (size_t) wp.snap_ix[i]]
+                                       : L0.snap_win[wp.snap_ix[i]];
                 if (sw == nullptr) continue;
                 CK(cudaMemcpyAsync(sw, win, (size_t) g.win * win_rb(), cudaMemcpyDeviceToDevice, s));
                 if (wp.snap_t[i] > 0) ext_to_ring(c.ext, sw, p0, g.win, wp.snap_t[i], HD, s, nullptr);
@@ -22138,12 +22192,17 @@ struct Model::Impl {
         for (int il = 0; il < g.nl && !run.snap_pos.empty(); ++il) {
             Layer& l = L[(size_t) il];
             Dev& d = devs[(size_t) l.dev];
+            l.lp_snap.resize(l.lp_win.size() * kSnapN, nullptr);
             for (size_t i = 0; i < run.snap_pos.size(); ++i) {
                 if (l.snap_win[i] == nullptr && !dalloc(d, l.snap_win[i], (size_t) g.win * win_rb(), err)) return false;
                 if (l.c_kv != nullptr && l.snap_kv[i] == nullptr &&
                     (!dalloc(d, l.snap_kv[i], (size_t) l.ratio * g.hd, err) ||
                      !dalloc(d, l.snap_sc[i], (size_t) l.ratio * g.hd, err)))
                     return false;
+                for (size_t q = 0; q < l.lp_win.size(); ++q) {
+                    uint8_t*& w = l.lp_snap[q * kSnapN + i];
+                    if (w == nullptr && !dalloc(d, w, (size_t) g.win * win_rb(), err)) return false;
+                }
             }
         }
         const int T_last = run.T.back();
@@ -22570,6 +22629,17 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(ckp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
                                    ckp.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
             }
+        }
+        ckp.lp.resize(lp_rings());
+        for (size_t k = 0; k < ckp.lp.size(); ++k) {
+            const Layer& l = lp_layer(k);
+            Dev& dv = devs[(size_t) l.dev];
+            cudaSetDevice(dv.id);
+            const size_t q = k % (size_t) (lp_T - 1) * kSnapN + (size_t) ix;
+            uint8_t* const sw = q < l.lp_snap.size() ? l.lp_snap[q] : nullptr;
+            ckp.lp[k].resize((size_t) g.win * win_rb());
+            CK(cudaMemcpyAsync(ckp.lp[k].data(), sw != nullptr ? sw : lp_ring(k), ckp.lp[k].size(),
+                               cudaMemcpyDeviceToHost, dv.st));
         }
         for (Dev& dv : devs) {
             cudaSetDevice(dv.id);
