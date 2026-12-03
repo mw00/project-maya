@@ -46,6 +46,14 @@ void reconstruct_inner_rows(const Mat&, uint16_t*, cudaStream_t) { refused("reco
 void rows_rot_f16(const float*, int, const int*, int, int, const uint16_t*, uint16_t*, cudaStream_t) {
     refused("rows_rot_f16");
 }
+void rows_rot_f16_pair(const float*, int, const int*, int, int, const uint16_t*, const uint16_t*, uint16_t*, uint16_t*,
+                       cudaStream_t) {
+    refused("rows_rot_f16_pair");
+}
+void rows_rot_swiglu_rot_f16(const float*, int, int, int, const uint16_t*, const uint16_t*, const uint16_t*, float,
+                             uint16_t*, cudaStream_t) {
+    refused("rows_rot_swiglu_rot_f16");
+}
 void rows_rot_out(float*, int, int, int, const uint16_t*, cudaStream_t) { refused("rows_rot_out"); }
 void reconstruct_inner(const Mat&, uint16_t*, cudaStream_t) { refused("reconstruct_inner"); }
 // Not an EXL3 kernel, though exl3.hpp declares it: the prompt path's gather of one expert's rows for its FP16
