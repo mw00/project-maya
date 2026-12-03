@@ -45,6 +45,7 @@
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
+#include "ds4_smcopy.cuh"   // (DS4_SMCOPY_IN: a decode pass's small inputs by an SM copy)
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
@@ -2171,6 +2172,85 @@ struct Model::Impl {
     }
     void copy_after_idle(int di, cudaStream_t cs) {   // (di's device current)
         if (!idle_ev.empty()) cudaStreamWaitEvent(cs, idle_ev[(size_t) di], 0);
+    }
+    // DS4_SMCOPY_IN=1 (MAYA_DS4_SMCOPY_IN; unset / 0: the runtime's copies, as before): a pass's small boundary
+    // inputs - pinned host -> device on decode's critical path - by an SM copy (ds4_smcopy.cuh) on the same stream,
+    // in the same order: the same bytes to the same place, so they no longer queue on the copy engine behind the
+    // cache's copies above (2x RTX 4090 D, --tp 2: the drafter's seed taps, block hand-off and embedding rows each
+    // waited ~3-5 ms a pass behind the recent-slot fills).  An input is taken only where its host memory is pinned
+    // and every device reaches it at its own address (smcopy_init); else it stays on the copy engine.  The copies
+    // back (D2H) and the cache's swaps and fills stay on the engines.  DS4_SMCOPY_BLOCKS: a copy's blocks at most
+    // (16, of 256 threads).  CUDA builds only so far: a HIP build refuses it
+    enum SmIn {
+        kSmWinEmb,      // the window's embedding rows (run_dev)
+        kSmEngram,      // its Engram rows and scales (layer())
+        kSmDraftEmb,    // the drafter's embedding rows (draft_, draft_multi_)
+        kSmDraftHand,   // a DSpark block's rows to the next block's device (h | pre, through d.bounce)
+        kSmDraftHead,   // the last block's rows to the head group (through d.bounce)
+        kSmMarkov,      // the markov steps' inputs (y, its E row)
+        kSmSeedTaps,    // seed_drafter's taps (h_taps)
+        kSmVerifyIds,   // a sampled verify's drafts
+        kSmPenRows,     // the penalty rows (pen_rows)
+        kSmLpIds,       // the logprobs' ids (lp_pick)
+        kSmN
+    };
+    bool sm_in[kSmN] = {};
+    int sm_blocks = smcopy::kMaxBlocks;
+    // an input's copy: its SM copy where DS4_SMCOPY_IN took it, else the runtime's (the call it replaces)
+    cudaError_t h2d(SmIn k, void* dst, const void* src, size_t n, cudaStream_t s) {
+        if (sm_in[k]) return smcopy::copy(dst, src, n, s, sm_blocks);
+        return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, s);
+    }
+    // (at the load, the buffers allocated) which inputs DS4_SMCOPY_IN takes, and its line; off: nothing at all
+    bool smcopy_init(std::string& err) {
+        const char* v = ds4_env("DS4_SMCOPY_IN");
+        if (v == nullptr || std::atoi(v) == 0) return true;
+        if (std::atoi(v) != 1) {
+            err = std::string("DS4_SMCOPY_IN=") + v + ": 0 (off) or 1";
+            return false;
+        }
+#if defined(MAYA_USE_HIP)
+        err = "DS4_SMCOPY_IN=1: CUDA builds only so far (SM copies from pinned host memory are not tried on HIP)";
+        return false;
+#else
+        if (const char* b = ds4_env("DS4_SMCOPY_BLOCKS")) sm_blocks = std::max(1, std::min(128, std::atoi(b)));
+        const auto all = [&](const void* p) {   // (pinned, and every device reaches it at its own address: UVA)
+            if (p == nullptr) return false;
+            for (const Dev& d : devs)
+                if (!smcopy::host_reachable(p, d.id)) return false;
+            return true;
+        };
+        bool bounce = true;
+        for (const Dev& d : devs) bounce = bounce && all(d.bounce);
+        const bool dr = g.n_mtp > 0;
+        sm_in[kSmWinEmb] = all(h_emb);
+        sm_in[kSmEngram] = pk.eg_layers > 0 && all(h_eg);
+        sm_in[kSmDraftEmb] = dr && all(h_emb);
+        sm_in[kSmDraftHand] = dr && bounce;
+        sm_in[kSmDraftHead] = dr && bounce;
+        sm_in[kSmMarkov] = dr && all(h_idx) && (h_mk_embed == nullptr || all(h_mk_embed));
+        sm_in[kSmSeedTaps] = dr && all(h_taps);
+        sm_in[kSmVerifyIds] = spec_bufs() && all(h_idx);
+        sm_in[kSmPenRows] = all(h_idx);   // (h_pen and h_lp_ids: allocated at their first use as h_idx was, halloc)
+        sm_in[kSmLpIds] = all(h_idx);
+        static const char* const name[kSmN] = {"window embedding rows", "Engram rows",      "drafter embedding rows",
+                                                "drafter block hand-off", "drafter head rows", "drafter markov inputs",
+                                                "drafter seed taps",     "verify draft ids", "penalty rows",
+                                                "logprob ids"};
+        std::string on, off;
+        int n = 0;
+        for (int k = 0; k < kSmN; ++k) {
+            std::string& s = sm_in[k] ? on : off;
+            s += (s.empty() ? "" : ", ") + std::string(name[k]);
+            n += sm_in[k] ? 1 : 0;
+        }
+        std::fprintf(stderr,
+                     "ds4 smcopy: %d boundary inputs on SM copies (%s; at most %d blocks of %d threads, pinned host "
+                     "memory read in place)%s%s; on the copy engines still: the copies back, a sampled verify's draft "
+                     "lists (pageable), the cache's swaps and fills\n",
+                     n, on.c_str(), sm_blocks, smcopy::kThreads, off.empty() ? "" : "; not taken: ", off.c_str());
+        return true;
+#endif
     }
     static constexpr int kRcUpd = 8192;
     std::mutex rc_mu;
@@ -5364,6 +5444,7 @@ struct Model::Impl {
                 idle_win[di].store(0u);
             }
         }
+        if (!smcopy_init(err)) return false;   // (DS4_SMCOPY_IN; unset: nothing)
         if (o.expert_cache) {
             size_t maxb = 0;
             for (const Layer& l : L) maxb = std::max(maxb, l.blob);
@@ -17871,8 +17952,7 @@ struct Model::Impl {
                 }
                 for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
                     const int na = std::min(kWin, n - a);
-                    CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
-                                       cudaMemcpyHostToDevice, d.st));
+                    CK(h2d(kSmSeedTaps, d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4, d.st));
                     if (!mv(d, {job(d.d_proj, d.xe, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
                 }
                 CK(cudaEventRecord(d.ev_seed, d.st));
@@ -17952,7 +18032,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
-        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
+        CK(h2d(kSmDraftEmb, d.emb_rows, h_emb, (size_t) T * D * 2, d.st));
         embed(d.emb_rows, T, d.h, D, H, d.st);
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
@@ -18008,8 +18088,8 @@ struct Model::Impl {
                 CK(cudaEventRecord(a.ev_out, a.st));
                 cudaSetDevice(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                CK(h2d(kSmDraftHand, b.h, a.bounce, nh, b.st));
+                CK(h2d(kSmDraftHand, b.pre, a.bounce + nh, np, b.st));
                 cur = l.dev;
             }
             Dev& db = devs[(size_t) cur];
@@ -18061,7 +18141,7 @@ struct Model::Impl {
             if (xh) get_x(hd, hd.x);
             else {
                 CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
-                CK(cudaMemcpyAsync(hd.x, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, hd.st));
+                CK(h2d(kSmDraftHead, hd.x, dl.bounce, (size_t) T * D * 4, hd.st));
             }
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
@@ -18077,7 +18157,7 @@ struct Model::Impl {
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
             else if (m > 0 && &e != &dl) {
                 CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
-                CK(cudaMemcpyAsync(e.ao, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
+                CK(h2d(kSmDraftHead, e.ao, dl.bounce, (size_t) T * D * 4, e.st));
             } else   // (the lead's x came from the last block's device above; a member that is that device: its own)
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
             Finish fn;
@@ -18119,7 +18199,7 @@ struct Model::Impl {
             int lim = T;
             if (max_drafts > 0) lim = std::min(lim, max_drafts);
             if (max_n > 0) lim = std::min(lim, max_n);
-            CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+            CK(h2d(kSmMarkov, d_ints, h_idx, 4, hd.st));
             int nc = 0, keep = 0;   // confidences made; drafts the cut keeps so far
             float cum = 1.0f;
             made = 0;
@@ -18152,8 +18232,8 @@ struct Model::Impl {
             for (int m = 0; m < nm; ++m) {
                 Dev& e = devs[(size_t) hg[(size_t) m]];
                 cudaSetDevice(e.id);
-                CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
-                CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
+                CK(h2d(kSmMarkov, e.mk_ints, h_idx, 4, e.st));
+                CK(h2d(kSmMarkov, e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, e.st));
             }
             for (int i = 0; i < T; ++i)
                 for (int m = 0; m < nm; ++m) {
@@ -18168,7 +18248,7 @@ struct Model::Impl {
                 }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+            CK(h2d(kSmMarkov, d_ints, h_idx, 4, hd.st));
             picks(0, T);
         }
         if (!lazy) {
@@ -18265,7 +18345,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
-        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
+        CK(h2d(kSmDraftEmb, d.emb_rows, h_emb, (size_t) NR * D * 2, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
@@ -18313,8 +18393,8 @@ struct Model::Impl {
                 CK(cudaEventRecord(a.ev_out, a.st));
                 cudaSetDevice(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                CK(h2d(kSmDraftHand, b.h, a.bounce, nh, b.st));
+                CK(h2d(kSmDraftHand, b.pre, a.bounce + nh, np, b.st));
                 cur = l.dev;
             }
             if (!layer(l, 0, 0, NR, dp, err)) return false;
@@ -18353,7 +18433,7 @@ struct Model::Impl {
             if (xh) get_x(hd, hd.x);
             else {
                 CK(cudaStreamWaitEvent(hd.st, dl.ev_out, 0));
-                CK(cudaMemcpyAsync(hd.x, dl.bounce, nx, cudaMemcpyHostToDevice, hd.st));
+                CK(h2d(kSmDraftHead, hd.x, dl.bounce, nx, hd.st));
             }
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
@@ -18365,7 +18445,7 @@ struct Model::Impl {
             if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
             else if (m > 0 && &e != &dl) {
                 CK(cudaStreamWaitEvent(e.st, dl.ev_out, 0));
-                CK(cudaMemcpyAsync(e.ao, dl.bounce, nx, cudaMemcpyHostToDevice, e.st));
+                CK(h2d(kSmDraftHead, e.ao, dl.bounce, nx, e.st));
             } else
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, nx, cudaMemcpyDeviceToDevice, e.st));
             Finish fn;
@@ -18384,9 +18464,8 @@ struct Model::Impl {
                 for (int m = 0; m < nm; ++m) {
                     Dev& e = devs[(size_t) hg[(size_t) m]];
                     cudaSetDevice(e.id);
-                    CK(cudaMemcpyAsync(e.mk_ints + (size_t) c * W, h_idx + (size_t) c * W, 4, cudaMemcpyHostToDevice, e.st));
-                    CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, cudaMemcpyHostToDevice,
-                                       e.st));
+                    CK(h2d(kSmMarkov, e.mk_ints + (size_t) c * W, h_idx + (size_t) c * W, 4, e.st));
+                    CK(h2d(kSmMarkov, e.mk_erow, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2, e.st));
                 }
                 for (int i = 0; i < T; ++i) {
                     const int r = c * T + i;
@@ -18404,7 +18483,7 @@ struct Model::Impl {
             }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(h2d(kSmMarkov, d_ints, h_idx, (size_t) n * W * 4, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -18458,8 +18537,7 @@ struct Model::Impl {
             std::fill(row, row + (h - take), -1);
             std::copy(toks.begin() + (end - take), toks.begin() + end, row + (h - take));
         }
-        cudaMemcpyAsync(d_pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice,
-                        s != nullptr ? s : d.st);
+        h2d(kSmPenRows, d_pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), s != nullptr ? s : d.st);
         sp.penalty_last_n = h;
         sp.penalty_repeat = pen_repeat;
         sp.penalty_freq = pen_freq;
@@ -18496,7 +18574,7 @@ struct Model::Impl {
         }
         for (int i = 0; i < T; ++i) h_lp_ids[i] = ids[i];
         if (lp_force >= 0) h_lp_ids[T - 1] = lp_force;
-        cudaMemcpyAsync(d_lp_ids, h_lp_ids, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, d.st);
+        h2d(kSmLpIds, d_lp_ids, h_lp_ids, (size_t) T * sizeof(int32_t), d.st);
         maya::kernels::SamplerParams sp;
         int h = 0;
         const int* hr = pen_rows(end0, T, sp, h, hist);
@@ -18645,7 +18723,7 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
-            CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(h2d(kSmVerifyIds, d_ints + 32, h_idx, (size_t) n * 4, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -22698,7 +22776,7 @@ struct Model::Impl {
                         !part_hand_h2d(*part_cur, hand_xfer(nullptr, d, T, false), T, s, err))
                         return false;
                 } else if (il == 0) {
-                    CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
+                    CK(h2d(kSmWinEmb, d.emb_rows, h_emb, (size_t) T * D * 2, s));
                     embed(d.emb_rows, T, d.h, D, H, s);
                     init_pre(d.pre, T, s);
                 } else {
@@ -23298,13 +23376,21 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
-                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
-                                   cudaMemcpyHostToDevice, s));
             uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+            if (sm_in[kSmEngram]) {   // (DS4_SMCOPY_IN: the same rows and scales to the same places, two launches)
+                CK(smcopy::copy2d(d.eg_rows, (size_t) cols * ehd, src, per, (size_t) cols * ehd, (size_t) T, s,
+                                  sm_blocks));
+                CK(smcopy::copy2d(sc, (size_t) cols * (ehd / 32), src + (size_t) cols * ehd, per,
+                                  (size_t) cols * (ehd / 32), (size_t) T, s, sm_blocks));
+            } else {
+                for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                    CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
+                                       cudaMemcpyHostToDevice, s));
+                for (int t = 0; t < T; ++t)
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32),
+                                       src + (size_t) t * per + (size_t) cols * ehd, (size_t) cols * (ehd / 32),
+                                       cudaMemcpyHostToDevice, s));
+            }
             engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
@@ -24398,7 +24484,7 @@ struct Model::Impl {
                 }
                 CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+                CK(h2d(kSmVerifyIds, d_ints + 32, h_idx, (size_t) n * 4, hd.st));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
                 maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
