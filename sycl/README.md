@@ -528,7 +528,7 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   a day, kept for the prompt's experts on MMQ alone (two Arc Pro B60s with an MI50 beside each: 134 tokens/s against
   105 to 116 at 8K). With the FP16 path below the chunks cost more than the pipelining gives: a chunk of 2048 rows
   sends fewer experts over BLAS's threshold and more through MMQ, and two B60s read the prompt of 8K tokens at 119 to
-  125 tokens/s in four chunks against 134 to 137 in one, two chunks giving nothing over one (three interleaved pairs).
+  124 tokens/s in four chunks against 127 to 137 in one (six runs against five), two chunks giving nothing over one.
   The port keeps maya's default, one chunk; the setting is the user's.
 - The FP16 expert path of a prompt (`glm_prefill.dp.py`, 2026-12-02): maya dequantizes to FP16 once an expert that
   `MAYA_GLM_PREFILL_BLAS` rows of a chunk route to, and multiplies it by BLAS; the rest stay on MMQ. Its default is 128
