@@ -1478,8 +1478,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
         }
     }
     // the chunk and its prestage slots for a lend cap of `pct`% of the pool's slots (chunk 0: none fits)
-    auto make_choose = [=, this](int64_t w16_n) {
-        return [=, this](int64_t pct) -> PrefillPoolFit {
+    auto make_choose = [=](int64_t w16_n) {
+        return [=](int64_t pct) -> PrefillPoolFit {
         const auto nonring = [&](int64_t T) {
             const auto pu = prefill_bytes_for((size_t) T);
             return prefill_layout_bytes(pu.first + pu.second, w16_n, w32_elems, ws_bytes, gbuf);

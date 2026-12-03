@@ -69,7 +69,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <bit>
+// (popcount via glmfast::popcount32 for C++17 nvcc compatibility)
 #ifndef _WIN32
 #include <unistd.h>
 #else
@@ -6076,7 +6076,7 @@ void Glm5Model::fast_service() {
             const unsigned int miss = rq->miss_mask, fetch = rq->fetch_mask, promo = rq->promo_mask;
             const unsigned int cpu = rq->cpu_mask;   // the CPU lane's experts: not in VRAM, computed below
             const unsigned int skip = rq->skip_mask;   // DISK SKIP: left out of this token (neither hit nor read)
-            if (skip != 0u) F->disk_skips.fetch_add((uint64_t) std::popcount(skip), std::memory_order_relaxed);
+            if (skip != 0u) F->disk_skips.fetch_add((uint64_t) glmfast::popcount32(skip), std::memory_order_relaxed);
             auto& P = F->lp[(size_t) il];
             auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
             ++F->clock;
@@ -6171,7 +6171,7 @@ void Glm5Model::fast_service() {
                     }
                     F->pred_n.fetch_add(1, std::memory_order_relaxed);
                     F->pred_overlap.fetch_add(ov, std::memory_order_relaxed);
-                    F->pred_miss.fetch_add((uint64_t) std::popcount((unsigned) (fetch | miss)), std::memory_order_relaxed);
+                    F->pred_miss.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch | miss)), std::memory_order_relaxed);
                     F->pred_miss_hit.fetch_add(mh, std::memory_order_relaxed);
                 }
                 if (il + 1 < (int) F->pred_of.size())
@@ -6198,8 +6198,8 @@ void Glm5Model::fast_service() {
                     F->prefetches.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            F->ram_hits.fetch_add((uint64_t) std::popcount((unsigned) (fetch)), std::memory_order_relaxed);
-            F->misses.fetch_add((uint64_t) std::popcount((unsigned) (fetch | miss | cpu)), std::memory_order_relaxed);
+            F->ram_hits.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch)), std::memory_order_relaxed);
+            F->misses.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch | miss | cpu)), std::memory_order_relaxed);
             if (F->n_ahead > 0) fast_ahead_route(il, ids, miss, rq->ahead);
             if (miss != 0) {
                 // ---- disk only: read each into a free RAM slot (it stays there unless it was promoted) or staging;
