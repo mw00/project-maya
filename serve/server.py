@@ -3167,10 +3167,18 @@ class Service:
         def _special_ids(s: str) -> list[int]:
             ids = tokenizer.encode(s, parse_special=True)
             return ids if len(ids) == 1 else []
-        # GLM ends an assistant turn with the next role's token (<|user|> / <|observation|>): the engine stops on it,
-        # and it must not reach the answer's text either
+        # GLM ends an assistant turn with the next role's token (<|user|> / <|observation|>), and GLM-5.3-Flash can
+        # also emit special <|assistant|> (154828) or <|system|> (154826) after a completed answer to start a spurious
+        # second reasoning cycle.  Stop on those at the Token-ID level ONLY (never in stop_texts) so literal
+        # "<|assistant|>" plain text in code blocks / JSON / explanations (encoded as ordinary BPE pieces) stays intact.
+        # MAYA_GLM_LEGACY_STOP=1 restores the legacy GLM stop set ({<|endoftext|>, <|user|>, <|observation|>}).
+        glm_legacy_stop = os.environ.get("MAYA_GLM_LEGACY_STOP", "").strip().lower() not in (
+            "", "0", "false", "off", "no")
+        glm_turn_ids = (_special_ids("<|assistant|>") + _special_ids("<|system|>")) \
+            if (not glm_legacy_stop and _special_ids("<|user|>") and _special_ids("<|observation|>") and
+                _special_ids("<|assistant|>")) else []
         self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
-                            _special_ids("<|observation|>") +
+                            _special_ids("<|observation|>") + glm_turn_ids +
                             # DeepSeek-V4.1 ends a turn with its EOS (and would start the next with <｜User｜>)
                             _special_ids("<｜end▁of▁sentence｜>") + _special_ids("<｜User｜>") +
                             # MiniMax-M3.1 with [e~[ (and would start the next turn with ]~b])
@@ -7904,7 +7912,7 @@ class Server(ThreadingHTTPServer):
 
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
-              "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
+              "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_LEGACY_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
               "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
