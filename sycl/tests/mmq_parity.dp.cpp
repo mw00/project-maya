@@ -418,6 +418,9 @@ void check_helpers(Context& ctx, sycl::queue& q) {
         std::vector<uint16_t> ref((size_t)n);
         for (int64_t i = 0; i < n; ++i) ref[(size_t)i] = ggml_fp32_to_fp16(f[(size_t)i]);
         Dev dw(q, w.size()), dy(q, (size_t)n * 2);
+        // (ToF16Fast writes 64-bit words from an even weight address: the buffers here line up, or it would not run)
+        if (((uintptr_t)dw.p & 1) != 0 || ((uintptr_t)dy.p & 7) != 0)
+            throw std::runtime_error("to_f16: the buffers do not line up for the fast dequantizer");
         dw.put(w.data(), w.size());
         const std::vector<uint16_t> bad((size_t)n, 0xDEAD);
         dy.put(bad.data(), bad.size() * 2);

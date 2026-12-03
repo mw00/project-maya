@@ -36,7 +36,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <type_traits>
 
 #include "ggml.h"
 
@@ -87,6 +89,37 @@ inline I16x8 grid_iq1s(uint32_t packed) {
 
 inline int32_t sum8(const I32x8& v) {
     return ((((((v.s0() + v.s1()) + v.s2()) + v.s3()) + v.s4()) + v.s5()) + v.s6()) + v.s7();
+}
+
+// the dequantizer to FP16 by bits: a float as the half ToF16 stores, as its 16 bits
+inline uint16_t half_bits(float f) {
+    const sycl::half h = f;
+    uint16_t b;
+    std::memcpy(&b, &h, sizeof b);
+    return b;
+}
+
+// three half values picked by two bits: the first when neither is set, the second by bit 0, the third by bit 1 (alone,
+// as an IQ1_S nibble w + 1 = 2 has it, or with bit 0, as IQ2's 43 has both)
+struct Pick3 {
+    uint32_t h0, d1, d2;
+};
+inline uint32_t pick3(const Pick3& L, uint32_t b0, uint32_t b1) {
+    return L.h0 ^ (L.d1 & (0u - b0)) ^ (L.d2 & (0u - b1));
+}
+// a sub-block's three magnitudes under one scale: db * 8, db * 25, db * 43 (the IQ2 grids' bytes)
+inline Pick3 three(float db) {
+    const uint32_t h8 = half_bits(db * 8.0f), h25 = half_bits(db * 25.0f);
+    return {h8, h8 ^ h25, h25 ^ half_bits(db * 43.0f)};
+}
+// a group's eight values from its grid: a byte's low two bits pick its magnitude (8: 00, 25: 01, 43: 11) and its sign
+// bit turns the half's; the first four values go to y[0] and the last four to y[1], both zeroed by the caller
+inline void words16(const Pick3& L, uint64_t grid, uint32_t signs, uint64_t (&y)[2]) {
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t v = (uint32_t)(grid >> (8 * j)) & 255u;
+        const uint32_t h = pick3(L, v & 1u, (v >> 1) & 1u) ^ (((signs >> j) & 1u) << 15);
+        y[j / 4] |= (uint64_t)h << (16 * (j & 3));
+    }
 }
 
 // ggml-cuda's quantize_mmq_q8_1, one block of one row a work-item: per 32 the scale from the largest magnitude
@@ -159,6 +192,22 @@ struct IQ1S {
         return term(p, scale, offset, dx, sum, dot);
     }
     static float value(const Sub& k, int l, int j) { return k.dl * ((float)k.w[l][j] + k.delta); }
+    // ToF16Fast: the group l of the sub-block as two words of four half bits, each of value()'s three floats
+    static void group16(const uint8_t* blk, float d, int s, int l, uint64_t (&y)[2]) {
+        const block_iq1_s* b = reinterpret_cast<const block_iq1_s*>(blk);
+        const uint16_t h = b->qh[s];
+        const float dl = d * (2.0f * (float)((h >> 12) & 7) + 1.0f);
+        const float delta = (h & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
+        const uint32_t hm = half_bits(dl * (-1.0f + delta)), h0 = half_bits(dl * (0.0f + delta)),
+                       h1 = half_bits(dl * (1.0f + delta));
+        const Pick3 L{hm, hm ^ h0, hm ^ h1};
+        const uint32_t packed = iq1s_grid_gpu[b->qs[4 * s + l] | (((h >> (3 * l)) & 7) << 8)];
+        for (int j = 0; j < 4; ++j) {  // a byte's low nibble: one of the first four values; its high nibble: one of the last four
+            const uint32_t n0 = (packed >> (8 * j)) & 15u, n1 = (packed >> (8 * j + 4)) & 15u;
+            y[0] |= (uint64_t)pick3(L, n0 & 1u, (n0 >> 1) & 1u) << (16 * j);
+            y[1] |= (uint64_t)pick3(L, n1 & 1u, (n1 >> 1) & 1u) << (16 * j);
+        }
+    }
 };
 
 // IQ2_XXS and IQ3_XXS have one scale a sub-block, IQ2_S two (its first 16 and its last 16 weights): the 8-vectors of a
@@ -201,6 +250,13 @@ struct IQ2XXS : Scaled<1> {
                                 ksigns_iq2xs[(hi >> (7 * l)) & 127]);
         return r;
     }
+    static void group16(const uint8_t* blk, float d, int s, int l, uint64_t (&y)[2]) {
+        const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(blk);
+        const uint32_t lo = b->qs[4 * s] | ((uint32_t)b->qs[4 * s + 1] << 16);
+        const uint32_t hi = b->qs[4 * s + 2] | ((uint32_t)b->qs[4 * s + 3] << 16);
+        words16(three(d * (0.5f + (float)(hi >> 28)) * 0.25f), iq2xxs_grid[(lo >> (8 * l)) & 255u],
+                ksigns_iq2xs[(hi >> (7 * l)) & 127], y);
+    }
 };
 
 struct IQ3XXS : Scaled<1> {
@@ -237,6 +293,11 @@ struct IQ2S : Scaled<2> {
             r.w[l] = with_signs(as_int16(reinterpret_cast<const uint8_t*>(iq2s_grid + code)), signs[l]);
         }
         return r;
+    }
+    static void group16(const uint8_t* blk, float d, int s, int l, uint64_t (&y)[2]) {
+        const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(blk);
+        words16(three(d * (0.5f + (float)((b->scales[s] >> (4 * (l / 2))) & 0xf)) * 0.25f),
+                iq2s_grid[b->qs[4 * s + l] | ((b->qh[s] << (8 - 2 * l)) & 0x300)], b->qs[QK_K / 8 + 4 * s + l], y);
     }
 };
 
@@ -483,7 +544,12 @@ struct LayoutProbe {
     }
 };
 
-// ggml-cuda's dequantizer to FP16 (convert.cu) for the same types: 32 work-items a weight block, 8 values each.
+// ggml-cuda's dequantizer to FP16 (convert.cu) for the same types, in two shapes of kernel: a work-item eight values
+// either way and the same bits (mmq_parity: ggml's decode rounded to half).  ToF16: 32 work-items a weight block,
+// each value's float made, converted and stored by itself.  ToF16Fast, for the types with a group16: the group's
+// three magnitudes converted once and picked by each value's bits, the eight halves written as two 64-bit words -
+// the form maya's Intel route wrote for an Arc B580, where the other stores at a third of the memory speed
+// (src/platform/sycl_glm_prompt_f16.cpp).
 template <typename T>
 struct ToF16 {
     const uint8_t* w;
@@ -499,6 +565,45 @@ struct ToF16 {
         for (int j = 0; j < 8; ++j) y[8 * i + j] = sycl::half(T::value(k, l, j));
     }
 };
+
+template <typename T>
+struct ToF16Fast {
+    const uint8_t* w;
+    uint64_t* y;
+    int64_t blocks;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t i = it.get_global_linear_id();
+        if (i >= blocks * 32) return;
+        const uint8_t* blk = w + (i / 32) * T::BYTES;
+        uint64_t v[2] = {};
+        T::group16(blk, *reinterpret_cast<const sycl::half*>(blk), (int)((i / 4) % SUBS), (int)(i % 4), v);
+        y[2 * i] = v[0], y[2 * i + 1] = v[1];
+    }
+};
+
+template <typename T, typename = void>
+struct HasGroup16 : std::false_type {};
+template <typename T>
+struct HasGroup16<T, std::void_t<decltype(&T::group16)>> : std::true_type {};
+
+// what the picks rest on: every IQ1_S grid nibble is 0, 1 or 2, and every IQ2_XXS and IQ2_S grid byte is 8, 25 or 43.
+// MAYA_SYCL_MMQ_F16=0 asks for ToF16 for every type
+inline bool f16_fast_ok() {
+    static const bool ok = [] {
+        for (int i = 0; i < 2048; ++i)
+            for (int k = 0; k < 8; ++k)
+                if (((iq1s_grid_gpu[i] >> (4 * k)) & 15u) > 2u) return false;
+        for (int i = 0; i < 256 + 1024; ++i)
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t v = (uint32_t)((i < 256 ? iq2xxs_grid[i] : iq2s_grid[i - 256]) >> (8 * k)) & 255u;
+                if (v != 8 && v != 25 && v != 43) return false;
+            }
+        const char* e = std::getenv("MAYA_SYCL_MMQ_F16");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return ok;
+}
 
 struct Swiglu {
     const float* gu;
@@ -711,9 +816,18 @@ bool to_f16_supported(int t) { return supported(t); }
 
 bool to_f16(int t, const void* w, uint16_t* dst, int64_t n, void* stream) {
     if (!supported(t)) return false;
+    // (the fast shape stores 64-bit words: the weights at an even address, the halves at one of eight)
+    const bool fast = ((uintptr_t)w & 1) == 0 && ((uintptr_t)dst & 7) == 0 && f16_fast_ok();
     const auto go = [&](auto type) {
+        using T = decltype(type);
         launch(stream, n / 256 * 32, "to_f16", [&](sycl::handler& h, sycl::nd_range<1> r) {
-            h.parallel_for(r, ToF16<decltype(type)>{(const uint8_t*)w, (sycl::half*)dst, n / 256});
+            if constexpr (HasGroup16<T>::value) {
+                if (fast) {
+                    h.parallel_for(r, ToF16Fast<T>{(const uint8_t*)w, (uint64_t*)dst, n / 256});
+                    return;
+                }
+            }
+            h.parallel_for(r, ToF16<T>{(const uint8_t*)w, (sycl::half*)dst, n / 256});
         });
     };
     by_type(t, go);
