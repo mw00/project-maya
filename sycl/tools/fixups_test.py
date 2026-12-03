@@ -1803,26 +1803,6 @@ class EngineHostCode(unittest.TestCase):
                   "        return s;\n"
                   "    }();\n")
 
-    def test_a_prompt_on_a_split_is_cut_into_four_chunks_by_default(self):
-        # maya reads a prompt on a split one chunk at a time, the parts one after the other, so each card is idle for
-        # half of it. Cut into several chunks, the parts pipeline it (two B60s, the prompt of 8K tokens: 134 tokens/s
-        # against 105 to 116). The port's default is 4 when the setting is unset; the environment's word is maya's.
-        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))
-        rule = helpers["replaced"](*pairs["MIN_CHUNKS_DEFAULT"])
-        fixed = rule(self.MIN_CHUNKS)
-        self.assertEqual(rule(fixed), fixed)
-        self.assertEqual(fixed.splitlines()[0], self.MIN_CHUNKS.splitlines()[0])
-        self.assertEqual(fixed.splitlines()[-2:], self.MIN_CHUNKS.splitlines()[-2:])
-        self.assertNotIn('parse(getenv("MAYA_GLM_PREFILL_MIN_CHUNKS"))', fixed)
-        for kept, n in (('const char* v = getenv("MAYA_GLM_PREFILL_MIN_CHUNKS");\n', 1),
-                        ('prefill_min_chunks_parse(v != nullptr ? v : "4")', 1),
-                        ('(MAYA_GLM_PREFILL_MIN_CHUNKS is %s), so the parts pipeline it', 1),
-                        ("\"unset: the port's default, 4\"", 1)):
-            self.assertEqual(fixed.count(kept), n, kept)
-        for line in fixed.splitlines():                     # the rule's own lines; maya's fprintf line is 121 wide itself
-            if any(t in line for t in ("MIN_CHUNKS_DEFAULT", "parse(v != nullptr", "is %s), so the parts",
-                                       "\"unset: the port")):
-                self.assertLessEqual(len(line), 118, line)
 
     BLAS_DEV = ("            static int blas_dev[16] = {};   // rows + 1 per device, 0: not looked at yet\n"
                 "            int dev = 0;\n"

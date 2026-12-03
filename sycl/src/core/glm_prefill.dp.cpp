@@ -5494,13 +5494,11 @@ int Glm5Model::prefill_chunk_for(int64_t nn) const {   // (prefill's own choice 
 // tokens) or MAYA_GLM_PREFILL_MIN_CHUNKS's (maya/core/prefill_chunks.hpp), whichever is more; one GPU: 1
 int64_t Glm5Model::prefill_floor(int64_t nn, int call_min) const {
     static const maya::core::PrefillMinChunks set = [] {
-        // the port's default on a split is 4 (MIN_CHUNKS_DEFAULT, sycl/tools/fixups.d), as if the setting were 4
-        const char* v = getenv("MAYA_GLM_PREFILL_MIN_CHUNKS");
-        const maya::core::PrefillMinChunks s = maya::core::prefill_min_chunks_parse(v != nullptr ? v : "4");
+        const maya::core::PrefillMinChunks s =
+            maya::core::prefill_min_chunks_parse(getenv("MAYA_GLM_PREFILL_MIN_CHUNKS"));
         if (s.n > 1)
             std::fprintf(stderr, "glm prefill: on a split a prompt-path call is cut into %d chunks at least, none under "
-                                 "%d tokens (MAYA_GLM_PREFILL_MIN_CHUNKS is %s), so the parts pipeline it\n", s.n,
-                         s.min_tokens, v != nullptr && v[0] != '\0' ? v : "unset: the port's default, 4");
+                                 "%d tokens (MAYA_GLM_PREFILL_MIN_CHUNKS), so the parts pipeline it\n", s.n, s.min_tokens);
         return s;
     }();
     if (split_next_ == nullptr) return 1;
