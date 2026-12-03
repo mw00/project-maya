@@ -3810,7 +3810,7 @@ void two_take(const Model& M, Work& W, int l, int p) {
     k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
 }
 
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
 // (IK2_PEER_DIRECT_SIGNAL=1: the same visit, its hand-off through host memory both map, without a copy - k::mail_send,
 // mail_recv, mail_publish, two_take_rows_mail.  GPU 0 writes x and the logits into the ring's slot; GPU 1's stream,
 // woken by an event once they are, copies the bytes in, routes and runs its picks as above and writes their rows into
@@ -3871,7 +3871,7 @@ void two_take_mail(const Model& M, Work& W, int l, int p) {
 // (IK2_PEER_DIRECT_SIGNAL=1: a hand-off's wait that ran out of time is seen once the token's work is done - never an answer from
 // rows that are not there)
 void two_mail_check() {
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
     for (int p = 0; p < g_n_peer; ++p) {
         const TwoGpu& T = g_peer[p];
         if (!T.mail) continue;
@@ -4842,7 +4842,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
         if (g_two.on)   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
             for (int p = 0; p < g_n_peer; ++p) {   // (more: each further GPU's picks there too)
-#if !defined(MAYA_GPU_PORTABLE)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
                 if (g_peer[p].mail) two_send_mail(M, l, W, exp_tc, g_peer[p]);
                 else
 #endif
@@ -4867,7 +4867,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
                 if (g_two.on)   // (lane parity on the split: the other GPUs' rows, their exact sums)
                     for (int p = 0; p < g_n_peer; ++p) {
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
                         if (g_peer[p].mail) two_take_mail(M, W, l, p);
                         else
 #endif
@@ -4975,7 +4975,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         }
         if (g_two.on)
             for (int p = 0; p < g_n_peer; ++p) {
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
                 if (g_peer[p].mail) two_take_mail(M, W, l, p);
                 else
 #endif
@@ -5392,11 +5392,16 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                       hs && std::atoi(hs), hp && std::atoi(hp), yb, yb, "IK2_HOST_STAGE", err))
         die(err);
     CU(cudaSetDevice(0));
-#ifndef MAYA_GPU_PORTABLE
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
     // (IK2_PEER_DIRECT_SIGNAL=1: the ring in host memory both cards map, its words at 0 - two_send_mail)
     if (const char* m = getenv("IK2_PEER_DIRECT_SIGNAL"); m && std::atoi(m)) {
         T.ml = k::mail_layout(C, c.E, K, kTwoWin);
-        if (cudaHostAlloc((void**) &T.mail_h, T.ml.ring + 128, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+#ifdef MAYA_USE_HIP
+        const unsigned mfl = cudaHostAllocPortable | cudaHostAllocMapped | hipHostMallocCoherent;
+#else
+        const unsigned mfl = cudaHostAllocPortable | cudaHostAllocMapped;
+#endif
+        if (cudaHostAlloc((void**) &T.mail_h, T.ml.ring + 128, mfl) != cudaSuccess) {
             (void) cudaGetLastError();
             die("IK2_PEER_DIRECT_SIGNAL=1: the ring's host memory (" + std::to_string(T.ml.ring >> 10) + " KiB, pinned and mapped) did not come");
         }
@@ -7393,7 +7398,7 @@ void two_send_win_part2(const Model& M, int l, int T, int p) {
 #endif
     CU(cudaSetDevice(0));
 }
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
 void two_send_win_mail(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
@@ -7720,7 +7725,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                     two_send_win_part(M, l, W, T, p);
                     continue;
                 }
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
                 if (g_peer[p].mail) two_send_win_mail(M, l, W, T, use_tc, g_peer[p]);
                 else
 #endif
@@ -7763,7 +7768,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                              g_fhold_d + (size_t) l * c.E, kPartBy, W.y32, g_s);
         } else if (g_two.on)
             for (int p = 0; p < g_n_peer; ++p) {
-#if !defined(MAYA_GPU_PORTABLE)
+#if !defined(MAYA_GPU_PORTABLE) || defined(MAYA_USE_HIP)
                 if (g_peer[p].mail) two_take_win_mail(M, W, T, l, p);
                 else
 #endif
