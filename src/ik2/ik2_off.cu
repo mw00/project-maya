@@ -974,7 +974,7 @@ static bool off_tiled_on() {
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,
                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
     if (off_tiled_on() && ty == x::kNVFP4 && C % 64 == 0 && F > 0 && eb0 % 16 == 0 && x::row_bytes(ty, C) % 16 == 0) {
-        off_gate_up_t_kernel<<<dim3((F + 31) / 32, K), 256, (size_t) C * 4 + 64 * kStageB, s>>>(blob, cls, eb0, x, C, F, sg, su, gcap, ucap, h);
+        MAYA_LAUNCH_DYN(dim3((F + 31) / 32, K), 256, (size_t) C * 4 + 64 * kStageB, s, off_gate_up_t_kernel)(blob, cls, eb0, x, C, F, sg, su, gcap, ucap, h);
         return;
     }
     const dim3 g((F + 31) / 32, K);
@@ -987,7 +987,7 @@ void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, si
 void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t off_down, const float* h, int C,
                 int F, float* y, cudaStream_t s) {
     if (off_tiled_on() && ty == x::kNVFP4 && F % 64 == 0 && C > 0 && off_down % 8 == 0 && x::row_bytes(ty, F) % 8 == 0) {
-        off_down_t_kernel<<<dim3((C + 63) / 64, K), 256, (((size_t) F * 4 + 15) & ~(size_t) 15) + 64 * kStageB, s>>>(blob, cls, off_down, h, C, F, y);
+        MAYA_LAUNCH_DYN(dim3((C + 63) / 64, K), 256, (((size_t) F * 4 + 15) & ~(size_t) 15) + 64 * kStageB, s, off_down_t_kernel)(blob, cls, off_down, h, C, F, y);
         return;
     }
     const dim3 g((C + 63) / 64, K);

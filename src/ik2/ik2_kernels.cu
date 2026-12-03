@@ -4131,10 +4131,10 @@ __host__ __forceinline__ int sub32_kern(int a, int b = -1) {
     MAYA_LAUNCH_DYN(grid, block, shared_bytes, stream, __VA_ARGS__>)
 #else
 #define IK2_LAUNCH_SUB32(grid, block, shared_bytes, stream, sel, ...)                                                 \
-    ((sel) == kSub32QF ? __VA_ARGS__, kSub32QF> : (sel) ? __VA_ARGS__, 1> : __VA_ARGS__, 0>)MAYA_LAUNCH_DYN(grid, block, shared_bytes, stream, )
-#define IK2_LAUNCH_QF(grid, block, stream, sel, kernel) ((sel) ? kernel<true> : kernel<false>)MAYA_LAUNCH(grid, block, stream, )
+    ((sel) == kSub32QF ? __VA_ARGS__, kSub32QF> : (sel) ? __VA_ARGS__, 1> : __VA_ARGS__, 0>)<<<grid, block, shared_bytes, stream>>>
+#define IK2_LAUNCH_QF(grid, block, stream, sel, kernel) ((sel) ? kernel<true> : kernel<false>)<<<grid, block, 0, stream>>>
 #define IK2_LAUNCH_DYN_QF(grid, block, shared_bytes, stream, sel, ...)                                                \
-    ((sel) ? __VA_ARGS__, true> : __VA_ARGS__, false>)MAYA_LAUNCH_DYN(grid, block, shared_bytes, stream, )
+    ((sel) ? __VA_ARGS__, true> : __VA_ARGS__, false>)<<<grid, block, shared_bytes, stream>>>
 #endif
 
 template <int WARPS, int ROWS, int SUB32 = kSub32QF>
@@ -10385,7 +10385,7 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
             std::fprintf(stderr, "ik2::k::q8_tile: K %d, %d rows, %d tokens, or q / x not aligned\n", K, N, T);
             std::abort();
         }
-        MAYA_LAUNCH(dim3((unsigned) ((N + 7) / 8), (unsigned) ((T + 7) / 8)), 128, s, q8_mma_tile_v70<4>)(q, d, N, K, x, T, y, ldy);
+        q8_mma_tile_v70<4><<<dim3((unsigned) ((N + 7) / 8), (unsigned) ((T + 7) / 8)), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
         check("q8_mma_tile_v70");
         return;
     }
