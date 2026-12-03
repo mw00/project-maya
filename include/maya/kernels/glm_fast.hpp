@@ -506,40 +506,6 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 /// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
 void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
                    size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
-/// Fused multi-token verify-window routing (all T tokens in one launch: parallel shared-expert swiglu+q8_1,
-/// in-smem spares/scratch/dedup across t=0..T-1, conditional float4 rq->x PCIe copy only when cpu_mask!=0,
-/// and one single __threadfence_system() before publishing all T sequence words).
-struct MoeRouteWin {
-    const float* logits = nullptr;              // [t0+T][n_expert]
-    const float* bias = nullptr;                // [n_expert]
-    int n_expert = 0, k = 0;
-    float w_scale = 1.0f;
-    bool norm_w = true;
-    int layer = 0;
-    const float* x = nullptr;                   // [t0+T][n_embd]
-    int n_embd = 0;
-    MoeDev md;                                  // base device tables/ring/scratch/cpu_seq(t=0)
-    unsigned long long* mplan_ptr = nullptr;    // [t0+T][8]
-    float* mplan_w = nullptr;                   // [t0+T][8]
-    int* mplan_id = nullptr;                    // [t0+T][8]
-    unsigned long long* mfetch = nullptr;       // [t0+T][8]
-    int* mcpu_flag = nullptr;                   // [t0+T]
-    unsigned int* cpu_seq_w = nullptr;          // [t0+T]*16 (stride 16 uints per token)
-    const float* sh_gate = nullptr;             // [t0+T][n_ff_sh]
-    const float* sh_up = nullptr;               // [t0+T][n_ff_sh]
-    float sh_limit = 0.0f;
-    int n_ff_sh = 0;
-    void* sh_hq = nullptr;                      // [t0+T] * sh_hq_stride bytes
-    size_t sh_hq_stride = 0;
-    int skip_from = 8;
-    unsigned long long cpu_plan = 0;
-    int promote_min = 0;
-    unsigned int* scr_used = nullptr;
-    int* scr_eid = nullptr;
-    bool reset_scr = false;
-    int t0 = 0, T = 0;
-};
-void moe_route_win(const MoeRouteWin& a, cudaStream_t s);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);

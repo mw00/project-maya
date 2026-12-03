@@ -69,14 +69,6 @@ static bool win_fetch_overlap_env() {
     return v;
 }
 
-static bool win_route_fused_env() {
-    static const bool v = [] {
-        const char* e = getenv("MAYA_GLM_WIN_ROUTE_FUSED");
-        return e != nullptr && std::atoi(e) != 0;
-    }();
-    return v;
-}
-
 float* take_f(uint8_t*& at, size_t floats) {
     float* p = (float*) at;
     at += (floats * sizeof(float) + 255u) & ~(size_t) 255u;
@@ -308,7 +300,6 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
     const bool need_kda_tmp = win_kda_fused_env() && n_kda > 0 && g.kda_head_dim == 128 && g.d_conv <= 5;
     const bool need_overlap = win_fetch_overlap_env();
-    const bool need_scr_eid = win_route_fused_env() && (win_fetch_batch_env() || need_overlap);
     const size_t need = 2 * al(T * hcE * f4) + al(T * E * f4) * 3 + al(T * 8 * f4) * 2 + al(T * 16 * f4) +
                         al(T * W.xq_s) + al(T * W.gq_s) + 2 * al(T * (size_t) g.q_lora * f4) + al(T * W.qrq_s) +
                         al(T * (size_t) g.kv_lora * f4) + 2 * al(T * (size_t) g.idx_key * f4) +
@@ -322,7 +313,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
                         // the batched MoE
                         2 * al(T * 8 * 8) + 2 * al(T * 8 * f4) + al(T * E * f4) + al(T * f4) +
                         al(T * ((size_t) FF / 32 * q8)) + al(T * E * f4) + al(T * 8 * ((size_t) g.n_ff_exp / 32 * q8)) +
-                        al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(need_scr_eid ? 256 : 64) + al(T * 64) +
+                        al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(64) + al(T * 64) +
                         al(T * ((4 * E / 512) * 26 + 64) * f4) + al(T * 64) +   // each token's hc partials and counter
                         (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0) +
                         (need_kda_tmp ? al((size_t) 5 * 8 * DI * f4) : 0) +
@@ -388,7 +379,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.grp_start2 = need_overlap ? (int*) take_b(at, (T * 8 + 1) * f4) : nullptr;
     W.grp_ent2 = need_overlap ? (int*) take_b(at, (T * 8 + 1) * f4) : nullptr;
     W.n_groups2 = need_overlap ? (int*) take_b(at, (T * 8 + 1) * f4) : nullptr;
-    W.scr = (unsigned int*) take_b(at, need_scr_eid ? 256 : 64);
+    W.scr = (unsigned int*) take_b(at, 64);
     W.cpu_seq_w = (unsigned int*) take_b(at, T * 64);
     W.hc_part_n = (4 * E / 512) * 26 + 64;   // (as the token path's F->part)
     W.hc_part = take_f(at, T * W.hc_part_n);
@@ -853,10 +844,6 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         // claim words that leave a group only its own slots free)
         unsigned int* scr = W.scr + (gid == 1 ? 2 : 0);
         const bool fetch_batch_env = win_fetch_batch_env();
-        static const int scr_dedup_env = [] {
-            const char* v = getenv("MAYA_GLM_WIN_SCR_DEDUP");
-            return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
-        }();
         const bool fetch_overlap_env = win_fetch_overlap_env();
         static const int fetch_sms_env = [] {
             const char* v = getenv("MAYA_GLM_WIN_FETCH_SMS");
@@ -872,57 +859,17 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                    W.wh != nullptr && x3::several_ok() && !F->all_resident && !win_all_cpu_now &&
                                    W.grp_ptr2 != nullptr && W.fetch_s != nullptr && W.ev_routed != nullptr &&
                                    W.ev_fetched != nullptr;
-        const bool route_fused = win_route_fused_env() && batch_fetch && W.uid == nullptr && g.arch != GlmArch::GlmDsa &&
-                                 T > 1 && T <= 16 && !W.piped;
-        const bool scr_dedup = route_fused && (scr_dedup_env != 0);
-        int* const scr_eid = scr_dedup ? (int*) (W.scr + 16) : nullptr;
         if (part != 2) {
-        if (!route_fused || part != 0) {
-            if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
-            else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
-        }
+        if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
+        else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
         if (batch_fetch) {
             static bool said_fb = false;
             if (!said_fb) {
                 said_fb = true;
-                std::fprintf(stderr, "glm window: batched route-first + moe_fetch_win active (scr_dedup=%d, overlap=%d, fetch_sms=%d, route_fused=%d)\n",
-                             scr_dedup ? 1 : 0, overlap_fetch ? 1 : 0, fetch_sms_env, route_fused ? 1 : 0);
+                std::fprintf(stderr, "glm window: batched route-first + moe_fetch_win active (overlap=%d, fetch_sms=%d)\n",
+                             overlap_fetch ? 1 : 0, fetch_sms_env);
             }
-            if (route_fused) {
-                gf::MoeRouteWin rw;
-                rw.logits = W.rlog;
-                rw.bias = Ly.router_bias;
-                rw.n_expert = g.n_expert;
-                rw.k = g.n_exp_used;
-                rw.w_scale = g.w_scale;
-                rw.norm_w = g.norm_w != 0;
-                rw.layer = il;
-                rw.x = W.x;
-                rw.n_embd = E;
-                rw.md = md;
-                rw.mplan_ptr = W.mplan_ptr;
-                rw.mplan_w = W.mplan_w;
-                rw.mplan_id = W.mplan_id;
-                rw.mfetch = W.mfetch;
-                rw.mcpu_flag = W.mcpu_flag;
-                rw.cpu_seq_w = W.cpu_seq_w;
-                rw.sh_gate = W.sh_g;
-                rw.sh_up = W.sh_u;
-                rw.sh_limit = g.swiglu_shexp;
-                rw.n_ff_sh = FFs;
-                rw.sh_hq = W.sh_hq;
-                rw.sh_hq_stride = W.sh_hq_s;
-                rw.skip_from = keep;
-                rw.cpu_plan = lane ? win_plan : 0ull;
-                rw.promote_min = promote_min;
-                rw.scr_used = scr;
-                rw.scr_eid = scr_eid;
-                rw.reset_scr = (part == 0);
-                rw.t0 = t0;
-                rw.T = T;
-                gf::moe_route_win(rw, s);
-                F->expected += T;
-            } else {
+            {
                 for (int t = t0; t < t0 + T; ++t) {
                     const gf::MoeDev mt = tok_dev(t);
                     gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
