@@ -343,6 +343,40 @@ bool cpu_times(double& all_us, double& self_us) {
 #endif
 }
 
+bool cpu_times_own(double& all_us, double& self_us, bool& exact) {
+    exact = false;
+#if defined(__linux__)
+    // a process kept to part of the CPUs: /proc/stat's line of each CPU it may run on
+    cpu_set_t m;
+    if (process_mask(m) && CPU_COUNT(&m) < (int) std::thread::hardware_concurrency()) {
+        static const double tick_us = 1e6 / (double) std::max(1L, sysconf(_SC_CLK_TCK));
+        const std::string s = read_file("/proc/stat");
+        double sum = 0.0;
+        int seen = 0;
+        for (size_t at = 0; at < s.size();) {
+            size_t end = s.find('\n', at);
+            if (end == std::string::npos) end = s.size();
+            int c = -1;
+            unsigned long long u = 0, ni = 0, sy = 0;
+            if (std::sscanf(s.c_str() + at, "cpu%d %llu %llu %llu", &c, &u, &ni, &sy) == 4) {
+                if (c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &m)) sum += (double) (u + ni + sy), ++seen;
+            } else if (seen) {
+                break;   // (past the CPUs' lines)
+            }
+            at = end + 1;
+        }
+        timespec ts{};
+        if (seen == (int) CPU_COUNT(&m) && clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0) {
+            all_us = sum * tick_us;
+            self_us = (double) ts.tv_sec * 1e6 + (double) ts.tv_nsec / 1e3;
+            exact = true;
+            return true;
+        }
+    }
+#endif
+    return cpu_times(all_us, self_us);
+}
+
 Lane::Lane(int threads) : p(new Impl) {
     const std::vector<std::vector<int>> nodes = node_cores();
     p->n_nodes = std::max(1, std::min((int) nodes.size(), Impl::kMaxNodes));
@@ -391,6 +425,28 @@ Lane::~Lane() {
     for (auto& t : p->th) t.join();
 }
 int Lane::threads() const { return (int) p->th.size(); }
+void Lane::set_active(int workers) {
+    if (p->reserve_mode == LaneReserve::kMeasured) return;
+    workers = std::max(0, std::min(workers, (int) p->th.size()));
+    if (workers != p->limit.load()) p->set_limit(workers);
+}
+int Lane::active() const { return std::min(p->limit.load(), (int) p->th.size()); }
+int Lane::cpus() {
+#if defined(__linux__)
+    cpu_set_t m;
+    if (process_mask(m)) return std::max(1, (int) CPU_COUNT(&m));
+#elif defined(_WIN32)
+    // (a process kept to part of the CPUs - start /affinity, a job: its mask's; a PC of several processor groups,
+    //  more than 64 logical CPUs, is counted whole)
+    DWORD_PTR pm = 0, sm = 0;
+    if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm) {
+        int n = 0;
+        for (; pm; pm &= pm - 1) ++n;
+        return n;
+    }
+#endif
+    return (int) std::max(1u, std::thread::hardware_concurrency());
+}
 bool Lane::idle() const {
     return !p->th.empty() && p->sleepers.load() + p->parked.load() == (int) p->th.size();
 }

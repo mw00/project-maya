@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 
 from serve import server
-from serve.frontend import IK2_NOTE_MAX, OutputParser
+from serve.frontend import IK2_NOTE_MAX, OutputParser, ik2_may_be_note
 from serve.test_inkling2_frontend import CALL, END, EOS, MODEL, TEXT, THINK, answer, call, service
 
 PREFILL = server.IK2_TEXT_PREFILL
@@ -123,9 +123,35 @@ class Parser(unittest.TestCase):
                     self.assertEqual((got["content"], got["reasoning"], got["calls"]),
                                      (want["content"], want["reasoning"], want["calls"]))
 
-    def test_long_answers_stream_from_their_first_line(self):
-        # held only while it may be a note: a line break, or IK2_NOTE_MAX characters, sends it on as the answer
-        for text, by in (("# Title\n\nBody " * 50, len("# Title\n")), ("x" * (IK2_NOTE_MAX + 50), IK2_NOTE_MAX)):
+    def test_answers_stream_from_their_first_token(self):
+        # held only while it may be a note: an opening no note has sends the segment on as the answer at once - the
+        # first character that leaves "The user" (a leading blank says nothing yet)
+        for text, by in (("# Title\n\nBody " * 50, 1), ("x" * (IK2_NOTE_MAX + 50), 1), ("Paris", 1),
+                         ("Here are five points:\n- one", 1), ("The capital of France is Paris.", len("The c")),
+                         (" The sky is blue because of Rayleigh scattering.", len(" The s")),
+                         ("the user asked for a list", 1), ("Thermal noise.", len("Ther"))):
+            p = OutputParser(thinking=False, inkling=True, inkling_note=True, stream_tools=True)
+            p.feed(PREFILL)
+            out = []
+            for i, ch in enumerate(text):
+                evs = p.feed(ch)
+                if evs and not out:
+                    self.assertEqual(i + 1, by, text[:20])
+                out += evs
+            self.assertFalse(p.holding)
+            self.assertEqual("".join(e.text for e in out + p.finish()), text)
+            self.assertEqual({e.kind for e in out}, {"content"})
+
+    def test_may_be_note(self):
+        for text, may in (("", True), (" \n", True), ("T", True), ("The", True), ("The ", True), ("The user", True),
+                          ("The user is asking", True), ("  The user wants", True), ("The users", True),
+                          ("The c", False), ("Paris", False), ("the user", False), ("#", False), ("User", False)):
+            self.assertEqual(ik2_may_be_note(text), may, text)
+
+    def test_answers_that_open_as_a_note_stream_from_their_first_line(self):
+        # an answer that begins as a note does is held as before: a line break, or IK2_NOTE_MAX characters, sends it on
+        for text, by in (("The user manual\n\nBody " * 50, len("The user manual\n")),
+                         ("The user " + "x" * (IK2_NOTE_MAX + 50), IK2_NOTE_MAX)):
             p = OutputParser(thinking=False, inkling=True, inkling_note=True, stream_tools=True)
             p.feed(PREFILL)
             out = []
@@ -141,9 +167,14 @@ class Parser(unittest.TestCase):
         p = OutputParser(thinking=False, inkling=True, inkling_note=True, stream_tools=True)
         self.assertEqual(p.feed(PREFILL), [])
         self.assertTrue(p.holding)
-        self.assertEqual(p.feed("Paris" + END), [])
+        self.assertEqual(p.feed("The user." + END), [])   # (it opens as a note does: the next message decides)
         self.assertTrue(p.holding)
-        self.assertEqual([(e.kind, e.text) for e in p.finish()], [("content", "Paris")])
+        self.assertEqual([(e.kind, e.text) for e in p.finish()], [("content", "The user.")])
+        p = OutputParser(thinking=False, inkling=True, inkling_note=True, stream_tools=True)
+        p.feed(PREFILL)
+        self.assertEqual([(e.kind, e.text) for e in p.feed("Paris" + END)], [("content", "Paris")])   # (no note's opening)
+        self.assertFalse(p.holding)
+        self.assertEqual(p.finish(), [])
 
     def test_release(self):
         # the server's early end (the loop guard's stop, an engine error): the held text is the answer's, once

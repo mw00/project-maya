@@ -166,7 +166,9 @@ Without it the layers are split between the GPUs.
 - `tools/ik2/chat_template.jinja` is thinkingmachines' own template (the GGUF carries the conversion's, which
   differs). `ChatTemplate` recognizes it (`.inkling`): the thinking level by its names (`none` .. `max`; thinking off
   is `none`, Auto its default 0.9), a past call's arguments given as a JSON string (OpenAI's form; the template
-  refuses one) parsed into an object, `None` content as "".
+  refuses one) parsed into an object, `None` content as "". A tool result goes back under its tool's name (the template
+  writes `<|message_tool|>NAME`): the adapters pass a call's `id`, a result's `tool_call_id` (Anthropic's
+  `tool_use_id`) and a tool message's `name` to it, which looks the name up by the id.
 - The model writes typed segments rather than tags - `<|content_thinking|>`, `<|content_text|>`, a call as
   `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`.
   `InklingRewriter` turns them, as they stream, into what `OutputParser` reads (DeepSeek's and MiniMax's path).
@@ -378,7 +380,8 @@ contributor's figures below were measured that way).
 text's end - edits, quoted code, repeated lines - with no weights; the same window checks them. `--drafting`: **auto**
 (the setup's default) measures once on the PC, before the first answer, which of no drafting, the prompt lookup, the
 drafter and both answers fastest (a chat, a code and a tool-call request, `IK2_DRAFT_IDS`), and keeps it in
-`data/ik2-drafting.txt` (per GPU, driver, model files, context and cache; `maya --speed-calibration` measures again);
+`data/ik2-drafting.txt` (per engine build, GPU, driver, model files, context and cache - a choice an older build measured is measured
+again once; `maya --speed-calibration` measures again);
 **on** drafts with the drafter and the prompt lookup, the controller choosing each step; **off** loads neither. A
 request's `spec=1` asks for no drafting. The drafter takes room only where the start plan stays as it is without it
 (every expert in VRAM, the same context and cache), else it is left out with a NOTE. Pictures take nothing from it:
@@ -668,8 +671,13 @@ written for `mma.sync` / `ldmatrix` / `cp.async` run through AMD versions that k
 hot paths have kernels of their own on RDNA 3 / 3.5 / 4's matrix cores (`src/ik2/ik2_rdna.inc`): a layer's routed
 experts in three launches straight from their blocks (`IK2_RDNA_MOE=0`: off) and the fused attention in 24 KB of shared
 memory (`IK2_RDNA_FLASH=0`: off); the other FP16 GEMMs take hipBLASLt's kernel measured once per shape, kept in
-`lt-picks.txt` beside the GGUF (`IK2_LT_STORE` names another file). Tokens take the scalar expert kernels
-(`IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
+`lt-picks.txt` beside the GGUF (`IK2_LT_STORE` names another file). A token's and a drafting window's IQ1_S,
+IQ2_XXS and NVFP4 experts take row kernels of AMD's own on RDNA 3 and newer (`IK2_RDNA_IQ_ROWS=0`: off;
+`IK2_RDNA_NV=0`: NVFP4 off; `IK2_RDNA_RG=0`: the short prompt's expert groups off), the prompt's experts take tiles of
+up to 64 rows (`IK2_RDNA_PF=0`: off) and its attention a block several heads share (`IK2_RDNA_AT=0`: off); the
+drafter's Q8_0 products have a kernel of their own (`IK2_DRAFT_Q8COLS=0`: off). All of them give the generic kernels'
+bits; `tests/ik2_rdna_iq_test.cu`, `ik2_rdna_pf_test.cu` and `ik2_rdna_at_test.cu` check that. Other expert types take
+the scalar expert kernels (`IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
 The engine refuses an AMD GPU older than RDNA 3 at its start; on an APU (Strix / Gorgon Halo) it counts the RAM the
 system has available, less max(8 GiB, 10%), as the GPU's room, and keeps every expert there. A discrete AMD card from
 12 GB takes the offload path below 24 GB as on NVIDIA (a tier in VRAM from the profile, the rest pinned in RAM through

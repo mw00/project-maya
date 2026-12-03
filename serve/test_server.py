@@ -3438,5 +3438,42 @@ class Ds4OneGpuSwitchNote(unittest.TestCase):
         self.assertIsNone(note({**self.CFG, "exe": "/x/maya-mm3"}, env))             # another model
 
 
+class GlmQuotedReasoning(unittest.TestCase):
+    def test_chat_completion_preserves_reasoning_boundary(self):
+        tok = LiteralSpecials.GlmTok()
+        template = ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")
+        answer = "Final answer shows `<think>` as syntax."
+        for reasoning in ('Refer to `</think>` and "</think>" in the explanation.',
+                          'The user said "show a literal tag."'):
+            with self.subTest(reasoning=reasoning):
+                engine = MockEngine(tok, reasoning + "</think>" + answer, max_context=CTX)
+                httpd = serve(Service(engine, tok, template), port=0)
+                try:
+                    for stream in (True, False):
+                        with self.subTest(stream=stream):
+                            body = {"model": "m", "messages": [{"role": "user", "content": "Explain"}],
+                                    "stream": stream, "reasoning_effort": "high"}
+                            req = urllib.request.Request(
+                                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+                            )
+                            with urllib.request.urlopen(req, timeout=10) as response:
+                                if stream:
+                                    choices = [
+                                        json.loads(line[6:])["choices"][0] for line in response
+                                        if line.startswith(b"data: {")
+                                    ]
+                                    messages = [choice["delta"] for choice in choices]
+                                else:
+                                    choices = json.load(response)["choices"]
+                                    messages = [choices[0]["message"]]
+                            self.assertEqual(choices[-1]["finish_reason"], "stop")
+                            self.assertEqual("".join(m.get("reasoning_content", "") for m in messages), reasoning)
+                            self.assertEqual("".join(m.get("content", "") for m in messages), answer)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

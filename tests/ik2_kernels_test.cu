@@ -30,6 +30,18 @@ namespace {
 
 int g_fail = 0;
 std::mt19937 rng(20261116);
+// The cases added to a list later (Q2_0, MXFP4) draw from the generator as kept here and give it back as it was, so
+// that every earlier check draws the values it always did: `first` at the first such case, `last` at the last.
+std::mt19937 g_rng_kept;
+struct RngHold {
+    bool back;
+    RngHold(bool first, bool last) : back(last) {
+        if (first) g_rng_kept = rng;
+    }
+    ~RngHold() {
+        if (back) rng = g_rng_kept;
+    }
+};
 
 #define CU(x)                                                                                  \
     do {                                                                                       \
@@ -600,11 +612,12 @@ void fix_iq1m_d(uint8_t* blk) {
 void test_decode() {
     const int types[] = {k::kNVFP4,    k::kQ8_0,    k::kQ5_K,     k::kQ6_K,    k::kIQ3_XXS, k::kIQ4_XS,
                          k::kQ4_K,     k::kIQ2_XXS, k::kIQ2_XS,   k::kIQ2_S,   k::kIQ3_S,   k::kIQ4_NL,
-                         k::kIQ1_S,    k::kIQ1_M};
-    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS",
-                           "Q4_K",  "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ1_S", "IQ1_M"};
-    for (int ti = 0; ti < 14; ++ti) {
+                         k::kIQ1_S,    k::kIQ1_M,   k::kQ2_0,     k::kMXFP4};
+    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "Q4_K",  "IQ2_XXS",
+                           "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ1_S", "IQ1_M", "Q2_0", "MXFP4"};
+    for (int ti = 0; ti < 16; ++ti) {
         const int type = types[ti], bv = k::block_values(type);
+        const RngHold hold(type == k::kQ2_0, type == k::kMXFP4);
         const size_t bb = k::block_bytes(type), nblk = 777, n = nblk * bv;
         std::vector<uint8_t> raw(nblk * bb);
         for (auto& b : raw) b = (uint8_t) rng();
@@ -622,8 +635,9 @@ void test_decode() {
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
             if (type == k::kQ4_K) fix(0), fix(2);
             if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
-                type == k::kIQ4_NL || type == k::kIQ1_S)
+                type == k::kIQ4_NL || type == k::kIQ1_S || type == k::kQ2_0)
                 fix(0);
+            if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (a moderate power of two)
             if (type == k::kIQ1_M) fix_iq1m_d(raw.data() + b * bb);
         }
         std::vector<float> hostv(n);
@@ -675,8 +689,9 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
         if (type == k::kQ4_K) fix(0), fix(2);
         if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
-            type == k::kIQ4_NL || type == k::kIQ1_S)
+            type == k::kIQ4_NL || type == k::kIQ1_S || type == k::kQ2_0)
             fix(0);
+        if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (a moderate power of two)
         if (type == k::kIQ1_M) fix_iq1m_d(raw.data() + b * bb);
     }
     return raw;
@@ -923,6 +938,29 @@ void ggml_iq1_m(const uint8_t* x, float* y, size_t k) {
         }
     }
 }
+// ggml's dequantize_row_q2_0 (64 values: an F16 d, 16 bytes of 2-bit codes, a value (code - 1) d) and
+// dequantize_row_mxfp4 (32 values: a byte e, d = 2^(e - 127) / 2 with ggml's two denormals, 16 bytes of 4-bit codes
+// of the values 0 1 2 3 4 6 8 12 and their negatives - low nibbles the first 16 values), transcribed
+void ggml_q2_0(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 64; ++i) {
+        const uint8_t* blk = x + i * 18;
+        const float d = h2f_host((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int j = 0; j < 64; ++j) y[i * 64 + j] = (float) ((int) ((blk[2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+    }
+}
+void ggml_mxfp4(const uint8_t* x, float* y, size_t k) {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (size_t i = 0; i < k / 32; ++i) {
+        const uint8_t* blk = x + i * 17;
+        const uint32_t bits = blk[0] < 2 ? 0x00200000u << blk[0] : (uint32_t) (blk[0] - 1) << 23;
+        float d;
+        std::memcpy(&d, &bits, 4);
+        for (int j = 0; j < 16; ++j) {
+            y[i * 32 + j] = (float) kv[blk[1 + j] & 0x0F] * d;
+            y[i * 32 + j + 16] = (float) kv[blk[1 + j] >> 4] * d;
+        }
+    }
+}
 void test_iq_ref() {
     struct Ref {
         int type;
@@ -933,8 +971,10 @@ void test_iq_ref() {
                         {k::kQ4_K, ggml_q4_K, "Q4_K"},         {k::kIQ2_XXS, ggml_iq2_xxs, "IQ2_XXS"},
                         {k::kIQ2_XS, ggml_iq2_xs, "IQ2_XS"},   {k::kIQ2_S, ggml_iq2_s, "IQ2_S"},
                         {k::kIQ3_S, ggml_iq3_s, "IQ3_S"},     {k::kIQ4_NL, ggml_iq4_nl, "IQ4_NL"},
-                        {k::kIQ1_S, ggml_iq1_s, "IQ1_S"},     {k::kIQ1_M, ggml_iq1_m, "IQ1_M"}};
+                        {k::kIQ1_S, ggml_iq1_s, "IQ1_S"},     {k::kIQ1_M, ggml_iq1_m, "IQ1_M"},
+                        {k::kQ2_0, ggml_q2_0, "Q2_0"},        {k::kMXFP4, ggml_mxfp4, "MXFP4"}};
     for (const Ref& r : refs) {
+        const RngHold hold(r.type == k::kQ2_0, r.type == k::kMXFP4);
         const size_t n = 256 * 333;
         auto raw = rand_blocks(r.type, n);
         std::vector<float> want(n), got(n);
@@ -967,8 +1007,13 @@ void test_experts_mv() {
                           {k::kIQ1_S, k::kIQ1_S, k::kIQ1_S, "IQ1_S"},
                           {k::kIQ1_M, k::kIQ1_M, k::kIQ1_M, "IQ1_M"},
                           {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S, "IQ2_XXS / IQ1_S"},
-                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_M, "IQ2_XXS / IQ1_M"}};
+                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_M, "IQ2_XXS / IQ1_M"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kQ2_0, "IQ2_S / Q2_0"},
+                          {k::kIQ1_S, k::kIQ1_S, k::kQ2_0, "IQ1_S / Q2_0"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kMXFP4, "IQ2_S / MXFP4"},
+                          {k::kQ2_0, k::kMXFP4, k::kNVFP4, "Q2_0 / MXFP4 / NVFP4"}};
     for (const Case& cs : cases) {
+        const RngHold hold(cs.tg == k::kIQ2_S && cs.td == k::kQ2_0, cs.tg == k::kQ2_0);
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
              d = rand_blocks(cs.td, (size_t) E * C * F);
@@ -1184,8 +1229,11 @@ void test_mv_blocks() {
         {k::kIQ4_NL, 1031, 4608, "IQ4_NL N=1031"},
         {k::kIQ1_S, 1031, 4608, "IQ1_S N=1031"},
         {k::kIQ1_M, 513, 4608, "IQ1_M N=513"},
+        {k::kQ2_0, 1031, 4608, "Q2_0 N=1031"},
+        {k::kMXFP4, 513, 4608, "MXFP4 N=513"},
     };
     for (const Case& cs : cases) {
+        const RngHold hold(cs.type == k::kQ2_0, cs.type == k::kMXFP4);
         const int N = cs.N, K = cs.K;
         auto raw = rand_blocks(cs.type, (size_t) N * K);
         auto x = fvec(K, 2.0f);
@@ -2923,6 +2971,142 @@ void test_round6() {
 
 }  // namespace
 
+#ifdef MAYA_USE_SYCL
+// Intel GPUs: the Q8_0 experts with the rows' sums in registers against the portable kernels over the same blocks -
+// the same bits (h and y), for a sub-group of 1, 2 and 4 rows, aligned blobs and blobs 2 bytes off, the model's
+// widths and small ones (F and C that are no whole number of rows; a down row of one block pair).
+void test_xe_q8() {
+    struct Shape {
+        int C, F;
+    };
+    for (const Shape sh : {Shape{2304, 1152}, Shape{512, 96}, Shape{64, 64}, Shape{131, 192}}) {
+        const int C = sh.C, F = sh.F, Cin = (C + 63) / 64 * 64, E = 3, S_max = 5;
+        for (int off : {0, 2}) {
+            auto g = rand_blocks(k::kQ8_0, (size_t) E * F * Cin), u = rand_blocks(k::kQ8_0, (size_t) E * F * Cin),
+                 d = rand_blocks(k::kQ8_0, (size_t) E * C * F);
+            const size_t eb0 = g.size() / E, eb1 = u.size() / E, eb2 = d.size() / E;
+            const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
+            std::vector<uint8_t> pool(slot * E + off);
+            for (int e = 0; e < E; ++e) {
+                std::memcpy(pool.data() + off + e * slot, g.data() + e * eb0, eb0);
+                std::memcpy(pool.data() + off + e * slot + eb0, u.data() + e * eb1, eb1);
+                std::memcpy(pool.data() + off + e * slot + eb0 + eb1, d.data() + e * eb2, eb2);
+            }
+            uint8_t* dpool = dev(pool);
+            const int pick[S_max] = {2, 0, 2, 1, 0}, tok[S_max] = {0, 1, 1, 2, 0};
+            std::vector<const uint8_t*> blob(S_max);
+            for (int i = 0; i < S_max; ++i) blob[i] = dpool + off + pick[i] * slot;
+            const uint8_t** dblob = nullptr;
+            CU(cudaMalloc(&dblob, S_max * sizeof(void*)));
+            CU(cudaMemcpy(dblob, blob.data(), S_max * sizeof(void*), cudaMemcpyHostToDevice));
+            auto x = fvec((size_t) 3 * Cin, 1.5f), sg = fvec(S_max, 0.5f), su = fvec(S_max, 0.5f);
+            for (int i = 0; i < S_max; ++i) sg[i] = 0.7f + 0.1f * i, su[i] = 0.8f + 0.05f * i;
+            std::vector<uint16_t> hin((size_t) S_max * F);
+            for (auto& v : hin) v = (uint16_t) ((rng() & 0x3BFF) | ((rng() & 1) << 15));
+            float *dx = dev(x), *dsg = dev(sg), *dsu = dev(su), *dy = dev_n<float>((size_t) S_max * C);
+            int* dtok = dev(std::vector<int>(tok, tok + S_max));
+            uint16_t *dh_in = dev(hin), *dh = dev_n<uint16_t>((size_t) S_max * F);
+            const int before = k::xe_q8_rows_set(0);
+            for (int S : {1, 5}) {
+                std::vector<uint16_t> h_ref;
+                std::vector<float> y_ref;
+                for (int rows : {0, 1, 2, 4}) {
+                    k::xe_q8_rows_set(rows);
+                    CU(cudaMemset(dh, 0, (size_t) S_max * F * sizeof(uint16_t)));
+                    CU(cudaMemset(dy, 0, (size_t) S_max * C * sizeof(float)));
+                    k::experts_gate_up_swiglu(dblob, dtok, S, k::kQ8_0, k::kQ8_0, eb0, dx, Cin, F, dsg, dsu, 20.0f,
+                                              20.0f, dh, 0);
+                    k::experts_down(dblob, S, k::kQ8_0, eb0 + eb1, dh_in, C, F, dy, 0);
+                    const auto hg = host(dh, (size_t) S_max * F);
+                    const auto yg = host(dy, (size_t) S_max * C);
+                    if (rows == 0) {
+                        h_ref = hg, y_ref = yg;
+                        continue;
+                    }
+                    char label[96];
+                    std::snprintf(label, sizeof label, "xe Q8_0 C=%d F=%d off=%d S=%d R=%d: h's bits", C, F, off, S,
+                                  rows);
+                    expect_true(label, std::memcmp(hg.data(), h_ref.data(), hg.size() * sizeof(uint16_t)) == 0);
+                    std::snprintf(label, sizeof label, "xe Q8_0 C=%d F=%d off=%d S=%d R=%d: y's bits", C, F, off, S,
+                                  rows);
+                    expect_true(label, std::memcmp(yg.data(), y_ref.data(), yg.size() * sizeof(float)) == 0);
+                }
+            }
+            k::xe_q8_rows_set(before);
+            for (void* p : {(void*) dpool, (void*) dblob, (void*) dx, (void*) dsg, (void*) dsu, (void*) dy,
+                            (void*) dtok, (void*) dh_in, (void*) dh})
+                cudaFree(p);
+        }
+    }
+}
+
+// Intel GPUs: a decoded token's attention with a key read once for the heads of its K / V group, against the portable
+// kernel over the same cache - the same bits of the output for 1 to 4 heads a thread, FP8 and FP16 caches, short
+// and long positions, a ring cache, a window, few and many chunks, groups of 4, 2 and 3 heads.
+void test_xe_attn() {
+    struct Heads {
+        int H, Hkv;
+    };
+    for (const Heads hd : {Heads{16, 4}, Heads{12, 6}, Heads{24, 8}}) {
+        const int H = hd.H, Hkv = hd.Hkv, d_rel = 24, extent = 96, cap = 4096, KD = Hkv * 128;
+        auto q = fvec((size_t) H * 128, 1.0f), r = fvec((size_t) H * d_rel, 1.0f), sink = fvec(H, 1.0f),
+             proj = fvec((size_t) extent * d_rel, 0.5f);
+        std::vector<uint8_t> k8((size_t) cap * KD), v8(k8.size());
+        std::vector<uint16_t> k16(k8.size()), v16(k8.size());
+        for (size_t i = 0; i < k8.size(); ++i) {
+            k8[i] = (uint8_t) (rng() % 0x7F) | (uint8_t) ((rng() & 1) << 7);
+            v8[i] = (uint8_t) (rng() % 0x7F) | (uint8_t) ((rng() & 1) << 7);
+            k16[i] = (uint16_t) ((rng() & 0x3BFF) | ((rng() & 1) << 15));
+            v16[i] = (uint16_t) ((rng() & 0x3BFF) | ((rng() & 1) << 15));
+        }
+        float *dq = dev(q), *dr = dev(r), *dsink = dev(sink), *dproj = dev(proj);
+        uint8_t *dk8 = dev(k8), *dv8 = dev(v8);
+        uint16_t *dk16 = dev(k16), *dv16 = dev(v16);
+        float *scratch = dev_n<float>((size_t) H * 128 * 130), *dout = dev_n<float>((size_t) H * 128);
+        struct Case {
+            int pos, P, ring, window;
+        };
+        const int before = k::xe_attn_set(0);
+        for (const Case c : {Case{0, 1, 0, 1 << 30}, Case{2, 128, 0, 1 << 30}, Case{285, 128, 0, 1 << 30},
+                             Case{4000, 128, 0, 1 << 30}, Case{4095, 37, 0, 1 << 30}, Case{9000, 128, cap, 1 << 30},
+                             Case{3000, 128, 0, 1024}, Case{7000, 16, cap, 2048}}) {
+            int* dpos = dev(std::vector<int>(1, c.pos));
+            for (int fp8 = 0; fp8 < 2; ++fp8) {
+                std::vector<float> ref;
+                for (int heads : {0, 1, 2, 3, 4}) {
+                    k::xe_attn_set(heads);
+                    CU(cudaMemset(dout, 0, (size_t) H * 128 * sizeof(float)));
+                    if (fp8)
+                        k::attn_decode_fp8_at(dq, dr, dsink, dk8, dv8, c.ring, H, Hkv, dpos, c.P, 0.03f, 0.5f, dproj,
+                                              d_rel, extent, c.window, scratch, dout, 0);
+                    else
+                        k::attn_decode_f16_at(dq, dr, dsink, dk16, dv16, c.ring, H, Hkv, dpos, c.P, 0.03f, dproj,
+                                              d_rel, extent, c.window, scratch, dout, 0);
+                    const auto got = host(dout, (size_t) H * 128);
+                    if (!heads) {
+                        ref = got;
+                        continue;
+                    }
+                    bool finite = true;
+                    for (float v : got) finite &= std::isfinite(v);
+                    char label[128];
+                    std::snprintf(label, sizeof label,
+                                  "xe attention %s H=%d/%d pos=%d P=%d ring=%d window=%d heads=%d%s",
+                                  fp8 ? "FP8" : "F16", H, Hkv, c.pos, c.P, c.ring, c.window, heads,
+                                  finite ? "" : " (not finite)");
+                    expect_true(label, std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+                }
+            }
+            cudaFree(dpos);
+        }
+        k::xe_attn_set(before);
+        for (void* p : {(void*) dq, (void*) dr, (void*) dsink, (void*) dproj, (void*) dk8, (void*) dv8, (void*) dk16,
+                        (void*) dv16, (void*) scratch, (void*) dout})
+            cudaFree(p);
+    }
+}
+#endif
+
 // One token's NVFP4 experts through the tensor cores against the scalar kernels over the same blocks (every scale
 // byte, the subnormal ones and 0x7F with them): gate | up with the input as two FP16 limbs, down over the FP16 h.
 #ifdef MAYA_USE_HIP
@@ -3654,8 +3838,11 @@ void test_window_launches() {
         }
         expect_true("draft_attn_dyn_fp8 (the position on the device) = draft_attn_fp8", true);
     }
-    if (k::arch_class() >= 75) {   // q8_tile against a double reference (a value times its scale rounded to FP16)
-        const int N = 1029, K = 2304, T = 5;
+    // q8_tile against a double reference (a value times its scale rounded to FP16) - Volta's kernel too (mma.m8n8k4:
+    // a Q8_0 drafter's matrices in their 8 bits there); a window's tokens = a launch a token, to the bit; 11 tokens
+    // (a second tile of tokens), a row count that is not a tile's multiple
+    for (int T : {5, 11}) {
+        const int N = 1029, K = T == 5 ? 2304 : 4608;
         std::vector<int8_t> q((size_t) N * K);
         for (auto& v : q) v = (int8_t) (rng() & 0xFF);
         std::vector<uint16_t> d((size_t) N * (K / 32));
@@ -3676,8 +3863,17 @@ void test_window_launches() {
                          h2f_host(x16[(size_t) t * K + c]);
                 want[(size_t) t * N + r] = a;
             }
-        expect("q8_tile (5 tokens, 1029 rows)", host(y, want.size()), want, 2e-4, 2e-3);
-        cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y);
+        const auto got = host(y, want.size());
+        expect(T == 5 ? "q8_tile (5 tokens, 1029 rows)" : "q8_tile (11 tokens, 1029 rows, K 4608)", got, want, 2e-4, 2e-3);
+        float* y1 = dev_n<float>((size_t) N);
+        bool same = true;
+        for (int t = 0; t < T; ++t) {
+            k::q8_tile(dq, dd, N, K, dx + (size_t) t * K, 1, y1, N, 0);
+            same &= !std::memcmp(host(y1, N).data(), got.data() + (size_t) t * N, (size_t) N * 4);
+        }
+        expect_true(T == 5 ? "q8_tile, a window's tokens = a token a launch, to the bit (5 tokens)"
+                           : "q8_tile, a window's tokens = a token a launch, to the bit (11 tokens)", same);
+        cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y), cudaFree(y1);
     }
     {   // argmax_gemv_i8: the best token of base + bias + W . xs, and with a sampled draft's noise
         const int R = 256, ld = 4104, n = 4099;
@@ -3801,6 +3997,18 @@ int main() {
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
+#ifdef MAYA_USE_SYCL
+    if (getenv("IK2_TEST_XE_ATTN_ONLY")) {   // (the Intel attention kernel alone)
+        test_xe_attn();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (getenv("IK2_TEST_XE_Q8_ONLY")) {   // (the Intel Q8_0 experts' kernels alone)
+        test_xe_q8();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     test_rms();
     test_l2clip();
     test_conv();
@@ -3834,6 +4042,10 @@ int main() {
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
+#ifdef MAYA_USE_SYCL
+    test_xe_q8();   // (after the others: their random data as before)
+    test_xe_attn();
+#endif
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

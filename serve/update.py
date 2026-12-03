@@ -69,6 +69,7 @@ class Updater:
         self.error = None
         self.state = None                  # {"state": "updating" | "failed", "to", "started", "error"}
         self.thread = None
+        self.held = {}                     # tag -> this checkout already holds that release (asked of git once)
 
     # ---------------------------------------------------------------- is there a newer release
     def enabled(self) -> bool:
@@ -102,9 +103,23 @@ class Updater:
             self.error = f"GitHub could not be reached ({getattr(e, 'reason', None) or e})"
             self.next_check = time.time() + RETRY_AFTER
 
+    def holds(self, tag: str) -> bool:
+        """This checkout is already at the release `tag` or past it (the tag's commit is in HEAD's history).  A release
+        whose VERSION file was left at the one before (v1.1.86's) would else be offered again after every update, each
+        one a model reload.  No git, no such tag here yet, a shallow clone without it: False, and VERSION decides."""
+        if tag not in self.held:
+            try:
+                ok = ((self.root / ".git").exists() and bool(vtuple(tag))
+                      and git(self.root, "merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD",
+                              timeout=20).returncode == 0)
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            self.held[tag] = ok
+        return self.held[tag]
+
     def newer(self) -> bool:
         cur, new = vtuple(self.current), vtuple(self.latest and self.latest["version"])
-        return bool(cur and new and new > cur)
+        return bool(cur and new and new > cur) and not self.holds(self.latest.get("tag") or "")
 
     # ---------------------------------------------------------------- can this folder update itself
     def blocker(self) -> str | None:

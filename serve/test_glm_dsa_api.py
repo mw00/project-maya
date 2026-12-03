@@ -491,9 +491,9 @@ REAL_STAT = ("tok_s ms_tok vram_hit ram_fetch disk promo vram_used vram_slots ra
 REAL_VRAM = "dev pci total free weights kv kv_ram act drafter window pool tail borrow vision slots ctx layers".split()
 # what monitor.js reads from INFO that GLM's engine does not print: DeepSeek's (its n-gram memory, its helper GPU) and
 # the Windows-APU line (INFO gpu_commit_capped_gb / pagefile_hint_gb: printed beside the first only when the page file
-# keeps experts off the GPU) - and the server's own max_context
+# keeps experts off the GPU), Inkling 2's CPU lane (INFO lane=0: its mode without one) - and the server's own max_context
 NOT_GLM_INFO = {"engram_lookups", "helper_allocated_bytes", "helper_slots", "gpu_commit_capped_gb", "pagefile_hint_gb",
-                "max_context"}
+                "max_context", "lane"}
 
 
 def printf_keys(src: str, start: str, must: str = "") -> list[list[str]]:

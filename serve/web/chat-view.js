@@ -10,7 +10,7 @@ import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, level
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
-import {CODING_IDEAS} from "./turbo-core.js";
+import {CODING_IDEAS, THREE_SCENE_PROMPT} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
 
 // ------------------------------------------------------------------ the header
@@ -449,7 +449,7 @@ function ModelCard({phone}) {
 // ideas to start from
 const IDEAS = [
   {icon: "box", label: "A three.js scene in one HTML file",
-   q: "Write a single-file HTML page with a three.js scene: a slowly rotating, softly lit crystal on a dark background, with orbit controls."},
+   q: THREE_SCENE_PROMPT},
   {icon: "code", label: "Explain and improve some code",
    q: "Explain step by step what this code does, then suggest two improvements:\n\n```\n\n```"},
   {icon: "tool", label: "Plan and write a small tool",

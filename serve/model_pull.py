@@ -58,6 +58,8 @@ def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     AMD; GLM's EXL3 quants anywhere but Metal."""
     if backend == "metal":
         return False
+    if backend == "intel":                             # (the Intel backend: Inkling-2-Mini only for now)
+        return fam == "ik2" and not Q.ik2_small_key(key)
     if fam in ("deepseek", "minimax") and backend != "hip" and ccs:   # (their EXL3 quants and DeepSeek's GGUFs:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
     if fam == "qwen" and backend != "hip" and ccs:                     # (unsloth's Qwen GGUF: the setup's check_pc)
@@ -95,7 +97,7 @@ _ccs_cache: list = []
 
 def _nvidia_ccs(backend: str) -> list:
     """This PC's NVIDIA compute capabilities (70 = V100), asked once a minute; [] on AMD or when none is readable."""
-    if backend in ("hip", "metal"):
+    if backend in ("hip", "metal", "intel"):
         return []
     if _ccs_cache and time.time() - _ccs_cache[0] < 60:
         return _ccs_cache[1]
@@ -126,7 +128,7 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     backend = (cfg or {}).get("backend") or "cuda"
     ccs = _nvidia_ccs(backend) if ccs is None else ccs
     # Hy4-Flash (maya-hy4): the sizes that are uploaded, on NVIDIA from V100 on only (no AMD or Mac engine yet)
-    hy4 = _hy4_downloads() if backend not in ("hip", "metal") and (not ccs or max(ccs) >= HY4_MIN_CC) else {}
+    hy4 = _hy4_downloads() if backend not in ("hip", "metal", "intel") and (not ccs or max(ccs) >= HY4_MIN_CC) else {}
     # Ling-3.2-air (maya-ling): the sizes the setup can download - on NVIDIA from V100 on under Linux or Windows, and
     # on AMD under Linux (the setup's own check says which AMD GPUs)
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
@@ -169,7 +171,7 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     # GLM-5.3 (744B, glm-dsa): its downloads (maya.G53_MODELS) - NVIDIA from V100 on and AMD, not
     # on Metal; the id is the setup's --model name in lower case (Puller.start lowers what it is given); Maya's own
     # quant of it ("maya": GLM-5.3-Maya-XS) among Maya's, the others by their makers
-    if backend != "metal" and (backend == "hip" or not ccs or max(ccs) >= G53_MIN_CC):
+    if backend not in ("metal", "intel") and (backend == "hip" or not ccs or max(ccs) >= G53_MIN_CC):
         for key, m in _g53_downloads().items():
             own = bool(m.get("maya"))
             out.append({"id": key.lower(), "family": "glm", "name": G53.LABEL + Q.SEP + Q.glm53_quant(key),
@@ -286,7 +288,7 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
            "--plain", "--no-start"]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
-    if (cfg or {}).get("backend") in ("hip", "metal"):
+    if (cfg or {}).get("backend") in ("hip", "metal", "intel"):
         cmd += ["--backend", cfg["backend"]]
     return cmd
 

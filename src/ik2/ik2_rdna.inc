@@ -454,10 +454,18 @@ bool rdna_wmma_gpu() {
     return a.rfind("gfx11", 0) == 0 || a.rfind("gfx12", 0) == 0;
 }
 
+// (ik2_rdna_at.inc: a block several heads of a K / V head, the tile converted once for them - the same partials)
+template <class KVT>
+bool attn_flash_rdna_g(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV, int Tq,
+                       int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split,
+                       float* o_part, float2* ml_part, cudaStream_t s);
 template <class KVT>
 void attn_flash_rdna(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV, int Tq,
                      int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split, float* o_part,
                      float2* ml_part, cudaStream_t s) {
+    if (attn_flash_rdna_g<KVT>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window, n_split,
+                               o_part, ml_part, s))
+        return;
     const dim3 grid((unsigned) ((Tq + 16 * kRfNW - 1) / (16 * kRfNW)), (unsigned) H, (unsigned) n_split);
     attn_flash_rdna_kernel<KVT><<<grid, kRfNW * 32, 0, s>>>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale,
                                                             bias, extent, window, n_split, o_part, ml_part);
@@ -516,6 +524,7 @@ gemm_bf16_cols_kernel(const uint16_t* __restrict__ W, int N, int K, const uint16
         }
 }
 }  // namespace
+#include "ik2_rdna_at.inc"   // (the prompt's attention, a block several heads of a K / V head: the same partials)
 
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s) {
     if (N <= 0 || T <= 0 || T > 8 || K % 8 || ((uintptr_t) W & 15) || ((uintptr_t) x & 15)) return false;
@@ -533,6 +542,88 @@ bool gemm_f16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, fl
     if (T <= 4) gemm_bf16_cols_kernel<WARPS, R, 4, true><<<g, WARPS * 32, 0, s>>>(W, N, K, x, T, y, ldy);
     else gemm_bf16_cols_kernel<WARPS, R, 8, true><<<g, WARPS * 32, 0, s>>>(W, N, K, x, T, y, ldy);
     check("gemm_f16_cols");
+    return true;
+}
+
+namespace {
+// y [T][ldy] = x [T][K] (FP16) . W [N][K]^T for a planar Q8_0 matrix (q int8, d a block of 32's FP16 scale): a warp R
+// rows, a lane 8 values of each row a step (a warp 256 values of a row a step: 8 blocks, a block's scale 4 lanes'),
+// every token's sum in its own register, then the warp's sum.  The drafter's products on a GPU without q8_tile's
+// instruction, whose stand-in there gathers every product's operands lane by lane.  (A value here is its int8 times
+// the block's scale, not rounded to FP16 as q8_tile's, and the sums run in another order: the drafts only.)
+template <int WARPS, int R, int TT>
+__global__ void __launch_bounds__(WARPS * 32)
+q8_f16_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
+                   const uint16_t* __restrict__ x, int T, float* __restrict__ y, int ldy) {
+    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= N) return;
+    const uint2* qr[R];
+    const uint16_t* dr[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        const int row = min(row0 + i, N - 1);   // (past the last row: the last again, not written)
+        qr[i] = (const uint2*) (q + (size_t) row * K) + lane, dr[i] = d + (size_t) row * (K >> 5) + (lane >> 2);
+    }
+    float acc[R][TT];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[i][t] = 0.0f;
+    auto hf = [](uint32_t v) { return __half2float(__ushort_as_half((unsigned short) v)); };
+    for (int it = 0, n_it = K >> 8; it < n_it; ++it) {
+        float wf[R][8];
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const uint2 w = __ldg(qr[i] + it * 32);
+            const float dv = h2f(__ldg(dr[i] + it * 8));
+            wf[i][0] = dv * (float) (int8_t) (w.x & 0xFFu), wf[i][1] = dv * (float) (int8_t) ((w.x >> 8) & 0xFFu);
+            wf[i][2] = dv * (float) (int8_t) ((w.x >> 16) & 0xFFu), wf[i][3] = dv * (float) (int8_t) (w.x >> 24);
+            wf[i][4] = dv * (float) (int8_t) (w.y & 0xFFu), wf[i][5] = dv * (float) (int8_t) ((w.y >> 8) & 0xFFu);
+            wf[i][6] = dv * (float) (int8_t) ((w.y >> 16) & 0xFFu), wf[i][7] = dv * (float) (int8_t) (w.y >> 24);
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= T) break;
+            const uint4 v = __ldg((const uint4*) (x + (size_t) t * K) + it * 32 + lane);
+            const float xf[8] = {hf(v.x & 0xFFFFu), hf(v.x >> 16), hf(v.y & 0xFFFFu), hf(v.y >> 16),
+                                 hf(v.z & 0xFFFFu), hf(v.z >> 16), hf(v.w & 0xFFFFu), hf(v.w >> 16)};
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][t] = fmaf(wf[i][j], xf[j], acc[i][t]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= T) break;
+            const float a = wsum(acc[i][t]);
+            if (lane == 0 && row0 + i < N) y[(size_t) t * ldy + row0 + i] = a;
+        }
+}
+}  // namespace
+
+static int g_q8cols_rows = 0;
+void q8_f16_cols_rows(int r) { g_q8cols_rows = r; }
+bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                 cudaStream_t s) {
+    if (N <= 0 || T <= 0 || T > 8 || (K & 255) || ((uintptr_t) q & 7) || ((uintptr_t) x & 15)) return false;
+    // (a warp's rows: 2 - measured on a Radeon 8065S, a layer's gate + up and down products of 8 tokens take a
+    //  quarter longer with 4 rows and a tenth longer with 8; the long rows of down lose with more.  IK2_Q8COLS_R: 4 or 8)
+    static const int rr = getenv("IK2_Q8COLS_R") ? atoi(getenv("IK2_Q8COLS_R")) : 2;
+    constexpr int WARPS = 4;
+    const int r1 = g_q8cols_rows ? g_q8cols_rows : rr;
+    const int R = r1 == 4 || r1 == 8 ? r1 : 2;
+    const unsigned g = (unsigned) ((N + WARPS * R - 1) / (WARPS * R));
+#define IK2_Q8C(RR) \
+    if (T <= 4) q8_f16_cols_kernel<WARPS, RR, 4><<<g, WARPS * 32, 0, s>>>(q, d, N, K, x, T, y, ldy); \
+    else q8_f16_cols_kernel<WARPS, RR, 8><<<g, WARPS * 32, 0, s>>>(q, d, N, K, x, T, y, ldy)
+    if (R == 2) { IK2_Q8C(2); }
+    else if (R == 8) { IK2_Q8C(8); }
+    else { IK2_Q8C(4); }
+#undef IK2_Q8C
+    check("q8_f16_cols");
     return true;
 }
 
@@ -568,11 +659,17 @@ void rm_launch(int ty, dim3 g, cudaStream_t s, A... a) {
     }
 }
 }  // namespace
+#include "ik2_rdna_pf.inc"   // (tiles of up to 64 rows, empty groups skipped: the same sums)
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                      uint16_t* h16, cudaStream_t s) {
     if (n_tiles <= 0) return;
     const dim3 g((unsigned) (F / 64), (unsigned) n_tiles);
+    if (rp_run<true>(ty, g, s, eptr, (const int4*) tiles, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap,
+                     ucap, h16, (float*) nullptr)) {
+        check("experts_rdna_gu");
+        return;
+    }
     rm_launch<true>(ty, g, s, eptr, (const int4*) tiles, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap, ucap,
                     h16, (float*) nullptr);
     check("experts_rdna_gu");
@@ -581,6 +678,11 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s) {
     if (n_tiles <= 0) return;
     const dim3 g((unsigned) (C / 128), (unsigned) n_tiles);
+    if (rp_run<false>(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
+                      (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32)) {
+        check("experts_rdna_down");
+        return;
+    }
     rm_launch<false>(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
                      (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32);
     check("experts_rdna_down");

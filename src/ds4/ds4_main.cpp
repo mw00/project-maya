@@ -1173,11 +1173,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // position before it, the anchor where its run of continued prompts began).  A conversation whose pictures (their
     // places, their pixels) the prompt agrees with up to that point comes back too: the KV of a picture's span needs
     // the same picture (the tokens alone are all the image token, whatever the image).
-    const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
-                               bool& whole) -> size_t {
-        whole = false;
-        if (slot_max <= 0 || prompt.size() < 2) return 0;
-        size_t best = SIZE_MAX, len = 0;
+    // slot_best: the one slot_take takes back - its index (SIZE_MAX: none) and the tokens it covers (len) - nothing
+    // loaded (prompt_begin asks it first where the state itself continues: #1272)
+    const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
+                               size_t& len) -> size_t {
+        size_t best = SIZE_MAX;
+        len = 0;
+        if (slot_max <= 0 || prompt.size() < 2) return best;
         for (size_t i = 0; i < slots.size(); ++i) {
             const auto& t = slots[i].tokens;
             const size_t lim = std::min(t.size(), prompt.size() - 1);   // (a prompt always reads its last token)
@@ -1192,6 +1194,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             best = i;
             len = u;
         }
+        return best;
+    };
+    const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
+                               bool& whole) -> size_t {
+        whole = false;
+        size_t len = 0;
+        const size_t best = slot_best(prompt, want, floor, len);
         if (best == SIZE_MAX) return 0;
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -1599,8 +1608,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
-        // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if (!state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size()) {
+        // as a continuation, the take below would never run for the folder's conversations, the case they are for.
+        // Nor when a kept conversation covers clearly more of the prompt than the state (#1272): a STOP during a read
+        // leaves the conversation at the state its read began from - e.g. a start all of a client's conversations
+        // share, which is no kept shared start - and the prompt that continues that state may continue a conversation
+        // set aside a moment ago (597,305 tokens kept, 590K read again from a 7,022-token state).  The take below
+        // brings it back, as it does on a conversation that holds another one; a gain under a prompt chunk's worth
+        // (2048 tokens: the one-GPU chunk) is read in place
+        const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
+        size_t slot_len = 0;
+        const bool slot_covers_more = in_place && !abl && !r.cold &&
+                                      slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
+        if (in_place && !slot_covers_more) {
             from = n_state;
             continued = true;
         }

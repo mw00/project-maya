@@ -733,9 +733,10 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
 
 
 def openai_to_messages(req: dict, deepseek: bool = False,
-                       glm_dsa: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
-    ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too."""
+    ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
+    the tool call ids and a tool message's name do (its template names a tool result by them)."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -798,8 +799,10 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if glm_dsa and role == "tool" and m.get("tool_call_id"):   # GLM-5.3 orders parallel results by id
-            out["tool_call_id"] = m["tool_call_id"]
+        if (glm_dsa or inkling) and role == "tool" and m.get("tool_call_id"):   # GLM-5.3 orders parallel results by id
+            out["tool_call_id"] = m["tool_call_id"]                             # (Inkling 2 names a result by it)
+        if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
+            out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -808,7 +811,7 @@ def openai_to_messages(req: dict, deepseek: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if glm_dsa and c.get("id"):
+                if (glm_dsa or inkling) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -840,8 +843,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False,
-                          glm_dsa: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa: as openai_to_messages."""
+                          glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
+    openai_to_messages."""
     check_messages(req)
     messages = []
     system = req.get("system")
@@ -873,12 +877,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif glm_dsa and block.get("id"):
+                elif (glm_dsa or inkling) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if glm_dsa and block.get("tool_use_id"):
+                if (glm_dsa or inkling) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -1417,6 +1421,18 @@ INK_OTHER_TEXT = ("<|content_tool_error|>", "<|content_invoke_tool_text|>")
 # Inkling 2, thinking off with the answer's text segment opened by the prompt (InklingRewriter's `note`): how much of
 # that first segment is held while it may still be the model's note of its reasoning.  A longer one is the answer's.
 IK2_NOTE_MAX = 1024
+# ... and how such a note opens: the model writes it in English, about the request ("The user is asking ...", "The
+# user wants ..."), whatever the conversation's language - every note recorded or sampled so far.  A first segment
+# that opens any other way is the answer's own text and goes out with its first piece, so an answer's first token
+# waits for nothing but the prompt; one that opens as a note does is held as above.
+IK2_NOTE_OPENINGS = ("The user",)
+
+
+def ik2_may_be_note(text: str) -> bool:
+    """Whether a first text segment that reads `text` so far may still be the model's note of its reasoning: nothing
+    but blanks yet, or what stands there opens as a note does (or is still the beginning of such an opening)."""
+    t = text.lstrip()
+    return not t or any(t.startswith(o) or o.startswith(t) for o in IK2_NOTE_OPENINGS)
 
 
 class InklingRewriter:
@@ -1438,7 +1454,8 @@ class InklingRewriter:
     segment is held while it may be that note.  Another model message after it makes it the reasoning, read as with
     thinking on (open until the next segment: </think> at its text, THINK_AGAIN never twice, a call closes it).  The
     answer's end, a line break in it or IK2_NOTE_MAX characters make it the answer's text, as it always was (release()
-    lets it go early).  The answer's text is the same either way; only when it goes out differs."""
+    lets it go early) - and so does an opening no note has (ik2_may_be_note): an answer that does not begin as a note
+    does streams from its first token.  The answer's text is the same either way; only when it goes out differs."""
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
@@ -1497,8 +1514,10 @@ class InklingRewriter:
                 self.armed = False   # (no segment of its own to hold)
             return (self._close() + s) if self.mode == "text" else ""
         if self.note is not None and self.mode == "text":
-            self.note += s           # (the held segment: a line break or IK2_NOTE_MAX makes it the answer's text)
-            return self.release() if "\n" in s or len(self.note) >= IK2_NOTE_MAX else ""
+            # (the held segment: a line break, IK2_NOTE_MAX or an opening no note has makes it the answer's text)
+            self.note += s
+            done = "\n" in s or len(self.note) >= IK2_NOTE_MAX or not ik2_may_be_note(self.note)
+            return self.release() if done else ""
         return s if self.mode in ("think", "text") else ""
 
     def _close(self) -> str:
@@ -1689,7 +1708,7 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
-                 inkling_note: bool = False):
+                 inkling_note: bool = False, quoted_think_end: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1697,6 +1716,8 @@ class OutputParser:
         # through close_reasoning(), at the token.  A template that spells the end as text (GLM's, Qwen's) keeps the
         # text search.
         self.token_only_end = token_only_end
+        self.quoted_think_end = quoted_think_end
+        self._think_tail = ""
         self.unions = unions   # GLM-5.3 (glm_dsa): a parameter whose schema allows a string stays one (_declared_type)
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
@@ -1974,7 +1995,11 @@ class OutputParser:
             delta = self.dsml.feed(delta)
         return self._feed(delta)
 
-    def _feed(self, delta: str) -> list[Event]:
+    def _reasoning(self, text: str) -> Event:
+        self._think_tail = (self._think_tail + text[-2:])[-2:]
+        return Event("reasoning", text)
+
+    def _feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.finished:
             return []
         self.buf += delta
@@ -1992,12 +2017,24 @@ class OutputParser:
                 if i < 0:
                     keep = self._hold(self.buf, (THINK_END,))
                     if len(self.buf) > keep:
-                        out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
+                        out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 if i:
-                    out.append(Event("reasoning", self.buf[:i]))
-                self.buf = self.buf[i + len(THINK_END):]
+                    out.append(self._reasoning(self.buf[:i]))
+                    self.buf = self.buf[i:]
+                after = self.buf[len(THINK_END):]
+                if self.quoted_think_end:
+                    # GLM can use the same token for a literal and for the protocol boundary.
+                    before, quote = self._think_tail[-2:-1], self._think_tail[-1:]
+                    if quote in ("`", '"', "'") and (not before or before.isspace() or before in "([{<=:,;"):
+                        if not after and not final:
+                            return out
+                        if after.startswith(quote):
+                            out.append(self._reasoning(THINK_END))
+                            self.buf = after
+                            continue
+                self.buf = after
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
@@ -2108,6 +2145,8 @@ class OutputParser:
         if self.finished:
             return []
         out = self._feed(self.dsml.finish()) if self.dsml is not None else []
+        if self.state == "reasoning" and self.quoted_think_end and self.buf:
+            out += self._feed("", final=True)
         if self.finished:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:

@@ -200,7 +200,7 @@ static void test_math() {
     CK(cudaMalloc(&din, n * 4));
     CK(cudaMalloc(&dout, (size_t) n * 5 * 4));
     CK(cudaMemcpy(din, in.data(), n * 4, cudaMemcpyHostToDevice));
-    math_kernel<<<(n + 127) / 128, 128>>>(din, n, dout);
+    MAYA_LAUNCH0((n + 127) / 128, 128, math_kernel)(din, n, dout);
     std::vector<float> out((size_t) n * 5);
     CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     int bad = 0;

@@ -674,8 +674,12 @@ constexpr size_t kPinRoom = (size_t) 512 << 20;   // what a tier leaves pinnable
 // Measured at a pinning cap's first refusal, it sizes the tier's classes from there on: the steps down (3%, then 12%)
 // landed up to a step under the cap, and the slots left under it held experts the disk then served (a Windows PC with
 // 128 GB: the tier 2.5 GB under its cap, 6-13 disk reads a token instead of 0.5-1, decode 11-18 tok/s instead of
-// 18-23 - #129)
-static int64_t pin_room(int64_t limit) {
+// 18-23 - #129).  Windows with an NVIDIA card: no further than the process's pinning budget left (glmfast::
+// pin_probe_limit) - the cap the refusal would find, without the refusal that left a device unusable (#1366)
+static int64_t pin_room(int64_t limit, int device) {
+    uint64_t budget = 0, usage = 0;
+    const bool have = glm_pin_budget(device, budget, usage);
+    limit = glmfast::pin_probe_limit(limit, have, budget, usage);
     std::vector<std::pair<void*, size_t>> probes;
     int64_t got = 0;
     for (const size_t probe : {(size_t) 1 << 30, (size_t) 256 << 20})
@@ -1403,7 +1407,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 want += glmfast::pin_cap_room(true, want, rm != nullptr ? std::atoll(rm) : -1) + pre_small;
                 const auto t0 = std::chrono::steady_clock::now();
                 pre_held = g_pin_held;
-                pre_more = pin_room(want);
+                pre_more = pin_room(want, dev_);
                 std::fprintf(stderr, "glm fast: CUDA%d pinning measured before the expert pool: %.2f GB more pin%s (%.1f s)\n",
                              dev_, (double) pre_more / 1073741824.0,
                              pre_more + ((int64_t) 256 << 20) <= want ? ", Windows' limit" : ", all the RAM tier can take",
@@ -2198,6 +2202,29 @@ bool Glm5Model::fast_setup(std::string& err) {
             // Do not retry below mandatory lending/spare capacity in balanced resident mode.
             const int64_t least = balanced_ram ? cls_required[c] : std::min<int64_t>(16, cap);
             if (!balanced_ram && pin_left >= 0) n = std::max(least, std::min(n, share(c)));
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+            // Windows with an NVIDIA card: a class (and the room kept above it) past the process's pinning budget has
+            // the cap measured now, under that budget, instead of after its pin is refused - on an RTX 3090 under
+            // Windows 10 that refusal left the device unusable, and the start failed at any tier but a fixed one under
+            // the cap (#1366).  The same search as after a refusal (below), so the tier comes out the same; a class
+            // under the budget pins as before
+            if (!balanced_ram && pin_left < 0 && pre_more < 0) {
+                uint64_t wb = 0, wu = 0;   // (the WDDM budget and what of it is in use)
+                const bool have = glm_pin_budget(dev_, wb, wu);
+                if (glmfast::pin_plan_over_budget(n * (int64_t) R.stride + pin_keep(), have, wb, wu)) {
+                    int64_t planned = 0;
+                    for (size_t k = c; k < cls_n.size(); ++k) planned += cls_n[k] * (int64_t) cls_stride[k];
+                    pin_left = pin_room(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb), dev_);
+                    pin_cap = g_pin_held + pin_left;
+                    std::fprintf(stderr, "glm fast: CUDA%d a pinning cap: %.2f GB more pin (Windows' budget for this "
+                                         "process %.2f GB, %.2f GB of it in use), the RAM tier sized to it (%.2f GB "
+                                         "kept free above it)\n",
+                                 dev_, (double) pin_left / 1073741824.0, (double) wb / 1073741824.0,
+                                 (double) wu / 1073741824.0, (double) pin_keep() / 1073741824.0);
+                    n = std::max(least, std::min(n, share(c)));
+                }
+            }
+#endif
             void* p = nullptr;
             // a refusal near a pinning cap: the size measured (above), and should that be refused too, 1/32 less a
             // try for the first four (a tier just over a cap loses ~3%, not the 12% of a 7/8 step), then 1/8 less
@@ -2235,7 +2262,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                     // will not pin: a step less.  (A larger room is probed in pieces, pin_room.)
                     const int64_t keep = pin_keep();
                     if (keep != (int64_t) kPinRoom) {
-                        if (pin_room(keep) >= keep) break;
+                        if (pin_room(keep, dev_) >= keep) break;
                     } else if (void* room = nullptr; pin_alloc(&room, kPinRoom, cudaHostAllocDefault) == cudaSuccess) {
                         pin_free(room, kPinRoom);
                         break;
@@ -2256,7 +2283,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 if (pin_left < 0) {
                     int64_t planned = 0;
                     for (size_t k = c; k < cls_n.size(); ++k) planned += cls_n[k] * (int64_t) cls_stride[k];
-                    pin_left = pin_room(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb));
+                    pin_left = pin_room(planned + glmfast::pin_cap_room(amd_room, g_pin_held + planned, room_mb), dev_);
                     pin_cap = g_pin_held + pin_left;
                     std::fprintf(stderr, "glm fast: CUDA%d a pinning cap: %.2f GB more pin, %s (%.2f GB kept free "
                                          "above it)\n",
@@ -3492,8 +3519,8 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         const char* v = getenv("MAYA_GLM_WIN_X3_POOLS");
         return v != nullptr && std::atoi(v) == 1 ? 1 : 2;
     }();
-    // a batched rows group (win_rows): every expert on this part's own pool - the other part's pool computes its group
-    const bool own = rq[0]->win_rows != 0;
+    // a batched rows group (win_rows) or 1-socket merged window (MAYA_GLM_WIN_CPU_MERGE): every expert on F->cpu_pool
+    const bool own = rq[0]->win_rows != 0 || F->win_lane[0] == nullptr || F->win_lane[1] == nullptr;
     for (int k = 0; k < nu; ++k) {
         const int h = own || (Ly.exl3 && x3_pools == 1) || load[0] <= load[1] ? 0 : 1;
         half[h][nh[h]++] = order[k];
@@ -4301,6 +4328,18 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                 std::fprintf(stderr, "glm fast: CUDA%d a verify window's tokens on two CPU lanes of %d and %d threads, "
                                      "unpinned\n", dev_, F->cpu_pool->active(), tb);
         }
+    }
+    // H18: on 1-socket hosts with DFlash, allocate cpu_win so win_cpu_merged deduplicates verify-window CPU experts
+    // on F->cpu_pool (MAYA_GLM_WIN_CPU_MERGE=1).
+    static const bool win_cpu_merge_1s_setup = [] {
+        const char* v = getenv("MAYA_GLM_WIN_CPU_MERGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (win_cpu_merge_1s_setup && dflash_on_ && F->cpu_pool != nullptr && F->helper.device() < 0 &&
+        F->cpu_win.dn.empty()) {
+        cpu_win_alloc(F, g, exl3_);
+        std::fprintf(stderr, "glm fast: CUDA%d verify-window CPU merge enabled on 1-socket pool "
+                             "(MAYA_GLM_WIN_CPU_MERGE=1)\n", dev_);
     }
     // MAYA_GLM_CPU_CAL=<file>: reuse the timed values across starts and builds, keyed by the PC's CPU, model, layer,
     // card and pool (cal_pc)
@@ -5749,11 +5788,16 @@ void Glm5Model::fast_service() {
         const bool mheld = (m_ok && m_open && m_cur) || (w_held > 0 && w_multi);   // (a layer begun held ends held)
         const bool m_last = m_open && rq->win >= rq->win_n - 1;   // (a call a token: the layer ends at this route)
         if (m_last) m_t1 = std::chrono::steady_clock::now();
+        static const bool win_cpu_merge_1s = [] {
+            const char* v = getenv("MAYA_GLM_WIN_CPU_MERGE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         const bool held = lheld || mheld ||
                           (win_merge && rq->win_n > 0 && F->cpu_ans_h != nullptr && !F->cpu_win.dn.empty() &&
                            (!exl3_ || !F->cpu_win.x3.empty()) &&
-                           (rq->win_rows != 0 ? F->cpu_pool != nullptr && F->helper.device() < 0
-                                              : F->win_lane[0] != nullptr && F->win_lane[1] != nullptr));
+                           (rq->win_rows != 0 || win_cpu_merge_1s
+                                ? F->cpu_pool != nullptr && F->helper.device() < 0
+                                : F->win_lane[0] != nullptr && F->win_lane[1] != nullptr));
         if (held && w_held == 0) w_link = lheld, w_multi = mheld;
         if (rq->error != 0) {
             if (held) {   // a window token's invalid route: nothing to compute, but it may be the layer's last
@@ -6590,6 +6634,13 @@ bool Glm5Model::fast_boundary(std::string& err) {
         auto& P = F->lp[(size_t) il];
         if (P.n == 0) continue;
         auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+        // this layer's demotions still draining (only this step pushes to F->draining, each one for a spare): as
+        // many missing spares wait for them - their slots come free when (2) retires them.  Without this count a
+        // drain that had not landed by the next boundary (always so with fixed moves: n boundaries) let this step
+        // demote another resident for the same spare at every boundary until then - n demotions a refill, the VRAM
+        // pool bled residents faster than the refill (5c) brought them back (Maya-S24, 2 GB pool: 254 of 599 slots)
+        int spares_coming = 0;
+        for (const auto& d : F->draining) spares_coming += d.il == il;
         for (int j = 0; j < gf::kSpares; ++j) {
             if (P.spare[j] >= 0) continue;
             int s = -1;
@@ -6611,6 +6662,10 @@ bool Glm5Model::fast_boundary(std::string& err) {
             if (glmfast::full_unified_pool(F->unified_memory, P.n, g.n_expert) ||
                 glmfast::complete_pool(P.n_main, g.n_expert, gf::kSpares))
                 break;
+            if (spares_coming > 0) {   // a demotion for a spare is already on its way
+                --spares_coming;
+                continue;
+            }
             // the least recently used resident of this layer goes (the engine's own rule now).  It is kept
             // MAYA_GLM_VRAM_EVICT=least (or 0): the least-used by the aged counts, recency breaking ties - route
             // traces replayed through these rules (Maya-M, 3090 + 3060 split): the aged counts keep experts that
@@ -6819,8 +6874,12 @@ bool Glm5Model::fast_boundary(std::string& err) {
             const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        if (!lane_all && win_all_cpu && dflash_on_ && F->cpu_plan != 0ull && F->win_lane[0] != nullptr &&
-            F->win_lane[1] != nullptr)
+        static const int win_allcpu_max_t_bg = [] {
+            const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (!lane_all && dflash_on_ && F->cpu_plan != 0ull &&
+            ((win_all_cpu && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) || win_allcpu_max_t_bg > 0))
             lane_all = true;
         // (the refill into FREE slots runs whatever the plan: a slot a prompt's lending gave back holds nothing - a
         // split whose cards send one of 7-8 RAM-tier experts over PCIe left ~13% of VRAM empty after a long prompt;
@@ -7459,7 +7518,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     // prefetch, lookahead and the DFlash capture launch directly; so does an engine whose capture once failed
     bool graphs = kda_graph_wanted() && !tp_on() && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
                   !F->prof_on && !dumps && F->max_pf == 0 && F->n_ahead == 0 &&
-                  getenv("GLM_DUMP_H") == nullptr && cap_d_ == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
+                  getenv("GLM_DUMP_H") == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
     // the route kernel's per-request arguments, in the graphs' key (fast_moe_route reads the same values)
     const int key_pm = glmknob::get(glmknob::PromoteMin, -1);
     const float key_mw = F->miss_w_req;
@@ -7636,7 +7695,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };
-        if (graphs && !Ly.recr && dsa_ffn_graphs) {
+        const bool layer_cap = cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0;
+        if (graphs && !layer_cap && !Ly.recr && dsa_ffn_graphs) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
@@ -7652,7 +7712,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         }
         return ffn_body();
         };
-        if (graphs && Ly.recr) {
+        const bool layer_cap_k = cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0;
+        if (graphs && !layer_cap_k && Ly.recr) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
