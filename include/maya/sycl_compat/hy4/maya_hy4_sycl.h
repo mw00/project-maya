@@ -53,3 +53,8 @@ inline bool cpu_f16c_avx2() {
 #endif
 }
 }  // namespace maya::sycl_compat::hy4
+// Windows' old pointer words (minwindef.h: `far`, `near` as empty macros) - the sources use them as names
+#if defined(_WIN32)
+#undef far
+#undef near
+#endif
