@@ -23,8 +23,8 @@ What the GGUF holds (everything else exactly as tools/ik2/checkpoint_gguf.py wri
     tokens read the weights once). --dense f16 instead: decoded once here by exllamav3 (LinearEXL3's reconstruction,
     the values its kernels multiply by) and stored F16 (format 1). A linear the quant left unquantized: its BF16 as
     F16 either way. An F16 head keeps the release's padded rows (vocab_size), the decoded EXL3 rows first.
-  - attn_rel (wr_du) as F16: decoded by exllamav3 where the quant has it as EXL3 (turboderp's sc quants), else from
-    its BF16 (exact for every value in F16's normal range). The token embedding: a quantized table (<key>.trellis +
+  - attn_rel (wr_du): an EXL3 blob like the other attention linears where the quant has it as EXL3 (--dense f16:
+    decoded by exllamav3 to F16), else from its BF16 as F16 (exact for every value in F16's normal range). The token embedding: a quantized table (<key>.trellis +
     <key>.signs, exllamav3's ngram codec - turboderp's sc quants) decoded once here by exllamav3's own kernel
     (ext.ngram_dequant, the values its lookups give) and stored F16; else the release's BF16 as it is.
   - every other tensor (norms, router, convs, loop gates, ...): the EXL3 folder's copy where it has one (--rest quant,
@@ -232,6 +232,8 @@ def main():
                 name, kind = name[: -len(".weight")] + ".exl3", "dense_exl3"
         elif leaf == "wr_du.weight":
             kind = "attn_f16" if q.has(k[: -len(".weight")]) else "f16"
+            if a.dense == "exl3" and q.has(k[: -len(".weight")]):   # (its rows in the attention's batched EXL3 products)
+                name, kind = name[: -len(".weight")] + ".exl3", "dense_exl3"
         P.append((k, name, sh, kind))
     for L in range(n_layers):
         if not q.has(f"model.llm.layers.{L}.mlp.experts.0.gate_proj"):
