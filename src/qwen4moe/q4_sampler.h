@@ -159,6 +159,8 @@ class sampler {
     const float * adjusted(const float * logits);  // the row after bias and penalties (logits itself without them)
     int32_t       argmax(const float * src) const;
     size_t        filter(const float * src);       // steps 3-6: the survivors in cand_, id order; sets wsum_
+    size_t        nucleus(size_t n, double target);  // top_p's cut over cand_ in id order, without a sort
+    size_t        keep_best(size_t n, bool sorted);
     void          fill_lp(const float * src, int32_t id, logprob_out & out);
     void          count(int32_t id);
     void          uncount(int32_t id);
@@ -175,9 +177,11 @@ class sampler {
     uint64_t        draws_ = 0;
     uint64_t        wsum_  = 0;
 
-    std::vector<float> work_;     // n_vocab: the adjusted row
-    std::vector<cand>  cand_;     // n_vocab: candidates
-    std::vector<cand>  lp_heap_;  // logprobs: the n most likely
+    std::vector<float>    work_;     // n_vocab: the adjusted row
+    std::vector<cand>     cand_;     // n_vocab: candidates
+    std::vector<int32_t>  idx_;      // n_vocab: nucleus()'s working list
+    std::vector<uint64_t> hist_;     // 2048: nucleus()'s histogram
+    std::vector<cand>     lp_heap_;  // logprobs: the n most likely
 
     // the penalties' history: counts of the window's tokens
     std::vector<int32_t> ring_;   // the window's tokens (penalty_last_n > 0), oldest at ring_head_ once full

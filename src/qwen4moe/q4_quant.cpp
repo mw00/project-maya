@@ -881,6 +881,7 @@ struct format {
     block_encoder enc   = nullptr;
 };
 
+// the element formats, one value per "block" (the row functions use the loops in decode_elements / encode_elements)
 void dec_f32(const uint8_t * b, float * y) { std::memcpy(y, b, sizeof(float)); }
 void dec_f16(const uint8_t * b, float * y) { *y = fp16_to_fp32(le16(b)); }
 void dec_bf16(const uint8_t * b, float * y) { *y = bf16_to_fp32(le16(b)); }
@@ -988,6 +989,59 @@ const format & checked(const char * fn, uint32_t type, int64_t n, bool encode) {
     return f;
 }
 
+// The element formats (one value per block) as straight loops, without a call per value; false for a block format.
+bool decode_elements(uint32_t type, const uint8_t * s, float * y, int64_t m) {
+    switch (type) {
+        case T_F32:
+            std::memcpy(y, s, (size_t) m * sizeof(float));
+            return true;
+        case T_F16:
+            for (int64_t i = 0; i < m; ++i) {
+                y[i] = fp16_to_fp32(le16(s + 2 * i));
+            }
+            return true;
+        case T_BF16:
+            for (int64_t i = 0; i < m; ++i) {
+                y[i] = bf16_to_fp32(le16(s + 2 * i));
+            }
+            return true;
+        case T_F8_E4M3: {
+            const float * t = e4m3_table();
+            for (int64_t i = 0; i < m; ++i) {
+                y[i] = t[s[i]];
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool encode_elements(uint32_t type, const float * x, uint8_t * d, int64_t m) {
+    switch (type) {
+        case T_F32:
+            std::memcpy(d, x, (size_t) m * sizeof(float));
+            return true;
+        case T_F16:
+            for (int64_t i = 0; i < m; ++i) {
+                put16(d + 2 * i, fp32_to_fp16(x[i]));
+            }
+            return true;
+        case T_BF16:
+            for (int64_t i = 0; i < m; ++i) {
+                put16(d + 2 * i, fp32_to_bf16(x[i]));
+            }
+            return true;
+        case T_F8_E4M3:
+            for (int64_t i = 0; i < m; ++i) {
+                d[i] = fp32_to_e4m3(x[i]);
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
 // FP32 dot of m values: eight lanes, summed in double at the end
 inline double dot_run(const float * a, const float * b, int64_t m) {
     float   acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1014,25 +1068,16 @@ constexpr int64_t k_run = 256;  // values decoded at a time by dot_row_f32 (a mu
 
 float fp16_to_fp32(uint16_t h) {
     const uint32_t sign = (uint32_t) (h & 0x8000) << 16;
-    const uint32_t e    = (h >> 10) & 0x1F;
-    uint32_t       m    = h & 0x3FF;
-    if (e == 0x1F) {
+    const uint32_t em   = h & 0x7FFFu;  // exponent and mantissa
+    if (em >= 0x7C00u) {
         // infinity, or a NaN made quiet with its payload kept (what the reference's float multiply does)
+        const uint32_t m = em & 0x3FF;
         return float_of(sign | 0x7F800000u | (m << 13) | (m ? 0x00400000u : 0u));
     }
-    if (e != 0) {
-        return float_of(sign | ((e + 112) << 23) | (m << 13));
+    if (em < 0x0400u) {
+        return float_of(sign | bits_of((float) em * 0x1p-24f));  // zero or subnormal: m * 2^-24, exact
     }
-    if (m == 0) {
-        return float_of(sign);
-    }
-    // subnormal: normalise the mantissa
-    uint32_t ex = 113;
-    while (!(m & 0x400)) {
-        m <<= 1;
-        --ex;
-    }
-    return float_of(sign | (ex << 23) | ((m & 0x3FF) << 13));
+    return float_of(sign | ((em + (112u << 10)) << 13));  // normal: rebias the exponent 15 -> 127
 }
 
 uint16_t fp32_to_fp16(float f) {
@@ -1128,50 +1173,41 @@ bool quant_can_dequantize(uint32_t type) { return format_of(type).dec != nullptr
 bool quant_can_quantize(uint32_t type) { return format_of(type).enc != nullptr; }
 
 void dequantize_row(uint32_t type, const void * src, float * dst, int64_t n) {
-    const format &  f  = checked("dequantize_row", type, n, false);
-    const uint8_t * s  = static_cast<const uint8_t *>(src);
-    const int64_t   nb = n / f.block;
-    if (type == T_F32) {
-        std::memcpy(dst, s, (size_t) n * sizeof(float));
+    const format &  f = checked("dequantize_row", type, n, false);
+    const uint8_t * s = static_cast<const uint8_t *>(src);
+    if (decode_elements(type, s, dst, n)) {
         return;
     }
+    const int64_t nb = n / f.block;
     for (int64_t i = 0; i < nb; ++i) {
         f.dec(s + i * f.bytes, dst + i * f.block);
     }
 }
 
 void quantize_row(uint32_t type, const float * src, void * dst, int64_t n) {
-    const format & f  = checked("quantize_row", type, n, true);
-    uint8_t *      d  = static_cast<uint8_t *>(dst);
-    const int64_t  nb = n / f.block;
-    if (type == T_F32) {
-        std::memcpy(d, src, (size_t) n * sizeof(float));
+    const format & f = checked("quantize_row", type, n, true);
+    uint8_t *      d = static_cast<uint8_t *>(dst);
+    if (encode_elements(type, src, d, n)) {
         return;
     }
+    const int64_t nb = n / f.block;
     for (int64_t i = 0; i < nb; ++i) {
         f.enc(src + i * f.block, d + i * f.bytes);
     }
 }
 
 float dot_row_f32(uint32_t type, const void * row, const float * x, int64_t n) {
-    const format &  f = checked("dot_row_f32", type, n, false);
-    const uint8_t * s = static_cast<const uint8_t *>(row);
+    const format &  f     = checked("dot_row_f32", type, n, false);
+    const uint8_t * s     = static_cast<const uint8_t *>(row);
     double          total = 0.0;
-    if (type == T_F32) {
-        float a[k_run];
-        for (int64_t i = 0; i < n; i += k_run) {
-            const int64_t m = std::min(k_run, n - i);
-            std::memcpy(a, s + i * 4, (size_t) m * sizeof(float));  // the row may be unaligned
-            total += dot_run(a, x + i, m);
-        }
-        return (float) total;
-    }
-    float buf[k_run];
+    float           buf[k_run];  // also for F32: the row may be unaligned
     for (int64_t i = 0; i < n; i += k_run) {
         const int64_t   m  = std::min(k_run, n - i);  // a whole number of blocks: k_run is a multiple of the block
         const uint8_t * bs = s + (i / f.block) * f.bytes;
-        for (int64_t k = 0; k < m / f.block; ++k) {
-            f.dec(bs + k * f.bytes, buf + k * f.block);
+        if (!decode_elements(type, bs, buf, m)) {
+            for (int64_t k = 0; k < m / f.block; ++k) {
+                f.dec(bs + k * f.bytes, buf + k * f.block);
+            }
         }
         total += dot_run(buf, x + i, m);
     }

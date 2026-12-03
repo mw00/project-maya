@@ -18,8 +18,8 @@
 #                through OpenMP or through the OpenCL CPU runtime
 #   sycl_env.sh  `source PREFIX/sycl_env.sh`
 #   selftest/    tools/qwen4/sycl_probe.cpp built five ways and run on the CPU (repeated on every run)
-# About 5 GB on disk (1.1 GB download). The names do not clash with tools/qwen4/gpu_toolchains.sh, so both can share
-# one prefix.
+# About 6 GB on disk after a 1.1 GB download (micromamba/ keeps the 1.5 GB package cache). The names do not clash with
+# tools/qwen4/gpu_toolchains.sh, so both can share one prefix.
 #
 # Environment:
 #   Q4_SYCL_PARTS=dpcpp,neo,acpp   install only these parts (comma list; default all three)
@@ -53,6 +53,9 @@ P=$(cd "$1" && pwd -P)
 PARTS=${Q4_SYCL_PARTS:-dpcpp,neo,acpp}
 CHANNEL=${Q4_CONDA_CHANNEL:-https://conda.anaconda.org/conda-forge}
 want() { case ",$PARTS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+if want acpp && ! command -v python3 >/dev/null 2>&1; then
+    die "'python3' is needed by acpp (or leave acpp out of Q4_SYCL_PARTS)"
+fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/q4sycl.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -150,7 +153,8 @@ if [ -x "$Q4_SYCL_PREFIX/dpcpp/bin/icpx" ]; then
     export Q4_SYCL_HOME="$Q4_SYCL_PREFIX/dpcpp"                  # icpx 2026.2, sycl-ls, SYCL + OpenCL CPU runtimes
     export PATH="$Q4_SYCL_HOME/bin:$PATH"
     export LD_LIBRARY_PATH="$Q4_SYCL_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export OCL_ICD_VENDORS="$Q4_SYCL_HOME/etc/OpenCL/vendors"    # the Intel OpenCL CPU runtime (acpp reads it too)
+    export OCL_ICD_VENDORS="$Q4_SYCL_HOME/etc/OpenCL/vendors"    # the Intel OpenCL CPU runtime (acpp reads it too);
+    # an Intel GPU is reached through Level Zero (the loader is in dpcpp/lib, the driver comes from the system)
 fi
 if [ -x "$Q4_SYCL_PREFIX/neo/bin/ocloc" ]; then
     export Q4_OCLOC="$Q4_SYCL_PREFIX/neo/bin/ocloc"              # ocloc 24.52: dg2, bmg, lnl, mtl, arl
@@ -197,6 +201,7 @@ st_build() {  # st_build LABEL LOG CMD...: compile, record a failure
 
 st_images() {  # st_images BINARY DIR: count the device images of a fat binary; SIMD width per kernel and GPU
     local bin=$1 dir=$2 spv=0 gpu=0 f magic fam dev rows=""
+    rm -rf "$dir"
     mkdir -p "$dir"
     (cd "$dir" && "$Q4_SYCL_HOME/bin/compiler/clang-offload-extract" --stem=img "$bin" >/dev/null 2>&1) || return 0
     for f in "$dir"/img.*; do
@@ -254,7 +259,7 @@ selftest() {
                 local line
                 while IFS= read -r line; do
                     ST_LINES+=("$line")
-                done < <(st_images "$d/probe_gpu_aot" "$d/images.$$")
+                done < <(st_images "$d/probe_gpu_aot" "$d/images")
             fi
         fi
     fi
