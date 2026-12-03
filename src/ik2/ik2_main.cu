@@ -1013,6 +1013,41 @@ void x3_mv(const Mat& m, const float* x, size_t x_ld, int T, float* y, size_t ld
     }
 }
 #endif
+// IK2_EXL3_MV_BENCH=1: the dense EXL3 products a layer visit makes (a sliding layer's q k v r gate and output, a
+// global layer's q r gate, k, v), and the head - x3_mv for 1 and 8 activations, each the fastest of 7 rounds of 20
+void x3_mv_bench(const std::vector<std::pair<const char*, const Mat*>>& mats) {
+    size_t mk = 0, mn = 0;
+    for (const auto& p : mats) mk = std::max(mk, (size_t) p.second->K), mn = std::max(mn, (size_t) p.second->N);
+    std::vector<float> hx(8 * mk);
+    uint32_t r = 7u;
+    for (float& v : hx) r = r * 1664525u + 1013904223u, v = ((int) (r >> 9) % 2001 - 1000) / 1000.0f;
+    float* x = dalloc<float>(8 * mk);
+    float* y = dalloc<float>(8 * mn);
+    CU(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    cudaEvent_t e0, e1;
+    CU(cudaEventCreate(&e0));
+    CU(cudaEventCreate(&e1));
+    for (const auto& p : mats) {
+        const Mat& m = *p.second;
+        if (m.x3.empty()) continue;
+        float best[2] = {1e30f, 1e30f};
+        for (int round = 0; round < 7; ++round)
+            for (int ti = 0; ti < 2; ++ti) {
+                const int T = ti ? 8 : 1;
+                x3_mv(m, x, mk, T, y, mn);
+                CU(cudaEventRecord(e0, g_s));
+                for (int it = 0; it < 20; ++it) x3_mv(m, x, mk, T, y, mn);
+                CU(cudaEventRecord(e1, g_s));
+                CU(cudaEventSynchronize(e1));
+                float ms = 0;
+                CU(cudaEventElapsedTime(&ms, e0, e1));
+                best[ti] = std::min(best[ti], ms * 1000.0f / 20);
+            }
+        std::printf("mv bench %-14s %6d x %5d (%zu segments): 1 activation %7.1f us, 8 activations %7.1f us\n", p.first,
+                    m.N, m.K, m.x3.size(), best[0], best[1]);
+    }
+    std::fflush(stdout);
+}
 // one token's product over a dense matrix kept as the GGUF's blocks, or planar
 void mv1(const Mat& m, const float* x, float* y) {
     if (m.nseg) {
@@ -16212,6 +16247,26 @@ int main(int argc, char** argv) {
     std::vector<float> logits;
     double t_exp = 0;
     const double tp = now();
+#ifdef IK2_EXL3
+    if (getenv("IK2_EXL3_MV_BENCH") && std::atoi(getenv("IK2_EXL3_MV_BENCH")) && c.exl3) {
+        int gl = -1;
+        for (int l = 0; l < c.n_layer && gl < 0; ++l)
+            if (!M.L[l].sliding) gl = l;
+        const Layer& L0 = M.L[0];
+        std::vector<std::pair<const char*, const Mat*>> mats = {{"sl qkvrg", &L0.wqkvrg}, {"sl wo", &L0.wo}};
+        if (L0.wqkvrg.x3.empty()) mats = {{"sl q", &L0.wq}, {"sl k", &L0.wk}, {"sl v", &L0.wv}, {"sl wo", &L0.wo}};
+        if (gl >= 0) {
+            const Layer& G = M.L[gl];
+            mats.push_back({"gl qrg", &G.wqrg});
+            mats.push_back({"gl k", G.wk.x3.empty() ? &G.wk_dyn : &G.wk});
+            mats.push_back({"gl v", G.wv.x3.empty() ? &G.wv_dyn : &G.wv});
+            mats.push_back({"gl wo", &G.wo});
+        }
+        mats.push_back({"head", &M.out_w});
+        x3_mv_bench(mats);
+        return 0;
+    }
+#endif
     const bool all = !dump.empty();
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
