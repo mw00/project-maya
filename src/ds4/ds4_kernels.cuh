@@ -377,6 +377,9 @@ struct Resp {
     int pmask[kWin];   // (DS4_LANE_PARITY) bit i: token t's pick i answered on its own in the picks buffer
     float part[kWin][kMaxDim];
 };
+// The expert-pool FP16 wire format is optional; decode uses the ordinary buffers.
+void helper_widen_f16(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
+void helper_add_rows(float* dst, const uint16_t* src, const int* rows, int T, int dim, cudaStream_t s);
 /// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
 /// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).  resp given
 /// (with cpu_any, a device int left 0, and host_done, the host's last answered seq): when no pick of the window is on

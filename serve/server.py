@@ -3974,6 +3974,7 @@ class Service:
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
                                        intel=getattr(self, "backend", None) == "intel",
+                                       expert_worker_indices=getattr(self, "expert_pool_workers", {}),
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4019,9 +4020,10 @@ class Service:
         self._queue_watch.start()
 
     def _gpu_busy(self) -> bool:
-        """Any of the engine's GPUs busier than STALL_GPU_BUSY in the telemetry's last sample (one a second)."""
+        """Any of the engine process's GPUs busier than STALL_GPU_BUSY in the telemetry's last sample."""
         now = self.telemetry.now
-        utils = [g.get("util") for g in now.get("gpus") or []] or [now.get("gpu_util")]
+        gpus = now.get("gpus")
+        utils = [g.get("util") for g in gpus if not g.get("expert_worker")] if gpus else [now.get("gpu_util")]
         return any(isinstance(u, (int, float)) and u > STALL_GPU_BUSY for u in utils)
 
     def _tok_s(self):
@@ -4112,7 +4114,7 @@ class Service:
             sh = list(getattr(self.engine, "stat_history", []) or [])
             tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
                                               ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo",
-                                               "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
+                                                "cpu", "ram", "disk_mb", "engram_ms", "pool_picks")}}
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),
@@ -4123,18 +4125,20 @@ class Service:
                 "savings": self.savings.summary() if self.savings is not None else None}
 
     def _gpu_map(self, cards):
-        """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
-        vision encoder's processes told apart from other programs; None for an engine without VRAM lines."""
+        """What fills each GPU: the engine's VRAM lines and live readings, plus any external expert workers."""
+        heads = [c for c in cards or [] if not c.get("expert_worker")]
+        workers = gpu_map.worker_view([c for c in cards or [] if c.get("expert_worker")],
+                                     getattr(self, "expert_pool_workers", {}))
         report = getattr(self.engine, "vram", None)
         if not report:
-            return None
+            return workers or None
         proc = getattr(self.engine, "proc", None)
         v = self.vision
         vproc = getattr(v, "proc", None) if v is not None else None
         lent = v is not None and getattr(v, "lend", None) is not None and (vproc is not None or getattr(v, "owed", False))
-        listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
-        return gpu_map.view(report, cards, nvml_pids(proc.pid if proc is not None else None, listed),
-                            nvml_pids(vproc.pid if vproc is not None else None, listed), lent)
+        listed = {pid for c in heads for pid in c.get("procs") or {}}
+        return gpu_map.view(report, heads, nvml_pids(proc.pid if proc is not None else None, listed),
+                            nvml_pids(vproc.pid if vproc is not None else None, listed), lent) + workers
 
     # the GLM engine's live STAT values (StrataEngine._parse_stat) exported as gauges: key -> help
     PROM_STAT = {"tok_s": "Decode rate over the running request, tokens/s",
@@ -8586,6 +8590,7 @@ def main() -> int:
         print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
+    svc.expert_pool_workers = {int(i): pid for i, pid in (cfg.get("expert_pool_workers") or {}).items()}
     svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)
         from serve import telemetry

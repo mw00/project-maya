@@ -6,16 +6,22 @@
     // shared memory block both engines map, and the window's jobs (layer, seq, T) through a ring in it in place of hq.
     // The lead's service thread waits for the helper's flag and adds its sums (helper_answer); no answer in
     // kHelperWaitMs: its CPU lane takes the picks from then on (helper_dead), as with DS4_HELPER.
+    static constexpr int kRhMaxLeads = 8;
     struct RhHdr {
         unsigned magic, nl, n_exp, dim;
         volatile unsigned lead_ready, helper_ready, quit, dead, bits_ready, pdone, pad_[2];   // (pdone: a prompt job's seq)
         volatile unsigned long long head, tail;   // jobs written by the lead / taken by the helper
+        unsigned prompt_swap_slots;
+        unsigned prompt_lanes;
+        volatile unsigned prompt_done[kRhMaxLeads - 1];
     };
     struct RhJob {
         int il, T;
         unsigned seq, pad;
     };
     static constexpr unsigned kRhMagic = 0x4d524831u;   // "MRH1"
+    static constexpr unsigned kRhPoolMagic = 0x4d525033u;   // "MRP3", prompt mailboxes per lead
+    int rh_prompt_lanes = 1;
     static constexpr size_t kRhJobs = 4096;
     bool rh_lead = false, rh_serve = false;
     // DS4_RHELPER_HOT=1 (both engines): the helper's own VRAM experts are its share (the lead keeps every expert and
@@ -67,7 +73,13 @@
         off += al((size_t) g.n_exp);
         self->rh_off_pout = off;
         off += al(R * (size_t) g.dim * 4);
-        self->rh_off_end = off;
+        self->rh_off_end = off + (size_t) (rh_prompt_lanes - 1) * (off - rh_off_px);
+    }
+    size_t rh_prompt_shift(int lane) const {
+        return lane == 0 ? 0 : (rh_off_end - rh_off_px) / (size_t) rh_prompt_lanes * (size_t) lane;
+    }
+    static volatile unsigned& rh_prompt_done(RhHdr& h, int lane) {
+        return lane == 0 ? h.pdone : h.prompt_done[lane - 1];
     }
     bool rh_map(bool make, std::string& err) {
 #ifdef _WIN32
@@ -123,8 +135,15 @@
             rh_hdr->nl = (unsigned) g.nl;
             rh_hdr->n_exp = (unsigned) g.n_exp;
             rh_hdr->dim = (unsigned) g.dim;
+            if (rh_pool_shards) {
+                rh_hdr->pad_[0] = (unsigned) rh_pack_id;
+                rh_hdr->pad_[1] = (unsigned) (rh_pack_id >> 32);
+                rh_hdr->prompt_lanes = (unsigned) rh_prompt_lanes;
+                if (!chunks.empty() && chunks[0] != nullptr && chunks[0]->ring != nullptr)
+                    rh_hdr->prompt_swap_slots = (unsigned) std::min(rh_pool_swap, chunks[0]->ring_n);
+            }
             std::atomic_thread_fence(std::memory_order_release);
-            rh_hdr->magic = kRhMagic;
+            rh_hdr->magic = rh_pool_shards ? kRhPoolMagic : kRhMagic;
         } else {
             while (*(volatile unsigned*) &rh_hdr->magic != kRhMagic) {
                 if (now_ms() - t0 > 900000.0) {
@@ -485,6 +504,65 @@
     // ---- (the helper's side) a prompt job: its experts the lead left to it, over the chunk's rows ----
     std::vector<int> rh_pvs_h;
     int* rh_pvs = nullptr;
+    uint16_t *rh_wire_x = nullptr, *rh_wire_y = nullptr;
+    struct RhSwapSlot {
+        int layer = -1, expert = -1;
+        uint64_t used = 0;
+    };
+    std::vector<RhSwapSlot> rh_swap_slots;
+    uint64_t rh_swap_clock = 0, rh_swap_loads = 0, rh_swap_hits = 0;
+    uint8_t* rh_swap_stage = nullptr;
+
+    bool rh_prompt_swap(Dev& d, Chunk& c, const Layer& l, const uint8_t* take, std::vector<int>& slots, std::string& err) {
+        std::vector<int> cold;
+        for (int e = 0; e < l.n_exp; ++e)
+            if (take[e] == 2) cold.push_back(e);
+        if (cold.empty()) return true;
+        const size_t cap = rh_hdr->prompt_swap_slots;
+        if (cold.size() > cap || c.ring == nullptr || unit(l) > c.ring_stride) {
+            err = "helper prompt swap exceeds its cache capacity";
+            return false;
+        }
+        if (rh_swap_stage == nullptr) {
+            if (!halloc(rh_swap_stage, cap * c.ring_stride, err)) return false;
+            rh_swap_slots.resize(cap);
+        }
+        slots.resize(cold.size(), -1);
+        std::vector<char> locked(cap, 0);
+        for (size_t i = 0; i < cold.size(); ++i)
+            for (size_t j = 0; j < cap; ++j)
+                if (rh_swap_slots[j].layer == l.il && rh_swap_slots[j].expert == cold[i]) {
+                    slots[i] = (int) j;
+                    locked[j] = 1;
+                    ++rh_swap_hits;
+                    break;
+                }
+        const uint64_t now = ++rh_swap_clock;
+        for (size_t i = 0; i < cold.size(); ++i) {
+            if (slots[i] < 0) {
+                size_t j = cap;
+                for (size_t k = 0; k < cap; ++k)
+                    if (!locked[k] && (j == cap || rh_swap_slots[k].used < rh_swap_slots[j].used)) j = k;
+                if (j == cap) {
+                    err = "helper prompt swap cache has no free slot";
+                    return false;
+                }
+                auto* host = rh_swap_stage + j * c.ring_stride;
+                if (!read_mx_file(l, cold[i], host, true)) {
+                    err = "helper failed to read a swapped expert";
+                    return false;
+                }
+                CK(cudaMemcpyAsync(c.ring + j * c.ring_stride, host, unit(l), cudaMemcpyHostToDevice, d.st));
+                rh_swap_slots[j] = {l.il, cold[i], now};
+                slots[i] = (int) j;
+                locked[j] = 1;
+                ++rh_swap_loads;
+            }
+            rh_swap_slots[(size_t) slots[i]].used = now;
+            rh_pvs_h[(size_t) cold[i]] = l.pv_n + (int) i;
+        }
+        return true;
+    }
     bool rh_p_serve(const RhJob& j, std::string& err) {
         Layer& l = L[(size_t) j.il];
         Dev& d = devs[0];
@@ -495,16 +573,35 @@
         }
         Chunk& c = *chunks[0];
         cudaStream_t s = d.st;
-        const int T = j.T, D = g.dim, ne = l.n_exp, nv = l.pv_n + 1;
+        const int T = j.T, D = g.dim, ne = l.n_exp;
+        const unsigned kind = j.pad & 3u;
+        const int lane = (int) (j.pad >> 2);
+        if (j.T <= 0 || lane >= rh_prompt_lanes || (kind != 1 && kind != 2)) {
+            err = "helper received an invalid prompt mailbox job";
+            return false;
+        }
+        const bool half = kind == 2;
+        uint8_t* const mailbox = rh_base + rh_prompt_shift(lane);
+        if (half && rh_wire_x == nullptr &&
+            (!dalloc(d, rh_wire_x, (size_t) c.C * D, err) || !dalloc(d, rh_wire_y, (size_t) c.C * D, err)))
+            return false;
         if (rh_pvs == nullptr && cudaMalloc((void**) &rh_pvs, (size_t) ne * 4) != cudaSuccess) {
             err = "DS4_RHELPER_SERVE: its prompt slots";
             return false;
         }
-        const uint8_t* take = rh_base + rh_off_ptake;
-        rh_pvs_h.assign((size_t) ne, l.pv_n);   // (not its: the last slot, never run)
+        const uint8_t* take = mailbox + rh_off_ptake;
+        const int nv = l.pv_n + (int) std::count(take, take + ne, uint8_t{2}) + 1;
+        rh_pvs_h.assign((size_t) ne, nv - 1);   // (not its: the last slot, never run)
         for (int e = 0; e < ne; ++e)
-            if (take[e] && l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n) rh_pvs_h[(size_t) e] = l.slot[(size_t) e];
+            if (take[e] == 1 && l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n)
+                rh_pvs_h[(size_t) e] = l.slot[(size_t) e];
         const double t0 = now_ms();
+        const auto before_swap = rh_swap_loads;
+        std::vector<int> swaps;
+        if (!rh_prompt_swap(d, c, l, take, swaps, err)) return false;
+        if (before_swap == 0 && rh_swap_loads != 0)
+            std::fprintf(stderr, "ds4: helper engine: first prompt swap, %zu experts (capacity %u)\n",
+                         swaps.size(), rh_hdr->prompt_swap_slots);
         CK(cudaMemcpyAsync(rh_pvs, rh_pvs_h.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, s));
         // DS4_RHELPER_PPIECE=N: the rows in pieces of N, each piece's copy in (stream ci) and its sums out (co) beside
         // the compute of the others (the same sums: a row's experts are summed in one piece in slot order)
@@ -523,10 +620,15 @@
         }
         for (int p = 0; p < np; ++p) {   // (every piece's rows in at once, in order: the link streams them)
             const size_t r0 = (size_t) p * P, n = (size_t) std::min(P, T - (int) r0);
-            CK(cudaMemcpyAsync(c.x + r0 * D, rh_base + rh_off_px + r0 * D * 4, n * D * 4, cudaMemcpyHostToDevice, rh_pci));
-            CK(cudaMemcpyAsync(c.ridx + r0 * kPicks, rh_base + rh_off_pidx + r0 * kPicks * 4, n * kPicks * 4,
+            if (half)
+                CK(cudaMemcpyAsync(rh_wire_x + r0 * D, mailbox + rh_off_px + r0 * D * 2, n * D * 2,
+                                   cudaMemcpyHostToDevice, rh_pci));
+            else
+                CK(cudaMemcpyAsync(c.x + r0 * D, mailbox + rh_off_px + r0 * D * 4, n * D * 4,
+                                   cudaMemcpyHostToDevice, rh_pci));
+            CK(cudaMemcpyAsync(c.ridx + r0 * kPicks, mailbox + rh_off_pidx + r0 * kPicks * 4, n * kPicks * 4,
                                cudaMemcpyHostToDevice, rh_pci));
-            CK(cudaMemcpyAsync(c.rw + r0 * kPicks, rh_base + rh_off_pw + r0 * kPicks * 4, n * kPicks * 4,
+            CK(cudaMemcpyAsync(c.rw + r0 * kPicks, mailbox + rh_off_pw + r0 * kPicks * 4, n * kPicks * 4,
                                cudaMemcpyHostToDevice, rh_pci));
             CK(cudaEventRecord(rh_pev_in[(size_t) p], rh_pci));
         }
@@ -539,15 +641,26 @@
             const int n = std::min(P, T - (int) r0);
             CK(cudaStreamWaitEvent(s, rh_pev_in[(size_t) p], 0));
             c.x = x0 + r0 * D, c.acc = a0 + r0 * D, c.rw = w0 + r0 * kPicks, c.ridx = i0 + r0 * kPicks;
-            x3::rows_f16(c.x, D, nullptr, n, D, c.x16, s);
+            if (half) {
+                helper_widen_f16(rh_wire_x + r0 * D, c.x, (size_t) n * D, s);
+                CK(cudaMemcpyAsync(c.x16, rh_wire_x + r0 * D, (size_t) n * D * 2, cudaMemcpyDeviceToDevice, s));
+            } else x3::rows_f16(c.x, D, nullptr, n, D, c.x16, s);
             moe_sort(c.ridx, n, l.k_exp, rh_pvs, nv, c.bounds, c.row_tok, c.pos, s);
             ok = cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (nv + 1) * 4, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
                  cudaStreamSynchronize(s) == cudaSuccess;
             std::vector<int> b(c.bounds_pin, c.bounds_pin + nv + 1);
-            ok = ok && run_vram(d, c, l, l, l, b.data(), 0, l.pv_n, n, err) &&
-                 cudaEventRecord(rh_pev_done[(size_t) p], s) == cudaSuccess &&
+            ok = ok && run_vram(d, c, l, l, l, b.data(), 0, l.pv_n, n, err);
+            for (size_t q = 0; ok && q < swaps.size(); ++q) {
+                const int v = l.pv_n + (int) q;
+                const auto* blob = c.ring + (size_t) swaps[q] * c.ring_stride;
+                ok = run_set(d, c, l, blob, v, c.ring_stride, c.bounds, b.data(), v, v + 1, n, err);
+            }
+            if (ok && half) x3::rows_f16(c.acc, D, nullptr, n, D, rh_wire_y + r0 * D, s);
+            const void* result = half ? (const void*) (rh_wire_y + r0 * D) : (const void*) c.acc;
+            const size_t row_bytes = (size_t) D * (half ? 2 : 4);
+            ok = ok && cudaEventRecord(rh_pev_done[(size_t) p], s) == cudaSuccess &&
                  cudaStreamWaitEvent(rh_pco, rh_pev_done[(size_t) p], 0) == cudaSuccess &&
-                 cudaMemcpyAsync(rh_base + rh_off_pout + r0 * D * 4, c.acc, (size_t) n * D * 4, cudaMemcpyDeviceToHost,
+                 cudaMemcpyAsync(mailbox + rh_off_pout + r0 * row_bytes, result, (size_t) n * row_bytes, cudaMemcpyDeviceToHost,
                                  rh_pco) == cudaSuccess;
             c.x = x0, c.acc = a0, c.rw = w0, c.ridx = i0;
         }
@@ -557,13 +670,14 @@
         }
         rh_pserve_ms += now_ms() - t0;
         std::atomic_thread_fence(std::memory_order_release);
-        rh_hdr->pdone = j.seq;
+        rh_prompt_done(*rh_hdr, lane) = j.seq;
         return true;
     }
     cudaStream_t rh_pci = nullptr, rh_pco = nullptr;
     std::array<cudaEvent_t, 16> rh_pev_in{}, rh_pev_done{};
     double rh_pserve_ms = 0;
     void rh_lead_end() {
+        rh_pool_close();
         if (rh_hdr == nullptr) return;
         helper_cmp_end();
         std::fprintf(stderr, "ds4: helper engine: the service thread waited %.1f ms for its answers, %lld experts "
@@ -576,6 +690,8 @@
         rh_hdr->quit = 1;
         if (helper_flags != nullptr) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
     }
+
+#include "ds4_rhelper_pool.inc"
 
     // (the helper engine, DS4_RHELPER_TIME) its GPU's time a job: after the take (the request in), after the sums
     std::vector<cudaEvent_t> rh_ev;
@@ -721,15 +837,17 @@
             std::atomic_thread_fence(std::memory_order_acquire);
             for (; t < h; ++t) {
                 const RhJob j = rh_jobs[t % kRhJobs];
-                if (j.il < 0 || j.il >= g.nl || L[(size_t) j.il].helper_tab == nullptr) continue;
-                if (j.pad == 1) {   // (a prompt chunk's experts: answered before the next job)
+                if (j.il < 0 || j.il >= g.nl) continue;
+                if (j.pad == 1 || (j.pad != 0 && rh_pool_shards)) {
                     if (!rh_p_serve(j, err)) {
                         rh_hdr->dead = 1;
                         return false;
                     }
                     ++pjobs;
+                    if (rh_pool_shards) rh_hdr->tail = t + 1;
                     continue;
                 }
+                if (L[(size_t) j.il].helper_tab == nullptr) continue;
                 helper_enqueue(L[(size_t) j.il], (int) (j.seq % kRing), j.seq, j.T);
                 ++jobs;
             }
@@ -743,6 +861,9 @@
         }
         std::fprintf(stderr, "ds4: helper engine: the lead ended after %lld jobs (%lld prompt chunks', %.1f ms a chunk)\n", jobs, pjobs,
                      pjobs > 0 ? rh_pserve_ms / (double) pjobs : 0.0);
+        if (rh_swap_loads)
+            std::fprintf(stderr, "ds4: helper engine: %llu prompt swaps, %llu cache hits\n",
+                         (unsigned long long) rh_swap_loads, (unsigned long long) rh_swap_hits);
         if (rh_timed > 0)
             std::fprintf(stderr, "ds4: helper engine: a job %.3f ms on its GPU (the sums), %.3f ms between jobs (the next "
                                  "request's wait and take), %lld timed\n", rh_comp_ms / rh_timed, rh_gap_ms / rh_timed,
