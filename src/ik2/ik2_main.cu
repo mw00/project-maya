@@ -8029,6 +8029,11 @@ static bool par_fuse_on() {
     static const bool env = !(getenv("IK2_PAR_FUSE") && !std::atoi(getenv("IK2_PAR_FUSE")));
     return env;
 }
+// IK2_PAR_ATTN_FUSE=0: prep and attention stay a launch a slot. Default on. Needs IK2_PAR_FUSE as well.
+static bool par_attn_fuse_on() {
+    static const bool env = !(getenv("IK2_PAR_ATTN_FUSE") && !std::atoi(getenv("IK2_PAR_ATTN_FUSE")));
+    return env;
+}
 // IK2_PAR_GROUP_EXP=1: opt-in to grouped expert kernels for parallel decode (only with IK2_GROUP). Default off:
 // each row's experts stay on the one-token kernels. The lane, the offload path and a split each keep the one-token
 // kernels (their rows are not this path's).
@@ -8217,14 +8222,45 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         const bool mma = g_attn_mma == 1 || (g_attn_mma == 2 && !Ly.sliding);
         const int P = Ly.sliding ? std::min(128, std::max(1, (c.window + 63) / 64)) : 128;
-        for (int t = 0; t < T; ++t) {
+        // W.lg is float[W.lg_cap] (work_alloc: dalloc<float>(W.lg_cap)). The scratch check is in floats, not bytes.
+        // A visit whose T parts do not fit keeps the per-slot attention launches.
+        const bool attn_fuse = par_fuse_on() && par_attn_fuse_on() && T <= 8;
+        const bool scratch_ok = (size_t) T * k::attn_decode_mma_scratch(c.H, ns) <= W.lg_cap;
+        const bool batch_mma = attn_fuse && mma && scratch_ok;
+        if (attn_fuse && g_kv_fp8) {
+            k::ParKvPtrs8 kv{};
+            for (int t = 0; t < T; ++t) {
+                kv.kc[t] = g_slots[sl[t]][vis].kc8;
+                kv.vc[t] = g_slots[sl[t]][vis].vc8;
+            }
+            k::prep_qkv_r_fp8_par(q_p, q_ld, W.kconv, W.vconv, r_p, q_ld, kv, Ly.q_clip, Ly.r_clip, T, c.H, c.KV, c.D,
+                                  c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor,
+                                  Ly.kv_cap, k_scale, v_scale, mma ? W.x16 : nullptr, g_s, Ly.sink16, W.xq, C, W.sink);
+            if (batch_mma)
+                k::attn_decode_mma_fp8_par(W.x16, HD, r_p, q_ld, W.sink, kv, ring, c.H, c.KV, W.pos, T, ns,
+                                           qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window,
+                                           W.lg, W.o, gate_p, q_ld, W.x16, g_s);
+        } else if (attn_fuse) {
+            k::ParKvPtrs16 kv{};
+            for (int t = 0; t < T; ++t) {
+                kv.kc[t] = g_slots[sl[t]][vis].kc;
+                kv.vc[t] = g_slots[sl[t]][vis].vc;
+            }
+            k::prep_qkv_r_f16_par(q_p, q_ld, W.kconv, W.vconv, r_p, q_ld, kv, Ly.q_clip, Ly.r_clip, T, c.H, c.KV, c.D,
+                                  c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor,
+                                  Ly.kv_cap, mma ? W.x16 : nullptr, g_s, Ly.sink16, W.xq, C, W.sink);
+            if (batch_mma)
+                k::attn_decode_mma_f16_par(W.x16, HD, r_p, q_ld, W.sink, kv, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
+                                           Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, q_ld, W.x16, g_s);
+        }
+        if (!batch_mma) for (int t = 0; t < T; ++t) {
             const SlotVisit& S = g_slots[sl[t]][vis];
             float *qt = q_p + (size_t) t * q_ld, *rt = r_p + (size_t) t * q_ld, *ot = W.o + (size_t) t * HD;
             const float* gt = gate_p + (size_t) t * q_ld;
             const int* pt = W.pos + t;
             uint16_t* q16t = mma ? W.x16 + (size_t) t * HD : nullptr;
             float* sk = W.sink + (size_t) t * c.H;
-            if (g_kv_fp8) {
+            if (!attn_fuse && g_kv_fp8) {
                 k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc8, W.vconv + (size_t) t * KD, S.vc8, rt,
                                      Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding,
                                      c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s, Ly.sink16,
@@ -8236,10 +8272,25 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                 else
                     k::attn_decode_fp8_at(qt, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, P, qk_scale / k_scale,
                                           1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
-            } else {
+            } else if (!attn_fuse) {
                 k::prep_qkv_r_f16_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc, W.vconv + (size_t) t * KD, S.vc, rt,
                                      Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding,
                                      c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16, W.xq + (size_t) t * C, C, sk);
+                if (mma)
+                    k::attn_decode_mma_f16(q16t, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale, Ly.rel_proj,
+                                           c.d_rel, extent, window, W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
+                else
+                    k::attn_decode_f16_at(qt, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, P, qk_scale, Ly.rel_proj, c.d_rel,
+                                          extent, window, W.lg, ot, g_s);
+            } else if (g_kv_fp8) {
+                if (mma)
+                    k::attn_decode_mma_fp8(q16t, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, 0, ns, qk_scale / k_scale,
+                                           1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
+                                           W.x16 + (size_t) t * HD, g_s);
+                else
+                    k::attn_decode_fp8_at(qt, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, P, qk_scale / k_scale,
+                                          1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
+            } else {
                 if (mma)
                     k::attn_decode_mma_f16(q16t, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale, Ly.rel_proj,
                                            c.d_rel, extent, window, W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
@@ -8294,25 +8345,30 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
         const int S = T * c.K;
-        if (par_group_rows(W, T, c.K, C)) {
+        // Volta Q8_0 through experts_*_g is slower and not the one-token bits. Those layers stay on the one-token
+        // loop. NVFP4 (exp_tc), Q4_K/Q6_K, and Q8_0 on class 75+ stay grouped.
+        const bool q8_any = Ly.ty[0] == k::kQ8_0 || Ly.ty[1] == k::kQ8_0 || Ly.ty[2] == k::kQ8_0;
+        const bool volta_q8 = g_par_arch < 75 && !exp_tc && q8_any;
+        if (par_group_rows(W, T, c.K, C) && !volta_q8) {
             int* rtop = W.route_d;
             float* rw = (float*) (W.route_d + S);
-            k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+            const bool q8_blk = exp_mma && g_par_arch >= 75 && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 &&
+                                Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0;
+            uint16_t* limbs = (exp_tc || q8_blk) ? (uint16_t*) W.gu32 : nullptr;
+            if (par_fuse_on() && limbs)
+                k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s, W.xq, C, limbs);
+            else
+                k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_parb.blob,
                            g_parb.n, g_parb.tok, g_parb.row, g_parb.sg, g_parb.su, g_parb.wt, g_parb.inv, g_s);
             if (exp_tc) {
-                uint16_t* limbs = (uint16_t*) W.gu32;
-                k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+                if (!par_fuse_on()) k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
                 k::experts_block_gu(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, T, Ly.eb[0], C, c.F, limbs,
                                     g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16, g_s);
                 k::experts_block_down(g_parb.blob, g_parb.n, g_parb.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32,
                                       g_s);
-            } else if (exp_mma && g_par_arch >= 75 && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 &&
-                       Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0) {
-                // (class 75 + exp_mma: experts_block_*_q8 aborts below Turing and is emulated on portable builds;
-                //  Volta and portable defaults keep the row-dot grouped kernels.)
-                uint16_t* limbs = (uint16_t*) W.gu32;
-                k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+            } else if (q8_blk) {
+                if (!par_fuse_on()) k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
                 k::experts_block_gu_q8(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, T, Ly.eb[0], C, c.F, limbs,
                                        g_parb.sg, g_parb.su, c.gate_cap, c.up_cap, W.h16, g_s);
                 k::experts_block_down_q8(g_parb.blob, g_parb.n, g_parb.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16,
@@ -8407,6 +8463,7 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
     }
     if (par_group_rows(W, T, c.K, c.C)) key |= 1 << 20;   // (grouped experts: a different launch list)
     if (par_fuse_on()) key |= 1 << 21;   // (fused convs: a different launch list)
+    if (par_attn_fuse_on()) key |= 1 << 22;   // (fused prep and attention: a different launch list)
     if (!g_graph) {
         par_launches(M, W, T, sl, cand);
     } else {

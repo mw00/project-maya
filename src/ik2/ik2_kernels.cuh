@@ -482,6 +482,35 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
                        float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
                        const uint16_t* sink_w = nullptr, const float* sink_x = nullptr, int sink_k = 0,
                        float* sink_y = nullptr);
+/// T slots, each its own cache, one launch. The per-head math is prep_qkv_r_*_at's (T = 1, that slot's position).
+struct ParKvPtrs8 {
+    uint8_t* kc[8];
+    uint8_t* vc[8];
+};
+struct ParKvPtrs16 {
+    uint16_t* kc[8];
+    uint16_t* vc[8];
+};
+void prep_qkv_r_fp8_par(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld, ParKvPtrs8 kv,
+                        const float* q_clip, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
+                        const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y);
+void prep_qkv_r_f16_par(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld, ParKvPtrs16 kv,
+                        const float* q_clip, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
+                        const float* sink_x, int sink_k, float* sink_y);
+/// T slots of attn_decode_mma, one score launch and one combine. Each slot's cache, position, q, r, sink, gate and
+/// partials. scratch holds T x attn_decode_mma_scratch floats. The blocks and the reduction are the one-token kernel's.
+void attn_decode_mma_fp8_par(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKvPtrs8 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             float v_inv, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
+void attn_decode_mma_f16_par(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                             ParKvPtrs16 kv, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
+                             float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
 /// attn_decode_f16 / _fp8 of the token at position *pos (device): the keys it may see follow from the position and
 /// the window (1 << 30: every one), split P ways whatever their number (P fixed, so the launches do not change from
 /// a token to the next).  scratch: H x P x 130 floats.
@@ -732,7 +761,7 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
                           const float* sink_x, int sink_k, float* sink_y);
 /// route() for a window, a block a token (the same picks and weights to the bit).
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
-                cudaStream_t s);
+                cudaStream_t s, const float* x = nullptr, int C = 0, uint16_t* limbs = nullptr);
 /// experts_block_gu / _down over Q8_0 experts (a block's sum scaled in FP32: the int8 values exact).
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,

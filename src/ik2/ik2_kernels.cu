@@ -321,7 +321,8 @@ __device__ __forceinline__ void l2clip_warp(const float* src, const float* sc, f
         const float4 xv = ((const float4*) src)[lane];
         const float4 sv = sc ? __ldg((const float4*) sc + lane) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         const float v0 = xv.x * sv.x, v1 = xv.y * sv.y, v2 = xv.z * sv.z, v3 = xv.w * sv.w;
-        const float nrm = sqrtf(wsum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3));
+        // Fixed FMA order so prep_qkv_r_impl_kernel and prep_qkv_r_par_kernel contract v0^2 + v1^2 identically.
+        const float nrm = sqrtf(wsum(__fmaf_rn(v3, v3, __fmaf_rn(v2, v2, __fmaf_rn(v1, v1, __fmul_rn(v0, v0))))));
         const float f = fminf(1.0f, th / (nrm + 1e-6f)) * tau;
         const float o0 = v0 * f, o1 = v1 * f, o2 = v2 * f, o3 = v3 * f;
         if (dst32) ((float4*) dst32)[lane] = make_float4(o0, o1, o2, o3);
@@ -457,6 +458,55 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
         const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
         const float* vp = v_in + ((size_t) t * KVh + kv) * D;
         KV* vdst = vc + ((size_t) slot * KVh + kv) * D;
+        store_v_warp(vp, vdst, D, eps, v_scale);
+    } else {
+        const int h = rem - H - 2 * KVh;
+        float* rp = r + (size_t) t * r_ld + (size_t) h * d_rel;
+        l2clip_warp(rp, r_clip ? r_clip + (size_t) h * d_rel : nullptr, rp, nullptr, d_rel, rel_clip, tau);
+    }
+}
+// T slots, each prep_qkv_r_*_at's T = 1: its own cache and its own position. The warps call the same helpers.
+template <class KV, class Tab>
+__global__ void prep_qkv_r_par_kernel(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld,
+                                      Tab kv, const float* q_clip, const float* r_clip, int T, int H, int KVh, int D,
+                                      int d_rel, float qk_clip, float rel_clip, float eps, const int* pos,
+                                      bool log_scale, float alpha, float n_floor, int kv_cap, float k_scale,
+                                      float v_scale, uint16_t* q16, const uint16_t* sink_w, const float* sink_x,
+                                      int sink_k, float* sink_y) {
+    const int gid = blockIdx.x;
+    const int per_tok = 2 * H + 2 * KVh;
+    if (gid >= T * per_tok) {
+        const int i = gid - T * per_tok, t = i / H, h = i % H, lane = threadIdx.x;
+        if (!sink_w || t >= T) return;
+        const uint16_t* w = sink_w + (size_t) h * sink_k;
+        const float* sx = sink_x + (size_t) t * sink_k;
+        float a = 0.0f;
+        for (int j = lane; j < sink_k; j += 32) a += h2f(w[j]) * sx[j];
+        a = wsum(a);
+        if (lane == 0) sink_y[(size_t) t * H + h] = a;
+        return;
+    }
+    const int t = gid / per_tok, rem = gid % per_tok;
+    const int p = pos ? pos[t] : 0;
+    const float tau = log_scale ? (1.0f + alpha * logf(fmaxf(1.0f, ((float) p + 1.0f) / n_floor))) : 1.0f;
+    const KV* kct = (const KV*) pick8(kv.kc, t);
+    const KV* vct = (const KV*) pick8(kv.vc, t);
+    if (rem < H) {
+        const int h = rem;
+        float* qp = q + (size_t) t * q_ld + (size_t) h * D;
+        l2clip_warp(qp, q_clip ? q_clip + (size_t) h * D : nullptr, qp, q16 ? q16 + ((size_t) t * H + h) * D : nullptr, D,
+                    qk_clip, tau);
+    } else if (rem < H + KVh) {
+        const int kv = rem - H;
+        const int slot = kv_cap > 0 ? p % kv_cap : p;
+        const float* kp = k_in + ((size_t) t * KVh + kv) * D;
+        KV* kdst = (KV*) kct + ((size_t) slot * KVh + kv) * D;
+        store_k_warp(kp, kdst, D, qk_clip, k_scale);
+    } else if (rem < H + 2 * KVh) {
+        const int kv = rem - H - KVh;
+        const int slot = kv_cap > 0 ? p % kv_cap : p;
+        const float* vp = v_in + ((size_t) t * KVh + kv) * D;
+        KV* vdst = (KV*) vct + ((size_t) slot * KVh + kv) * D;
         store_v_warp(vp, vdst, D, eps, v_scale);
     } else {
         const int h = rem - H - 2 * KVh;
@@ -1643,12 +1693,12 @@ __device__ __forceinline__ void e4m3x4_h4_s8(uint32_t w, uint32_t& lo, uint32_t&
 // exact in FP32 and a power of two moves through the sums and the rescales unrounded, so the output is S8 = false's
 // to the bit (ik2_kernels_test checks it); only the FP8 decode's own work changes.
 template <class KVT, bool S8 = false>
-__global__ void __launch_bounds__(kWaNW * 32, 4)
-attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
-                       int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
-                       const float* __restrict__ r_0, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
-                       int window, int n_split, float* __restrict__ o_part_0, float2* __restrict__ ml_part_0,
-                       int blk0, int tok_q = 0, int tok_r = 0, size_t tok_part = 0, int share_T = 0) {
+__device__ __forceinline__ void attn_decode_mma_body(
+    const uint16_t* __restrict__ q16_0, const KVT* __restrict__ kc, const KVT* __restrict__ vc, int kv_cap, int H,
+    int Hkv, const int* pos_d, int qpos, float qk_scale, const float* __restrict__ r_0,
+    const float* __restrict__ proj, int d_rel, bool rel4, int extent, int window, int n_split,
+    float* __restrict__ o_part_0, float2* __restrict__ ml_part_0, int blk0, int tok_q, int tok_r, size_t tok_part,
+    int share_T) {
     constexpr bool F8 = sizeof(KVT) == 1;
     // (share_T: the window's tokens, where attn_decode_mma_win_kernel is launched beside this one - it takes the
     //  windows whose tokens' warps have the same steps, this one the others)
@@ -1857,6 +1907,28 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
         if (gr == 0) ml_part[(size_t) w * H + g * R + qb] = make_float2(mb, lb);
     }
 }
+template <class KVT, bool S8 = false>
+__global__ void __launch_bounds__(kWaNW * 32, 4)
+attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
+                       int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
+                       const float* __restrict__ r_0, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
+                       int window, int n_split, float* __restrict__ o_part_0, float2* __restrict__ ml_part_0,
+                       int blk0, int tok_q = 0, int tok_r = 0, size_t tok_part = 0, int share_T = 0) {
+    attn_decode_mma_body<KVT, S8>(q16_0, kc, vc, kv_cap, H, Hkv, pos_d, qpos, qk_scale, r_0, proj, d_rel, rel4, extent,
+                                  window, n_split, o_part_0, ml_part_0, blk0, tok_q, tok_r, tok_part, share_T);
+}
+template <class KVT, class Tab, bool S8 = false>
+__global__ void __launch_bounds__(kWaNW * 32, 4)
+attn_decode_mma_par_kernel(const uint16_t* __restrict__ q16_0, Tab kv, int kv_cap, int H, int Hkv, const int* pos_d,
+                           float qk_scale, const float* __restrict__ r_0, const float* __restrict__ proj, int d_rel,
+                           bool rel4, int extent, int window, int n_split, float* __restrict__ o_part_0,
+                           float2* __restrict__ ml_part_0, int tok_q, int tok_r, size_t tok_part) {
+    const int tz = blockIdx.z;
+    const KVT* __restrict__ kc = (const KVT*) pick8(kv.kc, tz);
+    const KVT* __restrict__ vc = (const KVT*) pick8(kv.vc, tz);
+    attn_decode_mma_body<KVT, S8>(q16_0, kc, vc, kv_cap, H, Hkv, pos_d, 0, qk_scale, r_0, proj, d_rel, rel4, extent,
+                                  window, n_split, o_part_0, ml_part_0, 0, tok_q, tok_r, tok_part, 0);
+}
 // the warps merged with the sink: out [H][D] (times v_inv: an FP8 cache's V scale; times the sigmoid of gate [H][D]
 // if given; out16: an FP16 copy); a block a head, D threads.  A warp's weight (the exp2 of its max less the overall
 // one) is found once and kept in shared memory.
@@ -1936,19 +2008,13 @@ __device__ __noinline__ float rel_dot_v70(const float* pj, const float* rh, int 
     return bb;
 }
 template <class KVT>
-__global__ void __launch_bounds__(kWaNW * 32, 2)   // (a step's loads at once in the registers)
-attn_decode_v70_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
-                       int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
-                       const float* __restrict__ r, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
-                       int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part,
-                       int blk0) {
+__device__ __forceinline__ void attn_decode_v70_body(
+    const uint16_t* __restrict__ q16, const KVT* __restrict__ kc, const KVT* __restrict__ vc, int kv_cap, int H,
+    int Hkv, int qpos, float qk_scale, const float* __restrict__ r, const float* __restrict__ proj, int d_rel,
+    bool rel4, int extent, int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part, int blk0,
+    uint16_t* qs, uint16_t* ps_all, float* rs, float* pj_all) {
     constexpr bool F8 = sizeof(KVT) == 1;
     constexpr int kQl = kFaD + 8, kPl = 40;   // (row pads: the quad pairs' reads without bank conflicts)
-    MAYA_SHARED(__align__(16) uint16_t, qs, 8 * kQl);             // the heads' q, zero rows past R
-    MAYA_SHARED(__align__(16) uint16_t, ps_all, kWaNW * 8 * kPl);   // a warp's P of a step: [head][32 keys]
-    MAYA_SHARED(__align__(16) float, rs, 8 * kRelSm);                // the heads' r (zeros past R and past d_rel)
-    MAYA_SHARED(__align__(16) float, pj_all, kWaNW * 32 * kRelSm);   // a warp's distance-table rows of a step
-    if (pos_d) qpos = *pos_d;
     const int lane = threadIdx.x & 31, j = lane & 3, hi = lane >> 4, qp = (lane >> 2) & 3, nl = j + 4 * hi;
     const int g = blockIdx.x, R = H / Hkv, KD = Hkv * kFaD;
     const bool rel_sm = d_rel <= kRelSm;
@@ -2174,15 +2240,51 @@ attn_decode_v70_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
         if (qp == 0 && hi == 0 && (j & 1) == 0) ml_part[(size_t) w * H + h] = make_float2(mx[sl], ls[sl]);
     }
 }
+template <class KVT>
+__global__ void __launch_bounds__(kWaNW * 32, 2)   // (a step's loads at once in the registers)
+attn_decode_v70_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
+                       int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
+                       const float* __restrict__ r, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
+                       int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part,
+                       int blk0) {
+    constexpr int kQl = kFaD + 8, kPl = 40;   // (row pads: the quad pairs' reads without bank conflicts)
+    MAYA_SHARED(__align__(16) uint16_t, qs, 8 * kQl);             // the heads' q, zero rows past R
+    MAYA_SHARED(__align__(16) uint16_t, ps_all, kWaNW * 8 * kPl);   // a warp's P of a step: [head][32 keys]
+    MAYA_SHARED(__align__(16) float, rs, 8 * kRelSm);                // the heads' r (zeros past R and past d_rel)
+    MAYA_SHARED(__align__(16) float, pj_all, kWaNW * 32 * kRelSm);   // a warp's distance-table rows of a step
+    if (pos_d) qpos = *pos_d;
+    attn_decode_v70_body<KVT>(q16, kc, vc, kv_cap, H, Hkv, qpos, qk_scale, r, proj, d_rel, rel4, extent, window,
+                              n_split, o_part, ml_part, blk0, qs, ps_all, rs, pj_all);
+}
+template <class KVT, class Tab>
+__global__ void __launch_bounds__(kWaNW * 32, 2)
+attn_decode_v70_par_kernel(const uint16_t* __restrict__ q16, Tab kv, int kv_cap, int H, int Hkv, const int* pos_d,
+                           float qk_scale, const float* __restrict__ r, const float* __restrict__ proj, int d_rel,
+                           bool rel4, int extent, int window, int n_split, float* __restrict__ o_part,
+                           float2* __restrict__ ml_part, int tok_q, int tok_r, size_t tok_part) {
+    constexpr int kQl = kFaD + 8, kPl = 40;
+    MAYA_SHARED(__align__(16) uint16_t, qs, 8 * kQl);
+    MAYA_SHARED(__align__(16) uint16_t, ps_all, kWaNW * 8 * kPl);
+    MAYA_SHARED(__align__(16) float, rs, 8 * kRelSm);
+    MAYA_SHARED(__align__(16) float, pj_all, kWaNW * 32 * kRelSm);
+    const int tz = blockIdx.z;
+    const KVT* __restrict__ kc = (const KVT*) pick8(kv.kc, tz);
+    const KVT* __restrict__ vc = (const KVT*) pick8(kv.vc, tz);
+    q16 += (size_t) tz * tok_q;
+    r += (size_t) tz * tok_r;
+    o_part += (size_t) tz * tok_part;
+    ml_part = (float2*) ((float*) ml_part + (size_t) tz * tok_part);
+    attn_decode_v70_body<KVT>(q16, kc, vc, kv_cap, H, Hkv, pos_d[tz], qk_scale, r, proj, d_rel, rel4, extent, window,
+                              n_split, o_part, ml_part, 0, qs, ps_all, rs, pj_all);
+}
 // attn_decode_mma_combine_kernel for attn_decode_v70's partials: the warps that had keys (wa_used_v70) only
-__global__ void attn_decode_v70_combine_kernel(const float* __restrict__ o_part, const float2* __restrict__ ml_part,
-                                               int n_split, int H, const float* __restrict__ sink, float v_inv,
-                                               const int* pos_d, int qpos, int window, const float* __restrict__ gate,
-                                               float* out, uint16_t* out16) {
-    MAYA_SHARED_DYN(float, cm_sm);
+__device__ __forceinline__ void attn_decode_v70_combine_body(const float* __restrict__ o_part,
+                                                             const float2* __restrict__ ml_part, int n_split, int H,
+                                                             const float* __restrict__ sink, float v_inv, int qpos,
+                                                             int window, const float* __restrict__ gate, float* out,
+                                                             uint16_t* out16, float* cm_sm) {
     float* red = cm_sm;         // [kFaD] the block's reductions
     float* cw = cm_sm + kFaD;   // [n_split * kWaNW] the warps' weights
-    if (pos_d) qpos = *pos_d;
     int k_lo, n_steps, per;
     const int n_used = wa_used_v70(qpos, window, n_split * kWaNW, k_lo, n_steps, per);
     const int h = blockIdx.x, d = threadIdx.x;
@@ -2205,6 +2307,29 @@ __global__ void attn_decode_v70_combine_kernel(const float* __restrict__ o_part,
     if (gate) res = res * (1.0f / (1.0f + expf(-gate[(size_t) h * kFaD + d])));
     out[(size_t) h * kFaD + d] = res;
     if (out16) out16[(size_t) h * kFaD + d] = f2h(res);
+}
+__global__ void attn_decode_v70_combine_kernel(const float* __restrict__ o_part, const float2* __restrict__ ml_part,
+                                               int n_split, int H, const float* __restrict__ sink, float v_inv,
+                                               const int* pos_d, int qpos, int window, const float* __restrict__ gate,
+                                               float* out, uint16_t* out16) {
+    MAYA_SHARED_DYN(float, cm_sm);
+    if (pos_d) qpos = *pos_d;
+    attn_decode_v70_combine_body(o_part, ml_part, n_split, H, sink, v_inv, qpos, window, gate, out, out16, cm_sm);
+}
+__global__ void attn_decode_v70_combine_par_kernel(const float* __restrict__ o_part,
+                                                   const float2* __restrict__ ml_part, int n_split, int H,
+                                                   const float* __restrict__ sink, float v_inv, const int* pos_d,
+                                                   int window, const float* __restrict__ gate, float* out,
+                                                   uint16_t* out16, size_t tok_part, int tok_gate) {
+    MAYA_SHARED_DYN(float, cm_sm);
+    const int tz = blockIdx.z;
+    o_part += (size_t) tz * tok_part;
+    ml_part = (const float2*) ((const float*) ml_part + (size_t) tz * tok_part);
+    sink += (size_t) tz * H;
+    if (gate) gate += (size_t) tz * tok_gate;
+    out += (size_t) tz * H * kFaD;
+    if (out16) out16 += (size_t) tz * H * kFaD;
+    attn_decode_v70_combine_body(o_part, ml_part, n_split, H, sink, v_inv, pos_d[tz], window, gate, out, out16, cm_sm);
 }
 
 // ---- Volta (sm_70): a prompt chunk's attention on a full layer (no window) on mma.m8n8k4.  A block: kPaNW
@@ -7750,9 +7875,8 @@ __global__ void experts_down_mem_kernel(const uint8_t* const* blob, const int* n
 }
 
 // route() for a window, a block of E threads a token (route_token_kernel's picks: the same weights to the bit)
-__global__ void route_rows_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K,
-                                  float scale, int* top, float* w) {
-    MAYA_SHARED_DYN(float, rr_sm);
+__device__ __forceinline__ void route_rows_body(const float* __restrict__ logits, const float* __restrict__ bias, int E,
+                                                int K, float scale, int* top, float* w, float* rr_sm) {
     float* val = rr_sm;
     uint32_t* picked = (uint32_t*) (rr_sm + E);
     float* sig = (float*) (picked + (blockDim.x >> 5));
@@ -7782,6 +7906,25 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
     }
     __syncthreads();
     if (pick) top[(size_t) t * K + pos] = e, w[(size_t) t * K + pos] = sl / (sig[K] + 1e-20f) * scale;
+}
+__global__ void route_rows_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K,
+                                  float scale, int* top, float* w) {
+    MAYA_SHARED_DYN(float, rr_sm);
+    route_rows_body(logits, bias, E, K, scale, top, w, rr_sm);
+}
+__global__ void route_rows_limbs_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K,
+                                        float scale, int* top, float* w, const float* __restrict__ x, int C,
+                                        uint16_t* limbs) {
+    MAYA_SHARED_DYN(float, rr_sm);
+    route_rows_body(logits, bias, E, K, scale, top, w, rr_sm);
+    // (after the last barrier: every thread may walk the row. Same hi/lo as f16_limbs_rows_kernel.)
+    const int t = blockIdx.x;
+    uint16_t* dst = limbs + ((size_t) t * 2) * C;
+    const float* xt = x + (size_t) t * C;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        const uint16_t hi = f2h(xt[c]);
+        dst[c] = hi, dst[C + c] = f2h(xt[c] - h2f(hi));
+    }
 }
 
 // a lane's part of a Q8_0 block of its two rows (34 bytes: the FP16 scale, 32 int8): the scales, and the values
@@ -10071,6 +10214,32 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y);
     check("prep_qkv_r_fp8_at");
 }
+// T slots, one launch. k_in / v_in / q / r are packed with the strides given (the one-token call passes the slot's
+// own row and a stride of 0, which the impl turns into H * D). Each slot's cache is the struct, by value.
+void prep_qkv_r_fp8_par(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld, ParKvPtrs8 kv,
+                        const float* q_clip, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
+                        const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y) {
+    if (T <= 0) return;
+    MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s,
+                prep_qkv_r_par_kernel<uint8_t, ParKvPtrs8>)(
+        q, q_ld, k_in, v_in, r, r_ld, kv, q_clip, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, log_scale,
+        alpha, n_floor, kv_cap, k_scale, v_scale, q16, sink_w, sink_x, sink_k, sink_y);
+    check("prep_qkv_r_fp8_par");
+}
+void prep_qkv_r_f16_par(float* q, int q_ld, const float* k_in, const float* v_in, float* r, int r_ld, ParKvPtrs16 kv,
+                        const float* q_clip, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
+                        const float* sink_x, int sink_k, float* sink_y) {
+    if (T <= 0) return;
+    MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s,
+                prep_qkv_r_par_kernel<uint16_t, ParKvPtrs16>)(
+        q, q_ld, k_in, v_in, r, r_ld, kv, q_clip, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, log_scale,
+        alpha, n_floor, kv_cap, 1.0f, 1.0f, q16, sink_w, sink_x, sink_k, sink_y);
+    check("prep_qkv_r_f16_par");
+}
 
 void attn_decode_f16_at(const float* q, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
@@ -10185,6 +10354,97 @@ void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink,
                          int phase) {
     attn_decode_mma_impl(q16, r, sink, kc, vc, kv_cap, H, Hkv, pos, qpos, n_split, qk_scale, v_inv_scale, proj, d_rel,
                          extent, window, scratch, out, gate, out16, s, blk0, nblk, phase);
+}
+// T slots, one score launch and one combine. Each slot's blocks and its reduction are the one-token kernel's
+// (grid z is the slot; scratch holds T parts). Not the shared-window kernel: the slots do not share a cache.
+static void attn_decode_mma_par_fp8(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                                    ParKvPtrs8 kv, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
+                                    float qk_scale, float v_inv, const float* proj, int d_rel, int extent, int window,
+                                    float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                                    cudaStream_t s) {
+    if (T < 1) return;
+    if (T > 8 || H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) {
+        std::fprintf(stderr, "ik2::k::attn_decode_mma_par: %d heads on %d, %d splits, a cache of %d, %d slots\n", H,
+                     Hkv, n_split, kv_cap, T);
+        std::abort();
+    }
+    const size_t part = attn_decode_mma_scratch(H, n_split);
+    float* o_part = scratch;
+    float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * H * kFaD);
+    const bool rel4 = d_rel % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0 && r_ld % 4 == 0;
+    const dim3 grid((unsigned) Hkv, (unsigned) n_split, (unsigned) T);
+    if (arch_class() == 70)
+        MAYA_LAUNCH(grid, kWaNW * 32, s, attn_decode_v70_par_kernel<uint8_t, ParKvPtrs8>)(
+            q16, kv, kv_cap, H, Hkv, pos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part, ml_part,
+            q_ld, r_ld, part);
+#if defined(MAYA_USE_HIP)
+    else if (g_mma_s8)
+        MAYA_LAUNCH(grid, kWaNW * 32, s, attn_decode_mma_par_kernel<uint8_t, ParKvPtrs8, true>)(
+            q16, kv, kv_cap, H, Hkv, pos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part, ml_part,
+            q_ld, r_ld, part);
+#endif
+    else
+        MAYA_LAUNCH(grid, kWaNW * 32, s, attn_decode_mma_par_kernel<uint8_t, ParKvPtrs8>)(
+            q16, kv, kv_cap, H, Hkv, pos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part, ml_part,
+            q_ld, r_ld, part);
+    check("attn_decode_mma_par");
+    const float vmul = arch_class() == 70 ? 256.0f : (g_mma_s8 ? 256.0f : 1.0f);
+    const size_t smem = (size_t) (kFaD + n_split * kWaNW) * sizeof(float);
+    if (arch_class() == 70)
+        MAYA_LAUNCH_DYN(dim3((unsigned) H, 1, (unsigned) T), kFaD, smem, s, attn_decode_v70_combine_par_kernel)(
+            o_part, ml_part, n_split, H, sink, v_inv * vmul, pos, window, gate, out, out16, part, gate_ld);
+    else
+        MAYA_LAUNCH_DYN(dim3((unsigned) H, 1, (unsigned) T), kFaD, smem, s, attn_decode_mma_combine_kernel)(
+            o_part, ml_part, n_split, H, sink, v_inv * vmul, pos, 0, window, gate, out, out16, part, gate_ld);
+    check("attn_decode_mma_par (combine)");
+}
+static void attn_decode_mma_par_f16(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                                    ParKvPtrs16 kv, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
+                                    float qk_scale, const float* proj, int d_rel, int extent, int window,
+                                    float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                                    cudaStream_t s) {
+    if (T < 1) return;
+    if (T > 8 || H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) {
+        std::fprintf(stderr, "ik2::k::attn_decode_mma_par: %d heads on %d, %d splits, a cache of %d, %d slots\n", H,
+                     Hkv, n_split, kv_cap, T);
+        std::abort();
+    }
+    const size_t part = attn_decode_mma_scratch(H, n_split);
+    float* o_part = scratch;
+    float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * H * kFaD);
+    const bool rel4 = d_rel % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0 && r_ld % 4 == 0;
+    const dim3 grid((unsigned) Hkv, (unsigned) n_split, (unsigned) T);
+    if (arch_class() == 70)
+        MAYA_LAUNCH(grid, kWaNW * 32, s, attn_decode_v70_par_kernel<uint16_t, ParKvPtrs16>)(
+            q16, kv, kv_cap, H, Hkv, pos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part, ml_part,
+            q_ld, r_ld, part);
+    else
+        MAYA_LAUNCH(grid, kWaNW * 32, s, attn_decode_mma_par_kernel<uint16_t, ParKvPtrs16>)(
+            q16, kv, kv_cap, H, Hkv, pos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part, ml_part,
+            q_ld, r_ld, part);
+    check("attn_decode_mma_par");
+    const size_t smem = (size_t) (kFaD + n_split * kWaNW) * sizeof(float);
+    if (arch_class() == 70)
+        MAYA_LAUNCH_DYN(dim3((unsigned) H, 1, (unsigned) T), kFaD, smem, s, attn_decode_v70_combine_par_kernel)(
+            o_part, ml_part, n_split, H, sink, 1.0f, pos, window, gate, out, out16, part, gate_ld);
+    else
+        MAYA_LAUNCH_DYN(dim3((unsigned) H, 1, (unsigned) T), kFaD, smem, s, attn_decode_mma_combine_kernel)(
+            o_part, ml_part, n_split, H, sink, 1.0f, pos, 0, window, gate, out, out16, part, gate_ld);
+    check("attn_decode_mma_par (combine)");
+}
+void attn_decode_mma_fp8_par(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKvPtrs8 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             float v_inv, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s) {
+    attn_decode_mma_par_fp8(q16, q_ld, r, r_ld, sink, kv, kv_cap, H, Hkv, pos, T, n_split, qk_scale, v_inv, proj,
+                            d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+}
+void attn_decode_mma_f16_par(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                             ParKvPtrs16 kv, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
+                             float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s) {
+    attn_decode_mma_par_f16(q16, q_ld, r, r_ld, sink, kv, kv_cap, H, Hkv, pos, T, n_split, qk_scale, proj, d_rel,
+                            extent, window, scratch, out, gate, gate_ld, out16, s);
 }
 // attn_decode_mma for the T tokens of a window in two launches: every token's blocks the one-token launch's (its
 // partials in its own part of scratch), so each token's output is attn_decode_mma's to the bit.  false: not here
@@ -10551,15 +10811,20 @@ void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq,
 }
 
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
-                cudaStream_t s) {
+                cudaStream_t s, const float* x, int C, uint16_t* limbs) {
     if (T <= 0) return;
     if (E > 1024 || K > E || K > kRouteMax) {
         route(logits, bias, T, E, K, scale, top, w, s);
+        if (limbs && x) f16_limbs_rows(x, T, C, limbs, s);
         return;
     }
     const unsigned nt = (unsigned) ((E + 31) / 32 * 32);
-    MAYA_LAUNCH_DYN((unsigned) T, nt, (size_t) (E + nt / 32 + K + 1) * sizeof(float), s, route_rows_kernel)(logits, bias, E, K,
-                                                                                               scale, top, w);
+    const size_t smem = (size_t) (E + nt / 32 + K + 1) * sizeof(float);
+    if (limbs && x)
+        MAYA_LAUNCH_DYN((unsigned) T, nt, smem, s, route_rows_limbs_kernel)(logits, bias, E, K, scale, top, w, x, C,
+                                                                            limbs);
+    else
+        MAYA_LAUNCH_DYN((unsigned) T, nt, smem, s, route_rows_kernel)(logits, bias, E, K, scale, top, w);
     check("route_rows");
 }
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
