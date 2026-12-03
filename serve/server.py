@@ -2697,6 +2697,11 @@ def engine_args(cfg: dict) -> list[str]:
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
+    # (the engine's split gate reads --gpus: maya-ik2 with the config's "gpu": [0,1] ran with the
+    #  default --gpus 1 and never reached check_hardware's AMD two-card NOTE. Write the count of
+    #  the config's "gpu" into the args (single source of truth); an explicit --gpus in the args wins.)
+    if models.family(cfg) == "ik2" and len(gpu_list(cfg)) >= 2 and "--gpus" not in args:
+        args += ["--gpus", str(len(gpu_list(cfg)))]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
     # conversation leaves nothing and the first prompt fails with "the prompt path's room ... out of memory"

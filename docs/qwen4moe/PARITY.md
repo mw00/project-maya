@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 19, serve/models.py 52.
 
 Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 
@@ -532,7 +532,7 @@ Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2
 
 - Flags: `--layer-split` (maya, ds4, mm3, hy4, ling), `--split-device` (maya)
 - docs/SETTINGS.md: 6 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`
-- Branches: 6 in `serve/server.py:engine_args`, `serve/server.py:main`
+- Branches: 7 in `serve/server.py:engine_args`, `serve/server.py:main`
 
 ### ling-ab
 
@@ -2542,6 +2542,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `<masked>Engine.set_context` | `"--ctx" in args[:-1] and Path(str(exe)).name.startswith("maya-ling") [program]` | ling | server-family |
 | `serve/server.py` | `vision_plan` | `models.family(cfg) != "ik2" [family]` | ik2 | vision |
 | `serve/server.py` | `engine_args` | `len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling") [family]` | ik2, ling | layer-split |
+| `serve/server.py` | `engine_args` | `models.family(cfg) == "ik2" and len(gpu_list(cfg)) >= 2 and "--gpus" not in args [family]` | ik2 | layer-split |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "glm" [family]` | maya | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "hy4" [family]` | hy4 | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []) [family]` | ik2 | server-family |
