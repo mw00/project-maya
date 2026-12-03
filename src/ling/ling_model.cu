@@ -620,10 +620,30 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.numa_node = sys::gpu_numa_node(bus_id);
         }
         if (gp.numa_node < 0 && !cpu_topo_.node_ids.empty()) gp.numa_node = cpu_topo_.node_ids[0];
-        const int m0 = (n_moe * gi) / ngpu;
-        const int m1 = (n_moe * (gi + 1)) / ngpu;
-        gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
-        gp.l1 = c.n_dense_lead + m1;
+        if (!o_.layer_split.empty()) {
+            if (o_.layer_split.size() != (size_t) ngpu) {
+                throw std::runtime_error("maya-ling: --layer-split count (" + std::to_string(o_.layer_split.size()) +
+                                         ") must match GPU count (" + std::to_string(ngpu) + ")");
+            }
+            int sum = 0;
+            for (int v : o_.layer_split) {
+                if (v < 1) throw std::runtime_error("maya-ling: --layer-split entries must be >= 1");
+                sum += v;
+            }
+            if (sum != c.n_layers) {
+                throw std::runtime_error("maya-ling: --layer-split sum (" + std::to_string(sum) +
+                                         ") must equal model layers (" + std::to_string(c.n_layers) + ")");
+            }
+            int cur = 0;
+            for (int k = 0; k < gi; ++k) cur += o_.layer_split[(size_t) k];
+            gp.l0 = cur;
+            gp.l1 = cur + o_.layer_split[(size_t) gi];
+        } else {
+            const int m0 = (n_moe * gi) / ngpu;
+            const int m1 = (n_moe * (gi + 1)) / ngpu;
+            gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
+            gp.l1 = c.n_dense_lead + m1;
+        }
     }
     if (ngpu > 1) {
         std::ostringstream go;
@@ -633,6 +653,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         std::fprintf(stderr, "ling gpus: order=[%s] auto_sort=%s\n", go.str().c_str(),
                      o_.auto_sort_gpus ? "on" : "off");
+        if (!o_.layer_split.empty()) {
+            std::ostringstream ls;
+            for (int gi = 0; gi < ngpu; ++gi) {
+                if (gi > 0) ls << " ";
+                ls << "GPU" << gpus_[(size_t) gi].dev << ":" << gpus_[(size_t) gi].l0 << "-" << (gpus_[(size_t) gi].l1 - 1);
+            }
+            std::fprintf(stderr, "ling layer-split: %s\n", ls.str().c_str());
+        }
     }
     if (cpu_topo_.numa_nodes > 1) {
         std::ostringstream nm;
@@ -1222,7 +1250,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     const uint64_t avail_ram = hy4::ram_available();
     const uint64_t total_ram = hy4::ram_total();
-    const uint64_t ram_spare = 8ULL << 30;
+    uint64_t ram_spare = 8ULL << 30;   // RAM left to the OS; MAYA_LING_RAM_HEADROOM_GB (GiB) overrides it
+    bool ram_spare_set = false;
+    if (const char* hs = std::getenv("MAYA_LING_RAM_HEADROOM_GB")) {
+        const double hg = std::atof(hs);
+        if (hg >= 0.0) {
+            ram_spare = (uint64_t) (hg * (double) (1ULL << 30));
+            ram_spare_set = true;
+        }
+    }
     uint64_t ram_budget_bytes = (avail_ram > ram_spare) ? (avail_ram - ram_spare) : 0ULL;
     if (o_.ram_cap_gib >= 0.0) {
         const uint64_t cap_b = (uint64_t) (o_.ram_cap_gib * (double) (1ULL << 30));
@@ -1314,8 +1350,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     const double est_vram_frac =
         total_experts > 0 ? (double) total_vram_experts / (double) total_experts : 1.0;
     const uint64_t ram_headroom = std::max<uint64_t>(8ULL << 30, total_ram / 10);
+    // (the host tier is already allocated: pinning it takes no more RAM - with MAYA_LING_RAM_HEADROOM_GB set, the
+    //  whole tier may be pinned so --offload mix/gpu and auto's calibration can use it instead of the CPU lane only)
     const uint64_t host_pin_cap =
-        (avail_ram > ram_headroom)
+        ram_spare_set ? (avail_ram > ram_spare ? avail_ram - ram_spare : 0ULL)
+        : (avail_ram > ram_headroom)
             ? std::min<uint64_t>(avail_ram - ram_headroom, (uint64_t) (0.75 * (double) avail_ram))
             : 0ULL;
     const bool mode_uses_pin = !any_ssd && (o_.offload == OffloadMode::kGpu || o_.offload == OffloadMode::kMix ||
