@@ -11739,7 +11739,8 @@ def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = Fa
 def hy4_intel_wsl(a, d: Path, files: list, models: Path, quant: str, layout: str) -> tuple:
     """Hy4-Flash on Intel under WSL2: a model folder on a Windows drive (/mnt/c ...) is read through WSL's file
     sharing, several times slower than the Linux disk - and the engine reads its experts from the trunk while it
-    answers.  The files are copied once to the models folder on the Linux disk (asked; --yes copies), the trunk first;
+    answers.  The files are copied once to the models folder on the Linux disk (asked; --yes copies), the trunk first,
+    the size's DFly2 drafter with them where the folder has it;
     a file there is no room for (the n-gram table: a few rows a token) is linked to the Windows copy instead.  The pack
     is then made in that folder (its model folder line is the Linux one).  (folder, files) to go on with."""
     if not S.is_wsl() or not S.wsl_windows_drive(d):
@@ -11751,8 +11752,10 @@ def hy4_intel_wsl(a, d: Path, files: list, models: Path, quant: str, layout: str
              f"own disk - for {name}, use a folder in Linux: {ME} --setup --models-dir ~/maya-models")
         return d, files
     srcs = [Path(f) for f in files]
+    e = hy4_dfly2_entry(quant)   # (the size's DFly2 drafter beside them: taken along, not downloaded again)
+    more = [d / e["name"]] if e and (d / e["name"]).is_file() else []
     same = lambda s: (dst / s.name).exists() and (dst / s.name).stat().st_size == s.stat().st_size  # noqa: E731
-    todo = [s for s in srcs if not same(s)]
+    todo = [s for s in srcs + more if not same(s)]
     if not todo:
         ok(f"{name}: the copy on the Linux disk is used ({dst}), not the files on the Windows drive")
         return dst, [dst / s.name for s in srcs]

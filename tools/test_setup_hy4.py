@@ -1378,6 +1378,13 @@ class IntelWsl(unittest.TestCase):
         self.assertEqual(a.model_dir, str(self.dst))                  # (the pack's model folder line: the Linux one)
         warn.assert_not_called(), link.assert_not_called()
 
+    def test_the_drafter_beside_them_is_taken_along(self):
+        dr = self.win / maya.hy4_dfly2_entry("maya-xs")["name"]
+        dr.write_bytes(b"drafter")
+        a, got, _, copy, _, _, _ = self.run_wsl(pick=0)
+        self.assertEqual([c.args for c in copy.call_args_list], [([f], self.dst) for f in self.files + [dr]])
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))   # (the set's files only)
+
     def test_no_room_links_to_the_windows_copy(self):
         a, got, _, copy, _, warn, link = self.run_wsl(free_gb=50.0)  # (under a file + the spare kept free)
         copy.assert_not_called()
