@@ -2040,23 +2040,55 @@ __global__ void exl3_plan_kernel(const int* top, int n, const uint8_t* const* ta
     if (i < n) plan[i] = tab[top[i]];
 }
 // a window's groups (group_route's: blob / n / row [g][kGroupMax], groups past the last n = 0) as win_experts takes
-// them: gptr [G], gstart [G + 1], gent (the entries t K + k), *ng = G - one thread, S <= 64
+// them: gptr [G], gstart [G + 1], gent (the entries t K + k), *ng = G - one warp, S <= 64: lane l the groups l and
+// l + 32, their starts a warp scan of the counts (one thread walking them took ~12 us a visit)
 __global__ void exl3_groups_kernel(const uint8_t* const* blob, const int* n, const int* row, int S, int gmax,
                                    unsigned long long* gptr, int* gstart, int* gent, int* ng) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    int G = 0, at = 0;
-    for (int g = 0; g < S; ++g) {
-        const int m = n[g];
-        if (m <= 0) break;
-        gptr[G] = (unsigned long long) blob[g];
-        gstart[G] = at;
-        for (int j = 0; j < m; ++j) gent[at + j] = row[g * gmax + j];
-        at += m, ++G;
+    const int lane = threadIdx.x;
+    if (blockIdx.x != 0 || lane >= 32) return;
+    const int g0 = lane, g1 = lane + 32;
+    const int m0 = g0 < S ? n[g0] : 0, m1 = g1 < S ? n[g1] : 0;
+    // G: the first group without entries (or S)
+    const unsigned e0 = __ballot_sync(0xffffffffu, g0 < S && m0 <= 0), e1 = __ballot_sync(0xffffffffu, g1 < S && m1 <= 0);
+    const int G = e0 ? __ffs(e0) - 1 : e1 ? 32 + __ffs(e1) - 1 : S;
+    const int c0 = g0 < G ? m0 : 0, c1 = g1 < G ? m1 : 0;
+    int s0 = c0, s1 = c1;   // inclusive scans
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int t0 = __shfl_up_sync(0xffffffffu, s0, o), t1 = __shfl_up_sync(0xffffffffu, s1, o);
+        if (lane >= o) s0 += t0, s1 += t1;
     }
-    gstart[G] = at;
-    *ng = G;
+    const int tot0 = __shfl_sync(0xffffffffu, s0, 31);
+    const int at0 = s0 - c0, at1 = tot0 + s1 - c1;
+    if (g0 < G) {
+        gptr[g0] = (unsigned long long) blob[g0], gstart[g0] = at0;
+        for (int j = 0; j < c0; ++j) gent[at0 + j] = row[g0 * gmax + j];
+    }
+    if (g1 < G) {
+        gptr[g1] = (unsigned long long) blob[g1], gstart[g1] = at1;
+        for (int j = 0; j < c1; ++j) gent[at1 + j] = row[g1 * gmax + j];
+    }
+    const int total = tot0 + __shfl_sync(0xffffffffu, s1, 31);
+    if (lane == 0) gstart[G] = total, *ng = G;
+}
+// FP16 rows [nblk * 32 values] as planar Q8_0 (q [..] int8, d [nblk] FP16 scales): llama.cpp's quantize_row_q8_0 per
+// 32 values (an EXL3 head's decode for the drafter, read as a GGUF's Q8_0 head is) - one warp a block
+__global__ void f16_to_q8p_kernel(const uint16_t* __restrict__ x, size_t nblk, int8_t* __restrict__ q,
+                                  uint16_t* __restrict__ d) {
+    const size_t b = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (b >= nblk) return;
+    const float v = __half2float(__ushort_as_half(x[b * 32 + lane]));
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float dd = a / 127.0f, id = dd != 0.0f ? 1.0f / dd : 0.0f;
+    q[b * 32 + lane] = (int8_t) roundf(v * id);
+    if (lane == 0) d[b] = __half_as_ushort(__float2half(dd));
 }
 #endif
+int8_t* g_x3_hq8 = nullptr;     // (an EXL3 head with drafting: its decode as planar Q8_0, the drafter's head)
+uint16_t* g_x3_hq8d = nullptr;
 
 // The pictures of the request running (GENI): the image encoder's rows (maya-vision's SVE1 records, [n][C] F32), each
 // in place of one image token of the prompt - the model reads them as they are, without the embedding's norm.
@@ -12983,8 +13015,11 @@ int main(int argc, char** argv) {
                         "blocks, as without the drafter)\n", (size_t) c.n_rows * c.C * 2 / 1073741824.0);
         }
 #ifdef IK2_EXL3
-        if (!draft_head && !M.out_w.x3.empty()) {   // (an EXL3 head: an FP16 copy of its decode for the drafter's fold and
-                                                     //  base logits; the model's own logits from the EXL3 matrix)
+        // (an EXL3 head: its decode for the drafter's fold and base logits, as planar Q8_0 - read the way a GGUF's Q8_0
+        //  head is, half an FP16 copy's bytes a window, and the drafter's step then a CUDA graph; IK2_EXL3_DRAFT_F16=1:
+        //  an FP16 copy.  Either way only the drafts read it: the model's own logits come from the EXL3 head)
+        static const bool x3_f16 = getenv("IK2_EXL3_DRAFT_F16") && std::atoi(getenv("IK2_EXL3_DRAFT_F16"));
+        if (!draft_head && !M.out_w.x3.empty() && x3_f16) {
             draft_head = g_draft_head16 = dalloc<uint16_t>((size_t) c.n_rows * c.C);
             for (const auto& sg : M.out_w.x3) {
                 if (sg.f16) CU(cudaMemcpy(draft_head + (size_t) sg.r0 * c.C, sg.f16, (size_t) sg.n * c.C * 2, cudaMemcpyDeviceToDevice));
@@ -12993,9 +13028,36 @@ int main(int argc, char** argv) {
             CU(cudaStreamSynchronize(g_s));
             std::printf("drafter: an FP16 copy of the EXL3 head, %.2f GiB (the model's own logits: from the EXL3 head)\n",
                         (size_t) c.n_rows * c.C * 2 / 1073741824.0);
+        } else if (!draft_head && !M.out_w.x3.empty()) {
+            if (c.C % 32) die("--draft: an EXL3 head of width " + std::to_string(c.C) + " (not a multiple of 32)");
+            g_x3_hq8 = dalloc<int8_t>((size_t) c.n_rows * c.C);
+            g_x3_hq8d = dalloc<uint16_t>((size_t) c.n_rows * (c.C / 32));
+            constexpr int kChunk = 16384;   // (rows decoded at a time: a multiple of 128, the views' unit)
+            uint16_t* tmp = dalloc<uint16_t>((size_t) kChunk * c.C);
+            auto quant = [&](const uint16_t* src, size_t r0, size_t nr) {
+                const size_t nblk = nr * (c.C / 32);
+                f16_to_q8p_kernel<<<(unsigned) ((nblk * 32 + 255) / 256), 256, 0, g_s>>>(
+                    src, nblk, g_x3_hq8 + r0 * c.C, g_x3_hq8d + r0 * (c.C / 32));
+                CU(cudaGetLastError());
+            };
+            for (const auto& sg : M.out_w.x3) {
+                if (sg.f16) {
+                    quant(sg.f16, (size_t) sg.r0, (size_t) sg.n);
+                    continue;
+                }
+                for (int c0 = 0; c0 < sg.n; c0 += kChunk) {
+                    const int nc = std::min(kChunk, sg.n - c0);
+                    ik2::exl3::reconstruct_rows(ik2::exl3::view(sg.m, c0, nc), tmp, false, g_s);
+                    quant(tmp, (size_t) sg.r0 + c0, (size_t) nc);
+                }
+            }
+            CU(cudaStreamSynchronize(g_s));
+            cudaFree(tmp);
+            std::printf("drafter: the EXL3 head's decode as planar Q8_0, %.2f GiB (the model's own logits: from the EXL3 "
+                        "head)\n", ((size_t) c.n_rows * c.C + (size_t) c.n_rows * (c.C / 32) * 2) / 1073741824.0);
         }
 #endif
-        if (!draft_head && !M.out_w.q8) die("--draft: the output head is neither FP16 nor planar Q8_0");
+        if (!draft_head && !M.out_w.q8 && !g_x3_hq8) die("--draft: the output head is neither FP16 nor planar Q8_0");
         if (draft_head && !g_draft_head16) g_draft_head16 = draft_head;   // (an F16 head, an EXL3 pack's: read as it is)
         g_final_tap = c.n_pass == 1 ? 7 : 3;
         g_taps_ld = std::max(chunk, ik2::draft::kBlock);
@@ -13021,7 +13083,7 @@ int main(int argc, char** argv) {
         if (any_q6) k::q6k_cols_reserve();
     }
     {   // (the VRAM line's verify window: what the steps above took on GPU 0 beside the drafter's head copy)
-        const size_t head = g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0, f = free_on(0);
+        const size_t head = g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : g_x3_hq8 ? (size_t) c.n_rows * (c.C + c.C / 16) : 0, f = free_on(0);
         const size_t took = fr_plain0 > f ? fr_plain0 - f : 0;
         g_vparts[0].window = took > head ? took - head : 0;
     }
@@ -13413,8 +13475,10 @@ int main(int argc, char** argv) {
                     ik2::draft::fold(dr, draft_head, c.n_rows);
                 }
                 } else {
-                    ik2::draft::fold_q8(dr, M.out_w.q8, M.out_w.q8d, c.n_rows);
-                    ik2::draft::set_head_q8(dr, M.out_w.q8, M.out_w.q8d);
+                    const int8_t* hq = M.out_w.q8 ? M.out_w.q8 : g_x3_hq8;   // (an EXL3 head: its Q8_0 decode)
+                    const uint16_t* hd = M.out_w.q8 ? M.out_w.q8d : g_x3_hq8d;
+                    ik2::draft::fold_q8(dr, hq, hd, c.n_rows);
+                    ik2::draft::set_head_q8(dr, hq, hd);
                 }
                 }
             } catch (const std::exception& e) {
@@ -15000,7 +15064,7 @@ int main(int argc, char** argv) {
                 const VramParts V = !peer && d < 16 ? g_vparts[d] : VramParts{};
                 size_t dr_b = 0, act_b = V.act, win_b = V.window;
                 if (!peer && d == 0) {
-                    dr_b = (g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : 0) +
+                    dr_b = (g_draft_head16 ? (size_t) c.n_rows * c.C * 2 : g_x3_hq8 ? (size_t) c.n_rows * (c.C + c.C / 16) : 0) +
                            (drafter && g_drem.dev < 0 ? ik2::draft::bytes(drafter) : 0) +
                            (g_taps ? (size_t) (g_final_tap + 1) * g_taps_ld * c.C * 4 : 0);
                     for (const auto& st : g_offs.stage) act_b += (size_t) st.n * (st.sb + 8) + 4;
