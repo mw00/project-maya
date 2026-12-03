@@ -2287,9 +2287,24 @@ The line goes to the engine's log and, after `NOTE`, to the server, which prints
 token ids, no text. The comparisons run on the host (`scan_ms`: with ~670 slots in the folder, 0.4 ms at the median and
 1.4 ms at most over 217 requests); off, nothing is computed.
 
+With `MAYA_REUSE_CHECK=1` the server also says which turn of the rendered conversation `first_diff` and `reused` fall
+in, for example:
+
+```
+[maya] reuse-check: first_diff token 125161 = message #2 of 15 (role user, 98290 tokens into that message);
+    reused 26871 = message #2 (role user, 0 tokens into that message)
+```
+
+(one line in the log). The turns are the prompt as the template rendered it (DeepSeek's turn tokens), not the client's
+own messages: the tool results after an answer and the user message after them are one turn (`tool` when it opens
+with a tool result), and the last turn is the open answer. In an assistant turn, `reasoning` or `answer` says which
+side of its `</think>` the token is on. The server finds the turns before it sends the request (6.5 ms for a
+190K-token prompt).
+
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_REUSE_CHECK` | off | `1`: the engine's reuse-check line for each request (counts only) |
+| `MAYA_REUSE_CHECK` | off | `1` (the server; a run config's `env` can set it): the turn of the rendered DeepSeek conversation that the engine's `first_diff` and `reused` fall in (needs `MAYA_DS4_REUSE_CHECK=1` in the engine) |
 
 ## DeepSeek: tensor parallel groups of 3 with a GGUF pack (experimental)
 
