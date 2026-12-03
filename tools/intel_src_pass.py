@@ -296,7 +296,8 @@ LINE_PATCH = {
         (224, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
          "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
     ),
-    "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer)
+    "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
+        (2125, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
         (6130, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         (11421, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
     ),
