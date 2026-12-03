@@ -12,11 +12,12 @@
 #   q4tiny-split   MoE without PLE or MTP, HC 2, odd layer pattern from attention.recurrent_layers
 #                  (full_attention_interval left at the converter default 4, which disagrees),
 #                  ratio 8, every tensor separate, tied output, per-layer expert FF array,
-#                  conv kernel 3, extra hyper_connection.sinkhorn_iterations/epsilon keys
+#                  conv kernel 3, extra hyper_connection.sinkhorn_iterations/epsilon keys,
+#                  HC gammas stored 2-D [n_embd, hc] and ffn_gate_inp_shexp 1-D (both accepted)
 #   q4tiny-sparse  MoE + MTP, HC 4, layer pattern only from full_attention_interval (3),
 #                  top_k 8 so QSA selects blocks on short prompts, 16 experts / 4 used
-#   q4tiny-wide    MoE + PLE + MTP, every matrix row a multiple of 256 so llama-quantize can
-#                  produce every type; 45-bit PLE multipliers, no ple.image_token_id
+#   q4tiny-wide    MoE + PLE (layer 1) + MTP, every matrix row a multiple of 256 so llama-quantize
+#                  can produce every type; 45-bit PLE multipliers, no ple.image_token_id
 #   q4tiny-dense   expert_count 0: dense FFN; llama.cpp loads it, a Qwen4 MoE engine must refuse it
 #
 # Determinism: every tensor comes from a splitmix64 stream seeded with FNV-1a-64 of
@@ -24,10 +25,12 @@
 # scaled once in float64 and rounded to float32, so the files are byte-identical everywhere.
 """Generate the tiny Qwen4 MoE GGUF test files.
 
-    make_tiny_gguf.py [--out DIR] [--variant NAME|all] [--quantize] [--manifest FILE]
+    make_tiny_gguf.py [--out DIR] [--variant NAME|all] [--quantize] [--manifest FILE] [--check FILE]
 
 --quantize also runs llama-quantize on q4tiny-wide for every type in QUANT_TYPES
-(binary from --llama-quantize, $LLAMA_QUANTIZE or PATH); failures are reported, not fatal.
+(binary from --llama-quantize, $LLAMA_QUANTIZE or PATH); failures are reported (exit 3).
+--manifest writes the file names, sha256 and key hparams as JSON (tests/qwen4moe/tiny_manifest.json);
+--check compares the files just written with such a manifest (exit 4 on any difference).
 """
 
 from __future__ import annotations
@@ -67,7 +70,7 @@ VARIANTS: dict[str, dict] = {
         rope_theta=10000000.0, rms_eps=1e-6,
         n_expert=8, n_expert_used=2, ff_exp=32, ff_exp_array=False, ff_shexp=48, n_ff=96,
         conv=4, state=16, groups=2, dt_rank=4,
-        hc=4, hc_lr=8, hc_extra_keys=False,
+        hc=4, hc_lr=8, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
         idx_heads=2, idx_dim=32, top_k=131072, ratio=4,
         ple=dict(layer=0, ngram=3, heads_per_ngram=2, kernel=4,
                  multipliers=(0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB),
@@ -80,7 +83,7 @@ VARIANTS: dict[str, dict] = {
         rope_theta=1000000.0, rms_eps=1e-6,
         n_expert=4, n_expert_used=2, ff_exp=48, ff_exp_array=True, ff_shexp=32, n_ff=80,
         conv=3, state=16, groups=2, dt_rank=6,
-        hc=2, hc_lr=4, hc_extra_keys=True,
+        hc=2, hc_lr=4, hc_extra_keys=True, hc_norm_2d=True, shexp_gate_1d=True,
         idx_heads=3, idx_dim=16, top_k=131072, ratio=8,
         ple=None, tied=True, merges=(),
     ),
@@ -90,7 +93,7 @@ VARIANTS: dict[str, dict] = {
         rope_theta=10000000.0, rms_eps=1e-6,
         n_expert=16, n_expert_used=4, ff_exp=16, ff_exp_array=False, ff_shexp=32, n_ff=64,
         conv=4, state=32, groups=2, dt_rank=4,
-        hc=4, hc_lr=16, hc_extra_keys=False,
+        hc=4, hc_lr=16, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
         idx_heads=4, idx_dim=32, top_k=8, ratio=4,
         ple=None, tied=False, merges=CONVERTER_DEFAULT_MERGES,
     ),
@@ -100,9 +103,9 @@ VARIANTS: dict[str, dict] = {
         rope_theta=10000000.0, rms_eps=1e-6,
         n_expert=4, n_expert_used=2, ff_exp=256, ff_exp_array=False, ff_shexp=256, n_ff=512,
         conv=4, state=64, groups=2, dt_rank=4,
-        hc=2, hc_lr=256, hc_extra_keys=False,
+        hc=2, hc_lr=256, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
         idx_heads=2, idx_dim=64, top_k=131072, ratio=4,
-        ple=dict(layer=0, ngram=2, heads_per_ngram=1, kernel=4,
+        ple=dict(layer=1, ngram=2, heads_per_ngram=1, kernel=4,
                  multipliers=(0x1F3A5C7E9B1D, 0x0D2B4F6A8C9F),
                  vocab_sizes=(1021,), rows=1021, image_token=False),
         tied=False, merges=CONVERTER_DEFAULT_MERGES,
@@ -113,7 +116,7 @@ VARIANTS: dict[str, dict] = {
         rope_theta=10000000.0, rms_eps=1e-6,
         n_expert=0, n_expert_used=0, ff_exp=0, ff_exp_array=False, ff_shexp=0, n_ff=128,
         conv=4, state=16, groups=1, dt_rank=2,
-        hc=2, hc_lr=8, hc_extra_keys=False,
+        hc=2, hc_lr=8, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
         idx_heads=1, idx_dim=32, top_k=131072, ratio=4,
         ple=None, tied=False, merges=CONVERTER_DEFAULT_MERGES,
     ),
@@ -227,6 +230,10 @@ class Spec:
         def add(name: str, ne: tuple[int, ...], kind: str = "linear", gain: float = 1.0) -> None:
             out.append((name, tuple(int(x) for x in ne), kind, gain))
 
+        # the loader takes the HC mixer gammas as [n_embd, hc] with TENSOR_ALLOW_RESHAPE (element count
+        # only); the generator writes them flat like the 1-D norm weights, or 2-D in q4tiny-split
+        hc_norm = (D, H) if c["hc_norm_2d"] else (self.hc_dim,)
+
         add("token_embd.weight", (D, self.n_vocab), "embed", 2.0 if c["tied"] else 1.0)
         ple = c["ple"]
         if ple is not None:
@@ -235,7 +242,7 @@ class Spec:
         for il in range(self.n_all):
             p = f"blk.{il}."
             for mod in ("attn", "ffn"):
-                add(p + f"hc_{mod}_norm.weight", (self.hc_dim,), "norm")
+                add(p + f"hc_{mod}_norm.weight", hc_norm, "norm")
                 if self.merged(M_DOWN_INJECT):
                     add(p + f"hc_{mod}_down_inject.weight", (self.hc_dim, c["hc_lr"] + H))
                 else:
@@ -291,7 +298,7 @@ class Spec:
                     add(p + "ffn_gate_exps.weight", (D, ff, E))
                     add(p + "ffn_up_exps.weight", (D, ff, E))
                 add(p + "ffn_down_exps.weight", (ff, D, E))
-                add(p + "ffn_gate_inp_shexp.weight", (D, 1))
+                add(p + "ffn_gate_inp_shexp.weight", (D,) if c["shexp_gate_1d"] else (D, 1))
                 add(p + "ffn_gate_shexp.weight", (D, ffs))
                 add(p + "ffn_up_shexp.weight", (D, ffs))
                 add(p + "ffn_down_shexp.weight", (ffs, D))
@@ -303,7 +310,7 @@ class Spec:
                 add(p + "nextn.hc_head_down.weight", (self.hc_dim, c["hc_lr"]))
                 add(p + "nextn.hc_head_up.weight", (c["hc_lr"], self.hc_dim))
 
-        add("output_hc_norm.weight", (self.hc_dim,), "norm")
+        add("output_hc_norm.weight", hc_norm, "norm")
         add("output_hc_down.weight", (self.hc_dim, c["hc_lr"]))
         add("output_hc_up.weight", (c["hc_lr"], self.hc_dim))
         if not c["tied"]:
@@ -447,6 +454,8 @@ class Spec:
             ssm_conv_kernel=c["conv"], ssm_state=c["state"], ssm_groups=c["groups"], ssm_dt_rank=c["dt_rank"],
             ssm_inner=self.value_dim,
             hc=c["hc"], hc_low_rank=c["hc_lr"], hc_extra_keys=c["hc_extra_keys"],
+            hc_norm_layout="2-D [n_embd, hc]" if c["hc_norm_2d"] else "1-D [hc * n_embd]",
+            ffn_gate_inp_shexp_layout="1-D [n_embd]" if c["shexp_gate_1d"] else "2-D [n_embd, 1]",
             indexer_heads=c["idx_heads"], indexer_key_length=c["idx_dim"], indexer_top_k=c["top_k"],
             compress_ratio=c["ratio"],
             full_attention_layers=[i for i in range(self.n_all) if not self.recurrent[i]],
@@ -500,6 +509,22 @@ def write_variant(name: str, out_dir: str, vocab: "tiny_bpe.TinyVocab") -> dict:
     return entry
 
 
+def to_json(obj, level: int = 0) -> str:
+    """JSON with two-space indentation and lists of scalars on one line."""
+    pad = "  " * level
+    if isinstance(obj, dict):
+        if not obj:
+            return "{}"
+        items = [f"{pad}  {json.dumps(k)}: {to_json(v, level + 1)}" for k, v in obj.items()]
+        return "{\n" + ",\n".join(items) + "\n" + pad + "}"
+    if isinstance(obj, (list, tuple)):
+        if all(not isinstance(v, (dict, list, tuple)) for v in obj):
+            return "[" + ", ".join(json.dumps(v, ensure_ascii=False) for v in obj) + "]"
+        items = [f"{pad}  {to_json(v, level + 1)}" for v in obj]
+        return "[\n" + ",\n".join(items) + "\n" + pad + "]"
+    return json.dumps(obj, ensure_ascii=False)
+
+
 def find_quantize(explicit: str | None) -> str | None:
     for cand in (explicit, os.environ.get("LLAMA_QUANTIZE"), shutil.which("llama-quantize")):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -543,6 +568,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--llama-quantize", metavar="PATH", help="llama-quantize binary (default $LLAMA_QUANTIZE, PATH)")
     ap.add_argument("--threads", type=int, default=2, help="llama-quantize threads (default 2)")
     ap.add_argument("--manifest", metavar="FILE", help="write a JSON manifest of the generated files")
+    ap.add_argument("--check", metavar="MANIFEST",
+                    help="compare the sha256 of the files just written with MANIFEST (exit 4 on a mismatch)")
     args = ap.parse_args(argv[1:])
 
     names = list(VARIANTS) if args.variant == "all" else [args.variant]
@@ -585,8 +612,23 @@ def main(argv: list[str]) -> int:
         if quant is not None:
             manifest["quantized"] = quant
         with open(args.manifest, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+            f.write(to_json(manifest) + "\n")
+
+    if args.check:
+        with open(args.check, encoding="utf-8") as f:
+            ref = json.load(f)
+        want = {e["file"]: e["sha256"] for e in ref.get("variants", {}).values()}
+        want.update({q["file"]: q["sha256"] for q in ref.get("quantized", []) if q.get("ok")})
+        got = {e["file"]: e["sha256"] for e in entries.values()}
+        got.update({q["file"]: q["sha256"] for q in (quant or []) if q["ok"]})
+        bad = 0
+        for fname, digest in got.items():
+            status = "missing from manifest" if fname not in want else ("same" if want[fname] == digest else "DIFFERENT")
+            bad += status != "same"
+            print(f"  check {fname:32s} {status}")
+        if bad:
+            print(f"{bad} file(s) differ from {args.check}", file=sys.stderr)
+            return 4
     return 0 if quant is None or all(q["ok"] for q in quant) else 3
 
 

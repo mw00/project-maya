@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,8 @@ float float_of(uint32_t u) {
 }
 
 bool is_nan_bits(uint32_t u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
+
+const float k_inf = std::numeric_limits<float>::infinity();
 
 // bit-exact, except that any NaN matches any NaN
 bool same_value(uint32_t a, uint32_t b) { return a == b || (is_nan_bits(a) && is_nan_bits(b)); }
@@ -229,9 +232,7 @@ void check_dequant(const record & r) {
     const char * unit     = per_block ? "blocks" : "runs of 256";
     std::printf("  %-8s dequantize  %4zu/%-4zu %-11s bit-exact (%6" PRId64 " values; %4u compared value by value: %u ok)\n",
                 tname(r.type), ok, n_hash, unit, n, r.n_full, (unsigned) full_ok);
-    if (!enumerated || r.type != q4::T_F32) {
-        g_cases.push_back(std::move(c));
-    }
+    g_cases.push_back(std::move(c));
 }
 
 void check_quant(const record & r, const std::vector<float> & input) {
@@ -358,9 +359,10 @@ void check_exhaustive_conversions() {
             ++bad;
         }
         if ((h & 0x7FFF) < 0x7C00) {
-            // the next code away from zero (0x7bff's neighbour is infinity)
+            // the next code away from zero; past the largest finite code (65504) it is infinity, reached from 65520
             const uint16_t up  = (uint16_t) (h + 1);
-            const double   mid = ((double) f + (double) q4::fp16_to_fp32(up)) * 0.5;
+            const double   mid = (h & 0x7FFF) == 0x7BFF ? ((h & 0x8000) ? -65520.0 : 65520.0)
+                                                         : ((double) f + (double) q4::fp16_to_fp32(up)) * 0.5;
             const float    m   = (float) mid;
             if ((double) m != mid) {
                 ++bad;  // a tie between halves is always a float
@@ -369,7 +371,7 @@ void check_exhaustive_conversions() {
             const uint16_t even = (h & 1) ? up : (uint16_t) h;
             if (q4::fp32_to_fp16(m) != even) ++bad;
             if (q4::fp32_to_fp16(std::nextafter(m, 0.0f)) != (uint16_t) h) ++bad;
-            if (q4::fp32_to_fp16(std::nextafter(m, (h & 0x8000) ? -1e30f : 1e30f)) != up) ++bad;
+            if (q4::fp32_to_fp16(std::nextafter(m, (h & 0x8000) ? -k_inf : k_inf)) != up) ++bad;
             ++ties;
         }
     }
@@ -386,7 +388,8 @@ void check_exhaustive_conversions() {
         }
         if ((b & 0x7FFF) < 0x7F80) {
             const uint16_t up  = (uint16_t) (b + 1);
-            const double   mid = ((double) f + (double) q4::bf16_to_fp32(up)) * 0.5;
+            const double   mid = (b & 0x7FFF) == 0x7F7F ? (double) float_of(((uint32_t) b << 16) | 0x8000u)
+                                                         : ((double) f + (double) q4::bf16_to_fp32(up)) * 0.5;
             const float    m   = (float) mid;
             if ((double) m != mid) {
                 ++bad;
@@ -395,7 +398,7 @@ void check_exhaustive_conversions() {
             const uint16_t even = (b & 1) ? up : (uint16_t) b;
             if (q4::fp32_to_bf16(m) != even) ++bad;
             if (q4::fp32_to_bf16(std::nextafter(m, 0.0f)) != (uint16_t) b) ++bad;
-            if (q4::fp32_to_bf16(std::nextafter(m, (b & 0x8000) ? -1e30f : 1e30f)) != up) ++bad;
+            if (q4::fp32_to_bf16(std::nextafter(m, (b & 0x8000) ? -k_inf : k_inf)) != up) ++bad;
             ++ties;
         }
     }
@@ -426,22 +429,22 @@ void check_round_trips() {
         const double scale = std::ldexp(1.0, (int) (i / 256) - 8);  // a different magnitude per 256 values
         x[(size_t) i]      = (float) (r.normal() * scale);
     }
-    struct rt { uint32_t type; double tol; const char * how; };
-    // tolerance in units of the block's absolute maximum (step / 2, plus the FP16 rounding of the scale)
+    // allowed error: half a step of the format (plus the FP16 rounding of the block scale), from the block's
+    // absolute maximum, or its range for the formats with a minimum, or the value itself for the scalar formats
+    struct rt { uint32_t type; double tol; };
     const rt cases[] = {
-        {q4::T_F32, 0.0, "exact"},          {q4::T_F16, 1.0 / 2048, "fp16 rounding"}, {q4::T_BF16, 1.0 / 256, "bf16 rounding"},
-        {q4::T_F8_E4M3, 1.0 / 16, "e4m3 rounding"}, {q4::T_Q8_0, 0.5 / 127 + 1.0 / 1024, "q8_0"},
-        {q4::T_Q4_0, 1.0 / 8 + 1.0 / 128, "q4_0"},   {q4::T_Q5_0, 1.0 / 16 + 1.0 / 128, "q5_0"},
-        {q4::T_Q4_1, 1.0 / 15 + 1.0 / 128, "q4_1"},  {q4::T_Q5_1, 1.0 / 31 + 1.0 / 128, "q5_1"},
-        {q4::T_MXFP4, 0.5, "mxfp4"},  {q4::T_NVFP4, 0.5, "nvfp4"},  {q4::T_Q2_0, 0.5 + 1.0 / 1024, "q2_0"},
-        {q4::T_TQ1_0, 0.5 + 1.0 / 1024, "tq1_0"}, {q4::T_TQ2_0, 0.5 + 1.0 / 1024, "tq2_0"},
+        {q4::T_F32, 0.0},          {q4::T_F16, 1.0 / 2048},          {q4::T_BF16, 1.0 / 256},
+        {q4::T_F8_E4M3, 1.0 / 16}, {q4::T_Q8_0, 0.5 / 127 + 1.0 / 1024}, {q4::T_Q4_0, 1.0 / 8 + 1.0 / 128},
+        {q4::T_Q5_0, 1.0 / 16 + 1.0 / 128}, {q4::T_Q4_1, 0.5 / 15 + 1.0 / 128}, {q4::T_Q5_1, 0.5 / 31 + 1.0 / 128},
+        {q4::T_MXFP4, 0.5},        {q4::T_NVFP4, 0.5},               {q4::T_Q2_0, 0.5 + 1.0 / 1024},
+        {q4::T_TQ1_0, 0.5 + 1.0 / 1024}, {q4::T_TQ2_0, 0.5 + 1.0 / 1024},
     };
     for (const rt & c : cases) {
         const int64_t        bs = block_of(c.type);
         std::vector<uint8_t> q((size_t) q4::row_bytes(c.type, n));
         q4::quantize_row(c.type, x.data(), q.data(), n);
         q4::dequantize_row(c.type, q.data(), y.data(), n);
-        double worst = 0.0;  // in units of the block maximum
+        double worst = 0.0;  // error / allowed error
         for (int64_t b = 0; b < n; b += bs) {
             double amax = 0.0, lo = 1e300, hi = -1e300;
             for (int64_t i = b; i < b + bs; ++i) {
@@ -450,30 +453,34 @@ void check_round_trips() {
                 hi   = std::max(hi, (double) x[(size_t) i]);
             }
             for (int64_t i = b; i < b + bs; ++i) {
-                double err = std::fabs((double) x[(size_t) i] - (double) y[(size_t) i]);
-                if (c.type == q4::T_F16 || c.type == q4::T_BF16 || c.type == q4::T_F8_E4M3) {
-                    err /= std::max(std::fabs((double) x[(size_t) i]), 1e-30);  // relative, per value
-                } else if (c.type == q4::T_Q4_1 || c.type == q4::T_Q5_1) {
-                    err /= std::max(hi - lo, 1e-30);
-                } else {
-                    err /= std::max(amax, 1e-30);
+                const double v   = (double) x[(size_t) i];
+                const double err = std::fabs(v - (double) y[(size_t) i]);
+                double       allowed;
+                switch (c.type) {
+                    case q4::T_F32: allowed = 0.0; break;
+                    case q4::T_F16: allowed = std::max(std::fabs(v) * c.tol, std::ldexp(1.0, -25)); break;  // subnormal step / 2
+                    case q4::T_BF16: allowed = std::fabs(v) * c.tol; break;
+                    case q4::T_F8_E4M3:  // subnormal step / 2, and saturation at 448
+                        allowed = std::max({std::fabs(v) * c.tol, std::ldexp(1.0, -10), std::fabs(v) - 448.0});
+                        break;
+                    case q4::T_Q4_1: case q4::T_Q5_1: allowed = (hi - lo) * c.tol + std::fabs(lo) / 2048; break;
+                    default: allowed = amax * c.tol; break;
                 }
-                worst = std::max(worst, err);
+                worst = std::max(worst, allowed > 0.0 ? err / allowed : (err > 0.0 ? 1e30 : 0.0));
             }
         }
-        CHECK(worst <= c.tol);
+        CHECK(worst <= 1.0);
         // re-quantising the decoded values gives the same bytes for the formats whose codes are exact multiples
+        bool same = true;
         if (c.type == q4::T_F32 || c.type == q4::T_F16 || c.type == q4::T_BF16 || c.type == q4::T_F8_E4M3 ||
             c.type == q4::T_Q8_0 || c.type == q4::T_Q2_0 || c.type == q4::T_TQ1_0 || c.type == q4::T_TQ2_0) {
             std::vector<uint8_t> q2(q.size());
             q4::quantize_row(c.type, y.data(), q2.data(), n);
-            CHECK(q2 == q);
+            same = q2 == q;
+            CHECK(same);
         }
-        std::printf("  %-8s round trip: worst error %.3g of the %s (bound %.3g)\n", tname(c.type), worst,
-                    (c.type == q4::T_F16 || c.type == q4::T_BF16 || c.type == q4::T_F8_E4M3) ? "value"
-                    : (c.type == q4::T_Q4_1 || c.type == q4::T_Q5_1)                        ? "block range"
-                                                                                             : "block maximum",
-                    worst, c.tol);
+        std::printf("  %-8s round trip of %" PRId64 " values: worst error %.3f of the allowed%s\n", tname(c.type), n, worst,
+                    same ? "" : ", NOT idempotent");
     }
 }
 
