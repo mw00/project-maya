@@ -666,7 +666,7 @@ struct Dev {
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
-    // (a looped core) the anchor's streams and pre, LoopCD's reference streams, the loop kernels' scratch
+    // (a looped core) the anchor's streams (a chunk's: a piece), its pre, LoopCD's reference, the loop kernels' scratch
     float *lp_anchor = nullptr, *lp_pre = nullptr, *lp_ref = nullptr, *lp_part = nullptr;
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
@@ -874,6 +874,7 @@ struct Chunk {
     bool lm = false, lm_pinned = false;
     uint8_t* lm_state = nullptr;
     size_t lm_state_bytes = 0;
+    float *lp_anchor = nullptr, *lp_pre = nullptr, *lp_ref = nullptr;   // (a looped core) loop_chunk's, pinned
     uint8_t* lc = nullptr;                   // lc_bytes of slots, a layer's experts' blobs side by side
     size_t lc_bytes = 0;
     int lc_il = -1, lc_used = 0, lc_n = 0;   // the layer the cache holds, its slots taken, its slots in all
@@ -1173,6 +1174,8 @@ struct Model::Impl {
         bool zero = false;
     };
     std::vector<LoopEntry> lp_entry;   // pass q's at q - 1
+    static constexpr int kLoopRows = 128;   // the rows a loop kernel takes at once
+    static_assert(kWin <= kLoopRows, "a window's rows in one piece (loop_visit)");
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
@@ -4262,8 +4265,6 @@ struct Model::Impl {
             if (chunk > 4096) std::fprintf(stderr, "ds4: prompt chunk %d (about %.0f%% of the experts on the CPU lane)\n", chunk, cpu_share * 100.0);
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
-        const bool loop_win = !o.loop_adapter.empty() && o.loop_passes != 1;
-        if (loop_win) chunk = 0;   // (a looped core: prompts in windows)
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
         // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM)
         recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land)) ? 32.0f : 0.0f));
@@ -4271,9 +4272,7 @@ struct Model::Impl {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
             tap_cap = std::max(kWin, 128);
-        } else if (loop_win)
-            std::fprintf(stderr, "ds4: prompts run in windows of %d tokens (--loop-adapter)\n", kWin);
-        else   // (only as asked for: --prefill-chunk 0, or --tp 1 with --threads off)
+        } else   // (only as asked for: --prefill-chunk 0, or --tp 1 with --threads off)
             std::fprintf(stderr,
                          "ds4: prompts run in windows of %d tokens (%s): long prompts prefill far slower than in\n"
                          "     chunks (a 7-GPU RTX 3090 rig, Maya-S read in place: 8K / 32K tokens 115 / 99 tokens/s,\n"
@@ -5892,6 +5891,12 @@ struct Model::Impl {
                              d.id, c.A, c.w16_elems >> 19);
             const size_t C = (size_t) chunk;
             c.C = chunk;
+            if (lp_T > 1 && L[(size_t) lp.core_first].dev == (int) di) {   // (pinned: the rows go out and back on d.st)
+                const size_t HD = (size_t) g.hc * g.dim;
+                if (!halloc(c.lp_anchor, C * HD, err) || !halloc(c.lp_pre, C * 8, err) ||
+                    (o.loop_cd_omega > 0 && !halloc(c.lp_ref, C * HD, err)))
+                    return false;
+            }
             bool has_eg = false, has_first = false, lend = borrow_on || x3l, x3 = false;
             size_t stride = 0;
             for (const Layer& l : L)
@@ -7273,6 +7278,8 @@ struct Model::Impl {
             return bad("LoRA rank " + std::to_string(lp.rank) + ", entry rank " + std::to_string(lp.entry_rank) +
                        " (the kernels take rank " + std::to_string(kLoraRank) + ", entry rank up to " +
                        std::to_string(kEntryRankMax) + ")");
+        if (lp.core_end - lp.core_first < 2)   // (the prompt stream plans a visit's next one while it runs)
+            return bad("a core of one layer");
         for (int il = lp.core_first; il < lp.core_end; ++il) {
             const Layer& l = L[(size_t) il];
             if (l.kv_src || l.ratio > 1 || l.eg >= 0)
@@ -7321,16 +7328,27 @@ struct Model::Impl {
         }
         return true;
     }
-    // (a looped adapter) the device bytes layer l adds: pass rings and backups, LoRA sites, at the core's first the entries
+    // (a looped adapter) the device bytes layer l adds: pass rings and backups, LoRA sites, at the core's first the
+    // entries and the loop buffers
     size_t loop_bytes(const Layer& l) const {
         if (lp_T < 2 || l.mtp || l.il < lp.core_first) return 0;
         size_t b = 0;
         if (l.il < lp.core_end) b += (size_t) (lp_T - 1) * ((size_t) g.win + kWin) * win_rb();
         for (const loop::Pair& p : lp.lora[(size_t) (l.il - lp.core_first)])
             if (!p.zero) b += (p.a.size() + p.b.size()) * 4;
-        if (l.il == lp.core_first)
+        if (l.il == lp.core_first) {
             for (const loop::Entry& e : lp.entry) b += (e.gs.size() + e.gm.size() + e.a.size() + e.b.size()) * 4;
+            const size_t HD = (size_t) g.hc * g.dim;
+            b += ((size_t) (kLoopRows + kWin) * HD + (size_t) kWin * 8 + loop_part_floats()) * 4;
+        }
         return b;
+    }
+    // (a looped adapter) the loop kernels' scratch for kLoopRows rows
+    size_t loop_part_floats() const {
+        size_t part = entry_part_floats(kLoopRows * g.hc, g.dim, lp.entry_rank);
+        for (const auto& lay : lp.lora)
+            for (const loop::Pair& p : lay) part = std::max(part, lora_part_floats(kLoopRows, p.in, p.groups));
+        return part;
     }
     // (a looped adapter) layer l's pass rings and LoRA sites; at the core's first layer the loop buffers and entries
     bool loop_alloc(Dev& d, Layer& l, std::string& err) {
@@ -7359,11 +7377,8 @@ struct Model::Impl {
         }
         if (l.il != lp.core_first) return true;
         const size_t W = kWin, HD = (size_t) g.hc * g.dim;
-        size_t part = entry_part_floats(kWin * g.hc, g.dim, lp.entry_rank);
-        for (const auto& lay : lp.lora)
-            for (const loop::Pair& p : lay) part = std::max(part, lora_part_floats(kWin, p.in, p.groups));
-        if (!dalloc(d, d.lp_anchor, W * HD, err) || !dalloc(d, d.lp_pre, W * 8, err) ||
-            !dalloc(d, d.lp_ref, W * HD, err) || !dalloc(d, d.lp_part, part, err))
+        if (!dalloc(d, d.lp_anchor, (size_t) kLoopRows * HD, err) || !dalloc(d, d.lp_pre, W * 8, err) ||
+            !dalloc(d, d.lp_ref, W * HD, err) || !dalloc(d, d.lp_part, loop_part_floats(), err))
             return false;
         lp_entry.assign(lp.entry.size(), LoopEntry());
         for (size_t q = 0; q < lp.entry.size(); ++q) {
@@ -19342,6 +19357,9 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const int pass = vis_pass.empty() ? 0 : vis_pass[(size_t) v];   // (a looped core: the visit's pass)
+        const LoraSite* lr = loop_lora(l, pass);
+        uint8_t* const win = pass > 0 ? l.lp_win[(size_t) pass - 1] : l.win;
         // Engram, in slabs of 256 tokens
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -19378,10 +19396,14 @@ struct Model::Impl {
         if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
                          !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
             return false;
+        if (!kv_only) {
+            lora(d, lr, loop::kWqA, c.x, D, 0, c.qr, g.q_lora, 0, T);
+            lora(d, lr, loop::kWkv, c.x, D, 0, c.kvr, HD, 0, T);
+        }
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
         prof_mark(d, 4, true);
-        const bool snap = !kv_only && wp.snap_n > 0 && mi == 0;
+        const bool snap = !kv_only && wp.snap_n > 0 && mi == 0 && pass == 0;
         if (!kv_only) {
             Finish fq;
             fq.w = l.q_norm;
@@ -19389,7 +19411,7 @@ struct Model::Impl {
             finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
             x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s);
             // the window rows: the ring's (positions p0 - win ..) then the chunk's
-            ring_to_ext(l.win, c.ext, p0, g.win, HD, s);
+            ring_to_ext(win, c.ext, p0, g.win, HD, s);
             Finish fk;
             fk.w = l.kv_norm;
             fk.eps = g.eps;
@@ -19405,10 +19427,10 @@ struct Model::Impl {
             for (int i = 0; snap && i < wp.snap_n; ++i) {
                 uint8_t* sw = L0.snap_win[wp.snap_ix[i]];
                 if (sw == nullptr) continue;
-                CK(cudaMemcpyAsync(sw, l.win, (size_t) g.win * win_rb(), cudaMemcpyDeviceToDevice, s));
+                CK(cudaMemcpyAsync(sw, win, (size_t) g.win * win_rb(), cudaMemcpyDeviceToDevice, s));
                 if (wp.snap_t[i] > 0) ext_to_ring(c.ext, sw, p0, g.win, wp.snap_t[i], HD, s, nullptr);
             }
-            ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s, nullptr);
+            ext_to_ring(c.ext, win, p0, g.win, T, HD, s, nullptr);
         }
         const uint8_t* ckv = nullptr;
         const long long ss = (long long) o.max_context + 64;
@@ -19576,6 +19598,7 @@ struct Model::Impl {
                 continue;
             }
             if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            lora(d, lr, loop::kWqB, c.qr + (size_t) a0 * g.q_lora, g.q_lora, 0, c.q, HQ, 0, na);
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -19601,17 +19624,23 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
-            fo.dst = c.o16;   // (straight to the FP16 rows wo_a reads - rows_f16's rounding of the same values: one pass
-            fo.dst_stride = HD;   // over the slab's 2048 x 32768 outputs, not three)
-            fo.dst_f16 = 1;
+            const bool o32 = lr != nullptr && lr[loop::kWoA].a != nullptr;   // (wo_a's LoRA reads the F32 rows)
+            if (!o32) {   // (straight to the FP16 rows wo_a reads - rows_f16's rounding of the same values: one pass
+                fo.dst = c.o16;   //  over the slab's 2048 x 32768 outputs, not three)
+                fo.dst_stride = HD;
+                fo.dst_f16 = 1;
+            }
             finish(c.o, na * NHL, HD, HD, fo, s);
+            if (o32) x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
                           OG * g.o_lora, 0.0f, err))
                     return false;
+            lora(d, lr, loop::kWoA, c.o, HQ, per, c.oa, (long long) OG * g.o_lora, g.o_lora, na);
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            lora(d, lr, loop::kWoB, c.oa, (long long) OG * g.o_lora, 0, c.acc + (size_t) a0 * D, D, 0, na);
             prof_mark(d, 1, true);
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
@@ -19653,9 +19682,12 @@ struct Model::Impl {
         // the shared expert into acc while the host waits for the bounds
         if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
             return false;
+        lora(d, lr, loop::kS1, c.x, D, 0, c.sg, FF, 0, T);
+        lora(d, lr, loop::kS3, c.x, D, 0, c.su, FF, 0, T);
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        lora(d, lr, loop::kS2, c.sg, FF, 0, c.acc, D, 0, T);
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2, true);
@@ -20502,6 +20534,7 @@ struct Model::Impl {
                 // (a chunk before the cut, past the yoco layer: its sources' rows taken above, for the chunks after it)
                 if (!run.runs(k, v)) continue;
                 if (trace && !c.flow && tr_ev.size() == 2 + 2 * (size_t) k) tr_rec(s);
+                if (!loop_chunk(d, c, v, run.r0(k, v), T, err)) return false;
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, v)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool more = v + 1 < (int) vis.size();
@@ -20874,6 +20907,7 @@ struct Model::Impl {
         // (the pool: a run's chunks cross the link one by one, in order - a front that ran its layers layer by layer
         //  handed none of them over, and the part waited for chunk 0 until the run's end)
         if (part_srv || part_link()) return false;
+        if (lp_T > 1) return false;   // (a looped core: its anchor kept for one chunk at a time)
         Chunk& c = *chunks[0];
         if (!c.flow) return false;
         size_t need = 0, n_exp = 0, blob_max = 0;
@@ -23475,11 +23509,13 @@ struct Model::Impl {
     const LoraSite* loop_lora(const Layer& l, int pass) const {
         return l.lora_any && (l.il >= lp.core_end || pass >= 1 || lp.control) ? l.lora.data() : nullptr;
     }
-    // site s's LoRA delta onto y (lr null, or the site unbound: nothing)
+    // site s's LoRA delta onto y's T rows, kLoopRows at a time (lr null, or the site unbound: nothing)
     void lora(Dev& d, const LoraSite* lr, int site, const float* x, long long ldx, long long x_gs, float* y,
               long long ldy, long long y_gs, int T) const {
         if (lr == nullptr || lr[site].a == nullptr) return;
-        lora_add(lr[site], lp.scale, x, ldx, x_gs, y, ldy, y_gs, T, d.lp_part, d.st);
+        for (int t0 = 0; t0 < T; t0 += kLoopRows)
+            lora_add(lr[site], lp.scale, x + (size_t) t0 * ldx, ldx, x_gs, y + (size_t) t0 * ldy, ldy, y_gs,
+                     std::min(kLoopRows, T - t0), d.lp_part, d.st);
     }
     // (a looped core) before visit v: the anchor kept ahead of pass 0, a later pass's entry, LoopCD ahead of the coda
     bool loop_visit(Dev& d, size_t v, int T, std::string& err) {
@@ -23499,6 +23535,44 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(d.pre, d.lp_pre, np, cudaMemcpyDeviceToDevice, s));
         } else if (il == lp.core_end && o.loop_cd_omega > 0)
             loop_cd(d.h, d.lp_ref, o.loop_cd_omega, T * g.hc, g.dim, d.h, s);
+        return true;
+    }
+    // (a looped core) loop_visit for a chunk's rows [r0, T): the anchor, its pre and LoopCD's reference kept in the
+    // chunk's pinned copies, the entry and LoopCD on kLoopRows rows at a time
+    bool loop_chunk(Dev& d, Chunk& c, int v, int r0, int T, std::string& err) {
+        if (lp_T < 2 || r0 >= T) return true;
+        const int il = vis[(size_t) v], p = vis_pass[(size_t) v];
+        cudaStream_t s = d.st;
+        const size_t HD = (size_t) g.hc * g.dim, n = (size_t) (T - r0), r = (size_t) r0;
+        float* const h = c.h + r * HD;
+        float* const pre = c.pre + r * 8;
+        const auto down = [&](float* host, const float* dev, size_t bytes) {
+            return cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, s);
+        };
+        const auto up = [&](float* dev, const float* host, size_t bytes) {
+            return cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, s);
+        };
+        if (il == lp.core_first && p == 0) {
+            CK(down(c.lp_anchor + r * HD, h, n * HD * 4));
+            CK(down(c.lp_pre + r * 8, pre, n * 8 * 4));
+        } else if (il == lp.core_first) {
+            if (p == lp_T - 1 && o.loop_cd_omega > 0) CK(down(c.lp_ref + r * HD, h, n * HD * 4));
+            const LoopEntry& e = lp_entry[(size_t) std::min(p, lp.passes - 1) - 1];
+            if (e.zero) CK(up(h, c.lp_anchor + r * HD, n * HD * 4));
+            else
+                for (size_t t0 = 0; t0 < n; t0 += kLoopRows) {
+                    const size_t m = std::min((size_t) kLoopRows, n - t0);
+                    CK(up(d.lp_anchor, c.lp_anchor + (r + t0) * HD, m * HD * 4));
+                    loop_entry(d.lp_anchor, h + t0 * HD, (int) m * g.hc, g.hc, g.dim, e.gs, e.gm, e.a, e.b,
+                               lp.entry_rank, h + t0 * HD, d.lp_part, s);
+                }
+            CK(up(pre, c.lp_pre + r * 8, n * 8 * 4));
+        } else if (il == lp.core_end && o.loop_cd_omega > 0)
+            for (size_t t0 = 0; t0 < n; t0 += kLoopRows) {
+                const size_t m = std::min((size_t) kLoopRows, n - t0);
+                CK(up(d.lp_anchor, c.lp_ref + (r + t0) * HD, m * HD * 4));
+                loop_cd(h + t0 * HD, d.lp_anchor, o.loop_cd_omega, (int) m * g.hc, g.dim, h + t0 * HD, s);
+            }
         return true;
     }
 
