@@ -729,7 +729,7 @@ __global__ void __launch_bounds__(256) off_gate_up_t_kernel(const uint8_t* const
     const int slot = blockIdx.y;
     const uint8_t* base = blob[slot];
     if (cls[slot] || !base) return;
-    extern __shared__ __align__(16) uint8_t smem[];
+    MAYA_SHARED_DYN(__align__(16) uint8_t, smem);
     float* xs = (float*) smem;
     uint8_t* sm = smem + (size_t) C * 4;
     for (int i = threadIdx.x; i < C; i += blockDim.x) xs[i] = xin[i];
@@ -781,7 +781,7 @@ __global__ void __launch_bounds__(256) off_down_t_kernel(const uint8_t* const* b
     const int slot = blockIdx.y;
     const uint8_t* base = blob[slot];
     if (cls[slot] || !base) return;
-    extern __shared__ __align__(16) uint8_t smem[];
+    MAYA_SHARED_DYN(__align__(16) uint8_t, smem);
     float* xs = (float*) smem;
     uint8_t* sm = smem + (((size_t) F * 4 + 15) & ~(size_t) 15);
     for (int i = threadIdx.x; i < F; i += blockDim.x) xs[i] = h[(size_t) slot * F + i];

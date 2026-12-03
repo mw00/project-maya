@@ -4131,10 +4131,10 @@ __host__ __forceinline__ int sub32_kern(int a, int b = -1) {
     MAYA_LAUNCH_DYN(grid, block, shared_bytes, stream, __VA_ARGS__>)
 #else
 #define IK2_LAUNCH_SUB32(grid, block, shared_bytes, stream, sel, ...)                                                 \
-    ((sel) == kSub32QF ? __VA_ARGS__, kSub32QF> : (sel) ? __VA_ARGS__, 1> : __VA_ARGS__, 0>)<<<grid, block, shared_bytes, stream>>>
-#define IK2_LAUNCH_QF(grid, block, stream, sel, kernel) ((sel) ? kernel<true> : kernel<false>)<<<grid, block, 0, stream>>>
+    ((sel) == kSub32QF ? __VA_ARGS__, kSub32QF> : (sel) ? __VA_ARGS__, 1> : __VA_ARGS__, 0>)MAYA_LAUNCH_DYN(grid, block, shared_bytes, stream, )
+#define IK2_LAUNCH_QF(grid, block, stream, sel, kernel) ((sel) ? kernel<true> : kernel<false>)MAYA_LAUNCH(grid, block, stream, )
 #define IK2_LAUNCH_DYN_QF(grid, block, shared_bytes, stream, sel, ...)                                                \
-    ((sel) ? __VA_ARGS__, true> : __VA_ARGS__, false>)<<<grid, block, shared_bytes, stream>>>
+    ((sel) ? __VA_ARGS__, true> : __VA_ARGS__, false>)MAYA_LAUNCH_DYN(grid, block, shared_bytes, stream, )
 #endif
 
 template <int WARPS, int ROWS, int SUB32 = kSub32QF>
@@ -10142,19 +10142,19 @@ __global__ void two_push2_kernel(const uint32_t* __restrict__ a, uint32_t* __res
         else b1[i - na] = b[i - na];
 }
 void two_push2(const void* a, void* a1, int na, const void* b, void* b1, int nb, cudaStream_t s) {
-    two_push2_kernel<<<(na + nb + 255) / 256, 256, 0, s>>>((const uint32_t*) a, (uint32_t*) a1, na, (const uint32_t*) b, (uint32_t*) b1, nb);
+    MAYA_LAUNCH((na + nb + 255) / 256, 256, s, two_push2_kernel)((const uint32_t*) a, (uint32_t*) a1, na, (const uint32_t*) b, (uint32_t*) b1, nb);
     check("two_push2");
 }
 void hs_push(const float* x, float* x1, int n, cudaStream_t s) {
-    hs_push_kernel<<<(n + 255) / 256, 256, 0, s>>>(x, x1, n);
+    MAYA_LAUNCH((n + 255) / 256, 256, s, hs_push_kernel)(x, x1, n);
     check("hs_push");
 }
 void hs_finish(const float* lg1, const int* am1, int base, int* mail, cudaStream_t s) {
-    hs_finish_kernel<<<1, 32, 0, s>>>(lg1, am1, base, mail);
+    MAYA_LAUNCH(1, 32, s, hs_finish_kernel)(lg1, am1, base, mail);
     check("hs_finish");
 }
 void hs_merge(const float* lg0, int* argmax_d, const int* mail, cudaStream_t s) {
-    hs_merge_kernel<<<1, 32, 0, s>>>(lg0, argmax_d, mail);
+    MAYA_LAUNCH(1, 32, s, hs_merge_kernel)(lg0, argmax_d, mail);
     check("hs_merge");
 }
 void kvs_push(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t* k1, uint16_t* v1, int row0, int rows,
@@ -10162,7 +10162,7 @@ void kvs_push(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint16_t*
               int nsk, const float* gate, float* gate1, int ng, const int* pos, int* pos1, int n_sm, cudaStream_t s) {
     const size_t total = (size_t) std::max(rows, 0) * (KVh - g0) * (kFaD / 8);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>((total + 255) / 256, (size_t) n_sm * 8));
-    kvs_push_kernel<<<blocks, 256, 0, s>>>(kc, vc, KVh, g0, k1, v1, row0, rows, q, q1, nq, r, r1, nr, sink, sink1, nsk, gate,
+    MAYA_LAUNCH(blocks, 256, s, kvs_push_kernel)(kc, vc, KVh, g0, k1, v1, row0, rows, q, q1, nq, r, r1, nr, sink, sink1, nsk, gate,
                                             gate1, ng, pos, pos1);
     check("kvs_push");
 }
@@ -10201,7 +10201,7 @@ void kvs_push_win(const uint16_t* kc, const uint16_t* vc, int KVh, int g0, uint1
                   const int* pos, int* pos1, int n_sm, cudaStream_t s) {
     const size_t total = (size_t) std::max(rows, 0) * (KVh - g0) * (kFaD / 8);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>((total + 255) / 256, (size_t) n_sm * 8));
-    kvs_push_win_kernel<<<blocks, 256, 0, s>>>(kc, vc, KVh, g0, k1, v1, row0, rows, T, q, q_ld, q1, nq, r, r_ld, r1, nr, sink, sk_ld,
+    MAYA_LAUNCH(blocks, 256, s, kvs_push_win_kernel)(kc, vc, KVh, g0, k1, v1, row0, rows, T, q, q_ld, q1, nq, r, r_ld, r1, nr, sink, sk_ld,
                                                 sink1, nsk, gate, g_ld, gate1, ng, pos, pos1);
     check("kvs_push_win");
 }
@@ -10385,7 +10385,7 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
             std::fprintf(stderr, "ik2::k::q8_tile: K %d, %d rows, %d tokens, or q / x not aligned\n", K, N, T);
             std::abort();
         }
-        q8_mma_tile_v70<4><<<dim3((unsigned) ((N + 7) / 8), (unsigned) ((T + 7) / 8)), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
+        MAYA_LAUNCH(dim3((unsigned) ((N + 7) / 8), (unsigned) ((T + 7) / 8)), 128, s, q8_mma_tile_v70<4>)(q, d, N, K, x, T, y, ldy);
         check("q8_mma_tile_v70");
         return;
     }
