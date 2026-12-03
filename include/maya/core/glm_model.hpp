@@ -700,6 +700,9 @@ public:
     uint64_t kv_stage_bytes_ = 0;                            // the prompt path's staging copy (the first sequence's)
     void kv_stream_reset_maps();                             // nothing resident (reset, slot_load)
     float* snap_pool_ = nullptr;
+    bool snap_host_ = false;
+    static bool snap_buf_alloc(float** p, size_t floats, bool host);
+    static void snap_buf_free(float*& p, bool host);
     std::vector<int> dsa_layers() const;                   // this half's DSA layers (NextN block first), slot order
     void snap_pool_copy(bool restore);
     int64_t snap_pos_ = -1;
@@ -901,6 +904,7 @@ public:
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
         GlmStateLayout lay;   // glm-dsa B4.1
         float *snap = nullptr, *snap_pool = nullptr, *kda_bak = nullptr;
+        bool snap_host = false;
         int last_tok = -1;
         std::vector<int64_t> img_pos;
         std::vector<float> img_rows;
@@ -1055,7 +1059,7 @@ public:
     /// greedy) row t's sample at counter sp->counter + t: what token-at-a-time decode would pick there.  Leaves the
     /// position at +T; window_commit(n) keeps the first n tokens (1 <= T <= kWinMax).
     bool window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                const maya::kernels::SamplerParams* sp = nullptr);
+                const maya::kernels::SamplerParams* sp = nullptr, bool fresh = true);
     /// The same window PIPELINED over a split: the tokens go through the token path one after another, each part
     /// starting token t + 1 as soon as it has handed token t on, so the parts work on different tokens at once (a
     /// window costs about one token's pass plus (T - 1) of the slowest part's, where window() runs the parts one after

@@ -528,6 +528,8 @@ def _choices(cfg: dict) -> dict:
         # and what its engine serves today - KV streaming, answers at once decoded together (glm_dsa_product)
         return {"draft": ["mtp"], "images": False, "text_only": True, "dflash2": False,
                 "kv_streaming": G53.kv_streaming_taken(), "batched": G53.BATCHED_ROWS}
+    if cfg.get("backend") == "intel":                  # (GLM-5.3-Flash on Intel: plain decoding, text only for now)
+        return {"draft": ["none"], "images": False}
     f = dflash_file(cfg)
     return {"draft": ["mtp", "dflash2"] if f is not None else ["mtp"],
             "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
@@ -603,6 +605,8 @@ def settings_of(cfg: dict) -> dict:
                parallel=_int(flag(args, "--parallel"), 1), draft="dflash2" if flag(args, "--dflash") else "mtp",
                expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                kv_streaming=glm_streams(cfg), kv_resident=_int(flag(args, "--kv-resident")))
+    if cfg.get("backend") == "intel":                  # (the Intel engine decodes without a drafter for now)
+        out["draft"] = "none"
     if not G53.kv_streaming_taken() and G53.config_is_glm_dsa(cfg):   # (the gate closed: apply() writes it off)
         out.update(kv_streaming=False, kv_resident=None)
     return out
@@ -976,9 +980,12 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         dsa = G53.config_is_glm_dsa(cfg)                # GLM-5.3 (744B): what its engine takes (choices)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        if cfg.get("backend") == "intel" and par > 1:
+            raise ValueError("Answers at once: on Intel GPUs this model answers one request at a time for now")
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
-            raise ValueError("Drafting: GLM-5.3 drafts with its own MTP (NextN) block" if dsa else
+            raise ValueError("Drafting: not on Intel GPUs yet (plain decoding)" if cfg.get("backend") == "intel" else
+                             "Drafting: GLM-5.3 drafts with its own MTP (NextN) block" if dsa else
                              "Drafting: the DFlash2 drafter is not on this PC (the setup's --draft dflash2 downloads "
                              "it)" if s.get("draft") == "dflash2" else "Drafting: MTP or DFlash2")
         if s["draft"] == "dflash2":

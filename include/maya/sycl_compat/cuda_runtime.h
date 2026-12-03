@@ -96,6 +96,31 @@ inline sycl::queue& default_queue() {
     return q;
 }
 
+// MAYA_SYCL_MAX_ALLOC_MB=N (tests): a driver that gives at most N MiB in one device allocation - cudaMalloc refuses
+// anything larger, as such a driver does (an Arc A-series card on native Linux: 4 GiB).  0: none set.
+inline size_t forced_max_alloc() {
+    static const size_t v = [] {
+        const char* e = std::getenv("MAYA_SYCL_MAX_ALLOC_MB");
+        return e && *e ? (size_t) std::atoll(e) << 20 : (size_t) 0;
+    }();
+    return v;
+}
+// The most one device allocation may hold: the device's max_mem_alloc_size (or the test's limit when lower).  Only a
+// refused allocation is split by it - some drivers report less than they give (WSL2: 1 GiB, and more is given).
+inline size_t max_alloc() {
+    static const size_t v = [] {
+        size_t m = default_queue().get_device().get_info<sycl::info::device::max_mem_alloc_size>();
+        if (forced_max_alloc() && forced_max_alloc() < m) m = forced_max_alloc();
+        return m;
+    }();
+    return v;
+}
+// The GPU's PCI device id (-1: the driver does not say)
+inline int pci_device_id() {
+    const sycl::device d = default_queue().get_device();
+    return d.has(sycl::aspect::ext_intel_device_id) ? (int) d.get_info<sycl::ext::intel::info::device::device_id>() : -1;
+}
+
 }  // namespace maya::sycl_compat
 
 #define threadIdx (::maya::sycl_compat::thread_idx())
@@ -287,6 +312,10 @@ inline DeviceBytes& device_bytes() {
 }
 }  // namespace maya::sycl_compat
 inline cudaError_t cudaMalloc(void** p, size_t bytes) {
+    if (maya::sycl_compat::forced_max_alloc() && bytes > maya::sycl_compat::forced_max_alloc()) {
+        *p = nullptr;
+        return cudaErrorMemoryAllocation;
+    }
     try {
         *p = sycl::malloc_device(bytes ? bytes : 1, maya::sycl_compat::default_queue());
     } catch (const sycl::exception&) {
@@ -590,6 +619,11 @@ inline cudaError_t cudaMemGetInfo(size_t* fr, size_t* tot) {
 using cudaGraph_t = void*;
 using cudaGraphExec_t = void*;
 enum cudaStreamCaptureMode { cudaStreamCaptureModeGlobal, cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeRelaxed };
+enum cudaStreamCaptureStatus { cudaStreamCaptureStatusNone, cudaStreamCaptureStatusActive, cudaStreamCaptureStatusInvalidated };
+inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* s) {
+    *s = cudaStreamCaptureStatusNone;
+    return cudaSuccess;
+}
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { return cudaErrorNotSupported; }
 inline cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t* g) {
     *g = nullptr;

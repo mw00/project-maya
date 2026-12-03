@@ -16,6 +16,7 @@ Anthropic-compatible API · several requests at once</p>
 <a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling.svg" alt="Inkling 2 Mini Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
 </p>
 
@@ -157,6 +158,7 @@ Every row says which Maya release it was measured on.
 | **RTX PRO 6000 Blackwell 96 GB** (PCIe 4.0 x16), Ryzen 5 5600, 92 GB DDR4 | Maya-L, 1M context | 39.6 tokens/s | 2708 tokens/s (3246 warm) | v1.1.28 | @QueTensors (#532) |
 | **4x Tesla T10 15 GB** (PCIe 3.0 x16), Xeon E5-2680 v4, 63 GB RAM | Maya-S24, 100K context | 38.4 tokens/s | 393 tokens/s | v1.1.16 | @zeallag (#291) |
 | **RTX 5090 32 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 96 GB DDR5, Windows 11 | Maya-XS, 64K context, tuned | 36.8 tokens/s | 2884 tokens/s (1608 at 2K) | v1.1.74 | @ahostbr (#1177) |
+| **4x Tesla V100-SXM2 16 GB + RTX 3060 12 GB** (one PCIe switch, PCIe 3.0 x4 each), Ryzen 9 9950X, 123 GB RAM | Maya-M, 256K context, MTP | 35.9 tokens/s | 497 tokens/s (292 at 2K) | v1.1.90 | @pavelrzn (#1484) |
 | **2x Tesla V100 32 GB** (PCIe 3.0 x16 each, power-capped at 150 W), EPYC 7V12, 256 GB DDR4-3200 | Maya-L, 128K context | 34.9 tokens/s (after `--calibrate`) | 589 tokens/s | v1.1.52 | @scranst (#939) |
 | **2x Tesla V100 32 GB** (PCIe 3.0 x8 each), Ryzen 9 7945HX3D, 96 GB RAM | Maya-M / Maya-L | 33.8 / 13.3 tokens/s | 490 / 372 tokens/s | v1.1.11 | @nkhaooat (#208) |
 | **RTX 3090 24 GB + RTX 3060 12 GB** (PCIe 4.0 x16), EPYC 7702P (8-channel DDR4), 141 GB RAM (a VM) | Maya-M, 128K context | 33.7 tokens/s | 682 tokens/s | v1.1.4 | @erikash (#157) |
@@ -285,9 +287,11 @@ Every row says which Maya release it was measured on.
 
 | Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
 | --- | --- | ---: | ---: | --- | --- |
+| **RTX 4090 24 GB**, Ryzen 9 7950X, 30 GB RAM | unsloth UD-Q4_K_XL, 256K context, FP8 KV | 251.8 tokens/s | 4695 tokens/s | v1.1.87 | @atakann (#1430) |
 | **RX 7900 XTX 24 GB** (gfx1100), Ryzen 7 7800X3D, 32 GB RAM | unsloth UD-Q4_K_XL, 128K context | 109.1 tokens/s | 2267 tokens/s | v1.1.74 | @lazm0 (#1116) |
 | **RTX 5060 Ti 16 GB** (PCIe 5.0 x8), Core i7-12700, 128 GB RAM, Windows 11 | Maya-L, 32K context, FP8 KV, no drafting | 40.1 tokens/s | 1680 tokens/s (1649 at 2K) | v1.1.85 | @Thymos2027 (#1170) |
 | **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, 32K context, FP8 KV, oneMKL installed | 34.2 tokens/s | 1043 tokens/s (1119 at 2K) | v1.1.90 | maintainer |
+| **Intel Arc A770 16 GB**, Ryzen 7 5800X3D, 32 GB RAM, Arch Linux | Maya-L, 64K context, FP8 KV, no drafting, two driver settings set by hand | 17.8 tokens/s | 389 tokens/s (441 at 2K) | v1.1.90 | @danexpo (#1481) |
 
 </details>
 

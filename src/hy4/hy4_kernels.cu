@@ -3014,7 +3014,13 @@ __global__ void __launch_bounds__(256) dfly_expand_keys_kernel(const int* __rest
         int wa = s_warp[tid];
 #pragma unroll
         for (int o = 1; o < 8; o <<= 1) {
+            // lanes 0..7 only (the other lanes are outside the branch): the HIP compat layer takes full-wave masks
+            // only (a partial one traps, #1384), so on AMD the plain 8-wide shuffle - every source lane is active
+#if defined(MAYA_USE_HIP)
+            const int pa = __shfl_up(wa, o, 8);
+#else
             const int pa = __shfl_up_sync(0xffu, wa, o);
+#endif
             if (tid >= o) wa += pa;
         }
         if (tid == 7) s_total = wa;

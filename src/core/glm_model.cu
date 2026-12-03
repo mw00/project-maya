@@ -646,8 +646,10 @@ Glm5Model::~Glm5Model() {
         for (size_t s = 0; s < seq_.size(); ++s) {
             SeqCtx& c = seq_[s];
             if (s > 0) {
-                for (float* d : {c.state, c.snap, c.snap_pool, c.kda_bak})
-                    if (d) cudaFree(d);
+                if (c.state) cudaFree(c.state);
+                snap_buf_free(c.snap, c.snap_host);
+                snap_buf_free(c.snap_pool, c.snap_host);
+                if (c.kda_bak) cudaFree(c.kda_bak);
                 kv_stream_free(c.kv);   // (sequence 0's is kv_, freed below)
             }
             if (c.hop_h) cudaFreeHost(c.hop_h);
@@ -1836,7 +1838,7 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
                 : glm_split_miss_bps(g, host_bps, n, glm_cpu_pool_count(glm_split_pool_ids(g, devs)), pipelined);   // glm-dsa B6.2: the lane pools
     double max_stride = 0;
     for (double st : stride) max_stride = std::max(max_stride, st);
-    const double fixed = 8.0 * max_stride + (double) (256u << 20);   // the scratch slots and the activations
+    const double fixed = (double) gf::win_scratch_slots() * max_stride + (double) (256u << 20);   // the scratch slots and the activations
     constexpr int kSparesHere = gf::kSpares;   // slots that hold no resident expert (glm-dsa B1.9)
     const int64_t keep = g.n_exp_used + kSparesHere + 2;
     const auto moe_layer = [&](int l) { return l >= g.dense_lead && blob[(size_t) l] > 0; };

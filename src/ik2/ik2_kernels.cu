@@ -5807,13 +5807,21 @@ __global__ void rnn_gates_kernel(const float* proj, const float* bias, int R, fl
 }
 
 constexpr int kArgmaxMaxPartials = 1024;
+// (g_argmax_v's rows past the partials - argmax_gemv_i8 with conf: a block's largest logit at kLseM + block and the sum
+//  of exp(logit - largest) over its tokens at kLseS + block.  One array on purpose: a device variable more would move
+//  every later one's slot in the module's table, and with it the machine code of the kernels that read them)
+constexpr int kLseM = kArgmaxMaxPartials, kLseS = 2 * kArgmaxMaxPartials;
 #ifdef MAYA_USE_SYCL   // (Intel: memory of the device's own that every kernel sees is a device_global)
-sycl::ext::oneapi::experimental::device_global<float[kArgmaxMaxPartials]> g_argmax_v;
+sycl::ext::oneapi::experimental::device_global<float[3 * kArgmaxMaxPartials]> g_argmax_v;
 sycl::ext::oneapi::experimental::device_global<int[kArgmaxMaxPartials]> g_argmax_i;
 #else
-__device__ float g_argmax_v[kArgmaxMaxPartials];
+__device__ float g_argmax_v[3 * kArgmaxMaxPartials];
 __device__ int g_argmax_i[kArgmaxMaxPartials];
 #endif
+__device__ __forceinline__ void lse_merge(float om, float os, float& m, float& s) {
+    if (om > m) s = s * expf(m - om) + os, m = om;
+    else s += os * expf(om - m);
+}
 
 __device__ __forceinline__ void argmax_better(float v, int i, float& best, int& idx) {
     if (v > best || (v == best && i < idx)) best = v, idx = i;
@@ -5982,7 +5990,8 @@ __global__ void argmax_gemv_f16_part_kernel(const uint16_t* W, int ld, const flo
 // the bytes a draft of the drafter's Markov head reads (51 MB where the FP16 table is 103).  A thread 8 columns.
 __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld, const float* __restrict__ xs,
                                            const float* __restrict__ base, const uint16_t* __restrict__ bias_f16, int R,
-                                           int n, const int* par, int pos_off, float cap) {
+                                           int n, const int* par, int pos_off, float cap, bool want_conf,
+                                           const int* ids) {
     MAYA_SHARED_DYN(float, sx);
     for (int r = threadIdx.x; r < R; r += blockDim.x) sx[r] = xs[r];
     __syncthreads();
@@ -5991,8 +6000,14 @@ __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld,
     const bool noisy = inv_t != 0.0f;
     const int npos = par ? par[0] + pos_off : 0;
     const uint64_t salt = par ? ((uint64_t) (uint32_t) par[2] | ((uint64_t) (uint32_t) par[3] << 32)) : 0ull;
+    float lm = -1e30f, lsum = 0.0f;   // (want_conf: the logits' log-sum-exp, a thread's part)
     auto score = [&](float l, int v) {
-        return noisy ? cap * tanhf(l / cap) * inv_t + gumbel_noise(salt, npos, v) : l;
+        const float lt = noisy ? cap * tanhf(l / cap) * inv_t : l;
+        if (want_conf) {
+            if (lt > lm) lsum = lsum * expf(lm - lt) + 1.0f, lm = lt;
+            else lsum += expf(lt - lm);
+        }
+        return noisy ? lt + gumbel_noise(salt, npos, ids ? ids[v] : v) : l;   // (ids: the token a row is)
     };
     const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
     const int gstride = gridDim.x * blockDim.x;
@@ -6030,8 +6045,37 @@ __global__ void argmax_gemv_i8_part_kernel(const int8_t* __restrict__ W, int ld,
         for (int r = 0; r < R; ++r, wr += ld) d = fmaf((float) __ldg(wr), sx[r], d);
         argmax_better(score(d + __ldg(base + v) + h2f(__ldg(bias_f16 + v)), v), v, best, idx);
     }
+    if (want_conf) {
+        MAYA_SHARED(float, cm, 128);
+        MAYA_SHARED(float, cs, 128);
+        cm[threadIdx.x] = lm, cs[threadIdx.x] = lsum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float m = -1e30f, s = 0.0f;
+            for (int j = 0; j < (int) blockDim.x; ++j) lse_merge(cm[j], cs[j], m, s);
+            g_argmax_v[kLseM + blockIdx.x] = m, g_argmax_v[kLseS + blockIdx.x] = s;
+        }
+    }
     argmax_block_reduce(best, idx);
     if (threadIdx.x == 0) g_argmax_v[blockIdx.x] = best, g_argmax_i[blockIdx.x] = idx;
+}
+
+// the drafter's probability of the token argmax_gemv_i8 took (its softmax over the vocabulary - a sampled draft:
+// of the logits over the temperature, the token's noise taken off again), from the blocks' partials
+__global__ void argmax_conf_kernel(int n_partials, const int* par, int pos_off, float* conf, const int* ids) {
+    float m = -1e30f, s = 0.0f, best = -INFINITY;
+    int idx = 0x7fffffff;
+    for (int j = 0; j < n_partials; ++j) {
+        lse_merge(g_argmax_v[kLseM + j], g_argmax_v[kLseS + j], m, s);
+        argmax_better(g_argmax_v[j], g_argmax_i[j], best, idx);
+    }
+    const float inv_t = par ? __int_as_float(par[4]) : 0.0f;
+    float lt = best;
+    if (inv_t != 0.0f) {
+        const uint64_t salt = (uint64_t) (uint32_t) par[2] | ((uint64_t) (uint32_t) par[3] << 32);
+        lt = best - gumbel_noise(salt, par[0] + pos_off, ids ? ids[idx] : idx);
+    }
+    *conf = s > 0.0f ? fminf(1.0f, expf(lt - m) / s) : 0.0f;
 }
 
 __global__ void argmax_final_kernel(int n_partials, int stride_partials, int* out) {
@@ -7867,6 +7911,7 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 
 #ifdef MAYA_USE_HIP
 #include "ik2_rdna.inc"   // (AMD: the matrix-core kernels)
+#include "ik2_rdna_iq.inc"   // (AMD: a token's and a window's IQ1_S / IQ2_XXS experts, the generic rows to the bit)
 bool attn_decode_rdna_available() { return rdna_wmma_gpu(); }
 #else
 bool attn_decode_rdna_available() { return false; }
@@ -8688,7 +8733,7 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 }
 
 void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
-                    int* out, cudaStream_t s, const int* par, int pos_off, float cap) {
+                    int* out, cudaStream_t s, const int* par, int pos_off, float cap, float* conf, const int* ids) {
     if (n <= 0) return;
     if ((ld & 7) || ((uintptr_t) W & 7) || ((uintptr_t) base & 15) || ((uintptr_t) bias_f16 & 15) || R > 4096) {
         std::fprintf(stderr, "ik2::k::argmax_gemv_i8: a table, base or bias not aligned, or rank %d\n", R);
@@ -8696,8 +8741,9 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
     }
     const int B = std::min(512, std::max(2, ((n >> 3) + 127) / 128));
     MAYA_LAUNCH_DYN(B, 128, (size_t) R * sizeof(float), s, argmax_gemv_i8_part_kernel)(W, ld, xs, base, bias_f16, R, n, par, pos_off,
-                                                                          cap);
+                                                                          cap, conf != nullptr, ids);
     check("argmax_gemv_i8_part");
+    if (conf) MAYA_LAUNCH(1, 1, s, argmax_conf_kernel)(B, par, pos_off, conf, ids);
     MAYA_LAUNCH(1, 256, s, argmax_final_kernel)(B, 1, out);
     check("argmax_gemv_i8_final");
 }
@@ -9321,6 +9367,8 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
                          int F, float* y, cudaStream_t s) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
+#elif defined(MAYA_USE_HIP)   // (AMD's own kernels; an Intel build takes the ones below)
+    if (rq_down(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
 #endif
 #ifdef MAYA_USE_SYCL
     if (ty_down == kNVFP4 && F % 64 == 0 && xe::rows()) {
@@ -9428,6 +9476,9 @@ void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok,
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
+    if (rg_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     const dim3 g((unsigned) ((C + kGroupWarps * kGroupRows - 1) / (kGroupWarps * kGroupRows)), (unsigned) G);
     IK2_LAUNCH_QF(g, kGroupWarps * 32, s, qf_type(ty_down), experts_down_g_kernel)(blob, n, row, ty_down, off_down, h, C, F,
                                                          mv_row_bytes(ty_down, F), y);
@@ -9441,6 +9492,10 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
                                    int h_ld = 0) {
 #if !defined(MAYA_GPU_PORTABLE)
     if (launch_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F, s))
+        return;
+#elif defined(MAYA_USE_HIP)   // (AMD's own kernels; an Intel build takes the ones below)
+    if (rq_gu(blob, nullptr, tok, nullptr, orow, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h,
+              h_ld > 0 ? h_ld : F, s))
         return;
 #endif
 #ifdef MAYA_USE_SYCL
@@ -9503,6 +9558,9 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
                               int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                               const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
+    if (rg_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s)) return;
+#endif
     const dim3 g((unsigned) ((F + kGroupWarps * kGroupSwigluRows - 1) / (kGroupWarps * kGroupSwigluRows)), (unsigned) G);
     IK2_LAUNCH_QF(g, kGroupWarps * 32, s, qf_type(ty_gate) || qf_type(ty_up), experts_gate_up_swiglu_g_kernel)(blob, n, tok, row, ty_gate, ty_up, eb0, x, C, F,
                                                                    mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C),
@@ -10481,6 +10539,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
                                 int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                                 const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (rq_gu(blob, n, tok, row, nullptr, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, F, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((F + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     IK2_LAUNCH_SUB32(g, WARPS * 32, xp_floats(C) * 4, s, sub32_kern(ty_gate, ty_up), experts_gate_up_swiglu_mem_kernel<WARPS, ROWS)(
@@ -10491,6 +10552,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
 void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                       const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (rq_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     IK2_LAUNCH_SUB32(g, WARPS * 32, xp_floats(F) * 4, s, sub32_kern(ty_down), experts_down_mem_kernel<WARPS, ROWS)(blob, n, row, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);

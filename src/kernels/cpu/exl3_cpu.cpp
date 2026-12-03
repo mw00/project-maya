@@ -1312,13 +1312,23 @@ bool cpu_avx512_vbmi2() {
 #endif
     return ((r[2] >> 6) & 1u) != 0;
 }
+std::atomic<int> g_vbmi2_k8{-1};
+int vbmi2_k8_env() {
+    const char* v = std::getenv("MAYA_EXL3_NO_VBMI2");
+    if (v != nullptr && v[0] == '1') return 0;
+    return cpu_avx512_vbmi2() ? 1 : 0;
+}
 bool use_vbmi2_k8() {
-    static const bool on = [] {
-        const char* v = std::getenv("MAYA_EXL3_NO_VBMI2");
-        if (v != nullptr && v[0] == '1') return false;
-        return cpu_avx512_vbmi2();
-    }();
-    return on;
+    static const bool has_vbmi2 = cpu_avx512_vbmi2();   // (once: this runs for every K2=8 piece)
+    if (!has_vbmi2) return false;
+    int v = g_vbmi2_k8.load(std::memory_order_relaxed);
+    if (v < 0) {
+        static const int env = vbmi2_k8_env();
+        int unread = -1;
+        g_vbmi2_k8.compare_exchange_strong(unread, env, std::memory_order_relaxed);
+        v = g_vbmi2_k8.load(std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 // F16C (the AVX2 tier's FP16 scale conversions; every AVX2 CPU has it, asked anyway)
 bool cpu_f16c() {
@@ -1593,6 +1603,12 @@ int exl3_cpu_tier() {
 bool exl3_cpu_avx2_shuf() { return avx2_shuf(); }
 
 void exl3_cpu_set_avx2_shuf(bool on) { g_avx2_shuf.store(on ? 1 : 0, std::memory_order_relaxed); }
+
+bool exl3_cpu_has_vbmi2() { return cpu_avx512_vbmi2(); }
+
+bool exl3_cpu_vbmi2_k8() { return use_vbmi2_k8(); }
+
+void exl3_cpu_set_vbmi2_k8(bool on) { g_vbmi2_k8.store(on ? 1 : 0, std::memory_order_relaxed); }
 
 bool exl3_cpu_vector() { return exl3_cpu_tier() > 0; }
 

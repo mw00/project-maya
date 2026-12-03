@@ -235,6 +235,155 @@ if(MAYA_ENABLE_METAL)   # (the CUDA / AMD options do not apply to this build)
   include(cmake/metal_backend.cmake)
   return()
 endif()
+# Intel GPUs, the GLM engine.  After the Metal build's return() above on purpose: a Metal configure never reads a
+# line that names the GLM engine's sources (tools/test_metal_build_inputs.py checks exactly that).
+if(MAYA_ENABLE_SYCL)
+  # ---- the GLM engine (`maya`) on Intel, in steps.  Its kernels spell launches and shared arrays the CUDA way, so
+  # this build compiles a copy in which those two are the compat layer's forms (tools/intel_src_pass.py: line for
+  # line, nothing else changes); the NVIDIA and AMD builds read the sources untouched.  The copy is made when the
+  # build is configured, and again whenever one of the sources changes.
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  set(_glm_sycl_src ${CMAKE_BINARY_DIR}/intel_src)
+  set(_glm_sycl_dirs src/core src/kernels/cuda src/prefill src/program src/platform include/maya/kernels
+      include/maya/core)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_glm_sycl_dirs}
+                  RESULT_VARIABLE _glm_sycl_pass)
+  if(NOT _glm_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on the GLM engine's sources")
+  endif()
+  foreach(_d IN LISTS _glm_sycl_dirs)
+    file(GLOB _glm_sycl_in ${CMAKE_CURRENT_SOURCE_DIR}/${_d}/*)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_glm_sycl_in})
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py)
+  # (names under src/ -> the copy's files, compiled as C++)
+  function(maya_glm_sycl_sources out)
+    set(_l)
+    foreach(_f IN LISTS ARGN)
+      set(_p ${_glm_sycl_src}/src/${_f})
+      set_source_files_properties(${_p} PROPERTIES LANGUAGE CXX GENERATED TRUE)
+      if(_f MATCHES "\\.cu$")
+        if(MSVC)
+          set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "/TP")
+        else()
+          set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "-xc++")
+        endif()
+      endif()
+      list(APPEND _l ${_p})
+    endforeach()
+    set(${out} ${_l} PARENT_SCOPE)
+  endfunction()
+  # (every GLM target: the copy's headers before the sources' own, the sources' folders for what the copy's files
+  #  include from beside them, and include/maya/sycl_compat/glm/maya_glm_sycl.h in front of every source - what the
+  #  GLM engine needs beyond the compat layer, kept out of the Inkling engine's build)
+  add_library(glm_sycl_base INTERFACE)
+  target_include_directories(glm_sycl_base INTERFACE include/maya/sycl_compat/glm ${_glm_sycl_src}/include include
+                             third_party/ggml src/core src/kernels/cuda src/prefill)
+  target_link_libraries(glm_sycl_base INTERFACE maya_sycl_runtime)
+  # (a block's run-time sized shared array: the compat layer's fixed size is 32 KB; the GLM decode's split attention
+  #  asks 34 KB and its wider form 40 KB - CUDA's own limit without an opt-in is 48 KB)
+  target_compile_definitions(glm_sycl_base INTERFACE MAYA_SYCL_DYN_SHARED_BYTES=40960)
+  if(MSVC)
+    target_compile_options(glm_sycl_base INTERFACE /FImaya_glm_sycl.h)
+  else()
+    target_compile_options(glm_sycl_base INTERFACE -include maya_glm_sycl.h)
+  endif()
+  # step 1: a layer's kernels against the reference's dumps of the toy model (data/glm5-synth.gguf)
+  maya_glm_sycl_sources(_glm_sycl_layer kernels/cuda/glm_dsa.cu kernels/cuda/glm_ffn.cu kernels/cuda/glm_hc.cu
+                        kernels/cuda/glm_kda.cu kernels/cuda/router_sigmoid.cu)
+  add_library(glm_sycl_layer STATIC ${_glm_sycl_layer})
+  target_link_libraries(glm_sycl_layer PUBLIC glm_sycl_base)
+  set_target_properties(glm_sycl_layer PROPERTIES CXX_STANDARD 20)
+  add_executable(glm_layer_parity src/kernels/glm_layer_parity.cpp)
+  target_link_libraries(glm_layer_parity PRIVATE glm_sycl_layer)
+  set_target_properties(glm_layer_parity PROPERTIES CXX_STANDARD 20)
+  add_test(NAME glm_layer_parity COMMAND glm_layer_parity --selftest)
+  set_tests_properties(glm_layer_parity PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # step 2: the engine's libraries (as maya_core / maya_kernels / maya_engine / maya_prefill below, from the copy).
+  # Not in `all` until every file compiles for Intel; EXL3 is not part of the Intel build yet.
+  maya_glm_sycl_sources(_glm_sycl_core core/device.cu core/pinned.cu platform/memory.cpp core/graph.cpp core/weights.cpp
+                        core/layout.cpp)
+  add_library(glm_sycl_core STATIC EXCLUDE_FROM_ALL ${_glm_sycl_core})
+  target_link_libraries(glm_sycl_core PUBLIC maya_plan glm_sycl_base)
+  set(_glm_sycl_kernel_names dequant_s2 s2_gemv s_gemv s2_gemv_quads router_top10 router_sigmoid
+      quantize_act rope sampler s2_gemv_q8 s2_expert_grouped shared_expert gr gdn glm_hc glm_kda glm_ffn glm_dsa qsa
+      elementwise bf16_gemv native_mmvq native_bf16 native_gr_norm native_moe native_gdn native_gr_postops
+      native_router native_gdn_preprocess native_qsa native_rope native_ple_postops native_flash_attn
+      native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn qsa_prompt_attn
+      fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels glm_fast glm_batch glm_kv_stream)
+  set(_glm_sycl_kernel_files)
+  foreach(_k IN LISTS _glm_sycl_kernel_names)
+    list(APPEND _glm_sycl_kernel_files kernels/cuda/${_k}.cu)
+  endforeach()
+  maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files} platform/direct_file.cpp)
+  # (EXL3 is not part of the Intel build yet: its entry points answer "not here", src/platform/sycl_glm_exl3_none.cpp)
+  add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
+                                                       src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
+                                                       src/platform/sycl_glm_prompt_attn.cpp)
+  # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
+  set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
+                              INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
+  target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
+  maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
+                        core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
+                        core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu
+                        core/glm_prefill.cu core/glm_multi.cu core/glm_rows.cu core/glm_window.cu core/glm_dflash.cu
+                        core/glm_mtp.cu core/glm_mtp_rows.cu core/glm_ablate.cu core/glm_tp.cu
+                        # (what cmake/glm_dsa.d adds to maya_engine on a GPU build)
+                        core/glm_residual.cu core/glm_dsa_fast.cu core/glm_dsa_fast_plan.cpp core/glm_dsa_ref.cu
+                        core/glm_dsa_ref_host.cpp core/glm_dsa_split.cpp core/glm_dsa_cpu_fast_twin.cpp
+                        core/glm_state_layout.cpp core/glm_state_bind.cpp core/glm_dsa_mixer.cu
+                        core/glm_tier_plan.cpp core/glm_tier_lane.cpp core/glm_tier_numa.cu
+                        core/glm_dsa_prompt_plan.cpp core/glm_prefill_dsa.cu core/glm_dsa_cpu_volta_twin.cpp
+                        core/glm_dsa_spec.cpp core/glm_dsa_prefill_stream_plan.cpp core/glm_dsa_prefill_share.cpp
+                        core/glm_dsa_prefill_stream.cpp core/glm_pool_classes.cpp core/glm_prompt_cache.cpp
+                        core/glm_ngram_draft.cpp core/glm_prompt_cache_engine.cpp core/glm_prompt_cache_model.cu
+                        core/glm_guards_host.cpp core/glm_mtp_state.cpp core/glm_heat_evict.cpp
+                        core/glm_mtp_state_model.cu core/glm_maya_sync.cpp core/glm_req_knobs.cpp
+                        core/glm_warm_seq.cpp core/glm_warm_seq_model.cu
+                        kernels/cuda/glmd_fast.cu kernels/cuda/glmd_mixer.cu kernels/cuda/glmd_batch.cu
+                        kernels/cuda/glmd_volta_mla.cu kernels/cuda/glmd_volta_idx.cu kernels/cuda/glmd_graph.cu
+                        kernels/cuda/glmd_dec.cu kernels/cuda/glmd_guards.cu
+                        # (cmake/glm_dsa.cmake's own lists)
+                        kernels/cuda/glmd_stub.cu kernels/cuda/glmd_ref.cu core/glm_dsa_cpu_ref.cpp
+                        core/glm_dsa_geometry.cpp core/glm_geometry_check.cpp)
+  # (the batched prompt path multiplies its experts by the FP16 route on Intel, src/platform/sycl_glm_prompt_f16.cpp, or
+  # by 8-bit tile products when asked: src/platform/sycl_glm_prompt_q8.cpp)
+  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine} src/platform/sycl_glm_prompt_f16.cpp
+              src/platform/sycl_glm_prompt_q8.cpp)
+  if(WIN32)
+    target_link_libraries(glm_sycl_engine PRIVATE dxgi)
+  endif()
+  target_link_libraries(glm_sycl_engine PUBLIC glm_sycl_core glm_sycl_kernels maya_kernels_cpu)
+  maya_glm_sycl_sources(_glm_sycl_prefill prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp)
+  add_library(glm_sycl_prefill STATIC EXCLUDE_FROM_ALL ${_glm_sycl_prefill})
+  target_link_libraries(glm_sycl_prefill PUBLIC glm_sycl_engine)
+  # (s2_gemv_fast.cu is not in the list: its code table is filled at run time in constant memory - no Intel form yet)
+  foreach(_t glm_sycl_layer glm_sycl_core glm_sycl_kernels glm_sycl_engine glm_sycl_prefill)
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
+    # (first on the list, before the folders the other libraries bring: the GLM headers and the copy's)
+    target_include_directories(${_t} BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+  endforeach()
+  maya_glm_sycl_sources(_glm_sycl_model_test core/glm_model_test.cpp)
+  add_executable(glm_model_test EXCLUDE_FROM_ALL ${_glm_sycl_model_test})
+  target_link_libraries(glm_model_test PRIVATE glm_sycl_engine glm_sycl_prefill)
+  set_target_properties(glm_model_test PROPERTIES CXX_STANDARD 20)
+  # step 3: the program itself
+  maya_glm_sycl_sources(_glm_sycl_maya program/generate.cpp)
+  add_executable(maya EXCLUDE_FROM_ALL ${_glm_sycl_maya})
+  target_include_directories(maya BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+  target_link_libraries(maya PRIVATE glm_sycl_engine glm_sycl_prefill maya_spec)
+  set_target_properties(maya PROPERTIES CXX_STANDARD 20)
+  # The GLM engine has over a thousand kernels: split into a device image a kernel (the build's default: the driver
+  # compiles only what a run uses) the link's split step alone takes more than an hour.  per_source makes an image a
+  # source file - a link of minutes, and the driver compiles a file's kernels together at the first use of one.
+  set(MAYA_SYCL_GLM_SPLIT "per_source" CACHE STRING "Intel GPUs, the GLM engine: device images per_source or per_kernel")
+  foreach(_t glm_model_test maya)
+    # (as a link item: after the runtime target's own split option on the link line - the last one is taken)
+    target_link_libraries(${_t} PRIVATE "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+  endforeach()
+endif()
 
 if(MAYA_ENABLE_CUDA)
   enable_language(CUDA)
@@ -1132,6 +1281,25 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
       set_tests_properties(ik2_kernels_test PROPERTIES TIMEOUT 300)
       list(APPEND _ik2_targets ik2_kernels_test)
+      if(_ik2_hip)   # (AMD: ik2_rdna_iq.inc's expert kernels against the generic ones, bit for bit)
+        add_executable(ik2_rdna_iq_test tests/ik2_rdna_iq_test.cu)
+        target_link_libraries(ik2_rdna_iq_test PRIVATE ik2_kernels)
+        add_test(NAME ik2_rdna_iq_test COMMAND ik2_rdna_iq_test)
+        set_tests_properties(ik2_rdna_iq_test PROPERTIES TIMEOUT 900)
+        list(APPEND _ik2_targets ik2_rdna_iq_test)
+        # (AMD: ik2_rdna_pf.inc's prompt expert kernels against the kernel they stand in for, bit for bit)
+        add_executable(ik2_rdna_pf_test tests/ik2_rdna_pf_test.cu)
+        target_link_libraries(ik2_rdna_pf_test PRIVATE ik2_kernels)
+        add_test(NAME ik2_rdna_pf_test COMMAND ik2_rdna_pf_test)
+        set_tests_properties(ik2_rdna_pf_test PROPERTIES TIMEOUT 900)
+        list(APPEND _ik2_targets ik2_rdna_pf_test)
+        # (AMD: ik2_rdna_at.inc's prompt attention against the one-head kernel it stands in for, bit for bit)
+        add_executable(ik2_rdna_at_test tests/ik2_rdna_at_test.cu)
+        target_link_libraries(ik2_rdna_at_test PRIVATE ik2_kernels)
+        add_test(NAME ik2_rdna_at_test COMMAND ik2_rdna_at_test)
+        set_tests_properties(ik2_rdna_at_test PROPERTIES TIMEOUT 900)
+        list(APPEND _ik2_targets ik2_rdna_at_test)
+      endif()
       add_executable(ik2_cpu_test tests/ik2_cpu_test.cpp src/ik2/ik2_cpu.cpp src/hy4/hy4_lane.cpp
                                   src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
       target_include_directories(ik2_cpu_test PRIVATE include src/ik2 src/hy4 third_party/ggml)
@@ -1630,6 +1798,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # the unified-memory pool/RAM-tier sizing policy (host only)
   add_executable(glm_memory_test tests/glm_memory_test.cpp)
   add_test(NAME glm_memory_test COMMAND glm_memory_test)
+  # Windows with an NVIDIA card: the pinning's margin under the process's budget and its steps down after a refused pin
+  # (include/maya/core/win_pin_plan.hpp; host only, a pretended budget and refusal - runs on every system)
+  add_executable(win_pin_plan_test tests/win_pin_plan_test.cpp)
+  target_include_directories(win_pin_plan_test PRIVATE include)
+  add_test(NAME win_pin_plan_test COMMAND win_pin_plan_test)
   # the devices of a layer split beside the expert helper (host only)
   add_executable(glm_split_devices_test tests/glm_split_devices_test.cpp)
   target_include_directories(glm_split_devices_test PRIVATE include)
@@ -2285,6 +2458,14 @@ if(MAYA_BUILD_TESTS)
     set_tests_properties(exl3_cpu_shuf_test exl3_cpu_shuf_test_env PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     set_tests_properties(exl3_cpu_shuf_test PROPERTIES ENVIRONMENT "MAYA_FORCE_AVX2=1")
     set_tests_properties(exl3_cpu_shuf_test_env PROPERTIES ENVIRONMENT "MAYA_FORCE_AVX2=1;MAYA_EXL3_AVX2_SHUF=1")
+    # MAYA_EXL3_NO_VBMI2 (PR #1422 follow-up): AVX-512 VBMI2 K2=8 (4 bpw) rows_avx512_k8<N> for N=1..8 against generic
+    # AVX-512 VNNI and scalar, bit for bit (synthetic weights, no GPU). Exit 77 (skipped) without VBMI2 or tier 3.
+    add_executable(exl3_cpu_vbmi2_test tests/exl3_cpu_vbmi2_test.cpp)
+    target_link_libraries(exl3_cpu_vbmi2_test PRIVATE maya_kernels_cpu)
+    add_test(NAME exl3_cpu_vbmi2_test COMMAND exl3_cpu_vbmi2_test)
+    add_test(NAME exl3_cpu_vbmi2_test_env COMMAND exl3_cpu_vbmi2_test --env)
+    set_tests_properties(exl3_cpu_vbmi2_test exl3_cpu_vbmi2_test_env PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    set_tests_properties(exl3_cpu_vbmi2_test_env PROPERTIES ENVIRONMENT "MAYA_EXL3_NO_VBMI2=1")
   endif()
 
   if(WIN32)

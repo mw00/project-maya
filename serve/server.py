@@ -2207,7 +2207,7 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu"):
+        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
             args.append("--gpu")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
@@ -2497,12 +2497,23 @@ def vision_plan(cfg: dict, env: dict, cache_file: Path):
     picture arrives, else the CPU."""
     vcfg = cfg.get("vision") or None
     venv = dict(env)
-    if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
-        venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+    # the encoder's GPU: "gpu": true is the engine's first card as before, "gpu": <n> pins it to card n
+    # (nvidia-smi's number): on a second card the encoder's ~2 GB come off that card instead of off the
+    # expert pool of the model's own card (where VLEND would have to empty its tail for every picture)
+    vgpu = vcfg.get("gpu") if vcfg else None
+    vdev = vgpu if isinstance(vgpu, int) and not isinstance(vgpu, bool) else None
+    if vcfg and (vdev is not None or vgpu) and cfg.get("backend") != "metal":
+        vis = vdev if vdev is not None else (gpu_list(cfg) or [None])[0]
+        if vis is not None:   # CUDA_DEVICE_ORDER=PCI_BUS_ID in child_env keeps nvidia-smi's numbering
+            venv["HIP_VISIBLE_DEVICES" if cfg.get("backend") == "hip" else "CUDA_VISIBLE_DEVICES"] = str(vis)
     # the GLM engine lends the encoder the tail of its expert cache while it encodes, sized by what the encoder
     # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
     # (Metal: one memory shared with the engine, which answers ERR to VLEND / VRECLAIM: the encoder stays resident)
-    on_demand = bool(vcfg) and vcfg.get("gpu") and not vcfg.get("resident") and cfg.get("backend") != "metal"
+    # (a pinned card: the lending frees the pool on the engine's own card, which the encoder does not run on
+    # there, so a pinned encoder is resident; pinned to the engine's first card, it still lends as before)
+    on_demand = (bool(vcfg) and (vdev is not None or vgpu) and not vcfg.get("resident")
+                 and cfg.get("backend") != "metal"
+                 and (vdev is None or vdev == (gpu_list(cfg) or [None])[0]))
     engine_env, fp = env, None
     if on_demand:
         fp = vision_footprint(vcfg, venv, cache_file, (gpu_list(cfg) or [0])[0])
@@ -3280,9 +3291,9 @@ class Service:
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
-            if getattr(self, "_lit_memo", None) is None:
-                self._lit_memo = LiteralMemo(self.literals)
+            if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)
+                self._lit_memo = LiteralMemo(self.literals)
             marked, marked_tools, changed = self._lit_memo.mark_literals(messages, tools)
         else:
             marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
@@ -4729,6 +4740,9 @@ class Service:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
+        if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
+            reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
         room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
         return (budget + grace, budget) if grace > 0 else (budget, None)
@@ -5755,7 +5769,7 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
-                    book = (len(ids), last.get("reused") or 0, n)
+                    book = (len(ids), last.get("reused") or 0, n, (sampling or {}).get("_usage"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
@@ -5787,7 +5801,7 @@ class Service:
                     self.active -= 1
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
-                self.savings.add(*book)
+                self.savings.add(*book[:3], who=book[3])
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -6765,6 +6779,7 @@ def make_handler(svc: Service):
             svc.keep_alive_s = ka                               # (the model stays loaded that long after this request)
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
+            oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
@@ -6890,6 +6905,19 @@ def make_handler(svc: Service):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
+
+        def _usage_who(self) -> str:
+            """Token usage's name for this API client: the User-Agent's product token (serve/savings.py), with the
+            key's number when the config has more than one key ("key 2": never the key itself)."""
+            name = savings.client_name(self.headers.get("User-Agent"))
+            keys = key_list(svc.api_key) if svc.api_key else []
+            if len(keys) > 1:
+                auth = self.headers.get("Authorization", "")
+                given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+                for i, k in enumerate(keys):
+                    if given and hmac.compare_digest(given.encode(), k.encode()):
+                        return f"{name} (key {i + 1})"
+            return name
 
         def _response_owner(self):
             if not svc.api_key:
@@ -7155,6 +7183,14 @@ def make_handler(svc: Service):
                 # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
                 if self._authorized():
                     self._json(200, svc.savings.report() if svc.savings is not None else {"usd": None, "models": []})
+            elif path == "/api/usage":
+                # Settings > Token usage: ?period=today|7|30|all
+                if self._authorized():
+                    if svc.savings is None:
+                        self._json(200, {"period": None, "totals": None, "rows": [], "chart": {"unit": "day", "bars": []}})
+                    else:
+                        q = parse_qs(urlsplit(self.path).query)
+                        self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
             elif path == "/api/update":
                 # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
                 # folder can update itself
@@ -7304,6 +7340,18 @@ def make_handler(svc: Service):
                         return
                     svc.savings.reset()
                     self._json(200, svc.savings.report())
+                    return
+                if path == "/api/usage/reset":
+                    # Token usage's "Start over from 0": the app's own page only
+                    self._body()
+                    if not self._own_page("the token usage can be reset"):
+                        return
+                    if svc.savings is None:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "nothing is counted here"}})
+                        return
+                    svc.savings.usage_reset()
+                    q = parse_qs(urlsplit(self.path).query)
+                    self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
                     return
                 if path == "/api/savings/prices":
                     # Settings > Savings: a model's API prices ({"model", "price": {input, cached, output} or null:
@@ -7599,6 +7647,7 @@ def make_handler(svc: Service):
             history = input_items(req["input"]) if req.get("store") else None
             sampling = svc.with_shared(sampling, "openai")
             sampling["_api"] = "openai"
+            sampling["_usage"] = self._usage_who()
             sampling["_responses"] = True
             svc.check_request(sampling)
             if req.get("background"):
@@ -7674,6 +7723,7 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+            req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -7784,6 +7834,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
+            req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
@@ -7862,7 +7913,7 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_LEGACY_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
@@ -8453,7 +8504,9 @@ def main() -> int:
             print("[maya] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
                   flush=True)
         if vcfg and not on_demand:
-            print("loading the vision encoder ...", flush=True)
+            vgpu = vcfg_in.get("gpu") if vcfg_in else None
+            print("loading the vision encoder ..." + (f" (GPU {vgpu}, resident)"
+                  if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":

@@ -2,11 +2,11 @@
 // the running model - its context size, also on the Models page's Engine settings, and the port - sampling, thinking,
 // shared with other apps; Global instructions), Integrations (Connect your tools: the OpenAI and Anthropic base URLs, the
 // model's name, the API key and the examples on one page, as in v1.1.52; MCP tools), Usage (the API prices the sidebar's
-// Saved counts with), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
+// Saved counts with; Token usage: the tokens by day, model and client), Privacy (Data) and About (updates).  A change applies at once; the two that restart the model (the
 // context size, the port) ask first.  Each page is inset groups of rows (the grouped look); on a phone the dialog opens
 // on the list of pages and a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, SUPPORT_URL, api, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
+import {MOD, SUPPORT_URL, api, cfmt, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
@@ -24,7 +24,8 @@ const GROUPS = [
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "tools", label: "MCP tools", icon: "tool"}]},
-  {label: "Usage", items: [{id: "savings", label: "Usage and savings", icon: "dollar"}]},
+  {label: "Usage", items: [{id: "usage", label: "Token usage", icon: "chart", badge: "new"},
+                           {id: "savings", label: "Usage and savings", icon: "dollar"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
   {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
 ];
@@ -312,7 +313,8 @@ function Data() {
   return html`<${Head} title="Data and privacy" intro=${`Chats, images and attached files are kept in this browser only (${fmt(n)} chat${n === 1 ? "" : "s"} now). The server keeps none of them. Model files are managed on Models.`}/>
     <${Group}>
     <${Row} label="Clear chats and settings" sub="Every chat and folder, these settings and the API key in this browser. The model, its files and the server's own settings are not touched.">
-      <button type="button" class="btn btn--danger" onClick=${clearBrowser}>Clear</button><//><//>`;
+      <button type="button" class="btn btn--danger" onClick=${clearBrowser}>Clear</button><//><//>
+    <p class="set-foot-note">Token usage: the server counts each request's tokens by day, model and API client name (no prompts, keys or addresses), in token-savings.json beside the model's config. Usage > Token usage > Start over clears it.</p>`;
 }
 
 // ------------------------------------------------------------------ Savings: the API prices the sidebar's Saved counts with
@@ -372,6 +374,86 @@ function Savings() {
       : !(r.price_list || []).length ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
       : html`<div class="prices">${r.price_list.map((p) => html`<${PriceCard} key=${p.model} p=${p} onSaved=${setR}/>`)}</div>
         <${Group}><${Row} label="Start over from $0" sub=${`Every model's count of tokens: ${usd(r.usd)} saved${since ? ` since ${since}` : ""}. The prices stay.`}>
+          <button type="button" class="btn btn--danger" onClick=${reset}>Start over</button><//><//>`}`;
+}
+
+// ------------------------------------------------------------------ Token usage: every token Maya read and wrote
+// (serve/savings.py keeps it by local date in token-savings.json: the web page's chats per model, API clients per client
+// name; GET /api/usage?period=..., POST /api/usage/reset)
+const PERIODS = [{id: "today", label: "Today"}, {id: "7", label: "7 days"}, {id: "30", label: "30 days"}, {id: "all", label: "All"}];
+const SOURCES = [["web", "Web chats"], ["api", "API clients"]];
+const tok = (n) => `${fmt(n)} token${n === 1 ? "" : "s"}`;
+const dayOf = (key) => new Date(`${key}T12:00:00`);
+function barLabels(chart, today) {
+  const n = chart.bars.length;
+  return chart.bars.map((b, i) => {
+    if (chart.unit === "month") {
+      const d = dayOf(`${b.key}-01`);
+      return {short: d.toLocaleDateString([], {month: "short"}), long: d.toLocaleDateString([], {month: "long", year: "numeric"})};
+    }
+    const d = dayOf(b.key), long = d.toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"});
+    const short = b.key === today ? "Today" : n <= 7 ? d.toLocaleDateString([], {weekday: "short"})
+      : (n - 1 - i) % 7 === 0 ? d.toLocaleDateString([], {month: "short", day: "numeric"}) : "";
+    return {short, long: b.key === today ? `Today, ${long}` : long};
+  });
+}
+function UsageChart({chart, today}) {
+  const top = Math.max(1, ...chart.bars.map((b) => b.web + b.api));
+  const labels = barLabels(chart, today), many = chart.bars.length > 7;
+  return html`<section class="set-sec" aria-labelledby="use-chart-cap">
+    <div class="use-card">
+      <div class="use-card__head"><h4 id="use-chart-cap">${chart.unit === "month" ? "By month" : "By day"}</h4>
+        <span class="use-legend">${SOURCES.map(([k, l]) => html`<span><i class=${`use-key use-key--${k}`} aria-hidden="true"></i>${l}</span>`)}</span></div>
+      <div class=${`use-bars${many ? " use-bars--many" : ""}${chart.unit === "month" ? " use-bars--months" : ""}`} role="list">
+        ${chart.bars.map((b, i) => {
+          const tip = `${labels[i].long}: web chats ${tok(b.web)}, API clients ${tok(b.api)}`;
+          const edge = i < 2 ? " is-start" : i > chart.bars.length - 3 ? " is-end" : "";
+          return html`<div class=${`use-bar${edge}`} role="listitem" tabindex="0" aria-label=${tip} style=${`--h:${(b.web + b.api) / top}`}>
+            <span class="use-bar__stack" aria-hidden="true">
+              ${b.api ? html`<i class="use-bar__api" style=${`height:${(b.api / top) * 100}%`}></i>` : null}
+              ${b.web ? html`<i class="use-bar__web" style=${`height:${(b.web / top) * 100}%`}></i>` : null}
+              ${!b.web && !b.api ? html`<i class="use-bar__none"></i>` : null}</span>
+            <span class="use-bar__label" aria-hidden="true">${labels[i].short}</span>
+            <span class="use-tip" aria-hidden="true"><b>${labels[i].long}</b>
+              ${SOURCES.map(([k, l]) => html`<span><i class=${`use-key use-key--${k}`}></i>${l}<em>${fmt(b[k])}</em></span>`)}</span>
+          </div>`;
+        })}</div>
+      <p class="use-unit">Tokens read and written, ${chart.unit === "month" ? "per month" : `the last ${chart.bars.length} days`}.</p>
+    </div></section>`;
+}
+function Usage() {
+  const [period, setPeriod] = useState(() => { const p = String(store.get("usagePeriod", "today")); return PERIODS.some((x) => x.id === p) ? p : "today"; });
+  const [r, setR] = useState(null), [err, setErr] = useState("");
+  const load = (p = period) => api(`api/usage?period=${p}`).then((x) => { setR(x); setErr(""); }).catch((e) => setErr(e.message));
+  useEffect(() => { load(period); const t = setInterval(() => load(period), 15000); return () => clearInterval(t); }, [period]);
+  const pick = (p) => { setPeriod(p); store.set("usagePeriod", p); };
+  const reset = async () => {
+    if (!await confirmDialog("Start over from 0?", "<p>Every day's count of tokens read and written goes back to zero, for the web chats and every API client. Usage and savings keeps its own count. This cannot be undone.</p>", "Start over", true)) return;
+    try { setR(await api(`api/usage/reset?period=${period}`, {method: "POST", body: {}})); toast("success", "Started over", "Maya counts the tokens from 0 again."); }
+    catch (e) { toast("error", "Not reset", e.message, 6000); }
+  };
+  const t = r && r.totals, name = PERIODS.find((p) => p.id === period).label.toLowerCase();
+  const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"}) : "";
+  const tile = (label, n, note, extra) => html`<div class="use-tile"><span class="use-tile__label">${label}</span>
+    <span class="use-tile__value" title=${tok(n)}>${cfmt(n)}</span><span class="use-tile__note">${note}</span>${extra}</div>`;
+  return html`<${Head} title="Token usage" intro="Every token Maya read and wrote, from the web page's chats and from API clients.">
+      <${Seg} label="Period" options=${PERIODS} value=${period} onChange=${pick} cls="use-period"/><//>
+    ${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the counts…</p>`
+      : !t ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
+      : html`<div class="use-tiles" role="group" aria-label=${`Totals, ${name}`}>
+          ${tile("Read", t.read, "prompt tokens")}
+          ${tile("Written", t.written, "answer tokens")}
+          ${tile("From cache", t.cached, t.read ? `${fmt((t.cached / t.read) * 100)}% of read` : "prompt tokens reused")}</div>
+        ${r.first_day ? html`<${UsageChart} chart=${r.chart} today=${r.today}/>` : null}
+        <${Group} cap="By model and client">
+          ${r.rows.length ? html`<table class="use-table" aria-label=${`Tokens by model and client, ${name}`}>
+            <thead><tr><th scope="col">Who</th><th scope="col">Read</th><th scope="col">Written</th><th scope="col">Requests</th></tr></thead>
+            <tbody>${r.rows.map((x) => html`<tr>
+              <th scope="row"><b>${x.source === "web" ? "Web chats" : "API"}</b><span> · ${x.source === "web" ? modelName(x.name) : x.name}</span></th>
+              <td title=${tok(x.read)}>${cfmt(x.read)}</td><td title=${tok(x.written)}>${cfmt(x.written)}</td><td>${fmt(x.requests)}</td></tr>`)}</tbody>
+          </table>` : html`<p class="use-empty">${r.first_day ? `No requests ${period === "today" ? "today" : `in the ${name === "all" ? "count" : `last ${name}`}`}.`
+            : "Nothing yet: a chat here or a request from an API client is counted when its answer ends."}</p>`}<//>
+        <${Group}><${Row} label="Start over from 0" sub=${`Counting since ${since}. Prompts are never kept: only the numbers, by day.`}>
           <button type="button" class="btn btn--danger" onClick=${reset}>Start over</button><//><//>`}`;
 }
 
@@ -517,7 +599,7 @@ function About() {
 
 // ------------------------------------------------------------------ the dialog
 const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect,
-                tools: Tools, savings: Savings, data: Data, about: About};
+                tools: Tools, usage: Usage, savings: Savings, data: Data, about: About};
 export function SettingsDialog() {
   const box = useRef(null), body = useRef(null);
   const want = OLD_IDS[S.settings] || S.settings;
@@ -549,7 +631,7 @@ export function SettingsDialog() {
           <span class="set-nav__group">${g.label}</span>
           <div class="set-nav__items">${g.items.map((s) => html`
           <button type="button" class="nav-item" aria-current=${s.id === sec && !list ? "page" : undefined}
-            onClick=${() => pick(s.id)}><${Icon} name=${s.icon}/><span>${s.label}</span>
+            onClick=${() => pick(s.id)}><${Icon} name=${s.icon}/><span>${s.label}${s.badge ? html`<em class="nav-item__new">${s.badge}</em>` : null}</span>
             ${s.id === "about" && newer ? html`<i class="nav-item__dot" title="A new version is available"></i>` : null}
             <${Icon} name="chevron-right" sm cls="set-nav__chev"/></button>`)}</div>`)}</nav>
         <div class="set-body" ref=${body}><div class="set-page"><${Body}/></div></div>

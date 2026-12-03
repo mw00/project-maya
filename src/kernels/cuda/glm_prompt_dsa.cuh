@@ -30,13 +30,15 @@ constexpr int kTokW = 2, kTokB = kWarps * kTokW;   // tokens a warp, a block
 constexpr int kStageP = 32, kStages = 4;           // pools a cp.async stage, ring depth
 constexpr int kKRow = kKey + 8;                    // padded FP16 key row: 272 B, ldmatrix without bank conflicts
 constexpr int kHS = 40, kTS = 32 * kHS + 16;       // dot tile [token][head][pool]: strides in floats (conflict-free)
+constexpr int kHS16 = 24, kTS16 = 32 * kHS16 + 16; // the 16-pool tile (half stages) of cards with 99 KB a block
 constexpr int kGroup = 16;                         // pools a group max
 constexpr int kSelT = 1024;                        // select block (Maya's select_top_pools needs 1024)
 constexpr int kRV = 16;                            // select: keys a thread -> 16K pools direct, 1,024 groups
 constexpr int kMaxTop = 1024;
 
-__host__ __device__ constexpr size_t score_smem() {
-    return (size_t) kStages * kStageP * kKRow * 2 + (size_t) kWarps * kTokW * kTS * 4;
+// 117,760 B with the 32-pool tile; 84,992 B with the 16-pool one (HALF: sm_86 / 89 / 120's 99 KB a block)
+__host__ __device__ constexpr size_t score_smem(bool half = false) {
+    return (size_t) kStages * kStageP * kKRow * 2 + (size_t) kWarps * kTokW * (half ? kTS16 : kTS) * 4;
 }
 
 struct ScoreArgs {
@@ -62,6 +64,7 @@ struct Plan {
     __half* k16 = nullptr;    // FP16 keys scratch (max_pools rows) when the caller keeps no shadow
     unsigned* gmax = nullptr; // max_T x gld
     unsigned* stats = nullptr;
+    bool half = false;        // the 16-pool tile's score kernel: this card's block takes less than score_smem()
 };
 
 #ifdef GLM_PROMPT_DSA_PROF
@@ -152,8 +155,11 @@ __global__ void keys16_kernel(const float* __restrict__ pooled, __half* __restri
 // order (Maya's wmma 16x16x16 = the same HMMA.16816 chain).  Dots -> padded tile -> lane L chains token L/16's heads
 // 0..31 for pools L%16 and L%16 + 16 (Maya's sum += relu(dot) * w).  MODE 3 (default): ping-pong warps; 1: chains
 // after each stage; 2: chains interleaved by halves; 0: the mma loop alone (probe).  NB: n-tiles a batch.
-template <int MODE = 3, int NB = 2>
+// HALF: one 16-pool dot tile a warp, emitted in half stages (score_smem(true)); the same products and chains
+template <int MODE = 3, int NB = 2, bool HALF = false>
 __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
+    constexpr int HS = HALF ? kHS16 : kHS, TS = HALF ? kTS16 : kTS;
+    static_assert(!HALF || NB <= 2, "the 16-pool tile holds two n-tiles");
     extern __shared__ __align__(16) unsigned char sm[];
     __half* sk = (__half*) sm;
     float* sc = (float*) (sm + (size_t) kStages * kStageP * kKRow * 2);
@@ -206,7 +212,7 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
     float w[kHeads];
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) w[h] = tok_ok ? a.iw[(size_t) tok_e * kHeads + h] : 0.0f;
-    float* ct = sc + warp * kTokW * kTS;
+    float* ct = sc + warp * kTokW * TS;
     float* srow = a.score + (size_t) (tok_ok ? tok_e : 0) * a.score_ld;
     unsigned* grow = a.gmax + (size_t) (tok_ok ? tok_e : 0) * a.gld;
     const unsigned kaddr0 = smem_u32(sk + (L & 7) * kKRow + (L >> 3) * 8);
@@ -247,17 +253,17 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
 #pragma unroll
                         for (int e = 0; e < 4; ++e) sink += acc[n][tk][mt][e];
                     } else {
-                        float* r0 = ct + tk * kTS + (mt * 16 + g) * kHS + (nt + n) * 8 + 2 * t4;
+                        float* r0 = ct + tk * TS + (mt * 16 + g) * HS + (HALF ? (nt + n) & 1 : nt + n) * 8 + 2 * t4;
                         *(float2*) r0 = make_float2(acc[n][tk][mt][0], acc[n][tk][mt][1]);
-                        *(float2*) (r0 + 8 * kHS) = make_float2(acc[n][tk][mt][2], acc[n][tk][mt][3]);
+                        *(float2*) (r0 + 8 * HS) = make_float2(acc[n][tk][mt][2], acc[n][tk][mt][3]);
                     }
                 }
     };
     auto chain = [&](int col) {   // Maya's epilogue: sum += relu(dot) * w over heads 0..31 in order
-        const float* cr = ct + tk_e * kTS + col;
+        const float* cr = ct + tk_e * TS + col;
         float s = 0.0f;
 #pragma unroll
-        for (int h = 0; h < kHeads; ++h) s += fmaxf(cr[h * kHS], 0.0f) * w[h];
+        for (int h = 0; h < kHeads; ++h) s += fmaxf(cr[h * HS], 0.0f) * w[h];
         return s;
     };
     auto emit = [&](int p, float s) {   // the score of pool p, and (lane j == 0) its 16-pool group's largest key
@@ -270,40 +276,75 @@ __global__ void __launch_bounds__(kThreads, 1) score_kernel(const ScoreArgs a) {
         for (int o = 8; o > 0; o >>= 1) k = max(k, __shfl_xor_sync(0xffffffffu, k, o));
         if (j == 0 && p < nvis_e) grow[p / kGroup] = k;
     };
-    auto epilogue = [&](int pg) {
-        const float s0 = chain(j), s1 = chain(16 + j);
-        emit(pg + j, s0);
-        emit(pg + 16 + j, s1);
-        __syncwarp();
-    };
-    // MODE 3 (ping-pong): warps 4..7 share sub-cores with 0..3 (warp % 4) and run one stage behind on the chains, so
-    // each sub-core's tensor pipe has one warp's mma while the other warp chains
-    const bool lag = MODE == 3 && warp >= kWarps / 2;
-    int pg_prev = 0;
-    for (int st = 0; st <= nst; ++st) {
-        if (st < nst) {
-            cp_wait<kStages - 2>();
-            __syncthreads();
-            if (st + kStages - 1 < nst) load(st + kStages - 1);
-            cp_commit();
-        }
-        if (lag && st > 0) epilogue(pg_prev);
-        // MODE 2: the previous stage's pools 16..31 (tile columns 16..31) overlap this stage's first half
-        if (MODE == 2 && st > 0) emit(pg_prev + 16 + j, chain(16 + j));
-        if (st == nst) break;
-        const unsigned kaddr = kaddr0 + (unsigned) ((st % kStages) * kStageP * kKRow) * 2;
-        const int pg = pc0 + st * kStageP;
-#pragma unroll
-        for (int nt = 0; nt < 2; nt += NB) mma_nt(nt, kaddr);
-        if (MODE == 2) {   // pools 0..15 overlap the second half
+    if constexpr (HALF) {
+        auto epilogue_half = [&](int pg_half) {
+            emit(pg_half + j, chain(j));
             __syncwarp();
-            emit(pg + j, chain(j));
+        };
+        // MODE 3 (ping-pong): warps 4..7 share sub-cores with 0..3 (warp % 4) and run one 16-pool half-stage behind on
+        // the chains, so each sub-core's tensor pipe has one warp's mma while the other warp chains, reusing one 16-pool
+        // dot tile per warp so score_smem() (84,992 B) fits in 99 KB opt-in smem (sm_86/sm_89/sm_120).
+        const bool lag = MODE == 3 && warp >= kWarps / 2;
+        int pg_prev = 0;
+        for (int st = 0; st <= nst; ++st) {
+            if (st < nst) {
+                cp_wait<kStages - 2>();
+                __syncthreads();
+                if (st + kStages - 1 < nst) load(st + kStages - 1);
+                cp_commit();
+            }
+            if (lag && st > 0) epilogue_half(pg_prev + 16);
+            if (st == nst) break;
+            const unsigned kaddr = kaddr0 + (unsigned) ((st % kStages) * kStageP * kKRow) * 2;
+            const int pg = pc0 + st * kStageP;
+    #pragma unroll
+            for (int nt = 0; nt < 2; nt += NB) mma_nt(nt, kaddr);
+            if (MODE != 0) {
+                __syncwarp();
+                epilogue_half(pg);
+            }
+    #pragma unroll
+            for (int nt = 2; nt < 4; nt += NB) mma_nt(nt, kaddr);
+            __syncwarp();
+            if (MODE == 1 || MODE == 2 || (MODE == 3 && !lag)) epilogue_half(pg + 16);
+            pg_prev = pg;
         }
-#pragma unroll
-        for (int nt = 2; nt < 4; nt += NB) mma_nt(nt, kaddr);
-        __syncwarp();
-        if (MODE == 1 || (MODE == 3 && !lag)) epilogue(pg);
-        pg_prev = pg;
+    } else {
+        auto epilogue = [&](int pg) {
+            const float s0 = chain(j), s1 = chain(16 + j);
+            emit(pg + j, s0);
+            emit(pg + 16 + j, s1);
+            __syncwarp();
+        };
+        // MODE 3 (ping-pong): warps 4..7 share sub-cores with 0..3 (warp % 4) and run one stage behind on the chains, so
+        // each sub-core's tensor pipe has one warp's mma while the other warp chains
+        const bool lag = MODE == 3 && warp >= kWarps / 2;
+        int pg_prev = 0;
+        for (int st = 0; st <= nst; ++st) {
+            if (st < nst) {
+                cp_wait<kStages - 2>();
+                __syncthreads();
+                if (st + kStages - 1 < nst) load(st + kStages - 1);
+                cp_commit();
+            }
+            if (lag && st > 0) epilogue(pg_prev);
+            // MODE 2: the previous stage's pools 16..31 (tile columns 16..31) overlap this stage's first half
+            if (MODE == 2 && st > 0) emit(pg_prev + 16 + j, chain(16 + j));
+            if (st == nst) break;
+            const unsigned kaddr = kaddr0 + (unsigned) ((st % kStages) * kStageP * kKRow) * 2;
+            const int pg = pc0 + st * kStageP;
+    #pragma unroll
+            for (int nt = 0; nt < 2; nt += NB) mma_nt(nt, kaddr);
+            if (MODE == 2) {   // pools 0..15 overlap the second half
+                __syncwarp();
+                emit(pg + j, chain(j));
+            }
+    #pragma unroll
+            for (int nt = 2; nt < 4; nt += NB) mma_nt(nt, kaddr);
+            __syncwarp();
+            if (MODE == 1 || (MODE == 3 && !lag)) epilogue(pg);
+            pg_prev = pg;
+        }
     }
     if (MODE == 0 && sink == 1.2345f) ct[L] = sink;   // keeps the probe's mma alive
 }
@@ -687,9 +728,14 @@ inline cudaError_t init(Plan& pl, int max_pools, int max_T, bool keys_scratch = 
     if ((e = cudaMalloc(&pl.gmax, (size_t) max_T * pl.gld * sizeof(unsigned))) != cudaSuccess) return e;
     if ((e = cudaMalloc(&pl.stats, 4 * sizeof(unsigned))) != cudaSuccess) return e;
     if ((e = cudaMemset(pl.stats, 0, 4 * sizeof(unsigned))) != cudaSuccess) return e;
-    const int sm = (int) score_smem(), ss = (int) select_smem();
+    int optin = 0;
+    if ((e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) != cudaSuccess) return e;
+    pl.half = (size_t) optin < score_smem();   // (99 KB cards: the 16-pool tile; the rest keep the 32-pool one)
+    const int sm = (int) score_smem(pl.half), ss = (int) select_smem();
     const cudaFuncAttribute at = cudaFuncAttributeMaxDynamicSharedMemorySize;
-    if ((e = cudaFuncSetAttribute(score_kernel<>, at, sm)) != cudaSuccess) return e;
+    if ((e = pl.half ? cudaFuncSetAttribute(score_kernel<3, 2, true>, at, sm) : cudaFuncSetAttribute(score_kernel<>, at, sm))
+        != cudaSuccess)
+        return e;
     if ((e = cudaFuncSetAttribute(select_kernel<1>, at, ss)) != cudaSuccess) return e;
     if ((e = cudaFuncSetAttribute(select_kernel<2>, at, ss)) != cudaSuccess) return e;
     if ((e = cudaFuncSetAttribute(select_kernel<4>, at, ss)) != cudaSuccess) return e;
@@ -698,9 +744,10 @@ inline cudaError_t init(Plan& pl, int max_pools, int max_T, bool keys_scratch = 
 }
 
 // the shared-memory opt-in of a non-default score variant (bench probes)
-template <int MODE, int NB>
+template <int MODE, int NB, bool HALF = false>
 inline cudaError_t allow_score() {
-    return cudaFuncSetAttribute(score_kernel<MODE, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) score_smem());
+    return cudaFuncSetAttribute(score_kernel<MODE, NB, HALF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) score_smem(HALF));
 }
 
 inline void release(Plan& pl) {
@@ -735,7 +782,12 @@ inline cudaError_t score(const Plan& pl, const float* iq, const __half* k16, con
     if (chunk <= 0) chunk = pick_chunk(pl, T, max_vis);
     const ScoreArgs a{iq, k16, iw, sc, pl.gmax, score_ld, pl.gld, p0, kpool, T, max_vis, chunk};
     const dim3 grid((unsigned) ((T + kTokB - 1) / kTokB), (unsigned) ((max_vis + chunk - 1) / chunk));
-    score_kernel<MODE, NB><<<grid, kThreads, score_smem(), s>>>(a);
+    if (pl.half) {
+        if constexpr (NB > 2) return cudaErrorNotSupported;   // (the 16-pool tile holds two n-tiles)
+        else score_kernel<MODE, NB, true><<<grid, kThreads, score_smem(true), s>>>(a);
+    } else {
+        score_kernel<MODE, NB><<<grid, kThreads, score_smem(), s>>>(a);
+    }
     return cudaGetLastError();
 }
 

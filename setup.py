@@ -1031,6 +1031,40 @@ def is_wsl() -> bool:
     return sys.platform.startswith("linux") and "microsoft" in platform.uname().release.lower()
 
 
+def wsl_windows_drive(path, mounts: str | None = None) -> bool:
+    """Under WSL2: `path` is on a Windows drive (C:\\ as /mnt/c: a 9P / drvfs mount), which Linux reads through
+    WSL's file-sharing layer - several times slower than its own disk.  False anywhere else.  mounts: /proc/mounts'
+    text (tests)."""
+    if mounts is None:
+        if not is_wsl():
+            return False
+        try:
+            mounts = Path("/proc/mounts").read_text()
+        except OSError:
+            return False
+    p = str(path) if str(path).startswith("/") else os.path.abspath(str(path))
+    best, kind = "", ""
+    for line in mounts.splitlines():
+        f = line.split()
+        if len(f) < 3:
+            continue
+        mnt = f[1].replace("\\040", " ")
+        if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best):
+            best, kind = mnt, f[2]
+    return kind in ("9p", "drvfs", "v9fs")
+
+
+def wsl_host_ram_gb(exe: str = "powershell.exe") -> float:
+    """Under WSL2: the Windows PC's RAM in GiB (WSL2 gives Linux part of it - half by default); 0.0 when unknown."""
+    if not is_wsl() or not shutil.which(exe):
+        return 0.0
+    try:
+        return int(out([exe, "-NoProfile", "-Command",
+                        "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"]).strip()) / 2**30
+    except (ValueError, TypeError):
+        return 0.0
+
+
 def hardware_key(cfg: dict) -> str:
     """What a calibration is valid for: this GPU, CPU and RAM, and the model with its context and images setting
     (the context's KV cache and the image encoder take VRAM from the expert cache)."""

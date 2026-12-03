@@ -776,27 +776,56 @@ Server::~Server() {
                             hist_[i].n, hist_[i].sum / (double) hist_[i].n, hist_[i].gu / (double) hist_[i].n, hist_[i].max);
 }
 int Server::threads() const { return lane_->threads() + 1; }
+void Server::set_active(int n) { lane_->set_active(n - 1); }
+int Server::active() const { return lane_->active() + 1; }
+int logical_cpus() { return hy4::Lane::cpus(); }
+bool cpu_times(double& all_us, double& self_us) { return hy4::cpu_times(all_us, self_us); }
+bool cpu_times_own(double& all_us, double& self_us, bool& exact) { return hy4::cpu_times_own(all_us, self_us, exact); }
+void relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    // (by the clock: a pause is ~140 cycles on some CPUs and ~10 on others)
+    const auto t0 = std::chrono::steady_clock::now();
+    do {
+        for (int i = 0; i < 16; ++i) _mm_pause();
+    } while (std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(20));
+#else
+    std::this_thread::yield();
+#endif
+}
 double Server::us_expert(int fmt) const { return us_[fmt & 1].load(); }
 
 void Server::compute(int layer, const int* e, const float* sg, const float* su, int n, const float* xin, float* y) {
     const LayerW& Ly = L_[(size_t) layer];
     const int pg = (F_ + kGuRows - 1) / kGuRows, pd = (C_ + kDownRows - 1) / kDownRows;
     const auto t0 = std::chrono::steady_clock::now();
-    // (with the experts over the NUMA nodes, place(): a piece's input - x, then the expert's h - copied into the
-    //  worker's own buffer first and its rows read from there.  The same values, so the same bits; read in place, the
-    //  lines every worker on both sockets shares made a 1-expert job's down pieces ~5x slower on Jupiter's Xeons)
+    // A piece's input read from the worker's own copy, made once a job and expert: the same values, so the same
+    // bits.  The down pieces' input is the h the gate / up pieces have just written from every core: read in place,
+    // a job's down pieces ran several times slower on all workers at once while those lines were still passed
+    // between the cores (one-expert jobs mostly, in some starts and not in others; on two sockets ~5x on every
+    // job).  The gate / up pieces' x is written by the GPU alone: copied only with the experts over the NUMA nodes
+    // (place()), where its lines are shared across the sockets.
     const bool own = parts_ > 1;
-    auto local = [&](const float* v, int len) -> const float* {
-        thread_local std::vector<float> buf;
-        if (buf.size() < (size_t) len + 16) buf.resize((size_t) len + 16);
-        float* b = (float*) (((uintptr_t) buf.data() + 63) & ~(uintptr_t) 63);
-        std::memcpy(b, v, (size_t) len * 4);
+    static std::atomic<unsigned long long> jobs{0};   // (every lane's jobs: a number names one job's input)
+    const unsigned long long job = ++jobs;
+    auto local = [&](const float* v, int len, int k) -> const float* {
+        struct Own {
+            unsigned long long job = 0;
+            int k = 0;
+            std::vector<float> buf;
+        };
+        thread_local Own o;
+        if (o.buf.size() < (size_t) len + 16) o.buf.resize((size_t) len + 16), o.job = 0;
+        float* b = (float*) (((uintptr_t) o.buf.data() + 63) & ~(uintptr_t) 63);
+        if (o.job != job || o.k != k) {
+            std::memcpy(b, v, (size_t) len * 4);
+            o.job = job, o.k = k;
+        }
         return b;
     };
     lane_->parallel_for(n * pg, [&](int p) {
         const int k = p / pg, r0 = (p % pg) * kGuRows, r1 = std::min(F_, r0 + kGuRows);
         const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride;
-        const float* xv = own ? local(xin, C_) : xin;
+        const float* xv = own ? local(xin, C_, -1) : xin;
         float g[kGuRows], u[kGuRows];
         rows(Ly.ty_gu, base, C_, r0, r1, xv, g);
         rows(Ly.ty_gu, base + Ly.off_up, C_, r0, r1, xv, u);
@@ -809,7 +838,7 @@ void Server::compute(int layer, const int* e, const float* sg, const float* su, 
         const int k = p / pd, r0 = (p % pd) * kDownRows, r1 = std::min(C_, r0 + kDownRows);
         const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride + Ly.off_down;
         const float* hk = h_.data() + (size_t) k * F_;
-        rows(Ly.ty_d, base, F_, r0, r1, own ? local(hk, F_) : hk, y + (size_t) k * C_ + r0);
+        rows(Ly.ty_d, base, F_, r0, r1, local(hk, F_, k), y + (size_t) k * C_ + r0);
     }, parts_ > 1 ? &d_node_ : nullptr);
 }
 

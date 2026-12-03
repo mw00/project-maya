@@ -60,6 +60,7 @@
 #include "maya/core/glm_prompt_cache.hpp"   // glm-dsa B14.14
 #include "maya/core/glm_env.hpp"
 #include "maya/core/glm_req_knobs.hpp"   // glm-dsa request knobs
+#include "maya/platform/env_switch.hpp"
 #include "maya/program/logits_selection.hpp"
 #include "maya/program/conv_cache.hpp"
 #include "maya/spec/draft_policy.hpp"
@@ -82,7 +83,6 @@
 #include <cuda_runtime.h>
 
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -1190,13 +1190,7 @@ static int glm_pack_generate(const Options& o) {
     sp.temperature = o.temperature;
     sp.seed = o.seed;
 
-    const bool glm_legacy_stop = [] {
-        const char* v = std::getenv("MAYA_GLM_LEGACY_STOP");
-        if (v == nullptr || v[0] == '\0') return false;
-        std::string s(v);
-        for (char& c : s) c = (char) std::tolower((unsigned char) c);
-        return s != "0" && s != "false" && s != "off" && s != "no";
-    }();
+    const bool glm_legacy_stop = maya::platform::env_switch("MAYA_GLM_LEGACY_STOP");
     const std::vector<int64_t> glm_eos = glm_legacy_stop
         ? std::vector<int64_t>{154820, 154827, 154829}
         : std::vector<int64_t>{154820, 154826, 154827, 154828, 154829};
@@ -1958,6 +1952,18 @@ static int glm_pack_generate(const Options& o) {
             if (abl_flip && reuse == 0) snap_tokens.clear();   // (the other setting's snapshot: never restored again)
         }
         ckpt_drop_past(reuse);   // this prompt writes the state from `reuse` on (all of it after a reset)
+        // ... and so does the snapshot past `reuse`: a snapshot (like a checkpoint) restores the running state only,
+        // the positional cells below it are this code's to guarantee.  A read that ends before it saves its own - a
+        // cancel in the token path, which reads a fresh prompt shorter than the prompt path's minimum (8 tokens on one
+        // GPU, 32 on a split) - left the previous conversation's snap_tokens standing over cells this prompt had
+        // overwritten, and that conversation's next request restored a stale snapshot over this prompt's tokens: it
+        // read the cancelled prompt as its own start (another client's words in its context).  The conversation itself
+        // was set aside above (slot_put / engine_put) when those are on and comes back from there; without them it is
+        // read again, as after any other conversation.
+        if (snap_tokens.size() > reuse) {
+            snap_tokens.clear();
+            snap_in_slot = false;
+        }
         // THE TURN'S START: a prompt that goes on from the snapshot and opens its last turn (<|user|> / <|observation|>)
         // within 512 tokens of it gets no checkpoint there from ckpt_marks - so an edit of that turn's message read the
         // whole conversation again (13.5K tokens: 20.8 s).  The snapshot itself (the previous prompt but its last

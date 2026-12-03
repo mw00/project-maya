@@ -133,6 +133,19 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
 constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// The rows a tile holds in the launches that follow, for a layer whose rows make n32 tiles of up to 32 rows or n64
+/// of up to 64: 64 on ik2_rdna_pf.inc's kernels when n64 is at most three quarters of n32 (a wave two groups of 16
+/// rows, empty groups skipped; the old kernel's sums to the bit), else 32; always 32 on the old kernel
+/// (IK2_RDNA_PF=0) and with IK2_RDNA_PF=1.  experts_rdna_pf_set: 0 / 1 / 2 as the setting, -1 the default.
+int experts_rdna_tile_rows(int n32, int n64);
+void experts_rdna_pf_set(int mode);
+/// AMD: the prompt's fused attention with a block several heads of a K / V head (ik2_rdna_at.inc; the one-head
+/// kernel's partials, bit for bit).  0: the one-head kernel (IK2_RDNA_AT=0), 1: the default, 10 + n: n heads a
+/// block (a measurement), -1: the setting again.
+void attn_flash_rdna_set(int mode);
+/// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
+/// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
+void experts_rdna_iq_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
@@ -145,6 +158,12 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
 /// ... FP16 in (the drafter's base logits through an FP16 copy of the head: the BLAS has no FP16-in F32-out product)
 bool gemm_f16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+/// ... a planar Q8_0 matrix (q8, d as mv_q8p's), x FP16: the drafter's layers (q8_tile's job; the drafts only).  False
+/// (nothing launched): K not a multiple of 256, T > 8, or alignment - q8_tile then.
+bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                 cudaStream_t s);
+/// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default)
+void q8_f16_cols_rows(int r);
 #endif
 
 /// o *= sigmoid(g), n values.
@@ -595,7 +614,9 @@ inline float gumbel_noise(uint64_t salt, int pos, int token) {
 /// 1 / temperature (0: none) - then the token is the argmax of cap tanh(logit / cap) / temperature + gumbel_noise(salt,
 /// par[0] + pos_off, v).
 void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
-                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f);
+                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f,
+                    float* conf = nullptr, const int* ids = nullptr);
+// (conf: the softmax probability of the token taken, written there; ids: row v is token ids[v] - its noise's key)
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} W[r * ld + v] * x[r]), where W is [R][ld] FP16,
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
