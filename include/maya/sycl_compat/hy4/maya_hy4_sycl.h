@@ -58,3 +58,49 @@ inline bool cpu_f16c_avx2() {
 #undef far
 #undef near
 #endif
+
+// ---- the kernel tests' streams (MAYA_HY4_SYCL_LEGACY_SYNC: set for the two test targets alone, never for maya-hy4)
+// CUDA's legacy default stream: a stream made by cudaStreamCreate (a "blocking" one) is waited for by cudaMemcpy,
+// cudaMemset and cudaDeviceSynchronize.  The tests rely on it (a result copied back right after the kernels on their
+// stream); the compat layer's calls wait for its default queue alone.  The engine makes only non-blocking streams and
+// waits explicitly - it never reads this.
+#if defined(MAYA_HY4_SYCL_LEGACY_SYNC)
+#include <algorithm>
+#include <vector>
+namespace maya::sycl_compat::hy4 {
+inline std::vector<sycl::queue*>& blocking_streams() {
+    static std::vector<sycl::queue*> v;
+    return v;
+}
+inline void wait_blocking() {
+    for (sycl::queue* q : blocking_streams()) q->wait_and_throw();
+}
+inline cudaError_t legacy_stream_create(cudaStream_t* s) {
+    const cudaError_t e = ::cudaStreamCreate(s);
+    blocking_streams().push_back(*s);
+    return e;
+}
+inline cudaError_t legacy_stream_destroy(cudaStream_t s) {
+    auto& v = blocking_streams();
+    v.erase(std::remove(v.begin(), v.end(), s), v.end());
+    return ::cudaStreamDestroy(s);
+}
+inline cudaError_t legacy_memcpy(void* d, const void* s, size_t b, cudaMemcpyKind k) {
+    wait_blocking();
+    return ::cudaMemcpy(d, s, b, k);
+}
+inline cudaError_t legacy_memset(void* d, int v, size_t b) {
+    wait_blocking();
+    return ::cudaMemset(d, v, b);
+}
+inline cudaError_t legacy_device_sync() {
+    wait_blocking();
+    return ::cudaDeviceSynchronize();
+}
+}  // namespace maya::sycl_compat::hy4
+#define cudaStreamCreate maya::sycl_compat::hy4::legacy_stream_create
+#define cudaStreamDestroy maya::sycl_compat::hy4::legacy_stream_destroy
+#define cudaMemcpy maya::sycl_compat::hy4::legacy_memcpy
+#define cudaMemset maya::sycl_compat::hy4::legacy_memset
+#define cudaDeviceSynchronize maya::sycl_compat::hy4::legacy_device_sync
+#endif

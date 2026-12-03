@@ -301,6 +301,10 @@ LINE_PATCH = {
         (6130, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         (11421, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
     ),
+    "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
+                             #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
+        (2095, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+    ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1149, "const auto st = model.fast_stats();",
          "const auto st = model.fast_stats(); maya::sycl_compat::glm::held_line(model);"),

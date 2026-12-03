@@ -444,7 +444,8 @@ if(MAYA_ENABLE_SYCL)
     target_include_directories(${_t} BEFORE PRIVATE include/maya/sycl_compat/hy4 include/maya/sycl_compat/glm
                                                     ${_glm_sycl_src}/include)
     target_include_directories(${_t} PRIVATE include src/hy4 src/mm3 third_party/ggml)
-    target_compile_definitions(${_t} PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_SYCL_DYN_SHARED_BYTES=40960)
+    target_compile_definitions(${_t} PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_SYCL_DYN_SHARED_BYTES=40960
+                                           MAYA_HY4_SYCL_LEGACY_SYNC)
     if(MSVC)
       target_compile_options(${_t} PRIVATE /FImaya_hy4_sycl.h)
     else()
