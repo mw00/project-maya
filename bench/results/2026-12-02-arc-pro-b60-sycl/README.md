@@ -67,9 +67,9 @@ against Maya's own HIP build on the same weights; the rule is that no answer the
 | configuration | starts | the rule held | what came out otherwise |
 |---|---|---|---|
 | one B60, the prompt read token by token | every start of the record | every | - |
-| one B60, the prompt read in batches | 7 | 3 | one or two of three patterns whose first token this model holds weakly (`remainder-2027-by-7`, `count-primes-10-to-30`, `change-word-problem`) |
-| two B60s, the prompt read in batches | 5 | 3 | `change-word-problem` twice |
-| two B60s with an MI50 beside each | 7 | 0 | `change-word-problem` in every start, with the verify window batched or token by token |
+| one B60, the prompt read in batches | 10 | 4 | one or two of three patterns whose first token this model holds weakly (`remainder-2027-by-7`, `count-primes-10-to-30`, `change-word-problem`) |
+| two B60s, the prompt read in batches | 6 | 3 | `change-word-problem` three times |
+| two B60s with an MI50 beside each | 8 | 0 | `change-word-problem` in every start, with the verify window batched or token by token |
 | one B60 with one MI50 | 1 | 0 | three first-token near-ties |
 
 The helpers compute the experts they own in the HIP build's numerics, which is how they come as close to that build as

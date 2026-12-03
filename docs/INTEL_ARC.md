@@ -17,11 +17,11 @@ one PC, described below.
   double-precision reference as the HIP build's does; the first two layers' seams agree to 1e-6. A set of known-answer
   patterns with programmatic checks (`sycl/tests/known_patterns.py`) holds beside the HIP build's with the prompt
   read token by token (`--prefill 0`): in every run no answer the reference gets right is lost. With the prompt read
-  in batches (`--prefill auto`, the CUDA build's default, which the port takes as well) the rule held in three of
-  seven runs and not in the other four - the seventh on the landed tree's own build: each time on one or two of three
+  in batches (`--prefill auto`, the CUDA build's default, which the port takes as well) the rule held in four of
+  ten runs and not in the other six - the last three on the frozen tree's own build: each time on one or two of three
   patterns whose first token this model holds weakly (`remainder-2027-by-7`, `count-primes-10-to-30`,
   `change-word-problem`), which the token-by-token reference itself fails in some of the same runs, with 11 to 13 of
-  15 passing where the reference itself passes 11 to 13. On two B60s alone the rule held in three of five runs. Real
+  15 passing where the reference itself passes 11 to 13. On two B60s alone the rule held in three of six runs. Real
   requests over Maya's server pass under their rule with either path.
   On two cards against one, the next token is the same at 100 % of 599 positions and the loss is the same to four
   decimals on four prompts.
@@ -31,7 +31,7 @@ one PC, described below.
 - **The MI50 cards as expert helpers of the two B60s**, one beside each (`"mixed_gpus": true`, opt-in): GLM-5.3-Flash's
   decode doubles - 32 to 34 tokens/s against 15 to 16 for the two cards alone by the bench method - nothing is read
   from the disk, and a prompt of 8K tokens is read at 141 to 147 tokens/s against 127 to 137. It changes some answers: of the fifteen
-  known-answer patterns twelve hold in every one of seven runs, and `change-word-problem`, a first-token near-tie that the
+  known-answer patterns twelve hold in every one of eight runs, and `change-word-problem`, a first-token near-tie that the
   HIP build gets right, comes out differently in each (with the verify window batched or token by token). "An AMD card
   as the expert helper" below has the measurements, and the rules of the port that make it work beside a layer split.
 
@@ -239,7 +239,7 @@ without the helper and says why.
 - Answers: of the 15 known-answer patterns, three that the HIP build gets right came out differently with one
   MI50 beside one B60 in the pattern run (`remainder-2027-by-7`: 1, `count-primes-10-to-30`: 11,
   `csv-two-lines`: a code fence first); ten passed and the two the reference itself fails failed the same way. With
-  an MI50 beside each of two B60s, in seven runs, those three came out as the reference has them and twelve passed,
+  an MI50 beside each of two B60s, in eight runs, those three came out as the reference has them and twelve passed,
   but one other that the reference gets right came out wrong every time (`change-word-problem`: 4.90 for 2.90). The
   three of the one-helper run are decisions of the first token, and there this model holds its answers weakly. The
   engine's own single-token computation on the helper
@@ -300,7 +300,7 @@ its helpers was left, and the kernel's log had nothing on a reset or a fault.
   decode at 45 % of 20 tokens/s on one B60 and at a third of 45 on two, three quarters of 45 with an MI50 beside each
   ("Measured against the targets" above).
 - With the prompt read in batches a first token that this model holds weakly can come out otherwise than the
-  reference's: on one B60 in four of seven starts, on two B60s with the MI50 helpers in every start so far. A prompt
+  reference's: on one B60 in six of ten starts, on two B60s in three of six, with the MI50 helpers in every start so far. A prompt
   read token by token (`--prefill 0`) follows the reference's first tokens and reads at 8 to 10 tokens/s ("What runs"
   above).
 - Not ported yet: the grouped gate-and-up product of the expert MMQ kernels, EXL3's multi-token expert kernels, and the
