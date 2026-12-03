@@ -315,7 +315,7 @@ LINE_PATCH = {
         (2095, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
-        (1149, "const auto st = model.fast_stats();",
+        (1150, "const auto st = model.fast_stats();",
          "const auto st = model.fast_stats(); maya::sycl_compat::glm::held_line(model);"),
     ),
     "src/prefill/prefill.cpp": (   # (the products' entry points: src/platform/sycl_glm_prompt_q8.cpp, not the stub set)
