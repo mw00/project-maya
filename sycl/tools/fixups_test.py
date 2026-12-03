@@ -1469,6 +1469,41 @@ class EngineHostCode(unittest.TestCase):
         self.assertEqual(fixed.count("cgh.parallel_for<dpct_kernel_name<class idx_score_kernel_, "
                                      "std::integral_constant<bool, KF16>>>("), 1)
 
+    def test_the_batched_attention_asks_the_port_kernel_before_its_own(self):
+        """glm_batch.dp.cpp: mla_attn asks maya::gpuport::prompt_attn_xmx before it launches its plain F32 kernel."""
+        first, again, fixed = self.with_fragment(
+            "void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells, const int *n_sel, int n_sel_max,\n"
+            "              int n_head, int kv_lora, float scale, int T, float *ctx, dpct::queue_ptr s, bool lat_q8) {\n"
+            "#endif\n"
+            "    {\n"
+            "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
+            "            sycl::ext::oneapi::experimental::use_root_sync};\n"
+            "        dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});\n"
+            "\n"
+            "        s->submit([&](sycl::handler &cgh) {\n"
+            "            sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(\n"
+            "                sycl::range(kF32Smem), cgh);\n"
+            "\n"
+            "            cgh.parallel_for<dpct_kernel_name<class mla_attn_kernel_662f63>>(\n"
+            "                sycl::nd_range<3>(sycl::range<3>(1, 1, 1), sycl::range<3>(1, 1, 1)),\n"
+            "                [=](sycl::nd_item<3> item_ct1) {\n"
+            "                    mla_attn_kernel(q_abs, lat, cells, n_sel, n_sel_max, n_head, kv_lora, scale, T, ctx,\n"
+            "                                   item_ct1, lat_q8, dpct_local_acc_ct1.get_pointer());\n"
+            "                });\n"
+            "        });\n"
+            "    }\n"
+            "    check(\"mla_attn\");\n"
+            "}\n", "src/kernels/cuda/glm_batch.dp.cpp")
+        self.assertEqual((first.returncode, again.returncode), (0, 0), first.stderr + again.stderr)
+        door = ("    if (maya::gpuport::prompt_attn_xmx(q_abs, lat, cells, n_sel, n_sel_max, T, n_head, scale, ctx, "
+                "lat_q8, s)) {\n"
+                "        check(\"mla_attn\");\n"
+                "        return;\n"
+                "    }\n")
+        self.assertEqual(fixed.count(door), 1)
+        self.assertLess(fixed.index(door), fixed.index("cgh.parallel_for<dpct_kernel_name<class mla_attn_kernel_"))
+        self.assertIn("#include \"maya/sycl_attn.hpp\"\n", fixed)
+
     def test_a_header_the_tool_cut_out_of_its_guards(self):
         """glmd_rope.dp.hpp: the tool's host and device copies of two functions, their guards left in tatters."""
         tool = ("GLMD_ROPE_HD inline void rope_cs(int pos, float inv_freq, float& c, float& s) {\n"

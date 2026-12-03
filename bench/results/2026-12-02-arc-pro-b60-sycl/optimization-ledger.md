@@ -516,3 +516,43 @@ on two cards, down on the x4 card and with the helpers. Against the README's ran
 are above every figure of their configuration and two below it, the prompts within the ranges or at their top but the
 helper row's 2K. One start each, and the spread between starts is the one named above, 22 ms on the cards in some
 starts and 26 to 42 ms in others, which is not explained.
+
+## Two steps on the prompt's speed after the merge (2026-12-03)
+
+On the tree of de029ea2. One start each; the rows are in the README's section of the same name.
+
+### 19. The dequantizer to FP16 in a fast shape: kept as the default
+
+- The change (`sycl/native/mmq.cpp`): the FP16 expert path's dequantizer converts a group's three magnitudes once and
+  picks each value's half by its two bits, writing the eight halves as two 64-bit words (ToF16Fast, for IQ1_S, IQ2_XXS
+  and IQ2_S); `MAYA_SYCL_MMQ_F16=0` asks for the earlier shape for every type.
+- The check: `mmq_parity` holds the weights it dequantizes to ggml's decode rounded to half, in both shapes.
+- The rows, one B60 on PCIe x8: the defaults 144 to 153 tokens/s at 8K (92 to 100 at 2K); the processor lane off and
+  every routed expert on FP16 and BLAS 180 to 196 (105 to 129). Inside what one start to the next shows on this port:
+  kept for the row, not proven beyond it.
+
+### 20. The prompt's attention on the card's matrix units: kept as opt-in (`MAYA_SYCL_ATTN_XMX=1`)
+
+- The change (`sycl/native/prompt_attn.cpp`, a rule of the tool putting its door before the twin's plain F32 launch):
+  the batched prompt path's attention over a token's selected cells on the matrix units - 32 heads of a token a
+  work-group, steps of 32 cells, the scores made transposed by sixteen sub-groups and reduced, the context each
+  work-item's sixteen floats carried across the steps.
+- The checks: `prompt_attn_parity` (a plain F32 kernel of the twin's arithmetic, both record shapes: the worst head
+  9.4e-04 and 1.4e-03); the known-answer patterns with it on against the same engine with it off, 12 of 15, none lost
+  from the reference.
+- The rows: on PCIe x8 196 to 365 tokens/s at 8K (130 to 153 at 2K), on PCIe x4 133 to 224 (65 to 76), under
+  `MAYA_GLM_PREFILL_CPU=0` and `MAYA_GLM_PREFILL_BLAS=1`. The prompt path's own profile: the attention 24.9 s of
+  44.0 s of stream time before, 4.1 s of 22.5 s after.
+- Not the default until the kernel's agreement with the HIP reference is run.
+
+### 21. Two B60s by a layer split with the attention kernel: measured, not a step
+
+- The rows, the settings of item 20 on both sides, one start each: 8K prompts 126 tokens/s with the kernel off and 325
+  with it on (2K: 110 and 119); decode 16.4 and 14.8. Both prompt rows are below the x8 card alone (365 and 153).
+- Why, by the engine's chunk lines: the split's parts run one after the other (an 8K prompt 15.1 s on the x4 card's
+  layers, then 9.4 s on the x8 card's, 0.63 against 0.45 s a layer), and the split prestages no experts (`MAYA_GLM_PRESTAGE`
+  is 0 on a multi-GPU GLM-5.3-Flash split): 3023 experts staged and none prestaged on the x4 card's part, whose bus
+  takes 7.1 s of the 15.1 s.
+- Open: the decode read 14.8 tokens/s with the kernel on against 16.4 with it off, in one start each. The kernel
+  takes a batch of any size, and the two-card setup drafts; which of the two kernels is the faster at a decode step's
+  small batch is to be measured before a least batch size goes to the door.

@@ -39,6 +39,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "maya/sycl_queue.hpp"
+#include "maya/sycl_attn.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "dsa_topk.dp.hpp"
 #include "glm_lat8.dp.hpp"
@@ -4719,6 +4720,10 @@ void mla_attn(const float *q_abs, const uint16_t *lat, const int *cells,
         return;
     }
 #endif
+    if (maya::gpuport::prompt_attn_xmx(q_abs, lat, cells, n_sel, n_sel_max, T, n_head, scale, ctx, lat_q8, s)) {
+        check("mla_attn");
+        return;
+    }
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};

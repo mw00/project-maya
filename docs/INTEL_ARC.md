@@ -96,7 +96,9 @@ Two pieces are optional:
 
 The port reads Maya's settings as the CUDA build does, and a few of its own; each has its row in
 [SETTINGS.md](SETTINGS.md): `MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`,
-`MAYA_SPIN_MAX`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_SYCL_MMQ_SIMD`, `MAYA_GLM_KDA_GRAPH` (off on this port),
+`MAYA_SPIN_MAX`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16` (the dequantizer to FP16 in its fast shape), `MAYA_SYCL_ATTN_XMX` (the prompt's
+attention on the matrix units, off by default),
+`MAYA_GLM_KDA_GRAPH` (off on this port),
 `MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
 
 ## Measured against the targets
@@ -134,6 +136,24 @@ None of the three is reached. What bounds each, by measurement:
   On the x4 card the bus is not the limit: of an 8K prompt's 94 s with the experts on MMQ (82 s with BLAS) the
   engine's own accounting puts 85 s (65 s) in the experts' products - the mixer's windows - against 2 to 5 s for the
   pure copies of the same weights. The prompt waits for the card to multiply its experts into 8192 rows.
+- **The prompt's attention on the matrix units** (opt-in: `MAYA_SYCL_ATTN_XMX=1`). The prompt path's own profile of an
+  8K prompt on the x8 card with the experts on FP16 and the processor lane off (`MAYA_GLM_PREFILL_PROF`): 44.0 s of
+  stream time - the attention 24.9 s (57 %), the experts' phases 13.5 s, the rest 5.7 s. The same prompt with the
+  port's kernel for it (`sycl/native/prompt_attn.cpp`, held to the plain kernel's arithmetic by `prompt_attn_parity`):
+  the attention 4.1 s and the stream time 22.5 s; the bench's row that day, one start each, on the x8 card prompts of 2K
+  tokens at 153 against 130 tokens/s and of 8K tokens at 365 against 196, on the x4 card at 76 against 65 and at 224
+  against 133 (the same settings on both sides), the decodes as before. With it the experts are the larger part of an
+  8K prompt on the x8 card (57 %), then the attention (18 %) and the linear attention's layers (13 %); on the x4 card
+  the bus is: 34.5 s of its 36 s chunk is the copy lane.
+- **Two B60s by a layer split, the same settings and the kernel on** (2026-12-03, one start each): an 8K prompt at
+  325 against 126 tokens/s with the kernel off, 2K at 119 against 110 - both below the x8 card alone (365 and 153).
+  The split is layers 0 to 23 on the x4 card and 24 to 44 on the x8, and its parts run one after the other: an 8K
+  prompt takes 15.1 s on the first and 9.4 s on the second, 0.63 s a layer against 0.45. A split prestages no
+  experts (`MAYA_GLM_PRESTAGE` is 160 on one card and 0 on a multi-card GLM-5.3-Flash split): on the x4 card's part
+  3023 experts were staged and none prestaged, and 7.1 s of its 15.1 s is its bus carrying 15 GB at 2.1 GB/s. The
+  bench's two-card setup drafts with MTP, so its decode (14.8 tokens/s with the kernel on, 16.4 with it off, in one
+  start each) is not like for like with the one-card rows; the kernel takes a batch of any size, and which kernel is
+  the faster at a decode step's small batch is not yet measured.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes
@@ -314,7 +334,9 @@ its helpers was left, and the kernel's log had nothing on a reset or a fault.
 - Linux only, on the `xe` driver; compiled for the Arc Pro B60.
 - GLM-5.3-Flash and DeepSeek-V4.1-Flash-1017 only.
 - One conversation at a time: `--parallel` is refused.
-- The targets of the work are not reached on this PC: a prompt at a quarter to a third of 400 tokens/s on one B60, a
+- The targets of the work are not reached on this PC by the default settings: a prompt at a quarter to a third of 400
+  tokens/s on one B60 (with the attention on the matrix units, `MAYA_SYCL_ATTN_XMX=1`: on the x8 card 38 % of 2K tokens
+  and 91 % of 8K, on the x4 card 19 % and 56 %), a
   decode at 45 % of 20 tokens/s on one B60 and at a third of 45 on two, three quarters of 45 with an MI50 beside each
   ("Measured against the targets" above).
 - With the prompt read in batches a first token that this model holds weakly can come out otherwise than the
@@ -322,7 +344,7 @@ its helpers was left, and the kernel's log had nothing on a reset or a fault.
   read token by token (`--prefill 0`) follows the reference's first tokens and reads at 8 to 10 tokens/s ("What runs"
   above).
 - Not ported yet: the grouped gate-and-up product of the expert MMQ kernels, EXL3's multi-token expert kernels, and the
-  tensor-core paths (`sycl/README.md`, "Ported so far").
+  tensor-core paths other than the prompt's attention (`sycl/README.md`, "Ported so far").
 
 ## The earlier route: Maya's GGUFs on llama.cpp's SYCL backend
 

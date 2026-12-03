@@ -335,6 +335,15 @@ if(MAYA_SYCL_ENGINE)
   target_link_libraries(maya_sycl_mmq PUBLIC maya_sycl_includes maya_sycl_build ggml-base)
   target_link_libraries(maya_sycl_engine PUBLIC maya_sycl_mmq)
 
+  # --- maya_sycl_attn: the prompt's attention over the selected cells on the matrix units --------------------------------
+  # The port's kernel for the batched path's attention (native/prompt_attn.cpp), behind the twin's mla_attn: with
+  # MAYA_SYCL_ATTN_XMX=1 the twin asks its door first and launches its own F32 kernel only when the door answers false
+  # (the default, and always for a shape the kernel does not take).
+  add_library(maya_sycl_attn STATIC native/prompt_attn.cpp)
+  target_link_libraries(maya_sycl_attn PUBLIC maya_sycl_includes maya_sycl_build)
+  # the twin that asks the door is in the kernels library: every program linking that library links the kernel's
+  target_link_libraries(maya_sycl_kernels PUBLIC maya_sycl_attn)
+
   maya_sycl_resolve(_spec ${_maya_spec_src} ${_maya_sycl_added_maya_spec})
   add_library(maya_sycl_spec STATIC ${_spec})
   target_include_directories(maya_sycl_spec PUBLIC ${MAYA_ROOT}/include)
@@ -503,5 +512,12 @@ if(MAYA_SYCL_PARITY)
     target_link_libraries(mmq_parity PRIVATE maya_sycl_mmq ggml-cpu)
     add_test(NAME mmq_parity COMMAND mmq_parity)
     set_tests_properties(mmq_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
+
+    # The attention kernel's (native/prompt_attn.cpp): a reference in double on the host, the edges of a token's cell
+    # list, then its rate on 2048 tokens x 2048 cells.  It needs a GPU and no model.
+    add_executable(prompt_attn_parity tests/prompt_attn_parity.cpp)
+    target_link_libraries(prompt_attn_parity PRIVATE maya_sycl_attn)
+    add_test(NAME prompt_attn_parity COMMAND prompt_attn_parity)
+    set_tests_properties(prompt_attn_parity PROPERTIES LABELS "sycl_parity sycl_glm" TIMEOUT 1500 SKIP_RETURN_CODE 77)
   endif()
 endif()

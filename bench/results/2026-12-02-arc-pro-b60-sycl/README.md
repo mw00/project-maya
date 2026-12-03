@@ -107,6 +107,51 @@ The known-answer patterns in two starts on that tree: twelve of fifteen each, as
 `count-primes-10-to-30` "11"; two B60s: `remainder-2027-by-7` "1" - and the other fourteen answers the engine of the
 rows above gave, pattern for pattern.
 
+## After the merge (2026-12-03): two steps on the prompt's speed
+
+On the tree of the merge (de029ea2), the same day, 17:04 to 20:57 UTC. One start each.
+
+| step | one B60, PCIe x8: decode, 2K, 8K | one B60, PCIe x4: decode, 2K, 8K | the setting |
+|---|---|---|---|
+| the merged tree, its defaults | 11.7, 92, 144 | 8.3, 61, 107 | - |
+| the dequantizer to FP16 in a fast shape | 11.0, 100, 153 | - | - |
+| the same, the processor lane off, every routed expert on FP16 and BLAS | 10.8, 129, 196 | 8.7, 65, 133 | `MAYA_GLM_PREFILL_CPU=0`, `MAYA_GLM_PREFILL_BLAS=1` |
+| and the prompt's attention on the card's matrix units | 11.6, 153, 365 | 9.8, 76, 224 | and `MAYA_SYCL_ATTN_XMX=1` (opt-in) |
+
+- **The dequantizer to FP16 in a fast shape** (`sycl/native/mmq.cpp`, ToF16Fast): the FP16 expert path dequantizes each
+  heavily routed expert's weights once; the group's three magnitudes are now converted once and picked by each value's
+  bits, the eight halves written as two 64-bit words. The same bits as before: `mmq_parity` holds the dequantized
+  weights to ggml's decode rounded to half, in both shapes. Kept as the default. Its own part in the rows (144 to 153
+  and 180 to 196 tokens/s at 8K) is inside what one start to the next shows on this port.
+- **The prompt's attention on the card's matrix units** (`sycl/native/prompt_attn.cpp`, opt-in): the prompt path's own
+  profile (`MAYA_GLM_PREFILL_PROF`) puts the attention at 24.9 s of 44.0 s of an 8K prompt's stream time on the x8
+  card; with the kernel 4.1 s of 22.5 s. On the same input the kernel is six times the twin's plain F32 kernel (48
+  against 298 ms for 512 tokens x 2048 cells on one B60). `prompt_attn_parity` holds it to a plain F32 kernel of the
+  twin's arithmetic; the known-answer patterns with it on against the same engine with it off: 12 of 15, none lost from
+  the reference. Kept as opt-in until its agreement with the HIP reference is run. With it the experts' phases are 57 %
+  of an 8K prompt on the x8 card, and on the x4 card the bus is (34.5 s of a 36 s chunk is the copy lane).
+- The x4 card draws this PC's screen: its reference row's three 8K prompts spread over 56 to 62 s; the x8 card's over
+  0.1 s.
+
+The same day, two B60s by a layer split (layers 0 to 23 on the PCIe x4 card, 24 to 44 on the PCIe x8), the settings
+of the last row, one start each:
+
+| | decode | 2K | 8K | the setting |
+|---|---|---|---|---|
+| two B60s, the layers split, the attention kernel off | 16.4 (8.6 to 16.5) | 110 | 126 | - |
+| two B60s, the layers split, the attention kernel on | 14.8 (14.5 to 15.4) | 119 | 325 | and `MAYA_SYCL_ATTN_XMX=1` (opt-in) |
+
+- **The split's two parts run one after the other.** An 8K prompt takes 15.1 s on the x4 card's 24 layers and then 9.4 s
+  on the x8 card's 21: 0.63 s a layer against 0.45. With the kernel on an 8K prompt is 2.6 times faster on two cards,
+  and both rows are below the x8 card alone (365 and 153): every layer on the x4 card is paid in series, and more.
+- **A split prestages no experts** (`MAYA_GLM_PRESTAGE` is 160 on one GPU and 0 on a multi-GPU GLM-5.3-Flash split).
+  On the x4 card's part of an 8K prompt: 3023 experts staged, 2995 resident, none prestaged; 7.1 s of its 15.1 s is
+  its bus carrying 15 GB at 2.1 GB/s.
+- The bench's two-card setup drafts with MTP (85 to 86 % of drafts accepted); the one-card rows above have no
+  drafting, so the decode cells are not like for like. Decode read 14.5 to 15.4 tokens/s with the kernel on against
+  16.4 to 16.5 with it off, in one start each: not yet separated. The kernel takes a batch of any size from one token
+  up; whether it is the slower one at the small batches a decode step with drafting gives is not yet measured.
+
 ## How it was measured
 
 - One GPU job at a time; three runs a row, interleaved in one session where a setting is compared with another, the

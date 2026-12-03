@@ -627,10 +627,18 @@ the tables are plain `const` arrays that device code can index.
   DeepSeek's two, 1,853 for the GLM gate/up product in IQ3_XXS and 1,398 in IQ2_S (two scales a sub-block: two
   products). Half of the product's time is the decode of the weight bytes, five small loads a work-item a step: the
   first item of the tuning to come. `MAYA_SYCL_MMQ_SIMD=1` keeps the SIMD product.
+- The prompt's attention (2026-12-03): `native/prompt_attn.cpp`, the twin's plain F32 kernel's sums for glm_batch's
+  `mla_attn` on the card's matrix units, behind that kernel's door (`MAYA_SYCL_ATTN_XMX=1`, off by default): a
+  work-group is 32 heads of a token (1024 work-items), the cells in steps of 32, the scores made transposed by sixteen
+  sub-groups of 16 and reduced, the context each work-item's sixteen floats carried across the steps.
+  `prompt_attn_parity` holds it to a plain F32 kernel of the twin's arithmetic (rows as halves and INT8 records: the
+  worst head 9.4e-04 and 1.4e-03). On one B60, 512 tokens x 2048 cells: 48 ms against the twin's kernel's 298; an 8K
+  prompt's attention 4.1 s against 24.9 s, the prompt 365 against 196 tokens/s on a B60 on PCIe x8 and 224 against 133
+  on PCIe x4 ([Intel Arc](../docs/INTEL_ARC.md), "Measured against the targets").
 - The compiler and a product's elements (icpx 2026.2): two ways of reading them are miscompiled, silently, just in time
   and ahead of time alike - copied into an array before use (every row of a tile then gets the last row's product), and
   two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and
   passes each element into its row's expression as it is read; `mmq_parity` holds the two products against each other
   on every product, which is what catches a slip.
 - Not yet: the twin's grouped gate-and-up product (`run_glu`), exl3's multi-token expert kernels (a 4 KB argument
-  block by value), the tensor-core paths, and any tuning for the card.
+  block by value), the tensor-core paths other than the prompt's attention, and any tuning for the card.
