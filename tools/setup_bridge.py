@@ -225,6 +225,15 @@ class Bridge:
         self._note("answer", f"  {question} {pick + 1}) {options[pick][0]}")
         return pick
 
+    def ask_path(self, question, intro=(), placeholder="", default="", hint=""):
+        if not self._here():
+            return False
+        question = question.strip()
+        answer = self._wait("ask_path", question, list(intro), str(placeholder), str(default), str(hint))
+        if answer:
+            self._note("answer", f"  {question} {answer}")
+        return answer
+
     def run(self, cmd, cwd=None, env=None, keep=True, parent_pipe=False, sink=None):
         """The command with its output on the screen as it comes (stdin closed: nothing can wait for a key).  keep:
         its output also into the log and the summary (not the server's: it runs for days - "live" on the screen).

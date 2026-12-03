@@ -24,7 +24,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical
-from textual.widgets import OptionList, RichLog, Static
+from textual.widgets import Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 from setup_bridge import TAIL, Bridge, curl_meter, describe
@@ -114,6 +114,7 @@ class SetupApp(App):
                     with Vertical(id="ask"):
                         yield Static(id="intro")
                         yield OptionList(id="options")
+                        yield Input(id="path_input")
                         yield Static(id="about")
             yield Dashboard(id="dash")                  # Maya's, once it runs
 
@@ -369,6 +370,31 @@ class SetupApp(App):
     def ev_choose(self, question, intro, options, default, outro, fut: Future) -> None:
         self.show_question(fut, "choose", question, intro, options, list(range(len(options))), default, outro)
 
+    def ev_ask_path(self, question: str, intro: list, placeholder: str, default: str, hint: str, fut: Future) -> None:
+        if self.serving is not None and self.view is None:
+            self.show_view(LOG)
+        self.pending = (fut, None, "path")
+        self.abouts = []
+        box = self.query_one("#ask")
+        named = len(question) <= 40
+        box.border_title = title(question if named else "Question")
+        body = Text.assemble((question, f"bold {INK}") if not named else "",
+                             ("\n" if intro and not named else "") + " ".join(intro))
+        self.query_one("#intro", Static).update(body)
+        self.query_one("#intro").display = bool(body.plain)
+        ol = self.query_one("#options", OptionList)
+        ol.display = False
+        inp = self.query_one("#path_input", Input)
+        inp.placeholder = placeholder
+        inp.value = default
+        inp.add_class("on")
+        self.query_one("#about", Static).update(hint)
+        box.set_class(False, "fail")
+        box.add_class("on")
+        self.screen.add_class("asking")
+        inp.focus()
+        self.show_keys()
+
     def ev_fail(self, msg: str, hint, fut: Future) -> None:
         self.end_step("fail")
         self.set_doing("")
@@ -391,6 +417,8 @@ class SetupApp(App):
         self.query_one("#intro", Static).update(body)
         self.query_one("#intro").display = bool(body.plain)
         ol = self.query_one("#options", OptionList)
+        ol.display = True
+        self.query_one("#path_input", Input).remove_class("on")
         ol.clear_options()
         ol.add_options([Option(Text.assemble(f"{i}) " if kind == "choose" and len(options) < 10 else "", label,
                                              (f"   {note}", f"italic {OK_TEXT}") if note else ""))
@@ -411,14 +439,30 @@ class SetupApp(App):
         if self.pending is not None and event.option_list.id == "options":
             self.answer(event.option_index)
 
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.pending is not None and self.pending[2] == "path" and event.input.id == "path_input":
+            self.answer_path(event.value.strip())
+
+    def answer_path(self, value: str | None) -> None:
+        fut, _, _ = self.pending
+        self.pending = None
+        self.query_one("#path_input", Input).remove_class("on")
+        self.query_one("#ask").remove_class("on")
+        self.screen.remove_class("asking")
+        self.show_keys()
+        fut.set_result(value)
+
     def on_key(self, event) -> None:
         if self.pending is None or isinstance(self.screen, StopScreen):
             return
-        kind, n = self.pending[2], len(self.pending[1])
+        kind = self.pending[2]
+        if kind == "path":
+            return
+        n = len(self.pending[1] or ())
         if kind == "yn" and event.key in ("y", "n"):
             event.stop()
             self.answer(0 if event.key == "y" else 1)
-        elif kind == "choose" and event.key.isdigit() and 1 <= int(event.key) <= n:
+        elif kind == "choose" and n < 10 and event.key.isdigit() and 1 <= int(event.key) <= n:
             event.stop()
             self.answer(int(event.key) - 1)
 
@@ -458,6 +502,9 @@ class SetupApp(App):
         self.show_view(None if pick == self.cur else pick)
 
     def action_live(self) -> None:
+        if self.pending is not None and self.pending[2] == "path":
+            self.answer_path(None)
+            return
         if self.view is not None:
             self.show_view(None)
 
@@ -533,11 +580,13 @@ class SetupApp(App):
         if kind == "fail":
             self.query_one("#main").border_subtitle = hints(("Enter", "Exit"))
             return
-        if kind == "yn":
+        if kind == "path":
+            keys = [("Enter", "Use path"), ("Esc", "Back")]
+        elif kind == "yn":
             keys = [("Enter", "Choose"), ("y n", "Answer")]
         elif kind:
             keys = [("Enter", "Choose"), ("↑↓", "Move")] + ([(f"1-{len(self.pending[1])}", "Pick")]
-                                                            if kind == "choose" else [])
+                                                            if kind == "choose" and len(self.pending[1]) < 10 else [])
         live, maya = self.view is None, self.serving is not None
         keys += [("↑↓", "Scroll")] * (maya and live) + \
             [("Tab", "Log" if maya and live else "Steps" if self.steps else "Dashboard")] + \

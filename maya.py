@@ -83,6 +83,7 @@ sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
 import maya_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
+import local_model as LM  # noqa: E402  local GGUF/EXL3 inspection, auto-discovery and native Windows folder/file picker
 import maya_names as N  # noqa: E402  the settings' names users see (MAYA_*) and the older ones the code reads
 import maya_quants as Q  # noqa: E402  the quants' names users see (MiniMax M3.1 · Maya-XS) and the older ones as aliases
 import calibrate_glm as CAL  # noqa: E402  the CPU lane's tuning for this PC (./maya.sh --calibrate)
@@ -1093,6 +1094,28 @@ def choose(question: str, intro: list, options: list, default: int, yes: bool, o
     for line in outro:
         say("     " + line)
     return int(ask(question, [str(i) for i in range(1, len(options) + 1)], str(default + 1), yes)) - 1
+
+
+def ask_path(question: str, intro: list = (), placeholder: str = "", default: str = "", hint: str = "",
+             yes: bool = False) -> str | None:
+    """Ask for a file or folder path: a text input box on the setup's screen (Esc -> None), else input()."""
+    if yes:
+        return default or None
+    if S.UI is not None and hasattr(S.UI, "ask_path"):
+        ans = S.UI.ask_path(question, intro, placeholder, default, hint)
+        if ans is not False:
+            return ans
+    say()
+    for line in intro:
+        say("  " + line)
+    if hint:
+        say("  " + hint)
+    try:
+        prompt = f"{question} [{default}]: " if default else f"{question} (empty to go back): "
+        a = input(prompt).strip()
+    except EOFError:
+        return None
+    return a or (default or None)
 
 
 def gpu_label(g) -> str:
@@ -2685,9 +2708,222 @@ def g53_offered() -> list:
     return [q for q in G53_MODELS if q in glm_downloads()]
 
 
+def local_search_dirs(a, prev: dict | None = None) -> list[Path]:
+    """Folders Maya checks when looking for local models already on this PC: --models-dir, each config's models folder,
+    Maya-data/models next to this folder, and ~/models if it exists."""
+    prev = prev or {}
+    inst = prev.get("installer") or {}
+    raw = []
+    if getattr(a, "models_dir", None):
+        raw.append(Path(a.models_dir))
+    if inst.get("models_dir"):
+        raw.append(Path(inst["models_dir"]))
+    if inst.get("data_dir"):
+        raw.append(Path(inst["data_dir"]) / "models")
+    for cp in configs():
+        ci = read_json(cp).get("installer") or {}
+        if ci.get("models_dir"):
+            raw.append(Path(ci["models_dir"]))
+    raw.append(ROOT.parent / "Maya-data" / "models")
+    home_models = Path.home() / "models"
+    if home_models.is_dir():
+        raw.append(home_models)
+    seen, out = set(), []
+    for p in raw:
+        try:
+            r = p.expanduser().resolve()
+        except OSError:
+            continue
+        k = os.path.normcase(str(r))
+        if k not in seen and r.is_dir():
+            seen.add(k)
+            out.append(r)
+    return out
+
+
+def apply_local_model(a, info: dict) -> str:
+    """Populate `a` from a detected local model dict (tools/local_model.py) so every family's setup path uses it
+    directly without re-asking what model/quant it is. Returns the family key."""
+    fam = info["family"]
+    fmt = info["format"]
+    sub = info.get("sub")
+    quant = info.get("quant")
+    if fam == "glm":
+        a.model = None
+        if fmt == "exl3":
+            a.model_dir = str(info["dir"])
+            a.gguf_dir = None
+        else:
+            a.gguf_dir = str(info["first_file"] or info["dir"])
+            a.model_dir = None
+            a.glm_part = sub or "flash"
+    elif fam == "deepseek":
+        a.model = DS4
+        a.model_dir = str(info["dir"])
+        a.gguf_dir = None
+        if quant and not getattr(a, "ds4_quant", None):
+            a.ds4_quant = quant
+    elif fam == "minimax":
+        a.model = MM3
+        a.model_dir = str(info["dir"])
+        a.gguf_dir = None
+        if fmt == "exl3":
+            a.mm3_quant = "exl3"
+        elif quant and not getattr(a, "mm3_quant", None):
+            a.mm3_quant = quant
+    elif fam == "hy4":
+        a.model = HY4
+        a.model_dir = str(info["dir"])
+        a.gguf_dir = None
+        if quant and not getattr(a, "hy4_quant", None):
+            a.hy4_quant = quant
+    elif fam == "qwen":
+        a.model = QWEN
+        a.model_dir = str(info["dir"])
+        a.gguf_dir = None
+        if quant and not getattr(a, "qwen_quant", None):
+            a.qwen_quant = quant
+    elif fam == "ik2":
+        a.model = IK2
+        a.model_dir = str(info["dir"])
+        a.gguf_dir = None
+        if quant and not getattr(a, "ik2_quant", None):
+            a.ik2_quant = quant
+        elif sub == "small" and not getattr(a, "ik2_quant", None):
+            a.ik2_quant = Q.IK2_SMALL_QUANT
+    elif fam == "ling":
+        a.model = LING
+        a.model_dir = str(info["path"])
+        a.gguf_dir = None
+        if quant and not getattr(a, "ling_quant", None):
+            a.ling_quant = quant
+    return fam
+
+
+def _pick_from_models(a, found: list[dict], heading: str, allow_back: bool = False) -> dict | None:
+    if len(found) == 1:
+        return found[0]
+    rows = [(m["summary"], "incomplete" if m["missing_shards"] else None, str(m["path"])) for m in found]
+    if allow_back and not getattr(a, "yes", False):
+        rows.append(("Back", None, "Choose a different folder or file."))
+    pick = choose(heading, [f"Found {len(found)} models in that folder:"], rows, 0, getattr(a, "yes", False))
+    if pick >= len(found):
+        return None
+    return found[pick]
+
+
+def resolve_local_input(a, raw_path: str | Path, interactive: bool = False) -> dict | None:
+    """Inspect a user-supplied file or folder and return one validated local model dict (or None in interactive mode
+    after warning so the user can pick again)."""
+    res = LM.inspect_path(raw_path, root=ROOT)
+    if not res["ok"]:
+        if interactive:
+            warn(res["error"])
+            return None
+        fail(res["error"], f"pass a .gguf file or a folder holding GGUF / EXL3 model files: {ME} <path>")
+    picked = _pick_from_models(a, res["models"], "Which model?", allow_back=interactive)
+    if picked is None:
+        return None
+    if picked["missing_shards"]:
+        miss = picked["missing_shards"]
+        shown = ", ".join(miss[:4]) + (f" and {len(miss) - 4} more" if len(miss) > 4 else "")
+        msg = f"{picked['summary']} is missing {len(miss)} shard(s): {shown}"
+        if interactive:
+            warn(msg)
+            return None
+        fail(msg, "finish downloading or copying all shards into the folder, then try again")
+    ok(f"detected local model: {picked['summary']} in {picked['dir']}")
+    return picked
+
+
+def prompt_local_model(a, prev: dict, expected_family: str | None = None,
+                       expected_part: str | None = None) -> dict | None:
+    """Interactive TUI/plain picker for a user-supplied local model: lists auto-discovered models on disk, offers the
+    native Windows folder/.gguf picker when available, and a text/paste path input. Returns the model dict or None on
+    Back."""
+    search_dirs = local_search_dirs(a, prev)
+    initial_dir = search_dirs[0] if search_dirs else Path.home()
+    cfgs = configs()
+    while True:
+        discovered = LM.discover_local_models(search_dirs, config_paths=cfgs, root=ROOT)
+        if expected_family:
+            discovered = [m for m in discovered if m["family"] == expected_family and
+                          (expected_part is None or m.get("sub") == expected_part)]
+        rows = []
+        actions = []
+        for m in discovered:
+            if m["missing_shards"]:
+                note = f"missing {len(m['missing_shards'])} shard(s)"
+            elif m.get("config"):
+                note = f"already set up ({m['config'].name})"
+            else:
+                note = "found on this PC"
+            about = f"{m['path']}" + (" · vision mmproj found" if m.get("has_mmproj") else "") + \
+                " — ready to set up without downloading."
+            rows.append((m["summary"], note, about))
+            actions.append(("discovered", m))
+        if LM.native_picker_available():
+            picker_note = "Windows Explorer" if WIN else "file picker"
+            rows.append(("Browse for a model folder...", picker_note,
+                         "Open a folder browser to pick a directory holding GGUF shards or an EXL3 model."))
+            actions.append(("browse_folder", None))
+            rows.append(("Browse for a .gguf file...", picker_note,
+                         "Open a file browser to pick a specific .gguf file (useful if a folder holds several models)."))
+            actions.append(("browse_file", None))
+        rows.append(("Enter or paste a path...", None,
+                     "Type or paste the path to a model folder or .gguf file (drag-and-drop into this window works too)."))
+        actions.append(("type_path", None))
+        rows.append(("Back", None, "Return to the previous menu."))
+        actions.append(("back", None))
+
+        intro = ["Select a model found on this PC, browse for a folder or .gguf file, or paste a path:"]
+        if search_dirs:
+            intro.append(f"(Scanned: {', '.join(str(d) for d in search_dirs[:2])})")
+        pick = choose("Use a local model", intro, rows, 0, False)
+        kind, payload = actions[pick]
+        if kind == "back":
+            return None
+        if kind == "discovered":
+            if payload["missing_shards"]:
+                miss = ", ".join(payload["missing_shards"][:4])
+                warn(f"{payload['summary']} is missing shard(s): {miss}")
+                continue
+            ok(f"selected local model: {payload['summary']} in {payload['dir']}")
+            return payload
+        if kind in ("browse_folder", "browse_file"):
+            mode = "file" if kind == "browse_file" else "folder"
+            say(f"  Opening {'file' if mode == 'file' else 'folder'} picker ...")
+            chosen_path = LM.pick_native_path(mode, initial_dir=initial_dir)
+            if not chosen_path:
+                continue
+            info = resolve_local_input(a, chosen_path, interactive=True)
+        else:
+            typed = ask_path(
+                "Model folder or .gguf file",
+                ["Paste or type the path to a .gguf file or a folder with GGUF / EXL3 model files:"],
+                placeholder=r"D:\Models\GLM-5.3-Flash" if WIN else "/path/to/model",
+                hint="Quotes around the path are stripped automatically. Press Esc to go back.",
+            )
+            if not typed:
+                continue
+            info = resolve_local_input(a, typed, interactive=True)
+        if info is None:
+            continue
+        if expected_family and (info["family"] != expected_family or
+                                (expected_part and info.get("sub") not in (expected_part, "exl3" if expected_part == "flash" else None))):
+            warn(f"that folder holds {info['summary']} (not {expected_part or expected_family}) — pick \"Use a local "
+                 "model\" from the main Model menu to set it up")
+            continue
+        return info
+
+
 def choose_family(a, prev: dict) -> str:
-    """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft), else asked - the model set up before
-    is the default."""
+    """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft, --local / positional path), else asked -
+    the model set up before is the default."""
+    local_raw = getattr(a, "local", None) or getattr(a, "local_path", None)
+    if local_raw:
+        info = resolve_local_input(a, local_raw, interactive=False)
+        return apply_local_model(a, info)
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
             "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else "glm"
@@ -2696,10 +2932,29 @@ def choose_family(a, prev: dict) -> str:
     if getattr(a, "hy4_quant", None):                  # (--hy4-quant alone: Hy4-Flash's)
         return "hy4"
     metal = getattr(a, "backend", None) == "metal"
-    if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
+    if a.gguf_dir:
+        try:
+            if LM.clean_path(a.gguf_dir).exists():
+                res = LM.inspect_path(a.gguf_dir, root=ROOT)
+                if res["ok"] and len(res["models"]) == 1 and res["models"][0]["family"] != "glm":
+                    return apply_local_model(a, res["models"][0])
+        except OSError:
+            pass
         return "glm"
-    if a.model_dir:                                    # (an EXL3 folder of GLM or MiniMax; else DeepSeek's files)
-        return exl3_folder_family(a.model_dir) or "deepseek"
+    if a.draft or (metal and not a.model_dir):         # (Metal runs GLM only: no question)
+        return "glm"
+    if a.model_dir:                                    # (auto-detect EXL3 or GGUF folder; fallback: DeepSeek as before)
+        exl = exl3_folder_family(a.model_dir)
+        if exl:
+            return exl
+        try:
+            if LM.clean_path(a.model_dir).exists():
+                res = LM.inspect_path(a.model_dir, root=ROOT)
+                if res["ok"] and len(res["models"]) == 1:
+                    return apply_local_model(a, res["models"][0])
+        except OSError:
+            pass
+        return "deepseek"
     default = config_family(prev) if prev else "glm"
     try:
         have = sum(g["vram_gb"] for g in S.gpus() if g.get("vram_gb")) + mem_gb()[0]
@@ -2771,14 +3026,34 @@ def choose_family(a, prev: dict) -> str:
     was53 = default == "glm" and bool(prev) and G53.config_is_glm_dsa(prev)
     if default == "ik2" and prev and not Q.is_ik2_mini(prev):
         default = "ik2-small"                          # (Inkling-2-Small set up before: its row)
-    pick = keys[choose("Model?", ["Which model to set up:"], rows, keys.index("glm53" if was53 else default), a.yes)]
-    if pick in ("glm", "glm53"):
-        a.glm_part = "glm53" if pick == "glm53" else "flash"   # (choose_model lists that model's files only)
-        return "glm"
-    if pick == "ik2-small":
-        a.ik2_quant, a.ik2_small_auto = Q.IK2_SMALL_QUANT, True   # (its file set: ik2_quant_pick, by the PC)
-        return "ik2"
-    return pick
+    if not a.yes:
+        ready_local = []
+        try:
+            ready_local = [m for m in LM.discover_local_models(local_search_dirs(a, prev), config_paths=configs(),
+                                                               root=ROOT)
+                           if m.get("config") is None and m.get("complete")]
+        except Exception:  # noqa: BLE001 - discovery is a convenience, never stops setup
+            ready_local = []
+        local_note = f"{len(ready_local)} found on this PC" if ready_local else None
+        local_about = ("Use GGUF or EXL3 files you already have on this PC (auto-detects the model family and format; "
+                       + ("browse with Windows Explorer or paste a path)." if WIN else "browse or paste a path)."))
+        rows.append(("Use a local model (files you already have)", local_note, local_about))
+        keys = keys + ("local",)
+    while True:
+        pick = keys[choose("Model?", ["Which model to set up:"], rows,
+                           keys.index("glm53" if was53 else default), a.yes)]
+        if pick == "local":
+            info = prompt_local_model(a, prev)
+            if info is None:
+                continue
+            return apply_local_model(a, info)
+        if pick in ("glm", "glm53"):
+            a.glm_part = "glm53" if pick == "glm53" else "flash"   # (choose_model lists that model's files only)
+            return "glm"
+        if pick == "ik2-small":
+            a.ik2_quant, a.ik2_small_auto = Q.IK2_SMALL_QUANT, True   # (its file set: ik2_quant_pick, by the PC)
+            return "ik2"
+        return pick
 
 
 # The quant the setup's lists recommend (fit_recommendation): RAM the engines leave the OS (MAYA_GLM_RAM_HEADROOM_GB's
@@ -3159,18 +3434,35 @@ def choose_model(a, models: Path, inst: dict, pc: dict | None = None) -> tuple:
                      (f"downloaded, in {d}" if have else f"download {m['download_gb']:.1f} GB from Hugging Face"),
                      f"recommended for {G53.SHOWN}" if q == rec53 else None,
                      f"{m['about']}; {g53_memory_note(quant=q)}"))
+    local_row_part = None
     if part != "flash":
         rows.append((f"{G53.SHOWN} (744B, text only): GGUF files you already have", None,   # GLM-5.3 (744B, glm-dsa)
-                     "Z.ai's GLM-5.3 on the same engine; set up from its GGUF folder with --gguf-dir <folder>"))
+                     "Z.ai's GLM-5.3 on the same engine; browse for a local folder/.gguf file or pass --gguf-dir <folder>"))
+        local_row_part = "glm53"
+    elif not a.yes:
+        rows.append(("GLM-5.3-Flash: local files you already have (GGUF or EXL3)", None,
+                     "Use GLM-5.3-Flash GGUF or EXL3 files already on this PC without downloading."))
+        local_row_part = "flash"
     if default not in opts + g53:                      # (the other model's file was the default: this model's own)
         default = (rec53 or g53[0]) if part == "glm53" and g53 else rec
     name = G53.LABEL if part == "glm53" else "GLM-5.3-Flash"
-    pick = choose(f"Which {name}?", [f"The model to download ({name} GGUF files you already have: "
-                                     "--gguf-dir <file or folder>):"], rows,
-                  (opts + g53).index(default) if default in opts + g53 else 0, a.yes)
-    if pick >= len(opts) + len(g53):
-        fail(f"{G53.SHOWN} is set up from its GGUF files", f"{ME} --setup --gguf-dir <the folder of its .gguf files>")
-    return "download", (opts + g53)[pick]
+    while True:
+        pick = choose(f"Which {name}?", [f"The model to download ({name} files you already have: pick the local option "
+                                         "below or pass --local <file or folder>):"], rows,
+                      (opts + g53).index(default) if default in opts + g53 else 0, a.yes)
+        if pick >= len(opts) + len(g53):
+            if a.yes:
+                fail(f"{G53.SHOWN} is set up from its GGUF files", f"{ME} --setup --gguf-dir <the folder of its .gguf files>")
+            info = prompt_local_model(a, {"installer": inst}, expected_family="glm", expected_part=local_row_part)
+            if info is None:
+                continue
+            if info["format"] == "exl3":
+                if metal:
+                    fail("an EXL3 quant runs on NVIDIA GPUs only",
+                         f"a GGUF quant runs on Metal: {ME} --setup --model {next(iter(MODELS))}")
+                return "exl3", info["dir"]
+            return "local", info["first_file"]
+        return "download", (opts + g53)[pick]
 
 
 def g53_choice(choice: tuple | None) -> bool:
@@ -13651,6 +13943,12 @@ def main() -> int:
                          "(F16 rows, Maya's default answers). Not given: asked where it applies (--yes: the default)")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
+    ap.add_argument("local_path", nargs="?", metavar="MODEL_PATH",
+                    help="a local .gguf file or model folder to set up or launch (on Windows: drag and drop onto "
+                         "START-MAYA.bat)")
+    ap.add_argument("--local", metavar="PATH",
+                    help="use a local .gguf file or model folder you already have (auto-detects the model family and "
+                         "format across GGUF and EXL3)")
     ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-maya-<model>.sh does), or "
                                               "for --bench or --report (default: most recently used). Starting an "
                                               "installed config uses the settings saved in it: setup flags such as "
@@ -13658,6 +13956,11 @@ def main() -> int:
                                               "--port, --host, --api-key, --gpus, and the few written into the config, "
                                               "such as --parallel); add --setup to set up again with them")
     a = ap.parse_args()
+    if a.local_path and a.local:
+        ap.error("give either a positional model path or --local, not both")
+    raw_local = a.local or a.local_path
+    if raw_local and not LM.clean_path(raw_local).exists():
+        ap.error(f"local model path not found: {raw_local}")
     if a.full_build_output:
         os.environ["MAYA_BUILD_OUTPUT"] = "full"
     why = model_option(a)
@@ -13704,7 +14007,16 @@ def main() -> int:
         # a PC with a supported AMD GPU and no NVIDIA one (e.g. Strix Halo)
         a.backend = first_run_backend()
     setting_up = a.setup or a.check or a.gguf_dir or a.model or a.model_dir or a.rebuild or a.repack or \
-        a.download_model
+        a.download_model or bool(raw_local)
+    if raw_local and have and not (a.setup or a.check or a.rebuild or a.repack or a.gguf_dir or a.model or a.model_dir):
+        # Drag-and-drop (or START-MAYA.bat <path>) for a model that is already set up: launch its config directly
+        inspected = LM.inspect_path(raw_local, root=ROOT)
+        if inspected["ok"] and len(inspected["models"]) == 1:
+            matched_cfg = LM.match_existing_config(inspected["models"][0], have)
+            if matched_cfg is not None:
+                ok(f"found existing setup for {inspected['models'][0]['summary']}: {matched_cfg.name}")
+                have = [matched_cfg]
+                setting_up = False
     if have and not setting_up and (a.calibrate or a.speed_calibration or not a.no_start):
         pick = have[0]
         if len(have) > 1:
@@ -13783,6 +14095,9 @@ def main() -> int:
         say("Nothing is set up yet: the setup runs first, then the tuning.")
     prev = read_json(have[0]) if have else {}
     if a.check:
+        if raw_local:
+            info = resolve_local_input(a, raw_local, interactive=False)
+            apply_local_model(a, info)
         hy4 = a.model == HY4 or bool(getattr(a, "hy4_quant", None))
         ik2 = a.model == IK2 or (a.backend == "intel" and not a.model)   # (Inkling-2-Mini's preview: its refusals, or
                                                        #  this PC's card; the Intel backend's one model)

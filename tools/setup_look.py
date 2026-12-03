@@ -209,6 +209,10 @@ SETUP_CSS = """
     #options > .option-list--option-highlighted,
     #options:focus > .option-list--option-highlighted { background: $maya-tint; color: $maya-accent-text;
                                                         text-style: bold; }
+    #path_input { width: 100%; margin-top: 1; border: solid $maya-edge; background: $background; color: $foreground;
+                  display: none; }
+    #path_input:focus { border: solid $primary; }
+    #path_input.on { display: block; }
     #about { margin-top: 1; color: $maya-muted; text-style: italic; }
 """
 # Ctrl+C's question, over the screen

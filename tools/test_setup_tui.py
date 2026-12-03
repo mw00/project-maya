@@ -492,6 +492,15 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(T.describe(["/v/bin/python", "-m", "pip", "install", "numpy"]), "Installing Python packages")
         self.assertEqual(T.describe(["/v/bin/cmake", "--build", "build"]), "Compiling")
 
+    async def test_ask_path_submits_and_escape_cancels(self):
+        def body():
+            S.step(2, "your choices")
+            first = maya.ask_path("Model folder", ["Paste a path:"], default="")
+            second = maya.ask_path("Model folder", ["Paste a path:"], default="")
+            return first, second
+        end, _, _ = await self.drive(body, ["D", ":", "\\", "M", "enter"], ["escape"])
+        self.assertEqual(end, ("done", ("D:\\M", None)))
+
     def test_the_logo(self):                            # font8x8 in quadrant characters, its rows as wide as each other
         rows = L.big("maya.")
         self.assertEqual(len(rows), 3)

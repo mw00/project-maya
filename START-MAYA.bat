@@ -1,6 +1,7 @@
 @echo off
 rem Project Maya for Windows: the first run checks the PC, compiles the engine, asks before it
 rem downloads the model, builds the pack and starts the dashboard; later runs just start it.
+rem Drag a .gguf file or a model folder onto START-MAYA.bat to set up or launch a local model directly.
 rem START-MAYA.bat --help lists the options. Like ./maya.sh, nothing is installed system-wide: a missing Python,
 rem compiler or CUDA toolkit is reported with where to get it.
 setlocal
