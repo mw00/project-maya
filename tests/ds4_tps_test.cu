@@ -7,6 +7,7 @@
 //     (plan 0, pick < k) take an address, a VRAM entry or a pick past k never does; a publication after the take
 //     started is waited for; a ring slot still holding an older request is never read; and when nothing is published
 //     the take gives up after its wait, raises the flag and leaves the plan as it was.
+// Below sm_80 it skips (a SKIP line, exit 0).
 //
 //   cmake --build build --target ds4_tps_test && build/ds4_tps_test
 #include "../src/ds4/ds4_tps.cuh"
@@ -302,6 +303,14 @@ int main() {
     CK(cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, dev));
     cudaDeviceProp pr{};
     CK(cudaGetDeviceProperties(&pr, dev));
+    // (below sm_80 the window's EXL3 kernels are not the ones TPS runs: this test's widths, under 4096, take v1.1.8's
+    //  kernels there (exl3.cu, EXL3_LEGACY_MOE), and on a V100 they stopped with an illegal memory access in
+    //  win_experts on the all-VRAM reference window - TPS is measured on sm_89 only)
+    if (pr.major < 8) {
+        std::printf("ds4_tps_test: SKIP - the EXL3 window kernels need sm_80 or newer (this GPU: %s, sm_%d%d)\n", pr.name,
+                    pr.major, pr.minor);
+        return 0;
+    }
     std::printf("ds4_tps_test on %s (host pointers usable for registered pages: %d)\n", pr.name, host_ptr);
     tps::Pull* ring = nullptr;
     unsigned* bad = nullptr;
