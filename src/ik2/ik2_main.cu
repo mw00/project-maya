@@ -14182,6 +14182,8 @@ int main(int argc, char** argv) {
             uint64_t used = 0;
         };
         constexpr int kStashPts = 16;   // (the earlier snapshots an entry keeps at most: the latest ones)
+        const int ck_stride = getenv("IK2_CHECKPOINTS") ? std::max(0, std::atoi(getenv("IK2_CHECKPOINTS"))) : 0;
+        constexpr int kCk = 4;          // (a long read's checkpoints kept at most: the latest - see ck_take)
         std::list<Stash> stash;
         size_t sc_budget = getenv("IK2_SESSION_CACHE_GB")
                                ? (size_t) (std::max(0.0, std::atof(getenv("IK2_SESSION_CACHE_GB"))) * 1073741824.0)
@@ -15339,6 +15341,25 @@ int main(int argc, char** argv) {
                 }
             }
             const int cached = (int) L;
+            // Checkpoints on a long read (IK2_CHECKPOINTS=N tokens; unset / 0: none - #1396): a snapshot at the end of
+            // a prompt pass every N tokens or more, the latest kCk of them, so that a later request that leaves this
+            // prompt before its end (an edited tail, or the session taken up from the session cache) goes back to the
+            // last one before where it leaves instead of reading it all again.  They count only once the prompt is
+            // read whole (a cancelled read leaves none).
+            std::vector<std::pair<int, int>> ck_pend;   // (slot, position)
+            int ck_last = (int) L;
+            auto ck_take = [&](int at) {
+                if (ck_stride <= 0 || at - ck_last < ck_stride) return;
+                int si;
+                if ((int) ck_pend.size() >= kCk) si = ck_pend.front().first, ck_pend.erase(ck_pend.begin());
+                else si = snap_next, snap_next = (snap_next + 1) % (int) snaps.size();
+                Snap& sn = snaps[si];
+                sn.pos = at;   // (snap_copy's window rows end there)
+                snap_copy(sn, true);
+                sn.pos = -1;
+                ck_pend.emplace_back(si, at);
+                ck_last = at;
+            };
             const double t0 = now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
             for (auto& v : g_cnt_hist) v = 0;
@@ -15364,6 +15385,7 @@ int main(int argc, char** argv) {
                                             last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp, drafter,
                                             last_c);   // (the drafter's context for these positions: their taps)
                         if (last_c) last = std::move(lo);
+                        else ck_take((int) (p0 + n));
                         if (serve_maya) {   // (read, total, ms, tok/s, reused)
                             const double ms = (now() - t0) * 1e3;
                             std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
@@ -15385,6 +15407,7 @@ int main(int argc, char** argv) {
                         forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                 std::string(), lo, nullptr, t_exp);
                         if (last_c) last = std::move(lo);
+                        else ck_take((int) (p0 + n));
                         if (drafter) {   // (the drafter's context for these positions, from their taps)
                             drafter_write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
                             if (last_c) drafter_set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
@@ -15412,6 +15435,7 @@ int main(int argc, char** argv) {
             if (L < ids.size()) {
                 hist = ids;
                 hist_sig = sig;
+                for (const auto& [si, at] : ck_pend) snaps[si].pos = at;   // (the read's checkpoints: good now)
                 Snap& sn = snaps[snap_next];
                 snap_next = (snap_next + 1) % (int) snaps.size();
                 sn.pos = (int) hist.size();
