@@ -8673,6 +8673,10 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
                            Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
                            exp_tc ? (uint16_t*) W.gu32 : nullptr);
+#ifdef IK2_EXL3
+            if (Ly.ty[0] == kEXL3) exl3_experts(Ly, c, W.blob, xt, W.y32, g_s);   // (an EXL3 pack: the token path's)
+            else
+#endif
             if (exp_tc) {
                 k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                               c.gate_cap, c.up_cap, W.h16, g_s);
