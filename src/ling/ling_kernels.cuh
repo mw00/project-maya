@@ -113,6 +113,24 @@ void mla_online_softmax_two_reads(bool on);
 void mla_o_finalize_gate(const float* o_acc, const float* l, const float* gate, int T, int H, int v_head,
                          uint16_t* out16, cudaStream_t s);
 
+/// Fused (flash) MLA prefill attention over one expanded K/V tile (LING_MLA_PF=2, ling_mla_pf.hpp): the cuBLAS
+/// path's score GEMMs + mla_online_softmax + P.V GEMM for every query row of the chunk in one kernel, S/P on chip.
+/// q_nope16 [H][T][128], q_pe16 [H][T][64], K_nope16 [H][BK][128], V16 [H][BK][128] (the tile's keys k0..k0+BK-1),
+/// kpe16 [BK][64]; rows t sit at pos0 + t (causal); updates m, l [H][T] and o_acc [H][T][128] like the cuBLAS path.
+/// Head sizes 128 / 64 / 128 only (ling::mla_pf::shapes_ok).  mla_pf_flash_ok: the device can run it (sm_70+, CUDA).
+bool mla_pf_flash_ok();
+void mla_pf_flash(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16_t* K_nope16, const uint16_t* V16,
+                  const uint16_t* kpe16, int H, int T, int k0, int BK, int pos0, float scale, float* m, float* l,
+                  float* o_acc, cudaStream_t s);
+
+/// Second fused MLA prefill attention (LING_MLA_PF=3, ling_mla_pf.hpp namespace v3): same operands, state and
+/// arithmetic as mla_pf_flash; mma.sync with S/P in registers, 128 query rows per block, cp.async K/V steps.
+/// mla_pf3_ok: the device can run it (sm_80+ CUDA, 92 KB shared memory per block; sets the kernel's attribute).
+bool mla_pf3_ok();
+void mla_pf3(const uint16_t* q_nope16, const uint16_t* q_pe16, const uint16_t* K_nope16, const uint16_t* V16,
+             const uint16_t* kpe16, int H, int T, int k0, int BK, int pos0, float scale, float* m, float* l,
+             float* o_acc, cudaStream_t s);
+
 /// Compute max_e (bounds[e+1] - bounds[e]) into *out_dev (1 int).
 void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStream_t s);
 

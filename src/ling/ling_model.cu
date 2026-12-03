@@ -7,6 +7,7 @@
 #include "ling_dense.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
+#include "ling_mla_pf.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_parity.hpp"
 #include "ling_sys.hpp"
@@ -4568,6 +4569,23 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     const bool kvr_packed = kvr_fmt != kv_reuse::kF16;
     const kv_reuse::Layout kvr_layout = kv_reuse::layout(H, QN, VH, kvr_fmt);
     const size_t kvr_tb = kvr_layout.bytes;
+    // LING_MLA_PF=2|3 (ling_mla_pf.hpp): a fused attention kernel per tile instead of the cuBLAS calls (3: the second
+    // kernel, else the first); unset: as before
+    static const int pf_mode = mla_pf::parse_mode(std::getenv("LING_MLA_PF"));
+    const bool pf_shapes = pf_mode >= 2 && mla_pf::shapes_ok(QN, R, VH);
+    const bool pf3 = pf_shapes && pf_mode == 3 && k::mla_pf3_ok();
+    const bool pf_flash = !pf3 && pf_shapes && k::mla_pf_flash_ok();
+    if (pf_mode >= 2) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "ling prefill: MLA attention %s (LING_MLA_PF=%d)\n",
+                         pf3 ? "fused kernel v3" : pf_flash && pf_mode == 3 ? "fused kernel (v3 not available here)" :
+                         pf_flash ? "fused kernel" :
+                         "cuBLAS path (fused kernel not available for this device/shape)", pf_mode);
+        }
+    }
+
     for (int k0 = 0; k0 < S_total; k0 += BK_tile) {
         const int BK = std::min(BK_tile, S_total - k0);
         const int tile = k0 / BK_tile;
@@ -4655,6 +4673,16 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         }
 
         const uint16_t* kpe_cur = kpe_src + (size_t) src_k0 * R;
+
+        if (pf3) {   // LING_MLA_PF=3: the same with the second kernel (S/P in registers, 128 rows per block)
+            k::mla_pf3(q_nope16, q_pe16, K_nope_cur, V_cur, kpe_cur, H, T, k0, BK, pos0, scale, m_buf, l_buf, O_acc, s);
+            continue;
+        }
+        if (pf_flash) {   // LING_MLA_PF=2: scores, softmax and P.V of every query row in one kernel, S/P on chip
+            k::mla_pf_flash(q_nope16, q_pe16, K_nope_cur, V_cur, kpe_cur, H, T, k0, BK, pos0, scale, m_buf, l_buf,
+                            O_acc, s);
+            continue;
+        }
 
         for (int q0 = 0; q0 < T; q0 += BQ_tile) {
             const int BQ = std::min(BQ_tile, T - q0);
@@ -7129,7 +7157,8 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         if (p + 1 >= (int) mtp_tokens_.size()) break;
         const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
         const int next_t = mtp_tokens_[(size_t) (p + 1)];
-        (void) mtp_step(h_p, next_t, p + 1);
+        if (o_.mtp_catchup_kv) mtp_kv_row(h_p, next_t, p + 1);
+        else (void) mtp_step(h_p, next_t, p + 1);
     }
 
     int cur_tok = base_tok;
@@ -7182,14 +7211,13 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
 
 // ------------------------------ MTP block ------------------------------
 
-const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
-    if (!mtp_loaded_) throw std::runtime_error("mtp_step called without --mtp");
-    check_token_id(next_token, "mtp_step");
+void Model::mtp_prepare(const float* h_nextn_dev, int next_token, int pos) {
+    if (!mtp_loaded_) throw std::runtime_error("mtp_prepare called without --mtp");
+    check_token_id(next_token, "mtp_prepare");
     const Config& c = c_;
     const int E = c.n_embd;
     Gpu& g0 = gpus_[0];
     Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
-
     set_dev(g0.dev);
     k::set_step(g0.d_step, next_token, pos, pos + 1, rope_delta_, g0.s);
     if (!k::emb_rows(emb_.p, emb_.type, emb_.k, g0.d_step, 1, g0.dev == gl.dev ? mtp_.emb_buf : g0.out, g0.s))
@@ -7208,6 +7236,33 @@ const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) 
     if (!iq::mv(&eh, 1, gl.s)) throw std::runtime_error("mtp: eh_proj failed");
 
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.attn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
+}
+
+void Model::mtp_kv_row(const float* h_nextn_dev, int next_token, int pos) {
+    mtp_prepare(h_nextn_dev, next_token, pos);
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
+    Layer& l = mtp_.layer;
+    const Config& c = c_;
+    auto mk = [&](const Mat& m, float* y) {
+        return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, 1, gl.xq, gl.xd, y, (size_t) m.n, nullptr, 1.0f};
+    };
+    // Keep the same 3-job group: iq::mv picks kernels from all jobs' shapes/alignment.
+    iq::MvJob j[3] = {mk(l.wqm, gl.qm), mk(l.wkva, gl.kvall), mk(l.wgate, gl.gate)};
+    if (!iq::mv(j, 3, gl.s)) throw std::runtime_error("mtp: kv projection failed");
+    k::kv_store_split(gl.kvall, 1, c.kv_lora, c.n_rot, l.kv_a_norm, c.eps, gl.d_step + 1, 0,
+                      c.rope_base, l.lat, o_.kv_q8, l.k_pe, gl.s, gl.d_step + 3, nullptr, 24, 0,
+                      store_page_for(gl, l), (int) o_.kv_fmt);
+}
+
+const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {
+    if (!mtp_loaded_) throw std::runtime_error("mtp_step called without --mtp");
+    check_token_id(next_token, "mtp_step");
+    const Config& c = c_;
+    const int E = c.n_embd;
+    Gpu& g0 = gpus_[0];
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
+
+    mtp_prepare(h_nextn_dev, next_token, pos);
     mla_decode(gl, mtp_.layer, c.n_layers, false);
     hy::rmsnorm(gl.x, (size_t) E, 1, E, mtp_.layer.ffn_norm, c.eps, gl.cur, (size_t) E, gl.s, {gl.xq, gl.xd});
     ffn_moe_decode(gl, mtp_.layer, c.n_layers, false);

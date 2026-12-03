@@ -127,9 +127,11 @@ struct Options {
     bool cache_warm = true;          // warm VRAM expert cache from prompt routing frequencies
     bool no_promo = false;           // disable per-token async VRAM promotions (for isolated placement checks)
     bool load_mtp = false;           // also load blk.<n_layers> MTP block
+    bool mtp_catchup_kv = false;     // --mtp-catchup kv: skip draft catch-up attention/MoE, write KV row only
     bool repeatable = false;         // --repeatable only: same answers for 1 or N GPUs and any VRAM/CPU expert split (Q8_K lane parity, no fused cross-layer norm); a normal run can differ in the last digit between 1 and N GPUs
     bool lane_parity = false;        // CPU = GPU Q8_K per-256 rounding & exact warp-lane reduction
     int lookahead = -1;              // -1: auto (measure & keep if faster), 0: off, 1: on
+    int lookup_min_gram = 2;         // --lookup-min-gram 2..16: shortest suffix match reused as a draft
     bool direct_io = false;          // buffered SSD reads by default (wins on NVMe under cgroup caps); --direct opts in
     bool recalibrate = false;        // ignore cached per-PC calibration and re-measure
     bool no_profile = false;         // disable default expert placement profile
@@ -314,6 +316,8 @@ public:
                          const std::atomic<bool>* stop_flag = nullptr);
 
     const float* mtp_step(const float* h_nextn_dev, int next_token, int pos);
+    void mtp_prepare(const float* h_nextn_dev, int next_token, int pos);
+    void mtp_kv_row(const float* h_nextn_dev, int next_token, int pos);
 
     static constexpr int kMaxWin = 4;
     const float* step_window(const int* tokens, int W, int pos0);
