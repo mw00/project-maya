@@ -3434,6 +3434,22 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
 }
 #endif
 
+#if !defined(MAYA_USE_HIP)
+// mv_kernel_k12_v2 by default only on the cards it was measured on (sm_120 and newer); MAYA_EXL3_MV12_OPT=1 turns it
+// on for every sm_80+ card, MAYA_EXL3_MV12_OPT=0 off everywhere. (Other cards keep the generic mv_kernel<12, 2>.)
+static bool mv12_opt_on() {
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
+        return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+    }();
+    if (env >= 0) return env == 1;
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    return major >= 12;
+}
+#endif
+
 template <int K2, int cb> struct RunMv {
     static void run(const KBatch& b, int blocks, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
@@ -3447,11 +3463,7 @@ template <int K2, int cb> struct RunMv {
 #endif
 #if !defined(MAYA_USE_HIP)
         if constexpr (K2 == 12 && cb == 2) {
-            static const bool mv12_opt = [] {
-                const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
-                return v == nullptr || std::atoi(v) != 0;
-            }();
-            if (mv12_opt && mma_supported()) {
+            if (mv12_opt_on() && mma_supported()) {
                 int max_nc = 1;
                 for (int q = 0; q < b.n; ++q) max_nc = std::max(max_nc, b.j[q].nc);
                 if (blocks >= 300 && max_nc <= 12) {
@@ -3866,12 +3878,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     for (int j = 0; j < n; ++j) {
 #if !defined(MAYA_USE_HIP)
         const Mat& m = *jobs[j].m;
-        static const bool mv12_opt_u = [] {
-            const char* v = std::getenv("MAYA_EXL3_MV12_OPT");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
         int jrun = run;
-        if (mv12_opt_u && !use_legacy() && mma_supported() && m.k2 == 12 && m.cb == 2 && jobs[j].ncol > run) {
+        if (mv12_opt_on() && !use_legacy() && mma_supported() && m.k2 == 12 && m.cb == 2 && jobs[j].ncol > run) {
             int S_chk = 1, kr_chk = 0;
             mv_split(m, sms, mv_occ(m.k2), S_chk, kr_chk, cg[j]);
             const int want32 = std::min(jobs[j].ncol, 32);
