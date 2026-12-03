@@ -1000,8 +1000,11 @@ struct Glm5Model::PrefillState {
     std::vector<float> c_ff;
     std::vector<float> c_x3;   // EXL3: the CPU rows' inputs, byte sums and down inputs
     uint64_t cpu_experts = 0, cpu_rows = 0;
-    static constexpr double kRowMs0 = 0.05;   // row_ms's start (and its value with repeatable answers)
+    // row_ms's start and its value with repeatable answers: the lane's timed cost of a prompt row (FastState::
+    // cpu_row_ms, fast_cpu_lane_setup) - kRowMs0 where it was not timed (one 3090 beside 2x Xeon 6152: ~0.056 ms)
+    static constexpr double kRowMs0 = 0.05;
     double ms_cpu = 0, row_ms = kRowMs0;      // row_ms: the host's cost of a row, learned (the split's estimate)
+    bool row_set = false;                     // row_ms took its start (row0 at the first plan)
     // the split's balance, learned: the host's estimates times kappa, nudged each layer by the host's time over the
     // copy stream's (ev_c0 .. ev_c1: the staged copies) - the two lanes should end together
     double kappa = 1.0;
@@ -2767,6 +2770,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     }();
     // repeatable answers (a linked helper): plans from fixed inputs, never from measured times (the CPU share below)
     const bool rep = glmfast::repeatable(F->helper.linked()) || glmfast::same_answers();   // (and by default)
+    // a prompt row's cost on the CPU lane before one is learned, and always with repeatable answers: the lane's timed
+    // one (kept in MAYA_GLM_CPU_CAL like its other timing), else kRowMs0
+    const double row0 = F->cpu_row_ms > 0.0 ? F->cpu_row_ms : PrefillState::kRowMs0;
+    if (!S->row_set) {
+        S->row_ms = row0;
+        S->row_set = true;
+    }
     // An EXL3 pack's helper layers: every n-th (il % n == phase) streams its experts to this GPU instead of the helper
     // computing them - the copy runs while the helper works on the layer before, so both links work at once (Radeon
     // 8065S + V100, GLM-5.3-Flash EXL3 3.05: 2K prompts 128 tok/s all on the helper, 136 every 4th streamed, 149 every
@@ -2851,7 +2861,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (us > 0.0) sh += F->usage[key] / us, w += 1.0;
                 if (ls > 0.0 && !lc.empty()) sh += lc[(size_t) e] / ls, w += 1.0;
                 const double pred = (w > 0.0 ? sh / w : 1.0 / NE) * (double) T * K;
-                if (pred >= kPreMinRows && !glmpfs::prestage_skip(g.arch == GlmArch::GlmDsa, pred, rep ? 0.0 : S->copy_ms, F->cpu_ps_ms, F->cpu_p_ms, F->cpu_c_ms, rep ? PrefillState::kRowMs0 : S->row_ms, F->cpu_pool && F->cpu_p_ms > 2.0 * F->cpu_c_ms && (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0 && glmpfs::share_ok(F->tier.get(), il))) cand.push_back(Cand{pred, e, rs});   // glm-dsa B9.9 / B14.7: not what the plan keeps on the lane
+                if (pred >= kPreMinRows && !glmpfs::prestage_skip(g.arch == GlmArch::GlmDsa, pred, rep ? 0.0 : S->copy_ms, F->cpu_ps_ms, F->cpu_p_ms, F->cpu_c_ms, rep ? row0 : S->row_ms, F->cpu_pool && F->cpu_p_ms > 2.0 * F->cpu_c_ms && (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0 && glmpfs::share_ok(F->tier.get(), il))) cand.push_back(Cand{pred, e, rs});   // glm-dsa B9.9 / B14.7: not what the plan keeps on the lane
             }
         }
         // the layer's count: the buffer's, or (MAYA_GLM_PRESTAGE_ADAPT=1) what its mixer's window took before
@@ -3707,11 +3717,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         {
             static const char* row_env = getenv("MAYA_GLM_PREFILL_CPU_ROW_MS");
             // the planning cost of a row: the env's, else learned from the layers before (their host time less an
-            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms; EXL3 K4 Xeon w7-3465X ~0.016 ms/row)
-            // (repeatable answers - glmfast::repeatable: the split is planned from fixed inputs only - a row's start
+            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms; EXL3 K4 Xeon w7-3465X ~0.016 ms/row),
+            // starting from the lane's timed one (row0)
+            // (repeatable answers - glmfast::repeatable: the split is planned from fixed inputs only - the timed row
             // cost, the cached calibration's copy rate, kappa 1, every prestage copy still owed - since the CPU lane
             // and this GPU give different bits for an expert, a split learned from measured times parts two runs)
-            const double row_ms = row_env != nullptr ? std::atof(row_env) : rep ? PrefillState::kRowMs0 : S->row_ms;
+            const double row_ms = row_env != nullptr ? std::atof(row_env) : rep ? row0 : S->row_ms;
             if (!link_pf && cpu_lane(il) && glmpfs::share_ok(F->tier.get(), il)) {   // glm-dsa B8.4 / B9.9: split RAM experts take the node-split share
                 std::vector<size_t> ram_i;
                 int n_pcie = 0;
