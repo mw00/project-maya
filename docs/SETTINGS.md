@@ -723,6 +723,28 @@ context shares the memory beside the model among the N conversations.
   190.5 s). Pieces of one chunk were slower (7.13 s, the wall 212 s): each piece fills the pipeline again.
 - **Several GPUs:** the layer split and the tensor-parallel groups take the batched step as they take one token; each
   step's new compressed rows go to the other groups' GPUs in one hand-off.
+- **Pipelined decode on a layer split** (`MAYA_DS4_PIPE=1`, opt-in): a layer split's GPUs otherwise take a step in
+  turn - the first GPU's layers, then the next one's - so each waits about half of every step. With the setting, from
+  `MAYA_DS4_PIPE_MIN` requests at once (4) the running requests' plain rounds go as two groups in flight: a round
+  submits the requests ready for their next token as one group, then waits for the other group's step and picks its
+  tokens, so one group's later layers run on the later GPU while the other's earlier layers run on the first. Each
+  group's host buffers (embeddings, Engram rows, the split's hand-off, the compressed rows sent to the other GPU, the
+  head's logits) are its own; everything in flight is finished before the model is used any other way (a prompt
+  piece, a new request, a round with drafts). Below the minimum the drafter's windows fill a step and the rounds go
+  as above. It needs a split (`--tp` with layer groups, `DS4_SPLIT`) whose layers with experts on the CPU lane are all
+  on one GPU (the CPU lane answers requests in order; none is best), and is not used while a request asks for
+  `logprobs` or a `logit_bias` (`ignore_eos`). The same tokens: greedy, 6, 7 and 8 requests at once gave the answers
+  they get with the setting off. 2x RTX PRO 6000 Blackwell 96 GB (PCIe 4.0), Maya-S, `--max-context 1048576`,
+  `DS4_SPLIT=19,21`, 8 clients streaming, the setting off against on: `--parallel 6` (every expert in VRAM) 226 against
+  304 tok/s in all, the GPUs 46% / 53% busy against 78% / 98%; `--parallel 7` (28 experts on the CPU lane, all on the
+  second GPU) 227 against 327. `--parallel 8 --prefill-chunk 4096` keeps every expert in VRAM (8192 put 83 on the CPU
+  lane of both GPUs): 366 tok/s in all for 8 at once, one request 127.9 (not pipelined). 2 at once with
+  `MAYA_DS4_PIPE_MIN=2`: 151 against 170 with the drafter, so the minimum is 4.
+
+  | Setting | Default | |
+  | --- | --- | --- |
+  | `MAYA_DS4_PIPE` | off (0) | `1`: pipelined decode on a layer split, as above; the log says `pipelined decode (MAYA_DS4_PIPE)` when it first runs |
+  | `MAYA_DS4_PIPE_MIN` | 4 | the requests running at once from which the rounds are pipelined (2 or more) |
 - **What it gains:** real questions through the server, against the same questions one after another (each alone,
   with the DSpark drafter): x1.57 tokens a second in all for two at once and x1.26 for four on a V100 32 GB with most
   of Maya-XS's experts in RAM. Each conversation brings its own experts, so where VRAM holds only part of them they
