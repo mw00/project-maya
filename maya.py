@@ -1053,6 +1053,8 @@ def rotational(path: Path) -> bool:
         return drive.isalpha() and S.out(
             ["powershell", "-NoProfile", "-Command", "Get-PhysicalDisk | Where-Object DeviceId -eq "
              f"(Get-Partition -DriveLetter {drive}).DiskNumber | Select-Object -ExpandProperty MediaType"]).strip() == "HDD"
+    if S.is_wsl():      # (WSL2's disks are virtual - its own a file on a Windows drive - and all say "rotational")
+        return False
     src = S.out(["findmnt", "-no", "SOURCE", "--target", str(existing(path))]).strip().split("[")[0]
     rota = S.out(["lsblk", "-ndo", "ROTA", src]).split() if src.startswith("/dev/") else []
     return bool(rota) and rota[0] == "1"

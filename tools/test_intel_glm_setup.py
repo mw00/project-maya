@@ -167,6 +167,7 @@ class Fit(unittest.TestCase):
 
     def fit(self, a, ram, free_gb, complete):
         with patch.object(maya, "mem_gb", return_value=(ram, ram / 2)), patch.object(maya, "ok") as ok, \
+                patch.object(maya.S, "is_wsl", return_value=False), \
                 patch.object(maya, "warn") as warn, patch.object(maya, "fail", side_effect=Stop) as fail, \
                 patch.object(maya, "file_incomplete", return_value=None if complete else "not all there"), \
                 patch.object(maya.shutil, "disk_usage", return_value=SimpleNamespace(free=free_gb * 1e9)):
@@ -234,6 +235,12 @@ class Wsl(unittest.TestCase):
         self.assertFalse(maya.S.wsl_windows_drive("/mnt/wsl/x", self.MOUNTS))
         with patch.object(maya.S, "is_wsl", return_value=False):
             self.assertFalse(maya.S.wsl_windows_drive("/mnt/c/x"))
+
+    def test_no_hard_disk_line_from_wsl_virtual_disks(self):
+        with patch.object(maya, "WIN", False), patch.object(maya.S, "is_wsl", return_value=True), \
+                patch.object(maya.S, "out", return_value="1\n") as out:
+            self.assertFalse(maya.rotational(self.root))
+        out.assert_not_called()
 
     def run_wsl(self, a, pick=0, wsl=True, host=0.0, vm=31.0, free_gb=500.0):
         on_win = lambda p: str(self.root / "win") in str(p)   # noqa: E731
