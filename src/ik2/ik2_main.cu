@@ -5392,7 +5392,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                       hs && std::atoi(hs), hp && std::atoi(hp), yb, yb, "IK2_HOST_STAGE", err))
         die(err);
     CU(cudaSetDevice(0));
-#ifndef MAYA_GPU_PORTABLE
+#if !defined(MAYA_GPU_PORTABLE) && !defined(MAYA_USE_HIP)   // (the ring is NVIDIA's: sm_70+ only; not on AMD)
     // (IK2_PEER_DIRECT_SIGNAL=1: the ring in host memory both cards map, its words at 0 - two_send_mail)
     if (const char* m = getenv("IK2_PEER_DIRECT_SIGNAL"); m && std::atoi(m)) {
         T.ml = k::mail_layout(C, c.E, K, kTwoWin);
@@ -10469,10 +10469,13 @@ void check_hardware(int n_gpu, bool serve) {
     if (n_gpu > 2 && old_two)
         refuse("--gpus " + std::to_string(n_gpu) + " with IK2_EP=1 / IK2_TP=1: the older modes are two GPUs only "
                "(without them: the split over all " + std::to_string(n_gpu) + ")");
-#ifdef MAYA_USE_HIP   // (the split runs GPU 0 on the offload path, not checked on AMD yet)
-    if (n_gpu >= 2 && !force)
-        refuse("--gpus " + std::to_string(n_gpu) + ": " + (n_gpu == 2 ? "two" : "several") +
-               " AMD GPUs are not supported yet" + run_anyway);
+#ifdef MAYA_USE_HIP   // (AMD: two GPUs (the split) allowed - both cards checked above (RDNA 3/4, 12 GB or more); 3+ refused)
+    if (n_gpu > 2 && !force)
+        refuse(std::string("--gpus ") + std::to_string(n_gpu) +
+               ": several AMD GPUs are not supported yet (two are; the split)" + run_anyway);
+    if (n_gpu == 2)
+        std::fprintf(stderr,
+            "NOTE maya-ik2: two AMD GPUs - the split (experimental on AMD; one card stays the default)\n");
 #endif
 #ifdef MAYA_USE_SYCL   // (Intel: one GPU and the offload path - the compat layer has no second device)
     if (n_gpu >= 2) refuse("--gpus " + std::to_string(n_gpu) + ": more than one Intel GPU is not supported yet");
