@@ -558,6 +558,18 @@ inline bool big_chunk() {
     }();
     return on;
 }
+// MAYA_GLM_PREFILL_CPU (the prompt path's CPU lane: the least routed RAM-tier experts computed on the CPU) on Linux:
+// off unless set.  Under WSL2 a host -> card copy runs 1.4 - 2.4 GB/s (Windows: 12 - 13 GiB/s), so the start-up
+// timing hands the CPU prompt experts - and there it costs twice what it saves (Arc B580, 2K prompt: 53 -> 107 tok/s
+// with 31 GB for WSL, 69 -> 140 with 55 GB; the decode's CPU lane stays).  Windows: as before (on; its copies are
+// fast enough that the timing's gate keeps the lane out of prompts there anyway).  (tools/intel_src_pass.py, LINE_PATCH.)
+inline bool prefill_cpu_on(const char* v) {
+#if defined(_WIN32)
+    return v == nullptr || std::atoi(v) != 0;
+#else
+    return v != nullptr && std::atoi(v) != 0;
+#endif
+}
 }  // namespace maya::sycl_compat::glm
 
 // ---- the batched prompt path's attention over the selected cells in an Intel shape, the same sums
