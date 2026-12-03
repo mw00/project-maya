@@ -1568,9 +1568,9 @@ INTEL_RUNTIME_ENV = {"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu", "SYCL_CACHE_PER
 INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
-INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, and {INTEL_GLM_SHOWN} as an experiment, only for now "
-                     f"(a discrete Arc card, one GPU, text only): set it up with --model {IK2_MODEL_NAME} or "
-                     f"--model {INTEL_GLM_ID}")
+INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, and {INTEL_GLM_SHOWN} and {Q.shown('hy4', 'maya-xs')} "
+                     f"as experiments, only for now (a discrete Arc card, one GPU, text only): set it up with --model "
+                     f"{IK2_MODEL_NAME}, --model {INTEL_GLM_ID} or --model {Q.setup_id('hy4', 'maya-xs')}")
 
 
 def intel_glm_asked(a, family: str) -> bool:
@@ -2011,7 +2011,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
             "the kernels happens once more at the first start, " +
             ("up to ten minutes, once)" if target == "maya-hy4" else "about a minute)"))
-    build =[cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
     #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
     conf += ["-UMAYA_MKL_*"]
@@ -11949,7 +11949,9 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     pack = hy4_pack_step(a, d, files, vis, mtp, dfly)  # 6
     step(7, "images (the vision tower)")               # 7
     pictures = hy4_pack_has_vision(pack) and not a.no_vision and bool(fit.get("vision", True))
-    if not hy4_pack_has_vision(pack):
+    if intel:   # (set above: not the user's --no-vision)
+        ok("pictures: off - not run on Intel GPUs yet: the model reads text only")
+    elif not hy4_pack_has_vision(pack):
         (ok if a.no_vision else warn)("pictures: off (--no-vision): the model reads text only" if a.no_vision else
                                       f"no vision tower beside {name}'s files: the model reads text only ({ME} "
                                       "--setup asks for it again)")

@@ -268,11 +268,7 @@ DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?
 KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1823, 2953), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
             "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
             "src/kernels/cuda/glm_fast.cu": (11, 37, 1463, 2331, 5321, 5337, 5357, 5390, 5410, 5438, 5448, 5477, 5498, 5527,
-                                             6346, 6551, 6886, 6902, 7939, 8028, 8068, 8150, 8189, 8201),
-            # (maya-hy4: AMD's device names (gcnArchName), occupancy attribute, register pins and the K-quants' minimum
-            #  forms its ROCm build chose; Intel takes NVIDIA's plain side)
-            "src/hy4/hy4_kernels.cu": (1154, 3309), "src/hy4/hy4_model.cu": (3212, 3329),
-            "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)}
+                                             6346, 6551, 6886, 6902, 7939, 8028, 8068, 8150, 8189, 8201)}
 # single lines Intel reads differently, in the copy only: (line, text the line must hold today, Intel's text).  A
 # directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A source that moved stops the
 # pass.  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
@@ -406,6 +402,10 @@ LINE_PATCH = {
          "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
     ),
 }
+# maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins
+# and the K-quants' minimum forms its ROCm build chose; Intel takes NVIDIA's plain side
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1154, 3309), "src/hy4/hy4_model.cu": (3212, 3329),
+                 "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)})
 
 
 def line_patch(t: str, name: str) -> str:
