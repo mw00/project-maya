@@ -762,7 +762,8 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
 /// route() for a window, a block a token (the same picks and weights to the bit).
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
                 cudaStream_t s, const float* x = nullptr, int C = 0, uint16_t* limbs = nullptr);
-/// experts_block_gu / _down over Q8_0 experts (a block's sum scaled in FP32: the int8 values exact).
+/// IK2_V70_Q8_MMA=1: opt-in to grouped mma.m8n8k4 for pure Q8_0 experts on sm_70. Default off (one-token loop).
+bool v70_q8_mma_on();
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,
                          float gcap, float ucap, uint16_t* h, cudaStream_t s);

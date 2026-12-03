@@ -8060,6 +8060,180 @@ experts_block_down_q8_kernel(const uint8_t* const* __restrict__ blob, const int*
         y[(size_t) slot * C + r] = tot.y, y[(size_t) slot * C + r + 8] = tot.w;
     }
 }
+// Q8_0 on Volta: the NVFP4 v70 kernels' rows, members and reduction, over 32-wide Q8_0 blocks. Each qp owns elements
+// 8 qp .. + 7. Two mma884 cover that slice; the block scale (the row that owns the fragment, not the lane's own row)
+// multiplies that block's sum before it joins the running sum. The quad-pair reduction and the write are the NVFP4
+// kernel's. A different SPLIT changes the FP32 add order.
+__device__ __forceinline__ void q8_v70_scale(float* c, float s0, float s1) {
+    c[0] *= s0, c[1] *= s0, c[4] *= s0, c[5] *= s0;
+    c[2] *= s1, c[3] *= s1, c[6] *= s1, c[7] *= s1;
+}
+template <int SPLIT, int NT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_gu_q8_v70_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                               const int* __restrict__ tok_g, const int* __restrict__ row_g, size_t off_up, int C,
+                               int F, const uint16_t* __restrict__ limbs, const float* __restrict__ sg,
+                               const float* __restrict__ su, float gcap, float ucap, uint16_t* h) {
+    MAYA_SHARED4(float, part, SPLIT, NT, 8, 8);
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, j = lane & 3, hi = lane >> 4, qp = (lane >> 2) & 3;
+    const int rr = j + 4 * hi, r0 = blockIdx.x * 8;
+    const size_t rb = (size_t) (C / 32) * 34;
+    const uint8_t* a = blob[grp] + (size_t) (r0 + rr) * rb;
+    const uint8_t* b = a + off_up;
+    const uint16_t* xr[NT];
+    bool x_ok[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        const int mem = 4 * i + (rr >> 1);
+        x_ok[i] = mem < n;
+        const int tk = x_ok[i] ? tok_g[grp * kGroupMax + mem] : 0;
+        xr[i] = limbs + ((size_t) tk * 2 + (rr & 1)) * C + 8 * qp;
+    }
+    float ca[NT][8], cb[NT][8];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) ca[i][m] = cb[i][m] = 0.0f;
+    }
+    const int nk = C / 32;
+    for (int k = split; k < nk; k += SPLIT) {
+        const Q8Step cur = q8_step_load(a, b, k, qp);
+        const uint32_t wa0 = q8_pair(cur.a[0]), wa1 = q8_pair(cur.a[1]);
+        const uint32_t wa2 = q8_pair(cur.a[2]), wa3 = q8_pair(cur.a[3]);
+        const uint32_t wb0 = q8_pair(cur.b[0]), wb1 = q8_pair(cur.b[1]);
+        const uint32_t wb2 = q8_pair(cur.b[2]), wb3 = q8_pair(cur.b[3]);
+        const float sa = h2f((uint16_t) cur.sa), sb = h2f((uint16_t) cur.sb);
+        const int l0 = (lane & ~3) | (j & 1), l1 = l0 | 2;
+        const float sa0 = __shfl_sync(0xffffffffu, sa, l0), sa1 = __shfl_sync(0xffffffffu, sa, l1);
+        const float sb0 = __shfl_sync(0xffffffffu, sb, l0), sb1 = __shfl_sync(0xffffffffu, sb, l1);
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            if (i && n <= 4 * i) continue;
+            uint4 x = make_uint4(0u, 0u, 0u, 0u);
+            if (x_ok[i]) x = __ldg((const uint4*) (xr[i] + 32 * (size_t) k));
+            float ba[8] = {}, bb[8] = {};
+            mma884(ba, wa0, wa1, x.x, x.y);
+            mma884(ba, wa2, wa3, x.z, x.w);
+            mma884(bb, wb0, wb1, x.x, x.y);
+            mma884(bb, wb2, wb3, x.z, x.w);
+            q8_v70_scale(ba, sa0, sa1);
+            q8_v70_scale(bb, sb0, sb1);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) ca[i][m] += ba[m], cb[i][m] += bb[m];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        float v[8];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) v[p] = ca[i][2 * p] + ca[i][2 * p + 1], v[4 + p] = cb[i][2 * p] + cb[i][2 * p + 1];
+#pragma unroll
+        for (int sh = 4; sh <= 8; sh <<= 1) {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) v[p] += __shfl_xor_sync(0xffffffffu, v[p], sh);
+        }
+        if (qp == 0) {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) part[split][i][rr][p] = v[p];
+        }
+    }
+    __syncthreads();
+    if (split || qp) return;
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        float tot[8];
+#pragma unroll
+        for (int p = 0; p < 8; ++p) tot[p] = part[0][i][rr][p];
+#pragma unroll
+        for (int s = 1; s < SPLIT; ++s) {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) tot[p] += part[s][i][rr][p];
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int mem = 4 * i + (j >> 1) + 2 * (p >> 1);
+            if (mem >= n) continue;
+            const int r = r0 + (j & 1) + 2 * (p & 1) + 4 * hi;
+            const int slot = row_g[grp * kGroupMax + mem];
+            const float gg = tot[p] * (sg ? sg[slot] : 1.0f), u = tot[4 + p] * (su ? su[slot] : 1.0f);
+            h[(size_t) slot * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+        }
+    }
+}
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_down_q8_v70_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                                 const int* __restrict__ row_g, size_t off_down, int C, int F,
+                                 const uint16_t* __restrict__ h, float* y) {
+    MAYA_SHARED3(float, part, SPLIT, 8, 16);
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, j = lane & 3, hi = lane >> 4, qp = (lane >> 2) & 3;
+    const int rr = j + 4 * hi, r0 = blockIdx.x * 16;
+    const size_t rb = (size_t) (F / 32) * 34;
+    const uint8_t* a = blob[grp] + off_down + (size_t) (r0 + rr) * rb;
+    const uint8_t* b = a + 8 * rb;
+    const bool x_ok = rr < n;
+    const uint16_t* xr = h + (size_t) (x_ok ? row_g[grp * kGroupMax + rr] : 0) * F + 8 * qp;
+    float va[8], vb[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) va[m] = vb[m] = 0.0f;
+    const int nk = F / 32;
+    for (int k = split; k < nk; k += SPLIT) {
+        const Q8Step cur = q8_step_load(a, b, k, qp);
+        const uint32_t wa0 = q8_pair(cur.a[0]), wa1 = q8_pair(cur.a[1]);
+        const uint32_t wa2 = q8_pair(cur.a[2]), wa3 = q8_pair(cur.a[3]);
+        const uint32_t wb0 = q8_pair(cur.b[0]), wb1 = q8_pair(cur.b[1]);
+        const uint32_t wb2 = q8_pair(cur.b[2]), wb3 = q8_pair(cur.b[3]);
+        const float sa = h2f((uint16_t) cur.sa), sb = h2f((uint16_t) cur.sb);
+        const int l0 = (lane & ~3) | (j & 1), l1 = l0 | 2;
+        const float sa0 = __shfl_sync(0xffffffffu, sa, l0), sa1 = __shfl_sync(0xffffffffu, sa, l1);
+        const float sb0 = __shfl_sync(0xffffffffu, sb, l0), sb1 = __shfl_sync(0xffffffffu, sb, l1);
+        uint4 x = make_uint4(0u, 0u, 0u, 0u);
+        if (x_ok) x = __ldg((const uint4*) (xr + 32 * (size_t) k));
+        float ba[8] = {}, bb[8] = {};
+        mma884(ba, wa0, wa1, x.x, x.y);
+        mma884(ba, wa2, wa3, x.z, x.w);
+        mma884(bb, wb0, wb1, x.x, x.y);
+        mma884(bb, wb2, wb3, x.z, x.w);
+        q8_v70_scale(ba, sa0, sa1);
+        q8_v70_scale(bb, sb0, sb1);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) va[m] += ba[m], vb[m] += bb[m];
+    }
+    float v[16];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) v[m] = va[m], v[8 + m] = vb[m];
+#pragma unroll
+    for (int sh = 4; sh <= 8; sh <<= 1) {
+#pragma unroll
+        for (int m = 0; m < 16; ++m) v[m] += __shfl_xor_sync(0xffffffffu, v[m], sh);
+    }
+    if (qp == 0) {
+#pragma unroll
+        for (int m = 0; m < 16; ++m) part[split][rr][m] = v[m];
+    }
+    __syncthreads();
+    if (split || qp) return;
+    float tot[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) tot[m] = part[0][rr][m];
+#pragma unroll
+    for (int s = 1; s < SPLIT; ++s) {
+#pragma unroll
+        for (int m = 0; m < 16; ++m) tot[m] += part[s][rr][m];
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int mem = (i & 1) + 2 * (j >> 1) + 4 * (i >> 2);
+        if (mem >= n) continue;
+        const int r = r0 + (j & 1) + 2 * ((i >> 1) & 1) + 4 * hi;
+        const int slot = row_g[grp * kGroupMax + mem];
+        y[(size_t) slot * C + r] = tot[i], y[(size_t) slot * C + r + 8] = tot[8 + i];
+    }
+}
 
 }  // namespace
 
@@ -10754,14 +10928,47 @@ void group_route(const int* top, const float* w, int S, int K, const uint8_t* co
     MAYA_LAUNCH(1, 64, s, group_route_kernel)(top, w, S, K, tab, sg_t, su_t, sd_t, blob, n, tok, row, sg, su, wt, inv);
     check("group_route");
 }
+bool v70_q8_mma_on() {
+    static const bool on = getenv("IK2_V70_Q8_MMA") && std::atoi(getenv("IK2_V70_Q8_MMA")) != 0;
+    return on;
+}
+// Defaults 8 and 4 keep the current Volta launch. 4/6/8 and 2/3/4/6 are the exact divisors of nk 36 and 18.
+static int v70_blk_split_gu() {
+    static const int s = [] {
+        const char* e = std::getenv("IK2_V70_BLK_SPLIT_GU");
+        const int v = e && *e ? std::atoi(e) : 8;
+        return v == 4 || v == 6 || v == 8 ? v : 8;
+    }();
+    return s;
+}
+static int v70_blk_split_dn() {
+    static const int s = [] {
+        const char* e = std::getenv("IK2_V70_BLK_SPLIT_DN");
+        const int v = e && *e ? std::atoi(e) : 4;
+        return v == 2 || v == 3 || v == 4 || v == 6 ? v : 4;
+    }();
+    return s;
+}
 void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                       size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su, float gcap,
                       float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
-    if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the one-token kernel's rows, splits and sums)
+    if (arch_class() == 70) {
         const dim3 gv((unsigned) (F / 8), (unsigned) G);
-        if (T <= 4) MAYA_LAUNCH(gv, 256, s, experts_block_gu_v70_kernel<8, 1>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
-        else MAYA_LAUNCH(gv, 256, s, experts_block_gu_v70_kernel<8, 2>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
+        const int sp = v70_blk_split_gu();
+#define IK2_V70_GU(SP, NT)                                                                                             \
+        MAYA_LAUNCH(gv, (unsigned) (SP * 32), s, experts_block_gu_v70_kernel<SP, NT>)(blob, n, tok, row, off_up, C, F, \
+                                                                                      limbs, sg, su, gcap, ucap, h)
+        if (T <= 4) {
+            if (sp == 4) IK2_V70_GU(4, 1);
+            else if (sp == 6) IK2_V70_GU(6, 1);
+            else IK2_V70_GU(8, 1);
+        } else {
+            if (sp == 4) IK2_V70_GU(4, 2);
+            else if (sp == 6) IK2_V70_GU(6, 2);
+            else IK2_V70_GU(8, 2);
+        }
+#undef IK2_V70_GU
         check("experts_block_gu (Volta)");
         return;
     }
@@ -10775,8 +10982,15 @@ void experts_block_down(const uint8_t* const* blob, const int* n, const int* row
                         int F, const uint16_t* h, float* y, cudaStream_t s) {
     if (G <= 0) return;
     if (arch_class() == 70) {
-        MAYA_LAUNCH(dim3((unsigned) (C / 16), (unsigned) G), 128, s, experts_block_down_v70_kernel<4>)(blob, n, row, off_down,
-                                                                                                 C, F, h, y);
+        const int sp = v70_blk_split_dn();
+        const dim3 gd((unsigned) (C / 16), (unsigned) G);
+#define IK2_V70_DN(SP)                                                                                                 \
+        MAYA_LAUNCH(gd, (unsigned) (SP * 32), s, experts_block_down_v70_kernel<SP>)(blob, n, row, off_down, C, F, h, y)
+        if (sp == 2) IK2_V70_DN(2);
+        else if (sp == 3) IK2_V70_DN(3);
+        else if (sp == 6) IK2_V70_DN(6);
+        else IK2_V70_DN(4);
+#undef IK2_V70_DN
         check("experts_block_down (Volta)");
         return;
     }
@@ -10831,6 +11045,25 @@ void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* to
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,
                          float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+    if (arch_class() == 70) {
+        const dim3 gv((unsigned) (F / 8), (unsigned) G);
+        const int sp = v70_blk_split_gu();
+#define IK2_V70_GU_Q8(SP, NT)                                                                                          \
+        MAYA_LAUNCH(gv, (unsigned) (SP * 32), s, experts_block_gu_q8_v70_kernel<SP, NT>)(                              \
+            blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h)
+        if (T <= 4) {
+            if (sp == 4) IK2_V70_GU_Q8(4, 1);
+            else if (sp == 6) IK2_V70_GU_Q8(6, 1);
+            else IK2_V70_GU_Q8(8, 1);
+        } else {
+            if (sp == 4) IK2_V70_GU_Q8(4, 2);
+            else if (sp == 6) IK2_V70_GU_Q8(6, 2);
+            else IK2_V70_GU_Q8(8, 2);
+        }
+#undef IK2_V70_GU_Q8
+        check("experts_block_gu_q8 (Volta)");
+        return;
+    }
     need_class(75, "experts_block_gu_q8");
     const dim3 g((unsigned) (F / 8), (unsigned) G);
     if (T <= 4) MAYA_LAUNCH(g, 256, s, experts_block_gu_q8_kernel<8, 1>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -10840,6 +11073,20 @@ void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* to
 void experts_block_down_q8(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                            int F, const uint16_t* h, float* y, cudaStream_t s) {
     if (G <= 0) return;
+    if (arch_class() == 70) {
+        const int sp = v70_blk_split_dn();
+        const dim3 gd((unsigned) (C / 16), (unsigned) G);
+#define IK2_V70_DN_Q8(SP)                                                                                              \
+        MAYA_LAUNCH(gd, (unsigned) (SP * 32), s, experts_block_down_q8_v70_kernel<SP>)(blob, n, row, off_down, C, F, h, \
+                                                                                       y)
+        if (sp == 2) IK2_V70_DN_Q8(2);
+        else if (sp == 3) IK2_V70_DN_Q8(3);
+        else if (sp == 6) IK2_V70_DN_Q8(6);
+        else IK2_V70_DN_Q8(4);
+#undef IK2_V70_DN_Q8
+        check("experts_block_down_q8 (Volta)");
+        return;
+    }
     need_class(75, "experts_block_down_q8");
     MAYA_LAUNCH(dim3((unsigned) (C / 16), (unsigned) G), 128, s, experts_block_down_q8_kernel<4>)(blob, n, row, off_down, C,
                                                                                             F, h, y);

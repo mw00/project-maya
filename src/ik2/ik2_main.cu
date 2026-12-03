@@ -8058,6 +8058,7 @@ void par_init(Model& M) {
     // Before any g_pgraph capture. No block_init: that path dies unless the speculative conv records exist, and
     // --parallel does not allocate them. The eight routing buffers are this path's own.
     if (!g_par_arch) g_par_arch = k::arch_class();
+    (void) k::v70_q8_mma_on();
     if (par_group_exp_on()) {
         const int S_max = std::min(kParMax * c.K, 64);
         g_parb.blob = dalloc<const uint8_t*>(S_max);
@@ -8345,22 +8346,25 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
         const int S = T * c.K;
-        // Volta Q8_0 through experts_*_g is slower and not the one-token bits. Those layers stay on the one-token
-        // loop. NVFP4 (exp_tc), Q4_K/Q6_K, and Q8_0 on class 75+ stay grouped.
+        // Volta Q8_0 through experts_*_g is slower and not the one-token bits. Pure Q8_0 on sm_70 uses the grouped
+        // mma884 kernels only when IK2_V70_Q8_MMA=1 (opt-in, default off); otherwise those layers stay on the
+        // one-token loop. NVFP4 (exp_tc), Q4_K/Q6_K, and Q8_0 on class 75+ stay grouped.
         const bool q8_any = Ly.ty[0] == k::kQ8_0 || Ly.ty[1] == k::kQ8_0 || Ly.ty[2] == k::kQ8_0;
-        const bool volta_q8 = g_par_arch < 75 && !exp_tc && q8_any;
+        const bool q8_blk = exp_mma && (g_par_arch >= 75 || (g_par_arch == 70 && k::v70_q8_mma_on())) &&
+                            Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 && C % 32 == 0 &&
+                            c.F % 32 == 0;
+        const bool volta_q8 = g_par_arch < 75 && !exp_tc && q8_any && !q8_blk;
         if (par_group_rows(W, T, c.K, C) && !volta_q8) {
             int* rtop = W.route_d;
             float* rw = (float*) (W.route_d + S);
-            const bool q8_blk = exp_mma && g_par_arch >= 75 && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 &&
-                                Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0;
-            uint16_t* limbs = (exp_tc || q8_blk) ? (uint16_t*) W.gu32 : nullptr;
-            if (par_fuse_on() && limbs)
-                k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s, W.xq, C, limbs);
+            if (par_fuse_on() && (exp_tc || q8_blk))
+                k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s, W.xq, C,
+                              (uint16_t*) W.gu32);
             else
                 k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_parb.blob,
                            g_parb.n, g_parb.tok, g_parb.row, g_parb.sg, g_parb.su, g_parb.wt, g_parb.inv, g_s);
+            uint16_t* limbs = (exp_tc || q8_blk) ? (uint16_t*) W.gu32 : nullptr;
             if (exp_tc) {
                 if (!par_fuse_on()) k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
                 k::experts_block_gu(g_parb.blob, g_parb.n, g_parb.tok, g_parb.row, S, T, Ly.eb[0], C, c.F, limbs,
@@ -8464,6 +8468,7 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
     if (par_group_rows(W, T, c.K, c.C)) key |= 1 << 20;   // (grouped experts: a different launch list)
     if (par_fuse_on()) key |= 1 << 21;   // (fused convs: a different launch list)
     if (par_attn_fuse_on()) key |= 1 << 22;   // (fused prep and attention: a different launch list)
+    if (k::v70_q8_mma_on()) key |= 1 << 23;   // (grouped Volta Q8 mma884: a different launch list)
     if (!g_graph) {
         par_launches(M, W, T, sl, cand);
     } else {
