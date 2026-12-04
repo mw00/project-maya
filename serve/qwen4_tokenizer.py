@@ -1097,9 +1097,9 @@ def _hf_special_vocab(tdir: Path, tj: dict) -> tuple[dict, str | None]:
             template = (tdir / "chat_template.jinja").read_text(encoding="utf-8")
         elif (tdir / "chat_template.json").is_file():
             template = _read_json(tdir / "chat_template.json").get("chat_template")
-        if isinstance(template, list):
-            template = next((t.get("template") for t in template if isinstance(t, dict)
-                             and t.get("name") == "default"), None)
+        if isinstance(template, list):      # (the GGUF writer keeps the last "default" that has a template)
+            named = [t.get("template") for t in template if isinstance(t, dict) and t.get("name") == "default"]
+            template = next((t for t in reversed(named) if t is not None), None)
         clean = cfg.get("clean_up_tokenization_spaces")
         if isinstance(clean, bool):
             meta[_CLEAN_KEY] = clean
