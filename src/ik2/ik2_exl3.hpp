@@ -72,6 +72,9 @@ struct MvJob {
     float alpha = 1.0f;
     int ncol = 1;
     size_t xf_cs = 0, xq_cs = 0, y_cs = 0;
+    // (a job's input split counts the output blocks of the call's jobs of its group only - 0 for all of them, the
+    //  call's jobs together: several products in one call, each with the split it gets in a call of its own)
+    int group = 0;
 };
 constexpr int kMaxMvJobs = 8;
 constexpr int kMaxMvCols = 16;   // a job's activations at most

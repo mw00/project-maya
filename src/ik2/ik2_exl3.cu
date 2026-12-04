@@ -3178,7 +3178,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         const bool many = mv_occ(a.k2) >= 3;
         for (int q = 0; q < n; ++q) {
             const Mat& b = *jobs[q].m;
-            if (b.k2 == a.k2 && b.cb == a.cb && (many || (b.k == a.k && b.n == a.n))) cg[j] += b.n / kCols;
+            if (jobs[q].group == jobs[j].group && b.k2 == a.k2 && b.cb == a.cb && (many || (b.k == a.k && b.n == a.n)))
+                cg[j] += b.n / kCols;
         }
     }
     bool done[sizeof(units) / sizeof(units[0])] = {};

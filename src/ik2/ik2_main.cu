@@ -8022,6 +8022,62 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
     for (int t = 0; t < T; ++t) mv1(part, x + (size_t) t * x_ld, y + (size_t) t * ldy);
 }
 
+// Several exact_rows products of a window's tokens - their own inputs - in as few launches as their EXL3 segments
+// allow (ik2::exl3::mv's jobs; each product's group: its jobs' input split the one a call of its own gives, so the
+// same bits).  A sliding layer's q, k, v and r | gate with their three inputs were four launches (their ramp and
+// tail each); a product that is not EXL3, or a segmented one, goes through exact_rows.
+struct RowsJob {
+    const Mat* m;
+    int r0, n;
+    const float* x;
+    int x_ld;
+    float* y;
+    int ldy;
+};
+void exact_rows_multi(const RowsJob* rj, int nr, int T) {
+#ifdef IK2_EXL3
+    static const bool on = !(getenv("IK2_MV_MULTI") && !std::atoi(getenv("IK2_MV_MULTI")));
+    ik2::exl3::MvJob jobs[ik2::exl3::kMaxMvJobs];
+    std::vector<Mat> parts;   // (the jobs' matrices: alive until their call)
+    parts.reserve((size_t) nr);
+    int nj = 0;
+    auto flush = [&] {
+        if (nj && !ik2::exl3::mv(jobs, nj, g_s)) die("exl3 mv: a product failed");
+        nj = 0;
+    };
+    for (int i = 0; i < nr; ++i) {
+        const RowsJob& r = rj[i];
+        if (!on || r.m->nseg || r.m->q8 || r.m->x3.empty() || T > ik2::exl3::kMaxMvCols) {
+            exact_rows(*r.m, r.r0, r.n, r.x, r.x_ld, T, r.y, r.ldy);
+            continue;
+        }
+        parts.push_back(mat_rows(*r.m, r.r0, r.n));
+        const Mat& part = parts.back();
+        int ne = 0;
+        for (const auto& sg : part.x3) ne += !sg.f16;
+        if (ne > ik2::exl3::kMaxMvJobs) {   // (x3_mv's own calls then)
+            x3_mv(part, r.x, (size_t) r.x_ld, T, r.y, (size_t) r.ldy);
+            continue;
+        }
+        if (nj + ne > ik2::exl3::kMaxMvJobs) flush();
+        for (const auto& sg : part.x3) {
+            if (sg.f16) {
+                for (int t = 0; t < T; ++t)
+                    k::mv_f16(sg.f16, sg.n, part.K, r.x + (size_t) t * r.x_ld, r.y + (size_t) t * r.ldy + sg.r0, g_s);
+                continue;
+            }
+            ik2::exl3::MvJob& j = jobs[nj++];
+            j = ik2::exl3::MvJob{};
+            j.m = &sg.m, j.xf = r.x, j.y = r.y + sg.r0, j.ncol = T, j.xf_cs = (size_t) r.x_ld, j.y_cs = (size_t) r.ldy;
+            j.group = i + 1;
+        }
+    }
+    flush();
+#else
+    for (int i = 0; i < nr; ++i) exact_rows(*rj[i].m, rj[i].r0, rj[i].n, rj[i].x, rj[i].x_ld, T, rj[i].y, rj[i].ldy);
+#endif
+}
+
 // Two GPUs, a verify window: GPU 1's share of its MoE as two_send / two_take do a token's - the window's x and its
 // picks (GPU 0's route_rows) over, grouped there against GPU 1's table (a group it does not hold: a null block, left
 // alone), run with the window's kernels GPU 0 uses, its rows back in place of the groups GPU 0's table marks
@@ -8310,10 +8366,10 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 k::mv_q8p_cols(m.q8, m.q8d, N, m.K, W.xq, C, T, W.qkv, N, g_s, k::MvAlt{W.xk, HD, KD},
                                k::MvAlt{W.xv, HD + KD, KD});
             } else if (ex) {
-                exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
-                exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
-                exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
-                exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                const RowsJob rj[4] = {{&m, 0, HD, W.xq, C, W.qkv, N}, {&m, HD, KD, W.xk, C, W.qkv + HD, N},
+                                       {&m, HD + KD, KD, W.xv, C, W.qkv + HD + KD, N},
+                                       {&m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, W.qkv + HD + 2 * KD, N}};
+                exact_rows_multi(rj, 4, T);
             } else if (!sep) {
                 tile_rows(m, 0, N, W.x16, T, W.qkv, N);
             } else {
@@ -8337,17 +8393,17 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
             const int N = m.N;
-            if (ex) exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
-            else tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+            if (!ex) tile_rows(m, 0, N, W.x16, T, W.qkv, N);
             q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
             const int DL = c.KV * 4;
             float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
             k::mv_f16_rows(Ly.sc_k_dyn16, DL, C, W.xk, C, T, kd, DL, g_s);
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
-            if (ex) {
-                exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
-                exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
+            if (ex) {   // (q | r | gate, k and v, each its input: exact_rows_multi)
+                const RowsJob rj[3] = {{&m, 0, N, W.xq, C, W.qkv, N}, {&Ly.wk, 0, KD, W.xk, C, W.kk, KD},
+                                       {&Ly.wv, 0, KD, W.xv, C, W.vv, KD}};
+                exact_rows_multi(rj, 3, T);
             } else {
                 tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
                 tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
@@ -8916,10 +8972,10 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             if (!sep) {
                 exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
             } else {
-                exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
-                exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
-                exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
-                exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                const RowsJob rj[4] = {{&m, 0, HD, W.xq, C, W.qkv, N}, {&m, HD, KD, W.xk, C, W.qkv + HD, N},
+                                       {&m, HD + KD, KD, W.xv, C, W.qkv + HD + KD, N},
+                                       {&m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, W.qkv + HD + 2 * KD, N}};
+                exact_rows_multi(rj, 4, T);
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + (size_t) c.H * c.d_rel;
             q_ld = N;
@@ -8933,15 +8989,17 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
             const int N = m.N;
-            exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
             q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + (size_t) c.H * c.d_rel;
             q_ld = N;
             const int DL = c.KV * 4;
             float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
             k::mv_f16_rows(Ly.sc_k_dyn16, DL, C, W.xk, C, T, kd, DL, g_s);
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
-            exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
-            exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
+            {
+                const RowsJob rj[3] = {{&m, 0, N, W.xq, C, W.qkv, N}, {&Ly.wk, 0, KD, W.xk, C, W.kk, KD},
+                                       {&Ly.wv, 0, KD, W.xv, C, W.vv, KD}};
+                exact_rows_multi(rj, 3, T);
+            }
             for (int t = 0; t < T; ++t) {
                 const SlotVisit& S = g_slots[sl[t]][vis];
                 k::conv_block(W.kk + (size_t) t * KD, KD, S.h_k, Ly.sc_k, kd + (size_t) t * DL, DL, c.KV, 1, KD, nullptr,
