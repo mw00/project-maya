@@ -71,6 +71,7 @@ void check_projection(const WeightRef& w, const char* name, cudaStream_t stream)
     check(cudaStreamSynchronize(stream));
     if (got != want || !std::isfinite(got.front()) || got.front() == 0)
         throw std::runtime_error(std::string("scalar projection mismatch: ") + name);
+    check(cudaMemsetAsync(y.get(), 0xff, got.size() * sizeof(float), stream));
     if (native) native_quantize_q8_1(x.get(), batched_scratch.get(), n_in, tokens, stream);
     detail::project_dense_fp32(w, x.get(), batched_scratch.get(), y.get(), n_in, n_out, tokens, name, stream);
     check(cudaMemcpyAsync(got.data(), y.get(), got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
