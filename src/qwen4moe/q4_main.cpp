@@ -279,6 +279,19 @@ struct args {
     int64_t              n_predict  = 16;
     std::string          dump_logits;
     bool                 repeatable = false;
+    // the measurements of q4_modes: --ppl FILE, --kld FILE [--kld-save OUT] [--chunks N], --bench-lane [LAYER]
+    std::string ppl;
+    std::string kld;
+    std::string kld_save;
+    int64_t     chunks      = 0;  // --chunks: 0, every chunk of the reference file
+    bool        bench_lane  = false;
+    int64_t     bench_layer = -1;
+    // one picture through the vision tower alone: --encode-image FILE --dump-image OUT [--size WxH] --mmproj FILE
+    std::string encode_image;
+    std::string dump_image;
+    std::string mmproj;
+    int64_t     enc_width  = 0;
+    int64_t     enc_height = 0;
 };
 
 const char * const USAGE =
@@ -288,6 +301,9 @@ const char * const USAGE =
     "       maya-qwen4moe --info --model <file.gguf>\n"
     "       maya-qwen4moe --check-file FILE... (headers only: the llama.cpp c1ba741d format? --check-file --help)\n"
     "       maya-qwen4moe --model <file.gguf> --ids <id>,<id>,... | --tokens <file> [-n N] [--dump-logits F]\n"
+    "       maya-qwen4moe --model <file.gguf> --ppl FILE | --kld FILE [--kld-save OUT] [--chunks N]\n"
+    "       maya-qwen4moe --model <file.gguf> --bench-lane [LAYER]\n"
+    "       maya-qwen4moe --mmproj <file.gguf> --encode-image PICTURE --dump-image OUT [--size WxH]\n"
     "\n"
     "  --serve                  speak the protocol on stdin / stdout (docs/qwen4moe/PROTOCOL.md); may repeat\n"
     "  --model, --gguf, -m F    the model: a Qwen4 MoE GGUF (architecture qwen4exp)\n"
@@ -322,6 +338,21 @@ const char * const USAGE =
     "  --dump-logits F          with --ids / --tokens: every logit row a token is picked from, to F (int32 n_vocab,\n"
     "                           int32 0, then the rows as float32, little-endian), to compare two builds bit for bit\n"
     "  --repeatable             the same bits on every run, start and backend lane (the CPU backend always is)\n"
+    "  --ppl FILE               perplexity: one sequence a line (token ids separated by commas or white space), each\n"
+    "                           id from the second on scored against the row before it; a total line on stdout\n"
+    "  --kld FILE               KL divergence against a reference logits file (a --kl-divergence-base file: \"_logits_\",\n"
+    "                           n_ctx, n_vocab, n_chunk, the chunks' tokens, then per row a float32 scale and min and a\n"
+    "                           uint16 per logit): mean, median, p99 and max KL, top-1 agreement, both perplexities\n"
+    "  --kld-save OUT           with --kld: this run's own log-probabilities in the same layout, a reference for another\n"
+    "                           setting's --kld (two settings of this engine compared, the reference's noise left out)\n"
+    "  --chunks N               with --kld: score the first N chunks of the file (default: all)\n"
+    "  --bench-lane [LAYER]     the CPU lane's speed on the model's weights: one token through a layer's routed experts\n"
+    "                           (a decoded token's cost) and a prefill step, at one thread and at --cpu-threads\n"
+    "  --encode-image FILE      one picture through the vision tower alone (no text model): a raw 8-bit RGB file with\n"
+    "                           --size WxH, or an MMI1 file (the GENI picture file; its first picture)\n"
+    "  --dump-image OUT         with --encode-image: the picture's rows, nx * ny rows of n_embd float32, little endian\n"
+    "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
+    "  --mmproj FILE            with --encode-image: the model's vision projector (clip.*, qwen3vl_merger)\n"
     "  --version, --help\n"
     "\n"
     "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_MIB (the MiB they hold\n"
@@ -458,6 +489,64 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.dump_logits) || a.dump_logits.empty()) {
                 return "--dump-logits needs a file";
             }
+        } else if (f == "--ppl") {
+            if (!value(a.ppl) || a.ppl.empty()) {
+                return "--ppl needs a file of sequences (a line of token ids each)";
+            }
+        } else if (f == "--kld") {
+            if (!value(a.kld) || a.kld.empty()) {
+                return "--kld needs a reference logits file (a --kl-divergence-base file)";
+            }
+        } else if (f == "--kld-save") {
+            if (!value(a.kld_save) || a.kld_save.empty()) {
+                return "--kld-save needs a file to write";
+            }
+        } else if (f == "--kld-topk") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
+                return "--kld-topk needs the number of tokens the reference kept (1 or more)";
+            }
+            return "--kld-topk: the reference's top-k files are its quantiser's own format; this engine compares whole "
+                   "rows (--kld)";
+        } else if (f == "--chunks") {
+            if (!value(v) || !to_int(v, 0, INT32_MAX, n)) {
+                return "--chunks needs the number of chunks to score, 0 (all) or more";
+            }
+            a.chunks = n;
+        } else if (f == "--bench-lane") {
+            a.bench_lane = true;
+            // the layer is optional: a number right after it (maya-hy4's form), else the first with routed experts
+            if (i + 1 < argc) {
+                int64_t l = 0;
+                if (to_int(argv[i + 1], 0, INT32_MAX, l)) {
+                    a.bench_layer = l;
+                    ++i;
+                }
+            }
+        } else if (f == "--encode-image") {
+            if (!value(a.encode_image) || a.encode_image.empty()) {
+                return "--encode-image needs a picture file";
+            }
+        } else if (f == "--dump-image") {
+            if (!value(a.dump_image) || a.dump_image.empty()) {
+                return "--dump-image needs a file to write";
+            }
+        } else if (f == "--mmproj") {
+            if (!value(a.mmproj) || a.mmproj.empty()) {
+                return "--mmproj needs a file (the model's vision projector)";
+            }
+        } else if (f == "--size") {
+            if (!value(v)) {
+                return "--size needs WxH";
+            }
+            const size_t x = v.find('x') == std::string::npos ? v.find('X') : v.find('x');
+            if (x == std::string::npos || !to_int(v.substr(0, x), 1, 65536, n)) {
+                return "--size needs WxH (two whole numbers, 1 up)";
+            }
+            a.enc_width = n;
+            if (!to_int(v.substr(x + 1), 1, 65536, n)) {
+                return "--size needs WxH (two whole numbers, 1 up)";
+            }
+            a.enc_height = n;
         } else if (f == "--repeatable") {
             a.repeatable = true;
         } else if (f == "--eos") {
@@ -584,14 +673,66 @@ int run(int argc, char ** argv) {
         std::cout.flush();
         return n_bad == 0 ? 0 : 1;
     }
-    if (!a.serve && !a.info && !a.ids_mode) {
-        return fail("nothing to do: give --serve (the stdio protocol), --info, or --ids / --tokens", 2);
+    const bool measures = !a.ppl.empty() || !a.kld.empty() || a.bench_lane || !a.encode_image.empty();
+    if (!a.serve && !a.info && !a.ids_mode && !measures) {
+        return fail("nothing to do: give --serve (the stdio protocol), --info, --ids / --tokens, --ppl, --kld, "
+                    "--bench-lane or --encode-image", 2);
     }
-    if (a.ids_mode && (a.serve || a.info)) {
-        return fail(a.ids_flag + " is a one-shot run of its own: not with --serve or --info", 2);
+    if (a.ids_mode && (a.serve || a.info || measures)) {
+        return fail(a.ids_flag + " is a one-shot run of its own: not with --serve, --info, --ppl, --kld, --bench-lane "
+                    "or --encode-image", 2);
+    }
+    if (measures && (a.serve || a.info)) {
+        return fail("--ppl, --kld, --bench-lane and --encode-image are measurements of their own: not with --serve or "
+                    "--info", 2);
+    }
+    {
+        int n = (!a.ppl.empty() ? 1 : 0) + (!a.kld.empty() ? 1 : 0) + (a.bench_lane ? 1 : 0) + (!a.encode_image.empty() ? 1 : 0);
+        if (n > 1) {
+            return fail("one measurement at a time: --ppl, --kld, --bench-lane or --encode-image", 2);
+        }
+    }
+    if (!a.kld_save.empty() && a.kld.empty()) {
+        return fail("--kld-save goes with --kld", 2);
+    }
+    if (a.chunks > 0 && a.kld.empty()) {
+        return fail("--chunks goes with --kld", 2);
+    }
+    if (!a.mmproj.empty() && a.encode_image.empty()) {
+        return fail("--mmproj goes with --encode-image (the vision tower alone)", 2);
+    }
+    if ((!a.dump_image.empty() || a.enc_width > 0) && a.encode_image.empty()) {
+        return fail("--dump-image and --size go with --encode-image", 2);
     }
     if (!a.dump_logits.empty() && !a.ids_mode) {
         return fail("--dump-logits goes with --ids or --tokens", 2);
+    }
+
+    // --encode-image: one picture through the vision tower, which reads no text model at all
+    if (!a.encode_image.empty()) {
+        if (a.dump_image.empty()) {
+            return fail("--encode-image needs --dump-image OUT (the rows it gives)", 2);
+        }
+        if (a.mmproj.empty()) {
+            return fail("--encode-image needs --mmproj <file.gguf> (the model's vision projector)", 2);
+        }
+        try {
+            q4::encode_image_options eo;
+            eo.mmproj     = a.mmproj;
+            eo.image      = a.encode_image;
+            eo.width      = (int32_t) a.enc_width;
+            eo.height     = (int32_t) a.enc_height;
+            eo.dump_image = a.dump_image;
+            eo.n_threads  = threads;
+            const q4::encode_image_result r = q4::run_encode_image(eo);
+            say(strf("maya-qwen4moe: vision: %d x %d pixels, %d x %d encoded, %lld rows of %d in %.1f ms (%.1f ms "
+                     "warm); text position %d, the text after it continues at %d; rows to %s",
+                     r.source.width, r.source.height, r.prepared.width, r.prepared.height, (long long) r.n_rows,
+                     r.n_embd, r.ms, r.ms_warm, r.p0, r.p0 + r.n_pos, a.dump_image.c_str()));
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
     }
     if (a.ids_mode) {
         std::string text = a.ids_text;
@@ -835,6 +976,85 @@ int run(int argc, char ** argv) {
     if (a.repeatable) {
         say("maya-qwen4moe: --repeatable: on (the CPU backend has one path only, the canonical one: the same bits on "
             "every run and start)");
+    }
+    if (!a.ppl.empty()) {
+        q4::ppl_options po;
+        po.path  = a.ppl;
+        po.chunk = a.prefill_chunk;
+        try {
+            const q4::ppl_result r = q4::run_ppl(*be, po);
+            for (size_t i = 0; i < r.seq.size(); ++i) {
+                say(strf("maya-qwen4moe: ppl: sequence %zu, %zu tokens: %.4f", i, r.seq[i].ids.size(), r.seq[i].ppl));
+            }
+            if (r.skipped > 0) {
+                say(strf("maya-qwen4moe: ppl: %lld line(s) held one id: nothing to score", (long long) r.skipped));
+            }
+            std::cout << strf("perplexity %.4f over %lld tokens of %zu sequences\n", r.ppl, (long long) r.scored,
+                              r.seq.size());
+            std::cout.flush();
+            say(strf("maya-qwen4moe: --ppl %s: %lld tokens scored in %.1f s", a.ppl.c_str(), (long long) r.scored,
+                     r.ms / 1000.0));
+            if (!std::cout) {
+                return fail("stdout cannot be written", 1);
+            }
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
+    }
+    if (!a.kld.empty()) {
+        q4::kld_options ko;
+        ko.path   = a.kld;
+        ko.save   = a.kld_save;
+        ko.chunks = a.chunks;
+        ko.chunk  = a.prefill_chunk;
+        try {
+            const q4::kld_result r = q4::run_kld(*be, ko);
+            const double scored = r.scored > 0 ? (double) r.scored : 1.0;
+            std::cout << strf("KLD over %lld positions of %lld chunks: mean %.6f, median %.6f, p99 %.6f, max %.6f\n",
+                              (long long) r.scored, (long long) r.chunks, r.kl, r.median, r.p99, r.max)
+                      << strf("top-1 same: %.3f%%;  PPL this %.4f, reference %.4f\n", 100.0 * (double) r.same / scored,
+                              r.ppl, r.ppl_ref);
+            std::cout.flush();
+            say(strf("maya-qwen4moe: --kld %s (%lld positions a chunk, %lld rows a chunk; %lld of %lld chunks scored)%s: "
+                     "%lld rows in %.1f s",
+                     a.kld.c_str(), (long long) r.n_ctx, (long long) (r.n_ctx - 1 - r.n_ctx / 2), (long long) r.chunks,
+                     (long long) r.n_chunk,
+                     a.kld_save.empty() ? "" : (", its own log-probabilities to " + a.kld_save).c_str(),
+                     (long long) r.scored, r.ms / 1000.0));
+            if (!std::cout) {
+                return fail("stdout cannot be written", 1);
+            }
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
+    }
+    if (a.bench_lane) {
+        q4::bench_lane_options bo;
+        bo.layer   = (int) a.bench_layer;
+        bo.threads = threads;
+        try {
+            const q4::bench_lane_result r = q4::run_bench_lane(*m, bo);
+            std::cout << "bench-lane: " << r.lane << "\n";
+            std::cout << strf("layer %d: %u experts, %u a token, n_embd %lld, n_ff %lld; %llu bytes of expert weights "
+                              "a token\n",
+                              r.layer, r.n_expert, r.n_used, (long long) r.n_embd, (long long) r.n_ff,
+                              (unsigned long long) r.bytes);
+            for (const q4::bench_lane_measure & b : r.at) {
+                const double gbs = b.decode_us > 0.0 ? (double) r.bytes / (b.decode_us * 1000.0) : 0.0;
+                std::cout << strf("  %2d threads: %.1f us a token (%.1f GB/s of weights), a prefill step of %lld tokens "
+                                  "in %.2f ms (%.1f tokens/s)\n",
+                                  b.threads, b.decode_us, gbs, (long long) r.n_tokens, b.prefill_ms, b.tokens_s);
+            }
+            std::cout.flush();
+            if (!std::cout) {
+                return fail("stdout cannot be written", 1);
+            }
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
     }
     if (a.ids_mode) {
         q4::ids_run_options io;
