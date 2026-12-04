@@ -6,6 +6,7 @@
 // every helper of q4_gpu.h is compiled as Intel device code for NT = 64, 128, 256 and 512. Each kernel carries
 // Q4S_KERNEL(NT): with device_has() any double in the body is a compile error here, not a run-time failure on an A770.
 
+#include "../gpu/q4a_selftest.h"
 #include "../gpu/q4k_selftest.h"
 
 #include <stdexcept>
@@ -45,6 +46,11 @@ sycl::event q4s_selftest(sycl::queue & q, int nt, int n_groups, const float * x,
         default:
             throw std::invalid_argument("q4s_selftest: nt must be 64, 128, 256 or 512");
     }
+}
+
+// The same through the argument struct of q4_dev_ops::selftest (gpu/q4a_selftest.h)
+sycl::event q4s_selftest(sycl::queue & q, const q4a_selftest & a) {
+    return q4s_selftest(q, a.nt, a.n_groups, a.x, a.tf, a.ti, a.gf, a.gi, a.info);
 }
 
 // The check every backend runs at context creation (rule R4), here for the self-test kernels: the device accepts

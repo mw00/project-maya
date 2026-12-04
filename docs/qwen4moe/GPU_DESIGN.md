@@ -33,7 +33,7 @@ work into packages that agents can write in parallel. It is the detail behind st
 | D1 | One source per kernel body, written against `q4_gpu.h`; it compiles as CUDA, as HIP, as SYCL (included from a `sycl/*.cpp` launcher) and as plain C++ (the emulation). Vendor fast paths (MMA, WMMA, MFMA, XMX, dp4a) are extra bodies in vendor files, each checked against the canonical body. | 5 |
 | D2 | A *canonical* path for every kernel: FP32 activations, explicit FMAs only, the 16-lane reduction orders of 5.3, our own `exp`/`log1p` (5.4), correctly rounded divide and sqrt. It gives the same bits on CUDA, HIP wave32 and wave64, SYCL sub-groups 16 and 32, the emulation and the CPU lane. `--repeatable` uses only canonical paths. | 5.3, 5.4 |
 | D3 | Weights stay in their GGUF blocks on the device: uploaded byte for byte from the mapped file, decoded in registers by our own decoders, bit-exact with `q4::dequantize_row`. No repacking on the canonical path. | 3.3, 4.1 |
-| D4 | Type order: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, BF16, F16, F32, MXFP4; then Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL, F8_E4M3 (with its scale), NVFP4. Anything else is refused at load, naming the tensor and the type. | 3.4 |
+| D4 | Type order: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, IQ1_S, BF16, F16, F32, MXFP4; then Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL, F8_E4M3 (with its scale), NVFP4. Anything else is refused at load, naming the tensor and the type. | 3.4 |
 | D5 | Residual FP32 `[T][hc][n_embd]` as in the reference. KV cache F16 by default, Q8_0 and F32 (parity tests) as options; the indexer keys (the raw keys of a pool being filled and the pooled keys) are stored in the same KV type, as llama.cpp stores them in its indexer cache; recurrent states FP32. Each KV type has its own comparison target and bars (4.0). | 3.5 to 3.7, 4.0 |
 | D6 | The host does tokens, sampling, the PLE hash and row gather (through a host row cache: the table is never uploaded), the RoPE cos/sin rows and the cell bookkeeping; the device does the rest. Per step: one host-to-device copy (the step record), one device-to-host copy (the logits rows). | 3.8, 4.10 |
 | D7 | Decode steps are captured as CUDA/HIP graphs; SYCL uses an in-order queue first, the graph extension later. | 6.3 |
@@ -375,7 +375,12 @@ class q4_dev_ops {
 };
 ```
 The list is complete for section 4; a kernel added later gets its method through G1 (the owner of `q4_dev.h`), at
-the end of the class, so the other packages' launchers do not change.
+the end of the class, so the other packages' launchers do not change. As built (G1), `q4_dev_ops` also has `fill`,
+`event_free`, `sync` and `graph_free`, and `q4_dev_info` also `graphs` (the backend can capture graphs) and `lds_max`;
+`rope` (a rotation without a norm, 4.5) has a method of its own, `selftest` takes `q4a_selftest` (`gpu/q4a_selftest.h`),
+and `Q4_DEV_FAMILIES` lists every kernel method with its argument struct (for test doubles and forwarding wrappers);
+one `q4_dev_ops` object serves every device of a backend (per-device queues, event pools and peer state inside it),
+made by `q4g_ctx.h` / `q4s_ctx.h`, so 3.2's "per device" means per device inside that object.
 
 ### 3.2 Device context
 
@@ -433,7 +438,7 @@ its rows are gathered on the host through the row cache of 4.10.
 | 1 | Q4_K, Q5_K, Q6_K | the Q4_K_M/Q5_K_M mixes most 35B files will be published in (Q6_K for output and V in those mixes) |
 | 2 | Q8_0 | Q8_0 files, and the format of many small tensors |
 | 3 | IQ4_XS | the usual 4-bit MoE quant of the "UD"-style files |
-| 4 | IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S | what makes 35B fit in 12 to 16 GB (2.5 to 3.5 bits: 11 to 15 GB): the B580 and 16 GB cards |
+| 4 | IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, IQ1_S | what makes 35B fit in 12 to 16 GB (2.5 to 3.5 bits: 11 to 15 GB): the B580 and 16 GB cards; IQ1_M and IQ1_S for the smallest UD files (and PLE tables) |
 | 5 | BF16, F16, F32 | unquantised files; router, HC and norm tensors are often kept at 16 or 32 bits |
 | 6 | MXFP4 | `MXFP4_MOE` files (a tiny copy exists) |
 | 7 | Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL | cheap once 1 to 6 exist (the same decoders as `q4_quant.cpp`); tiny copies exist |
@@ -481,7 +486,7 @@ One fixed block per sequence (the uncuttable part of `q4_backend.h`), FP32: per 
 `[cd][dc − 1]` and the state `[Hv][S][S]` (row j is value dim j, column i key dim i, as `q4_ref.cpp:1111`); the PLE
 conv history `[D][ple_hist]`; per QSA layer the raw keys of the unfinished pool `[kp][idim]` in the KV type (3.6:
 rounded when written, as llama.cpp's cache holds them); `last_h [D]`; with MTP the MTP layer's own share. A restore
-point is a copy of that block (66.2 MB for A35, 37.4 KB for q4tiny-full) in a
+point is a copy of that block (66.2 MB for A35; 44,544 B for q4tiny-full with F16 KV, `test_dev_step`) in a
 slot of a restore-point pool; `rp_take` and `seq_restore` are device-to-device copies on the compute queue, so they
 are ordered with the steps without a host wait.
 
@@ -1368,6 +1373,8 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   the stop flag is set (`p_top < p_min`), the remaining iterations' kernels return at once, so the whole loop is one
   graph and one copy back (tokens and count). Before the loop the MTP layer's unfinished-pool block and cell count are
   saved and after it restored (the reference truncates its MTP memory the same way, `q4_ref.cpp:2330`, `:2368`).
+  The draft loop's per-iteration inputs (the RoPE rows of the draft positions and of the pools they complete) are not
+  in the trunk's record: `q4_step_builder` has no entry for them yet; G11 adds one (`q4_dev_step.h`, reviewed by G1).
 - Verification is the engine's: `append` of the drafts with `logits_mode::all` (T = drafts + 1 ≤ 8, the GEMV path),
   then a restore point to drop the rejected ones.
 
@@ -1446,7 +1453,7 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 | Package | Owns (new unless marked) | Tests | Acceptance |
 | --- | --- | --- | --- |
 | G0 Foundation | exist: `gpu/q4_gpu.h`, `gpu/q4_gpu_emu.h`, `sycl/q4_sycl.h`, the self-test kernels `gpu/q4k_selftest.h`, `gpu/q4g_selftest.cu`, `sycl/q4s_selftest.cpp`, `tools/qwen4/gpu_toolchains.sh`, `gpu_compile_check.sh`, this document; new: `q4_exact.h`, `q4_canon.h`, `tests/qwen4moe/gpu/q4_test_util.h`, `tools/qwen4/gpu_emu_tests.sh` | `test_exact.cpp`; `gpu/test_selftest.cpp` and `sycl/test_selftest_sycl.cpp` (the self-test kernels at NT 64 to 512 against a scalar model, the kernel checks, a 1024-thread launch refused); `gpu/test_layer.cpp` and `sycl/test_layer_sycl.cpp` (the proof kernels: reductions, dot, ballot, F16, int8, rule breaks) | `q4x_*` below 1 ulp on all 2^32 inputs, host = emulation bits; B at 16/32/64 and SYCL 16/32 (the self-test's exact outputs identical in all five runs, as in 1.3); rule breaks caught |
-| G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `q4_dev_ple.h/.cpp` (PLE row cache), `gpu/q4a_common.h`, `gpu/q4g_ctx.cu`, `sycl/q4s_ctx.cpp` | `test_dev_step.cpp`, `test_dev_ple.cpp` (host); `gpu/test_ctx.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit with the row cache at 0, 1, 3 and all rows and prefetch on and off; the cache against a `std::unordered_map` model; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
+| G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `q4_dev_ple.h/.cpp` (PLE row cache), `gpu/q4a_common.h`, `gpu/q4g_ctx.h/.cu`, `sycl/q4s_ctx.h/.cpp` | `test_dev_step.cpp`, `test_dev_ple.cpp` (host); `gpu/test_ctx.cpp`, `sycl/test_ctx_sycl.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit with the row cache at 0, 1, 3 and all rows and prefetch on and off; the cache against a `std::unordered_map` model; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
 | G2 Weights and decoders | `q4_dev_weights.h/.cpp`, `gpu/q4a_mm.h`, `gpu/q4k_decode.h`, `gpu/q4g_decode.cu`, `sycl/q4s_decode.cpp` | `gpu/test_decode.cpp`, `sycl/test_decode_sycl.cpp` | B against `q4::dequantize_row` for every type of 3.4 on `quant_goldens.bin`, random blocks and the 15 tiny copies; the plan of every tiny model matches the reference's views |
 | G3 GEMV | `gpu/q4k_gemv.h`, `gpu/q4g_gemv.cu`, `sycl/q4s_gemv.cpp` | `gpu/test_gemv.cpp` (+ SYCL) | B against `q4c_gemv_row` (types × sizes × T 1..8 × epilogues); P(1e-6) against the reference's matmul dumps; the dp4a path within its bar |
 | G4 GEMM | `gpu/q4k_gemm.h`, `gpu/q4k_mma_nv.h`, `gpu/q4k_mma_amd.h`, `sycl/q4s_xmx.h`, `gpu/q4g_gemm.cu`, `sycl/q4s_gemm.cpp` | `gpu/test_gemm.cpp` (+ SYCL) | B equal to the GEMV column by column for T up to 600 and odd shapes; fast paths compile on every target; F on hardware (Step 9) |

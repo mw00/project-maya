@@ -5,6 +5,7 @@
 // so every helper of q4_gpu.h is compiled as device code for NT = 64, 128, 256 and 512; the G0 tests launch it on a
 // GPU and on the CPU emulation (-DQ4_GPU_EMU). The SYCL twin is src/qwen4moe/sycl/q4s_selftest.cpp.
 
+#include "q4a_selftest.h"
 #include "q4k_selftest.h"
 
 template <int NT>
@@ -40,6 +41,11 @@ q4g_error_t q4g_selftest(int nt, int n_groups, const float * x, float * tf, int 
             return Q4G(ErrorInvalidValue);
     }
     return Q4G(GetLastError)();
+}
+
+// The same through the argument struct of q4_dev_ops::selftest (gpu/q4a_selftest.h)
+q4g_error_t q4g_selftest(q4g_stream_t stream, const q4a_selftest & a) {
+    return q4g_selftest(a.nt, a.n_groups, a.x, a.tf, a.ti, a.gf, a.gi, a.info, stream);
 }
 
 // The check every backend runs at context creation (rule R4), here for the self-test kernels: the device runs each

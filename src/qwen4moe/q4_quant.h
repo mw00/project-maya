@@ -39,8 +39,11 @@ uint8_t  fp32_to_e4m3(float f);     // saturating: |f| >= 448 and infinities giv
 // Dot product of one stored row (n values of `type`) with an FP32 vector: each run of 256 values is dequantised into
 // a stack buffer and multiplied and summed in FP32 (eight lanes), and the runs are summed in double. It is exact up to
 // that summation order, and deterministic. The reference engine's matmuls do not use it: they decode each row with
-// dequantize_row and reduce with q4_ref.cpp's own dot() (eight float lanes summed pairwise, then a serial float tail),
-// which is the reduction order the GPU kernels' lane-parity tests follow.
+// dequantize_row and reduce with q4_ref.cpp's own dot() (eight float lanes summed pairwise, then a serial float tail).
+// Neither is the GPU kernels' order: their canonical arithmetic is that of q4_canon.h (docs/qwen4moe/GPU_DESIGN.md
+// 5.3: a dot is 16 FMA chains over fixed segments, then a fixed 16-lane tree; q4c_gemv_row decodes with
+// dequantize_row and reduces that way), which the lane-parity tests and the CPU lane follow bit for bit. The
+// reference is the tolerance baseline of the GPU tests, not a bitwise target.
 float dot_row_f32(uint32_t type, const void * row, const float * x, int64_t n);
 
 }  // namespace q4

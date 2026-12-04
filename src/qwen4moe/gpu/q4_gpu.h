@@ -20,7 +20,10 @@
 //   - sums floats whose order reaches a result only with the canonical reductions (q4_sum16, q4_block_sum16): fixed
 //     trees over aligned groups of 16 lanes, the same bits for every sub-group width and every backend. Max, min,
 //     integer sums and ballots may use the whole sub-group (their result does not depend on the order);
-//   - uses no floating-point atomics on values that reach the logits (integer atomics for counters only).
+//   - uses no floating-point atomics on values that reach the logits (integer atomics for counters only);
+//   - on its canonical paths computes exp, log1p, sigmoid, silu and softplus with the exact functions q4x_* of
+//     src/qwen4moe/q4_exact.h (the same bits on every device and on the host), never __expf, native_* or rsqrt;
+//     a*b + c is two roundings (the builds turn contraction off) and an fma is written as q4_fma / q4x_fma.
 // Q4_WARP, the sub-group width, is a compile-time constant of the device code: 32 (NVIDIA, RDNA), 64 (gfx9), 16 or 32
 // (Intel), 16, 32 or 64 (emulation). Host code never uses it: launch shapes and group-local memory sizes never depend
 // on it (Q4_RED_FLOATS(NT) sizes the scratch of the block reductions for every width), and the host reads the width
@@ -59,6 +62,8 @@
 #else
 #    error "q4_gpu.h: compile as CUDA (nvcc), HIP (clang -x hip), SYCL (icpx -fsycl) or the emulation (-DQ4_GPU_EMU)"
 #endif
+
+#include "../q4_exact.h"  // q4x_*: exp, log1p, sigmoid, silu, softplus, roundf with the same bits everywhere (5.4)
 
 // Q4_DEVICE_PASS: this compilation emits device code (nvcc, clang and icpx compile a source once for the host and once
 // per device target; the emulation has one pass that is both)
@@ -349,12 +354,13 @@ Q4_DEV int q4_popc(q4_mask_t m) {
 #endif
 }
 
-// Reductions over the whole sub-group whose result does not depend on the order: integer sums (exact, wrapping) and
-// max. Every lane gets the result.
+// Reductions over the whole sub-group whose result does not depend on the order: integer sums (exact, wrapping: the
+// additions are unsigned, so an overflow is defined in C++ too, as in the emulation) and max. Every lane gets the
+// result.
 Q4_DEV int q4_warp_sum_i32(const q4_item & it, int v) {
     Q4_UNROLL
     for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
-        v += q4_shfl_xor(it, v, o);
+        v = (int) ((unsigned) v + (unsigned) q4_shfl_xor(it, v, o));
     }
     return v;
 }
@@ -440,6 +446,37 @@ Q4_HD int q4_seg_len(int k) {
         l >>= 1;
     }
     return l;
+}
+
+// The canonical dot product of a[0..k) and b[0..k) by the calling group of 16 lanes: lane l runs one q4_fma chain
+// over the segments l, l + 16, ... of q4_seg_len(k) values (in increasing order), then q4_sum16. Every lane of the
+// 16-group gets the result, the same bits as q4c_dot16 (src/qwen4moe/q4_canon.h). a and b in global or group-local
+// memory. Like every shuffle, it is called by every lane of the sub-group (rule R5): a 16-group with nothing to
+// compute (a row past the end) still calls it, with k = 0, and does not store; k may differ between 16-groups.
+Q4_DEV float q4_dot16(const q4_item & it, const float * a, const float * b, int k) {
+    const int lr  = q4_seg_len(k);
+    float     acc = 0.0f;
+    for (int s = q4_lane16(it); s * lr < k; s += 16) {
+        const int e1 = s * lr + lr < k ? s * lr + lr : k;
+        for (int e = s * lr; e < e1; ++e) {
+            acc = q4x_fma(a[e], b[e], acc);
+        }
+    }
+    return q4_sum16(it, acc);
+}
+
+// The canonical sum of a[0..k) by the calling group of 16 lanes (the dot product with ones: fma(a, 1, acc) rounds
+// as acc + a); equal to q4c_vsum16. Called as q4_dot16 is.
+Q4_DEV float q4_vsum16(const q4_item & it, const float * a, int k) {
+    const int lr  = q4_seg_len(k);
+    float     acc = 0.0f;
+    for (int s = q4_lane16(it); s * lr < k; s += 16) {
+        const int e1 = s * lr + lr < k ? s * lr + lr : k;
+        for (int e = s * lr; e < e1; ++e) {
+            acc = acc + a[e];
+        }
+    }
+    return q4_sum16(it, acc);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -640,9 +677,9 @@ Q4_DEV T q4_max(T a, T b) {
     return a < b ? b : a;
 }
 
-// The activation functions, written as the CPU reference writes them (q4_ref.cpp: op_sigmoid, op_silu, op_softplus);
-// the accurate library exp on every backend (no fast-math anywhere). Where lane parity needs the same bits on the CPU
-// lane, the exact versions of the design's section 5.4 replace them.
+// The activation functions, written as the CPU reference writes them (q4_ref.cpp: op_sigmoid, op_silu, op_softplus),
+// on the vendor's accurate library exp: for fast paths only. Canonical paths use q4x_sigmoid, q4x_silu,
+// q4x_softplus (q4_exact.h), whose bits do not depend on the device.
 Q4_DEV float q4_sigmoid(float x) {
     return 1.0f / (1.0f + q4_expf(-x));
 }
@@ -710,6 +747,39 @@ inline q4g_error_t q4g_free_host(void * p) {
 #    if defined(__clang__)
 #        pragma clang diagnostic pop
 #    endif
+
+// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped; HIP:
+// hipHostMalloc with hipHostMallocMapped)
+inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
+#    if defined(Q4_GPU_CUDA)
+    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+#    else
+#        if defined(__clang__)
+#            pragma clang diagnostic push
+#            pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#        endif
+    return hipHostMalloc(p, n, hipHostMallocMapped);
+#        if defined(__clang__)
+#            pragma clang diagnostic pop
+#        endif
+#    endif
+}
+
+inline q4g_error_t q4g_host_device_ptr(void ** dev, void * host) {
+    return Q4G(HostGetDevicePointer)(dev, host, 0);
+}
+
+// graphs (6.3): the types, and the one call whose signature differs (CUDA 12 dropped the error-node arguments)
+using q4g_graph_t      = Q4G(Graph_t);
+using q4g_graph_exec_t = Q4G(GraphExec_t);
+
+inline q4g_error_t q4g_graph_instantiate(q4g_graph_exec_t * exec, q4g_graph_t graph) {
+#    if defined(Q4_GPU_CUDA)
+    return cudaGraphInstantiate(exec, graph, 0);
+#    else
+    return hipGraphInstantiate(exec, graph, nullptr, nullptr, 0);
+#    endif
+}
 
 // What the host needs to know about a device to pick kernels and launch shapes.
 struct q4g_device_info {

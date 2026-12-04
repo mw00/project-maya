@@ -21,6 +21,9 @@
 //     and no barrier can complete); blocks that are not 1-D multiples of 64 threads; more than 48 KiB of dynamic
 //     shared memory. A violation fails the launch: hipGetLastError() returns hipErrorLaunchFailure (or
 //     hipErrorInvalidConfiguration) and q4emu::last_message() says what happened.
+//   - The runtime: memory, copies, streams and events as synchronous calls; several devices (Q4_EMU_DEVICES=N) that
+//     share the host's memory, each with Q4_EMU_MEM_MB MiB (default 4096; hipMalloc fails past it); graphs by stream
+//     capture (recorded, then replayed by hipGraphLaunch). See "the runtime subset" below.
 //   - Not modelled: timing, memory spaces (device pointers are host pointers), concurrent streams (every call is
 //     synchronous), two shuffles in complementary branches matched with each other.
 
@@ -557,13 +560,28 @@ T atomicExch(T * p, T v) {
 
 // ----------------------------------------------------------------------------------------------------------------
 // the runtime subset (hip* names: q4_gpu.h maps Q4G(x) to hip##x in the emulation)
+//
+// Every call is synchronous: a launch or an async copy has finished when it returns (except while its stream is
+// being captured into a graph, below). Several devices can be emulated (Q4_EMU_DEVICES=N, default 1, at most 16):
+// they share the host's memory, hipSetDevice selects the calling thread's current device, and peer access is
+// always possible. Each device has Q4_EMU_MEM_MB MiB of memory (default 4096): hipMalloc fails with
+// hipErrorOutOfMemory past it, and hipMemGetInfo reports what is left. Graphs: hipStreamBeginCapture on a stream
+// records its launches, async copies, memsets and event records instead of running them; hipGraphLaunch runs the
+// recorded work in order (with the argument values captured, as a CUDA/HIP graph does).
 
 enum hipError_t : int {
-    hipSuccess                = 0,
-    hipErrorInvalidValue      = 1,
-    hipErrorOutOfMemory       = 2,
-    hipErrorInvalidConfiguration = 9,
-    hipErrorLaunchFailure     = 719,
+    hipSuccess                       = 0,
+    hipErrorInvalidValue             = 1,
+    hipErrorOutOfMemory              = 2,
+    hipErrorInvalidConfiguration     = 9,
+    hipErrorInvalidDevice            = 101,
+    hipErrorInvalidHandle            = 400,
+    hipErrorNotReady                 = 600,
+    hipErrorPeerAccessAlreadyEnabled = 704,
+    hipErrorLaunchFailure            = 719,
+    hipErrorStreamCaptureUnsupported = 900,
+    hipErrorStreamCaptureInvalidated = 901,
+    hipErrorIllegalState             = 401,
 };
 
 enum hipMemcpyKind : int {
@@ -574,14 +592,55 @@ enum hipMemcpyKind : int {
     hipMemcpyDefault        = 4,
 };
 
-#define hipHostMallocDefault 0u
-
-struct q4emu_stream_ {};
-struct q4emu_event_ {
-    double ms = 0;
+enum hipStreamCaptureMode : int {
+    hipStreamCaptureModeGlobal      = 0,
+    hipStreamCaptureModeThreadLocal = 1,
+    hipStreamCaptureModeRelaxed     = 2,
 };
-using hipStream_t = q4emu_stream_ *;
-using hipEvent_t  = q4emu_event_ *;
+
+enum hipStreamCaptureStatus : int {
+    hipStreamCaptureStatusNone        = 0,
+    hipStreamCaptureStatusActive      = 1,
+    hipStreamCaptureStatusInvalidated = 2,
+};
+
+#define hipHostMallocDefault       0x0u
+#define hipHostMallocPortable      0x1u
+#define hipHostMallocMapped        0x2u
+#define hipHostMallocWriteCombined 0x4u
+#define hipHostRegisterDefault     0x0u
+#define hipHostRegisterPortable    0x1u
+#define hipHostRegisterMapped      0x2u
+#define hipStreamDefault           0x0u
+#define hipStreamNonBlocking       0x1u
+#define hipEventDefault            0x0u
+#define hipEventBlockingSync       0x1u
+#define hipEventDisableTiming      0x2u
+
+struct q4emu_stream_ {
+    int                                  device  = 0;
+    unsigned                             flags   = 0;
+    std::vector<std::function<void()>> * capture = nullptr;  // the graph being captured, while capturing
+};
+
+struct q4emu_event_ {
+    double   ms    = 0;
+    unsigned flags = 0;
+};
+
+struct q4emu_graph_ {
+    std::vector<std::function<void()>> nodes;
+};
+
+struct q4emu_graph_exec_ {
+    std::vector<std::function<void()>> nodes;
+};
+
+using hipStream_t    = q4emu_stream_ *;
+using hipEvent_t     = q4emu_event_ *;
+using hipGraph_t     = q4emu_graph_ *;
+using hipGraphExec_t = q4emu_graph_exec_ *;
+using hipGraphNode_t = void *;
 
 struct hipDeviceProp_t {
     char   name[256];
@@ -592,20 +651,83 @@ struct hipDeviceProp_t {
     size_t totalGlobalMem;
     int    integrated;
     int    major, minor;
+    int    maxThreadsPerBlock;
+    int    canMapHostMemory;
+    int    pciBusID, pciDeviceID, pciDomainID;
 };
 
 namespace q4emu {
+
 inline hipError_t & last_error() {
     static hipError_t e = hipSuccess;
     return e;
 }
+
 inline hipError_t set_error(hipError_t e) {
     if (e != hipSuccess) {
         last_error() = e;
     }
     return e;
 }
+
+constexpr int max_devices = 16;
+
+inline int n_devices() {
+    static const int n = [] {
+        const char * e = std::getenv("Q4_EMU_DEVICES");
+        const int    v = e != nullptr && *e != '\0' ? std::atoi(e) : 1;
+        return v < 1 ? 1 : v > max_devices ? max_devices : v;
+    }();
+    return n;
+}
+
+inline size_t device_mem() {
+    static const size_t v = [] {
+        const char * e  = std::getenv("Q4_EMU_MEM_MB");
+        const long   mb = e != nullptr ? std::atol(e) : 0;
+        return (size_t) (mb > 0 ? mb : 4096) << 20;
+    }();
+    return v;
+}
+
+inline thread_local int tl_device = 0;
+
+// device allocations: pointer -> (device, bytes), and the bytes in use per device
+struct mem_book {
+    std::mutex                                       m;
+    std::vector<std::tuple<void *, int, size_t>>     blocks;
+    size_t                                           used[max_devices] = {};
+};
+
+inline mem_book & book() {
+    static mem_book b;
+    return b;
+}
+
+// the stream's capture, if it is being captured (the null stream is never captured)
+inline std::vector<std::function<void()>> * capture_of(hipStream_t s) {
+    return s != nullptr ? s->capture : nullptr;
+}
+
 }  // namespace q4emu
+
+inline const char * hipGetErrorName(hipError_t e) {
+    switch (e) {
+        case hipSuccess: return "hipSuccess";
+        case hipErrorInvalidValue: return "hipErrorInvalidValue";
+        case hipErrorOutOfMemory: return "hipErrorOutOfMemory";
+        case hipErrorInvalidConfiguration: return "hipErrorInvalidConfiguration";
+        case hipErrorInvalidDevice: return "hipErrorInvalidDevice";
+        case hipErrorInvalidHandle: return "hipErrorInvalidHandle";
+        case hipErrorIllegalState: return "hipErrorIllegalState";
+        case hipErrorNotReady: return "hipErrorNotReady";
+        case hipErrorPeerAccessAlreadyEnabled: return "hipErrorPeerAccessAlreadyEnabled";
+        case hipErrorLaunchFailure: return "hipErrorLaunchFailure";
+        case hipErrorStreamCaptureUnsupported: return "hipErrorStreamCaptureUnsupported";
+        case hipErrorStreamCaptureInvalidated: return "hipErrorStreamCaptureInvalidated";
+    }
+    return "hipErrorUnknown";
+}
 
 inline const char * hipGetErrorString(hipError_t e) {
     switch (e) {
@@ -613,7 +735,14 @@ inline const char * hipGetErrorString(hipError_t e) {
         case hipErrorInvalidValue: return "invalid argument";
         case hipErrorOutOfMemory: return "out of memory";
         case hipErrorInvalidConfiguration: return "invalid configuration argument (q4emu: see q4emu::last_message())";
+        case hipErrorInvalidDevice: return "invalid device ordinal";
+        case hipErrorInvalidHandle: return "invalid resource handle";
+        case hipErrorIllegalState: return "operation not permitted in this state";
+        case hipErrorNotReady: return "device not ready";
+        case hipErrorPeerAccessAlreadyEnabled: return "peer access is already enabled";
         case hipErrorLaunchFailure: return "kernel failed (q4emu: see q4emu::last_message())";
+        case hipErrorStreamCaptureUnsupported: return "operation not permitted when stream is capturing";
+        case hipErrorStreamCaptureInvalidated: return "operation failed due to a previous error during capture";
     }
     return "unknown error";
 }
@@ -628,8 +757,114 @@ inline hipError_t hipPeekAtLastError() {
     return q4emu::last_error();
 }
 
+// devices
+
+inline hipError_t hipGetDeviceCount(int * n) {
+    *n = q4emu::n_devices();
+    return hipSuccess;
+}
+
+inline hipError_t hipSetDevice(int d) {
+    if (d < 0 || d >= q4emu::n_devices()) {
+        return q4emu::set_error(hipErrorInvalidDevice);
+    }
+    q4emu::tl_device = d;
+    return hipSuccess;
+}
+
+inline hipError_t hipGetDevice(int * d) {
+    *d = q4emu::tl_device;
+    return hipSuccess;
+}
+
+inline hipError_t hipGetDeviceProperties(hipDeviceProp_t * p, int d) {
+    if (d < 0 || d >= q4emu::n_devices()) {
+        return q4emu::set_error(hipErrorInvalidDevice);
+    }
+    *p = hipDeviceProp_t{};
+    std::snprintf(p->name, sizeof(p->name), "q4emu %d (CPU emulation, warp %d)", d, Q4_EMU_WARP);
+    std::snprintf(p->gcnArchName, sizeof(p->gcnArchName), "emu%d", Q4_EMU_WARP);
+    p->warpSize            = Q4_EMU_WARP;
+    p->multiProcessorCount = 1;
+    p->sharedMemPerBlock   = 65536;
+    p->totalGlobalMem      = q4emu::device_mem();
+    p->integrated          = 1;
+    p->maxThreadsPerBlock  = 1024;
+    p->canMapHostMemory    = 1;
+    p->pciBusID            = d;
+    return hipSuccess;
+}
+
+inline hipError_t hipDeviceSynchronize() {
+    return q4emu::last_error();
+}
+
+inline hipError_t hipDeviceCanAccessPeer(int * can, int d, int peer) {
+    const int n = q4emu::n_devices();
+    if (d < 0 || d >= n || peer < 0 || peer >= n) {
+        return q4emu::set_error(hipErrorInvalidDevice);
+    }
+    *can = d != peer ? 1 : 0;
+    return hipSuccess;
+}
+
+inline hipError_t hipDeviceEnablePeerAccess(int peer, unsigned) {
+    const bool ok = peer >= 0 && peer < q4emu::n_devices() && peer != q4emu::tl_device;
+    return ok ? hipSuccess : q4emu::set_error(hipErrorInvalidDevice);
+}
+
+// memory: device pointers are host pointers
+
 // 256-byte aligned like device memory, and exactly n bytes, so that AddressSanitizer sees an access past the end
 inline hipError_t hipMalloc(void ** p, size_t n) {
+    *p                   = nullptr;
+    q4emu::mem_book & b  = q4emu::book();
+    const int         d  = q4emu::tl_device;
+    {
+        std::lock_guard<std::mutex> lk(b.m);
+        if (b.used[d] + n > q4emu::device_mem()) {
+            return q4emu::set_error(hipErrorOutOfMemory);
+        }
+        if (posix_memalign(p, 256, n ? n : 1) != 0) {
+            *p = nullptr;
+            return q4emu::set_error(hipErrorOutOfMemory);
+        }
+        b.used[d] += n;
+        b.blocks.emplace_back(*p, d, n);
+    }
+    return hipSuccess;
+}
+
+inline hipError_t hipFree(void * p) {
+    if (p == nullptr) {
+        return hipSuccess;
+    }
+    q4emu::mem_book & b = q4emu::book();
+    {
+        std::lock_guard<std::mutex> lk(b.m);
+        for (size_t i = 0; i < b.blocks.size(); ++i) {
+            if (std::get<0>(b.blocks[i]) == p) {
+                b.used[std::get<1>(b.blocks[i])] -= std::get<2>(b.blocks[i]);
+                b.blocks[i] = b.blocks.back();
+                b.blocks.pop_back();
+                std::free(p);
+                return hipSuccess;
+            }
+        }
+    }
+    return q4emu::set_error(hipErrorInvalidValue);
+}
+
+inline hipError_t hipMemGetInfo(size_t * free_bytes, size_t * total_bytes) {
+    q4emu::mem_book &           b = q4emu::book();
+    std::lock_guard<std::mutex> lk(b.m);
+    *total_bytes = q4emu::device_mem();
+    *free_bytes  = *total_bytes - b.used[q4emu::tl_device];
+    return hipSuccess;
+}
+
+// pinned host memory (not counted as device memory); mapped memory is its own device pointer
+inline hipError_t hipHostMalloc(void ** p, size_t n, unsigned) {
     *p = nullptr;
     if (posix_memalign(p, 256, n ? n : 1) != 0) {
         *p = nullptr;
@@ -638,18 +873,25 @@ inline hipError_t hipMalloc(void ** p, size_t n) {
     return hipSuccess;
 }
 
-inline hipError_t hipFree(void * p) {
+inline hipError_t hipHostFree(void * p) {
     std::free(p);
     return hipSuccess;
 }
 
-inline hipError_t hipHostMalloc(void ** p, size_t n, unsigned) {
-    return hipMalloc(p, n);
+inline hipError_t hipHostGetDevicePointer(void ** d, void * h, unsigned) {
+    *d = h;
+    return hipSuccess;
 }
 
-inline hipError_t hipHostFree(void * p) {
-    return hipFree(p);
+inline hipError_t hipHostRegister(void *, size_t, unsigned) {
+    return hipSuccess;
 }
+
+inline hipError_t hipHostUnregister(void *) {
+    return hipSuccess;
+}
+
+// copies and fills: synchronous, or recorded while the stream is captured
 
 inline hipError_t hipMemcpy(void * d, const void * s, size_t n, hipMemcpyKind) {
     if (n) {
@@ -658,8 +900,24 @@ inline hipError_t hipMemcpy(void * d, const void * s, size_t n, hipMemcpyKind) {
     return hipSuccess;
 }
 
-inline hipError_t hipMemcpyAsync(void * d, const void * s, size_t n, hipMemcpyKind k, hipStream_t) {
+inline hipError_t hipMemcpyAsync(void * d, const void * s, size_t n, hipMemcpyKind k, hipStream_t st) {
+    if (auto * c = q4emu::capture_of(st)) {
+        c->push_back([d, s, n] {
+            if (n) {
+                std::memmove(d, s, n);
+            }
+        });
+        return hipSuccess;
+    }
     return hipMemcpy(d, s, n, k);
+}
+
+inline hipError_t hipMemcpyPeer(void * d, int, const void * s, int, size_t n) {
+    return hipMemcpy(d, s, n, hipMemcpyDeviceToDevice);
+}
+
+inline hipError_t hipMemcpyPeerAsync(void * d, int, const void * s, int, size_t n, hipStream_t st) {
+    return hipMemcpyAsync(d, s, n, hipMemcpyDeviceToDevice, st);
 }
 
 inline hipError_t hipMemset(void * d, int v, size_t n) {
@@ -667,54 +925,59 @@ inline hipError_t hipMemset(void * d, int v, size_t n) {
     return hipSuccess;
 }
 
-inline hipError_t hipMemsetAsync(void * d, int v, size_t n, hipStream_t) {
+inline hipError_t hipMemsetAsync(void * d, int v, size_t n, hipStream_t st) {
+    if (auto * c = q4emu::capture_of(st)) {
+        c->push_back([d, v, n] { std::memset(d, v, n); });
+        return hipSuccess;
+    }
     return hipMemset(d, v, n);
 }
 
-inline hipError_t hipStreamCreate(hipStream_t * s) {
-    *s = new q4emu_stream_();
+// streams
+
+inline hipError_t hipStreamCreateWithFlags(hipStream_t * s, unsigned flags) {
+    *s           = new q4emu_stream_();
+    (*s)->device = q4emu::tl_device;
+    (*s)->flags  = flags;
     return hipSuccess;
 }
 
+inline hipError_t hipStreamCreate(hipStream_t * s) {
+    return hipStreamCreateWithFlags(s, hipStreamDefault);
+}
+
 inline hipError_t hipStreamDestroy(hipStream_t s) {
+    if (s != nullptr) {
+        delete s->capture;
+    }
     delete s;
     return hipSuccess;
 }
 
-inline hipError_t hipStreamSynchronize(hipStream_t) {
-    return q4emu::last_error();
-}
-
-inline hipError_t hipDeviceSynchronize() {
-    return q4emu::last_error();
-}
-
-inline hipError_t hipSetDevice(int d) {
-    return d == 0 ? hipSuccess : q4emu::set_error(hipErrorInvalidValue);
-}
-
-inline hipError_t hipGetDevice(int * d) {
-    *d = 0;
-    return hipSuccess;
-}
-
-inline hipError_t hipGetDeviceCount(int * n) {
-    *n = 1;
-    return hipSuccess;
-}
-
-inline hipError_t hipGetDeviceProperties(hipDeviceProp_t * p, int d) {
-    if (d != 0) {
-        return q4emu::set_error(hipErrorInvalidValue);
+inline hipError_t hipStreamSynchronize(hipStream_t s) {
+    if (q4emu::capture_of(s)) {
+        return q4emu::set_error(hipErrorStreamCaptureUnsupported);
     }
-    *p = hipDeviceProp_t{};
-    std::snprintf(p->name, sizeof(p->name), "q4emu (CPU emulation, warp %d)", Q4_EMU_WARP);
-    std::snprintf(p->gcnArchName, sizeof(p->gcnArchName), "emu%d", Q4_EMU_WARP);
-    p->warpSize            = Q4_EMU_WARP;
-    p->multiProcessorCount = 1;
-    p->sharedMemPerBlock   = 65536;
-    p->totalGlobalMem      = (size_t) 1 << 32;
-    p->integrated          = 1;
+    return q4emu::last_error();
+}
+
+// work is finished when it is issued (polling a stream or an event never waits)
+inline hipError_t hipStreamQuery(hipStream_t s) {
+    if (q4emu::capture_of(s)) {
+        return q4emu::set_error(hipErrorStreamCaptureUnsupported);
+    }
+    return hipSuccess;
+}
+
+inline hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned) {
+    return hipSuccess;
+}
+
+// events
+
+inline hipError_t hipEventCreateWithFlags(hipEvent_t * e, unsigned flags) {
+    *e          = new q4emu_event_();
+    (*e)->flags = flags;
     return hipSuccess;
 }
 
@@ -739,8 +1002,7 @@ inline hipError_t hipFuncGetAttributes(hipFuncAttributes * a, const void * kerne
 }
 
 inline hipError_t hipEventCreate(hipEvent_t * e) {
-    *e = new q4emu_event_();
-    return hipSuccess;
+    return hipEventCreateWithFlags(e, hipEventDefault);
 }
 
 inline hipError_t hipEventDestroy(hipEvent_t e) {
@@ -748,8 +1010,19 @@ inline hipError_t hipEventDestroy(hipEvent_t e) {
     return hipSuccess;
 }
 
-inline hipError_t hipEventRecord(hipEvent_t e, hipStream_t = nullptr) {
-    e->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+inline hipError_t hipEventRecord(hipEvent_t e, hipStream_t s = nullptr) {
+    auto now = [e] {
+        e->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    if (auto * c = q4emu::capture_of(s)) {
+        c->push_back(now);
+        return hipSuccess;
+    }
+    now();
+    return hipSuccess;
+}
+
+inline hipError_t hipEventQuery(hipEvent_t) {
     return hipSuccess;
 }
 
@@ -758,7 +1031,61 @@ inline hipError_t hipEventSynchronize(hipEvent_t) {
 }
 
 inline hipError_t hipEventElapsedTime(float * ms, hipEvent_t a, hipEvent_t b) {
+    if ((a->flags | b->flags) & hipEventDisableTiming) {
+        return q4emu::set_error(hipErrorInvalidHandle);
+    }
     *ms = (float) (b->ms - a->ms);
+    return hipSuccess;
+}
+
+// graphs: stream capture records, the launch replays
+
+inline hipError_t hipStreamBeginCapture(hipStream_t s, hipStreamCaptureMode) {
+    if (s == nullptr || s->capture != nullptr) {
+        return q4emu::set_error(s == nullptr ? hipErrorStreamCaptureUnsupported : hipErrorIllegalState);
+    }
+    s->capture = new std::vector<std::function<void()>>();
+    return hipSuccess;
+}
+
+inline hipError_t hipStreamEndCapture(hipStream_t s, hipGraph_t * g) {
+    if (s == nullptr || s->capture == nullptr) {
+        return q4emu::set_error(hipErrorIllegalState);
+    }
+    *g          = new q4emu_graph_{ std::move(*s->capture) };
+    delete s->capture;
+    s->capture = nullptr;
+    return hipSuccess;
+}
+
+inline hipError_t hipStreamIsCapturing(hipStream_t s, hipStreamCaptureStatus * st) {
+    *st = q4emu::capture_of(s) ? hipStreamCaptureStatusActive : hipStreamCaptureStatusNone;
+    return hipSuccess;
+}
+
+inline hipError_t hipGraphInstantiate(hipGraphExec_t * x, hipGraph_t g, hipGraphNode_t *, char *, size_t) {
+    *x = new q4emu_graph_exec_{ g->nodes };
+    return hipSuccess;
+}
+
+inline hipError_t hipGraphLaunch(hipGraphExec_t x, hipStream_t s) {
+    if (auto * c = q4emu::capture_of(s)) {  // a graph launched into a capture becomes part of it
+        c->insert(c->end(), x->nodes.begin(), x->nodes.end());
+        return hipSuccess;
+    }
+    for (const auto & node : x->nodes) {
+        node();
+    }
+    return q4emu::last_error();
+}
+
+inline hipError_t hipGraphExecDestroy(hipGraphExec_t x) {
+    delete x;
+    return hipSuccess;
+}
+
+inline hipError_t hipGraphDestroy(hipGraph_t g) {
+    delete g;
     return hipSuccess;
 }
 
@@ -771,7 +1098,14 @@ constexpr size_t   max_dynamic_smem  = 48 * 1024;  // the CUDA default without a
 constexpr unsigned max_block_threads = 512;        // Q4_NT_MAX of q4_gpu.h (rule R4)
 
 template <class... KArgs, class... Args>
-void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStream_t, Args &&... args) {
+void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStream_t stream, Args &&... args) {
+    if (auto * c = capture_of(stream)) {  // captured: run when the graph is launched, with these argument values
+        std::tuple<std::decay_t<KArgs>...> targs(std::forward<Args>(args)...);
+        c->push_back([kernel, grid, block, smem, targs] {
+            std::apply([&](const auto &... a) { launch(kernel, grid, block, smem, nullptr, a...); }, targs);
+        });
+        return;
+    }
     std::lock_guard<std::mutex> launch_lock(launch_mutex());
     auto bad = [&](const std::string & why) {
         last_message_ref() = why;

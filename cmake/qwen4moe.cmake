@@ -7,8 +7,12 @@
 # The engine is self-contained: it links no other Maya library and includes no header from outside src/qwen4moe
 # (tools/check_qwen4moe_clean.py checks this file too). GPU backends follow the top-level switches:
 #   MAYA_ENABLE_CUDA  NVIDIA (CUDA)        -> q4_gpu built from src/qwen4moe/gpu/*.cu
-#   MAYA_ENABLE_HIP   AMD (HIP/ROCm)       -> the same sources compiled as HIP (src/qwen4moe/gpu/q4_hip.h maps the names)
-#   MAYA_ENABLE_SYCL  Intel (SYCL/oneAPI)  -> q4_sycl built from src/qwen4moe/sycl/*.cpp
+#   MAYA_ENABLE_HIP   AMD (HIP/ROCm)       -> the same sources compiled as HIP (src/qwen4moe/gpu/q4_gpu.h maps the names)
+#   MAYA_ENABLE_SYCL  Intel (SYCL/oneAPI)  -> q4_sycl built from src/qwen4moe/sycl/*.cpp (CMAKE_CXX_COMPILER=icpx)
+# GPU options (docs/qwen4moe/GPU_DESIGN.md 1.5): Q4_CUDA_ARCHITECTURES (default 70;75;80;86;89;90, plus 100;120 from
+# CUDA 12.8, without 70 from CUDA 13), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;gfx950 (not on Windows);
+# gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows), Q4_SYCL_TARGETS (default
+# spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests under ASan and UBSan).
 
 option(MAYA_QWEN4MOE "Build maya-qwen4moe (the Qwen4 MoE engine)" ON)
 
@@ -17,6 +21,27 @@ if(MAYA_QWEN4MOE)
   set(_q4_src "${_q4_root}/src/qwen4moe")
 
   find_package(Threads REQUIRED)
+
+  # icpx defaults to -fp-model=fast (FTZ for the whole process, contraction, approximate sqrt): an icpx build of the
+  # engine keeps IEEE arithmetic on the host, and the SYCL device code gets no contraction (kernel rule R8) and correctly
+  # rounded division and sqrt, which DPC++ applies when it builds the device images at the link
+  # (tools/qwen4/SYCL_TOOLCHAIN.md; docs/qwen4moe/GPU_DESIGN.md 5.6)
+  set(_q4_fp_host "")
+  set(_q4_fp_device "")
+  set(_q4_fp_device_link "")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    if(MSVC)
+      set(_q4_fp_host /fp:precise /Qfma- -Wno-overriding-option)
+      set(_q4_fp_device /fp:precise /Qfma- -Wno-overriding-option)
+    else()
+      set(_q4_fp_host -fno-fast-math -ffp-contract=off)
+      set(_q4_fp_device -fno-fast-math -ffp-contract=off)
+    endif()
+    set(_q4_fp_device_link -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+  endif()
+  set(Q4_SYCL_TARGETS "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10" CACHE STRING
+      "SYCL targets of the qwen4moe kernels and their tests (-fsycl-targets)")
+  string(REPLACE ";" "," _q4_sycl_targets "${Q4_SYCL_TARGETS}")
 
   # engine core: every .cpp directly in src/qwen4moe except the program's entry point
   file(GLOB _q4_core_sources CONFIGURE_DEPENDS "${_q4_src}/*.cpp")
@@ -28,6 +53,7 @@ if(MAYA_QWEN4MOE)
   # C++17-only toolchain); the tests below may build as C++20
   set_target_properties(q4_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   target_link_libraries(q4_core PUBLIC Threads::Threads)
+  target_compile_options(q4_core PUBLIC ${_q4_fp_host})
   if(MSVC)
     target_compile_options(q4_core PRIVATE /W4 /permissive- /utf-8)
     target_compile_definitions(q4_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -137,10 +163,26 @@ if(MAYA_QWEN4MOE)
     add_library(q4_gpu STATIC ${_q4_gpu_sources})
     target_include_directories(q4_gpu PUBLIC "${_q4_src}" "${_q4_src}/gpu")
     target_compile_definitions(q4_gpu PUBLIC Q4_WITH_CUDA=1)
-    target_link_libraries(q4_gpu PUBLIC CUDA::cudart)
-    if(NOT CMAKE_CUDA_ARCHITECTURES)
-      set_target_properties(q4_gpu PROPERTIES CUDA_ARCHITECTURES "70;75;80;86;89;90")
+    target_link_libraries(q4_gpu PUBLIC CUDA::cudart q4_core)
+    # the kernel rules (docs/qwen4moe/GPU_DESIGN.md 5.2): no implicit FMA contraction (R8), warnings are errors, and an
+    # implicit float -> double promotion in the host compiler's part is one too (R10, as the compile gate has it)
+    target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false --Werror=all-warnings>)
+    if(NOT MSVC)
+      target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wdouble-promotion>)
     endif()
+    # Q4_CUDA_ARCHITECTURES rather than CMAKE_CUDA_ARCHITECTURES, which enable_language(CUDA) always sets (to the
+    # compiler's default), so that a default cannot be told from a choice
+    if(NOT Q4_CUDA_ARCHITECTURES)
+      set(_q4_cuda_archs 70 75 80 86 89 90)
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+        list(APPEND _q4_cuda_archs 100 120)
+      endif()
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+        list(REMOVE_ITEM _q4_cuda_archs 70)  # CUDA 13 dropped Volta
+      endif()
+      set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs}" CACHE STRING "CUDA architectures of the qwen4moe kernels")
+    endif()
+    set_target_properties(q4_gpu PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}")
     list(APPEND _q4_backend_libs q4_gpu)
   elseif(_q4_gpu_sources AND MAYA_ENABLE_HIP)
     enable_language(HIP)
@@ -149,7 +191,31 @@ if(MAYA_QWEN4MOE)
     add_library(q4_gpu STATIC ${_q4_gpu_sources})
     target_include_directories(q4_gpu PUBLIC "${_q4_src}" "${_q4_src}/gpu")
     target_compile_definitions(q4_gpu PUBLIC Q4_WITH_HIP=1)
-    target_link_libraries(q4_gpu PUBLIC hip::host)
+    target_link_libraries(q4_gpu PUBLIC hip::host q4_core)
+    # kernel rules R8 (no contraction) and R10 (no implicit float -> double promotion)
+    target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off -Wdouble-promotion>)
+    # Q4_HIP_ARCHITECTURES: the list of docs/qwen4moe/GPU_DESIGN.md 1.4, plus the wave64 gfx9 targets on Linux only
+    # (gfx906, gfx90a, gfx942, and gfx950 once the compiler knows it; the Windows HIP SDK has no gfx9 runtime),
+    # filtered by what the compiler accepts (gfx12 needs ROCm 6.3 or newer)
+    if(NOT Q4_HIP_ARCHITECTURES)
+      set(_q4_hip_want gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
+      if(NOT WIN32)
+        set(_q4_hip_want gfx906 gfx90a gfx942 gfx950 ${_q4_hip_want})
+      endif()
+      set(_q4_hip_archs "")
+      set(_q4_probe "${CMAKE_CURRENT_BINARY_DIR}/q4_hip_arch_probe")
+      file(WRITE "${_q4_probe}.c" "int q4_probe;\n")
+      foreach(_a ${_q4_hip_want})
+        execute_process(COMMAND "${CMAKE_HIP_COMPILER}" --target=amdgcn-amd-amdhsa -mcpu=${_a} -nogpulib -x c -c
+                                "${_q4_probe}.c" -o "${_q4_probe}.o"
+                        RESULT_VARIABLE _q4_rc OUTPUT_QUIET ERROR_QUIET)
+        if(_q4_rc EQUAL 0)
+          list(APPEND _q4_hip_archs ${_a})
+        endif()
+      endforeach()
+      set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs}" CACHE STRING "AMD architectures of the qwen4moe kernels")
+    endif()
+    set_target_properties(q4_gpu PROPERTIES HIP_ARCHITECTURES "${Q4_HIP_ARCHITECTURES}")
     list(APPEND _q4_backend_libs q4_gpu)
   endif()
 
@@ -159,8 +225,10 @@ if(MAYA_QWEN4MOE)
     add_library(q4_sycl STATIC ${_q4_sycl_sources})
     target_include_directories(q4_sycl PUBLIC "${_q4_src}" "${_q4_src}/sycl")
     target_compile_definitions(q4_sycl PUBLIC Q4_WITH_SYCL=1)
-    target_compile_options(q4_sycl PRIVATE -fsycl)
-    target_link_options(q4_sycl PUBLIC -fsycl)
+    target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
+                                           -Wdouble-promotion)  # kernel rule R10
+    target_link_options(q4_sycl PUBLIC -fsycl -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
+    target_link_libraries(q4_sycl PUBLIC q4_core)
     list(APPEND _q4_backend_libs q4_sycl)
   endif()
 
@@ -251,6 +319,62 @@ if(MAYA_QWEN4MOE)
       if(NOT MSVC)
         target_compile_options(q4_bench_cpu_lane PRIVATE -ffp-contract=off)
       endif()
+    endif()
+  endif()
+
+  # G0 (docs/qwen4moe/GPU_DESIGN.md 1.5 item 4, 7.2 to 7.4): every kernel test, without a GPU. Each
+  # tests/qwen4moe/gpu/test_<name>.cpp under the CPU emulation at sub-group widths 16, 32 and 64 (q4_gpu_test_<name>_w<W>;
+  # POSIX only: the emulation's fibers), linking q4_core and never q4_gpu; with Q4_EMU_SANITIZE=ON under AddressSanitizer
+  # and UndefinedBehaviorSanitizer (each GPU thread is then an OS thread). Each tests/qwen4moe/sycl/test_<name>_sycl.cpp
+  # with -fsycl at sub-groups 16 and 32 (q4_sycl_test_<name>_sg<SG>) when MAYA_ENABLE_SYCL is on; it runs on the device
+  # ONEAPI_DEVICE_SELECTOR picks (opencl:cpu without a GPU). A target a package defined above under the same name is
+  # kept. tools/qwen4/gpu_emu_tests.sh builds and runs the same without CMake.
+  if(MAYA_BUILD_TESTS OR Q4_STANDALONE)
+    if(TARGET q4_test_exact AND NOT MSVC)
+      target_compile_options(q4_test_exact PRIVATE -ffp-contract=off)
+    endif()
+    option(Q4_EMU_SANITIZE "Build the emulated kernel tests with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+    if(UNIX)
+      file(GLOB _q4_emu_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/gpu/test_*.cpp")
+      foreach(_t ${_q4_emu_tests})
+        get_filename_component(_n "${_t}" NAME_WE)
+        foreach(_w 16 32 64)
+          set(_tg q4_gpu_${_n}_w${_w})
+          if(NOT TARGET ${_tg})
+            add_executable(${_tg} "${_t}")
+            target_compile_definitions(${_tg} PRIVATE Q4_GPU_EMU Q4_EMU_WARP=${_w})
+            target_compile_options(${_tg} PRIVATE -ffp-contract=off -Wall -Wextra)
+            target_include_directories(${_tg} PRIVATE "${_q4_src}/gpu" "${_q4_root}/tests/qwen4moe/gpu"
+                                       "${_q4_root}/tests/qwen4moe")
+            target_link_libraries(${_tg} PRIVATE q4_core)
+            if(Q4_EMU_SANITIZE)
+              target_compile_options(${_tg} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+              target_link_options(${_tg} PRIVATE -fsanitize=address,undefined)
+            endif()
+            add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+          endif()
+        endforeach()
+      endforeach()
+    endif()
+    if(MAYA_ENABLE_SYCL)
+      file(GLOB _q4_sycl_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/sycl/test_*.cpp")
+      foreach(_t ${_q4_sycl_tests})
+        get_filename_component(_n "${_t}" NAME_WE)
+        string(REGEX REPLACE "_sycl$" "" _n "${_n}")
+        foreach(_sg 16 32)
+          set(_tg q4_sycl_${_n}_sg${_sg})
+          if(NOT TARGET ${_tg})
+            add_executable(${_tg} "${_t}")
+            target_compile_definitions(${_tg} PRIVATE Q4_SYCL_SG=${_sg})
+            target_compile_options(${_tg} PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets})
+            target_link_options(${_tg} PRIVATE -fsycl -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
+            target_include_directories(${_tg} PRIVATE "${_q4_src}/gpu" "${_q4_src}/sycl" "${_q4_root}/tests/qwen4moe/gpu"
+                                       "${_q4_root}/tests/qwen4moe")
+            target_link_libraries(${_tg} PRIVATE q4_core)
+            add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+          endif()
+        endforeach()
+      endforeach()
     endif()
   endif()
 endif()
