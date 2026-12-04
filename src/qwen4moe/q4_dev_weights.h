@@ -139,6 +139,12 @@ struct q4w_options {
     bool                  mtp = false;  // plan the MTP block too (the reference's L_all = n_layer_all)
     int                   embd = -1;    // token embedding: -1 on device 0 when it fits, else host; 0 host; 1 device 0
     uint64_t              ram_experts = UINT64_MAX;  // bytes of routed experts the RAM tier may hold (the rest: file)
+    // the routed experts in hot order, hottest first: entries il * n_expert + e over the planned layers (a measured
+    // expert profile, q4_dev_tiers.h); VRAM, then RAM take them in this order. Empty: by index (expert 0 of every
+    // layer, then expert 1, ...); entries missing from a non-empty list follow in that order
+    std::vector<uint32_t> hot;
+    bool                  expert_tables = false;  // every routed expert tensor in per-expert slots and a table, even
+                                                  // with every expert resident (tests: the tables' path)
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };

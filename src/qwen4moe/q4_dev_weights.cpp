@@ -443,12 +443,31 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
 
-    // routed experts by index first (6.2): expert 0 of every layer of the device, then expert 1, ...
-    uint64_t ram_left = opt.ram_experts;
-    for (int d = 0; d < n_dev; ++d) {
+    // routed experts in hot order (opt.hot), else by index (6.2): expert 0 of every layer of the device, then expert 1
+    std::vector<uint32_t> order;
+    {
+        const uint64_t       n_all = (uint64_t) p.n_planned * hp.n_expert;
+        std::vector<uint8_t> seen((size_t) n_all, 0);
+        for (uint32_t x : opt.hot) {
+            if (x < n_all && !seen[x]) {
+                seen[x] = 1;
+                order.push_back(x);
+            }
+        }
         for (uint32_t e = 0; e < hp.n_expert; ++e) {
             for (uint32_t il = 0; il < p.n_planned; ++il) {
-                if (p.layer_dev[il] != d || hp.n_expert == 0) {
+                if (!seen[(size_t) il * hp.n_expert + e]) {
+                    order.push_back(il * hp.n_expert + e);
+                }
+            }
+        }
+    }
+    uint64_t ram_left = opt.ram_experts;
+    for (int d = 0; d < n_dev; ++d) {
+        for (uint32_t x : order) {
+            {
+                const uint32_t il = x / hp.n_expert, e = x % hp.n_expert;
+                if (p.layer_dev[il] != d) {
                     continue;
                 }
                 const uint64_t eb = eb_exact[il];
@@ -501,7 +520,7 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                             ") is larger than the device's largest allocation (" + gb(max_alloc) + ")");
             }
             e.bytes = resident * e.expert_bytes;
-            e.slots = resident != L.expert_tier.size() || e.bytes > max_alloc;
+            e.slots = opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
             if (e.slots) {
                 // per-expert slots and a table of their pointers
                 p.dev_bytes[(size_t) e.dev] += resident * round_up(e.expert_bytes, k_align) +

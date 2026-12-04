@@ -5,12 +5,14 @@
 // schedule of q4_dev_forward.cpp), logits rows read back, restore points, taps. make_dev_backend runs it over the
 // q4_dev_ops it is given: the CUDA/HIP one (gpu/q4g_backend.cu: make_gpu_backend), or the CPU emulation's in the tests.
 //
-// Step 1 of G12 (one device, every weight in VRAM): F32 and F16 KV; token inputs (embedding rows are refused: the
+// Step 1 of G12 (one device; the routed experts that do not fit VRAM in RAM or read from the drive, and the KV pages
+// in RAM from 64K up: q4_dev_tiers.h): F32, F16 and Q8_0 KV; token inputs (embedding rows are refused: the
 // backend says embd_input = false); restore points are host copies of the state block; the MTP block of the model
 // file alongside the trunk and draft()/draft_p() as one draft step per token (design 6.4; the draft sampler on the
 // host, over the logits row read back); no state_io.
 
 #include "q4_dev_forward.h"
+#include "q4_dev_tiers.h"
 #include "q4_model.h"
 
 #include <algorithm>
@@ -46,7 +48,7 @@ class dev_backend final : public q4::backend {
         } else if (opt.kv_type == "f16") {
             kv_type_ = q4::T_F16;
         } else if (opt.kv_type == "q8") {
-            throw error("GPU backend: the q8 KV cache is not built yet (f16 or f32)");
+            kv_type_ = q4::T_Q8_0;
         } else {
             throw error("GPU backend: unknown KV type " + opt.kv_type + " (f16, q8 or f32)");
         }
@@ -72,11 +74,11 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
         }
 
-        // state slots, KV pages, the record and the scratch first: the weights get the device's free memory less them
-        // and the reserve (an integrated GPU's free memory is bounded by the host's, q4g_ctx.cu)
-        sl_     = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
-        kl_     = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
-        max_pg_ = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
+        // state slots, KV pages, the record, the scratch: planned first, the weights get the memory they leave
+        sl_       = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
+        kl_       = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
+        max_pg_   = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
+        pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
         q4_step_options so;
         so.tok_rows = true;
         so.n_slots  = n_s_;
@@ -92,33 +94,21 @@ class dev_backend final : public q4::backend {
         const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
         const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
         const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m, Tc_, opt.n_ctx, mtp_);
-        uint64_t other = opt.vram_reserve;
-        for (uint64_t b : { (uint64_t) lay.bytes, b_state, b_pages, b_ptab, b_i32, b_f32, b_logit }) {
-            other += b > 0 ? std::max<uint64_t>(b, 16) : 0;  // take()'s smallest allocation
-        }
-        for (uint64_t n : b_bufs) {
-            other += std::max<uint64_t>(n * sizeof(float), 16);
-        }
+        rec_h_.assign(lay.bytes + 16, 0);
+        const uint64_t kv_bytes = b_pages;
 
-        // weights (every one on device 0; the token embedding stays on the host: its rows come in the record)
+        // weights on device 0 (the token embedding stays on the host: its rows come in the record); the routed
+        // experts that do not fit VRAM in RAM or on the drive (q4_dev_tiers.h), the KV pages in RAM from 64K up
         q4w_options wo;
         wo.mtp     = mtp_;
         wo.embd    = 0;
         wo.backend = di.backend;
-        wo.budget  = { di.mem_free > other ? di.mem_free - other : 0 };
-        plan_      = q4w_make_plan(m, wo);
-        for (const q4w_tensor & t : plan_.tensors) {
-            if (t.experts && t.slots) {
-                throw error("GPU backend: the routed experts do not fit in the " + fmt_mib(wo.budget[0]) +
-                            " of device memory left for weights, and experts outside VRAM (expert tiers) are not "
-                            "built yet");
-            }
-        }
+        const q4_mem_knobs knobs = q4_mem_knobs_env();
+        const q4_mem_split ms =
+            q4_mem_plan(m, wo, di, opt.vram_reserve, opt.ram_experts, dev_need(m, lay.bytes, kv_bytes), knobs, plan_);
         q4w_upload(*ops_, plan_);
-
-        // the record, the scratch
-        pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
-        rec_h_.assign(lay.bytes + 16, 0);
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, ms.hot, opt.lane_threads));
+        tiers_->profile_out = knobs.profile_out;
 
         f_.ops       = ops_.get();
         f_.fb        = fb_;
@@ -133,11 +123,12 @@ class dev_backend final : public q4::backend {
         f_.max_pages = max_pg_;
         f_.n_slots   = n_s_;
         f_.mtp       = mtp_;
+        f_.tiers     = tiers_.get();
         f_.rec       = static_cast<uint8_t *>(take(lay.bytes));
         f_.state     = static_cast<uint8_t *>(take(b_state));
         ops_->fill(L_, f_.state, 0, (size_t) b_state);
         if (kl_.page_bytes > 0) {
-            f_.pages = static_cast<uint8_t *>(take(b_pages));
+            f_.pages = static_cast<uint8_t *>(ms.kv_ram ? tiers_->map_alloc(kv_bytes) : take(kv_bytes));
         }
         f_.page_tab = static_cast<int32_t *>(take(b_ptab));
         upload_pages(true);
@@ -153,18 +144,37 @@ class dev_backend final : public q4::backend {
         info_.name          = di.backend;
         info_.description   = di.name + " (" + di.arch + "), " + opt.kv_type + " KV, weights " +
                             fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
-        info_.n_vocab       = hp.n_vocab;
+        uint64_t n_tier[3] = {0, 0, 0};  // trunk experts per tier
+        for (uint32_t il = 0; il < hp.n_layer && il < plan_.host.layers.size(); ++il) {
+            for (q4w_tier t : plan_.host.layers[il].expert_tier) {
+                ++n_tier[(int) t];
+            }
+        }
+        if (tiers_->n_ram() + tiers_->n_file() > 0) {
+            info_.description += ", routed experts " + std::to_string(tiers_->n_vram()) + " in VRAM, " +
+                                 std::to_string(tiers_->n_ram()) + " in RAM (" + fmt_mib(tiers_->ram_bytes()) + ")";
+            if (tiers_->n_file() > 0) {
+                info_.description += ", " + std::to_string(tiers_->n_file()) +
+                                     " read from the drive when picked (slower; ring " +
+                                     fmt_mib(tiers_->ring_bytes()) + ")";
+            }
+        }
+        info_.n_vocab      = hp.n_vocab;
         info_.n_embd        = hp.n_embd;
         info_.n_ctx         = opt.n_ctx;
         info_.n_seq_max     = n_s_;
         info_.n_threads     = 1;
         info_.kv_type       = opt.kv_type;
         info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
-        info_.experts_vram  = info_.experts_total;
+        info_.experts_vram  = n_tier[0];
+        info_.experts_ram   = n_tier[1];
         info_.embd_input    = false;
         info_.mtp           = mtp_;
         if (mtp_) {
             info_.description += ", MTP block";
+        }
+        for (const std::string & n : ms.notes) {  // the memory plan's notes (the KV pages in RAM among them)
+            info_.description += "; " + n;
         }
     }
 
@@ -186,6 +196,10 @@ class dev_backend final : public q4::backend {
             }
         }
         try {
+            tiers_.reset();  // the RAM tier, the ring, the KV pages in RAM (and the profile when asked)
+        } catch (...) {
+        }
+        try {
             q4w_release(*ops_, plan_);
         } catch (...) {
         }
@@ -198,7 +212,7 @@ class dev_backend final : public q4::backend {
         for (uint64_t x : plan_.dev_bytes) {
             b.weights += x;
         }
-        b.weights += plan_.host_bytes;
+        b.weights += plan_.host_bytes + plan_.ram_bytes + plan_.file_bytes;
         b.state_per_seq = sl_.slot_bytes;
         b.kv_per_input  = kl_.page_cells > 0 ? kl_.page_bytes / (uint64_t) kl_.page_cells : 0;
         for (int32_t s = 0; s < n_s_; ++s) {
@@ -211,11 +225,16 @@ class dev_backend final : public q4::backend {
         for (uint64_t x : plan_.dev_bytes) {
             b.vram_used += x;
         }
-        b.ram_used = b.restore_points;
+        b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->ring_bytes() + tiers_->map_bytes();
         return b;
     }
 
-    q4::backend_counters counters() const override { return counters_; }
+    q4::backend_counters counters() const override {
+        q4::backend_counters c = counters_;
+        c.expert_hits          = tiers_->hits();  // the drive tier's ring
+        c.expert_lookups       = tiers_->lookups();
+        return c;
+    }
 
     int32_t seq_new() override {
         for (int32_t s = 0; s < n_s_; ++s) {
@@ -557,6 +576,25 @@ class dev_backend final : public q4::backend {
         std::vector<uint8_t> state;
     };
 
+    // what the constructor takes on the device besides the weights and the KV pages (q4_dev_tiers.h)
+    q4_mem_need dev_need(const q4::model & m, uint64_t rec_bytes, uint64_t kv_bytes) const {
+        const q4::hparams & hp = m.hp();
+        const uint64_t      T  = (uint64_t) Tc_;
+        const uint64_t      k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const uint64_t      np = hp.kpool > 0 ? (uint64_t) opt_.n_ctx / hp.kpool + 1 : 0;
+        q4_mem_need         n;
+        n.n_ctx = opt_.n_ctx;
+        n.kv    = kv_bytes;
+        n.t_cap = Tc_;
+        n.fixed = rec_bytes + sl_.slot_bytes * (uint64_t) n_s_ + 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
+                  4 * T * (k0 + np) + 4 * T * k0 + 4 * std::min<uint64_t>(64, T) * hp.n_vocab;
+        for (uint64_t x : q4_dev_forward_bufs(m, Tc_, opt_.n_ctx, mtp_)) {
+            n.fixed += 4 * x + 256;
+        }
+        n.fixed += (64ull << 20);  // the taps, the alignment of every allocation, the runtime's own
+        return n;
+    }
+
     void * take(uint64_t bytes) {
         void * p = ops_->alloc(0, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
         allocs_.push_back(p);
@@ -600,6 +638,7 @@ class dev_backend final : public q4::backend {
     uint32_t                         kv_type_ = q4::T_F16;
     bool                             mtp_     = false;
     q4w_plan                         plan_;
+    std::unique_ptr<q4_expert_tiers> tiers_;
     q4_state_layout                  sl_;
     q4_kv_layout                     kl_;
     std::unique_ptr<q4_kv_pages>     pages_;

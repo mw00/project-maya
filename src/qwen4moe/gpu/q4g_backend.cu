@@ -42,24 +42,64 @@ constexpr int q4fb_nt   = 256;  // elementwise and per-row kernels
 constexpr int q4fb_ant  = 128;  // attention: one work-group per (input, head)
 constexpr int q4fb_dpt  = 4;    // attention: head dims per thread (hd <= 512)
 
+// the KV types: T_F32 = 0, T_F16 = 1, T_Q8_0 = 8 (blocks of 32 values: the F16 scale, then 32 int8, 34 bytes)
+constexpr uint32_t q4fb_q8 = 8;
+
 Q4_DEV uint64_t q4fb_rb(uint32_t type, int32_t n) {
-    return type == 0 ? (uint64_t) n * 4u : (uint64_t) n * 2u;  // T_F32 = 0, T_F16 = 1
+    return type == 0 ? (uint64_t) n * 4u : type == q4fb_q8 ? (uint64_t) (n / 32) * 34u : (uint64_t) n * 2u;
 }
 
 Q4_DEV float q4fb_ld(const uint8_t * row, uint32_t type, int32_t i) {
+    if (type == q4fb_q8) {  // as q4::dequantize_row: (float) q * f16(d)
+        const uint8_t * b = row + (uint64_t) (i / 32) * 34u;
+        return (float) (int8_t) b[2 + i % 32] * q4_f16_to_f32((uint16_t) (b[0] | (b[1] << 8)));
+    }
     return type == 0 ? reinterpret_cast<const float *>(row)[i] : q4_f16_to_f32(reinterpret_cast<const uint16_t *>(row)[i]);
 }
 
-Q4_DEV void q4fb_st(uint8_t * row, uint32_t type, int32_t i, float v) {
+// value i of the Q8_0 block of src that holds it, as q4::quantize_row(T_Q8_0) (q4_quant.cpp enc_q8_0) stores it:
+// amax (the first maximum), d = amax / 127, id = 1 / d (0 for d = 0), q = the low byte of trunc(roundf(x * id)); *h
+// gets the scale's F16 bits
+Q4_DEV uint8_t q4fb_q8_code(const float * src, int32_t i, uint16_t * h) {
+    const float * x    = src + (i / 32) * 32;
+    float         amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float v = q4_fabsf(x[j]);
+        amax          = amax > v ? amax : v;
+    }
+    const float d  = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    *h             = q4_f32_to_f16(d);
+    const float   r = q4x_roundf(x[i % 32] * id);
+    const int32_t t = r > -2147483904.0f && r < 2147483648.0f ? (int32_t) r : (int32_t) 0x80000000u;  // trunc_i32
+    return (uint8_t) ((uint32_t) t & 0xffu);
+}
+
+// stores value i of the row src (n values; Q8_0: the whole row is read for i's block) into row in the KV type
+Q4_DEV void q4fb_st(uint8_t * row, uint32_t type, int32_t i, const float * src) {
     if (type == 0) {
-        reinterpret_cast<float *>(row)[i] = v;
+        reinterpret_cast<float *>(row)[i] = src[i];
+    } else if (type == q4fb_q8) {
+        uint16_t        h = 0;
+        const uint8_t   q = q4fb_q8_code(src, i, &h);
+        uint8_t * const b = row + (uint64_t) (i / 32) * 34u;
+        b[2 + i % 32]     = q;
+        if (i % 32 == 0) {
+            b[0] = (uint8_t) (h & 0xffu);
+            b[1] = (uint8_t) (h >> 8);
+        }
     } else {
-        reinterpret_cast<uint16_t *>(row)[i] = q4_f32_to_f16(v);
+        reinterpret_cast<uint16_t *>(row)[i] = q4_f32_to_f16(src[i]);
     }
 }
 
-Q4_DEV float q4fb_round(uint32_t type, float v) {  // a value as the KV type stores it
-    return type == 0 ? v : q4_f16_to_f32(q4_f32_to_f16(v));
+Q4_DEV float q4fb_round(uint32_t type, const float * src, int32_t i) {  // value i of src as the KV type stores it
+    if (type == q4fb_q8) {
+        uint16_t      h = 0;
+        const uint8_t q = q4fb_q8_code(src, i, &h);
+        return (float) (int8_t) q * q4_f16_to_f32(h);
+    }
+    return type == 0 ? src[i] : q4_f16_to_f32(q4_f32_to_f16(src[i]));
 }
 
 Q4_DEV uint8_t * q4fb_page(const q4a_kv & kv, int32_t slot, int32_t c) {
@@ -131,13 +171,13 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
         const uint64_t rb = q4fb_rb(a.kv.kv_type, hd);
         uint8_t *      pg = q4fb_page(a.kv, a.slot, c);
         const uint64_t at = (uint64_t) ((c % a.kv.page_cells) * a.kv.nkv + h) * rb;
-        q4fb_st(pg + a.kv.k_off + at, a.kv.kv_type, i % hd, a.a[(int64_t) r * a.n + i]);
-        q4fb_st(pg + a.kv.v_off + at, a.kv.kv_type, i % hd, a.b[(int64_t) r * a.n + i]);
+        q4fb_st(pg + a.kv.k_off + at, a.kv.kv_type, i % hd, a.a + (int64_t) r * a.n + (int64_t) h * hd);
+        q4fb_st(pg + a.kv.v_off + at, a.kv.kv_type, i % hd, a.b + (int64_t) r * a.n + (int64_t) h * hd);
     } else if (OP == q4fb_qsa_keep) {  // the raw keys of the cells after the last complete pool, rounded
         const int32_t c = a.n0 + r;
         if (c >= a.n_pools * a.kp) {
             uint8_t * row = q4a_state_at(a.st, a.slot) + (uint64_t) (c % a.kp) * q4fb_rb(a.kv.kv_type, a.n);
-            q4fb_st(row, a.kv.kv_type, i, a.a[(int64_t) r * a.n + i]);
+            q4fb_st(row, a.kv.kv_type, i, a.a + (int64_t) r * a.n);
         }
     } else if (OP == q4fb_qsa_score) {  // i: pool, r: input
         const int32_t rank = a.n0 + r;
@@ -218,7 +258,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_pool_entry(const q4a_fb a) {
         for (int32_t m = 0; m < a.kp; ++m) {
             const int32_t c = p * a.kp + m;
             const float   v = c < a.n0 ? q4fb_ld(q4a_state_at(a.st, a.slot) + (uint64_t) (c % a.kp) * rb, ty, i)
-                                       : q4fb_round(ty, a.a[(int64_t) (c - a.n0) * n + i]);
+                                       : q4fb_round(ty, a.a + (int64_t) (c - a.n0) * n, i);
             acc = m == 0 ? v : acc + v;
         }
         x[i] = acc * (1.0f / (float) a.kp);
@@ -243,19 +283,27 @@ __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_pool_entry(const q4a_fb a) {
         x[i] = y;
     }
     q4_sync(it);
+    float o = 0.0f;
     if (i < n) {
         const float * rope = a.rope + (int64_t) it.bx() * a.n_rot;
         const int32_t half = a.n_rot / 2;
-        float         o    = x[i];
+        o                  = x[i];
         if (i < half) {
             o = x[i] * rope[2 * i] - x[i + half] * rope[2 * i + 1];
         } else if (i < a.n_rot) {
             const int32_t j = i - half;
             o               = x[j] * rope[2 * j + 1] + x[i] * rope[2 * j];
         }
+    }
+    q4_sync(it);
+    if (i < n) {
+        x[i] = o;  // the whole row in group memory: a Q8_0 block's scale needs its 32 values
+    }
+    q4_sync(it);
+    if (i < n) {
         const int32_t ppp = a.kv.page_cells / a.kp;
         uint8_t *     row = q4fb_page(a.kv, a.slot, p * a.kp) + a.kv.kp_off + (uint64_t) (p % ppp) * rb;
-        q4fb_st(row, ty, i, o);
+        q4fb_st(row, ty, i, x);
     }
 }
 

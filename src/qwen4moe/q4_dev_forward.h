@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <vector>
 
+class q4_expert_tiers;  // q4_dev_tiers.h
+
 // The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T is the host's (no graphs yet).
 enum : int32_t {
     q4fb_embed,        // y[t][s][:] = a[t][:]                          rows T, n = E, hc
@@ -82,6 +84,7 @@ struct q4_fwd {
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     bool                    mtp = false;
+    q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes

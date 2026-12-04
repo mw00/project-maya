@@ -14,6 +14,7 @@
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_mm.h"
 #include "gpu/q4a_norm.h"
+#include "q4_dev_tiers.h"
 #include "q4_model.h"
 
 #include <algorithm>
@@ -72,13 +73,18 @@ dims dims_of(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
     return d;
 }
 
-// a 2-D view of expert e of a 3-D expert descriptor
-q4_wdesc expert_view(const q4_wdesc & w, int64_t e) {
+// a 2-D view of expert e of a 3-D expert descriptor (an expert table: its address from the tiers, q4_dev_tiers.h)
+q4_wdesc expert_view(const q4_fwd & f, const q4_wdesc & w, int64_t e) {
+    q4_wdesc v = w;
     if (w.experts != nullptr) {
-        throw error("GPU backend: experts outside VRAM (expert tiers) are not built yet");
+        if (f.tiers == nullptr) {
+            throw error("GPU backend: an expert table without its tiers");
+        }
+        v.data    = f.tiers->expert(w.experts, e);
+        v.experts = nullptr;
+    } else {
+        v.data = w.data + (uint64_t) e * w.expert_stride;
     }
-    q4_wdesc v      = w;
-    v.data          = w.data + (uint64_t) e * w.expert_stride;
     v.expert_stride = 0;
     return v;
 }
@@ -492,6 +498,9 @@ struct runner {
                 wts[(size_t) (t * k0 + j)] = wts[(size_t) (t * k0 + j)] / wclamp;
             }
         }
+        if (f.tiers != nullptr) {  // routing counts; the drive tier's experts into the ring
+            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
+        }
         // slots t*k0 + j grouped by expert
         std::vector<int32_t> cols((size_t) (T * k0)), first((size_t) ne + 1, 0);
         for (int64_t s = 0; s < T * k0; ++s) {
@@ -514,7 +523,7 @@ struct runner {
         g.a      = B(B_CUR);
         g.y      = B(B_XS);
         f.fb->fb(f.L, g);
-        const bool merged = L.gate_up_exps.data != nullptr;
+        const bool merged = L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr;
         for (int64_t e = 0; e < ne; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n == 0) {
@@ -522,17 +531,17 @@ struct runner {
             }
             const int32_t * c = f.dev_i32 + b;
             if (merged) {
-                mm(expert_view(L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                mm(expert_view(f, L.gate_up_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
             } else {
-                mm(expert_view(L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
-                mm(expert_view(L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                mm(expert_view(f, L.gate_exps, e), B(B_XS), d.E, n, B(B_GU), 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
+                mm(expert_view(f, L.up_exps, e), B(B_XS), d.E, n, B(B_GU) + nff, 2 * nff, 0, 1.0f, 0, nullptr, 0, c);
             }
         }
         elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_ACT), nff, T * k0, nff);
         for (int64_t e = 0; e < ne; ++e) {
             const int64_t b = first[(size_t) e], n = first[(size_t) e + 1] - b;
             if (n > 0) {
-                mm(expert_view(L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
+                mm(expert_view(f, L.down_exps, e), B(B_ACT), nff, n, B(B_DOWN), d.E, 0, 1.0f, 0, nullptr, 0,
                    f.dev_i32 + b);
             }
         }

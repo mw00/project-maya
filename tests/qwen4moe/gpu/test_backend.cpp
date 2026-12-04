@@ -282,24 +282,24 @@ void test_budget(const std::string & name) {
         fr1      = emu_free();
     }
     const uint64_t used = fr0 - fr1, margin = 16 << 10;
-    std::string    err;
+    // 16 KiB short: the routed experts that do not fit stay in RAM (expert tiers), never a refusal
     go.vram_reserve = fr0 - used + margin;
     try {
         auto gpu = q4::make_gpu_backend(*m, go);
+        CHECK(gpu->info().experts_ram > 0, "budget: 16 KiB short, no routed expert went to RAM (%s)",
+              gpu->info().description.c_str());
     } catch (const std::exception & e) {
-        err = e.what();
+        CHECK(false, "budget: 16 KiB short: refused instead of keeping experts in RAM: %s", e.what());
     }
-    CHECK(err.find("routed experts do not fit") != std::string::npos, "budget: refusal expected, got '%s'",
-          err.c_str());
     const size_t fr2 = emu_free();
-    CHECK(fr2 == fr0, "budget: the refused backend left %zu bytes allocated", fr0 - fr2);
+    CHECK(fr2 == fr0, "budget: the short backend left %zu bytes allocated", fr0 - fr2);
     go.vram_reserve = fr0 - used - margin;
     try {
         auto gpu = q4::make_gpu_backend(*m, go);
     } catch (const std::exception & e) {
         CHECK(false, "budget: with %llu bytes to spare: %s", (unsigned long long) margin, e.what());
     }
-    std::printf("%s: budget (%.1f MiB on the device) refused 16 KiB short, made with 16 KiB to spare\n",
+    std::printf("%s: budget (%.1f MiB on the device) experts in RAM 16 KiB short, all in VRAM with 16 KiB to spare\n",
                 name.c_str(), used / 1048576.0);
 }
 #endif
