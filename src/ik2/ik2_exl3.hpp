@@ -202,6 +202,11 @@ struct SetArgs {
     int n_embd = 4096, n_ff = 2048;
     float gcap = 4.0f, ucap = 25.0f;   // Inkling 2's mlp_gate_softcap / mlp_up_softcap
     int skip_ge = 0;    // (ds4's low-bit GGUF experts) > 0: experts of at least this many rows are the caller's (FP16 GEMMs)
+    // (given, sm_80+, one layout) the rows rotated once into this scratch before the products - gate / up: 2 rows_total
+    // x n_embd halves, down: rows_total x n_ff - instead of in every output block's own (the same bits); rows_total:
+    // every expert's rows of the set
+    void* rot = nullptr;
+    int rows_total = 0;
 };
 /// h[local row] = FP16 softcapped swiglu of gate and up over x[row_idx[local row]] (F32 rows, ldx floats apart).
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);

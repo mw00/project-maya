@@ -1635,6 +1635,25 @@ __device__ __forceinline__ void tile_frags(const uint32_t* st, int lane, uint32_
 
 // A[r][j] = FP16(H(x_r * suh)[j]), j < 128, for the block's rows (zero past nrows).  x_r: F32 row idx[r] of xf (ldx)
 // when xf is given, else FP16 row r of xh (ldx).  Every warp, BM / 8 rows each.
+// the lane's 4 values of row r's 128 inputs from k0, rotated (load_a's and prerot_kernel's one arithmetic, so a
+// pre-rotated row is the bits load_a makes)
+__device__ __forceinline__ void rot_lane4(const float* __restrict__ xf, const int* __restrict__ idx,
+                                          const __half* __restrict__ xh, int ldx, int r, int k0,
+                                          const uint16_t* __restrict__ suh, int lane, float* v) {
+    const int c = k0 + lane * 4;
+    if (xf != nullptr) {
+        const float* src = xf + (size_t) idx[r] * ldx + c;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = src[i];
+    } else {
+        const __half* src = xh + (size_t) r * ldx + c;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(src[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= h2f(suh[c + i]);
+    had128(v, lane);
+}
 template <int BMt = BM>
 __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* __restrict__ idx,
                                        const __half* __restrict__ xh, int ldx, int r0, int nrows, int k0,
@@ -1642,24 +1661,19 @@ __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     for (int rr = warp; rr < BMt; rr += kWarps) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const int r = r0 + rr;
-        if (rr < nrows) {
-            const int c = k0 + lane * 4;
-            if (xf != nullptr) {
-                const float* src = xf + (size_t) idx[r] * ldx + c;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = src[i];
-            } else {
-                const __half* src = xh + (size_t) r * ldx + c;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = __half2float(src[i]);
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] *= h2f(suh[c + i]);
-            had128(v, lane);
-        }
+        if (rr < nrows) rot_lane4(xf, idx, xh, ldx, r0 + rr, k0, suh, lane, v);
 #pragma unroll
         for (int i = 0; i < 4; ++i) A[rr * AP + lane * 4 + i] = __float2half_rn(v[i]);
+    }
+}
+// load_a from pre-rotated rows (prerot_kernel's: FP16, xa + r k, the matrix's k a row): a copy
+template <int BMt = BM>
+__device__ __forceinline__ void load_a_pre(const __half* __restrict__ xa, int k, int r0, int nrows, int k0, __half* A) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int rr = warp; rr < BMt; rr += kWarps) {
+        uint2 v = make_uint2(0u, 0u);
+        if (rr < nrows) v = *reinterpret_cast<const uint2*>(xa + (size_t) (r0 + rr) * k + k0 + lane * 4);
+        *reinterpret_cast<uint2*>(A + rr * AP + lane * 4) = v;
     }
 }
 
@@ -1711,6 +1725,7 @@ constexpr size_t smem_gemm(int bm) { return (size_t) bm * AP * 2 > 32u * 128 * 4
 constexpr size_t smem_gu(int bm) { return (size_t) 2 * bm * AP * 2 > 2u * 32 * 128 * 4 ? (size_t) 2 * bm * AP * 2 : 2u * 32 * 128 * 4; }
 
 struct GArgs {
+    const __half* xa[2];      // (given) the rows pre-rotated (prerot_kernel), matrix m's at xa[m]: [rows][k] FP16
     const uint8_t* wbase;     // expert e's blob at wbase + e * stride (dense: 0, the offsets are pointers) ...
     size_t stride;
     const unsigned long long* eptr;   // ... or at eptr[e] (device) where given
@@ -1739,7 +1754,9 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     __shared__ uint32_t stage[kWarps][64];
     __half* A = reinterpret_cast<__half*>(sm);
     float* T = reinterpret_cast<float*>(sm);
-    const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
+    // (pre-rotated rows: grid (n / 128, row blocks, experts) - a row block's output blocks one after another, its rows
+    //  read from L2; else (row blocks, n / 128, experts))
+    const int e = blockIdx.z, rb = a.xa[0] != nullptr ? blockIdx.y : blockIdx.x, g = a.xa[0] != nullptr ? blockIdx.x : blockIdx.y;
     const int e0 = a.bounds != nullptr ? a.bounds[e] - a.row0 : 0;
     const int ne = a.bounds != nullptr ? a.bounds[e + 1] - a.bounds[e] : a.m;
     const int r0 = e0 + rb * BMt, nrows = min(BMt, ne - rb * BMt);
@@ -1752,7 +1769,8 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     float acc[MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
-        load_a<BMt>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
+        if (a.xa[0] != nullptr) load_a_pre<BMt>(a.xa[0], a.k, r0, nrows, k0, A);
+        else load_a<BMt>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
         __syncthreads();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
@@ -1799,7 +1817,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     __shared__ uint32_t stage[kWarps][64];
     __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BMt * AP};
     float* T[2] = {reinterpret_cast<float*>(sm), reinterpret_cast<float*>(sm) + 32 * 128};   // (32-row chunks)
-    const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
+    const int e = blockIdx.z, rb = a.xa[0] != nullptr ? blockIdx.y : blockIdx.x, g = a.xa[0] != nullptr ? blockIdx.x : blockIdx.y;
     const int e0 = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
     const int r0 = e0 + rb * BMt, nrows = min(BMt, ne - rb * BMt);
     if (nrows <= 0) return;
@@ -1808,8 +1826,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     float acc[2][MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
-        for (int m = 0; m < 2; ++m)
-            load_a<BMt>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, (const uint16_t*) (blob + a.suh[m]), A[m]);
+        for (int m = 0; m < 2; ++m) {
+            if (a.xa[m] != nullptr) load_a_pre<BMt>(a.xa[m], a.k, r0, nrows, k0, A[m]);
+            else load_a<BMt>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, (const uint16_t*) (blob + a.suh[m]), A[m]);
+        }
         __syncthreads();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
@@ -1855,6 +1875,32 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
                 hr[i] = __float2half_rn(swiglu(gv, uv, a.gcap, a.ucap));
             }
         }
+    }
+}
+
+// every row of a set rotated once for its matrices (NR: gate and up, or down) - xa[m][local row][k], FP16, rot_lane4's
+// bits; a warp a row's 128-input block, the row's expert by the bounds
+template <int NR>
+__global__ void __launch_bounds__(kThreads) prerot_kernel(const GArgs a, int rows, int n_exp, int m0, __half* xa0,
+                                                          __half* xa1) {
+    const int lane = threadIdx.x & 31, nb = a.k / 128;
+    const long long w = (long long) blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= (long long) rows * nb) return;
+    const int r = (int) (w / nb), b = (int) (w % nb);
+    int lo = 0, hi = n_exp;   // (the expert e with bounds[e] - row0 <= r < bounds[e + 1] - row0)
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) >> 1;
+        if (a.bounds[mid] - a.row0 <= r) lo = mid;
+        else hi = mid;
+    }
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[lo] : a.wbase + (size_t) lo * a.stride;
+#pragma unroll
+    for (int m = 0; m < NR; ++m) {
+        float v[4];
+        rot_lane4(a.xf, a.idx, a.xh, a.ldx, r, b * 128, (const uint16_t*) (blob + a.suh[m0 + m]), lane, v);
+        __half* o = (m == 0 ? xa0 : xa1) + (size_t) r * a.k + b * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[i] = __float2half_rn(v[i]);
     }
 }
 
@@ -3598,7 +3644,15 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
     a.gcap = sa.gcap, a.ucap = sa.ucap;
     a.eptr = sa.eptr;
     const int bm = tc_bm(sa.max_rows, true);
-    const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) (sa.n_ff / kCols), (unsigned) sa.n_exp);
+    dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) (sa.n_ff / kCols), (unsigned) sa.n_exp);
+    if (sa.rot != nullptr && sa.rows_total > 0) {   // (the rows rotated once, then (n / 128, row blocks, experts))
+        __half* xa0 = (__half*) sa.rot;
+        __half* xa1 = xa0 + (size_t) sa.rows_total * sa.n_embd;
+        const long long warps = (long long) sa.rows_total * (sa.n_embd / 128);
+        tc::prerot_kernel<2><<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(a, sa.rows_total, sa.n_exp, 0, xa0, xa1);
+        a.xa[0] = xa0, a.xa[1] = xa1;
+        grid = dim3(grid.y, grid.x, grid.z);
+    }
     if (!dispatch<RunGateUp>(sa.lay.k2[0], sa.lay.cb, a, grid, bm, s))
         std::fprintf(stderr, "exl3 set_gate_up: K %g cb %d\n", sa.lay.k2[0] / 2.0, sa.lay.cb);
     launch_check("set_gate_up");
@@ -3675,7 +3729,14 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     a.ldy = ldy;
     a.eptr = sa.eptr;
     const int bm = tc_bm(sa.max_rows, false);
-    const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) (sa.n_embd / kCols), (unsigned) sa.n_exp);
+    dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) (sa.n_embd / kCols), (unsigned) sa.n_exp);
+    if (sa.rot != nullptr && sa.rows_total > 0) {   // (the rows rotated once, then (n / 128, row blocks, experts))
+        __half* xa0 = (__half*) sa.rot;
+        const long long warps = (long long) sa.rows_total * (sa.n_ff / 128);
+        tc::prerot_kernel<1><<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(a, sa.rows_total, sa.n_exp, 0, xa0, nullptr);
+        a.xa[0] = xa0;
+        grid = dim3(grid.y, grid.x, grid.z);
+    }
     if (!dispatch<RunGemm>(sa.lay.k2[2], sa.lay.cb, a, grid, bm, s))
         std::fprintf(stderr, "exl3 set_down: K %g cb %d\n", sa.lay.k2[2] / 2.0, sa.lay.cb);
     launch_check("set_down");

@@ -3173,7 +3173,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         //  in expert order (moe_rows_combine: run_exp's order).  IK2_EXL3_GROUP=0: an expert at a time, as before.)
         static const bool x3_group = !(getenv("IK2_EXL3_GROUP") && !std::atoi(getenv("IK2_EXL3_GROUP")));
         const size_t x3_row_b = (size_t) (F + 2 * C) * 2;   // (a row's h16 and y32 in lg)
-        const int x3_cap = (int) std::min<size_t>((size_t) S, (X.lg_cap * 4 > 512 ? X.lg_cap * 4 - 512 : 0) / x3_row_b);
+        // (and the rows rotated once into gu32 - free while the experts run: gate / up's two rotations of a row)
+        const int x3_cap = (int) std::min<size_t>({(size_t) S, (X.lg_cap * 4 > 512 ? X.lg_cap * 4 - 512 : 0) / x3_row_b,
+                                                    X.gu32_bytes / ((size_t) 4 * C)});
         if (x3_group && x3_set && d < 0 && !g_off && n_miss == 0 && X.x3eptr && x3_cap >= 256 &&
             (S + x3_cap - 1) / x3_cap <= 16) {
             if (X.pf_layers[l % Work::kPfRing] == l) {   // (the prefetches these experts are in, waited for)
@@ -3200,6 +3202,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 ik2::exl3::SetArgs sa;
                 sa.eptr = X.x3eptr, sa.lay = Ly.x3, sa.n_exp = c.E, sa.bounds = bd, sa.row0 = R0, sa.max_rows = max_rows;
                 sa.n_embd = C, sa.n_ff = F, sa.gcap = c.gate_cap, sa.ucap = c.up_cap;
+                sa.rot = X.gu32, sa.rows_total = R1 - R0;
                 ik2::exl3::set_gate_up(sa, x32, C, X.gidx + R0, h16r, F, g_s);
                 g_pf.lap(g_pf.ex[2]);
                 ik2::exl3::set_down(sa, h16r, F, y32r, C, g_s);
