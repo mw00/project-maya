@@ -245,6 +245,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
+          ("ik2", "exl3"): "EXL3",                      # (an EXL3 quant packed by tools/ik2/pack_exl3.py: the user's)
           ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
           ("ik2", "iq1_s-mix"): "IQ1_S-mix"}            # (its smaller GGUF, the same repo: 129.7 GB)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
@@ -264,7 +265,11 @@ HY4_IDS = ("hy4-flash-q4_k_m", "hy4-q4_k_m")
 # set by its own id (IK2_FILE_IDS)
 IK2_QUANT = "maya-l"
 IK2_UNSLOTH = "ud-q4_k_xl"
-IK2_FILE_IDS = {"inkling-2-mini-maya-l": IK2_QUANT, "inkling-2-mini-ud-q4_k_xl": IK2_UNSLOTH}
+# (an EXL3 quant of Inkling-2-Mini packed for maya-ik2 by tools/ik2/pack_exl3.py: the user's own pack, nothing
+#  downloaded - --model inkling-2-mini-exl3 with --model-dir its folder)
+IK2_EXL3 = "exl3"
+IK2_FILE_IDS = {"inkling-2-mini-maya-l": IK2_QUANT, "inkling-2-mini-ud-q4_k_xl": IK2_UNSLOTH,
+                "inkling-2-mini-exl3": IK2_EXL3}
 IK2_IDS = ("inkling-2-mini", "inkling2-mini", "ik2-mini", *IK2_FILE_IDS)
 # Inkling-2-Small (594B, the same engine and family): its GGUF (peasantsmith/Inkling-2-Small-GGUF, tools/ik2/
 # download.json's "small") - one more file set of the family, with its own name, config and defaults (model_key "ik2")
@@ -288,7 +293,8 @@ def ik2_small_key(key) -> bool:
 def ik2_fit_size(key) -> str:
     """tools/ik2_fit.py's size of an Inkling 2 file set: "mini", "small" (IQ2_XXS-mix) or "small-iq1s" (IQ1_S-mix)."""
     k = str(key or "").lower()
-    return "small-iq1s" if k == IK2_SMALL_IQ1S else "small" if k in IK2_SMALL_QUANTS else "mini"
+    return ("small-iq1s" if k == IK2_SMALL_IQ1S else "small" if k in IK2_SMALL_QUANTS else
+            "mini-exl3" if k == IK2_EXL3 else "mini")
 # --mm3-quant also takes the tier as DeepSeek's --ds4-quant does (maya-xs), beside its first names (gguf-xs)
 MM3_QUANT_ALIASES = {"maya-xs": "gguf-xs", "maya-s": "gguf-s"}
 

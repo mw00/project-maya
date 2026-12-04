@@ -196,7 +196,7 @@ IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the fir
 def ik2_max_gpus(cfg: dict) -> int:
     """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
     engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
-    if ik2_size(cfg) == "mini":
+    if not ik2_size(cfg).startswith("small"):   # (Inkling-2-Mini, its GGUF or an EXL3 pack)
         return 2
     return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
 
@@ -1160,7 +1160,7 @@ def describe(path: Path, running: str | None) -> dict:
                                           if k != "need_gib"}
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
-        if size != "mini":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
+        if size.startswith("small"):   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
             own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
                        ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
     elif family(cfg) == "ling":

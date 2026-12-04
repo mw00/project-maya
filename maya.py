@@ -891,6 +891,10 @@ IK2_DIR = "maya-ik2"                               # (in the model's folder: tok
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_MIN_CC = IK2F.MIN_CC
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: maya-ik2's IK2_WARM)
+# (drafting: the drafter's drafts among Inkling-2-Mini's 32,768 most used tokens - this list, from source code, docs
+#  and wikitext - and the conversation's own other tokens: a draft step reads those rows of the head, not 200,058.
+#  maya-ik2's IK2_DRAFT_VOCAB, NVIDIA configs; the answers are the model's own either way)
+IK2_DRAFT_VOCAB = ROOT / "data" / "draft-vocab-ik2mini.bin"
 # Inkling-2-Small (594B) on the same engine and the same steps: one more file set of the family (maya_quants
 # IK2_SMALL_QUANT, tools/ik2/download.json's "small"), with its own name, folder, config, fit figures (ik2_fit "small")
 # and, where Maya has one, its own starting profile of the experts it picks most
@@ -12487,12 +12491,66 @@ def set_up_qwen(a, prev: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini
+def ik2_exl3_pack(path: Path) -> bool:
+    """Whether a file is an EXL3 pack of Inkling-2-Mini (tools/ik2/pack_exl3.py: an inkling2 GGUF whose header has
+    inkling2.exl3.*) - the header's key/values read through, the vocabulary's strings skipped."""
+    from gguf_reader import GGUF_MAGIC, GGUF_META
+    try:
+        with open(path, "rb") as f:
+            def blob():
+                (n,) = struct.unpack("<Q", f.read(8))
+                if n > 1 << 20:
+                    raise ValueError("not a GGUF string")
+                return f.read(n)
+            magic, _, _, n_kv = struct.unpack("<IIQQ", f.read(24))
+            if magic != GGUF_MAGIC:
+                return False
+            arch = b""
+            for _ in range(min(n_kv, 4096)):
+                key = blob()
+                if key.startswith(b"inkling2.exl3."):
+                    return arch in (b"", b"inkling2")
+                kind, size = GGUF_META[struct.unpack("<I", f.read(4))[0]]
+                if kind == "string":
+                    val = blob()
+                    if key == b"general.architecture":
+                        arch = val
+                elif kind == "array":
+                    ekind, esize = GGUF_META[struct.unpack("<I", f.read(4))[0]]
+                    (count,) = struct.unpack("<Q", f.read(8))
+                    if esize is None:                  # (an array of strings: each its length and bytes)
+                        for _ in range(count):
+                            blob()
+                    else:
+                        f.seek(esize * count, 1)
+                else:
+                    f.seek(size, 1)
+    except (OSError, ValueError, KeyError, struct.error):
+        pass
+    return False
+
+
+def ik2_exl3_find(d: Path) -> Path | None:
+    """The EXL3 pack in folder d (the largest, where it holds more than one); None: none there."""
+    try:
+        found = [f for f in sorted(d.glob("*.gguf")) if f.is_file() and ik2_exl3_pack(f)]
+    except OSError:
+        return None
+    return max(found, key=lambda f: f.stat().st_size) if found else None
+
+
 def ik2_entry(key: str | None = None) -> dict:
     """Inkling-2-Mini's download as a MODELS entry (offer_download's form): tools/ik2/download.json's file set `key`
     (maya_quants.IK2_QUANT, Maya's Maya-L, the table's top - the default; maya_quants.IK2_UNSLOTH, unsloth's
-    UD-Q4_K_XL, under its "earlier")."""
-    man = read_json(IK2_MANIFEST)
+    UD-Q4_K_XL, under its "earlier"; maya_quants.IK2_EXL3: the user's own EXL3 pack - nothing to download, no
+    published files)."""
     key = key or Q.IK2_QUANT
+    if key == Q.IK2_EXL3:
+        return {"about": f"{IK2_SHOWN} as an EXL3 pack of your own (tools/ik2/pack_exl3.py); Apache 2.0",
+                "format": "ik2-exl3", "local": True, "repo": "", "revision": "", "folder": "", "files": {},
+                "sha256": {}, "sources": {}, "source_folders": {}, "gguf": "", "quant": key,
+                "whose": "an EXL3 pack (tools/ik2/pack_exl3.py)", "download_gb": 0.0}
+    man = read_json(IK2_MANIFEST)
     small = Q.ik2_small_key(key)                       # (Inkling-2-Small's file set: the table's "small")
     if small:
         man = man.get("small") or {}
@@ -12535,8 +12593,8 @@ def ik2_small_fits(vrams: list, ram_gb: float, apu: bool) -> bool:
 
 def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
     """The file set the setup uses: the one --model names (inkling-2-mini-maya-l / inkling-2-mini-ud-q4_k_xl); else
-    the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL where it was set up so - nothing
-    downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
+    the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL or an EXL3 pack where it was set up so -
+    nothing downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
     else Maya's Maya-L (Q.IK2_QUANT)."""
     asked = getattr(a, "ik2_quant", None)
     if asked and Q.ik2_small_key(asked) and getattr(a, "ik2_small_auto", False):
@@ -12545,15 +12603,17 @@ def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
         return asked
     if config_family(prev) == "ik2" and (prev.get("installer") or {}).get("ik2_quant"):
         was = Q.config_key(prev)
-        if was in (Q.IK2_QUANT, Q.IK2_UNSLOTH):       # (Inkling-2-Small's comes named: --model or the picker)
-            return was
+        if was in (Q.IK2_QUANT, Q.IK2_UNSLOTH, Q.IK2_EXL3):   # (Inkling-2-Small's comes named: --model or the picker;
+            return was                                      #  an EXL3 pack's setup again keeps the pack)
     if ik2_whole(ik2_entry(), d):
         return Q.IK2_QUANT
     return Q.IK2_UNSLOTH if ik2_whole(ik2_entry(Q.IK2_UNSLOTH), d) else Q.IK2_QUANT
 
 
 def ik2_whole(m: dict, d: Path) -> bool:
-    """Whether the file set m's GGUF is whole in d (its published size)."""
+    """Whether the file set m's GGUF is whole in d (its published size; an EXL3 pack: one there)."""
+    if m.get("local"):
+        return ik2_exl3_find(d) is not None
     f = d / m["gguf"]
     return f.is_file() and file_incomplete(m, f) is None
 
@@ -12602,6 +12662,18 @@ def ik2_model_step(a, d: Path, models: Path) -> Path | None:
     key = getattr(a, "ik2_quant", None) or Q.IK2_QUANT   # (ik2_quant_pick's)
     step(5, f"the model ({Q.shown('ik2', key)})")
     m = ik2_entry(key)
+    if m.get("local"):   # (an EXL3 pack: the user's own file, found in the model's folder - nothing downloaded)
+        f = ik2_exl3_find(d)
+        if f is None:
+            fail(f"no EXL3 pack of {IK2_SHOWN} in {d}",
+                 "pack your EXL3 quant into that folder first: python tools/ik2/pack_exl3.py --quant <the EXL3 folder> "
+                 "--src <the release folder> --vocab-from <an Inkling-2-Mini GGUF> --out <folder>/<name>.gguf "
+                 "(docs/INKLING2.md), then pass --model-dir <folder>")
+        ok(f"{Q.shown('ik2', key)}: {f.name}, {f.stat().st_size / 1e9:.1f} GB in {d}")
+        if rotational(d):
+            warn(f"{d} is on a spinning hard disk: every start copies the whole model from it into VRAM - an NVMe SSD "
+                 "starts it in seconds (--models-dir)")
+        return f
     files = [d / m["gguf"]] + [d / n for n in m["files"] if n != m["gguf"]]   # (the first shard first; Small: 4)
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("ik2", key, m["download_gb"]), d, files, m):
@@ -12854,6 +12926,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
         env.pop("IK2_WARM")
+    if not small and IK2_DRAFT_VOCAB.is_file() and pc.get("backend", "cuda") == "cuda":   # (NVIDIA: run there)
+        env.setdefault("IK2_DRAFT_VOCAB", str(IK2_DRAFT_VOCAB))
     env.update(parse_env(a.env))
     cfg["env"] = env
     if a.host:
@@ -12955,6 +13029,9 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     fits = ik2_small_fits([vram] + ([float(g.get("vram_gb") or 0) for g in pc["gpus"][1:]] if not amd else []),
                           mem_gb()[0], apu) if small else True
     a.ik2_quant = ik2_quant_pick(a, d, prev, fits)    # (Maya's Maya-L; an install of unsloth's keeps it)
+    if a.ik2_quant == Q.IK2_EXL3 and (amd or intel):   # (maya-ik2's EXL3 kernels: NVIDIA builds only)
+        fail(f"{IK2_SHOWN} as an EXL3 pack runs on NVIDIA GPUs only (maya-ik2's EXL3 kernels are CUDA's)",
+             "set up its GGUF instead: ./maya.sh --setup --model inkling-2-mini")
     size = ik2_size(a)                                 # (Small: its file set's own figures)
     m = ik2_entry(a.ik2_quant)
     if small:
