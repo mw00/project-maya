@@ -18215,6 +18215,20 @@ struct Model::Impl {
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
+    // (the serve loop's groups launched together) a deferred draft_multi's read-back staging: the pinned rows its
+    // own (the shared h_emb / h_idx / h_w the next group's uploads would overwrite while this one's copies are
+    // still in flight) and where its answers unpack from once the head stream's one wait has covered every group.
+    // One GPU only (a group's whole footprint the one head stream's, the groups behind one another on it); a split
+    // head falls back to draft_multi, one wait a group
+    struct DraftStage {
+        uint16_t* emb = nullptr;
+        int32_t* idx = nullptr;
+        float* w = nullptr;
+        int n = 0, T = 0;
+        bool live = false;
+    };
+    std::vector<DraftStage> dstage;
+    bool dstage_waited = false;   // take(): the head stream waited once for every group's copies
     bool can_draft_multi(const int* sv, int n) const {
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
@@ -18249,9 +18263,81 @@ struct Model::Impl {
         st.drafts_rounds += n;
         return ok;
     }
+    // draft_multi with the read back deferred: the group's GPU work and its copies left in flight, the answers into
+    // a stage of their own - the serve loop's groups launched one after another, the next one's launch overlapping
+    // the one before it on the GPU, draft_multi_take's one wait covering every group's copies together.  One GPU's
+    // head only (a group's whole footprint the one head stream's); -1: the error, as draft_multi's (the caller
+    // falls back to it, one wait a group)
+    bool can_defer_drafts() const { return devs.size() == 1 && !mk_split; }
+    int draft_multi_defer(const int* sv, const int* ys, int n, std::string& err) {
+        if (!can_defer_drafts()) {
+            err = "draft_multi_defer: one GPU's head only";
+            return -1;
+        }
+        if (!can_draft_multi(sv, n)) {
+            err = "draft_multi: these conversations do not draft in one pass";
+            return -1;
+        }
+        size_t k = 0;
+        while (k < dstage.size() && dstage[k].live) ++k;
+        if (k == dstage.size()) {   // (a stage a group: the rounds reuse the ones taken)
+            DraftStage s;
+            if (!halloc(s.emb, (size_t) kWin * g.dim, err) || !halloc(s.idx, (size_t) kWin * kPicks, err) ||
+                !halloc(s.w, (size_t) kWin * kPicks, err))
+                return -1;
+            dstage.push_back(s);
+            k = dstage.size() - 1;
+        }
+        DraftStage* sg = &dstage[k];
+        std::vector<std::vector<int>> no_o;
+        std::vector<std::vector<float>> no_c;
+        const double t0 = now_ms();
+        drafts_q = false;
+        seq_park();
+        const bool ok = draft_multi_(sv, ys, n, no_o, no_c, err, sg);
+        seq_unpark();
+        st.draft_ms += now_ms() - t0;
+        st.drafts_rounds += n;
+        return ok ? (int) k : -1;
+    }
+    // draft_multi_defer's group `slot`: its drafts and confidences, the wait it deferred (the first take waits the
+    // head stream once - every group's copies together, the ones after it no wait at all).  The trim draft_multi
+    // made at its own end.  false: a CUDA error or no such group
+    bool draft_multi_take(int slot, std::vector<std::vector<int>>& out, std::vector<std::vector<float>>& conf,
+                          std::string& err) {
+        out.clear();
+        conf.clear();
+        if (slot < 0 || slot >= (int) dstage.size() || !dstage[(size_t) slot].live) {
+            err = "draft_multi_take: no deferred group " + std::to_string(slot);
+            return false;
+        }
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        if (!dstage_waited) {
+            CK(cudaStreamSynchronize(hd.st));
+            dstage_waited = true;
+        }
+        const DraftStage& s = dstage[(size_t) slot];
+        const int W = s.T + 1;
+        out.assign((size_t) s.n, {});
+        conf.assign((size_t) s.n, {});
+        for (int c = 0; c < s.n; ++c)
+            for (int i = 0; i < s.T && (max_drafts <= 0 || (int) out[(size_t) c].size() < max_drafts); ++i) {
+                out[(size_t) c].push_back(s.idx[(size_t) c * W + i + 1]);
+                conf[(size_t) c].push_back(s.w[(size_t) c * s.T + i]);
+            }
+        dstage[(size_t) slot].live = false;
+        bool any = false;
+        for (const DraftStage& t : dstage) any = any || t.live;
+        if (!any) dstage_waited = false;   // (the next round's groups wait their own wait)
+        return true;
+    }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, DraftStage* st = nullptr) {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
+        uint16_t* const h_eb = st != nullptr ? st->emb : h_emb;   // (the deferred group's rows its own: the next
+        int32_t* const h_ix = st != nullptr ? st->idx : h_idx;    //  group's uploads would overwrite the shared ones
+        float* const h_ww = st != nullptr ? st->w : h_w;          //  while this group's copies are in flight)
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
         int tk[kWin];
@@ -18264,8 +18350,8 @@ struct Model::Impl {
             }
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
-        for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
-        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
+        for (int r = 0; r < NR; ++r) std::memcpy(h_eb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
+        CK(cudaMemcpyAsync(d.emb_rows, h_eb, (size_t) NR * D * 2, cudaMemcpyHostToDevice, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || (!sync_decode && NR <= async_max_t);   // (the trunk's rule for a window of NR rows)
@@ -18376,7 +18462,7 @@ struct Model::Impl {
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
-        for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
+        for (int c = 0; c < n; ++c) h_ix[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
             const int nm = (int) hg.size();
             const unsigned seq = ++mk_seq;
@@ -18404,7 +18490,7 @@ struct Model::Impl {
             }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ints, h_ix, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -18420,13 +18506,19 @@ struct Model::Impl {
         for (int c = 0; c < n; ++c)
             confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
                        hd.st);
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_ix, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_ww, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+        if (st != nullptr) {   // (the deferred group: draft_multi_take waits the head stream once for them all and
+            st->n = n;         //  unpacks; a group's launch overlaps the one before it on the GPU)
+            st->T = T;
+            st->live = true;
+            return true;
+        }
         CK(cudaStreamSynchronize(hd.st));
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < T; ++i) {
-                out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
-                conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
+                out[(size_t) c].push_back(h_ix[(size_t) c * W + i + 1]);
+                conf[(size_t) c].push_back(h_ww[(size_t) c * T + i]);
             }
         return true;
     }
@@ -18435,6 +18527,36 @@ struct Model::Impl {
     // front; the penalties into sp.  nullptr and h = 0 (sp untouched) for a request without penalties
     // (hist: whose tokens - null: the bound conversation's; a multi step's row: its own conversation's)
     // (s: the stream the rows go up on - the pick's; null: the head's own)
+    // one penalty row (pen_rows' t-th; the batch samplers' packs of their own rows): its conversation's last h
+    // tokens to end, -1 in front
+    static void pen_row(int32_t* row, const std::vector<int32_t>& toks, int64_t end, int h) {
+        end = std::min<int64_t>(end, (int64_t) toks.size());
+        const int take = (int) std::min<int64_t>(h, std::max<int64_t>(0, end));
+        std::fill(row, row + (h - take), -1);
+        std::copy(toks.begin() + (end - take), toks.begin() + end, row + (h - take));
+    }
+    // the batch samplers' penalty setup (pen_rows' buffer and params, its rows the caller's own pack): the device
+    // buffer of T rows, nullptr and h = 0 without penalties
+    int32_t* pen_buf(int T, maya::kernels::SamplerParams& sp, int& h) {
+        h = 0;
+        if (pen_n <= 0 || T < 1 || T > kWin) return nullptr;
+        Dev& d = devs[(size_t) head_dev];
+        if (d_pen == nullptr) {
+            std::string e;
+            if (!halloc(h_pen, (size_t) kWin * kPenCap, e) || !dalloc(d, d_pen, (size_t) kWin * kPenCap, e)) {
+                std::fprintf(stderr, "ds4: the penalty rows: %s - picks without the penalties\n", e.c_str());
+                pen_n = 0;
+                return nullptr;
+            }
+        }
+        cudaSetDevice(d.id);
+        h = std::min(pen_n, kPenCap);
+        sp.penalty_last_n = h;
+        sp.penalty_repeat = pen_repeat;
+        sp.penalty_freq = pen_freq;
+        sp.penalty_present = pen_present;
+        return d_pen;
+    }
     const int* pen_rows(int64_t end0, int T, maya::kernels::SamplerParams& sp, int& h,
                         const std::vector<int32_t>* hist = nullptr, cudaStream_t s = nullptr) {
         const std::vector<int32_t>& toks = hist != nullptr ? *hist : this->toks;
@@ -18451,13 +18573,7 @@ struct Model::Impl {
         }
         cudaSetDevice(d.id);
         h = std::min(pen_n, kPenCap);
-        for (int t = 0; t < T; ++t) {
-            int32_t* row = h_pen + (size_t) t * (size_t) h;
-            const int64_t end = std::min<int64_t>(end0 + t, (int64_t) toks.size());
-            const int take = (int) std::min<int64_t>(h, std::max<int64_t>(0, end));
-            std::fill(row, row + (h - take), -1);
-            std::copy(toks.begin() + (end - take), toks.begin() + end, row + (h - take));
-        }
+        for (int t = 0; t < T; ++t) pen_row(h_pen + (size_t) t * (size_t) h, toks, end0 + t, h);
         cudaMemcpyAsync(d_pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice,
                         s != nullptr ? s : d.st);
         sp.penalty_last_n = h;
@@ -24347,8 +24463,48 @@ struct Model::Impl {
     // over its rows (the penalties over its conversation's tokens), the conversation back to what it kept (its ring
     // rows from the backups at its rows, its compressors from its snapshot and its kept rows) and its drafter rings
     // seeded with the kept rows' taps.  drafts: run i's tokens after y (its rows - 1 of them)
+    // verify_multi's greedy sampling for every open window of the last step_multi_spec in one launch and one read
+    // back - the serve loop's rounds, every window greedy on the same penalties and logit_bias the caller set once
+    // for them all (a mixed round: verify_multi its own, as before).  One answer a window row, the runs' rows in
+    // the window's order (pass it to each verify_multi as `pre`); false: a CUDA error, nothing read back.  The
+    // sampler's one block a row, its penalties one row each (its own conversation's tokens to its own position,
+    // verify_multi's rule): the picks the per-window calls', bit for bit
+    bool verify_multi_sample_all(std::vector<int>& picked, std::string& err) {
+        picked.clear();
+        int T = 0;
+        for (const MRun& r : mruns)
+            if (r.open) T = std::max(T, r.r0 + r.n);
+        if (T < 1 || T > kWin) {
+            err = "verify_multi_sample_all: no windows to sample";
+            return false;
+        }
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        maya::kernels::SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        sp.logit_bias = cur_bias;
+        int h = 0;
+        const int* hr = nullptr;
+        if (int32_t* pen = pen_buf(T, sp, h); pen != nullptr) {
+            std::fill(h_pen, h_pen + (size_t) T * (size_t) h, -1);   // (a closed window's rows in between: no tokens)
+            for (const MRun& r : mruns) {
+                if (!r.open) continue;
+                const std::vector<int32_t>& toks = sqs[(size_t) r.seq].toks;
+                for (int t = 0; t < r.n; ++t)
+                    pen_row(h_pen + (size_t) (r.r0 + t) * (size_t) h, toks, r.p0 + 1 + t, h);
+            }
+            CK(cudaMemcpyAsync(pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, hd.st));
+        }
+        maya::kernels::sample_tokens(hd.logits, T, g.vocab, hr, h, sp, d_ints + 16, hd.st);
+        CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaStreamSynchronize(hd.st));
+        picked.assign(h_idx, h_idx + T);
+        return true;
+    }
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
+                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err,
+                      const std::vector<int>* pre = nullptr) {
         if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
             err = "verify_multi: no verify window " + std::to_string(i);
             return false;
@@ -24368,6 +24524,11 @@ struct Model::Impl {
         int m = 0;
         // (penalties: row t counts the tokens up to its own position - y and the drafts before it, q.toks[0 .. p0 + 1 + t))
         if (temperature <= 0.0f) {
+            if (pre != nullptr && (int) pre->size() >= r.r0 + r.n) {   // (verify_multi_sample_all's rows: this
+                const int* pk = pre->data() + r.r0;                    //  window's at r0, read back once for all)
+                while (m < n && pk[m] == drafts[(size_t) m]) ++m;
+                next = pk[m];
+            } else {
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -24379,6 +24540,7 @@ struct Model::Impl {
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = h_idx[m];
+            }
         } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
@@ -24514,6 +24676,50 @@ struct Model::Impl {
         const int t = tok_back(d);
         if (t >= 0) lp_pick(d.logits + (size_t) row * g.vocab, 1, &t, (int64_t) hist.size(), &hist);
         return t;
+    }
+
+    // sample_multi's whole step in one launch and one read back - every row greedy on the same penalties and
+    // logit_bias the caller set once for them all (a mixed round: sample_multi a row, as before).  The rows the
+    // step's own 0 .. n-1, one a conversation; -1 a row on a CUDA error (the caller falls back a row).  The
+    // sampler's one block a row, its penalties one row each: the picks the per-row calls', bit for bit
+    std::vector<int> sample_multi_window(int n) {
+        std::vector<int> out((size_t) std::max(0, n), -1);
+        if (n < 1 || n > kWin || n > (int) mrows.size() || n > n_logits) return out;
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        maya::kernels::SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        sp.logit_bias = cur_bias;
+        int h = 0;
+        const int* hr = nullptr;
+        if (int32_t* pen = pen_buf(n, sp, h); pen != nullptr) {
+            for (int i = 0; i < n; ++i) {
+                const std::vector<int32_t>& hist = seq_tokens(mrows[(size_t) i]);
+                pen_row(h_pen + (size_t) i * (size_t) h, hist, (int64_t) hist.size(), h);
+            }
+            if (cudaMemcpyAsync(pen, h_pen, (size_t) n * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                d.st) != cudaSuccess) {
+                std::fprintf(stderr, "ds4 sample: the penalty rows did not go up\n");
+                return out;
+            }
+        }
+        maya::kernels::sample_tokens(d.logits, n, g.vocab, hr, h, sp, d.tok, d.st);
+        int buf[kWin];
+        cudaError_t e = cudaMemcpyAsync(buf, d.tok, (size_t) n * 4, cudaMemcpyDeviceToHost, d.st);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "ds4 sample: %s\n", cudaGetErrorString(e));
+            return out;
+        }
+        for (int i = 0; i < n; ++i) {
+            out[(size_t) i] = buf[i];
+            if (buf[i] >= 0 && lp_k >= 0) {
+                const std::vector<int32_t>& hist = seq_tokens(mrows[(size_t) i]);
+                lp_pick(d.logits + (size_t) i * g.vocab, 1, &buf[i], (int64_t) hist.size(), &hist);
+            }
+        }
+        return out;
     }
 
     bool logits(std::vector<float>& out) {
@@ -25079,6 +25285,7 @@ bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& e
 int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample_multi(row, t, tp, tk, mp, seed, counter);
 }
+std::vector<int> Model::sample_multi_window(int n) { return p_->sample_multi_window(n); }
 bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     return p_->step_runs(seqs, toks, lens, n, true, err);
 }
@@ -25097,9 +25304,20 @@ bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::
                         std::vector<std::vector<float>>& c, std::string& err) {
     return p_->draft_multi(seqs, ys, n, d, c, err);
 }
+bool Model::can_defer_drafts() const { return p_->can_defer_drafts(); }
+int Model::draft_multi_defer(const int* seqs, const int* ys, int n, std::string& err) {
+    return p_->draft_multi_defer(seqs, ys, n, err);
+}
+bool Model::draft_multi_take(int slot, std::vector<std::vector<int>>& d, std::vector<std::vector<float>>& c,
+                             std::string& err) {
+    return p_->draft_multi_take(slot, d, c, err);
+}
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
-                         uint64_t counter, int& accepted, int& next, std::string& err) {
-    return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+                         uint64_t counter, int& accepted, int& next, std::string& err, const std::vector<int>* pre) {
+    return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err, pre);
+}
+bool Model::verify_multi_sample_all(std::vector<int>& picked, std::string& err) {
+    return p_->verify_multi_sample_all(picked, err);
 }
 void Model::reset() {
     p_->reset();

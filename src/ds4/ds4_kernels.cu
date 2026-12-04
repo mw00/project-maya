@@ -4356,14 +4356,9 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     b.warp_topk = warp_env;
-    static const int pub_env = [] {   // DS4_PUB_FOLD=1 (opt-in): route_pair's last block publishes, no publish launch
-        const char* e = std::getenv("DS4_PUB_FOLD");
-        return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
-    }();
-    if (!pub_env) b.pub_cnt = nullptr;
     route_pair_kernel<<<dim3(2, (unsigned) b.T), 512, 0, s>>>(b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
-    if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
+    if (b.pub_cnt != nullptr) return true;   // (the publish the last block's, the counter route_pair_kernel resets)
     publish_kernel<<<1, 1, 0, s>>>(a.req, a.T, a.seq, a.na0, a.na1, nullptr, nullptr, nullptr);
     return cudaGetLastError() == cudaSuccess;
 }
