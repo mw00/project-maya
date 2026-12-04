@@ -18,10 +18,13 @@
 #include <deque>
 #include <exception>
 #include <istream>
+#include <limits>
 #include <mutex>
 #include <ostream>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -147,6 +150,45 @@ bool to_i64(const char * b, const char * e, int64_t & v) {
     return true;
 }
 
+// a decimal integer of any number of digits, the whole of [b, e), saturated to int64's range
+bool to_i64_sat(const char * b, const char * e, int64_t & v) {
+    bool neg = false;
+    if (b < e && (*b == '-' || *b == '+')) {
+        neg = *b == '-';
+        ++b;
+    }
+    if (b == e) {
+        return false;
+    }
+    const uint64_t lim = neg ? (uint64_t) INT64_MAX + 1 : (uint64_t) INT64_MAX;
+    uint64_t       acc = 0;
+    for (; b < e; ++b) {
+        if (*b < '0' || *b > '9') {
+            return false;
+        }
+        const uint64_t d = (uint64_t) (*b - '0');
+        acc              = acc > (lim - d) / 10 ? lim : acc * 10 + d;  // (stays at lim once there)
+    }
+    v = !neg ? (int64_t) acc : acc == lim ? INT64_MIN : -(int64_t) acc;
+    return true;
+}
+
+// a seed: unsigned decimal digits only, any number of them, taken modulo 2^64 (unsigned arithmetic wraps so)
+bool to_seed(const std::string & s, uint64_t & v) {
+    if (s.empty()) {
+        return false;
+    }
+    uint64_t acc = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        acc = acc * 10u + (uint64_t) (c - '0');
+    }
+    v = acc;
+    return true;
+}
+
 // a float, the whole string (strtod's forms: 0.8, 1e-05, inf, nan)
 bool to_f64(const std::string & s, double & v) {
     if (s.empty() || is_space(s[0])) {
@@ -155,6 +197,17 @@ bool to_f64(const std::string & s, double & v) {
     char * end = nullptr;
     v          = std::strtod(s.c_str(), &end);
     return end == s.c_str() + s.size();
+}
+
+// a real number the sampler takes: finite once it is a float. A double past float's range would become an infinity
+// in the cast (IEEE rounding; the C++ cast itself is undefined there), so it is refused before the cast.
+bool to_finite_f32(const std::string & s, float & out) {
+    double d = 0.0;
+    if (!to_f64(s, d) || !std::isfinite(d) || std::fabs(d) > (double) std::numeric_limits<float>::max()) {
+        return false;
+    }
+    out = (float) d;
+    return std::isfinite(out);
 }
 
 // comma-separated ids, the whole of [b, e)
@@ -233,14 +286,15 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
         return "the prompt's ids: " + err;
     }
     r.n_ids = (int64_t) r.ids.size();
-    if (!to_i64(f[1].b, f[1].e, r.max_new)) {
+    if (!to_i64_sat(f[1].b, f[1].e, r.max_new)) {  // (a huge one is refused by the room check, 4.9)
         return strf("max_new '%.*s' is not a whole number", (int) std::min<ptrdiff_t>(f[1].e - f[1].b, 40), f[1].b);
     }
     if (r.max_new < 1) {
         return strf("max_new must be at least 1, not %lld", (long long) r.max_new);
     }
     if (r.geni) {
-        return "GENI: this engine reads no pictures (it has no vision tower, INFO vision=none); send the prompt with GEN";
+        return "GENI: this engine reads no pictures (it has no vision tower, INFO vision=none); "
+               "send the prompt with GEN";
     }
     const size_t keys_end = f.size() - 1;
     for (size_t i = 2; i < keys_end; ++i) {
@@ -259,59 +313,64 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
         auto bad = [&](const char * want) {
             return strf("%s=%s: %s", k.c_str(), val.substr(0, 40).c_str(), want);
         };
-        double  d = 0.0;
+        float   x = 0.0f;
         int64_t v = 0;
-        auto    real = [&]() { return to_f64(val, d) && std::isfinite(d); };
+        auto    real  = [&]() { return to_finite_f32(val, x); };
         auto    whole = [&]() { return to_i64(val.data(), val.data() + val.size(), v); };
+        auto    wide  = [&]() { return to_i64_sat(val.data(), val.data() + val.size(), v); };  // any length
+        auto    i32   = [&]() { return (int32_t) std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, v)); };
+        const char * const FINITE = "a finite number is needed (nan, inf and values past float's range are refused)";
 
-        if (k == "temperature") {
+        if (k == "temperature") {  // <= 0: greedy
             if (!real()) {
-                return bad("a finite number is needed");
+                return bad(FINITE);
             }
-            r.sp.temperature = (float) d;
-        } else if (k == "top_p") {
+            r.sp.temperature = x;
+        } else if (k == "top_p") {  // >= 1: off; <= 0: the most likely token alone (llama.cpp's top_p)
             if (!real()) {
-                return bad("a finite number is needed");
+                return bad(FINITE);
             }
-            r.sp.top_p = (float) d;
-        } else if (k == "min_p") {
+            r.sp.top_p = x;
+        } else if (k == "min_p") {  // <= 0: off; above 1: the most likely token alone
             if (!real()) {
-                return bad("a finite number is needed");
+                return bad(FINITE);
             }
-            r.sp.min_p = (float) d;
-        } else if (k == "top_k") {
-            if (!whole() || v < INT32_MIN || v > INT32_MAX) {
+            r.sp.min_p = x;
+        } else if (k == "top_k") {  // <= 0 or past the vocabulary: off (saturated to int32)
+            if (!wide()) {
                 return bad("a whole number is needed");
             }
-            r.sp.top_k = (int32_t) v;
+            r.sp.top_k = i32();
         } else if (k == "seed") {
-            if (!whole() || v < 0) {
-                return bad("a whole number >= 0 is needed");
+            if (!to_seed(val, r.seed)) {
+                return bad("decimal digits are needed (an unsigned number of any length, taken modulo 2^64)");
             }
             r.has_seed = true;
-            r.seed     = (uint64_t) v;
         } else if (k == "penalty_repeat") {
             if (!real()) {
-                return bad("a finite number is needed");
+                return bad(FINITE);
             }
-            r.sp.repeat_penalty = (float) d;
+            if (!(x > 0.0f)) {
+                return bad("a number above 0 is needed (1: off)");
+            }
+            r.sp.repeat_penalty = x;  // (the sampler also refuses one whose reciprocal is not finite: below ~3e-39)
         } else if (k == "penalty_freq") {
             if (!real()) {
-                return bad("a finite number is needed");
+                return bad(FINITE);
             }
-            r.sp.frequency_penalty = (float) d;
+            r.sp.frequency_penalty = x;
         } else if (k == "penalty_present") {
             if (!real()) {
-                return bad("a finite number is needed");
+                return bad(FINITE);
             }
-            r.sp.presence_penalty = (float) d;
-        } else if (k == "penalty_last_n") {
-            if (!whole() || v < -1 || v > INT32_MAX) {
-                return bad("a whole number >= -1 is needed");
+            r.sp.presence_penalty = x;
+        } else if (k == "penalty_last_n") {  // -1: the whole history; past int32: the whole history too
+            if (!wide() || v < -1) {
+                return bad("a whole number >= -1 is needed (-1: the whole history, 0: no penalties)");
             }
-            r.sp.penalty_last_n = (int32_t) v;
+            r.sp.penalty_last_n = i32();
         } else if (k == "think_budget") {
-            if (!whole() || v < 0) {
+            if (!wide() || v < 0) {
                 return bad("a whole number >= 0 is needed");
             }
             r.think_budget = v;
@@ -352,7 +411,12 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                     return bad(strf("the id %lld is outside the vocabulary (0..%u)", (long long) id, n_vocab - 1)
                                    .c_str());
                 }
-                r.sp.logit_bias.emplace_back((int32_t) id, (float) b);
+                // -inf bans the token, +inf forces it (llama.cpp's convention); past float's range is an infinity
+                const float fb = std::fabs(b) > (double) std::numeric_limits<float>::max()
+                                     ? (b > 0 ? std::numeric_limits<float>::infinity()
+                                              : -std::numeric_limits<float>::infinity())
+                                     : (float) b;
+                r.sp.logit_bias.emplace_back((int32_t) id, fb);
                 p = q < e ? q + 1 : q;
             }
         } else if (k == "stop_ids") {
@@ -560,6 +624,311 @@ std::string serve_ready_line(const backend & be, const serve_options & opt) {
     return strf("READY %lld stop pause", (long long) context_of(be, opt));
 }
 
+// --- the start's decisions: the end set, Qwen4 or Qwen3.8 ------------------------------------------------------
+
+vocab_facts vocab_facts_of(const gguf_model_file & f, std::vector<std::string> * notes) {
+    vocab_facts v;
+    auto        note = [&](const std::string & s) {
+        if (notes) {
+            notes->push_back(s);
+        }
+    };
+    auto text = [&](const char * key, std::string & out) {
+        try {
+            f.get(key, out);
+        } catch (const std::exception & e) {
+            out.clear();
+            note(std::string(key) + " is not a string (" + e.what() + "): read as absent");
+        }
+    };
+    text("tokenizer.ggml.model", v.model);
+    text("tokenizer.ggml.pre", v.pre);
+    try {
+        f.get_arr("tokenizer.ggml.tokens", v.tokens);
+    } catch (const std::exception & e) {
+        v.tokens.clear();
+        note(std::string("tokenizer.ggml.tokens is not a list of strings (") + e.what() + ")");
+    }
+    auto id = [&](const char * name, vocab_facts::id_key & k) {
+        const std::string key = std::string("tokenizer.ggml.") + name + "_token_id";
+        try {
+            uint64_t x = 0;
+            if (f.get(key, x)) {
+                k.present = true;
+                k.value   = x;
+            }
+        } catch (const std::exception & e) {
+            note(key + " is not an unsigned integer (" + e.what() + "): read as absent");
+        }
+    };
+    id("eos", v.eos);
+    id("eot", v.eot);
+    id("eom", v.eom);
+    id("fim_pad", v.fim_pad);
+    id("fim_rep", v.fim_rep);
+    id("fim_sep", v.fim_sep);
+    return v;
+}
+
+namespace {
+
+// "<｜end▁of▁sentence｜>" (DeepSeek's), spelled in bytes: U+FF5C is EF BD 9C, U+2581 is E2 96 81
+#define Q4_DS_EOS "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>"
+
+// src/llama-vocab.cpp at c1ba741d: the texts that find an id still without one (in llama_vocab::impl::load)
+const char * const EOT_TEXTS[]     = {"<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>",
+                                      "<|end_of_text|>", "<EOT>", "_<EOT>", "[EOT]", Q4_DS_EOS, "<end_of_utterance>"};
+const char * const EOM_TEXTS[]     = {"<|eom_id|>"};
+const char * const FIM_PAD_TEXTS[] = {"<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"};
+const char * const FIM_REP_TEXTS[] = {"<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"};
+const char * const FIM_SEP_TEXTS[] = {"<|file_sep|>", "<|plamo:file_separator|>"};
+// ... and the texts that are an end of generation by themselves (special_eog_ids)
+const char * const END_TEXTS[] = {"<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>",
+                                  "<|flush|>", "<|calls|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>",
+                                  "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>", "<end_of_utterance>",
+                                  "<eos>", "<turn|>", "<|tool_response>", Q4_DS_EOS, "[e~[", "<|ifm|im_end|>"};
+const char * const FLINT_END_TEXTS[] = {"<|user|>", "<|observation|>"};  // with tokenizer.ggml.pre "flint" only
+
+#undef Q4_DS_EOS
+
+constexpr int64_t NO_ID = -1;  // LLAMA_TOKEN_NULL
+
+}  // namespace
+
+std::vector<int32_t> default_end_ids(const vocab_facts & v, std::vector<std::string> * notes) {
+    auto note = [&](const std::string & s) {
+        if (notes) {
+            notes->push_back(s);
+        }
+    };
+    const std::string & m = v.model;
+    if (m == "no_vocab" || m == "none") {
+        return {};  // llama.cpp returns before any special token
+    }
+    const int64_t n = (int64_t) v.tokens.size();
+
+    // 1. the tokenizer model's defaults; only BPE models have a pre-tokenizer (flint, soprano)
+    int64_t eos = NO_ID;
+    bool    bpe = false;
+    if (m == "gpt2" || m == "hybriddna" || m == "whitespace") {
+        eos = 11;
+        bpe = true;
+    } else if (m == "llama" || m == "plamo2" || m == "plamo3") {
+        eos = 2;
+    } else if (m == "t5") {
+        eos = 1;
+    } else if (m == "gemma4") {
+        bpe = true;  // (its pre-tokenizer is forced to "gemma4")
+    } else if (m != "bert" && m != "rwkv" && m != "test") {
+        note("tokenizer.ggml.model \"" + m + "\" is not one llama.cpp knows (it refuses such a file): no default eos");
+    }
+    const bool flint = bpe && m != "gemma4" && v.pre == "flint";
+
+    // 2. the keys: a default outside the vocabulary is disabled; a key outside it keeps the default
+    auto key = [&](const vocab_facts::id_key & k, int64_t def, const char * name) -> int64_t {
+        int64_t id = def >= n ? NO_ID : def;
+        if (k.present) {
+            if (k.value >= (uint64_t) n) {
+                note(strf("tokenizer.ggml.%s_token_id %llu is outside the vocabulary of %lld: %s", name,
+                          (unsigned long long) k.value, (long long) n,
+                          id == NO_ID ? "no id" : strf("the default %lld stays", (long long) id).c_str()));
+            } else {
+                id = (int64_t) k.value;
+            }
+        }
+        return id;
+    };
+    int64_t e_eos = key(v.eos, eos, "eos");
+    int64_t e_eot = key(v.eot, NO_ID, "eot");
+    int64_t e_eom = key(v.eom, NO_ID, "eom");
+    int64_t pad   = key(v.fim_pad, NO_ID, "fim_pad");
+    int64_t rep   = key(v.fim_rep, NO_ID, "fim_rep");
+    int64_t sep   = key(v.fim_sep, NO_ID, "fim_sep");
+
+    // the text -> id map llama.cpp keeps (token_to_id: a later id wins a text given twice, an empty text is
+    // "[EMPTY_<i>]"), and an id's text as id_to_token has it
+    std::unordered_map<std::string, int64_t> by_text;
+    by_text.reserve(v.tokens.size());
+    auto text_of = [&](int64_t id) {
+        const std::string & t = v.tokens[(size_t) id];
+        return t.empty() ? "[EMPTY_" + std::to_string(id) + "]" : t;
+    };
+    for (int64_t i = 0; i < n; ++i) {
+        by_text[text_of(i)] = i;
+    }
+    if ((int64_t) by_text.size() != n) {
+        note(strf("%lld token texts are given twice (llama.cpp refuses such a vocabulary)",
+                  (long long) (n - (int64_t) by_text.size())));
+    }
+    auto has = [&](const char * t) -> int64_t {
+        const auto it = by_text.find(t);
+        return it == by_text.end() ? NO_ID : it->second;
+    };
+
+    // 3. by text, for what is still without an id (the first match in llama.cpp's hash order: here the lowest id)
+    auto find = [&](const char * const * texts, size_t nt, const char * role, bool tell) -> int64_t {
+        std::vector<int64_t> got;
+        std::string          names;
+        for (size_t i = 0; i < nt; ++i) {
+            const int64_t id = has(texts[i]);
+            if (id != NO_ID) {
+                got.push_back(id);
+                names += std::string(names.empty() ? "" : ", ") + texts[i];
+            }
+        }
+        if (got.empty()) {
+            return NO_ID;
+        }
+        std::sort(got.begin(), got.end());
+        if (got.size() > 1 && tell) {
+            note(strf("%zu tokens can be the %s token (%s): llama.cpp takes one of them by its hash order, this engine "
+                      "the lowest id, %lld", got.size(), role, names.c_str(), (long long) got[0]));
+        }
+        return got[0];
+    };
+    // (every eot / eom text is an end text too, so which one is taken changes nothing: no note)
+    if (e_eot == NO_ID) {
+        e_eot = find(EOT_TEXTS, sizeof EOT_TEXTS / sizeof *EOT_TEXTS, "eot", false);
+    }
+    if (e_eom == NO_ID) {
+        e_eom = find(EOM_TEXTS, sizeof EOM_TEXTS / sizeof *EOM_TEXTS, "eom", false);
+    }
+    if (pad == NO_ID) {
+        pad = find(FIM_PAD_TEXTS, sizeof FIM_PAD_TEXTS / sizeof *FIM_PAD_TEXTS, "fim_pad", true);
+    }
+    if (rep == NO_ID) {
+        rep = find(FIM_REP_TEXTS, sizeof FIM_REP_TEXTS / sizeof *FIM_REP_TEXTS, "fim_rep", true);
+    }
+    if (sep == NO_ID) {
+        sep = find(FIM_SEP_TEXTS, sizeof FIM_SEP_TEXTS / sizeof *FIM_SEP_TEXTS, "fim_sep", true);
+    }
+
+    // 4. the set
+    std::set<int64_t> eog;
+    for (const int64_t id : {pad, rep, sep}) {
+        if (id != NO_ID) {
+            eog.insert(id);
+        }
+    }
+    for (const char * t : END_TEXTS) {
+        if (has(t) != NO_ID) {
+            eog.insert(has(t));
+        }
+    }
+    if (flint) {
+        for (const char * t : FLINT_END_TEXTS) {
+            if (has(t) != NO_ID) {
+                eog.insert(has(t));
+            }
+        }
+    }
+    // (the soprano pre-tokenizer's rule inserts eos, which these lines insert anyway; an eos of no id is no id)
+    for (const int64_t id : {e_eos, e_eot, e_eom}) {
+        if (id != NO_ID) {
+            eog.insert(id);
+        }
+    }
+    // o200k_harmony / solar-open: <|end|> is not an end with <|return|> and <|call|> (or <|calls|> and <|flush|>)
+    {
+        bool    has_return = false, has_call = false, has_end = false, has_flush = false;
+        int64_t end_id = NO_ID;
+        for (const int64_t id : eog) {
+            const std::string t = text_of(id);
+            if (t == "<|return|>") {
+                has_return = true;
+            } else if (t == "<|call|>" || t == "<|calls|>") {
+                has_call = true;
+            } else if (t == "<|flush|>") {
+                has_flush = true;
+            } else if (t == "<|end|>") {
+                has_end = true;
+                end_id  = id;
+            }
+        }
+        if ((has_return && has_call && has_end) || (has_call && has_flush && has_end)) {
+            eog.erase(end_id);
+        }
+    }
+    // gemma4, plamo, beam: </s> is a normal token
+    {
+        bool    marker = has("<rfl:parameter name=\"") != NO_ID;
+        int64_t s_id   = NO_ID;
+        for (const int64_t id : eog) {
+            const std::string t = text_of(id);
+            if (t == "<|tool_response>" || t == "<|plamo:eos|>") {
+                marker = true;
+            } else if (t == "</s>") {
+                s_id = id;
+            }
+        }
+        if (marker && s_id != NO_ID) {
+            eog.erase(s_id);
+        }
+    }
+    return std::vector<int32_t>(eog.begin(), eog.end());
+}
+
+bool template_compact_think(const std::string & t) {
+    if (t.find("<think>") == std::string::npos) {
+        return false;  // (the probe runs only for a template that supports reasoning)
+    }
+    const size_t      at   = t.rfind("add_generation_prompt");
+    const std::string tail = at == std::string::npos ? t : t.substr(at);
+    if (tail.find("<think></think>") != std::string::npos) {
+        return true;
+    }
+    auto literal = [&](const std::string & s) {
+        return tail.find("'" + s + "'") != std::string::npos || tail.find("\"" + s + "\"") != std::string::npos;
+    };
+    return literal("<think>") && literal("</think>");
+}
+
+bool template_tool_turn(const std::string & t) {
+    static const std::string turn = "<|im_start|>tool";
+    for (size_t p = t.find(turn); p != std::string::npos; p = t.find(turn, p + 1)) {
+        const size_t q = p + turn.size();
+        if (q == t.size()) {
+            return true;
+        }
+        const char c = t[q];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+qwen4_signal qwen4_decide(const std::string & pre, const std::string & tmpl, uint32_t trunk_layers) {
+    if (pre == "qwen4") {
+        return qwen4_signal::pre;
+    }
+    if (template_compact_think(tmpl)) {
+        return qwen4_signal::template_think;
+    }
+    if (template_tool_turn(tmpl)) {
+        return qwen4_signal::template_tool;
+    }
+    if (trunk_layers != 48) {
+        return qwen4_signal::trunk;
+    }
+    return qwen4_signal::none;
+}
+
+std::string qwen4_signal_text(qwen4_signal s, uint32_t trunk_layers) {
+    switch (s) {
+        case qwen4_signal::pre: return "decided by tokenizer.ggml.pre \"qwen4\"";
+        case qwen4_signal::template_think:
+            return "decided by the chat template's text (with thinking off it writes <think></think>)";
+        case qwen4_signal::template_tool: return "decided by the chat template (it has the <|im_start|>tool turn)";
+        case qwen4_signal::trunk:
+            return strf("decided by the trunk layers (%u; Qwen3.8 has 48)", trunk_layers);
+        default:
+            return strf("no Qwen4 signal: tokenizer.ggml.pre is not \"qwen4\", the chat template has neither Qwen4's "
+                        "thinking-off <think></think> nor its <|im_start|>tool turn, and the trunk has %u layers, as "
+                        "Qwen3.8's", trunk_layers);
+    }
+}
+
 // --- the session -----------------------------------------------------------------------------------------------
 
 struct serve_session::impl {
@@ -583,13 +952,16 @@ struct serve_session::impl {
 
     // the conversation cache (7.2)
     struct snap {
-        int32_t  id   = -1;
-        int64_t  pos  = 0;
-        uint64_t used = 0;
+        int32_t  id    = -1;
+        int64_t  pos   = 0;
+        uint64_t used  = 0;
+        uint64_t bytes = 0;
     };
     int32_t              seq = -1;
     std::vector<int32_t> live;  // the inputs the sequence holds
     std::vector<snap>    snaps;
+    uint64_t             snap_bytes = 0;  // what they hold together
+    uint64_t             state_bytes = 0;  // a point's size when the backend does not say (state_per_seq)
     uint64_t             tick = 0;
 
     impl(backend & b, const serve_options & o, std::istream & i, std::ostream & w, std::ostream & l) :
@@ -620,6 +992,7 @@ struct serve_session::impl {
             end_mask[(size_t) id] = 1;
         }
         logits.reserve(n_vocab);
+        state_bytes = std::max<uint64_t>(1, be.memory().state_per_seq);
     }
 
     // --- output ----------------------------------------------------------------------------------------------
@@ -652,35 +1025,47 @@ struct serve_session::impl {
     }
 
     // --- the cache -------------------------------------------------------------------------------------------
+    void snap_free(size_t i) {
+        be.rp_free(snaps[i].id);
+        snap_bytes -= std::min(snap_bytes, snaps[i].bytes);
+        snaps.erase(snaps.begin() + (ptrdiff_t) i);
+    }
+
     void snaps_free_above(int64_t p) {
         for (size_t i = 0; i < snaps.size();) {
             if (snaps[i].pos > p) {
-                be.rp_free(snaps[i].id);
-                snaps.erase(snaps.begin() + (ptrdiff_t) i);
+                snap_free(i);
             } else {
                 ++i;
             }
         }
     }
 
+    // Keeps a point the backend took, within snapshots_max points and snapshot_bytes bytes: the least recently used
+    // (taken or restored) are given up first; a point larger than the whole budget is given up at once.
     void snap_add(const restore_point & rp) {
         for (size_t i = 0; i < snaps.size(); ++i) {
             if (snaps[i].pos == rp.pos) {  // (a newer copy of the same state)
-                be.rp_free(snaps[i].id);
-                snaps.erase(snaps.begin() + (ptrdiff_t) i);
+                snap_free(i);
                 break;
             }
         }
-        snaps.push_back(snap{rp.id, rp.pos, ++tick});
-        while (!snaps.empty() && (int64_t) snaps.size() > (int64_t) std::max(0, opt.snapshots_max)) {
+        const uint64_t bytes = rp.bytes > 0 ? rp.bytes : state_bytes;
+        if (opt.snapshots_max <= 0 || bytes > opt.snapshot_bytes) {
+            be.rp_free(rp.id);
+            return;
+        }
+        snaps.push_back(snap{rp.id, rp.pos, ++tick, bytes});
+        snap_bytes += bytes;
+        while (!snaps.empty() && ((int64_t) snaps.size() > (int64_t) opt.snapshots_max ||
+                                  snap_bytes > opt.snapshot_bytes)) {
             size_t lru = 0;
             for (size_t i = 1; i < snaps.size(); ++i) {
                 if (snaps[i].used < snaps[lru].used) {
                     lru = i;
                 }
             }
-            be.rp_free(snaps[lru].id);
-            snaps.erase(snaps.begin() + (ptrdiff_t) lru);
+            snap_free(lru);
         }
     }
 
@@ -697,7 +1082,7 @@ struct serve_session::impl {
     // snapshots_max - 1 of those) and len - 1.
     void snap_plan(int64_t n, int64_t from, std::vector<int64_t> & at) const {
         at.clear();
-        if (opt.snapshots_max <= 0) {
+        if (opt.snapshots_max <= 0 || opt.snapshot_bytes == 0) {
             return;
         }
         const int64_t last = n - 1;
@@ -757,6 +1142,7 @@ struct serve_session::impl {
             snaps_free_above(-1);
         } catch (...) {
             snaps.clear();
+            snap_bytes = 0;
         }
         if (seq >= 0) {
             try {
@@ -815,10 +1201,13 @@ struct serve_session::impl {
         const clk::time_point t0 = clk::now();
         gen_req &             r  = req;
         std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, fields, r);
-        if (why.empty() && (int64_t) r.ids.size() + r.max_new + 8 > n_ctx) {
-            why = strf("the prompt's %lld tokens and max_new %lld need %lld positions with 8 kept free; the context "
-                       "holds %lld", (long long) r.ids.size(), (long long) r.max_new,
-                       (long long) ((int64_t) r.ids.size() + r.max_new + 8), (long long) n_ctx);
+        // len(ids) + max_new + 8 > context, without the sum: max_new may be as large as int64 (n_ctx and the ids are
+        // far below that, so the room cannot overflow)
+        const int64_t room = n_ctx - 8 - (int64_t) r.ids.size();
+        if (why.empty() && r.max_new > room) {
+            why = strf("the prompt's %lld tokens and max_new %lld do not fit the context of %lld positions with 8 kept "
+                       "free: there is room for %lld new tokens", (long long) r.ids.size(), (long long) r.max_new,
+                       (long long) n_ctx, (long long) std::max<int64_t>(0, room));
         }
         if (why.empty()) {
             try {
@@ -859,7 +1248,8 @@ struct serve_session::impl {
                 ao.logits_out = &logits;
                 ao.chunk      = opt.prefill_chunk;
                 snap_plan(n, reused, ao.snap_at);
-                if (reused > 0 && reused == n - 1 && opt.snapshots_max > 0 && !snap_at(reused)) {
+                if (reused > 0 && reused == n - 1 && opt.snapshots_max > 0 && opt.snapshot_bytes > 0 &&
+                    !snap_at(reused)) {
                     snap_add(be.rp_take(seq));  // len - 1, when the live state ended right there
                 }
                 ao.progress = [&](int64_t done, int64_t) {

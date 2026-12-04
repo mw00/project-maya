@@ -91,6 +91,7 @@ struct fake_options {
     int64_t  n_ctx     = 4096;
     int32_t  n_seq_max = 2;
     int64_t  step_max  = 0;  // the largest step it takes (0: the caller's chunk)
+    bool     rp_sizes  = true;  // rp_take says what a point holds (false: 0, and the engine counts state_per_seq)
 };
 
 class fake_backend final : public q4::backend {
@@ -128,13 +129,31 @@ class fake_backend final : public q4::backend {
         q4::backend_memory m;
         m.state_per_seq  = 8;
         m.kv_per_input   = 4;
-        m.restore_points = rps_.size() * 16;
+        m.restore_points = restore_bytes_held();
         return m;
     }
 
     q4::backend_counters counters() const override { return ctr_; }
 
     size_t restore_points_held() const { return rps_.size(); }
+    // A point costs as the CPU reference's does, a whole sequence state at its length: 16 + 4 bytes an input
+    static uint64_t rp_cost(int64_t pos) { return 16 + 4 * (uint64_t) pos; }
+    uint64_t        restore_bytes_held() const {
+        uint64_t b = 0;
+        for (const auto & r : rps_) {
+            b += rp_cost(r.second.pos);
+        }
+        return b;
+    }
+    // the lengths of the points held, ascending
+    std::vector<int64_t> restore_positions() const {
+        std::vector<int64_t> p;
+        for (const auto & r : rps_) {
+            p.push_back(r.second.pos);
+        }
+        std::sort(p.begin(), p.end());
+        return p;
+    }
 
     int32_t seq_new() override {
         if ((int32_t) seqs_.size() >= o_.n_seq_max) {
@@ -248,7 +267,7 @@ class fake_backend final : public q4::backend {
         const int32_t id = next_rp_++;
         rps_[id]         = rp{(int64_t) s.toks.size(), s.h};
         ++taken;
-        return q4::restore_point{id, (int64_t) s.toks.size()};
+        return q4::restore_point{id, (int64_t) s.toks.size(), o_.rp_sizes ? rp_cost((int64_t) s.toks.size()) : 0};
     }
 
     void rp_free(int32_t id) override { rps_.erase(id); }

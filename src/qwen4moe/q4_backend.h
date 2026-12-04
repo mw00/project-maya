@@ -96,8 +96,9 @@ struct seq_input {
 };
 
 struct restore_point {
-    int32_t id  = -1;  // the backend's handle: rp_free / seq_restore
-    int64_t pos = 0;   // the sequence length it was taken at
+    int32_t  id    = -1;  // the backend's handle: rp_free / seq_restore
+    int64_t  pos   = 0;   // the sequence length it was taken at
+    uint64_t bytes = 0;   // the memory it holds (0: the backend does not say; the engine counts state_per_seq)
 };
 
 // Called after every step of an append (on the calling thread): the inputs of this call appended so far, and n.
