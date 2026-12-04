@@ -858,5 +858,55 @@ class Steps(unittest.TestCase):
         self.assertEqual(maya.bench_exe(cfg), maya.IK2_EXE)
 
 
+class Exl3Pack(unittest.TestCase):
+    """--model inkling-2-mini-exl3: the user's own EXL3 pack (tools/ik2/pack_exl3.py) found in --model-dir by its
+    header (inkling2.exl3.*), nothing downloaded; its figures ik2_fit's "mini-exl3"."""
+
+    @staticmethod
+    def gguf(path: Path, keys: list):
+        """A GGUF header of string / uint32 / string-array key/values only (no tensors)."""
+        import struct
+        out = struct.pack("<IIQQ", 0x46554747, 3, 0, len(keys))
+        s = lambda b: struct.pack("<Q", len(b)) + b
+        for k, v in keys:
+            out += s(k.encode())
+            if isinstance(v, str):
+                out += struct.pack("<I", 8) + s(v.encode())
+            elif isinstance(v, list):
+                out += struct.pack("<I", 9) + struct.pack("<I", 8) + struct.pack("<Q", len(v)) + b"".join(s(x.encode()) for x in v)
+            else:
+                out += struct.pack("<I", 4) + struct.pack("<I", v)
+        path.write_bytes(out)
+
+    def test_names_and_size(self):
+        self.assertEqual(Q.IK2_FILE_IDS["inkling-2-mini-exl3"], Q.IK2_EXL3)
+        self.assertIn("inkling-2-mini-exl3", Q.IK2_IDS)
+        self.assertEqual(Q.ik2_fit_size(Q.IK2_EXL3), "mini-exl3")
+        self.assertFalse(Q.ik2_small_key(Q.IK2_EXL3))
+        self.assertEqual(Q.config_stem("ik2", Q.IK2_EXL3), "maya-inkling-2-mini")
+        self.assertIn("EXL3", Q.shown("ik2", Q.IK2_EXL3))
+        z, m = F.size("mini-exl3"), F.size("mini")
+        self.assertLess(z["experts"], m["experts"])
+        self.assertAlmostEqual(z["base"] - z["experts"], m["base"] - m["experts"])
+        m = maya.ik2_entry(Q.IK2_EXL3)
+        self.assertTrue(m["local"])
+        self.assertEqual((m["files"], m["download_gb"]), ({}, 0.0))
+
+    def test_found_by_header(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            self.gguf(d / "a.gguf", [("general.architecture", "inkling2"), ("tokenizer.ggml.tokens", ["a", "b", "c"])])
+            self.assertFalse(maya.ik2_exl3_pack(d / "a.gguf"))
+            self.assertIsNone(maya.ik2_exl3_find(d))
+            self.assertFalse(maya.ik2_whole(maya.ik2_entry(Q.IK2_EXL3), d))
+            self.gguf(d / "b.gguf", [("general.architecture", "inkling2"), ("tokenizer.ggml.tokens", ["a", "b"]),
+                                     ("inkling2.exl3.codebook", 2)])
+            self.assertTrue(maya.ik2_exl3_pack(d / "b.gguf"))
+            self.assertEqual(maya.ik2_exl3_find(d), d / "b.gguf")
+            self.assertTrue(maya.ik2_whole(maya.ik2_entry(Q.IK2_EXL3), d))
+            self.gguf(d / "c.gguf", [("general.architecture", "llama"), ("inkling2.exl3.codebook", 2)])
+            self.assertFalse(maya.ik2_exl3_pack(d / "c.gguf"))
+
+
 if __name__ == "__main__":
     unittest.main()
