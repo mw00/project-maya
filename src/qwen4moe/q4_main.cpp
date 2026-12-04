@@ -1052,9 +1052,11 @@ int run(int argc, char ** argv) {
             eo.n_threads  = threads;
             const q4::encode_image_result r = q4::run_encode_image(eo);
             say(strf("maya-qwen4moe: vision: %d x %d pixels, %d x %d encoded, %lld rows of %d in %.1f ms (%.1f ms "
-                     "warm); text position %d, the text after it continues at %d; rows to %s",
+                     "warm); text position %d, the text after it continues at %d; row 0 at (t, y, x, z) %d, %d, %d, "
+                     "%d; rows to %s",
                      r.source.width, r.source.height, r.prepared.width, r.prepared.height, (long long) r.n_rows,
-                     r.n_embd, r.ms, r.ms_warm, r.p0, r.p0 + r.n_pos, a.dump_image.c_str()));
+                     r.n_embd, r.ms, r.ms_warm, r.p0, r.p0 + r.n_pos, r.pos[0], r.pos[1], r.pos[2], r.pos[3],
+                     a.dump_image.c_str()));
         } catch (const std::exception & e) {
             return fail(e.what(), 1);
         }

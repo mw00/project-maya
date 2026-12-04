@@ -891,12 +891,18 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     const std::vector<uint8_t> bytes = read_whole_file(o.image, "--encode-image");
     encode_image_result        r;
     rgb_image                  pic;
+    int64_t                    p0 = 0;   // (an MMI1 picture is placed where its prompt has it; a raw file at 0)
     if (bytes.size() >= 4 && std::memcmp(bytes.data(), "MMI1", 4) == 0) {
         std::vector<mmi1_picture> pics = vision_parse_mmi1(bytes.data(), bytes.size());
         if (pics.empty()) {
             throw error("--encode-image: " + o.image + " holds no picture");
         }
         pic = pics[0].image;  // (a GENI file's first picture: the tower sees one at a time)
+        p0  = pics[0].start;
+        if (p0 > INT32_MAX) {
+            throw error("--encode-image: " + o.image + " places its picture at " + std::to_string(p0) +
+                        ", beyond the positions an answer has");
+        }
     } else {
         if (o.width <= 0 || o.height <= 0) {
             throw error("--encode-image: " + o.image + " is not an MMI1 file: give the raw RGB file's size with --size "
@@ -917,10 +923,10 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     r.prepared = image_size{prepared.width, prepared.height};
 
     const clk::time_point t0 = clk::now();
-    const vision_output   cold = tw.encode(prepared, 0);
+    const vision_output   cold = tw.encode(prepared, (int32_t) p0);
     r.ms = ms_since(t0);
     const clk::time_point t1 = clk::now();
-    const vision_output   warm = tw.encode(prepared, 0);
+    const vision_output   warm = tw.encode(prepared, (int32_t) p0);
     r.ms_warm = ms_since(t1);
 
     r.nx     = warm.nx;
@@ -929,9 +935,14 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     r.p0     = warm.p0;
     r.n_pos  = warm.n_pos;
     r.n_rows = warm.n_rows();
+    r.pos    = warm.pos;
     if (cold.embd.size() != warm.embd.size() || r.n_rows * r.n_embd != (int64_t) warm.embd.size()) {
         throw error("--encode-image: the tower gave " + std::to_string(warm.embd.size()) + " values for " +
                     std::to_string(r.n_rows) + " rows of " + std::to_string(r.n_embd));
+    }
+    if (r.n_rows <= 0 || (int64_t) r.pos.size() != r.n_rows * 4) {
+        throw error("--encode-image: the tower gave " + std::to_string(r.pos.size()) + " position values for " +
+                    std::to_string(r.n_rows) + " rows (four each)");
     }
 
     std::ofstream of(std::filesystem::u8path(o.dump_image), std::ios::binary | std::ios::trunc);

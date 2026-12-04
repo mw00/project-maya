@@ -829,6 +829,76 @@ class ParserFeeds(unittest.TestCase):
         self.assertEqual(value(" 7 ", kinds["n"]), 7)
 
 
+class ValueText(unittest.TestCase):
+    """A Qwen4 parameter value as text: one that cannot be encoded as UTF-8 is refused (serve/qwen4moe_chat.py's
+    UnencodableValue), and a call written with Windows line ends reads as the one with plain ones."""
+
+    TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {
+        "s": {"type": "string"}, "n": {"type": "integer"}, "o": {"type": "object"}}}}]
+
+    def parse(self, text: str, step: int = 0) -> list:
+        p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, qwen4=True)
+        events = []
+        for i in range(0, len(text), step or len(text)):
+            events += p.feed(text[i:i + step or None])
+        return events + p.finish()
+
+    def test_a_lone_surrogate_is_not_a_value(self):
+        """A value the answer wrote that cannot be UTF-8 - a lone surrogate in a string, or behind a JSON \\uD800 escape
+        inside an object - is refused, never handed to a client whose messages are written as UTF-8."""
+        value = qwen4moe_chat.ParseRules.value
+        for text, kind in (("\ud800", "string"), ("a\udc80b", "string"), ('{"a": "\\ud800"}', frozenset({"object"})),
+                           ('{"\\udfff": 0}', frozenset({"object"})), ("[\"\\ud83d\"]", frozenset({"array"}))):
+            with self.subTest(text=text), self.assertRaises(qwen4moe_chat.UnencodableValue):
+                value(text, kind)
+        # a text and a JSON escape that are valid UTF-8 (a surrogate pair, and the six characters \\ud800) stay values
+        self.assertEqual(value("\U0001F431", "string"), "\U0001F431")
+        self.assertEqual(value('{"\\ud83d\\udc31": "cat"}', frozenset({"object"})), {"\U0001F431": "cat"})
+        self.assertEqual(value('"\\ud800"', frozenset({"string", "object"})), '"\\ud800"')
+
+    def test_a_call_holding_one_is_refused(self):
+        """Through the parser: the call holding a value that cannot be UTF-8 raises.  A tag split anywhere does not
+        change it, and the pieces that went out before it are valid JSON text (the string path escapes them)."""
+        for body in ('<tool_call>\n<function=f>\n<parameter=s>\nA\ud800B\n</parameter>\n</function>\n</tool_call>',
+                     '<tool_call>\n<function=f>\n<parameter=o>\n{"k": "\\ud800"}\n</parameter>\n</function>\n</tool_call>'):
+            for step in (0, 1, 3):
+                with self.subTest(body=body[:40], step=step), self.assertRaises(qwen4moe_chat.UnencodableValue):
+                    self.parse(body, step)
+
+    def test_a_valid_surrogate_pair_is_a_value(self):
+        body = '<tool_call>\n<function=f>\n<parameter=s>\n\U0001F431\n</parameter>\n</function>\n</tool_call>'
+        for step in (0, 1, 3):
+            with self.subTest(step=step):
+                calls = [e.call.arguments for e in self.parse(body, step) if e.kind == "tool_call"]
+                self.assertEqual(calls, [{"s": "\U0001F431"}])
+
+    def test_windows_line_ends(self):
+        """A call whose line ends are all \\r\\n reads as the plain one: the value's end, the value's opening and the
+        tags around it.  A string value keeps every character that is not the format's (a value "NaN" stays "NaN")."""
+        call = ('<tool_call>\n<function=f>\n<parameter=s>\nNaN\n</parameter>\n<parameter=n>\n3\n</parameter>\n'
+                '<parameter=o>\n{"k": 1}\n</parameter>\n</function>\n</tool_call>')
+        want = [{"s": "NaN", "n": 3, "o": {"k": 1}}]
+        for body in (call, call.replace("\n", "\r\n"), call.replace("\n</parameter>\n", "\n</parameter>\r\n")):
+            for step in (0, 1, 2, 3):
+                with self.subTest(crlf=body.count("\r"), step=step):
+                    events = self.parse(body, step)
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], want)
+                    streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                    self.assertEqual(json.loads(streamed), want[0])
+                    self.assertNotIn("\\r", streamed)          # (a line end is never the value's text)
+
+    def test_a_surrogate_call_fails_the_request(self):
+        """Through the server: the answer's request fails (the server's chunk reader turns the error into its
+        server_error event) instead of a call whose arguments cannot be written going out."""
+        svc, tok = service()
+        req = {"messages": [{"role": "user", "content": "Hey there!"}], "max_tokens": 256,
+               "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                   "type": "object", "properties": {"o": {"type": "object"}}}}}]}
+        body = '<tool_call>\n<function=f>\n<parameter=o>\n{"k": "\\ud800"}\n</parameter>\n</function>\n</tool_call>'
+        with self.assertRaises(qwen4moe_chat.UnencodableValue):
+            answered(svc, tok, req, body)
+
+
 class ServerOnline(unittest.TestCase):
     """A server on a port, its engine scripted per request."""
 

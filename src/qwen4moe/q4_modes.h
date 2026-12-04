@@ -217,9 +217,13 @@ struct encode_image_result {
     int32_t    nx     = 0;         // rows across and down: (width / patch) / 2
     int32_t    ny     = 0;
     int32_t    n_embd = 0;
-    int32_t    p0     = 0;
+    int32_t    p0     = 0;         // the text position the picture was placed at (an MMI1 file's `start`)
     int32_t    n_pos  = 0;         // the text after the picture continues at p0 + n_pos
     int64_t    n_rows = 0;
+    // The rows' M-RoPE positions, four per row (t, y, x, z): the multi-section position type the Qwen4 text model
+    // reads a picture at, whatever else is loaded - this mode runs the tower alone, with no text model and so no
+    // vocabulary to ask for it.  Row i is at (p0, p0 + i / nx, p0 + i % nx, 0).
+    std::vector<int32_t> pos;
     double     ms     = 0.0;       // the first encode (cold)
     double     ms_warm = 0.0;      // the second (its weights in the caches)
 };

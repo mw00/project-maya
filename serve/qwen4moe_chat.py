@@ -43,6 +43,52 @@ SPACE = " \t\n\v\f\r"                               # the white space skipped af
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 CALL_OPEN = "<tool_call>"
 VALUE_END = "\n</parameter>\n"                      # a parameter value ends here (an inline </parameter> is text)
+# ... and the newline after </parameter> may be the second half of a Windows line end: a model that writes CRLF writes
+# "VALUE\r\n</parameter>\r\n" (the \r before </parameter> is the end's too, not the value's)
+VALUE_ENDS = (VALUE_END, "\n</parameter>\r\n")
+# ... and while the value streams, a trailing "\r" may be the start of one of those ends: held back with them
+VALUE_HOLDS = VALUE_ENDS + tuple("\r" + end for end in VALUE_ENDS)
+
+
+def value_end(text: str) -> tuple[int, int]:
+    """(where the end of a parameter's value in `text` starts, the end's length), or (-1, 0) while none has arrived.
+    A "\r" right before the newline goes with the end, so the value does not keep the first half of a Windows line
+    end."""
+    best, size = -1, 0
+    for end in VALUE_ENDS:
+        at = text.find(end)
+        if at >= 0 and (best < 0 or at < best):
+            best, size = at, len(end)
+    if best < 0:
+        return -1, 0
+    if best > 0 and text[best - 1] == "\r":
+        return best - 1, size + 1
+    return best, size
+
+
+class UnencodableValue(ValueError):
+    """A parameter value the answer wrote that cannot be encoded as UTF-8: a lone surrogate, from a byte token the
+    vocabulary splits or from a \\uD800-style JSON escape.  A client's messages are written as UTF-8, so the value can
+    never go out; the call that holds it is refused instead of being passed on."""
+
+
+def encodable(text: str) -> str:
+    """`text`, or UnencodableValue when it cannot be encoded as UTF-8."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise UnencodableValue("tool call: a parameter value is not UTF-8 text (a lone surrogate)") from None
+    return text
+
+
+def _utf8_json(value) -> None:
+    """UnencodableValue when a decoded value (an object or array, and its keys) cannot be written as UTF-8: the JSON
+    the client is given carries every string inside it, escaped or not."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise UnencodableValue("tool call: a parameter value is not UTF-8 text (a lone surrogate)") from None
+
 
 TYPES = frozenset(("string", "number", "integer", "boolean", "null", "object", "array"))
 STRING_ONLY = frozenset(("string",))
@@ -337,7 +383,18 @@ class ParseRules:
     def value(text: str, kind):
         """A parameter's text -> its value.  "string": the text.  Types without string: the text as JSON, else the text
         itself (the server keeps a call the model got slightly wrong).  A union with string, or an unknown parameter
-        (None): the JSON value when the whole text is one of the union's other types, else the text."""
+        (None): the JSON value when the whole text is one of the union's other types, else the text.  A value that
+        cannot be encoded as UTF-8 (a lone surrogate, in the text or behind a \\uD800-style escape) is refused with
+        UnencodableValue: no client could be given it."""
+        v = ParseRules._value(text, kind)
+        if isinstance(v, str):
+            encodable(v)
+        else:
+            _utf8_json(v)
+        return v
+
+    @staticmethod
+    def _value(text: str, kind):
         if kind == "string":
             return text
         if kind is not None and "string" not in kind:
@@ -387,11 +444,13 @@ class ParseRules:
 
     @staticmethod
     def value_text(rest: str) -> str:
-        """The text of a value the answer stopped inside: without the newline that opens it and a possible start of
-        its end (the newline and </parameter>)."""
-        if rest.startswith("\n"):
+        """The text of a value the answer stopped inside: without the newline that opens it (or both halves of a
+        Windows one) and a possible start of its end (the newline and </parameter>)."""
+        if rest.startswith("\r\n"):
+            rest = rest[2:]
+        elif rest.startswith("\n"):
             rest = rest[1:]
-        return rest[:len(rest) - held(rest, (VALUE_END,))]
+        return rest[:len(rest) - held(rest, VALUE_HOLDS)]
 
 
 # ------------------------------------------------------------------------------------------------ where answers end

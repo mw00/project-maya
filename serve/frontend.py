@@ -1976,22 +1976,25 @@ class OutputParser:
                     return out          # a tag still arriving (or trailing text): wait
             elif self.ss == "str":
                 if not self.sval_started:
-                    if not rest:
-                        return out
-                    if rest[0] == "\n":          # the value's leading newline is not part of it
+                    if not rest or (self.q4 is not None and rest == "\r"):
+                        return out               # (Qwen4: a lone \r may be the first half of the value's line end)
+                    if self.q4 is not None and rest.startswith("\r\n"):
+                        self.sp += 2             # (the value's leading line end is not part of it, Windows or not)
+                        rest = rest[2:]
+                    elif rest[0] == "\n":
                         self.sp += 1
                         rest = rest[1:]
                     self.sval_started = True
-                end = rest.find(self.vend)
+                end, end_len = self._value_end(rest)
                 if end >= 0:
                     value = rest[:end]
                     if value.endswith("\n") and not self.glm and self.q4 is None:
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
-                    self.sp += end + len(self.vend)
+                    self.sp += end + end_len
                     self.ss = "between"
                     continue
-                safe = len(rest) - self._hold(rest, (self.vend,))
+                safe = len(rest) - self._hold(rest, self._value_holds())
                 if safe > 0 and rest[safe - 1] == "\n" and not self.glm and self.q4 is None:   # may be the newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -2018,14 +2021,18 @@ class OutputParser:
                 self.sval_started = True
                 return out
             elif self.ss == "raw":
-                end = rest.find(self.vend)
+                end, end_len = self._value_end(rest)
                 if end < 0:
                     return out
                 value = rest[:end]
                 if self.q4 is not None:     # (Qwen4: the value's last newline is its end's; the schema types it)
-                    v = self.q4.value(value[1:] if value.startswith("\n") else value, self.skind)
+                    if value.startswith("\r\n"):        # (the line end that opens it, Windows or not)
+                        value = value[2:]
+                    elif value.startswith("\n"):
+                        value = value[1:]
+                    v = self.q4.value(value, self.skind)
                     args(json.dumps(v, ensure_ascii=False))
-                    self.sp += end + len(self.vend)
+                    self.sp += end + end_len
                     self.ss = "between"
                     continue
                 if not self.glm:
@@ -2071,6 +2078,18 @@ class OutputParser:
                 if text.endswith(tag[:n]):
                     best = max(best, n)
         return best
+
+    def _value_holds(self) -> tuple[str, ...]:
+        """What may end the value being streamed: Qwen4's ends (a Windows line end too) or the one string."""
+        return qwen4moe_chat.VALUE_HOLDS if self.q4 is not None else (self.vend,)
+
+    def _value_end(self, rest: str) -> tuple[int, int]:
+        """(where the streamed value's end starts in `rest`, the end's length), or (-1, 0): Qwen4 reads a value up to
+        the newline before </parameter>, which may be the second half of a Windows line end."""
+        if self.q4 is not None:
+            return qwen4moe_chat.value_end(rest)
+        end = rest.find(self.vend)
+        return end, len(self.vend)
 
     def close_reasoning(self) -> list[Event]:
         """The model's end-of-thinking token arrived: the reasoning ends there (token_only_end parsers; a text template
@@ -2320,12 +2339,15 @@ class OutputParser:
         return out
 
     def _q4_arguments(self) -> None:
-        """Qwen4: a call's arguments are the JSON it streamed (the client's view of the call)."""
+        """Qwen4: a call's arguments are the JSON it streamed (the client's view of the call).  A value that cannot be
+        encoded as UTF-8 (a lone surrogate) refuses the call here: the client's messages are written as UTF-8, so
+        passing it on could only fail later, mid-answer."""
         try:
             args = json.loads("".join(self.sparts))
         except ValueError:
             return
         if isinstance(args, dict):
+            qwen4moe_chat.encodable(json.dumps(args, ensure_ascii=False))
             self.scall.arguments = args
 
     def finish(self) -> list[Event]:

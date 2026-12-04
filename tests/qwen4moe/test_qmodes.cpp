@@ -13,7 +13,9 @@
 //   image    --encode-image / --dump-image on the vision fixture (tests/qwen4moe/vision/): a raw RGB picture and the
 //            same picture as MMI1 give the tower's rows; the dump is the tower's own rows bit for bit, and the golden
 //            (chunk0.embd) within the float noise the fixture's README bars (about 2e-4 relative; this test allows
-//            1e-3).
+//            1e-3).  The MMI1 picture keeps the text position its file names: with no text model loaded (and so no
+//            vocabulary) the mode still reports the rows' multi-section (M-RoPE) positions and the advance
+//            max(nx, ny).
 // Usage: test_qmodes (from the repository root, as ctest runs it). Absent fixtures skip their part and the run still
 // passes; a run in which nothing at all was there says so and reports 0 checks (CTest holds no skip code for this
 // test: it is registered by the tests/qwen4moe/test_*.cpp glob).
@@ -484,6 +486,44 @@ void part_image() {
     CHECK(r.n_pos == 8 && r.p0 == 0);
     const std::vector<uint8_t> dump = read_bytes(o.dump_image);
     CHECKF(dump.size() == 64 * 64 * 4, "%zu bytes", dump.size());
+
+    // the same picture in an MMI1 file, at text position 11.  This mode runs the tower alone - no text model, so no
+    // vocabulary to ask for a position type - and a picture's rows still carry the multi-section (M-RoPE) positions:
+    // (t, y, x, z) = (11, 11 + i / 8, 11 + i % 8, 0) for row i of the 8 x 8 grid, and the text after the picture
+    // advances by max(nx, ny) = 8, not by the 64 rows a plain position would take.
+    {
+        std::vector<uint8_t> mmi = { 'M', 'M', 'I', '1' };
+        auto put = [&](uint64_t v, int n) {
+            for (int i = 0; i < n; ++i) {
+                mmi.push_back((uint8_t) (v >> (8 * i)));
+            }
+        };
+        put(1, 4);                                  // one picture
+        put(11, 8);                                 // its first image token sits at text position 11
+        put(64, 4);
+        put(64, 4);
+        mmi.insert(mmi.end(), rgb.begin(), rgb.end());
+        const std::string path = tmp_dir() + "/square.mmi1";
+        write_bytes(path, mmi);
+        q4::encode_image_options o2 = o;
+        o2.image                    = path;
+        o2.width                    = 0;
+        o2.height                   = 0;
+        o2.dump_image               = tmp_dir() + "/square-mmi1.f32";
+        const q4::encode_image_result r2 = q4::run_encode_image(o2);
+        CHECKF(r2.p0 == 11 && r2.n_pos == 8, "p0 %d, n_pos %d", r2.p0, r2.n_pos);
+        CHECKF(r2.n_rows == 64 && r2.pos.size() == (size_t) r2.n_rows * 4, "%lld rows, %zu position values",
+               (long long) r2.n_rows, r2.pos.size());
+        int bad = 0;
+        for (int64_t i = 0; i < r2.n_rows && (size_t) (i * 4 + 3) < r2.pos.size(); ++i) {
+            const int32_t * p = r2.pos.data() + i * 4;
+            if (p[0] != 11 || p[1] != 11 + (int32_t) (i / 8) || p[2] != 11 + (int32_t) (i % 8) || p[3] != 0) {
+                ++bad;
+            }
+        }
+        CHECKF(bad == 0, "%d rows are not at their M-RoPE position", bad);
+        CHECK(read_bytes(o2.dump_image) == dump);   // (where the picture sits does not change its rows)
+    }
 
     // the tower's own rows for the same picture: the dump is those, bit for bit (the mode adds no arithmetic of
     // its own beyond the resize and the encode)
