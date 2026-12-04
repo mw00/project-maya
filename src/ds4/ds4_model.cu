@@ -639,6 +639,9 @@ struct Dev {
     bool q_fin_on = false;
     int q_fin_n = 0;
     Finish q_fin;
+    // (MAYA_DS4_ATTN_OL) the attention's KV / indexer chain on st2 beside its q side: the attention's inputs done
+    // (st -> st2), q's norm done (st -> st2, before the indexer's i_wq_b) and the chain's end (st2 -> st)
+    cudaEvent_t ol_go = nullptr, ol_q = nullptr, ol_done = nullptr;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     // (DS4_ATTN_PF) wait_seq_pf's stop word and sink (2 words), its launches' count (each launch's token) and its read
     // ahead's blocks
@@ -3856,6 +3859,9 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&d.st2, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.hc_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.hc_done, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.ol_go, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.ol_q, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.ol_done, cudaEventDisableTiming));
             {   // what other programs hold on it (this process: its context only, so far) - the plan below works around
                 // it, so the experts it would have held go to the CPU lane: said loudly, not only in the placement lines
                 size_t fr = 0, tot = 0;
@@ -17756,6 +17762,17 @@ struct Model::Impl {
         }
         return true;
     }
+    // mv() on a stream of the caller's (MAYA_DS4_ATTN_OL: the attention's KV / indexer chain on st2)
+    bool mv_s(cudaStream_t s, std::initializer_list<x3::MvJob> jobs, std::string& err) {
+        x3::MvJob j[x3::kMaxMvJobs];
+        int n = 0;
+        for (const x3::MvJob& x : jobs) j[n++] = x;
+        if (!mv_any(j, n, s)) {
+            err = "exl3 mv failed";
+            return false;
+        }
+        return true;
+    }
     bool mv_n(Dev& d, x3::MvJob* j, int n, std::string& err, const gg::PreQ8* pre = nullptr) {
         for (int a = 0; a < n; a += x3::kMaxMvJobs)
             if (!mv_any(j + a, std::min(x3::kMaxMvJobs, n - a), d.st, pre)) {
@@ -22804,8 +22821,9 @@ struct Model::Impl {
     // buffers: the compressor, the indexer and its top k, the new compressed rows - each query's selected count to
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                  std::string& err, int snap, int* nsel, const void*& ckv) {
-        cudaStream_t s = d.st;
+                  std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
+                  cudaEvent_t qev = nullptr) {
+        cudaStream_t s = s_ != nullptr ? s_ : d.st;   // (MAYA_DS4_ATTN_OL: the chain on st2 beside the q side)
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* ckr = d.ckr + (size_t) r0 * HD;
@@ -22883,7 +22901,7 @@ struct Model::Impl {
             if (l.ix_src) {
                 Src& ks = srcs[(size_t) l.ik_src];
                 if (l.owns_k && ng > 0) {
-                    if (!mv(d, {job(l.i_wk, d.latent, d.ikr, ng, HD, g.ix_hd)}, err)) return false;
+                    if (!mv_s(s, {job(l.i_wk, d.latent, d.ikr, ng, HD, g.ix_hd)}, err)) return false;
                     Finish fi;
                     fi.w = l.ik_norm;
                     fi.eps = g.eps;
@@ -22903,7 +22921,10 @@ struct Model::Impl {
                         return false;
                 }
                 if (clen_max > 0) {
-                    if (!mv(d, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
+                    // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
+                    if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
+                    if (!mv_s(s, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
+                        return false;
                     Finish fi;
                     fi.rd = g.rd;
                     fi.pos = (int) p0;
@@ -23004,6 +23025,61 @@ struct Model::Impl {
             for (int t = 0; t < T; ++t) nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][r0 + t] : 0;
             ckv = (*A.ckv)[(size_t) l.dev];
         }
+        return true;
+    }
+    // (MAYA_DS4_ATTN_OL) attn_core's head and tail apart, for the head to run on st2 beside the q side's GEMVs: the
+    // head is the KV row's finish, the ring and the compressor / indexer chain (attn_sel), the tail the sparse
+    // attention and its output's rotation back - the same kernels in the same streams' order, so the same bits; a
+    // single conversation's window only (no multi step, no --parallel), and st2 free (the hc mixes not on it)
+    bool attn_kv(Layer& l, int mi, Dev& d, int64_t p0, int T, const WinPlan& wp, const AttnSeq& A, std::string& err,
+                 int snap, int* nsel, const void*& ckv, int& ckv_fmt, cudaEvent_t qev) {
+        cudaStream_t s2 = d.st2;
+        const int HD = g.hd;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        float* kvr = d.kvr;
+        ring_to_ext(A.win, d.ext, p0, g.win, HD, s2);
+        Finish fk;
+        fk.w = l.kv_norm;
+        fk.eps = g.eps;
+        fk.rd = g.rd;
+        fk.pos = (int) p0;
+        fk.freqs = freqs;
+        fk.quant = 1;
+        fk.dst = d.ext + (size_t) g.win * HD;
+        fk.dst_stride = HD;
+        finish(kvr, T, HD, HD, fk, s2);
+        ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s2, spec_win ? l.ring_bak : nullptr);
+        ckv = nullptr;   // (a layer without the compressor: as attn_core's, which attn_sel leaves unset)
+        ckv_fmt = kKvFp4;
+        for (int t = 0; t < T; ++t) nsel[t] = 0;
+        return attn_sel(l, mi, d, p0, T, 0, wp, A, err, snap, nsel, ckv, s2, qev);
+    }
+    bool attn_out(Layer& l, Dev& d, int64_t p0, int T, const WinPlan& wp, const AttnSeq& A, const int* nsel,
+                  const void* ckv, int ckv_fmt, std::string& err) {
+        cudaStream_t s = d.st;
+        const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        float* q = d.q;
+        int* topk_r = d.topk;
+        float* o_r = d.o;
+        AttnRows ar;
+        for (int t = 0; t < T; ++t) {
+            const int first = (int) std::max<int64_t>(g.win - p0, t + 1);   // ext row of position max(0, p - win + 1)
+            ar.win0[t] = first;
+            ar.nwin[t] = g.win + t - first + 1;
+            ar.nsel[t] = nsel[t];
+        }
+        (void) A;
+        sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
+                    1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
+        Finish fo;
+        fo.rd = g.rd;
+        fo.pos = (int) p0;
+        fo.vpp = NHL;
+        fo.freqs = freqs;
+        fo.inverse = 1;
+        fo.quant = 1;
+        finish(o_r, T * NHL, HD, HD, fo, s);
         return true;
     }
     // layer l's attention for T queries from position p0 of one conversation (A), rows r0 .. r0 + T - 1 of the
@@ -23291,6 +23367,15 @@ struct Model::Impl {
         //  rows are one run)
         const bool ma =
             multi_attn && wp.nrow > 0 && d.mext != nullptr && ma_plan(wp.rseq, wp.rpos, T, g.win, l.mtp, d.mplan);
+        // (MAYA_DS4_ATTN_OL: a single conversation's window, one GPU, the hc mixes not on st2 - its KV / indexer
+        // chain beside the q side's GEMVs, the same kernels the same bits, joined before the sparse attention)
+        static const bool attn_ol_on = [] {
+            const char* v = std::getenv("MAYA_DS4_ATTN_OL");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool ol = attn_ol_on && wp.nrow == 0 && !ma && !l.mtp && NHL > 0 && nm == 1 && !wp.par && !hs &&
+                        T <= kWin && d.st2 != nullptr;   // (DS4_HELPER's work is its own GPU's stream and host
+                                                          // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
         // Engram
         if (l.eg >= 0) {
@@ -23353,6 +23438,7 @@ struct Model::Impl {
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
             if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
         }
+        if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
         Finish fq;
         fq.w = l.q_norm;
         fq.eps = g.eps;
@@ -23368,6 +23454,7 @@ struct Model::Impl {
             qrp.rows = T;
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        if (ol) CK(cudaEventRecord(d.ol_q, s));   // (MAYA_DS4_ATTN_OL: q's norm done, the indexer's i_wq_b may read)
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
@@ -23397,7 +23484,16 @@ struct Model::Impl {
                 }
         }
         if (wp.nrow == 0) {
-            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+            if (ol) {   // (MAYA_DS4_ATTN_OL: the KV / indexer chain on st2 beside the q side's GEMVs above)
+                int nsel[kWin];
+                const void* ckv = nullptr;
+                int ckv_fmt = kKvFp4;
+                CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+                if (!attn_kv(l, mi, d, p0, T, wp, attn_bound(l), err, 0, nsel, ckv, ckv_fmt, d.ol_q)) return false;
+                CK(cudaEventRecord(d.ol_done, d.st2));
+                CK(cudaStreamWaitEvent(s, d.ol_done, 0));
+                if (!attn_out(l, d, p0, T, wp, attn_bound(l), nsel, ckv, ckv_fmt, err)) return false;
+            } else if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
             if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
             if (!multi_put(l, mi, d, wp, err)) return false;
