@@ -1744,7 +1744,7 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
-                 inkling_note: bool = False, quoted_think_end: bool = False):
+                 inkling_note: bool = False, quoted_think_end: bool = False, qwen4: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1773,6 +1773,14 @@ class OutputParser:
         # fence, the current line, and the backticks of the current paragraph
         self.fence, self.line, self.ticks = "", "", 0
         self.malformed: list[str] = []   # the bodies of calls that did not parse (#613), for the server's log
+        # Qwen4 (qwen4moe): its answer read by its rules (qwen4moe_chat.ParseRules) - white space after <think> and
+        # </think> skipped (the prompt's own <think></think> too, thinking off), a <tool_call> ends the reasoning as
+        # </think> does, calls only with tools and only in Qwen's XML form, each value up to "\n</parameter>\n" and
+        # typed by its schema.  Its calls always stream (the final arguments are the streamed ones)
+        self.q4 = qwen4moe_chat.ParseRules(tools) if qwen4 else None
+        self._q4_fresh = bool(qwen4 and thinking)   # (the reasoning's start: its white space is not reasoning)
+        if self.q4 is not None:
+            self.stream_tools, self.lead = True, not thinking
         self._reset_scan()
 
     def _track(self, text: str) -> str:
@@ -1842,13 +1850,16 @@ class OutputParser:
         self.sdeclared = {}
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
+        if self.q4 is not None:      # (Qwen4: the value's end, its kind, the arguments' JSON as streamed)
+            self.vend, self.skind, self.sparts = qwen4moe_chat.VALUE_END, None, []
 
     def _start_call(self, name: str, out: list, args) -> None:
         self.scall = ToolCall(name=name, arguments={})
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
         props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-        self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()}
+        self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()} if self.q4 is None else \
+            self.q4.params(name)
         out.append(Event("tool_start", call=self.scall))
         args("{")
 
@@ -1859,6 +1870,8 @@ class OutputParser:
         def args(s):
             if s:
                 out.append(Event("tool_args", s, call=self.scall))
+                if self.q4 is not None:
+                    self.sparts.append(s)
         while True:
             rest = self.buf[self.sp:]
             if self.ss == "name":
@@ -1873,6 +1886,9 @@ class OutputParser:
                     self._start_call(rest[a + len(FUNC_START):b], out, args)
                     self.sp += b + 1
                     self.ss = "between"
+                elif self.q4 is not None:
+                    self.ss = "bad"     # (Qwen4 calls only in Qwen's form: this one is the answer's text)
+                    return out
                 else:
                     # GLM: the name runs to the first tag (or the line's end); until one has arrived it may go on
                     b = min((i for i in (rest.find("<"), rest.find("\n", len(rest) - len(lead))) if i >= 0),
@@ -1920,9 +1936,14 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
+                        if self.q4 is not None:
+                            self.skind = self.sdeclared.get(pname)
                 elif stripped.startswith("</function>"):
                     args("}")
                     self.sp += len("</function>")
+                    self.ss = "done"
+                elif self.q4 is not None and stripped.startswith(CALL_END):
+                    args("}")           # (Qwen4: the call's end without </function> closes it too)
                     self.ss = "done"
                 else:
                     return out          # a tag still arriving (or trailing text): wait
@@ -1937,14 +1958,14 @@ class OutputParser:
                 end = rest.find(self.vend)
                 if end >= 0:
                     value = rest[:end]
-                    if value.endswith("\n") and not self.glm:
+                    if value.endswith("\n") and not self.glm and self.q4 is None:
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
                     self.sp += end + len(self.vend)
                     self.ss = "between"
                     continue
                 safe = len(rest) - self._hold(rest, (self.vend,))
-                if safe > 0 and rest[safe - 1] == "\n" and not self.glm:   # may be the newline before </parameter>
+                if safe > 0 and rest[safe - 1] == "\n" and not self.glm and self.q4 is None:   # may be the newline before </parameter>
                     safe -= 1
                 if safe > 0:
                     args(json.dumps(rest[:safe])[1:-1])
@@ -1974,6 +1995,12 @@ class OutputParser:
                 if end < 0:
                     return out
                 value = rest[:end]
+                if self.q4 is not None:     # (Qwen4: the value's last newline is its end's; the schema types it)
+                    v = self.q4.value(value[1:] if value.startswith("\n") else value, self.skind)
+                    args(json.dumps(v, ensure_ascii=False))
+                    self.sp += end + len(self.vend)
+                    self.ss = "between"
+                    continue
                 if not self.glm:
                     if value.startswith("\n"):
                         value = value[1:]
@@ -1997,10 +2024,14 @@ class OutputParser:
         tail = ""
         if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
             tail += '"'
+        elif self.ss == "raw" and self.q4 is not None:
+            tail += json.dumps(self.q4.value(self.q4.value_text(self.buf[self.sp:]), self.skind), ensure_ascii=False)
         elif self.ss in ("raw", "jstr"):
             tail += json.dumps(self.buf[self.sp:].strip("\n"))
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
+        if self.q4 is not None:
+            self.sparts.append(tail)
         self.ss = "done"
         return out
 
