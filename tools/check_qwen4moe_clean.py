@@ -36,10 +36,12 @@ ignored), or walks the directory when it is not the top of a git checkout. It fa
                 cmake_language(CALL|EVAL|DEFER) is checked as the code it runs. It names no maya_ or _maya_ variable,
                 option, target or function, in any letter case (plan 4(a)); ENGINE_MAYA_SWITCHES, the top-level
                 switches the engine follows and its own options, are the exceptions. A library found by
-                find_library() is a link outside the allowlist, with one exception: the CMake files directly in
-                a llama.cpp dump tool's directory (DUMP_TOOLS: the oracle and the vision dump tool, standalone
-                builds that are not part of Maya's) link llama.cpp's own libraries (that tool's list), looked up
-                with NO_DEFAULT_PATH under paths outside the repository. Once the
+                find_library() is a link outside the allowlist, with one exception: the CMakeLists.txt directly
+                in a llama.cpp dump tool's directory that calls project() (DUMP_TOOLS: the oracle and the vision
+                dump tool, standalone builds that are not part of Maya's) links llama.cpp's own libraries (that
+                tool's list), looked up with NO_DEFAULT_PATH under paths outside the repository, with
+                target_link_libraries() into the targets it creates; no other clean-set CMake include()s or
+                add_subdirectory()s a dump tool's directory or a file in it. Once the
                 top-level CMakeLists.txt includes cmake/qwen4moe.cmake, the directory-wide settings that the
                 engine's targets inherit from it (and from the CMake files it includes) are checked as well.
   R3 imports    the clean set's Python imports only the standard library, PYTHON_THIRD_PARTY (each with its reason)
@@ -162,9 +164,11 @@ ENGINE_TARGET_PREFIXES = ("q4_", "maya-qwen4moe")
 # follows (MAYA_ENABLE_*, MAYA_BUILD_TESTS) and its own options
 ENGINE_MAYA_SWITCHES = ("MAYA_ENABLE_CUDA", "MAYA_ENABLE_HIP", "MAYA_ENABLE_SYCL", "MAYA_BUILD_TESTS",
                         "MAYA_QWEN4MOE", "MAYA_QWEN4MOE_ONLY")
-# the llama.cpp dump tools: standalone programs linked against llama.cpp c1ba741d, each exempt only for the CMake
-# files directly in its own directory, with the libraries it may link: the oracle (tests/qwen4moe/oracle/README.md)
-# and the vision dump tool (llama.cpp's libmtmd, its image encoder, as well)
+# the llama.cpp dump tools: standalone programs linked against llama.cpp c1ba741d, each exempt only for the
+# CMakeLists.txt directly in its own directory that calls project() (a build of its own), with the libraries it may
+# link, and only into the targets that file creates: the oracle (tests/qwen4moe/oracle/README.md) and the vision
+# dump tool (llama.cpp's libmtmd, its image encoder, as well). No other clean-set CMake may include() or
+# add_subdirectory() a dump tool's directory or a file in it.
 ORACLE_LIBRARIES = ("llama", "ggml", "ggml-base", "ggml-cpu")
 DUMP_TOOLS = {
     "tools/qwen4/oracle": ORACLE_LIBRARIES,
@@ -172,9 +176,20 @@ DUMP_TOOLS = {
 }
 
 
-def dump_tool_libraries(rel):
-    """The libraries the dump tool whose directory holds the CMake file rel may link, or None (not a dump tool)."""
+def dump_tool_libraries(rel, cmds=()):
+    """The libraries the dump tool whose standalone CMakeLists.txt is rel (cmds: its parsed commands) may link, or
+    None: not a CMakeLists.txt directly in a DUMP_TOOLS directory, or one without project()."""
+    if _base(rel) != "CMakeLists.txt" or not any(c.name == "project" for c in cmds):
+        return None
     return DUMP_TOOLS.get(rel.rsplit("/", 1)[0] if "/" in rel else "")
+
+
+def dump_tool_reached(rel):
+    """The DUMP_TOOLS directory that holds the repository path rel (or is it), else None."""
+    for d in DUMP_TOOLS:
+        if rel == d or rel.startswith(d + "/"):
+            return d
+    return None
 
 PYTHON_THIRD_PARTY = {
     "numpy": "arrays for the tools and tests",
@@ -900,6 +915,8 @@ class CMakeEval:
         self.list_dir = list_dir
         self.source_dirs = list(source_dirs)
         self.oracle = oracle  # a dump tool's standalone CMake (DUMP_TOOLS): the libraries it may link, else False
+        self.own_targets = set()  # the targets that dump tool's file creates (add_executable, add_library)
+        self.link_ok = False  # inside target_link_libraries() on one of them: its libraries may be linked
 
     def lookup(self, name):
         if name in self.vars:
@@ -1218,7 +1235,7 @@ class LinkChecker:
         kind, names, paths, nodefault = _found(m)
         shown = ", ".join(names) or "(no name)"
         outside = paths and all(self.outside(p, ev) for p in paths)
-        if ev.oracle and kind == "library" and nodefault and names and outside and \
+        if ev.oracle and ev.link_ok and kind == "library" and nodefault and names and outside and \
                 all(n in ev.oracle or n in _PLAIN_LIBS for n in names):
             return None
         if not ev.oracle and names and all(n in _PLAIN_LIBS for n in names) and (outside or not paths):
@@ -1226,7 +1243,7 @@ class LinkChecker:
         if ev.oracle:
             return (f"links {shown}, found by find_{kind}(): this dump tool links only llama.cpp's libraries "
                     f"({', '.join(ev.oracle)}), looked up with NO_DEFAULT_PATH under paths outside the "
-                    "repository")
+                    "repository, with target_link_libraries() into a target its own CMakeLists.txt creates")
         return f"links {shown}, found by find_{kind}(): the engine links only its own targets and the allowlist"
 
     def outside(self, p, ev):
@@ -1425,9 +1442,11 @@ def check_engine_cmake(repo, scan, texts, rep, links, legacy_functions):
         own.update(c.args[0][0].lower() for c in parsed[rel] if c.name in ("function", "macro") and c.args)
     ctx = _EngineCMake(repo, links, legacy_functions, own)
     for rel, cmds in parsed.items():
-        oracle = dump_tool_libraries(rel) or False
+        oracle = dump_tool_libraries(rel, cmds) or False
         sdirs = [_abs_dir(rel)] if _base(rel) == "CMakeLists.txt" else [REPO_MARK] + lists_dirs
         ev = CMakeEval(_abs_dir(rel), sdirs, oracle=oracle)
+        if oracle:
+            ev.own_targets = {c.args[0][0] for c in cmds if c.name in ("add_executable", "add_library") and c.args}
         for cmd in cmds:
             ev.update(cmd)
             for why in _engine_command_problems(ctx, ev, cmd):
@@ -1465,8 +1484,13 @@ def _engine_command_problems(ctx, ev, cmd, depth=0):
     if n == "target_precompile_headers":
         out.append("target_precompile_headers() force-includes headers; the engine includes them explicitly")
     if n in ("target_link_libraries", "link_libraries"):
-        for v in ev.flat(a[1:] if n == "target_link_libraries" else a):
-            out.append(links.item(v, ev))
+        # a dump tool's libraries go only into a target its own file creates (never link_libraries())
+        ev.link_ok = bool(ev.oracle) and n == "target_link_libraries" and bool(a) and a[0][0] in ev.own_targets
+        try:
+            for v in ev.flat(a[1:] if n == "target_link_libraries" else a):
+                out.append(links.item(v, ev))
+        finally:
+            ev.link_ok = False
     elif n in ("target_link_options", "add_link_options"):
         for v in ev.flat(a[1:] if n == "target_link_options" else a):
             out.extend(links.flag(t, ev) for t in v.split())
@@ -1508,13 +1532,19 @@ def _engine_command_problems(ctx, ev, cmd, depth=0):
         for v in ev.values(a[0]):
             if "/" in v or v.lower().endswith(".cmake"):
                 out.append(cmake_path_problem(repo, v, "cmake", ev))
+                out.append(_dump_tool_load(ev, v, n))
             else:
                 hits = _repo_cmake_named(repo, {v + ".cmake"})
                 if hits:
                     out.append(f"include({v}) loads {hits[0]}, a CMake module from outside the clean set")
+                tools = [r for r in repo.files if _base(r) == v + ".cmake" and dump_tool_reached(r)]
+                if tools:
+                    out.append(f"include({v}) may load {tools[0]}, a file of a llama.cpp dump tool: the engine's "
+                               "CMake never loads a dump tool's build")
     elif n == "add_subdirectory" and a:
         for v in ev.values(a[0]):
             out.append(cmake_path_problem(repo, v, "subdir", ev))
+            out.append(_dump_tool_load(ev, v, n))
     elif n == "find_package" and a:
         pkg = a[0][0]
         hits = _repo_cmake_named(repo, {f"Find{pkg}.cmake", f"{pkg}Config.cmake", f"{pkg.lower()}-config.cmake"})
@@ -1533,6 +1563,21 @@ def _engine_command_problems(ctx, ev, cmd, depth=0):
     elif n == "cmake_language" and a and depth < 4:
         out.extend(_cmake_language_problems(ctx, ev, cmd, depth))
     return [w for w in out if w]
+
+
+def _dump_tool_load(ev, v, what):
+    """None, or the reason an include() or add_subdirectory() argument v loads a llama.cpp dump tool's CMake: in the
+    loading file's scope (include) or with its targets in the build (add_subdirectory), the dump tool's exemption
+    would reach the engine."""
+    if _FIND_RE.search(v) or "\x01" in v:
+        return None  # cmake_path_problem reports what it cannot resolve
+    for p in ev.absolute(v):
+        rel = repo_rel(p)
+        d = dump_tool_reached(rel) if rel else None
+        if d:
+            return (f"{what}() loads {rel}, in the llama.cpp dump tool {d}: a dump tool is a standalone build that "
+                    "the engine's CMake never loads")
+    return None
 
 
 def _file_command_problems(ctx, ev, a):

@@ -480,6 +480,50 @@ def check_dir(root, quiet=False):
         if st is not None:
             d = max_abs_diff(st["logits"].array(), st["logits_continue"].array())
             res("%s state restore = continue" % v, d == 0.0, "max |diff| %.3g over %d steps" % (d, st["logits"].dims[0]))
+        # long: the prompt and a second turn in one call; causal, so its first rows follow the batch run
+        tol = BATCH_DECODE_TOL.get(v, 1e-4)
+        lg = get("long")
+        if lg is not None:
+            lt, ll = lg["tokens"].tolist(), lg["logits"].array()
+            ok = lg["process_sizes"].tolist() == [len(lt)] and lg["positions"].tolist() == list(range(len(lt))) \
+                and ll.shape[0] == len(lt)
+            detail = "%d tokens in one call" % len(lt)
+            if b is not None and b["logits"].dims[0] == len(b["tokens"].tolist()):
+                bt, lb = b["tokens"].tolist(), b["logits"].array()
+                d = max_abs_diff(ll[:len(bt)], lb)
+                ok = ok and lt[:len(bt)] == bt and d <= tol * max(1.0, float(_np.abs(lb).max()))
+                detail += "; rows 0..%d (the batch prompt) vs batch: max |diff| %.3g" % (len(bt) - 1, d)
+            res("%s long = batch on the prompt" % v, ok, detail)
+            for r in [r for r in lg.values() if r.name.startswith("indexer_sel")]:
+                res("%s long %s" % (v, r.name), *_check_selection(lg, r))
+        # cut: the rows before the cut are the long prompt's, the tail after it equals the run without the cut
+        ct = get("cut")
+        if ct is not None:
+            pos, sizes = ct["positions"].tolist(), ct["process_sizes"].tolist()
+            n_before, cut = ct["cut_calls"].tolist()[0], ct["cut_pos"].tolist()[0]
+            n_pre = sum(sizes[:n_before])
+            lc, ls = ct["logits"].array(), ct["logits_straight"].array()
+            ok = 0 < cut < n_pre < len(pos) and pos[:n_pre] == list(range(n_pre)) and \
+                pos[n_pre:] == list(range(cut, cut + len(pos) - n_pre)) and lc.shape[0] == len(pos) and \
+                ls.shape[0] == len(pos) - n_pre
+            d = max_abs_diff(lc[n_pre:], ls) if ok else math.inf
+            detail = "cut at %d after %d calls %s (n_rs_seq %d): %d rows after it vs the run without the cut: " \
+                     "max |diff| %.3g" % (cut, n_before, sizes[:n_before], ct["cfg.n_rs_seq"].tolist()[0],
+                                          len(pos) - n_pre, d)
+            ok = ok and d == 0.0
+            if ok and lg is not None:
+                ll = lg["logits"].array()
+                same = ct["tokens"].tolist()[:n_pre] == lg["tokens"].tolist()[:n_pre]
+                d = max_abs_diff(lc[:n_pre], ll[:n_pre])
+                ok = same and d <= tol * max(1.0, float(_np.abs(ll[:n_pre]).max()))
+                detail += "; rows 0..%d vs long: max |diff| %.3g" % (n_pre - 1, d)
+            res("%s cut tail = straight" % v, ok, detail)
+            # the QSA records of the tail's first call: one indexer_score and one indexer_top_k per QSA layer
+            qsa = [r for r in ct.values() if r.name.startswith(("indexer_score-", "indexer_top_k-"))]
+            n_first = sizes[n_before] if n_before < len(sizes) else -1
+            n_sc = sum(1 for r in qsa if r.name.startswith("indexer_score-"))
+            ok = n_sc > 0 and 2 * n_sc == len(qsa) and all(r.array().shape[0] == n_first for r in qsa)
+            res("%s cut tail QSA records" % v, ok, "%d layers, %d rows (the tail's first call)" % (n_sc, n_first))
         mt = get("mtp")
         if mt is not None:
             h = mt["mtp_h_in"].array()
@@ -536,12 +580,14 @@ def cmd_check(args):
 # regeneration
 
 FULL_RUNS = "batch,decode,chunked,seq2,mtp,state"
+# the files whose QSA drops pools also get the 64-token prompt (long) and a cut inside a QSA pool (cut)
+QSA_RUNS = FULL_RUNS + ",long,cut"
 # variant -> (runs, intermediates); the wide file and its quantised copies store the batch logits at the probes only
 VARIANTS = [
     ("q4tiny-full", FULL_RUNS, "compact"),
     ("q4tiny-split", FULL_RUNS, "none"),
-    ("q4tiny-sparse", FULL_RUNS, "compact"),
-    ("q4tiny-conv", FULL_RUNS, "compact"),   # BF16 with the converter's F32 rules, QSA top_k 8
+    ("q4tiny-sparse", QSA_RUNS, "compact"),
+    ("q4tiny-conv", QSA_RUNS, "compact"),    # BF16 with the converter's F32 rules, QSA top_k 8
     ("q4tiny-fp8", FULL_RUNS, "compact"),    # F8_E4M3 PLE table and its scale
 ]
 WIDE_QUANTS = ["Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K",

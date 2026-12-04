@@ -13,6 +13,11 @@
 //   seq2     two sequences (ids 0 and 1, different tokens) in one batch, then single-token steps on both
 //   mtp      the MTP head in a LLAMA_CONTEXT_TYPE_MTP context, fed the way common/speculative.cpp (draft-mtp) feeds it
 //   state    llama_state_seq_get_data after a one-ubatch prefill, restored into a fresh context, 4 more decodes
+//   long     a 64-token prompt (the 40 and a second turn) in one ubatch, logits at every position; with
+//            --intermediates, the records of every position (MoE router, QSA selection, PLE)
+//   cut      a draft of 8 tokens after a prefill of 40, then llama_memory_seq_rm with the cut inside a QSA pool
+//            (n_rs_seq 8: llama.cpp's rollback of the last ubatch), and other tokens; also the same tokens without the
+//            cut in a fresh context; the QSA records (indexer_score, indexer_top_k) of the tail's first call
 // and, with --tokenize, the tokenizer cases as JSON. tests/qwen4moe/oracle/README.md documents every record.
 //
 // With --prompt-ids NAME=FILE (any qwen4exp file, e.g. the real model; tests/qwen4moe/real_oracle/README.md) it
@@ -42,6 +47,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -79,6 +85,33 @@ constexpr int k_batch_cap      = 64;  // n_batch = n_ubatch of every context exc
 
 // tokens decoded after the state restore: <|im_end|> \n <|im_start|> user, at positions 40..43
 const std::vector<llama_token> k_state_tail = { 558, 198, 557, 84 };
+
+// the long run: the prompt and a second turn, 64 tokens (n_batch), so that QSA drops most visible pools (16 of them
+// at the last position, against the 2 a layer keeps in q4tiny-sparse and q4tiny-conv)
+const char * const k_long_more_text = "<|im_end|>\n<|im_start|>user\nWhy?<|im_end|>\n<|im_start|>assistant\nBecause";
+const std::vector<llama_token> k_long_more = {
+    558, 198, 557, 84, 326, 198, 54, 71, 88, 30, 558, 198, 557, 289, 395, 443, 198, 33, 68, 66, 64, 84, 82, 68,
+};
+
+// the cut run: in a context with n_rs_seq k_cut_rs, the long prompt's first k_cut_prefill tokens in one call and its
+// next k_cut_draft in one call (a draft, as speculative decoding feeds it), then llama_memory_seq_rm(mem, 0,
+// k_cut_pos, -1): the cut keeps 40 and 41 of the pool of cells 40..43 (ratio 4), whose pooled key the tail then
+// completes with other tokens (42 and 43 both differ from the draft's 557 84). The tail is decoded in calls of
+// k_cut_tail_sizes; the first call's QSA records (indexer_score, indexer_top_k) are kept: rows 43..47 see pool 10,
+// row 47 also pool 11, both rebuilt after the cut.
+constexpr int      k_cut_prefill = 40;
+constexpr int      k_cut_draft   = 8;
+constexpr int      k_cut_pos     = 42;
+constexpr uint32_t k_cut_rs      = 8;
+const char * const k_cut_tail_text = "Yes!<|im_end|>\n<|im_start|>user";
+const std::vector<llama_token> k_cut_tail = { 56, 344, 0, 558, 198, 557, 84, 326 };
+const std::vector<int> k_cut_tail_sizes = { 6, 1, 1 };
+
+std::vector<llama_token> long_prompt() {
+    std::vector<llama_token> v = k_prompt;
+    v.insert(v.end(), k_long_more.begin(), k_long_more.end());
+    return v;
+}
 
 // positions kept in batch_probe.q4o (and in the batch logits of --logit-rows probe): the first token, the token after
 // the EOS (its PLE window is cut; in q4tiny-sparse QSA already drops pools there) and the last token (its own pool
@@ -205,7 +238,7 @@ struct settings {
     std::string        model;
     std::string        out;
     std::string        tokenize_out;
-    std::vector<std::string> runs = { "batch", "decode", "chunked", "seq2", "mtp", "state" };
+    std::vector<std::string> runs = { "batch", "decode", "chunked", "seq2", "mtp", "state", "long", "cut" };
     std::string        intermediates = "none";  // none | compact | all
     std::string        logit_rows    = "all";   // all | probe (batch run only)
     std::vector<int>   probes        = k_default_probes;
@@ -242,9 +275,10 @@ void usage() {
         "                         DIR/NAME.dump.q4o: one record per tensor name, dims [positions, ...]\n"
         "  --free                 skip the check of the fixed prompt ids (--tokenize on another vocabulary)\n"
         "options:\n"
-        "  --runs LIST            comma list of batch,decode,chunked,seq2,mtp,state (default: all; mtp is skipped\n"
-        "                         for a file without an MTP block)\n"
-        "  --intermediates MODE   none (default) | compact | all: eval-callback tensors of the batch run\n"
+        "  --runs LIST            comma list of batch,decode,chunked,seq2,mtp,state,long,cut (default: all; mtp is\n"
+        "                         skipped for a file without an MTP block)\n"
+        "  --intermediates MODE   none (default) | compact | all: eval-callback tensors of the batch run (the long\n"
+        "                         run keeps those of every position with compact or all)\n"
         "  --probe LIST           positions kept in batch_probe.q4o (default 0,17,39)\n"
         "  --logit-rows MODE      all (default) | probe: logits rows stored by the batch run\n"
         "  --threads N            default 2\n"
@@ -394,7 +428,8 @@ settings parse_args(int argc, char ** argv) {
         }
     }
     for (const auto & r : s.runs) {
-        if (r != "batch" && r != "decode" && r != "chunked" && r != "seq2" && r != "mtp" && r != "state") {
+        if (r != "batch" && r != "decode" && r != "chunked" && r != "seq2" && r != "mtp" && r != "state" && r != "long" &&
+            r != "cut") {
             fail("unknown run '%s'", r.c_str());
         }
     }
@@ -437,7 +472,8 @@ bool is_graph_name(const char * name) {
 }
 
 struct collector {
-    std::string mode;  // compact | all
+    std::string mode;  // compact | all | rows (the k_compact_rows names only: the long run) | qsa (the cut's tail)
+    bool        on = true;  // off: nothing is taken (the cut run collects one call only)
 
     std::vector<q4o::record>  items;    // in evaluation order, names not yet made unique
     std::set<std::string>     skipped;  // graph names left out, with the reason
@@ -451,12 +487,18 @@ struct collector {
     std::vector<int> keep;
 
     bool wants(const ggml_tensor * t) {
-        if (!active || !is_graph_name(t->name)) {
+        if (!on || !active || !is_graph_name(t->name)) {
             return false;
         }
         const std::string base = base_name(t->name);
+        if (mode == "qsa" && base != "indexer_score" && base != "indexer_top_k") {
+            return false;
+        }
         if (mode == "compact" && !k_compact_rows.count(base) && !k_compact_probe.count(base) &&
             !(slice && k_free_extra.count(base))) {
+            return false;
+        }
+        if (mode == "rows" && !k_compact_rows.count(base)) {
             return false;
         }
         if (t->op == GGML_OP_RMS_NORM) {
@@ -585,13 +627,13 @@ llama_model * load_model(const settings & s, bool load_mtp) {
 }
 
 llama_context * make_ctx(llama_model * m, const settings & s, uint32_t n_batch, uint32_t n_seq,
-                         llama_context_type type, collector * col, llama_context * other) {
+                         llama_context_type type, collector * col, llama_context * other, uint32_t n_rs = 0) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx                 = s.n_ctx;
     cp.n_batch               = n_batch;
     cp.n_ubatch              = n_batch;
     cp.n_seq_max             = n_seq;
-    cp.n_rs_seq              = 0;
+    cp.n_rs_seq              = n_rs;  // 0 except in the cut run
     cp.n_outputs_max         = 0;  // n_batch
     cp.n_outputs_max_per_seq = 0;  // n_outputs_max
     cp.n_threads             = s.threads;
@@ -741,8 +783,23 @@ void check_fixed_tokens(const llama_model * m) {
     if (tokenize(vocab, k_seq1_text, false, true) != k_seq1) {
         fail("the model's tokenizer does not turn the seq2 text into the fixed seq 1 ids");
     }
+    if (tokenize(vocab, std::string(k_prompt_text) + k_long_more_text, false, true) != long_prompt()) {
+        fail("the model's tokenizer does not turn the long prompt's text into the fixed long prompt ids");
+    }
+    if (tokenize(vocab, k_cut_tail_text, false, true) != k_cut_tail) {
+        fail("the model's tokenizer does not turn the cut tail's text into its fixed ids");
+    }
     if (k_prompt[k_prompt_eos_pos] != 558 || k_prompt[k_prompt_image_pos] != 568) {
         fail("internal: the prompt lost its EOS or image token");
+    }
+    if ((int) long_prompt().size() > k_batch_cap || k_cut_prefill + k_cut_draft > (int) long_prompt().size() ||
+        k_cut_pos <= k_cut_prefill || k_cut_pos >= k_cut_prefill + k_cut_draft || k_cut_draft > (int) k_cut_rs + 1 ||
+        std::accumulate(k_cut_tail_sizes.begin(), k_cut_tail_sizes.end(), 0) != (int) k_cut_tail.size()) {
+        fail("internal: the long prompt or the cut constants do not fit");
+    }
+    // the tail must change the cell the cut falls on, else that cell is the draft's again
+    if (k_cut_tail[0] == long_prompt()[k_cut_pos] || k_cut_tail[1] == long_prompt()[k_cut_pos + 1]) {
+        fail("internal: the cut tail starts with the draft's tokens");
     }
     // the PLE EOS is either the tokenizer EOS 558 (the window is cut after position 16) or, as in the real files,
     // the padding id <|endoftext|> (q4tiny-conv: the fixed prompt then has no PLE EOS and 558 cuts nothing)
@@ -753,8 +810,10 @@ void check_fixed_tokens(const llama_model * m) {
             std::atoi(pad) != std::atoi(buf)) {
             fail("the file's PLE EOS id is %s: the fixed prompt assumes 558 or the padding id", buf);
         }
-        if (std::find(k_prompt.begin(), k_prompt.end(), (llama_token) std::atoi(buf)) != k_prompt.end()) {
-            fail("internal: the prompt holds the padding id %s", buf);
+        const std::vector<llama_token> lp = long_prompt();
+        if (std::find(lp.begin(), lp.end(), (llama_token) std::atoi(buf)) != lp.end() ||
+            std::find(k_cut_tail.begin(), k_cut_tail.end(), (llama_token) std::atoi(buf)) != k_cut_tail.end()) {
+            fail("internal: the prompt, the long prompt or the cut tail holds the padding id %s", buf);
         }
     }
 }
@@ -817,14 +876,16 @@ bool slice_rows(q4o::record & r, uint64_t n_tokens, const std::vector<int> & pro
 // ---------------------------------------------------------------------------------------------------------------------
 // runs
 
-// the prompt in one ubatch with logits at every position; col != nullptr records the eval-callback tensors
-std::vector<float> batch_logits(const settings & s, llama_model * m, collector * col) {
+// the prompt (or the given tokens) in one ubatch with logits at every position; col != nullptr records the
+// eval-callback tensors
+std::vector<float> batch_logits(const settings & s, llama_model * m, collector * col,
+                                const std::vector<llama_token> & toks = k_prompt) {
     const int nv = n_vocab_of(m);
     llama_context * ctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, col, nullptr);
     llama_batch_ext * b = llama_batch_ext_init(ctx);
     std::vector<entry> es;
-    for (size_t i = 0; i < k_prompt.size(); ++i) {
-        es.push_back({ k_prompt[i], (llama_pos) i, 0, true, nullptr });
+    for (size_t i = 0; i < toks.size(); ++i) {
+        es.push_back({ toks[i], (llama_pos) i, 0, true, nullptr });
     }
     const auto idx = process(ctx, b, es, 0);
     std::vector<float> logits;
@@ -1213,6 +1274,186 @@ void run_state(const settings & s, llama_model * m) {
     llama_batch_ext_free(ba);
     llama_free(a);
     write_dump(s, "state", f);
+}
+
+// the long prompt in one ubatch with logits at every position; with --intermediates (compact or all) the records of
+// k_compact_rows at every position. Its first 40 tokens are the prompt, so those rows follow the batch run (causal).
+void run_long(const settings & s, llama_model * m, const std::vector<float> & batch_ref) {
+    const int nv = n_vocab_of(m);
+    const std::vector<llama_token> toks = long_prompt();
+    const int T = (int) toks.size();
+
+    const std::vector<float> logits = batch_logits(s, m, nullptr, toks);
+    if (!all_finite(logits)) {
+        fail("long: non-finite logits");
+    }
+    if (!batch_ref.empty() && batch_ref.size() <= logits.size()) {
+        const std::vector<float> head(logits.begin(), logits.begin() + (ptrdiff_t) batch_ref.size());
+        std::printf("  long: rows 0..%zu vs batch, max |logit diff| = %.3g\n", k_prompt.size() - 1,
+                    max_abs_diff(head, batch_ref));
+    }
+
+    q4o::file f;
+    f.add_i32("tokens", { u64(T) }, toks);
+    f.add_i32("positions", { u64(T) }, iota_i32(T));
+    f.add_i32("process_sizes", { 1 }, std::vector<int32_t>{ T });
+    f.add_i32("logit_positions", { u64(T) }, iota_i32(T));
+    f.add_f32("logits", { u64(T), u64(nv) }, logits);
+    if (s.intermediates != "none") {
+        collector col;
+        col.mode = "rows";
+        const std::vector<float> logits_cb = batch_logits(s, m, &col, toks);
+        col.make_names_unique();
+        const double d = max_abs_diff(logits_cb, logits);
+        std::printf("  long: eval callback on vs off, max |logit diff| = %.3g\n", d);
+        if (d != 0.0) {
+            fail("long: the eval callback changed the logits (max diff %.3g)", d);
+        }
+        for (auto & r : col.items) {
+            f.records.push_back(std::move(r));
+        }
+    }
+    llama_context * ctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    add_cfg(f, s, ctx, k_batch_cap, 1);
+    llama_free(ctx);
+    write_dump(s, "long", f);
+}
+
+// the cut, in contexts with n_rs_seq k_cut_rs: long[0..40) and the draft long[40..48) in two calls, then
+// llama_memory_seq_rm(mem, 0, 42, -1) inside the pool of cells 40..43, then the tail at 42.. in calls of
+// k_cut_tail_sizes. llama.cpp's recurrent memory refuses a partial seq_rm without n_rs_seq (rs_max 0); with it, it
+// takes back up to n-1 tokens of a last ubatch of n <= n_rs_seq + 1 tokens. The same tokens are also fed without the
+// cut in a fresh context (long[0..40), long[40..42), the tail): logits_straight, the tail's rows there. Both contexts
+// collect the QSA records of the tail's first call (the eval callback is on only there, in both); they must agree bit
+// for bit: llama.cpp rebuilds the pooled keys the cut made stale.
+void run_cut(const settings & s, llama_model * m, const std::vector<float> & batch_ref) {
+    const int nv = n_vocab_of(m);
+    const std::vector<llama_token> lp = long_prompt();
+
+    struct fed {
+        std::vector<int32_t> toks, poss, sizes;
+        std::vector<float>   logits;
+    };
+    auto feed = [&](llama_context * ctx, llama_batch_ext * b, fed & out, const llama_token * ids, int pos0,
+                    const std::vector<int> & sizes) {
+        int i = 0;
+        for (int n_call : sizes) {
+            std::vector<entry> es;
+            for (int j = 0; j < n_call; ++j) {
+                es.push_back({ ids[i + j], pos0 + i + j, 0, true, nullptr });
+            }
+            for (int32_t k : process(ctx, b, es, 0)) {
+                append_logits(ctx, k, nv, out.logits);
+            }
+            for (const auto & e : es) {
+                out.toks.push_back(e.id);
+                out.poss.push_back(e.pos);
+            }
+            out.sizes.push_back(n_call);
+            i += n_call;
+        }
+    };
+    auto new_ctx = [&](collector * col) {
+        llama_context * ctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, col, nullptr, k_cut_rs);
+        if (llama_n_rs_seq(ctx) != k_cut_rs) {
+            fail("cut: the context runs with n_rs_seq %u, not %u", llama_n_rs_seq(ctx), k_cut_rs);
+        }
+        return ctx;
+    };
+    const int n_first = k_cut_tail_sizes[0];
+    auto feed_tail = [&](llama_context * ctx, llama_batch_ext * b, fed & out, collector & col) {
+        col.on = true;
+        feed(ctx, b, out, k_cut_tail.data(), k_cut_pos, { n_first });
+        col.on = false;
+        feed(ctx, b, out, k_cut_tail.data() + n_first, k_cut_pos + n_first,
+             std::vector<int>(k_cut_tail_sizes.begin() + 1, k_cut_tail_sizes.end()));
+        col.make_names_unique();
+    };
+    collector col, col2;
+    col.mode = col2.mode = "qsa";
+    col.on = col2.on = false;
+
+    // with the cut
+    llama_context *   ctx = new_ctx(&col);
+    llama_batch_ext * b   = llama_batch_ext_init(ctx);
+    fed               cut;
+    feed(ctx, b, cut, lp.data(), 0, { k_cut_prefill, k_cut_draft });
+    const int32_t  n_calls_before = (int32_t) cut.sizes.size();
+    llama_memory_t mem            = llama_get_memory(ctx);
+    if (!llama_memory_seq_rm(mem, 0, k_cut_pos, -1)) {
+        fail("cut: llama_memory_seq_rm(mem, 0, %d, -1) refused the cut", k_cut_pos);
+    }
+    if (llama_memory_seq_pos_max(mem, 0) != k_cut_pos - 1) {
+        fail("cut: after the cut sequence 0 ends at %d, not %d", llama_memory_seq_pos_max(mem, 0), k_cut_pos - 1);
+    }
+    feed_tail(ctx, b, cut, col);
+
+    // without it
+    llama_context *   ctx2 = new_ctx(&col2);
+    llama_batch_ext * b2   = llama_batch_ext_init(ctx2);
+    fed               straight;
+    feed(ctx2, b2, straight, lp.data(), 0, { k_cut_prefill, k_cut_pos - k_cut_prefill });
+    const size_t n_pre = straight.logits.size();
+    feed_tail(ctx2, b2, straight, col2);
+    const std::vector<float> tail_straight(straight.logits.begin() + (ptrdiff_t) n_pre, straight.logits.end());
+    if (!all_finite(cut.logits) || !all_finite(tail_straight)) {
+        fail("cut: non-finite logits");
+    }
+    // the QSA records of the tail's first call: one indexer_score and one indexer_top_k per QSA layer, n_first rows,
+    // the same bits with and without the cut
+    int n_score = 0, n_topk = 0;
+    for (const auto & r : col.items) {
+        const std::string base = base_name(r.name);
+        n_score += base == "indexer_score" ? 1 : 0;
+        n_topk += base == "indexer_top_k" ? 1 : 0;
+        if (r.name.find('#') != std::string::npos || r.dims.size() != 2 || r.dims[0] != (uint64_t) n_first) {
+            fail("cut: the tail's record %s is not one [%d, n] record of its layer", r.name.c_str(), n_first);
+        }
+    }
+    if (n_score == 0 || n_score != n_topk) {
+        fail("cut: the tail's first call gave %d indexer_score and %d indexer_top_k records", n_score, n_topk);
+    }
+    bool same_qsa = col.items.size() == col2.items.size();
+    for (size_t i = 0; same_qsa && i < col.items.size(); ++i) {
+        same_qsa = col.items[i].name == col2.items[i].name && col.items[i].dims == col2.items[i].dims &&
+                   col.items[i].data == col2.items[i].data;
+    }
+    std::printf("  cut: the tail's QSA records (%d layers, positions %d..%d) %s without the cut\n", n_score, k_cut_pos,
+                k_cut_pos + n_first - 1, same_qsa ? "equal the ones" : "DIFFER from the ones");
+    if (!same_qsa) {
+        fail("cut: llama.cpp's QSA records of the tail differ with and without the cut");
+    }
+
+    const size_t             n_tail = k_cut_tail.size();
+    const std::vector<float> tail_cut(cut.logits.end() - (ptrdiff_t) (n_tail * (size_t) nv), cut.logits.end());
+    std::printf("  cut: the tail after the cut vs without it, max |logit diff| = %.3g\n",
+                max_abs_diff(tail_cut, tail_straight));
+    if (!batch_ref.empty() && batch_ref.size() == (size_t) k_cut_prefill * (size_t) nv) {
+        const std::vector<float> head(cut.logits.begin(), cut.logits.begin() + (ptrdiff_t) batch_ref.size());
+        std::printf("  cut: rows 0..%d (n_rs_seq %u) vs batch, max |logit diff| = %.3g\n", k_cut_prefill - 1, k_cut_rs,
+                    max_abs_diff(head, batch_ref));
+    }
+
+    const size_t N = cut.toks.size();
+    q4o::file    f;
+    f.add_i32("tokens", { u64(N) }, cut.toks);
+    f.add_i32("positions", { u64(N) }, cut.poss);
+    f.add_i32("process_sizes", { u64(cut.sizes.size()) }, cut.sizes);
+    add_scalar(f, "cut_calls", n_calls_before);
+    add_scalar(f, "cut_pos", k_cut_pos);
+    f.add_f32("logits", { u64(N), u64(nv) }, cut.logits);
+    f.add_f32("logits_straight", { u64(n_tail), u64(nv) }, tail_straight);
+    for (auto & r : col.items) {
+        f.records.push_back(std::move(r));
+    }
+    add_cfg(f, s, ctx, k_batch_cap, 1);
+    add_scalar(f, "cfg.n_rs_seq", (int32_t) llama_n_rs_seq(ctx));
+
+    llama_batch_ext_free(b2);
+    llama_free(ctx2);
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    write_dump(s, "cut", f);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1850,7 +2091,8 @@ int main(int argc, char ** argv) {
     }
 
     std::vector<float> ref;
-    if (has_run(s, "batch") || has_run(s, "seq2") || has_run(s, "mtp") || has_run(s, "decode") || has_run(s, "chunked")) {
+    if (has_run(s, "batch") || has_run(s, "seq2") || has_run(s, "mtp") || has_run(s, "decode") || has_run(s, "chunked") ||
+        has_run(s, "long") || has_run(s, "cut")) {
         if (has_run(s, "batch")) {
             run_batch(s, m, ref);
         } else {
@@ -1870,6 +2112,12 @@ int main(int argc, char ** argv) {
     }
     if (has_run(s, "state")) {
         run_state(s, m);
+    }
+    if (has_run(s, "long")) {
+        run_long(s, m, ref);
+    }
+    if (has_run(s, "cut")) {
+        run_cut(s, m, ref);
     }
     llama_model_free(m);
 

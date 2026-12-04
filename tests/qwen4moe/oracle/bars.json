@@ -1,25 +1,22 @@
 {
   "about": "Project Maya - qwen4moe: the bars of tests/qwen4moe/test_oracle.cpp, the CPU reference (src/qwen4moe/q4_ref.cpp) against the llama.cpp dumps of this directory, teacher-forced (docs/QWEN4MOE_PLAN.md 3.2 and section 5). Specification: llama.cpp PR #33626 (commit c1ba741d), MIT.",
   "format": "q4oracle-bars-1",
-  "metrics": "Per comparison: rel = max |ref - oracle| / max |oracle| and nmse = sum (ref - oracle)^2 / sum oracle^2 over its values. A group's bar holds for each of its comparisons: logits/<weight type>[+kv_<cache type>][+fa], mtp/F32, hidden/F32, and act/<name> for every intermediate of batch.q4o and batch_probe.q4o under its llama.cpp name.",
+  "metrics": "Per comparison: rel = max |ref - oracle| / max |oracle| and nmse = sum (ref - oracle)^2 / sum oracle^2 over its values. A group's bar holds for each of its comparisons: logits/<weight type>[+kv_<cache type>][+fa], mtp/F32, hidden/F32, and act/<name> for every intermediate of batch.q4o and batch_probe.q4o under its llama.cpp name. The long and cut runs (sparse, conv: the 64-token prompt) have act groups of their own, act/[<class>/]<name>+long (cut: the QSA scores of its tail's first call), so that their longer rows do not loosen the batch bars; their logits fall in the groups of their weight class.",
   "margin": "Each bar is 4x the worst value measured in its group (test_oracle --measure on these dumps; reference built with -O3 -ffp-contract=off, x86-64) over two machines, rounded up to two significant digits; a measured 0 (a lookup) keeps a bar of 0. First machine: GCC 13.3. Second machine: glibc 2.43, GCC 13 and GCC 15.2 giving the same values; there the F32 groups measure up to about 2.3x the first machine's values with the same engine, dumps and models (rounding-level differences of the platform, likely its math library, not of the compiler), the quantized groups the same. \"measured\" holds the worst value over both machines, where it was seen (tagged \"second machine\" when it comes from there) and the number of comparisons in the group.",
   "top1_margin": 0.001,
   "top1_rule": "The top-1 token must agree wherever the oracle's top-1/top-2 margin is above top1_margin (the plan's 1e-3, section 5), in every logits comparison.",
   "plan_rel_f32": 0.0001,
   "plan_rel_rule": "Logits of F32 or F16 weights with an F32 cache (groups logits/F32, logits/F16, mtp/F32) must also meet rel <= plan_rel_f32 (plan 3.2).",
   "moe_tie_rel": 0.00014,
-  "moe_tie_rel_by": {
-    "F32+kv_q8_0+fa": 0.26
-  },
   "qsa_tie_rel": {
     "f32": 0.00012
   },
   "mtp_tie_gap": 0.001,
   "tie_rules": {
-    "moe_tie_rel": "MoE expert choices must be equal sets except for experts whose oracle probability is within moe_tie_rel x the k-th probability. A rounding flip needs the two probabilities within the sum of their errors, 2 x rel x max p; measured: rel 7.95e-7 (act/ffn_moe_probs), max p / k-th p at most 21.7 (sparse), so 3.45e-5 of the k-th; set to 4x, rounded up. No dump has a near-tie: the closest gap at the cut is 3.4e-4 of the k-th probability.",
+    "moe_tie": "MoE expert choices (ffn_moe_topk) must hold k distinct experts on both sides and be equal sets, except at a swap at the cut: as many experts in one set only as in the other (at least one), each with an oracle probability within 2 x rel x max p of the k-th probability (absolute, per row), where rel is the bar of the row's router group (act/[<class>/]ffn_moe_probs[<settings>][+long], 4x its worst measured error) and max p the row's largest probability: a rounding flip needs the two probabilities within the sum of their errors. The one swap in the dumps: q4tiny-sparse batch_kvq8_0 layer 5 row 28, k-th 0.08827 and the swapped 0.08821 (a gap of 6.2e-5, 7.06e-4 of the k-th), window 2 x 0.0059 x 0.2108 = 0.0025; the next expert, 0.06699, is outside it.",
+    "moe_tie_rel": "The MTP catch-up's near-tie for F32 and F16 weights (mtp_tie_gap), as a fraction of the k-th probability: a rounding flip needs the two probabilities within the sum of their errors, 2 x rel x max p; measured: rel 7.95e-7 (act/ffn_moe_probs), max p / k-th p at most 21.7 (sparse), so 3.45e-5 of the k-th; set to 4x, rounded up.",
     "qsa_tie_rel": "QSA selections must be equal pool sets except for pools whose oracle score is within qsa_tie_rel[K cache type] x the k-th score; at such a step the reference keeps the oracle's pools (ref_engine::set_qsa_select). Measured for f32: rel 8.92e-7 (act/indexer_score), max score / k-th score at most 16.0 (sparse, layer 5), so 2.85e-5 of the k-th; set to 4x, rounded up. No dump has a near-tie: the closest gap at the cut is 5.2e-4 of the k-th score. f16 is not set: no F16-cache dump has a QSA layer that drops pools (full keeps every visible pool), so only equal sets pass there.",
-    "mtp_tie_gap": "mtp.q4o has no router record, so in the mtp catch-up the near-tie of the MTP block's router is judged on the reference's own probabilities: a row whose gap between the last chosen and the first unchosen probability is within moe_tie_rel x the k-th probability (F32, F16 weights) or within mtp_tie_gap (an absolute gap, where ggml rounds the activations: the conv and fp8 classes) is shown, not judged. 1e-3 is the largest near-tie of the trunk's rounded rows (q4tiny-fp8 layer 3 row 9: a gap of 9.05e-4 where the two engines' probabilities differ); q4tiny-conv's catch-up position 10 has a gap of 2.28e-4 and held 96% of the catch-up's squared error.",
-    "moe_tie_rel_by": "moe_tie_rel for one weight class and its settings (the key: class + the settings suffix of the groups); without a key, moe_tie_rel. F32+kv_q8_0+fa: the same rule with the router's error under a Q8_0 K/V cache, rel 0.00147 (act/ffn_moe_probs+kv_q8_0+fa, worst over both machines), max p / k-th p 21.7, so 0.0638 of the k-th; set to 4x, rounded up (q4tiny-sparse batch_kvq8_0 layer 5 has one such swap)."
+    "mtp_tie_gap": "mtp.q4o has no router record, so in the mtp catch-up the near-tie of the MTP block's router is judged on the reference's own probabilities. Every row is judged, except one row that fails the mtp/<class> bar on its own (rel, nmse or top-1) while its gap between the last chosen and the first unchosen probability is within moe_tie_rel x the k-th probability (F32, F16 weights) or within mtp_tie_gap (an absolute gap, where ggml rounds the activations: the conv and fp8 classes): it is shown, not judged. A second such row, or no judged row, fails. 1e-3 is the largest near-tie of the trunk's rounded rows (q4tiny-fp8 layer 3 row 9: a gap of 9.05e-4 where the two engines' probabilities differ). No catch-up row of the current dumps is excused."
   },
   "weight_types": "ggml-cpu at c1ba741d rounds the activations of a weight to its vec_dot_type before the dot product: F16 -> F32 (none), BF16 -> BF16, Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4 -> Q8_0, Q4_1, Q5_1 -> Q8_1, K-quants and IQ4_XS -> Q8_K. The test runs the reference with the same rounding (ref_options.act_round, a no-op for F32 and F16 weights), and each BF16 or quantized type has its own bar, measured with that rounding (plan section 5).",
   "models": {
@@ -262,6 +259,16 @@
         "n": 4
       }
     },
+    "act/conv/ffn_moe_probs+long": {
+      "rel": 0.0049,
+      "nmse": 1.4e-06,
+      "measured": {
+        "rel": 0.00122,
+        "nmse": 3.31e-07,
+        "at": "q4tiny-conv long ffn_moe_probs-3",
+        "n": 4
+      }
+    },
     "act/conv/ffn_moe_weights_norm": {
       "rel": 0.0028,
       "nmse": 3.7e-07,
@@ -309,6 +316,16 @@
         "rel": 0.000677,
         "nmse": 1.49e-07,
         "at": "rel q4tiny-conv batch_kvq8_0 ffn_moe_weights_norm-2; nmse q4tiny-conv batch_kvq8_0 ffn_moe_weights_norm-3",
+        "n": 4
+      }
+    },
+    "act/conv/ffn_moe_weights_norm+long": {
+      "rel": 0.0035,
+      "nmse": 7e-07,
+      "measured": {
+        "rel": 0.000864,
+        "nmse": 1.73e-07,
+        "at": "rel q4tiny-conv long ffn_moe_weights_norm-2; nmse q4tiny-conv long ffn_moe_weights_norm-3",
         "n": 4
       }
     },
@@ -482,6 +499,16 @@
         "n": 1
       }
     },
+    "act/conv/indexer_score+long": {
+      "rel": 0.011,
+      "nmse": 2.8e-05,
+      "measured": {
+        "rel": 0.0027,
+        "nmse": 6.93e-06,
+        "at": "q4tiny-conv cut indexer_score-3 (rebuilt pools)",
+        "n": 3
+      }
+    },
     "act/conv/k_conv_predelta": {
       "rel": 0.0028,
       "nmse": 7.4e-07,
@@ -582,6 +609,17 @@
         "n": 1
       }
     },
+    "act/conv/ple_conv_out+long": {
+      "rel": 0.00057,
+      "nmse": 1.3e-10,
+      "measured": {
+        "rel": 0.000141,
+        "nmse": 3.05e-11,
+        "at": "q4tiny-conv long ple_conv_out-1",
+        "n": 1
+      },
+      "note": "The long prompt's worst row (52) holds one BF16 rounding flip of a single element (max_abs 7.6e-4); batch.q4o keeps act/conv/ple_conv_out, 7.6e-07."
+    },
     "act/conv/ple_embd": {
       "rel": 0.0,
       "nmse": 0.0,
@@ -632,6 +670,16 @@
         "n": 1
       }
     },
+    "act/conv/ple_embd+long": {
+      "rel": 0.0,
+      "nmse": 0.0,
+      "measured": {
+        "rel": 0.0,
+        "nmse": 0.0,
+        "at": "q4tiny-conv long ple_embd",
+        "n": 1
+      }
+    },
     "act/conv/ple_gate": {
       "rel": 3.8e-05,
       "nmse": 2.2e-11,
@@ -679,6 +727,16 @@
         "rel": 9.27e-06,
         "nmse": 5.46e-12,
         "at": "q4tiny-conv batch_kvq8_0 ple_gate-1",
+        "n": 1
+      }
+    },
+    "act/conv/ple_gate+long": {
+      "rel": 0.00027,
+      "nmse": 2.6e-10,
+      "measured": {
+        "rel": 6.65e-05,
+        "nmse": 6.43e-11,
+        "at": "q4tiny-conv long ple_gate-1",
         "n": 1
       }
     },
@@ -812,6 +870,16 @@
         "n": 6
       }
     },
+    "act/ffn_moe_probs+long": {
+      "rel": 2e-06,
+      "nmse": 7.4e-13,
+      "measured": {
+        "rel": 4.77e-07,
+        "nmse": 1.84e-13,
+        "at": "q4tiny-sparse long ffn_moe_probs-4",
+        "n": 6
+      }
+    },
     "act/ffn_moe_weights_norm": {
       "rel": 3.4e-06,
       "nmse": 7.2e-13,
@@ -859,6 +927,16 @@
         "rel": 0.00146,
         "nmse": 9.82e-07,
         "at": "rel q4tiny-sparse batch_kvq8_0 ffn_moe_weights_norm-4; nmse q4tiny-sparse batch_kvq8_0 ffn_moe_weights_norm-5",
+        "n": 6
+      }
+    },
+    "act/ffn_moe_weights_norm+long": {
+      "rel": 2.4e-06,
+      "nmse": 5.8e-13,
+      "measured": {
+        "rel": 5.84e-07,
+        "nmse": 1.45e-13,
+        "at": "q4tiny-sparse long ffn_moe_weights_norm-5",
         "n": 6
       }
     },
@@ -1412,6 +1490,16 @@
         "n": 2
       }
     },
+    "act/indexer_score+long": {
+      "rel": 5.6e-06,
+      "nmse": 4.2e-12,
+      "measured": {
+        "rel": 1.38e-06,
+        "nmse": 1.05e-12,
+        "at": "q4tiny-sparse cut indexer_score-5 (rebuilt pools)",
+        "n": 6
+      }
+    },
     "act/k_conv_predelta": {
       "rel": 1.2e-05,
       "nmse": 8e-12,
@@ -1612,7 +1700,7 @@
         "rel": 1.37e-05,
         "nmse": 2.62e-11,
         "at": "q4tiny-split decode logits (second machine)",
-        "n": 19
+        "n": 22
       },
       "note": "F32 weights, F32 cache: every run of full, sparse, split and wide. Also held to the plan's rel <= 1e-4."
     },
@@ -1808,7 +1896,7 @@
         "rel": 0.00257,
         "nmse": 5.04e-06,
         "at": "q4tiny-conv state logits_continue",
-        "n": 6
+        "n": 9
       }
     },
     "logits/conv+fa": {

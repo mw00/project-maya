@@ -391,9 +391,11 @@ class RegressionTest(GuardCase):
                                  line_of(files["cmake/qwen4moe.cmake"], "${Q4_LLAMA})"))])
 
     def test_p0_dump_tool_exemption_is_path_scoped(self):
-        """The dump-tool exemption holds for the CMake files directly in tools/qwen4/oracle and tools/qwen4/vision,
-        each with its own libraries: the vision dump tool may also link llama.cpp's libmtmd, the oracle may not, and
-        the same CMake anywhere else (a sibling, a subdirectory) is a link outside the allowlist."""
+        """The dump-tool exemption holds for the CMakeLists.txt directly in tools/qwen4/oracle and
+        tools/qwen4/vision that calls project(), each with its own libraries, linked only into the targets it
+        creates: the vision dump tool may also link llama.cpp's libmtmd, the oracle may not, the same CMake anywhere
+        else (a sibling, a subdirectory) is a link outside the allowlist, and the engine's CMake may not load a dump
+        tool's directory or files."""
         mtmd = "find_library(Q4V_MTMD NAMES mtmd PATHS ${Q4O_LIB_DIRS} NO_DEFAULT_PATH)\n"
         vision = (ORACLE_CMAKE.replace("q4_oracle", "q4_vision_dump").replace("llama.cpp oracle", "vision dump tool")
                   + mtmd + "target_link_libraries(q4_vision_dump PRIVATE ${Q4V_MTMD})\n")
@@ -414,6 +416,29 @@ class RegressionTest(GuardCase):
                 files[where] = vision
                 self.check_tree(files, [("R2", where, line_of(vision, "${Q4V_MTMD})")),
                                         ("R2", where, line_of(vision, "PRIVATE ${Q4O_LIBS})"))])
+        cm, oc = "cmake/qwen4moe.cmake", "tools/qwen4/oracle/CMakeLists.txt"
+        # (B) another CMake file in the oracle's directory is not exempt, and the engine's CMake may not include it
+        files = base_tree()
+        files["tools/qwen4/oracle/llama.cmake"] = (
+            "# Project Maya - qwen4moe\n"
+            "find_library(Q4X_LLAMA NAMES llama PATHS /opt/llama/lib NO_DEFAULT_PATH)\n"
+            "target_link_libraries(q4_core PRIVATE ${Q4X_LLAMA})\n")
+        files[cm] += "include(\"${CMAKE_CURRENT_LIST_DIR}/../tools/qwen4/oracle/llama.cmake\")\n"
+        self.check_tree(files, [("R2", "tools/qwen4/oracle/llama.cmake", 3),
+                                ("R2", cm, line_of(files[cm], "oracle/llama.cmake"))])
+        # (A+C) the engine's CMake may not add the oracle's directory, and the oracle links only its own targets
+        files = base_tree()
+        files[cm] += "add_subdirectory(\"${CMAKE_CURRENT_LIST_DIR}/../tools/qwen4/oracle\" q4o)\n"
+        files[oc] += "target_link_libraries(maya-qwen4moe PRIVATE ${Q4O_LIBS})\n"
+        self.check_tree(files, [("R2", cm, line_of(files[cm], "add_subdirectory(")),
+                                ("R2", oc, line_of(files[oc], "maya-qwen4moe PRIVATE"))])
+        # without project() the oracle's CMakeLists.txt is not a build of its own; link_libraries() is never exempt
+        files = base_tree()
+        files[oc] = files[oc].replace("project(q4_oracle LANGUAGES C CXX)\n", "")
+        self.check_tree(files, [("R2", oc, line_of(files[oc], "PRIVATE ${Q4O_LIBS})"))])
+        files = base_tree()
+        files[oc] += "link_libraries(${Q4O_LLAMA})\n"
+        self.check_tree(files, [("R2", oc, line_of(files[oc], "link_libraries(${Q4O_LLAMA})"))])
 
     def test_p2_whole_clean_set_is_scanned(self):
         files = base_tree()

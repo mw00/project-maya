@@ -12,7 +12,14 @@
 //   chunked      calls of 5 tokens (n_ubatch 5)
 //   seq2         two sequences in one engine, in the oracle's calls
 //   state        seq_save after the prompt, the tail decoded in the same engine and in a fresh one after seq_load
-//   mtp          the MTP block against a LLAMA_CONTEXT_TYPE_MTP context: the trunk's hidden rows, the catch-up logits
+//   long         as batch, for the 64-token prompt of long.q4o (sparse, conv): its logits and every-position records,
+//                with long.q4o's own QSA picks at near-ties
+//   cut          a restore point inside a QSA pool (seq_save / seq_load, what the CPU backend's rp_take /
+//                seq_restore hold) where llama.cpp cuts a draft with llama_memory_seq_rm, then other tokens (the
+//                cell the cut falls on and the next one change); the restored tail must equal the reference's run
+//                without the cut bit for bit, its QSA records too, and the scores of the pools the cut rebuilt
+//                must meet the oracle's
+//   mtp         the MTP block against a LLAMA_CONTEXT_TYPE_MTP context: the trunk's hidden rows, the catch-up logits
 //                of every prompt token and the three draft steps fed the oracle's hidden rows, and the draft of
 //                ref_engine::mtp_draft
 //   batch_fa     flash attention on, and batch_kvf16 / batch_kvbf16 / batch_kvq8_0 an F16 / BF16 / Q8_0 K/V cache:
@@ -24,15 +31,17 @@
 //   q4tiny-conv  (converter-typed BF16), its 5 llama-quantize copies and q4tiny-fp8 (the F8_E4M3 n-gram table): a
 //                weight class each (weight_class), whose logits, intermediates and MTP groups have their own bars
 // A logits line names the row holding the largest share of the squared error (one row holding most of it is a
-// flipped choice). In the mtp catch-up a row where the reference's MTP router is at a near-tie is shown, not judged.
+// flipped choice). In the mtp catch-up one row that fails its bar on its own while the reference's MTP router is at
+// a near-tie is shown, not judged.
 // Bars (tests/qwen4moe/oracle/bars.json, each with the measured value that justified it), per group of comparisons:
 // rel = max |ref - oracle| / max |oracle|, NMSE = sum (ref - oracle)^2 / sum oracle^2 over the compared values.
 // Logits of F32 or F16 weights with an F32 cache must also meet rel <= 1e-4 (plan 3.2). The top-1 token must agree
 // wherever the oracle's top-1/top-2 margin is above top1_margin (1e-3, plan section 5).
-// QSA selections and MoE expert choices must be equal sets, except for pools (experts) whose score is within a
-// relative tolerance of the k-th one (a near-tie at the cut). At a QSA near-tie the reference continues with the
+// QSA selections and MoE expert choices must be equal sets, except at a swap at the cut between pools (experts) whose
+// score is within a tolerance of the k-th one (a near-tie: for experts 2 x the router's bar x the row's largest
+// probability). At a QSA near-tie the reference continues with the
 // oracle's selection (ref_engine::set_qsa_select): in every run, a token of a sequence that replays the batch
-// prompt keeps the pools batch.q4o picked at its position. A self-check on the batch run shows that forcing the
+// prompt keeps the pools batch.q4o picked at its position (long.q4o's for the long prompt). A self-check on the batch run shows that forcing the
 // oracle's picks everywhere changes no bit where they agree, and that a forced selection is the one used.
 // A dump this test does not compare, or a record of a dump it does not read, fails the test, so a new dump cannot be
 // skipped silently. A variant without bench/qwen4moe/<variant>.gguf is skipped with a note; a file that is not the
@@ -59,6 +68,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -428,7 +438,6 @@ struct settings {
     std::map<std::string, double>      qsa_tie_rel;          // per K/V cache type ("f32", "f16")
     double                             moe_tie_rel = 0.0;
     double                             mtp_tie_gap = 0.0;  // the MTP router's near-tie where ggml rounds activations
-    std::map<std::string, double>      moe_tie_rel_by;       // per weight class + settings ("F32+kv_q8_0+fa")
     std::map<std::string, bar>         bars;
     std::map<std::string, std::string> models;  // GGUF file -> the sha256 the dumps were made from
 };
@@ -467,11 +476,6 @@ void load_settings() {
     if (const jv * q = root.get("qsa_tie_rel"); q != nullptr && q->kind == jv::j_obj) {
         for (size_t i = 0; i < q->keys.size(); ++i) {
             g_set.qsa_tie_rel[q->keys[i]] = num_of(&q->items[i], -1.0);
-        }
-    }
-    if (const jv * q = root.get("moe_tie_rel_by"); q != nullptr && q->kind == jv::j_obj) {
-        for (size_t i = 0; i < q->keys.size(); ++i) {
-            g_set.moe_tie_rel_by[q->keys[i]] = num_of(&q->items[i], -1.0);
         }
     }
     if (const jv * ms = root.get("models"); ms != nullptr && ms->kind == jv::j_obj) {
@@ -737,7 +741,8 @@ struct ref_dumps {
 // the QSA selections of the batch run (batch.q4o), by layer and position: the visible pools picked (sorted) and the
 // scores of the visible pools
 struct qsa_oracle {
-    veci                             prompt;  // the batch run's tokens, at positions 0 .. T-1
+    veci                             prompt;  // the run's tokens, at positions 0 .. T-1
+    std::string                      src = "batch.q4o";  // the dump they come from
     std::map<int, std::vector<veci>> picks;
     std::map<int, std::vector<vecf>> scores;
 };
@@ -748,6 +753,7 @@ struct variant_ctx {
     const q4::model * m = nullptr;
     int64_t           V = 0;
     qsa_oracle        qsa;
+    qsa_oracle        qsa_long;  // long.q4o's selections: the long run and the cut replay its prompt
 };
 
 q4::ref_options opts(int32_t n_ubatch, bool mtp = false) {
@@ -805,9 +811,11 @@ std::string logits_group(const variant_ctx & c, dump & d) {
 
 // a group of the intermediates: act/<name> for F32 files at the oracle's default settings (the bars measured on
 // them), act/<class>/<name> for the other weight classes, then the settings as for the logits (the intermediates
-// of batch_fa, batch_kv*)
+// of batch_fa, batch_kv*); the long and cut runs (the 64-token prompt) add "+long", so that their rows do not loosen
+// the bars of batch.q4o
 std::string act_group(const variant_ctx & c, dump & d, const std::string & base) {
-    return (c.wtype == "F32" ? "act/" + base : "act/" + c.wtype + "/" + base) + setting_suffix(d);
+    return (c.wtype == "F32" ? "act/" + base : "act/" + c.wtype + "/" + base) + setting_suffix(d) +
+           (d.run == "long" || d.run == "cut" ? "+long" : "");
 }
 
 // the oracle's settings the comparisons rely on
@@ -994,7 +1002,7 @@ veci visible_picks(const int32_t * picked, int64_t n, int64_t n_visible) {
     return v;
 }
 
-// batch.q4o's selections; empty when the batch run has none or its positions are not 0 .. T-1
+// the selections of a one-call run (batch.q4o, long.q4o); empty when it has none or its positions are not 0 .. T-1
 qsa_oracle load_qsa(const variant_ctx & c, dump & d) {
     qsa_oracle    q;
     const veci    toks = d.f.at("tokens").i32(), pos = d.f.at("positions").i32();
@@ -1005,6 +1013,7 @@ qsa_oracle load_qsa(const variant_ctx & c, dump & d) {
         }
     }
     q.prompt = toks;
+    q.src    = d.run + ".q4o";
     for (const q4o::record & r : d.f.records) {
         const split_name sn = parse_name(r.name);
         const int        il = layer_of(sn.name);
@@ -1099,34 +1108,42 @@ struct qsa_force {
     }
 
     // a line per run; picks that differ without a near-tie fail (the batch run's are failed by compare_qsa)
-    void report(const variant_ctx & c, const dump & d, bool fail_bad) const {
+    void report(const variant_ctx & c, const dump & d, bool fail_bad, const char * label = "QSA selection") const {
         if (n_steps == 0) {
             return;
         }
-        std::printf("  %-21s %-11s %-30s %d steps against batch.q4o's picks: same %d, near-ties %d (the oracle's "
+        std::printf("  %-21s %-11s %-30s %d steps against %s's picks: same %d, near-ties %d (the oracle's "
                     "pools kept), different %d\n",
-                    c.variant.c_str(), d.run.c_str(), "QSA selection", n_steps, n_same, n_forced, n_bad);
+                    c.variant.c_str(), d.run.c_str(), label, n_steps, q->src.c_str(), n_same, n_forced, n_bad);
         if (n_forced > 0) {
             std::printf("  %-21s %-11s %-30s NEAR-TIE, continued with the oracle's selection at:%s\n",
-                        c.variant.c_str(), d.run.c_str(), "QSA selection", forced_at.c_str());
+                        c.variant.c_str(), d.run.c_str(), label, forced_at.c_str());
         }
         if (fail_bad && n_bad > 0) {
-            fail("%s %s: QSA picks other pools than batch.q4o, not at a near-tie, at:%s", c.variant.c_str(),
-                 d.run.c_str(), bad_at.c_str());
+            fail("%s %s: QSA picks other pools than %s, not at a near-tie, at:%s", c.variant.c_str(), d.run.c_str(),
+                 q->src.c_str(), bad_at.c_str());
         }
     }
 };
 
 // ---- the intermediates of batch.q4o (every position)
 
-// MoE expert choice per row: equal sets, except experts within moe_tie_rel of the k-th probability
+// MoE expert choice per row: k distinct experts on both sides and equal sets, except at a swap at the cut: as many
+// experts in one set only as in the other (at least one), each with an oracle probability within the row's window of
+// the k-th, 2 x rel x max p (absolute): rel is the bar of the router's group (act/.../ffn_moe_probs, 4x its worst
+// measured error) and max p the row's largest probability, so the window is the sum of two such errors
 void compare_topk(const variant_ctx & c, dump & d, const ref_dumps & rd, const std::string & name, int64_t T) {
     const q4o::record & rec = d.at(name);
     const int           il  = layer_of(name);
     const std::string   pn  = "ffn_moe_probs-" + std::to_string(il);
-    // the near-tie of the weight class and settings (moe_tie_rel_by), else that of F32 weights and an F32 cache
-    const auto          mt      = g_set.moe_tie_rel_by.find(c.wtype + setting_suffix(d));
-    const double        moe_tol = mt != g_set.moe_tie_rel_by.end() ? mt->second : g_set.moe_tie_rel;
+    const std::string   pg  = act_group(c, d, "ffn_moe_probs");
+    const auto          pb  = g_set.bars.find(pg);
+    if (pb == g_set.bars.end() || !(pb->second.rel >= 0.0)) {
+        fail("%s %s %s: no bar for group %s (the near-tie window)", c.variant.c_str(), d.run.c_str(), name.c_str(),
+             pg.c_str());
+        return;
+    }
+    const double        probs_rel = pb->second.rel;
     const veci          ora = rec.i32();
     const int64_t       k   = row_len_of(rec);
     std::string         why;
@@ -1154,30 +1171,39 @@ void compare_topk(const variant_ctx & c, dump & d, const ref_dumps & rd, const s
         std::vector<int32_t> sa = a, sb = b;
         std::sort(sa.begin(), sa.end());
         std::sort(sb.begin(), sb.end());
+        auto valid = [&](const std::vector<int32_t> & s) {
+            return std::adjacent_find(s.begin(), s.end()) == s.end() && !s.empty() && s.front() >= 0 &&
+                   s.back() < (int32_t) ne;
+        };
+        if (!valid(sa) || !valid(sb)) {
+            ++n_bad;  // a repeated or out-of-range expert is never a near-tie
+            continue;
+        }
         if (sa == sb) {
             ++n_same_set;
             continue;
         }
-        // the k-th largest probability of the oracle, and the experts in one set only
+        // the k-th largest probability of the oracle, the row's window, and the experts in one set only
         vecf pr(probs.begin() + t * ne, probs.begin() + (t + 1) * ne);
         vecf sorted = pr;
         std::sort(sorted.begin(), sorted.end(), std::greater<float>());
         const double kth = sorted[(size_t) (k - 1)];
-        bool         tie = true;
-        for (int32_t e : sa) {
-            if (!std::binary_search(sb.begin(), sb.end(), e)) {
-                tie = tie && e >= 0 && e < ne && std::fabs(pr[(size_t) e] - kth) <= moe_tol * std::fabs(kth);
+        const double win = 2.0 * probs_rel * std::fabs((double) sorted[0]);
+        std::vector<int32_t> only_a, only_b;
+        std::set_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(only_a));
+        std::set_difference(sb.begin(), sb.end(), sa.begin(), sa.end(), std::back_inserter(only_b));
+        bool   tie = !only_a.empty() && only_a.size() == only_b.size();
+        double gap = 0.0;
+        for (const auto * only : { &only_a, &only_b }) {
+            for (int32_t e : *only) {
+                gap = std::max(gap, std::fabs((double) pr[(size_t) e] - kth));
             }
         }
-        for (int32_t e : sb) {
-            if (!std::binary_search(sa.begin(), sa.end(), e)) {
-                tie = tie && e >= 0 && e < ne && std::fabs(pr[(size_t) e] - kth) <= moe_tol * std::fabs(kth);
-            }
-        }
+        tie = tie && gap <= win;
         if (tie) {
             ++n_tie;
-            std::printf("  %-21s %-11s %-30s NEAR-TIE at position %lld (k-th probability %.6g)\n", c.variant.c_str(),
-                        d.run.c_str(), name.c_str(), (long long) t, kth);
+            std::printf("  %-21s %-11s %-30s NEAR-TIE at position %lld (k-th probability %.6g, gap %.3g, window "
+                        "%.3g)\n", c.variant.c_str(), d.run.c_str(), name.c_str(), (long long) t, kth, gap, win);
         } else {
             ++n_bad;
         }
@@ -1352,7 +1378,19 @@ void compare_tensor(const variant_ctx & c, dump & d, const ref_dumps & rd, const
              (long long) rt->ne[2], (long long) rt->ne[3]);
         return;
     }
-    judge(c.variant, d.run, name, act_group(c, d, parse_name(name).base), measure(ref, rec.f32()));
+    // the row with the largest |diff| (a rounding flip of an activation shows as one row)
+    const vecf ora   = rec.f32();
+    int64_t    w_row = -1;
+    double     w_abs = 0.0;
+    for (size_t i = 0; i < ref.size() && i < ora.size() && rl > 0; ++i) {
+        const double e = std::fabs((double) ref[i] - (double) ora[i]);
+        if (e > w_abs) {
+            w_abs = e;
+            w_row = rows[(size_t) ((int64_t) i / rl)];
+        }
+    }
+    judge(c.variant, d.run, name, act_group(c, d, parse_name(name).base), measure(ref, ora),
+          w_row >= 0 ? fmt("worst row %lld", (long long) w_row) : std::string());
 }
 
 bool is_run_record(const std::string & n) {
@@ -1394,7 +1432,8 @@ void check_forcing(const variant_ctx & c, dump & d, const veci & toks, const vec
         n_steps = f.n_steps;
     }
     if (L1 != all) {
-        fail("%s %s: forcing batch.q4o's picks at every step moves the logits", c.variant.c_str(), d.run.c_str());
+        fail("%s %s: forcing %s's picks at every step moves the logits", c.variant.c_str(), d.run.c_str(),
+             q.src.c_str());
     }
     // 2. at (il, t) the visible pools with the lowest scores instead of the picked ones
     const vecf & sc   = q.scores.at(il)[(size_t) t];
@@ -1458,9 +1497,9 @@ void check_forcing(const variant_ctx & c, dump & d, const veci & toks, const vec
     for (int32_t p : kept) {
         ks += fmt(" %d", p);
     }
-    std::printf("  %-21s %-11s %-30s batch.q4o's picks forced at all %d steps: logits %s; layer %d position %d forced "
+    std::printf("  %-21s %-11s %-30s %s's picks forced at all %d steps: logits %s; layer %d position %d forced "
                 "to pools%s (the oracle's:%s): indexer_sel %s, rows 0..%d %s, row %d moves by %.3g\n",
-                c.variant.c_str(), d.run.c_str(), "forced selection (self-check)", n_steps,
+                c.variant.c_str(), d.run.c_str(), "forced selection (self-check)", q.src.c_str(), n_steps,
                 L1 == all ? "identical" : "DIFFER", il, t, ps.c_str(), ks.c_str(), sel_ok ? "as forced" : "DIFFERS",
                 t - 1, before ? "identical" : "MOVED", t, moved);
     if (!sel_ok || !before || !(moved > 0.0)) {
@@ -1702,6 +1741,227 @@ void run_state(const variant_ctx & c, dump & d) {
     qf.report(c, d, true);
 }
 
+// the QSA records of the cut's tail, its first call: n rows at positions cut .. cut+n-1 of one sequence. rd: the
+// reference with the cut (restored), rd2: without it.
+void compare_cut_qsa(const variant_ctx & c, dump & d, const ref_dumps & rd, const ref_dumps & rd2, int64_t n,
+                     int32_t cut) {
+    const int64_t ratio = c.m->hp().kpool, n_top = qsa_n_top(c);
+    const int64_t first = cut / ratio;  // the pool the cut falls in; the pools after it are new as well
+    const double  tol   = qsa_tol(d.cfg("type_k"));
+    int           n_layers = 0;
+    for (const q4o::record & r : d.f.records) {
+        const split_name sn = parse_name(r.name);
+        if (sn.base != "indexer_score") {
+            continue;
+        }
+        ++n_layers;
+        const int         il = layer_of(sn.name);
+        const std::string kn = "indexer_top_k-" + std::to_string(il);
+        if (!d.has(kn)) {
+            fail("%s %s layer %d: indexer_score without indexer_top_k", c.variant.c_str(), d.run.c_str(), il);
+            continue;
+        }
+        const q4o::record & rs = d.at(r.name);
+        const q4o::record & rk = d.at(kn);
+        // the reference: one dump of each in that call, the same bits with and without the cut
+        auto one = [](const ref_dumps & x, const std::string & nm) -> const ref_tensor_copy * {
+            const auto it = x.by_name.find(nm);
+            return it != x.by_name.end() && it->second.size() == 1 ? &it->second[0] : nullptr;
+        };
+        const ref_tensor_copy *ts = one(rd, sn.name), *tk = one(rd, kn), *ts2 = one(rd2, sn.name), *tk2 = one(rd2, kn);
+        if (ts == nullptr || tk == nullptr || ts2 == nullptr || tk2 == nullptr) {
+            fail("%s %s layer %d: the reference does not dump %s and %s once in the tail's first call",
+                 c.variant.c_str(), d.run.c_str(), il, sn.name.c_str(), kn.c_str());
+            continue;
+        }
+        if (ts->data != ts2->data || tk->data != tk2->data) {
+            fail("%s %s layer %d: the reference's QSA records of the tail differ with and without the cut (a stale "
+                 "pooled key)", c.variant.c_str(), d.run.c_str(), il);
+        }
+        const vecf    os = rs.f32();
+        const veci    ok = rk.i32();
+        const int64_t P_o = row_len_of(rs), K_o = row_len_of(rk);
+        const int64_t P_r = (int64_t) ts->data.size() / n, K_r = (int64_t) tk->data.size() / n;
+        if (rs.dims.empty() || (int64_t) rs.dims[0] != n || rk.dims.empty() || (int64_t) rk.dims[0] != n ||
+            (int64_t) os.size() != n * P_o || (int64_t) ok.size() != n * K_o ||
+            (int64_t) ts->data.size() != n * P_r || (int64_t) tk->data.size() != n * K_r || K_r != K_o) {
+            fail("%s %s layer %d: the tail's QSA records do not hold %lld rows of the same picks", c.variant.c_str(),
+                 d.run.c_str(), il, (long long) n);
+            continue;
+        }
+        stats all, rebuilt;
+        int   n_mask_bad = 0, n_same = 0, n_tie = 0, n_bad = 0;
+        for (int64_t t = 0; t < n; ++t) {
+            const int64_t n_vis = (cut + t + 1) / ratio;
+            for (int64_t p = 0; p < std::max(P_o, P_r); ++p) {
+                const float vo  = p < P_o ? os[(size_t) (t * P_o + p)] : -INFINITY;
+                const float vr  = p < P_r ? ts->data[(size_t) (t * P_r + p)] : -INFINITY;
+                const bool  vis = p < n_vis;
+                if (std::isfinite(vo) != vis || std::isfinite(vr) != vis) {
+                    ++n_mask_bad;
+                } else if (vis) {
+                    accumulate(all, &vr, &vo, 1);
+                    if (p >= first) {
+                        accumulate(rebuilt, &vr, &vo, 1);
+                    }
+                }
+            }
+            const veci po = visible_picks(ok.data() + t * K_o, K_o, n_vis);
+            veci       pr;
+            for (int64_t j = 0; j < K_r; ++j) {
+                pr.push_back((int32_t) tk->data[(size_t) (t * K_r + j)]);
+            }
+            pr = visible_picks(pr.data(), K_r, n_vis);
+            if (po == pr) {
+                ++n_same;
+            } else if (near_tie(vecf(os.begin() + t * P_o, os.begin() + t * P_o + std::min(n_vis, P_o)), po, pr,
+                                n_top, tol)) {
+                ++n_tie;
+            } else {
+                ++n_bad;
+            }
+        }
+        const std::string group = act_group(c, d, "indexer_score");
+        judge(c.variant, d.run, sn.name + " (tail)", group, all,
+              fmt("rows %d..%lld, visibility %s", cut, (long long) (cut + n - 1), n_mask_bad ? "DIFFERS" : "same"));
+        judge(c.variant, d.run, sn.name + " (rebuilt pools)", group, rebuilt,
+              fmt("pools %lld.. of rows %d..%lld: %zu scores", (long long) first, cut, (long long) (cut + n - 1),
+                  rebuilt.n));
+        std::printf("  %-21s %-11s %-30s %lld rows: same pools %d, near-ties %d, different %d\n", c.variant.c_str(),
+                    d.run.c_str(), (kn + " (tail)").c_str(), (long long) n, n_same, n_tie, n_bad);
+        if (rebuilt.n == 0) {
+            fail("%s %s layer %d: no row of the tail's first call sees the pool the cut falls in", c.variant.c_str(),
+                 d.run.c_str(), il);
+        }
+        if (n_mask_bad > 0) {
+            fail("%s %s %s (tail): %d score(s) are visible on one side only", c.variant.c_str(), d.run.c_str(),
+                 sn.name.c_str(), n_mask_bad);
+        }
+        if (n_bad > 0) {
+            fail("%s %s %s (tail): %d row(s) keep other pools, not at a near-tie", c.variant.c_str(), d.run.c_str(),
+                 kn.c_str(), n_bad);
+        }
+    }
+    if (n_layers == 0) {
+        fail("%s: no QSA records of the tail's first call", d.path.c_str());
+    }
+}
+
+// cut: where llama.cpp cuts the draft back with llama_memory_seq_rm, the reference takes a restore point at cut_pos
+// (seq_save inside the call that crosses it: what the CPU backend's rp_take holds) and restores it (seq_load, as
+// seq_restore) after the calls before the cut; then the tail. The same tokens without the cut (the calls before it
+// stopped at cut_pos, then the tail) must give the restored tail bit for bit, and logits_straight. The QSA records of
+// the tail's first call: the reference's equal bit for bit with and without the cut, and its scores against the
+// oracle's, also for the pools the cut rebuilt alone (the pool cut_pos falls in and the ones after it): a stale pooled
+// key there shows even where it changes no pick.
+void run_cut(const variant_ctx & c, dump & d) {
+    const veci    toks = d.i32("tokens"), pos = d.i32("positions"), sizes = d.i32("process_sizes");
+    const vecf    L = d.f32("logits"), Ls = d.f32("logits_straight");
+    const int32_t n_before = (int32_t) d.at("cut_calls").at(0), cut = (int32_t) d.at("cut_pos").at(0);
+    check_cfg(d, (int64_t) toks.size());
+    size_t n_pre = 0;
+    for (int32_t k = 0; k < n_before && k < (int32_t) sizes.size(); ++k) {
+        n_pre += (size_t) sizes[(size_t) k];
+    }
+    bool ok = n_before >= 1 && n_before < (int32_t) sizes.size() && n_pre < toks.size() && cut > 0 &&
+              cut < (int32_t) n_pre && pos.size() == toks.size() && d.cfg("n_rs_seq") > 0;
+    for (size_t i = 0; ok && i < toks.size(); ++i) {
+        ok = pos[i] == (i < n_pre ? (int32_t) i : cut + (int32_t) (i - n_pre));
+    }
+    const size_t  n_tail = toks.size() - n_pre;
+    const int64_t ratio  = c.m->hp().kpool;
+    if (!ok || Ls.size() != n_tail * (size_t) c.V) {
+        fail("%s: not a cut run (cut_calls %d, cut_pos %d, n_rs_seq %d)", d.path.c_str(), n_before, cut,
+             d.cfg("n_rs_seq"));
+        return;
+    }
+    if (ratio <= 1 || cut % ratio == 0) {
+        fail("%s: cut_pos %d is not inside a QSA pool (ratio %lld)", d.path.c_str(), cut, (long long) ratio);
+        return;
+    }
+    // the tokens before the cut replay long.q4o's prompt: its QSA picks at near-ties, as in the long run
+    variant_ctx cl = c;
+    cl.qsa         = c.qsa_long;
+    const veci pre_t(toks.begin(), toks.begin() + (int64_t) n_pre), pre_p(pos.begin(), pos.begin() + (int64_t) n_pre);
+    const bool force = replays_prompt(cl.qsa, pre_t, pre_p);
+
+    auto fwd = [&](q4::ref_engine & e, int32_t s, size_t i, size_t n, vecf & out) {
+        if (n == 0) {
+            return;
+        }
+        q4::ref_span sp;
+        sp.seq    = s;
+        sp.n      = (int64_t) n;
+        sp.tokens = toks.data() + i;
+        sp.pos    = pos.data() + i;
+        sp.logits = q4::ref_logits::all;
+        q4::ref_output o;
+        e.forward({ sp }, &o);
+        out.insert(out.end(), o.logits[0].begin(), o.logits[0].end());
+    };
+    // with_cut: every call before the cut, the one that crosses cut_pos split there; else they stop at cut_pos
+    auto replay = [&](bool with_cut, qsa_force & qf, vecf & pre, vecf & tail, ref_dumps & rd) {
+        q4::ref_engine e(*c.m, opts(d.cfg("n_ubatch")));
+        const int32_t  s = e.seq_new();
+        if (force) {
+            qf.install(e, cl, d, { s });
+        }
+        std::vector<uint8_t> saved;
+        size_t               i = 0;
+        for (int32_t k = 0; k < n_before; ++k) {
+            const size_t n = (size_t) sizes[(size_t) k];
+            const size_t a = (size_t) std::clamp<int64_t>((int64_t) cut - pos[i], 0, (int64_t) n);
+            fwd(e, s, i, a, pre);
+            if (e.seq_n_tokens(s) == cut && saved.empty()) {
+                saved = e.seq_save(s);
+            }
+            if (with_cut) {
+                fwd(e, s, i + a, n - a, pre);
+            }
+            i += n;
+        }
+        e.set_qsa_select(nullptr);  // the tail is not the long prompt
+        if (with_cut) {
+            e.seq_load(s, saved.data(), saved.size());
+        }
+        if (saved.empty() || e.seq_n_tokens(s) != cut) {
+            fail("%s %s: the reference holds %lld tokens at the cut, not %d", c.variant.c_str(), d.run.c_str(),
+                 (long long) e.seq_n_tokens(s), cut);
+        }
+        for (size_t k = (size_t) n_before; k < sizes.size(); ++k) {
+            if (k == (size_t) n_before) {
+                e.set_dump(rd.fn());  // the tail's first call: its QSA records
+            }
+            fwd(e, s, i, (size_t) sizes[k], tail);
+            e.set_dump(nullptr);
+            i += (size_t) sizes[k];
+        }
+        if (i != toks.size()) {
+            throw std::runtime_error("process_sizes do not add up to the tokens");
+        }
+    };
+    qsa_force qf, qf2;
+    vecf      pre, tail, pre2, tail2;
+    ref_dumps rd, rd2;
+    replay(true, qf, pre, tail, rd);
+    replay(false, qf2, pre2, tail2, rd2);
+    vecf all = pre;
+    all.insert(all.end(), tail.begin(), tail.end());
+    const veci tp(pos.begin() + (int64_t) n_pre, pos.end());
+    compare_logits(c.variant, d.run, "logits", logits_group(c, d), all, L, c.V, pos);
+    compare_logits(c.variant, d.run, "logits_straight", logits_group(c, d), tail2, Ls, c.V, tp);
+    compare_cut_qsa(c, d, rd, rd2, (int64_t) sizes[(size_t) n_before], cut);
+    std::printf("  %-21s %-11s %-30s restore point at %d (pool of cells %lld..%lld), n_rs_seq %d: the restored tail "
+                "%s the straight one\n",
+                c.variant.c_str(), d.run.c_str(), "restore", cut, (long long) (cut / ratio * ratio),
+                (long long) (cut / ratio * ratio + ratio - 1), d.cfg("n_rs_seq"), tail == tail2 ? "equals" : "DIFFERS from");
+    if (tail != tail2) {
+        fail("%s cut: the reference's restored tail differs from its run without the cut", c.variant.c_str());
+    }
+    qf.report(cl, d, true);
+    qf2.report(cl, d, true, "QSA selection (no cut)");
+}
+
 // mtp: the MTP block, teacher-forced with the oracle's hidden rows, and through mtp_draft
 void run_mtp(const variant_ctx & c, dump & d) {
     const veci    toks = d.i32("tokens"), pos = d.i32("positions");
@@ -1765,10 +2025,25 @@ void run_mtp(const variant_ctx & c, dump & d) {
               fmt("rows 1..%lld", (long long) (T - 1)));
     }
 
-    // 2. the catch-up, one token per step with the oracle's hidden row. mtp.q4o has no router record, so a row where
-    //    the MTP block's own router (as the reference computes it) is at a near-tie is shown, not judged: the gap
-    //    between the last chosen and the first unchosen probability within moe_tie_rel x the k-th probability for
-    //    F32 and F16 weights, within mtp_tie_gap where ggml rounds the activations (bars.json, tie_rules)
+    // 2. the catch-up, one token per step with the oracle's hidden row. Every row is judged, except that mtp.q4o has
+    //    no router record: a row that fails the group's bar on its own (rel, nmse, top-1) while the MTP block's own
+    //    router (as the reference computes it) is at a near-tie is shown, not judged: the gap between the last chosen
+    //    and the first unchosen probability within moe_tie_rel x the k-th probability for F32 and F16 weights, within
+    //    mtp_tie_gap where ggml rounds the activations (bars.json, tie_rules). At most one row is excused, and at
+    //    least one is judged.
+    const std::string mg = "mtp/" + c.wtype;
+    const auto        mb = g_set.bars.find(mg);
+    auto row_fails = [&](const vecf & r, const float * o) {
+        const stats st = measure(r, vecf(o, o + c.V));
+        if (mb == g_set.bars.end() || st.bad || st.rel() > mb->second.rel || st.nmse() > mb->second.nmse) {
+            return true;
+        }
+        if ((mg == "mtp/F32") && st.rel() > g_set.plan_rel) {
+            return true;
+        }
+        return top_margin(o, c.V) > g_set.top1_margin && argmax(r.data(), c.V) != argmax(o, c.V);
+    };
+    int           n_excused = 0;
     const int32_t sm = em.seq_new();
     vecf          lg((size_t) c.V), ho((size_t) E), catchup, catchup_ora;
     veci          catchup_pos;
@@ -1797,11 +2072,12 @@ void run_mtp(const variant_ctx & c, dump & d) {
         }
         const double tie = rounded ? g_set.mtp_tie_gap : g_set.moe_tie_rel * std::fabs(kth);
         const float * o   = mtp_logits.data() + k * c.V;
-        if (gap <= tie && (int64_t) mtp_logits.size() >= (k + 1) * c.V) {
+        if (gap <= tie && (int64_t) mtp_logits.size() >= (k + 1) * c.V && row_fails(lg, o)) {
             const stats st1 = measure(lg, vecf(o, o + c.V));
-            std::printf("  %-21s %-11s %-30s position %d: the MTP router is at a near-tie (gap %.3g, near-tie %.3g): "
-                        "rel %.3g nmse %.3g, not judged\n", c.variant.c_str(), d.run.c_str(), "mtp_logits",
-                        pos[(size_t) k], gap, tie, st1.rel(), st1.nmse());
+            std::printf("  %-21s %-11s %-30s position %d: fails %s on its own while the MTP router is at a near-tie "
+                        "(gap %.3g, near-tie %.3g): rel %.3g nmse %.3g, not judged\n", c.variant.c_str(),
+                        d.run.c_str(), "mtp_logits", pos[(size_t) k], mg.c_str(), gap, tie, st1.rel(), st1.nmse());
+            ++n_excused;
             continue;
         }
         catchup.insert(catchup.end(), lg.begin(), lg.end());
@@ -1814,7 +2090,11 @@ void run_mtp(const variant_ctx & c, dump & d) {
     if (mtp_logits.size() != (size_t) (T * c.V)) {
         catchup_ora = mtp_logits;  // a size mismatch: the comparison fails on it
     }
-    compare_logits(c.variant, d.run, "mtp_logits", "mtp/" + c.wtype, catchup, catchup_ora, c.V, catchup_pos);
+    compare_logits(c.variant, d.run, "mtp_logits", mg, catchup, catchup_ora, c.V, catchup_pos);
+    if (n_excused > 1 || catchup_pos.empty()) {
+        fail("%s mtp_logits: %d catch-up row(s) excused at a near-tie, %zu judged (at most 1 excused, at least 1 "
+             "judged)", c.variant.c_str(), n_excused, catchup_pos.size());
+    }
 
     // 3. the draft steps, each with the oracle's token and hidden row; the block's own hidden row against the
     //    oracle's next input
@@ -1912,6 +2192,13 @@ void compare_variant(const std::string & variant, std::map<std::string, dump *> 
             fail("%s: %s", bi->second->path.c_str(), ex.what());
         }
     }
+    if (const auto li = runs.find("long"); li != runs.end()) {
+        try {
+            c.qsa_long = load_qsa(c, *li->second);
+        } catch (const std::exception & ex) {
+            fail("%s: %s", li->second->path.c_str(), ex.what());
+        }
+    }
     std::printf("%s: n_embd %u, hc %u, %u layers%s, %u experts (%u used), QSA ratio %u top_k %u, vocab %u, "
                 "weights %s\n",
                 variant.c_str(), m->hp().n_embd, m->hp().hc_mult, m->hp().n_layer, m->has_mtp() ? " + MTP" : "",
@@ -1938,6 +2225,12 @@ void compare_variant(const std::string & variant, std::map<std::string, dump *> 
                 } else {
                     run_calls(c, d);
                 }
+            } else if (d.run == "long") {
+                variant_ctx cl = c;  // its own QSA picks at near-ties: its prompt is longer than batch.q4o's
+                cl.qsa         = c.qsa_long;
+                run_batch(cl, d, nullptr);
+            } else if (d.run == "cut") {
+                run_cut(c, d);
             } else if (d.run == "decode" || d.run == "chunked") {
                 run_calls(c, d);
             } else if (d.run == "seq2") {

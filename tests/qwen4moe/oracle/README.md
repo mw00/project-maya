@@ -16,15 +16,15 @@ section "Checks".
 | directory | files (bytes) | total |
 | --- | --- | ---: |
 | `q4tiny-full/` | batch 294839, batch_probe 272256, decode 103389, chunked 103321, seq2 77581, mtp 155026, state 21120, batch_fa 8425, batch_kvf16 8425 | 1044382 |
-| `q4tiny-sparse/` | batch 230437, batch_probe 391026, decode 103389, chunked 103321, seq2 77581, mtp 199058, state 21120, batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0 135569 each | 1668208 |
+| `q4tiny-sparse/` | batch 230437, batch_probe 391026, decode 103389, chunked 103321, seq2 77581, mtp 199058, state 21120, batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0 135569 each, long 367813, cut 168141 | 2204162 |
 | `q4tiny-split/` | batch 103293, decode 103389, chunked 103321, seq2 77581, state 21120 (no MTP block, so no mtp) | 408704 |
 | `q4tiny-wide/` and the 15 `q4tiny-wide-<TYPE>/` | batch 8425 each (logits at the 3 probe positions) | 134800 |
-| `q4tiny-conv/` | batch 368732, batch_probe 539201, decode 103389, chunked 103321, seq2 77581, mtp 287122, state 21120, batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0 273864 each | 2595922 |
+| `q4tiny-conv/` | batch 368732, batch_probe 539201, decode 103389, chunked 103321, seq2 77581, mtp 287122, state 21120, batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0 273864 each, long 589244, cut 166471 | 3351637 |
 | the 5 `q4tiny-conv-<CTYPE>/` | batch 8425 each (logits at the 3 probe positions) | 42125 |
 | `q4tiny-fp8/` | batch 215132, batch_probe 146369, decode 103389, chunked 103321, seq2 77581, mtp 155026, state 21120 | 821938 |
 | `tokenize.json` | tokenizer cases of q4tiny-full.gguf | 57209 |
 
-64 dumps of 6,716,079 bytes plus tokenize.json: 6,773,288 bytes. `<TYPE>` is one of BF16, F16, IQ4_NL, IQ4_XS,
+68 dumps of 8,007,748 bytes plus tokenize.json: 8,064,957 bytes. `<TYPE>` is one of BF16, F16, IQ4_NL, IQ4_XS,
 MXFP4_MOE, Q2_K, Q3_K_M, Q4_0, Q4_1, Q4_K_M, Q5_0, Q5_1, Q5_K_M, Q6_K, Q8_0; `<CTYPE>` one of Q8_0, Q4_K_M, Q6_K,
 IQ4_XS, Q4_K_M-mix.
 
@@ -163,6 +163,12 @@ pos   id  piece                pos   id  piece
 
 - seq2, sequence 1: `def add(a, b):\n    return a+` = 448 259 67 67 7 64 11 300 432 284 316 397 259 10 (14 ids).
 - state tail: 558 198 557 84 (`<|im_end|>`, `\n`, `<|im_start|>`, `u`) at positions 40..43.
+- long prompt (64 ids = `n_batch`): the prompt, then a second turn `<|im_end|>\n<|im_start|>user\nWhy?<|im_end|>\n`
+  `<|im_start|>assistant\nBecause` (no newline at the end) = 558 198 557 84 326 198 54 71 88 30 558 198 557 289 395 443
+  198 33 68 66 64 84 82 68 at positions 40..63. Its first 40 ids are the prompt, so its rows 0..39 are the batch
+  run's (causal attention). The oracle checks the ids against the file's tokenizer like the prompt's.
+- cut tail: `Yes!<|im_end|>\n<|im_start|>user` = 56 344 0 558 198 557 84 326 (8 ids), at positions 42..49 after the
+  cut: its first two ids differ from the draft's 557 84 at 42, 43.
 - Probe positions 0, 17 and 39: the first token; the token after the EOS (its PLE window is cut, and in
   q4tiny-sparse QSA already drops cells there); the last token (40 is a multiple of the pool size, 4 or 8, so its
   own pool is complete and competes with the others).
@@ -175,7 +181,7 @@ pos   id  piece                pos   id  piece
 | threads | 2 (`n_threads` = `n_threads_batch`) |
 | `n_ctx` | 256 cells; QSA pools: 64 of 4 cells (32 of 8 in split) |
 | `n_batch` = `n_ubatch` | 64; the chunked run 5 |
-| sequences | `n_seq_max` 1 (seq2: 2), `kv_unified` false, `n_rs_seq` 0, `n_outputs_max` 0 (= n_batch), `n_outputs_max_per_seq` 0 |
+| sequences | `n_seq_max` 1 (seq2: 2), `kv_unified` false, `n_rs_seq` 0 (the cut run: 8), `n_outputs_max` 0 (= n_batch), `n_outputs_max_per_seq` 0 |
 | K and V cache | F32 (`type_k` = `type_v` = 0). The QSA indexer cache is a second llama_kv_cache built with the same `type_k`/`type_v`, so it is F32 too; it has no setting of its own. Recurrent states (delta-net, PLE convolution) are always F32. Other cache types: section "Other settings". |
 | flash attention | off. With it on, llama.cpp casts F32 K and V to F16 before the kernel (see "Other settings") |
 | weights | `use_extra_bufts` false (no repacking), `check_tensors` true, `load_mtp` only for the mtp run |
@@ -230,6 +236,40 @@ token per call twice: in the same context (`logits_continue [4, V]`) and in a fr
 the i64 scalar `state_bytes`, the size of llama.cpp's blob (full 106,668, sparse 140,948, split 62,100, conv 294,976,
 fp8 48,704); the blob
 itself is llama.cpp's format and is not stored.
+
+### long.q4o (sparse, conv)
+
+The long prompt (64 tokens) in one call, as batch.q4o: `tokens [64]`, `positions [64]`, `process_sizes [1]` = {64},
+`logit_positions [64]`, `logits [64, V]`, and the records kept at every position (`ffn_moe_*`, `indexer_*`, `ple_*`;
+section "Intermediates": the oracle asks the eval callback for these names only, and the logits with it on are
+the same bits). Only the two files whose QSA drops pools have it (r 4, n_top 2): a token sees up to 16 complete
+pools and keeps 2, fewer cells than it sees at 53 of 64 positions (8 of 64 at position 63). Rows 0..39 follow
+batch.q4o's (section "Checks"; bit for bit when both come from the same host).
+
+### cut.q4o (sparse, conv)
+
+A cut inside a QSA pool with `llama_memory_seq_rm`, in a context with `n_rs_seq` 8 (`cfg.n_rs_seq`): long[0..39] in
+one call, then long[40..47] in one call (a draft of 8 tokens), then `llama_memory_seq_rm(mem, 0, 42, -1)`, which
+keeps cells 40 and 41 of the pool of cells 40..43, then the cut tail at positions 42..49 in calls of 6, 1 and 1
+tokens. The tail completes pool 10 with other tokens (56 344 at 42, 43, where the draft had 557 84), so its pooled
+key must be the mean over 40, 41 (kept) and 42, 43 (new); pool 11 (44..47) is new as a whole. Records: `tokens [56]`
+and `positions [56]` (0..47, then 42..49) in feeding order, `process_sizes [5]` = {40, 8, 6, 1, 1}, the i32 scalars
+`cut_calls` = 2 (the calls before the cut) and `cut_pos` = 42, `logits [56, V]` (every fed token, the rows dropped by
+the cut included), `logits_straight [8, V]`: the tail's rows when the same tokens are fed without the cut in a fresh
+context (long[0..39], long[40..41], then the tail in the same calls), and the QSA records of the tail's first call
+(positions 42..47), `indexer_score-<il> [6, P]` and `indexer_top_k-<il> [6, K]` for each QSA layer (sparse: 2, 5;
+conv: 3), taken by the eval callback, which is on for that call only, in both contexts. Rows 43..47 see pool 10 and
+row 47 also pool 11, so a pooled key the cut left stale shows in their scores even where it changes no pick.
+
+llama.cpp c1ba741d does accept this partial `seq_rm` on the hybrid memory of qwen4exp (attention K/V, the indexer
+cache and the recurrent states), so the run uses it rather than the state save/restore pattern of state.q4o. The
+recurrent part allows it only through `n_rs_seq` (`llama_memory_recurrent::seq_rm`, src/llama-memory-recurrent.cpp
+lines 234-259): it takes back at most n-1 tokens of a last ubatch of n <= `n_rs_seq` + 1 tokens (the speculative
+decoding rollback; with the default `n_rs_seq` 0 every partial cut is refused), and `rs_replay` then re-runs the
+kept tokens of that ubatch before the next ones. The indexer cache drops the raw keys from 42 on and marks the
+pooled keys from 42 on stale (`llama_memory_hybrid_idx::seq_rm`, src/llama-memory-hybrid-idx.cpp lines 183-196).
+The 8 tail rows equal `logits_straight` bit for bit, the tail's QSA records equal the ones without the cut bit for
+bit (the oracle checks it), and the 48 rows before the cut equal long.q4o's.
 
 ### mtp.q4o (full, sparse, conv, fp8)
 
@@ -308,7 +348,7 @@ A later name on the same tensor replaces the earlier one:
 from `src/models/delta-net-base.cpp`: the recurrent core output [T, H_v, D_v] before the gated norm
 (`final_output` is after it, `linear_attn_out` after ssm_out).
 
-Kept at every position, in batch.q4o:
+Kept at every position, in batch.q4o (and in long.q4o):
 
 | records | shape | meaning |
 | --- | --- | --- |
@@ -345,7 +385,8 @@ cells. When p+1 is a multiple of r the token's own pool is complete and competes
 loses in both QSA layers, and the token does not see its own cell (layer 2 keeps cells 4..7 and 12..15, layer 5
 cells 4..7 and 20..23). In q4tiny-sparse (r 4, n_top 2) the selection is smaller than the visible range at 29 of 40
 positions, from position 11 on; q4tiny-full keeps every visible cell. conv and fp8 (r 4, n_top 2, one QSA layer,
-3) select 8/12, 10/18 and 8/40 cells at positions 11, 17 and 39, like sparse.
+3) select 8/12, 10/18 and 8/40 cells at positions 11, 17 and 39, like sparse. In long.q4o (64 positions) sparse and
+conv select fewer cells than they see at 53 of 64 positions, 8/64 at position 63.
 
 The indexer sums the rectified head scores (ReLU of each head's q.k, times 1/sqrt(head_dim)), so a pool score is
 exactly 0 whenever no head scores above 0: 9 and 13 visible pool scores in sparse layers 2 and 5, 16 in conv and 10
@@ -373,9 +414,9 @@ From `python3 tools/qwen4/q4oracle.py generate --twice` (which ends with `check`
 | check | result |
 | --- | --- |
 | models | 27 GGUFs match the manifest sha256 values |
-| determinism | everything generated twice: 65 files (64 dumps, tokenize.json) identical byte for byte |
+| determinism | everything generated twice: 69 files (68 dumps, tokenize.json) identical byte for byte |
 | no NaN | none |
-| no Inf outside the QSA masks | none; 219,900 -inf entries, all in `indexer_sel` / `indexer_score` |
+| no Inf outside the QSA masks | none; 278,148 -inf entries, all in `indexer_sel` / `indexer_score` |
 | batch vs decode vs chunked, full | max \|diff\| batch-decode 4.11e-6, batch-chunked 0, decode-chunked 4.11e-6 (max \|logit\| 3.88) |
 | batch vs decode vs chunked, sparse | 3.58e-6, 0, 3.58e-6 (max \|logit\| 4.24) |
 | batch vs decode vs chunked, split | 6.3e-5, 0, 6.3e-5 (max \|logit\| 4.54; 1.4e-5 relative) |
@@ -383,19 +424,22 @@ From `python3 tools/qwen4/q4oracle.py generate --twice` (which ends with `check`
 | batch vs decode vs chunked, fp8 | 4.77e-7, 0, 4.77e-7 (max \|logit\| 4.41; same BF16 tolerance) |
 | seq2, sequence 0 vs batch | 16 rows, max \|diff\| 0 (full, sparse, split, conv, fp8) |
 | state, restored vs continued | max \|diff\| 0 over 4 steps (full, sparse, split, conv, fp8) |
-| eval callback on vs off | max \|logit diff\| 0 (full, sparse, conv and fp8, compact and all; the 8 compact runs of the other settings) |
+| eval callback on vs off | max \|logit diff\| 0 (full, sparse, conv and fp8, compact and all; the 8 compact runs of the other settings; long of sparse and conv) |
 | mtp, target with the MTP block loaded vs batch | max \|logit diff\| 0 (full, sparse, conv, fp8) |
 | mtp inputs | row 0 zero; rows fed vs batch_probe `h_nextn` at the 3 probe positions: max \|diff\| 0 (full, sparse, conv, fp8) |
 | QSA selection, full layers 3 and 7 | every visible cell selected: 12/12, 18/18, 40/40 at positions 11, 17, 39 |
 | QSA selection, sparse layers 2 and 5, conv and fp8 layer 3 | exact counts, tail, whole pools and score order at every position; 8/12, 10/18, 8/40 at 11, 17, 39 |
 | QSA selection, the other settings of sparse and conv vs batch | same kept cells at 40/40 positions in every setting and layer; score shifts in section "Other settings" |
+| long, rows 0..39 vs batch | 64 tokens in one call; sparse max \|diff\| 2.03e-6 (long.q4o and batch.q4o come from different hosts, section "Determinism and portability"; 0 from the same host), conv 0 |
+| QSA selection, long, sparse layers 2 and 5, conv layer 3 | exact counts, tail, whole pools and score order at every position; 8/12, 10/18, 8/64 at 11, 17, 63 |
+| cut, tail vs the run without the cut | 8 rows, max \|diff\| 0; the 48 rows before the cut vs long.q4o: 0 (sparse, conv) |
 | other settings, logits vs batch | full 1.44e-4 (fa, kvf16); sparse 1.75e-4 to 4.95e-3; conv 3.08e-3 to 7.14e-3; top-1 equal 3/3 everywhere (information) |
 | dense file | loads in llama.cpp: 4 layers + 0 MTP, n_embd_out 128; 40 tokens in one ubatch, finite logits |
 
 q4tiny-wide quantised files against q4tiny-wide (information, 3 rows): NMSE BF16 7.1e-5, F16 2.19e-7, Q8_0 3.09e-4,
 Q6_K 2.31e-3, MXFP4_MOE 1.47e-3, Q5_K_M 7.08e-3, Q5_1 8.08e-3, Q5_0 1.31e-2, Q4_K_M 2.72e-2, Q4_1 2.73e-2,
 Q4_0 3.13e-2, IQ4_XS 6.77e-2, IQ4_NL 8.05e-2, Q3_K_M 0.14, Q2_K 0.303. q4tiny-conv quantised files against
-q4tiny-conv: Q8_0 1.93e-4, Q6_K 1.1e-3, Q4_K_M-mix 5.88e-3, Q4_K_M 1.45e-2, IQ4_XS 1.79e-2. `check` reports 86
+q4tiny-conv: Q8_0 1.93e-4, Q6_K 1.1e-3, Q4_K_M-mix 5.88e-3, Q4_K_M 1.45e-2, IQ4_XS 1.79e-2. `check` reports 93
 checks.
 
 Done once, not repeated by `generate`:
@@ -425,7 +469,8 @@ python3 tools/qwen4/q4oracle.py check
 `build.sh` clones llama.cpp at c1ba741d into LLAMA_DIR when it is missing or empty; an existing checkout must be at
 that commit (`Q4O_ALLOW_OTHER_COMMIT=1` overrides) and is never modified. It builds libllama (CPU, shared, GGML_NATIVE) in LLAMA_DIR/build-cpu unless a
 build is there, then the oracle in `build/qwen4-oracle/`, both with 2 jobs. `generate` checks the GGUF hashes, runs
-the oracle once per file (full, split, sparse, conv, fp8: every run; all but split with `--intermediates compact`;
+the oracle once per file (full, split, sparse, conv, fp8: every run, long and cut for sparse and conv only; all but
+split with `--intermediates compact`;
 the other settings of full, sparse and conv; the 16 wide files and the 5 conv quantised files with `--runs batch
 --logit-rows probe`; `--tokenize`; the dense `--smoke`), writes
 the full dumps to `bench/qwen4moe/oracle/` (`--full-out ''` skips them), with `--twice` runs everything again into a
@@ -440,6 +485,11 @@ compiler may move the last bits; regenerate only with a note here. Within llama.
 different call patterns differ by up to 6.3e-5 (split, decode vs batch; positions 0..15 are identical, the larger
 differences come from the one-token matrix-vector path), so a Maya comparison tighter than that has to follow the
 recorded `process_sizes`.
+
+long.q4o and cut.q4o of sparse and conv were made later on another host: an Intel Xeon Gold 6138 @ 2.00GHz with GCC
+15.2 and glibc 2.43, ggml CPU features AVX512, AVX2, F16C, FMA, LLAMAFILE, OPENMP, REPACK (the conv dumps were
+regenerated there too). There long's rows 0..39 equal its own batch run bit for bit; against the committed sparse
+batch.q4o of the first host they differ by 2.03e-6.
 
 BF16 weights (conv, fp8, and the BF16 tensors that quantised files keep): ggml rounds the input of every BF16 matrix
 product to BF16 (the vec_dot type of BF16), so llama.cpp computes these files with BF16 activations. Two
