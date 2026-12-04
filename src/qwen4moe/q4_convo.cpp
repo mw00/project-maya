@@ -468,7 +468,8 @@ struct convo::impl {
     }
 
     // --- the prompt path ---------------------------------------------------------------------------------------
-    int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at) {
+    int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at,
+                    bool cold) {
         snap_at.clear();
         plan_roots.clear();
         plan_prot.clear();
@@ -480,12 +481,12 @@ struct convo::impl {
         const int64_t n = (int64_t) ids.size();
 
         int64_t at_live = -1;
-        int64_t r_live  = reach(live, live_positions(), ids, &at_live);
+        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
 
-        // a kept conversation that goes further
+        // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
         int64_t r_best = r_live;
-        if (io) {
+        if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
                 int64_t       at = -1;
                 const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at);
@@ -604,7 +605,7 @@ struct convo::impl {
             want(m, false);
         }
         if (mk.tail > 0) {
-            want(n - mk.tail, false);
+            want(mk.tail, false);  // (the server's tail=<pos>: a position of this prompt, as marks and shared are)
         }
         if (o.every > 0 && n >= 2) {
             int64_t p = ((n - 2) / o.every) * o.every;
@@ -719,7 +720,8 @@ struct convo::impl {
                     be.rp_write(p.id, k.bytes);
                     c.pts.push_back(std::move(k));
                 }
-                c.used = ++tick;
+                c.used   = ++tick;
+                c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
                 all.push_back(std::move(c));
             } catch (const std::exception & e) {
                 say(std::string("maya-qwen4moe: slots: the live conversation could not be written: ") + e.what());
@@ -952,8 +954,9 @@ int32_t convo::seq() {
     return p_->get_seq();
 }
 
-int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at) {
-    return p_->prepare(ids, m, snap_at);
+int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
+                       bool cold) {
+    return p_->prepare(ids, m, snap_at, cold);
 }
 
 void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,

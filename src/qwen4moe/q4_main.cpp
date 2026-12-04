@@ -884,6 +884,7 @@ int run(int argc, char ** argv) {
     const int     snaps_env = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
     const int     snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
     const int64_t written   = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
+    const bool    no_reuse  = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
     const bool    keep_on   = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
     const int     keep_cap  = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4);
     const int64_t keep_min  = env_i64("MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
@@ -1100,6 +1101,10 @@ int run(int argc, char ** argv) {
     say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOT_WRITTEN=%lld (a restore point every %lld written tokens%s)%s",
              (long long) written, (long long) written, written ? "" : ": none",
              a.prompt_cache >= 0 ? strf(" --prompt-cache %d", a.prompt_cache).c_str() : ""));
+    say(strf("maya-qwen4moe: env MAYA_Q4_NO_REUSE=%d (%s)", no_reuse ? 1 : 0,
+             no_reuse ? "every prompt is read from 0: cold measurements; the state, its restore points and the kept "
+                        "conversations are still kept"
+                      : "reuse on"));
     if (keep_on) {
         say(strf("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
                  "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
@@ -1136,6 +1141,7 @@ int run(int argc, char ** argv) {
     so.snapshot_every = every;
     so.info_extra.push_back(std::string("spec_ref=") + q4::check::k_spec_ref);
     so.snapshot_written = written;
+    so.no_reuse         = no_reuse;
     so.watchdog_s       = (double) watchdog;
     for (size_t i = 0; i < vf.tokens.size(); ++i) {
         if (vf.tokens[i] == "<|im_start|>") {

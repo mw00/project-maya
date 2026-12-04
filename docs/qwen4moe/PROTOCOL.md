@@ -89,7 +89,9 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
   one, 0..64, default 4), `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM
   they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
-  (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6).
+  (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); and
+  `MAYA_Q4_NO_REUSE` (1: every prompt is read from 0, for cold measurements; the state, its restore points and the
+  kept conversations are still kept; default 0).
   `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A
   value that is not a number in range is a `WARNING - ` line and the default.
 
@@ -283,7 +285,8 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `think_soft`, `think_stop`, `think_weak`, `think_dig` | section 6.4 | - | only with stop tables: the DeepSeek template's and Qwen4's when the engine says INFO `think_soft=1` (server.py:1683-1685, 5446-5455) | **day one**: `think_soft` a whole number `>= 0`; the tables' ids of the vocabulary, sorted and made unique (an empty table: none); a value the engine cannot use refuses the request (4.9) |
 | `think_open`, `think_hard`, `think_after` | Inkling 2's segment close (server.py:1600-1604) | - | never to qwen4moe | never (ignored) |
 | `starts` | `ids;ids;...`: the answer opens with one of these sequences (server.py:754-762 `openings_left`, 1719) | none | only with INFO `starts=1` | **day one**: while the answer still matches one, only the next tokens of those it matches can be written (the others' logits are -inf before the sampler, so LP lines show the masked row); free once one is written whole or none matches; an empty sequence, a non-id or an id outside the vocabulary refuses the request |
-| `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | only for the DeepSeek and Ling templates (server.py:5339-5350) | later (ignored) |
+| `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | for the Qwen4, DeepSeek and Ling templates (server.py:5461-5477) | each taken while the prompt is read when it is a position of it (`1..len - 1`, past what is reused); a value that does not parse: ERR |
+| `cold` | `1`: reuse off for this request - every prompt read from 0 (a cold measurement); `0`: as configured | 0 | never: an engine extension for tests and tools | 0 or 1; else ERR |
 | `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | later (ignored) |
 | `ablate` | 1: project the refusal direction out | off | server.py:1735-1740 | later (ignored) |
 | `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | `spec`, `spec_n_min`, `spec_min_p`, `spec_cum`, `suffix_draft`, `lookup_trust` and the engine's own `spec_mtp` (0/1) are read (8); a bad value is refused (4.9); the others ignored |
@@ -706,7 +709,10 @@ size whatever p, on every backend; restoring it cuts the K/V, the indexer keys a
   recently used (taken or restored) are given up first, a root point last; a point larger than the whole budget is
   not taken, and 0 keeps none (a prompt is then reused from the live state only). The budget's default is what one
   sequence holds at the full context (its recurrent state and its K/V at `--max-context`); since a point is the
-  recurrent state alone, that holds many. The start's log says both limits (`maya-qwen4moe: env ...`, 9.4).
+  recurrent state alone, that holds many. The start's log says both limits (`maya-qwen4moe: env ...`, 9.4);
+- reuse can be turned off for cold measurements: `MAYA_Q4_NO_REUSE=1` at the start, or `cold=1` on one request,
+  reads every prompt from token 0 (nothing of the live state and no kept conversation is taken back) while the
+  state, its restore points and the kept conversations are still kept, so the tokens are those of a warm request.
 
 ### 7.3 PAUSE keep and kept conversations
 
@@ -734,14 +740,15 @@ Conversations with pictures are not kept (this engine reads none: GENI is refuse
 
 ### 7.4 Restore points from the server (`marks=`, `tail=`, `shared=`)
 
-`marks=<p>,...`, `tail=<n>`, `shared=<p>` name positions of this prompt where a later prompt is likely to leave it:
-the start of the last user turn, `tail` tokens before the end (MAYA_DS4_RESTORE_TAIL, 512), the end of the system
+`marks=<p>,...`, `tail=<p>`, `shared=<p>` name positions of this prompt where a later prompt is likely to leave it:
+the start of the last user turn, a position `MAYA_DS4_RESTORE_TAIL` (512) tokens before the end, the end of the system
 prompt and tools; none below 1,024 (server.py:992-1069, 1705-1719; docs/SETTINGS.md:2191-2260). qwen4moe takes a
 point at each while it reads (7.2's order of priority: after `len - 1`, the root and the last turn token; `shared=`
 replaces the second-turn-token root); a position outside `1..len(prompt) - 1` or below what is reused is ignored; a
-value that does not parse refuses the request (4.9). The server sends them only for the DeepSeek and Ling templates
-(server.py:5339-5350): a Qwen4 rule (its `<|im_start|>user` turns) is a server change; until then qwen4moe finds the
-root and the last turn from the turn token itself.
+value that does not parse refuses the request (4.9). The server sends them for the Qwen4, DeepSeek and Ling templates
+(server.py:5461-5477; the Qwen4 turns are read by serve/qwen4moe_chat.py, checked by serve/test_qwen4moe_shared.py).
+A request that carries none (an engine test, a tool) is read as before: qwen4moe finds the root and the last turn from
+the turn token itself.
 
 ### 7.5 The state's size (`kv_cap`, `kv_used`)
 
@@ -845,6 +852,7 @@ root and the last turn from the turn token itself.
 | `maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=<k> MAYA_Q4_SNAPSHOT_MIB=<m>[ (the default: ...)] MAYA_Q4_SNAPSHOT_EVERY=<n> (...)` | start: the knobs (1.2, 7.2) |
 | `maya-qwen4moe: context <n>, kv <f16|q8> ... <x> GiB at the full context, recurrent state <y> MiB, restore points at most <k> and <m> MiB (...)` | start |
 | `maya-qwen4moe: env MAYA_Q4_SNAPSHOT_WRITTEN=<n> (...)[ --prompt-cache <k>]` | start (7.2) |
+| `maya-qwen4moe: env MAYA_Q4_NO_REUSE=<0|1> (<why>)` | start: reuse on, or every prompt read from 0 (7.2) |
 | `maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=<0|1> ...` | start: the kept conversations' knobs and file (1.2, 7.3) |
 | `maya-qwen4moe: slots: set aside / took back / gave up / read <n> conversations from <file> / wrote <n> conversations (...) to <file> / ... is not read: <why>` | kept conversations (7.3) |
 | `maya-qwen4moe: end ids <id> <text>, ... (llama.cpp's end-of-generation set ...; Maya's server stops on <|im_end|> and <|endoftext|> only, ...)` | start: the end set (4.4); `end ids <ids> (--eos)` with `--eos` |
@@ -1047,6 +1055,18 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     `--help` and `-h` print the usage (`usage: maya-qwen4moe --serve --model ...` and its flags); each exits 0,
     writes nothing to stderr, and needs no model and no `--serve`.
 
+31. `test_31_cold` [7.2] `cold=1` on a request reads its prompt from 0 (`reused 0`) and writes the warm request's
+    tokens; the points it took still serve the next warm request; `MAYA_Q4_NO_REUSE=1` does it for every request of
+    a start (its log line says so) and, with `MAYA_Q4_SLOT_KEEP=1`, a conversation set aside is not taken back -
+    while the same requests with reuse on do take it back; `cold=2` is refused.
+32. `test_32_kept_conversations` [7.3] the kept conversations' file through the real engine: an agent's parent is set
+    aside when a worker behind the same system prompt takes over, written at QUIT (`slots: wrote N conversations`),
+    read before the next READY (`slots: read 2 conversations`), and its next turn reuses its prompt's end with the
+    same tokens.
+33. `test_33_tail_position` [7.4] `tail=<pos>` keeps a restore point at a position of the prompt: a later prompt that
+    leaves this one there goes on from exactly `pos`; without the key it goes back to the prompt's own point (a
+    lesser position).
+
 Later items, for when those features land: `multi=` (tags, `STOP <rid>`, busy ERR, interleaving as
 serve/fake_multi_engine.py), DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys
-(serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures, kept conversations across QUIT.
+(serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures.

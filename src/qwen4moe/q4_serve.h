@@ -22,7 +22,8 @@
 //   Keys: temperature top_p top_k min_p seed penalty_repeat penalty_freq penalty_present penalty_last_n logit_bias
 //   (sampling: q4_sampler.h), think_budget think_end think_end_also (6.2), think_soft think_stop think_weak think_dig
 //   (6.4), logprobs (LP lines, 4.5), and stop_ids=<id,...>, an
-//   engine extension that adds end ids for one request (the server sends none), and marks=<p>,... tail=<n>
+//   engine extension that adds end ids for one request (the server sends none), cold=0|1 (reuse off for this
+//   request: every prompt read from 0; MAYA_Q4_NO_REUSE does it for every request) and marks=<p>,... tail=<p>
 //   shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
 //   whose value does not parse refuses the request (4.9), as do a real number that is not finite once it is a float
 //   (nan, inf, 1e39), penalty_repeat <= 0, a seed that is not all digits, an id outside the vocabulary, no ids,
@@ -98,6 +99,8 @@ struct serve_options {
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
+    bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_Q4_NO_REUSE: cold measurements;
+                                                 // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
                                                  // logprobs= key is refused)
     // The watchdog (PROTOCOL.md 1.6, INFO watchdog_s): a request that writes no line for this long (a PP or a T; the

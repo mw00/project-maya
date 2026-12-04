@@ -22,9 +22,12 @@ What it does, as the protocol's day one (PROTOCOL.md 10.2) asks of the engine:
            GENI is refused (text only).
   control  STOP, PAUSE [keep], WRAP (think_end next), QUIT and the end of stdin, at the next step; strays ignored;
            VLEND / VRECLAIM / anything else: ERR alone.  A closed stdout ends it with exit code 1.
-  cache    7.2's rule: the live state (prompt + written, the last token not read) and restore points at len(prompt) - 1
-           and every MAYA_Q4_SNAPSHOT_EVERY tokens, bounded by MAYA_Q4_SNAPSHOTS and MAYA_Q4_SNAPSHOT_MIB (the bytes a
-           point holds are modelled: 1 MiB of recurrent state and 4 KiB of K/V a token); DONE's `reused` is exact.
+  cache    7.2's rule: the live state (prompt + written, the last token not read) and restore points at len(prompt) - 1,
+           every MAYA_Q4_SNAPSHOT_EVERY tokens and at the GEN's marks= / tail= / shared= positions, bounded by
+           MAYA_Q4_SNAPSHOTS and MAYA_Q4_SNAPSHOT_MIB (the bytes a point holds are modelled: 1 MiB of recurrent state
+           and 4 KiB of K/V a token); DONE's `reused` is exact.  cold=1 or MAYA_Q4_NO_REUSE=1: nothing reused (7.2).
+           MAYA_Q4_SLOT_KEEP=1: a conversation a prompt cuts is set aside and taken back (7.3), and the live one and
+           the kept ones are written to MAYA_Q4_SLOT_FILE at QUIT as the fake's own JSON and read at the next start.
 
 What it writes (one of three, per request):
   the model     the default: a deterministic stand-in - each next token's logits are a function of the token history
@@ -463,6 +466,24 @@ class Request:
         self.stop_ids = set()
         if k.get("stop_ids"):
             self.stop_ids = {token_id("stop_ids", x, n_vocab) for x in k["stop_ids"].split(",")}
+        self.cold = False
+        if "cold" in k:
+            if integer("cold", k["cold"]) not in (0, 1):
+                raise Refused(f"cold={k['cold']}: 0 or 1 is needed")
+            self.cold = int(k["cold"]) == 1
+        positions = {}
+        for key in ("marks", "tail", "shared"):
+            if key not in k or k[key] == "":
+                positions[key] = [] if key == "marks" else None
+                continue
+            try:
+                val = [integer(key, x) for x in k[key].split(",")] if key == "marks" else [integer(key, k[key])]
+            except Refused as err:
+                raise Refused(f"{err}: a position of the prompt is needed") from None
+            if any(p < 0 for p in val):
+                raise Refused(f"{key}={k[key]}: a whole number >= 0 is needed")
+            positions[key] = val if key == "marks" else val[0]
+        self.marks, self.tail, self.shared = positions["marks"], positions["tail"], positions["shared"]
         room = context - CTX_SLACK - len(self.ids)
         if self.max_new > room:
             raise Refused(f"the prompt has {len(self.ids)} tokens of a {context}-token context: there is room for "
@@ -498,6 +519,14 @@ class Engine:
         self.script_path = os.environ.get("MAYA_Q4_FAKE_SCRIPT") or None
         self.script_text, self.script_turn = None, 0
         self.record = os.environ.get("MAYA_Q4_FAKE_RECORD") or None
+        # reuse off (7.2) and the kept conversations (7.3)
+        self.no_reuse = env_int("MAYA_Q4_NO_REUSE", 0, 0, 1, log) == 1
+        self.keep_on = env_int("MAYA_Q4_SLOT_KEEP", 0, 0, 1, log) == 1
+        self.keep_cap = env_int("MAYA_Q4_SLOT_CAP", 4, 0, 64, log)
+        self.keep_min = env_int("MAYA_Q4_SLOT_MIN", 1024, 1, 1 << 30, log)
+        self.keep_file = os.environ.get("MAYA_Q4_SLOT_FILE") or (opt.model or "") + ".q4slots"
+        self.kept: list[list[int]] = []   # the conversations set aside, the least recently used first
+        self.took_back = False
 
     def default_mib(self) -> int:
         """What one sequence holds at the full context, in MiB (rounded up): the restore points' default budget."""
@@ -637,8 +666,11 @@ class Engine:
         return ([close] if think_open and close is not None else []) + body + ([end] if end is not None else [])
 
     # ---------------------------------------------------------------- the cache (PROTOCOL.md 7.2)
-    def restore(self, ids: list[int]) -> int:
-        """The longest kept state whose tokens begin `ids` and are shorter: the live one or a restore point."""
+    def restore(self, ids: list[int], warm: bool = True) -> int:
+        """The longest kept state whose tokens begin `ids` and are shorter: the live one, a restore point, or a
+        conversation set aside (taken back, then). warm false (cold, or MAYA_Q4_NO_REUSE): nothing is restored."""
+        if not warm:
+            return 0
         best, best_point = 0, None
         n = len(ids)
         if 0 < len(self.live) < n and ids[:len(self.live)] == self.live:
@@ -647,10 +679,64 @@ class Engine:
             k = len(p[0])
             if best < k < n and ids[:k] == p[0]:
                 best, best_point = k, p
+        take = None
+        for i, c in enumerate(self.kept):
+            if best < len(c) < n and ids[:len(c)] == c:
+                best, best_point, take = len(c), None, i
+        if take is not None:
+            c = self.kept.pop(take)
+            self.took_back = True
+            self.log(f"{NAME}: slots: took back a conversation of {len(c)} tokens")
         if best_point is not None:
             self.clock += 1
             best_point[2] = self.clock
         return best
+
+    def set_aside(self) -> None:
+        """The live conversation set aside (a copy), the least recently used given up over MAYA_Q4_SLOT_CAP."""
+        if not self.live or any(c == self.live for c in self.kept):
+            return
+        self.kept.append(list(self.live))
+        self.log(f"{NAME}: slots: set aside a conversation of {len(self.live)} tokens "
+                 f"({self.point_bytes(len(self.live)) / (1 << 20):.1f} MiB)")
+        while len(self.kept) > self.keep_cap:
+            self.kept.pop(0)
+
+    def load(self) -> None:
+        """MAYA_Q4_SLOT_KEEP: the conversations written at the last QUIT (before READY, as the engine reads them)."""
+        if not self.keep_on:
+            return
+        try:
+            data = json.loads(Path(self.keep_file).read_text(encoding="utf-8"))
+            convs = data.get("conversations") or []
+        except (OSError, ValueError):
+            return
+        for c in convs:
+            hist = [int(t) for t in (c.get("ids") or [])]
+            if not hist:
+                continue
+            self.kept.append(hist)
+            for p in c.get("points") or []:
+                self.keep_point([int(t) for t in p])
+        self.log(f"{NAME}: slots: read {len(self.kept)} conversation{'s' if len(self.kept) != 1 else ''} "
+                 f"from {self.keep_file}")
+
+    def save(self) -> None:
+        """MAYA_Q4_SLOT_KEEP: the live conversation and the kept ones written at QUIT (the most recent first)."""
+        if not self.keep_on:
+            return
+        convs = ([self.live] if self.live else []) + self.kept
+        out = [{"ids": list(c), "points": [p[0] for p in self.points
+                                          if len(p[0]) <= len(c) and c[:len(p[0])] == p[0]]}
+               for c in convs]
+        try:
+            Path(self.keep_file).write_text(json.dumps({"v": 1, "conversations": out}), encoding="utf-8")
+        except OSError as err:
+            self.log(f"{NAME}: slots: could not write {self.keep_file} ({err})")
+            return
+        self.log(f"{NAME}: slots: wrote {len(out)} conversation{'s' if len(out) != 1 else ''} "
+                 f"({sum(len(c) for c in convs)} tokens, "
+                 f"{sum(self.point_bytes(len(c)) for c in convs) / (1 << 20):.1f} MiB) to {self.keep_file}")
 
     def keep_point(self, tokens: list[int]) -> None:
         if any(p[0] == tokens for p in self.points):
@@ -670,9 +756,16 @@ class Engine:
         ids, opt = req.ids, self.opt
         written, lines = [], []
         t_start = time.monotonic()
-        reused = self.restore(ids)
+        warm = not (self.no_reuse or req.cold)
+        self.took_back = False
+        reused = self.restore(ids, warm)
+        if self.keep_on and self.live and (self.took_back or len(self.live) - reused >= self.keep_min):
+            self.set_aside()                   # (the conversation this prompt cuts; a copy, then taken back)
         read, last = reused, len(ids) - 1
         self.live = ids[:read]
+        for p in list(req.marks) + [x for x in (req.tail, req.shared) if x is not None]:  # (7.4: positions)
+            if reused < p < len(ids):
+                self.keep_point(ids[:p])
         prompt_ms = 0.0
         while read < len(ids) and not req.flags & ENDING:
             nxt = min(read + opt.chunk, len(ids))
@@ -968,6 +1061,15 @@ def main(argv: list[str]) -> int:
         f"{engine.script_path or '-'} MAYA_Q4_FAKE_ECHO={int(engine.echo)} MAYA_Q4_FAKE_RECORD={engine.record or '-'} "
         f"MAYA_Q4_FAKE_TOKEN_MS={engine.token_s * 1000:g} MAYA_Q4_FAKE_CHUNK_MS={engine.chunk_s * 1000:g}")
     log(f"{NAME}: context {opt.context}, kv {opt.kv}, restore points at most {engine.max_points} and {mib} MiB")
+    log(f"{NAME}: env MAYA_Q4_NO_REUSE={int(engine.no_reuse)} "
+        f"({'every prompt is read from 0: cold measurements' if engine.no_reuse else 'reuse on'})")
+    if engine.keep_on:
+        log(f"{NAME}: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP={engine.keep_cap} MAYA_Q4_SLOT_MIN={engine.keep_min} "
+            f"(kept conversations: at most {engine.keep_cap} besides the live one, from {engine.keep_min} tokens; "
+            f"written at QUIT to {engine.keep_file})")
+    else:
+        log(f"{NAME}: env MAYA_Q4_SLOT_KEEP=0 (no kept conversations but a PAUSE keep's)")
+    engine.load()
     ends, notes = end_set(md)
     for note in notes:
         log(f"{NAME}: WARNING - {note}")
@@ -988,6 +1090,7 @@ def main(argv: list[str]) -> int:
     serve = Serve(engine)
     threading.Thread(target=serve.reader, daemon=True).start()
     serve.loop()
+    engine.save()                          # (QUIT, the end of input or a closed output: 7.3)
     return 0
 
 

@@ -54,7 +54,7 @@ struct convo_options {
 // The server's restore positions for one prompt (7.4); -1: none.
 struct convo_marks {
     std::vector<int32_t> marks;
-    int64_t              tail   = -1;  // tokens before the prompt's end
+    int64_t              tail   = -1;  // the server's tail position (a position of the prompt, 7.4)
     int64_t              shared = -1;  // the end of what conversations share (the root)
 };
 
@@ -76,7 +76,10 @@ class convo {
     // Before ids are read: brings the live sequence to the longest usable prefix of ids shorter than them (taking a
     // kept conversation back, setting the live one aside), takes the len - 1 point when the live state ends right
     // there, and plans the points to take while ids[reused..] is read (snap_at, room made for them). Returns reused.
-    int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at);
+    // cold: reuse is off for this request (a cold measurement): nothing is restored and 0 is returned, while the
+    // live conversation is still set aside (when keep is on, or pinned) and the prompt's points are planned as usual.
+    int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
+                    bool cold = false);
     // After the append of ids[from..]: n_done of them were read; the points it took.
     void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps);
     // One written token was appended (the decode loop); takes the written_every point.

@@ -790,6 +790,45 @@ void test_cache() {
     CHECK(m.T == q4test::fake_greedy(head(p, 10), V, 4, no_end()));
 }
 
+// cold: reuse off (MAYA_Q4_NO_REUSE at the start, or cold=1 on one request) - every prompt read from token 0,
+// the same tokens, and the state kept so a later request still goes on from it
+void test_cold() {
+    {
+        engine      e;  // (the default: reuse on)
+        const ids_t p   = prompt_of(6, 14);
+        reply       a   = e.ask(gen_line(16, p, NO_END));
+        check_answer(a, p.size(), 16, {END_A, END_B}, "cold: first");
+        int64_t c0 = e.be.computed;
+        reply   b  = e.ask(gen_line(16, p, std::string(NO_END) + " cold=1"));
+        check_answer(b, p.size(), 16, {END_A, END_B}, "cold: cold=1");
+        CHECKF(b.reused() == 0, "cold=1 reused %lld", (long long) b.reused());
+        CHECK(e.be.computed - c0 == (int64_t) p.size() + 15);
+        CHECKF(b.T == a.T, "cold=1 wrote other tokens");
+        // the cold read planned its points as usual: the next request reuses the prompt's end
+        reply c = e.ask(gen_line(16, p, NO_END));
+        check_answer(c, p.size(), 16, {END_A, END_B}, "cold: warm after");
+        CHECKF(c.reused() == (int64_t) p.size() - 1, "after cold=1 reused %lld", (long long) c.reused());
+        CHECK(c.T == a.T);
+        // cold=0 is the configured behaviour
+        reply d = e.ask(gen_line(16, p, std::string(NO_END) + " cold=0"));
+        CHECKF(d.reused() == (int64_t) p.size() - 1, "cold=0 reused %lld", (long long) d.reused());
+    }
+    {
+        engine e(fake_backend::options(), [](q4::serve_options & o) { o.no_reuse = true; });  // (MAYA_Q4_NO_REUSE=1)
+        const ids_t p = prompt_of(6, 14);
+        const ids_t ref = q4test::fake_greedy(p, V, 16, no_end());
+        for (int k = 0; k < 3; ++k) {
+            reply r = e.ask(gen_line(16, p, NO_END));
+            check_answer(r, p.size(), 16, {END_A, END_B}, "no_reuse");
+            CHECKF(r.reused() == 0, "request %d reused %lld with reuse off", k, (long long) r.reused());
+            CHECK(r.T == head(ref, 16));
+        }
+        // and its points are kept: with the switch off again on the next start, the file's state is not needed,
+        // but this engine's own live state still goes on from the prompt's end
+        CHECK(e.be.restore_points_held() > 0);
+    }
+}
+
 void test_long_prompt() {
     fake_backend::options bo;
     bo.n_ctx = 4096;
@@ -2385,7 +2424,8 @@ int main() {
     const part parts[] = {
         {"start", test_start},          {"greedy", test_greedy},       {"end ids", test_end_ids},
         {"sampling", test_sampling},    {"logprobs", test_logprobs},   {"cache", test_cache},
-        {"cache limits", test_cache_limits}, {"cache bytes", test_cache_bytes}, {"long prompt", test_long_prompt},
+        {"cold", test_cold},            {"cache limits", test_cache_limits}, {"cache bytes", test_cache_bytes},
+        {"long prompt", test_long_prompt},
         {"stop", test_stop},            {"think", test_think},         {"think soft", test_think_soft},
         {"quit and eof", test_quit_and_eof}, {"refusals", test_refusals}, {"failures", test_failures},
         {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},

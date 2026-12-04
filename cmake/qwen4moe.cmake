@@ -303,6 +303,29 @@ if(MAYA_QWEN4MOE)
       add_test(NAME q4_${_n} COMMAND q4_${_n} WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_${_n} PROPERTIES SKIP_RETURN_CODE 77)  # (a test whose models are absent)
     endforeach()
+    # the conversation cache's tests (test_convo: the state, restore points, kept conversations and the file;
+    # test_serve: the prompt path of the protocol loop) again under AddressSanitizer, registered as
+    # q4_test_<name>_asan.  Q4_KEEP_SANITIZE=ON needs a compiler whose runtime has it (GCC, Clang).  The code under
+    # test is instrumented too (q4_core: q4_convo.cpp, q4_serve.cpp, the CPU backend): ASan only checks the accesses
+    # it compiled, so a test-only build would report nothing about the code it drives.  The engine links the same
+    # instrumented q4_core in this build; the GPU backend libraries (another lane) are not instrumented.
+    option(Q4_KEEP_SANITIZE "Build q4_core and the conversation cache's tests (test_convo, test_serve) with AddressSanitizer" OFF)
+    if(Q4_KEEP_SANITIZE AND NOT MSVC)
+      target_compile_options(q4_core PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+      target_link_libraries(q4_core PUBLIC -fsanitize=address)  # (the runtime, for every executable linking it)
+      foreach(_n convo serve)
+        if(TARGET q4_test_${_n})
+          set(_tg q4_test_${_n}_asan)
+          add_executable(${_tg} "${_q4_root}/tests/qwen4moe/test_${_n}.cpp")
+          target_include_directories(${_tg} PRIVATE "${_q4_root}/tests/qwen4moe")
+          target_link_libraries(${_tg} PRIVATE ${_q4_backend_libs} q4_core)
+          target_compile_options(${_tg} PRIVATE -fsanitize=address -fno-omit-frame-pointer -ffp-contract=off)
+          target_link_options(${_tg} PRIVATE -fsanitize=address)
+          add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+          set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+      endforeach()
+    endif()
     # the llama.cpp oracle test reads the dumps and the tiny models by absolute path, whatever the working directory
     if(TARGET q4_test_oracle)
       target_compile_definitions(q4_test_oracle PRIVATE Q4_ORACLE_DIR="${_q4_root}/tests/qwen4moe/oracle"

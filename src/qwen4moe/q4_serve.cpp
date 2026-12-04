@@ -261,6 +261,7 @@ struct gen_req {
     std::vector<int32_t> stop_ids;
     int32_t              logprobs = -1;      // -1: no LP lines
     convo_marks          marks;              // marks= tail= shared= (7.4)
+    bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
     draft_params         draft;              // the start's drafting with this request's keys over it
 
@@ -282,6 +283,7 @@ struct gen_req {
         stop_ids.clear();
         logprobs = -1;
         marks    = convo_marks();
+        cold     = false;
         starts.clear();
     }
 };
@@ -518,6 +520,11 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad("a whole number >= 0 is needed");
             }
             (k == "tail" ? r.marks.tail : r.marks.shared) = v;
+        } else if (k == "cold") {  // 1: reuse off for this request (every prompt read from 0), 0: as configured
+            if (!whole() || (v != 0 && v != 1)) {
+                return bad("0 or 1 is needed (1: every prompt read from 0)");
+            }
+            r.cold = v == 1;
         } else {
             // the drafting's keys (q4_draft.h); any other key is a later one or another engine's (3.2): ignored
             std::string e2;
@@ -1308,7 +1315,7 @@ struct serve_session::impl {
             if (stopped_by == halt::none) {
                 // where it goes on from, and the restore points to take while it is read (room made for them)
                 append_options ao;
-                reused            = cv.prepare(r.ids, r.marks, ao.snap_at);
+                reused            = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold);
                 const int32_t seq = cv.seq();
 
                 // the prompt (one PP line per step; the control lines looked at between steps)

@@ -16,8 +16,9 @@ does this test: its prompts are ids picked from the GGUF's own vocabulary, and t
 vocabulary size come from the GGUF's header, read by the small reader below (the key/value section only).
 The engine is started as the server starts it (`--serve` twice: the server's and the config's), in a scratch
 folder, so whatever it writes stays out of the repository.  A few tests start more engines on the same GGUF (another
-prompt step, a non-ASCII model path, no restore points, GLM's flags, a closed stdout) and on header-only GGUFs written
-here (Qwen3.8 refused, Qwen4's signals); each has its own log in the scratch folder.
+prompt step, a non-ASCII model path, no restore points, GLM's flags, a closed stdout, reuse off, the kept
+conversations' file) and on header-only GGUFs written here (Qwen3.8 refused, Qwen4's signals); each has its own log
+in the scratch folder.
 """
 from __future__ import annotations
 
@@ -1079,6 +1080,106 @@ class Qwen4moeContract(unittest.TestCase):
             self.assertIn(flag, usage, f"--help: {flag} is not listed")
 
     # ---------------------------------------------------------------- the end (D12)
+    def test_31_cold(self):
+        """11.31 [7.2, check-modes] reuse off: cold=1 on a request reads its prompt from 0 (reused 0) and writes the
+        same tokens; the points it took still serve the next warm request; MAYA_Q4_NO_REUSE=1 does it for every
+        request of a start, which says so on its log line - with MAYA_Q4_SLOT_KEEP=1 too: a conversation set aside is
+        not taken back, while the same requests with reuse on do take it back."""
+        ref = self.reference()
+        warm = self.gen(16, self.keys())
+        self.check(warm, self.prompt, 16)
+        cold = self.gen(16, self.keys("cold=1"))
+        self.assertEqual(self.check(cold, self.prompt, 16)["reused"], 0, "cold=1 reused the prompt")
+        self.assertEqual(cold["T"], warm["T"], "cold=1 wrote other tokens than the warm request")
+        again = self.gen(16, self.keys())
+        self.assertEqual(self.check(again, self.prompt, 16)["reused"], len(self.prompt) - 1,
+                         "the cold request's points did not serve the next one")
+        self.assertEqual(again["T"], warm["T"])
+        plain = self.gen(16, self.keys("cold=0"))
+        self.assertEqual(self.check(plain, self.prompt, 16)["reused"], len(self.prompt) - 1, "cold=0 turned reuse off")
+        self.refused(self.gen(4, self.keys("cold=2"), allow_err=True), what="cold=2")
+        env = dict(os.environ, MAYA_Q4_NO_REUSE="1")
+        proc, lines, log_path = self.spawn_ready("no-reuse", self.args, env)
+        got = []
+        for _ in range(2):
+            r = self.gen(16, self.keys(), proc=proc, lines=lines)
+            self.assertEqual(self.check(r, self.prompt, 16)["reused"], 0, "MAYA_Q4_NO_REUSE=1 reused the prompt")
+            got.append(r["T"])
+        self.assertEqual(got[0], ref[:16])
+        self.assertEqual(got[1], got[0], "the second cold request wrote other tokens")
+        self.quit(proc, "MAYA_Q4_NO_REUSE=1")
+        self.assertIn("env MAYA_Q4_NO_REUSE=1", log_path.read_text(encoding="utf-8"))
+        # and with kept conversations: a cold start must not take one back either, while the same requests with
+        # reuse on do (so a prompt that goes on from a conversation set aside is what is being read from 0)
+        def kept_reuse(env, name):
+            proc, lines, _ = self.spawn_ready(name, self.args, env)
+            parent = self.gen(8, self.keys(), proc=proc, lines=lines)
+            self.check(parent, self.prompt, 8)
+            self.gen(8, self.keys(), ids=self.other, proc=proc, lines=lines)  # (sets the parent aside)
+            nxt = self.prompt + parent["T"][:7] + self.v.run_of(3, 402)
+            r = self.check(self.gen(4, self.keys(), ids=nxt, proc=proc, lines=lines), nxt, 4)
+            self.quit(proc, name)
+            return r["reused"]
+        cold_slots = dict(os.environ, MAYA_Q4_SLOT_KEEP="1", MAYA_Q4_SLOT_MIN="1", MAYA_Q4_SLOT_CAP="4",
+                          MAYA_Q4_SLOT_FILE=str(Path(self.tmp.name) / "no-reuse-slots.q4slots"))
+        self.assertEqual(kept_reuse(dict(cold_slots, MAYA_Q4_NO_REUSE="1"), "no-reuse-slots"), 0,
+                         "MAYA_Q4_NO_REUSE=1 took a kept conversation back")
+        warm_slots = dict(cold_slots, MAYA_Q4_SLOT_FILE=str(Path(self.tmp.name) / "warm-slots.q4slots"))
+        self.assertGreater(kept_reuse(warm_slots, "slots-control"), 0,
+                           "the kept conversation was not reused with reuse on (the cold case proves nothing)")
+
+    def test_32_kept_conversations(self):
+        """11.32 [7.3] the kept conversations' file through the real engine: an agent's parent is set aside when a
+        worker behind the same system prompt takes over, written at QUIT, read before the next READY, and its next
+        turn reuses its prompt's end with the same tokens."""
+        path = Path(self.tmp.name) / "slots.q4slots"
+        env = dict(os.environ, MAYA_Q4_SLOT_KEEP="1", MAYA_Q4_SLOT_MIN="1", MAYA_Q4_SLOT_CAP="4",
+                   MAYA_Q4_SLOT_FILE=str(path))
+        ref = self.reference()
+        proc, lines, log_path = self.spawn_ready("slots-1", self.args, env)
+        parent = self.gen(8, self.keys(), proc=proc, lines=lines)
+        self.check(parent, self.prompt, 8)
+        worker = self.gen(8, self.keys(), ids=self.other, proc=proc, lines=lines)
+        self.check(worker, self.other, 8)
+        self.quit(proc, "the first slots engine")
+        log = log_path.read_text(encoding="utf-8")
+        self.assertRegex(log, r"slots: set aside a conversation of \d+ tokens")
+        self.assertRegex(log, r"slots: wrote \d+ conversations? \(")
+        self.assertTrue(path.exists(), f"no kept conversations' file at {path}")
+        proc2, lines2, log2_path = self.spawn_ready("slots-2", self.args, env)
+        self.assertRegex(log2_path.read_text(encoding="utf-8"), r"slots: read 2 conversations from ")
+        back = self.gen(8, self.keys(), proc=proc2, lines=lines2)
+        r = self.check(back, self.prompt, 8)
+        self.assertEqual(r["reused"], len(self.prompt) - 1, "the kept parent's next turn did not reuse its end")
+        self.assertEqual(back["T"], parent["T"], "the kept conversation wrote other tokens")
+        self.assertEqual(back["T"], ref[:8])
+        self.quit(proc2, "the second slots engine")
+
+    def test_33_tail_position(self):
+        """11.33 [7.4] the server's tail=<pos> is a position of the prompt, as marks= and shared= are (server.py:
+        deepseek_restore_points sends len(ids) - tail): a later prompt that leaves this one at that position goes on
+        from exactly there, while without the key it goes back to the prompt's own point (its last turn)."""
+        p = self.prompt
+        pos = len(p) - 8
+        if pos < 4:
+            self.skipTest("the prompt is too short")
+        other = next(t for t in self.v.run_of(8, 400) if t != p[pos])
+        rewrite = p[:pos] + [other] + self.v.run_of(5, 401)
+        proc, lines, _ = self.spawn_ready("tail", self.args)
+        a = self.gen(4, self.keys(f"tail={pos}"), proc=proc, lines=lines)
+        self.check(a, p, 4)
+        b = self.gen(4, self.keys(), ids=rewrite, proc=proc, lines=lines)
+        r = self.check(b, rewrite, 4)
+        self.assertEqual(r["reused"], pos, f"tail={pos} did not keep a point at that position")
+        self.quit(proc, "the tail engine")
+        proc2, lines2, _ = self.spawn_ready("no-tail", self.args)
+        c = self.gen(4, self.keys(), proc=proc2, lines=lines2)
+        self.check(c, p, 4)
+        d = self.gen(4, self.keys(), ids=rewrite, proc=proc2, lines=lines2)
+        r2 = self.check(d, rewrite, 4)
+        self.assertLess(r2["reused"], pos, f"a point at the position without tail= ({r2['reused']} of {pos})")
+        self.quit(proc2, "the no-tail engine")
+
     def test_90_quit_mid_request(self):
         """11.22 [D12] QUIT during a request: its DONE ... cancel, then only NOTE lines, exit code 0 in time."""
         sent: dict = {}
