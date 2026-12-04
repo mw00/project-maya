@@ -1071,8 +1071,15 @@ def venv_tool(name: str):
 
 
 def pick_cmake():
-    """CMake 3.24 or newer: the one pip put into .venv first, then the system's."""
-    for c in (venv_tool("cmake"), shutil.which("cmake")):
+    """CMake 3.24 or newer: the one pip put into .venv first, then the system's, then Visual Studio's on Windows."""
+    candidates = [venv_tool("cmake"), shutil.which("cmake")]
+    if WIN:
+        vcvars = S.find_vcvars(cuda=False)
+        if vcvars is not None:
+            vs_cmake = vcvars.parents[3] / "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+            if vs_cmake.is_file():
+                candidates.append(str(vs_cmake))
+    for c in candidates:
         if c and tool_version(c) >= (3, 24):
             return c
     return None
