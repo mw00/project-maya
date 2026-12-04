@@ -23,8 +23,9 @@
 //                of every prompt token and the three draft steps fed the oracle's hidden rows, and the draft of
 //                ref_engine::mtp_draft
 //   batch_fa     flash attention on, and batch_kvf16 / batch_kvbf16 / batch_kvq8_0 an F16 / BF16 / Q8_0 K/V cache:
-//                llama.cpp stores K and V in that type (F16 with flash attention), the reference keeps them in F32
-//                (it has no such cache), so each has a bar of its own
+//                llama.cpp stores K, V and the indexer keys in that type; the reference rounds them through F16 or
+//                Q8_0 when written (ref_options.kv_type) and keeps them in F32 for the BF16 cache, which it does not
+//                model, so each has a bar of its own
 //   q4tiny-wide  and its 15 quantized copies: the logits at the probe positions. ggml rounds the activations of a
 //                BF16 or quantized weight to its vec_dot_type (BF16, Q8_0, Q8_1, Q8_K); the reference runs with the
 //                same rounding (ref_options.act_round), and every weight type has a bar of its own
@@ -765,6 +766,24 @@ q4::ref_options opts(int32_t n_ubatch, bool mtp = false) {
     return o;
 }
 
+// The reference options of a dump: its micro-batch, MTP, and its K/V cache type. llama.cpp stores K, V and the
+// indexer keys in cfg.type_k / cfg.type_v; the reference rounds them when it has that type (F16, Q8_0) and keeps
+// them in F32 for an F32 cache and for BF16, which it does not model (ref_options.kv_type).
+q4::ref_options opts(dump & d, bool mtp = false) {
+    d.read_cfg();
+    const int32_t tk = d.cfg("type_k"), tv = d.cfg("type_v");
+    if (tk != tv) {
+        fail("%s: K cache type %d and V cache type %d differ", d.path.c_str(), tk, tv);
+    }
+    q4::ref_options o = opts(d.cfg("n_ubatch"), mtp);
+    if (tk == 1 || tk == 8) {  // F16, Q8_0
+        o.kv_type = (uint32_t) tk;
+    } else if (tk != 0 && tk != 30) {  // F32, BF16 (the reference keeps BF16 in F32)
+        fail("%s: unsupported K/V cache type %d", d.path.c_str(), tk);
+    }
+    return o;
+}
+
 // the weight class of a variant, which names its groups: F32 (full, sparse, split, wide, dense), the quantization of
 // a q4tiny-wide copy, "conv" (the converter-typed BF16 file), "conv-<TYPE>" (its llama-quantize copies), "fp8" (BF16
 // with the F8_E4M3 n-gram table)
@@ -1424,7 +1443,7 @@ void check_forcing(const variant_ctx & c, dump & d, const veci & toks, const vec
     int  n_steps = 0;
     {
         qsa_force      f;
-        q4::ref_engine e(*c.m, opts(d.cfg("n_ubatch")));
+        q4::ref_engine e(*c.m, opts(d));
         const int32_t  s = e.seq_new();
         f.all            = true;
         f.install(e, c, d, { s });
@@ -1447,7 +1466,7 @@ void check_forcing(const variant_ctx & c, dump & d, const veci & toks, const vec
     vecf      L2;
     {
         qsa_force      f;  // near-ties elsewhere as in the batch run
-        q4::ref_engine e(*c.m, opts(d.cfg("n_ubatch")));
+        q4::ref_engine e(*c.m, opts(d));
         const int32_t  s = e.seq_new();
         f.setup(c, d, { s });
         e.set_dump(rd.fn());
@@ -1526,7 +1545,7 @@ void run_batch(const variant_ctx & c, dump & d, dump * probe) {
     }
 
     qsa_force      qf;
-    q4::ref_engine e(*c.m, opts(d.cfg("n_ubatch")));
+    q4::ref_engine e(*c.m, opts(d));
     ref_dumps      rd;
     if (need_dumps) {
         e.set_dump(rd.fn());
@@ -1619,7 +1638,7 @@ void run_calls(const variant_ctx & c, dump & d) {
     const vecf L    = d.f32("logits");
     check_cfg(d, (int64_t) toks.size());
     qsa_force      qf;
-    q4::ref_engine e(*c.m, opts(d.cfg("n_ubatch")));
+    q4::ref_engine e(*c.m, opts(d));
     const int32_t  s = e.seq_new();
     if (replays_prompt(c.qsa, toks, pos)) {
         qf.install(e, c, d, { s });
@@ -1636,7 +1655,7 @@ void run_seq2(const variant_ctx & c, dump & d) {
     const vecf L     = d.f32("logits");
     check_cfg(d, (int64_t) toks.size());
     qsa_force                  qf;
-    q4::ref_engine             e(*c.m, opts(d.cfg("n_ubatch")));
+    q4::ref_engine             e(*c.m, opts(d));
     std::map<int32_t, int32_t> ids;  // oracle sequence id -> the engine's
     for (int32_t s : seqs) {
         if (!ids.count(s)) {
@@ -1702,7 +1721,7 @@ void run_state(const variant_ctx & c, dump & d) {
     check_cfg(d, (int64_t) (pt.size() + tt.size()));
 
     qsa_force      qf;
-    q4::ref_engine a(*c.m, opts(d.cfg("n_ubatch")));
+    q4::ref_engine a(*c.m, opts(d));
     const int32_t  sa = a.seq_new();
     veci           pp((size_t) pt.size());
     std::iota(pp.begin(), pp.end(), 0);
@@ -1727,7 +1746,7 @@ void run_state(const variant_ctx & c, dump & d) {
         return out;
     };
     const vecf     cont = tail(a, sa);
-    q4::ref_engine b(*c.m, opts(d.cfg("n_ubatch")));
+    q4::ref_engine b(*c.m, opts(d));
     const int32_t  sb = b.seq_new();
     b.seq_load(sb, saved.data(), saved.size());
     const vecf restored = tail(b, sb);
@@ -1901,7 +1920,7 @@ void run_cut(const variant_ctx & c, dump & d) {
     };
     // with_cut: every call before the cut, the one that crosses cut_pos split there; else they stop at cut_pos
     auto replay = [&](bool with_cut, qsa_force & qf, vecf & pre, vecf & tail, ref_dumps & rd) {
-        q4::ref_engine e(*c.m, opts(d.cfg("n_ubatch")));
+        q4::ref_engine e(*c.m, opts(d));
         const int32_t  s = e.seq_new();
         if (force) {
             qf.install(e, cl, d, { s });
@@ -1980,7 +1999,7 @@ void run_mtp(const variant_ctx & c, dump & d) {
         return;
     }
     qsa_force      qf;
-    q4::ref_engine em(*c.m, opts(d.cfg("n_ubatch"), true));
+    q4::ref_engine em(*c.m, opts(d, true));
     const int64_t  E = em.hc_dim();
     if ((int64_t) h_in.size() != T * E || (int64_t) dh.size() != n_steps * E) {
         fail("%s: hidden rows of %zu values, the reference's are %lld wide", d.path.c_str(), h_in.size(), (long long) E);
@@ -2221,7 +2240,15 @@ void compare_variant(const std::string & variant, std::map<std::string, dump *> 
                     inter = inter || !is_run_record(rec.name);
                 }
                 if (inter) {
-                    run_batch(c, d, nullptr);
+                    // a cache type moves the oracle's own picks: load them from this run when it has them
+                    variant_ctx cd = c;
+                    if (d.run != "batch" && d.run != "long") {
+                        qsa_oracle own = load_qsa(c, d);
+                        if (!own.picks.empty()) {
+                            cd.qsa = own;
+                        }
+                    }
+                    run_batch(cd, d, nullptr);
                 } else {
                     run_calls(c, d);
                 }

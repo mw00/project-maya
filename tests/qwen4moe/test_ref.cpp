@@ -896,6 +896,142 @@ void part_dumps(const subject & S) {
                 S.toks.size(), names.size(), n_tensors, n_floats);
 }
 
+// ref_options.kv_type: K, V and the QSA indexer keys rounded through the cache type when written (llama.cpp's
+// stored values; docs/qwen4moe/GPU_DESIGN.md 3.6 and 4.0). The whole run must not depend on the call pattern, the
+// pooled keys must lie on the type's grid, and the logits must stay near the F32 run's.
+void part_kv(const subject & S) {
+    const q4::model &   m  = *S.m;
+    const q4::hparams & hp = m.hp();
+    const int64_t       n  = (int64_t) S.toks.size();
+    const int64_t       V  = (int64_t) S.V;
+    const int64_t       idx_dim = (int64_t) hp.indexer_head_size;
+
+    {
+        q4::ref_options o = opts();
+        o.kv_type         = q4::T_BF16;
+        CHECKF(throws([&] { q4::ref_engine e(m, o); }), "%s: a BF16 KV cache was accepted", S.name.c_str());
+        q4::ref_options q = opts();
+        q.kv_type         = q4::T_Q4_0;
+        CHECKF(throws([&] { q4::ref_engine e(m, q); }), "%s: a Q4_0 KV cache was accepted", S.name.c_str());
+    }
+
+    // every value of a row of n is exactly what the type stores
+    auto on_grid = [](uint32_t type, const float * v, int64_t len) {
+        std::vector<uint8_t> buf((size_t) q4::row_bytes(type, len));
+        std::vector<float>   back((size_t) len);
+        q4::quantize_row(type, v, buf.data(), len);
+        q4::dequantize_row(type, buf.data(), back.data(), len);
+        for (int64_t i = 0; i < len; ++i) {
+            if (!(back[i] == v[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::map<std::string, vecf> k32;
+    {
+        q4::ref_engine e(m, opts());
+        e.set_dump([&](const q4::ref_tensor & t) {
+            const std::string nm(t.name);
+            if (nm.rfind("indexer_k_raw-", 0) == 0 || nm.rfind("indexer_k-", 0) == 0) {
+                k32[nm].assign(t.data, t.data + t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+            }
+        });
+        const vecf L = e.forward_tokens(e.seq_new(), S.toks, q4::ref_logits::all);
+        expect_same(S.name, "the F32 run with dumps vs the batch run", S.L, L);
+    }
+
+    for (uint32_t type : { q4::T_F16, q4::T_Q8_0 }) {
+        const char * tn = type == q4::T_F16 ? "F16" : "Q8_0";
+        q4::ref_options o = opts();
+        o.kv_type         = type;
+        if (type == q4::T_Q8_0 && (hp.head_dim % 32 != 0 || (idx_dim > 0 && idx_dim % 32 != 0))) {
+            std::printf("  %-8s %s KV: skipped (head %u, indexer %lld are not multiples of 32)\n", S.name.c_str(),
+                        tn, hp.head_dim, (long long) idx_dim);
+            continue;
+        }
+        std::map<std::string, vecf> keys;
+        q4::ref_engine              e(m, o);
+        e.set_dump([&](const q4::ref_tensor & t) {
+            const std::string nm(t.name);
+            if (nm.rfind("indexer_k_raw-", 0) == 0 || nm.rfind("indexer_k-", 0) == 0) {
+                keys[nm].assign(t.data, t.data + t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+            }
+        });
+        const vecf L = e.forward_tokens(e.seq_new(), S.toks, q4::ref_logits::all);
+        CHECKF(all_finite(L), "%s: %s KV logits are not finite", S.name.c_str(), tn);
+
+        // the rounding is applied when a value is written, so the call pattern does not change one bit
+        q4::ref_engine e1(m, o);
+        expect_same(S.name, std::string(tn) + " KV one call vs token by token", L,
+                    run_calls(e1, e1.seq_new(), S.toks, { 1 }));
+
+        // a saved and restored sequence keeps the rounded cache
+        {
+            const veci head(S.toks.begin(), S.toks.begin() + 8), tail(S.toks.begin() + 8, S.toks.end());
+            q4::ref_engine a(m, o);
+            const int32_t  sa = a.seq_new();
+            a.forward_tokens(sa, head, q4::ref_logits::none);
+            const bytes st = a.seq_save(sa);
+            const vecf  cont = a.forward_tokens(sa, tail, q4::ref_logits::all);
+            q4::ref_engine b(m, o);
+            const int32_t  sb = b.seq_new();
+            b.seq_load(sb, st.data(), st.size());
+            expect_same(S.name, std::string(tn) + " KV state save/load", cont, b.forward_tokens(sb, tail, q4::ref_logits::all));
+        }
+
+        // the logits move by the rounding, F16 less than Q8_0 (info; bounded loosely)
+        const diff d = compare(S.L, L);
+        const size_t top1 = same_top1(S.L, L, V);
+        const double bound = type == q4::T_F16 ? 5e-3 : 5e-2;
+        CHECKF(d.max_rel < bound, "%s: %s KV moves the logits by rel %.3g (bound %.0e)", S.name.c_str(), tn,
+               d.max_rel, bound);
+        CHECKF(d.n_diff > 0, "%s: %s KV changed no logit", S.name.c_str(), tn);
+        std::printf("  %-8s %s KV vs F32: rel %-9.3g rms rel %-9.3g, top-1 %zu of %lld\n", S.name.c_str(), tn,
+                    d.max_rel, d.rms_rel, top1, (long long) (n > 0 ? n : 0));
+
+        // the indexer: the raw keys are dumped before the store (as llama.cpp's k_raw), the pooled keys after it
+        size_t n_raw = 0, n_pool = 0, n_off_grid = 0, n_raw_moved = 0, n_pool_moved = 0;
+        for (const auto & kv : keys) {
+            const bool pool = kv.first.rfind("indexer_k-", 0) == 0;
+            const auto f32  = k32.find(kv.first);
+            if (f32 == k32.end()) {
+                continue;
+            }
+            if (kv.second.size() != f32->second.size()) {
+                CHECKF(false, "%s: %s KV %s has %zu values, F32 has %zu", S.name.c_str(), tn, kv.first.c_str(),
+                       kv.second.size(), f32->second.size());
+                continue;
+            }
+            size_t moved = 0;
+            for (size_t i = 0; i < kv.second.size(); ++i) {
+                moved += kv.second[i] == f32->second[i] ? 0 : 1;
+            }
+            if (!pool) {
+                ++n_raw;
+                n_raw_moved += moved;
+                continue;
+            }
+            ++n_pool;
+            n_pool_moved += moved;
+            CHECKF(idx_dim > 0 && (int64_t) kv.second.size() % idx_dim == 0,
+                   "%s: %s KV pooled key %s does not hold whole rows", S.name.c_str(), tn, kv.first.c_str());
+            for (size_t i = 0; idx_dim > 0 && i + (size_t) idx_dim <= kv.second.size(); i += (size_t) idx_dim) {
+                n_off_grid += on_grid(type, kv.second.data() + i, idx_dim) ? 0 : 1;
+            }
+        }
+        CHECKF(n_off_grid == 0, "%s: %s KV has %zu pooled indexer rows off the type's grid", S.name.c_str(), tn, n_off_grid);
+        if (idx_dim > 0) {
+            CHECKF(n_pool > 0 && n_pool_moved > 0, "%s: %s KV rounded no pooled indexer key (%zu records)", S.name.c_str(),
+                   tn, n_pool);
+        }
+        std::printf("  %-8s %s KV indexer: %zu raw records (%zu values moved by earlier layers), "
+                    "%zu pooled records on the grid (%zu moved)\n",
+                    S.name.c_str(), tn, n_raw, n_raw_moved, n_pool, n_pool_moved);
+    }
+}
+
 // ref_engine::set_moe_select: the engine's own picks given back change nothing; another expert at one (layer,
 // position) changes that row from there on and is what ffn_moe_topk reports; a bad list throws
 void part_moe_select(const subject & S) {
@@ -997,6 +1133,7 @@ void run_suite(const std::string & name, const q4::model & m, const q4::model * 
     guarded(S, "mtp", [&] { part_mtp(S); });
     guarded(S, "inputs", [&] { part_inputs(S); });
     guarded(S, "dumps", [&] { part_dumps(S); });
+    guarded(S, "kv_type", [&] { part_kv(S); });
     guarded(S, "moe_select", [&] { part_moe_select(S); });
     std::printf("%s: %.2f s\n", name.c_str(), seconds_since(t0));
 }

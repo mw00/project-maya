@@ -56,6 +56,16 @@ float dot(const float * a, const float * b, int64_t n) {
     return s;
 }
 
+// round one row of n values through the K/V cache type, as llama.cpp's cpy_k / cpy_v / set_rows store them
+void round_kv_row(uint32_t type, float * row, int64_t n, std::vector<uint8_t> & scratch) {
+    if (type == T_F32) {
+        return;
+    }
+    scratch.resize((size_t) row_bytes(type, n));
+    quantize_row(type, row, scratch.data(), n);
+    dequantize_row(type, scratch.data(), row, n);
+}
+
 // ggml_rms_norm: the mean square in double, then x * (1/sqrt(mean + eps))
 void rms_norm_row(const float * x, float * y, int64_t n, float eps) {
     double sum = 0.0;
@@ -469,6 +479,12 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
 
     if (opt.n_ubatch == 0) {
         throw error("ref_engine: n_ubatch must be greater than zero");
+    }
+    if (opt.kv_type != T_F32 && opt.kv_type != T_F16 && opt.kv_type != T_Q8_0) {
+        throw error(std::string("ref_engine: unsupported KV type ") + type_name(opt.kv_type) + ": F32, F16 or Q8_0");
+    }
+    if (opt.kv_type == T_Q8_0 && (hd % 32 != 0 || (idx_dim > 0 && idx_dim % 32 != 0))) {
+        throw error("ref_engine: a Q8_0 KV cache needs head and indexer sizes that are multiples of 32");
     }
     lane = cpu::lane_for_reference(opt.cpu_lane);  // [cpu lane]
     if (hc_dim <= 0 || n_embd <= 0) {
@@ -1307,6 +1323,12 @@ void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64
         matmul(L.idx_k, cur, n_embd, T, kraw.data(), idx_dim);
         dump("indexer_k_raw", il, kraw.data(), idx_dim, T);
         c.kraw.resize((size_t) (n_cells * idx_dim));
+        if (opt.kv_type != T_F32) {
+            std::vector<uint8_t> rbuf;
+            for (int64_t t = 0; t < T; ++t) {
+                round_kv_row(opt.kv_type, kraw.data() + t * idx_dim, idx_dim, rbuf);
+            }
+        }
         std::copy(kraw.begin(), kraw.end(), c.kraw.begin() + n0 * idx_dim);
 
         // blocks of kpool consecutive cells in sequence order; the ones completed in this micro-batch are pooled
@@ -1346,6 +1368,12 @@ void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64
                 rope_apply(cache_buf.data(), y);
             }
             dump("indexer_pool_k_new", il, pn.data(), idx_dim, n_new);
+            if (opt.kv_type != T_F32) {
+                std::vector<uint8_t> rbuf;
+                for (int64_t b = 0; b < n_new; ++b) {
+                    round_kv_row(opt.kv_type, pn.data() + b * idx_dim, idx_dim, rbuf);
+                }
+            }
             std::copy(pn.begin(), pn.end(), c.kpool.begin() + n_old * idx_dim);
         }
         dump("indexer_k", il, c.kpool.data(), idx_dim, 1, n_pools);
@@ -1541,7 +1569,14 @@ void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64
     dump("Kcur", il, k.data(), hd, n_kv_h, T);
     dump("Vcur", il, v.data(), hd, n_kv_h, T);
 
-    // store K, V for this micro-batch's cells
+    // store K, V for this micro-batch's cells, rounded through the cache type when it is not F32
+    if (opt.kv_type != T_F32) {
+        std::vector<uint8_t> rbuf;
+        for (int64_t t = 0; t < T; ++t) {
+            round_kv_row(opt.kv_type, k.data() + t * nkv, nkv, rbuf);
+            round_kv_row(opt.kv_type, v.data() + t * nkv, nkv, rbuf);
+        }
+    }
     c.k.resize((size_t) (n_cells * nkv));
     c.v.resize((size_t) (n_cells * nkv));
     std::copy(k.begin(), k.end(), c.k.begin() + n0 * nkv);

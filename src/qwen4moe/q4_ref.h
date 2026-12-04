@@ -11,6 +11,9 @@
 //     ggml converts the activations of a non-F32 weight to its vec_dot type (F16, BF16, Q8_0, Q8_K), so llama.cpp
 //     and this engine agree to about 1e-5 only on F32 weights; on other types they differ by that rounding.
 //   - RMS norms, softmax normalisers and row sums accumulate in double, as the ggml CPU operators do.
+//   - the K/V cache is FP32 by default (ref_options.kv_type = T_F32). T_F16 and T_Q8_0 round K, V and the QSA
+//     indexer keys (raw and pooled) through that type when they are written, as llama.cpp stores them; the
+//     attention itself stays FP32 (llama.cpp's flash-attention and non-flash-attention paths do not).
 //   - expert selection (std::sort) and QSA block selection (std::partial_sort, then the swap of the first two) use
 //     the comparators of ggml on index arrays laid out as llama.cpp lays them out for one sequence, so exact ties
 //     resolve the same way with the same standard library.
@@ -66,6 +69,10 @@ struct ref_options {
     // without it). Off here, so that the reference stays the plain FP32 path; the CPU backend turns it on.
     // MAYA_Q4_CPU_LANE=off turns it off everywhere, MAYA_Q4_REF_LANE=1 on everywhere.
     bool     cpu_lane  = false;
+    // The K/V cache type: T_F32 (the plain reference), T_F16 or T_Q8_0. K, V and the QSA indexer keys (raw and
+    // pooled) are rounded through it when they are written, as llama.cpp stores them (docs/qwen4moe/GPU_DESIGN.md
+    // 3.6 and 4.0); with T_F32 the stored values stay FP32. Any other type throws.
+    uint32_t kv_type   = T_F32;
 };
 
 // One named activation, reported as llama.cpp's eval callback (llama_context_params.cb_eval) sees it: the name

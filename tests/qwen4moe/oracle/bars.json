@@ -9,13 +9,15 @@
   "plan_rel_rule": "Logits of F32 or F16 weights with an F32 cache (groups logits/F32, logits/F16, mtp/F32) must also meet rel <= plan_rel_f32 (plan 3.2).",
   "moe_tie_rel": 0.00014,
   "qsa_tie_rel": {
-    "f32": 0.00012
+    "f32": 0.00012,
+    "f16": 0.0092,
+    "q8_0": 0.03
   },
   "mtp_tie_gap": 0.001,
   "tie_rules": {
     "moe_tie": "MoE expert choices (ffn_moe_topk) must hold k distinct experts on both sides and be equal sets, except at a swap at the cut: as many experts in one set only as in the other (at least one), each with an oracle probability within 2 x rel x max p of the k-th probability (absolute, per row), where rel is the bar of the row's router group (act/[<class>/]ffn_moe_probs[<settings>][+long], 4x its worst measured error) and max p the row's largest probability: a rounding flip needs the two probabilities within the sum of their errors. The one swap in the dumps: q4tiny-sparse batch_kvq8_0 layer 5 row 28, k-th 0.08827 and the swapped 0.08821 (a gap of 6.2e-5, 7.06e-4 of the k-th), window 2 x 0.0059 x 0.2108 = 0.0025; the next expert, 0.06699, is outside it.",
     "moe_tie_rel": "The MTP catch-up's near-tie for F32 and F16 weights (mtp_tie_gap), as a fraction of the k-th probability: a rounding flip needs the two probabilities within the sum of their errors, 2 x rel x max p; measured: rel 7.95e-7 (act/ffn_moe_probs), max p / k-th p at most 21.7 (sparse), so 3.45e-5 of the k-th; set to 4x, rounded up.",
-    "qsa_tie_rel": "QSA selections must be equal pool sets except for pools whose oracle score is within qsa_tie_rel[K cache type] x the k-th score; at such a step the reference keeps the oracle's pools (ref_engine::set_qsa_select). Measured for f32: rel 8.92e-7 (act/indexer_score), max score / k-th score at most 16.0 (sparse, layer 5), so 2.85e-5 of the k-th; set to 4x, rounded up. No dump has a near-tie: the closest gap at the cut is 5.2e-4 of the k-th score. f16 is not set: no F16-cache dump has a QSA layer that drops pools (full keeps every visible pool), so only equal sets pass there.",
+    "qsa_tie_rel": "QSA selections must be equal pool sets except for pools whose oracle score is within qsa_tie_rel[K cache type] x the k-th score; at such a step the reference keeps the oracle's pools (ref_engine::set_qsa_select). Measured for f32: rel 8.92e-7 (act/indexer_score), max score / k-th score at most 16.0 (sparse, layer 5), so 2.85e-5 of the k-th; set to 4x, rounded up. No F32 dump has a near-tie: the closest gap at the cut is 5.2e-4 of the k-th score. f16 and q8_0 are 4x the worst indexer_score rel of that type's runs (act/fp8/indexer_score-3: 2.3e-3 and 7.48e-3), rounded up; no F16- or Q8_0-cache dump changes its kept cells (0/40 positions in every layer and setting).",
     "mtp_tie_gap": "mtp.q4o has no router record, so in the mtp catch-up the near-tie of the MTP block's router is judged on the reference's own probabilities. Every row is judged, except one row that fails the mtp/<class> bar on its own (rel, nmse or top-1) while its gap between the last chosen and the first unchosen probability is within moe_tie_rel x the k-th probability (F32, F16 weights) or within mtp_tie_gap (an absolute gap, where ggml rounds the activations: the conv and fp8 classes): it is shown, not judged. A second such row, or no judged row, fails. 1e-3 is the largest near-tie of the trunk's rounded rows (q4tiny-fp8 layer 3 row 9: a gap of 9.05e-4 where the two engines' probabilities differ). No catch-up row of the current dumps is excused."
   },
   "weight_types": "ggml-cpu at c1ba741d rounds the activations of a weight to its vec_dot_type before the dot product: F16 -> F32 (none), BF16 -> BF16, Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4 -> Q8_0, Q4_1, Q5_1 -> Q8_1, K-quants and IQ4_XS -> Q8_K. The test runs the reference with the same rounding (ref_options.act_round, a no-op for F32 and F16 weights), and each BF16 or quantized type has its own bar, measured with that rounding (plan section 5).",
@@ -240,21 +242,21 @@
       }
     },
     "act/conv/ffn_moe_probs+kv_f16": {
-      "rel": 0.0024,
-      "nmse": 8e-07,
+      "rel": 0.0023,
+      "nmse": 1.1e-06,
       "measured": {
-        "rel": 0.000587,
-        "nmse": 1.98e-07,
-        "at": "q4tiny-conv batch_kvf16 ffn_moe_probs-3",
+        "rel": 0.000559,
+        "nmse": 2.51e-07,
+        "at": "q4tiny-conv batch_kvf16 ffn_moe_probs-3 (second machine)",
         "n": 4
       }
     },
     "act/conv/ffn_moe_probs+kv_q8_0+fa": {
-      "rel": 0.0044,
-      "nmse": 1.7e-06,
+      "rel": 0.0033,
+      "nmse": 1.3e-06,
       "measured": {
-        "rel": 0.00108,
-        "nmse": 4.04e-07,
+        "rel": 0.000825,
+        "nmse": 3.24e-07,
         "at": "q4tiny-conv batch_kvq8_0 ffn_moe_probs-3",
         "n": 4
       }
@@ -301,21 +303,21 @@
     },
     "act/conv/ffn_moe_weights_norm+kv_f16": {
       "rel": 0.0028,
-      "nmse": 3.6e-07,
+      "nmse": 5.4e-07,
       "measured": {
         "rel": 0.000677,
-        "nmse": 8.91e-08,
-        "at": "q4tiny-conv batch_kvf16 ffn_moe_weights_norm-2",
+        "nmse": 1.34e-07,
+        "at": "q4tiny-conv batch_kvf16 ffn_moe_weights_norm-2 (second machine)",
         "n": 4
       }
     },
     "act/conv/ffn_moe_weights_norm+kv_q8_0+fa": {
-      "rel": 0.0028,
-      "nmse": 6e-07,
+      "rel": 0.0031,
+      "nmse": 7.6e-07,
       "measured": {
-        "rel": 0.000677,
-        "nmse": 1.49e-07,
-        "at": "rel q4tiny-conv batch_kvq8_0 ffn_moe_weights_norm-2; nmse q4tiny-conv batch_kvq8_0 ffn_moe_weights_norm-3",
+        "rel": 0.000787,
+        "nmse": 1.9e-07,
+        "at": "q4tiny-conv batch_kvq8_0 ffn_moe_weights_norm-3",
         "n": 4
       }
     },
@@ -480,21 +482,21 @@
       }
     },
     "act/conv/indexer_score+kv_f16": {
-      "rel": 0.0064,
-      "nmse": 5.8e-06,
+      "rel": 0.006,
+      "nmse": 6.8e-06,
       "measured": {
-        "rel": 0.0016,
-        "nmse": 1.45e-06,
-        "at": "q4tiny-conv batch_kvf16 indexer_score-3",
+        "rel": 0.0015,
+        "nmse": 1.68e-06,
+        "at": "q4tiny-conv batch_kvf16 indexer_score-3 (second machine)",
         "n": 1
       }
     },
     "act/conv/indexer_score+kv_q8_0+fa": {
-      "rel": 0.018,
-      "nmse": 8.6e-05,
+      "rel": 0.017,
+      "nmse": 5.1e-05,
       "measured": {
-        "rel": 0.00442,
-        "nmse": 2.13e-05,
+        "rel": 0.00411,
+        "nmse": 1.26e-05,
         "at": "q4tiny-conv batch_kvq8_0 indexer_score-3",
         "n": 1
       }
@@ -654,8 +656,8 @@
       "rel": 0.0,
       "nmse": 0.0,
       "measured": {
-        "rel": 0.0,
-        "nmse": 0.0,
+        "rel": 0,
+        "nmse": 0,
         "at": "q4tiny-conv batch_kvf16 ple_embd",
         "n": 1
       }
@@ -664,8 +666,8 @@
       "rel": 0.0,
       "nmse": 0.0,
       "measured": {
-        "rel": 0.0,
-        "nmse": 0.0,
+        "rel": 0,
+        "nmse": 0,
         "at": "q4tiny-conv batch_kvq8_0 ple_embd",
         "n": 1
       }
@@ -851,21 +853,21 @@
       }
     },
     "act/ffn_moe_probs+kv_f16": {
-      "rel": 0.00019,
-      "nmse": 5.5e-09,
+      "rel": 4e-05,
+      "nmse": 7.4e-11,
       "measured": {
-        "rel": 4.67e-05,
-        "nmse": 1.36e-09,
-        "at": "rel q4tiny-sparse batch_kvf16 ffn_moe_probs-4; nmse q4tiny-sparse batch_kvf16 ffn_moe_probs-5",
+        "rel": 1e-05,
+        "nmse": 1.84e-11,
+        "at": "q4tiny-sparse batch_kvf16 ffn_moe_probs-5",
         "n": 6
       }
     },
     "act/ffn_moe_probs+kv_q8_0+fa": {
-      "rel": 0.0059,
-      "nmse": 5.6e-06,
+      "rel": 0.0035,
+      "nmse": 1.9e-06,
       "measured": {
-        "rel": 0.00147,
-        "nmse": 1.38e-06,
+        "rel": 0.000875,
+        "nmse": 4.61e-07,
         "at": "q4tiny-sparse batch_kvq8_0 ffn_moe_probs-5",
         "n": 6
       }
@@ -911,21 +913,21 @@
       }
     },
     "act/ffn_moe_weights_norm+kv_f16": {
-      "rel": 0.00021,
-      "nmse": 4.4e-09,
+      "rel": 2.5e-05,
+      "nmse": 5.2e-11,
       "measured": {
-        "rel": 5.04e-05,
-        "nmse": 1.08e-09,
+        "rel": 6.11e-06,
+        "nmse": 1.28e-11,
         "at": "q4tiny-sparse batch_kvf16 ffn_moe_weights_norm-5",
         "n": 6
       }
     },
     "act/ffn_moe_weights_norm+kv_q8_0+fa": {
-      "rel": 0.0059,
-      "nmse": 4e-06,
+      "rel": 0.0025,
+      "nmse": 1.6e-06,
       "measured": {
-        "rel": 0.00146,
-        "nmse": 9.82e-07,
+        "rel": 0.000624,
+        "nmse": 3.78e-07,
         "at": "rel q4tiny-sparse batch_kvq8_0 ffn_moe_weights_norm-4; nmse q4tiny-sparse batch_kvq8_0 ffn_moe_weights_norm-5",
         "n": 6
       }
@@ -1070,6 +1072,26 @@
         "n": 4
       }
     },
+    "act/fp8/ffn_moe_probs+kv_f16": {
+      "rel": 0.0048,
+      "nmse": 7.3e-07,
+      "measured": {
+        "rel": 0.00119,
+        "nmse": 1.81e-07,
+        "at": "q4tiny-fp8 batch_kvf16 ffn_moe_probs-2",
+        "n": 4
+      }
+    },
+    "act/fp8/ffn_moe_probs+kv_q8_0+fa": {
+      "rel": 0.0048,
+      "nmse": 7.3e-07,
+      "measured": {
+        "rel": 0.00119,
+        "nmse": 1.81e-07,
+        "at": "q4tiny-fp8 batch_kvq8_0 ffn_moe_probs-2",
+        "n": 4
+      }
+    },
     "act/fp8/ffn_moe_weights_norm": {
       "rel": 8.8e-07,
       "nmse": 4.8e-14,
@@ -1077,6 +1099,26 @@
         "rel": 2.18e-07,
         "nmse": 1.18e-14,
         "at": "q4tiny-fp8 batch ffn_moe_weights_norm-1",
+        "n": 4
+      }
+    },
+    "act/fp8/ffn_moe_weights_norm+kv_f16": {
+      "rel": 0.0047,
+      "nmse": 5.2e-07,
+      "measured": {
+        "rel": 0.00116,
+        "nmse": 1.3e-07,
+        "at": "q4tiny-fp8 batch_kvf16 ffn_moe_weights_norm-2",
+        "n": 4
+      }
+    },
+    "act/fp8/ffn_moe_weights_norm+kv_q8_0+fa": {
+      "rel": 0.0047,
+      "nmse": 5.2e-07,
+      "measured": {
+        "rel": 0.00116,
+        "nmse": 1.3e-07,
+        "at": "q4tiny-fp8 batch_kvq8_0 ffn_moe_weights_norm-2",
         "n": 4
       }
     },
@@ -1210,6 +1252,26 @@
         "n": 1
       }
     },
+    "act/fp8/indexer_score+kv_f16": {
+      "rel": 0.0092,
+      "nmse": 5.5e-06,
+      "measured": {
+        "rel": 0.0023,
+        "nmse": 1.37e-06,
+        "at": "q4tiny-fp8 batch_kvf16 indexer_score-3",
+        "n": 1
+      }
+    },
+    "act/fp8/indexer_score+kv_q8_0+fa": {
+      "rel": 0.03,
+      "nmse": 5.6e-05,
+      "measured": {
+        "rel": 0.00748,
+        "nmse": 1.38e-05,
+        "at": "q4tiny-fp8 batch_kvq8_0 indexer_score-3",
+        "n": 1
+      }
+    },
     "act/fp8/k_conv_predelta": {
       "rel": 4.2e-07,
       "nmse": 2.9e-14,
@@ -1270,6 +1332,26 @@
         "n": 1
       }
     },
+    "act/fp8/ple_conv_out+kv_f16": {
+      "rel": 2.2e-07,
+      "nmse": 4.4e-15,
+      "measured": {
+        "rel": 5.46e-08,
+        "nmse": 1.08e-15,
+        "at": "q4tiny-fp8 batch_kvf16 ple_conv_out-1",
+        "n": 1
+      }
+    },
+    "act/fp8/ple_conv_out+kv_q8_0+fa": {
+      "rel": 2.2e-07,
+      "nmse": 4.4e-15,
+      "measured": {
+        "rel": 5.46e-08,
+        "nmse": 1.08e-15,
+        "at": "q4tiny-fp8 batch_kvq8_0 ple_conv_out-1",
+        "n": 1
+      }
+    },
     "act/fp8/ple_embd": {
       "rel": 0.0,
       "nmse": 0.0,
@@ -1280,6 +1362,26 @@
         "n": 1
       }
     },
+    "act/fp8/ple_embd+kv_f16": {
+      "rel": 0.0,
+      "nmse": 0.0,
+      "measured": {
+        "rel": 0,
+        "nmse": 0,
+        "at": "q4tiny-fp8 batch_kvf16 ple_embd",
+        "n": 1
+      }
+    },
+    "act/fp8/ple_embd+kv_q8_0+fa": {
+      "rel": 0.0,
+      "nmse": 0.0,
+      "measured": {
+        "rel": 0,
+        "nmse": 0,
+        "at": "q4tiny-fp8 batch_kvq8_0 ple_embd",
+        "n": 1
+      }
+    },
     "act/fp8/ple_gate": {
       "rel": 5.8e-07,
       "nmse": 7.6e-15,
@@ -1287,6 +1389,26 @@
         "rel": 1.45e-07,
         "nmse": 1.88e-15,
         "at": "q4tiny-fp8 batch ple_gate-1",
+        "n": 1
+      }
+    },
+    "act/fp8/ple_gate+kv_f16": {
+      "rel": 0.0007,
+      "nmse": 2.1e-09,
+      "measured": {
+        "rel": 0.000173,
+        "nmse": 5.07e-10,
+        "at": "q4tiny-fp8 batch_kvf16 ple_gate-1",
+        "n": 1
+      }
+    },
+    "act/fp8/ple_gate+kv_q8_0+fa": {
+      "rel": 0.0007,
+      "nmse": 2.1e-09,
+      "measured": {
+        "rel": 0.000173,
+        "nmse": 5.07e-10,
+        "at": "q4tiny-fp8 batch_kvq8_0 ple_gate-1",
         "n": 1
       }
     },
@@ -1471,22 +1593,22 @@
       }
     },
     "act/indexer_score+kv_f16": {
-      "rel": 0.0009,
-      "nmse": 1.8e-07,
+      "rel": 0.00044,
+      "nmse": 9.8e-09,
       "measured": {
-        "rel": 0.000225,
-        "nmse": 4.3e-08,
-        "at": "q4tiny-sparse batch_kvf16 indexer_score-2",
+        "rel": 0.000108,
+        "nmse": 2.44e-09,
+        "at": "q4tiny-sparse batch_kvf16 indexer_score-5",
         "n": 2
       }
     },
     "act/indexer_score+kv_q8_0+fa": {
-      "rel": 0.027,
-      "nmse": 0.00012,
+      "rel": 0.014,
+      "nmse": 3.6e-05,
       "measured": {
-        "rel": 0.00663,
-        "nmse": 2.86e-05,
-        "at": "q4tiny-sparse batch_kvq8_0 indexer_score-2",
+        "rel": 0.00346,
+        "nmse": 8.98e-06,
+        "at": "q4tiny-sparse batch_kvq8_0 indexer_score-5",
         "n": 2
       }
     },
@@ -1726,24 +1848,23 @@
       }
     },
     "logits/F32+kv_f16": {
-      "rel": 0.00018,
-      "nmse": 6.3e-09,
+      "rel": 7.3e-05,
+      "nmse": 5.7e-10,
       "measured": {
-        "rel": 4.33e-05,
-        "nmse": 1.57e-09,
-        "at": "q4tiny-full batch_kvf16 logits",
-        "n": 1
-      },
-      "note": "batch_kvf16 (full): F16 K/V cache in llama.cpp, F32 in the reference (it has no F16 cache). With K and V rounded to F16 in a scratch copy of the reference: rel 1.9e-6, nmse 1.6e-12; llama.cpp's own batch_kvf16 vs batch: rel 4.38e-5 (oracle README)."
+        "rel": 1.82e-05,
+        "nmse": 1.41e-10,
+        "at": "q4tiny-split batch_kvf16 logits",
+        "n": 3
+      }
     },
     "logits/F32+kv_q8_0+fa": {
-      "rel": 0.0047,
-      "nmse": 5.2e-06,
+      "rel": 0.003,
+      "nmse": 1.1e-06,
       "measured": {
-        "rel": 0.00117,
-        "nmse": 1.3e-06,
-        "at": "q4tiny-sparse batch_kvq8_0 logits",
-        "n": 1
+        "rel": 0.000743,
+        "nmse": 2.63e-07,
+        "at": "q4tiny-full batch_kvq8_0 logits",
+        "n": 2
       }
     },
     "logits/IQ4_NL": {
@@ -1920,21 +2041,21 @@
       }
     },
     "logits/conv+kv_f16": {
-      "rel": 0.0049,
-      "nmse": 6.4e-06,
+      "rel": 0.0061,
+      "nmse": 6.8e-06,
       "measured": {
-        "rel": 0.00122,
-        "nmse": 1.59e-06,
-        "at": "q4tiny-conv batch_kvf16 logits",
+        "rel": 0.00151,
+        "nmse": 1.7e-06,
+        "at": "q4tiny-conv batch_kvf16 logits (second machine)",
         "n": 1
       }
     },
     "logits/conv+kv_q8_0+fa": {
-      "rel": 0.0069,
-      "nmse": 1.3e-05,
+      "rel": 0.0062,
+      "nmse": 8.1e-06,
       "measured": {
-        "rel": 0.00171,
-        "nmse": 3.14e-06,
+        "rel": 0.00155,
+        "nmse": 2.02e-06,
         "at": "q4tiny-conv batch_kvq8_0 logits",
         "n": 1
       }
@@ -1997,6 +2118,26 @@
         "nmse": 1.28e-06,
         "at": "q4tiny-fp8 state logits_continue",
         "n": 6
+      }
+    },
+    "logits/fp8+kv_f16": {
+      "rel": 0.0088,
+      "nmse": 8.7e-06,
+      "measured": {
+        "rel": 0.0022,
+        "nmse": 2.17e-06,
+        "at": "q4tiny-fp8 batch_kvf16 logits",
+        "n": 1
+      }
+    },
+    "logits/fp8+kv_q8_0+fa": {
+      "rel": 0.0082,
+      "nmse": 8.7e-06,
+      "measured": {
+        "rel": 0.00205,
+        "nmse": 2.16e-06,
+        "at": "q4tiny-fp8 batch_kvq8_0 logits",
+        "n": 1
       }
     },
     "mtp/F32": {

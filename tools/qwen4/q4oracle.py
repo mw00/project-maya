@@ -596,20 +596,34 @@ WIDE_QUANTS = ["Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K_M", "Q4_K_M
 CONV_QUANTS = ["Q8_0", "Q4_K_M", "Q6_K", "IQ4_XS", "Q4_K_M-mix"]
 QUANT_SOURCES = {"q4tiny-wide": WIDE_QUANTS, "q4tiny-conv": CONV_QUANTS}
 # the other settings of the oracle (plan, section 5): the batch run with flash attention on, and with other K/V cache
-# types (a quantised V cache needs flash attention in llama.cpp); the logits at the probe positions only, saved as
-# <variant>/<name>.q4o. For the two files whose QSA drops pools, also the QSA records of every position
-# (--intermediates compact: indexer_score, indexer_top_k, indexer_sel, ...), for the near-tie tolerance per setting
-OTHER_SETTINGS = [
+# types (a quantised V cache needs flash attention in llama.cpp, so the Q8_0 runs have it on); the logits at the probe
+# positions only, saved as <variant>/<name>.q4o. For the two files whose QSA drops pools, also the QSA records of every
+# position (--intermediates compact: indexer_score, indexer_top_k, indexer_sel, ...), for the near-tie tolerance per
+# setting. The F16 runs keep flash attention off (the plan pins it), so a non-flash-attention F16 cache is the
+# reference of the GPU's F16 KV tests; the Q8_0 runs are the closest llama.cpp can give (see the README).
+OTHER_SETTINGS = ([
     ("q4tiny-full", "batch_fa", ["--fa"]),
+    # probe rows only: these runs keep every visible pool, so their per-op QSA records would be the batch run's
     ("q4tiny-full", "batch_kvf16", ["--kv-type", "f16"]),
+    ("q4tiny-full", "batch_kvq8_0", ["--kv-type", "q8_0", "--fa"]),
+    ("q4tiny-split", "batch_kvf16", ["--kv-type", "f16"]),  # split has 16-wide heads: llama.cpp refuses a Q8_0 cache
 ] + [(v, name, extra + ["--intermediates", "compact"])
      for v in ("q4tiny-sparse", "q4tiny-conv")
      for name, extra in (("batch_fa", ["--fa"]), ("batch_kvf16", ["--kv-type", "f16"]),
-                         ("batch_kvbf16", ["--kv-type", "bf16"]), ("batch_kvq8_0", ["--kv-type", "q8_0", "--fa"]))]
+                         ("batch_kvbf16", ["--kv-type", "bf16"]), ("batch_kvq8_0", ["--kv-type", "q8_0", "--fa"]))] + [
+    # q4tiny-fp8 drops pools too (top_k 8), so its KV runs keep the per-position QSA records
+    (v, name, extra + ["--intermediates", "compact"])
+    for v in ("q4tiny-fp8",)
+    for name, extra in (("batch_kvf16", ["--kv-type", "f16"]), ("batch_kvq8_0", ["--kv-type", "q8_0", "--fa"]))
+])
 
 
 def _run(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    # llama.cpp rotates q, k and v of a quantised cache with a Hadamard matrix by default (llama-kv-cache.cpp, when
+    # the head width is a multiple of 64); the engine does not, so pin the rotation off in every run's environment
+    # (the oracle itself sets it only for a non-quantised cache, docs/qwen4moe/GPU_DESIGN.md 4.0)
+    env = dict(os.environ, LLAMA_ATTN_ROT_DISABLE="1")
+    p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     if p.returncode != 0:
         sys.stdout.write(p.stdout)
         sys.exit("q4oracle: failed: %s" % " ".join(cmd))
