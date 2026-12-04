@@ -36,6 +36,8 @@ checklist `serve/test_qwen4moe_contract.py` follows.
 
 ### 1.1 The command line the server runs
 
+- `maya-qwen4moe --version` prints `maya-qwen4moe <version>` and `--help` (also `-h`) the usage: how the engine is run
+  and its flags; both exit 0 and write nothing to stderr, needing no model (q4_main.cpp; the contract test runs them).
 - `Popen([exe, "--serve", *args], cwd=cwd, stdin=PIPE, stdout=PIPE, stderr=<log>, text=True, encoding="utf-8",
   bufsize=1, env=env)` (server.py:1178-1179). `<log>` is the config's `"log"` file opened for append, or DEVNULL
   without one (server.py:1169-1170). The command is kept for restarts (server.py:1166, 1438-1470).
@@ -1029,6 +1031,10 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     code 2, nothing on stdout, a last log line saying it is not Qwen4; with one signal each (pre "qwen4", Qwen4's
     template, a `<|im_start|>tool` turn, 41 blocks): `is Qwen4, decided by <that signal>`, then exit code 1 (no
     tensors to load).
+
+30. `test_29_version_and_help` [1.1] `--version` prints `maya-qwen4moe <version>`, not a digits-only version;
+    `--help` and `-h` print the usage (`usage: maya-qwen4moe --serve --model ...` and its flags); each exits 0,
+    writes nothing to stderr, and needs no model and no `--serve`.
 
 Later items, for when those features land: `multi=` (tags, `STOP <rid>`, busy ERR, interleaving as
 serve/fake_multi_engine.py), DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys

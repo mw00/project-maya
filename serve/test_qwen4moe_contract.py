@@ -1033,6 +1033,28 @@ class Qwen4moeContract(unittest.TestCase):
             if code == 2:
                 self.assertIn("not Qwen4", log[-1], f"{name}: the last log line does not say why: {log[-1]!r}")
 
+    def test_29_version_and_help(self):
+        """11.30 [1.1, plan 5.1] the two flags that end the engine by themselves: `--version` prints exactly
+        `maya-qwen4moe <version>` (not a digits-only version: the server reads that as an int) and `--help` (and
+        `-h`) the usage, how the engine is run and its flags; each exits 0 and writes nothing to stderr, with no
+        model and no --serve."""
+        out = {}
+        for flag in ("--version", "--help", "-h"):
+            r = subprocess.run([ENGINE, flag], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               encoding="utf-8", timeout=120, cwd=self.tmp.name)
+            self.assertEqual(r.returncode, 0, f"{flag}: exit code {r.returncode}: {r.stderr[-400:]}")
+            self.assertFalse(r.stderr.strip(), f"{flag}: stderr {r.stderr[:300]!r}")
+            out[flag] = r.stdout
+        m = re.fullmatch(r"maya-qwen4moe (\S+)\n", out["--version"])
+        if m is None:
+            self.fail(f"--version: stdout {out['--version'][:200]!r}")
+        self.assertFalse(m.group(1).isdigit(), f"--version: a digits-only version {m.group(1)!r}")
+        self.assertEqual(out["-h"], out["--help"], "-h is not --help's text")
+        usage = out["--help"]
+        self.assertIn("usage: maya-qwen4moe --serve --model", usage, "--help: not the usage")
+        for flag in ("--max-context", "--prefill-chunk", "--version, --help"):
+            self.assertIn(flag, usage, f"--help: {flag} is not listed")
+
     # ---------------------------------------------------------------- the end (D12)
     def test_90_quit_mid_request(self):
         """11.22 [D12] QUIT during a request: its DONE ... cancel, then only NOTE lines, exit code 0 in time."""
