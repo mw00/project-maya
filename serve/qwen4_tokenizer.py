@@ -632,6 +632,8 @@ class Qwen4Tokenizer:
 
     def _encode_text(self, text, parse_special, plain, exact):
         specials = self._specials_all if parse_special else self._specials_always
+        if self.remove_first_space:     # (no Qwen vocabulary: the exact partition, which knows the first fragment)
+            return self._encode_partition(text, specials, plain, "\u2581")
         if not specials:
             return self._encode_segment(text)
         pat = self._special_re if parse_special else self._always_re
@@ -661,9 +663,10 @@ class Qwen4Tokenizer:
             out += self._encode_segment(text[pos:])
         return out
 
-    def _encode_partition(self, text: str, specials, plain=()) -> list[int]:
+    def _encode_partition(self, text: str, specials, plain=(), lead: str = "") -> list[int]:
         """tokenizer_st_partition: each special token, longest first, splits every raw run at all its
-        non-overlapping occurrences (an occurrence starting inside a `plain` span stays text)."""
+        non-overlapping occurrences (an occurrence starting inside a `plain` span stays text).  `lead` (prepend
+        scheme "first"): put before the first fragment when that is raw text that does not start with it."""
         spans = _merged_spans(plain)
         starts = [a for a, _ in spans]
         frags: list = [(0, len(text))]
@@ -692,6 +695,8 @@ class Qwen4Tokenizer:
         for f in frags:
             if type(f) is int:
                 out.append(f)
+            elif lead and f[0] == 0 and not text.startswith(lead):
+                out += self._encode_segment(lead + text[:f[1]])
             else:
                 out += self._encode_segment(text[f[0]:f[1]])
         return out
