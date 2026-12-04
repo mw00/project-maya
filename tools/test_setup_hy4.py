@@ -389,8 +389,8 @@ class Picker(unittest.TestCase):
     def test_not_listed_until_published(self):
         got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
-        self.assertEqual(got["rows"][-4:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "Inkling 2 Small",
-                                            "Inkling 2 Mini"])   # (as before;
+        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B", "Ling-3.2-air", "Inkling 2 Small",
+                                            "Inkling 2 Mini"])   # (as before, Qwen4-35B-A3B's row after Qwen-3.8's;
         #  Inkling-2-Mini's preview the last row)
         self.assertEqual(got["family"], "glm")
 
@@ -2337,7 +2337,7 @@ class Names(unittest.TestCase):
         a = type("A", (), {"model": None, "gguf_dir": None, "draft": None, "model_dir": None, "yes": True})()
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_family(a, {}), "hy4")
-        self.assertEqual(len(rows), len(maya.FAMILIES) + 3)   # (GLM-5.3 (744B): a row of the "glm" family; Ling-3.2-air's row, there once a size can be downloaded; Inkling-2-Small's, of the "ik2" family)
+        self.assertEqual(len(rows), len(maya.FAMILIES) + 4)   # (GLM-5.3 (744B): a row of the "glm" family; Ling-3.2-air's row, there once a size can be downloaded; Inkling-2-Small's, of the "ik2" family; Qwen4-35B-A3B's, its download list published)
         label, note, about = rows[-4]
         self.assertEqual(label, "Hy4-Flash")
         self.assertIn("Q4_K_M", about)

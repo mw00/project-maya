@@ -61,6 +61,12 @@ endif()
 
 option(MAYA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 option(MAYA_ENABLE_HIP "Build the HIP targets for gfx1100 wave32 hardware" OFF)
+# the Qwen4 MoE engine alone (docs/QWEN4MOE_PLAN.md, section 4): cmake/qwen4moe.cmake, then none of the other targets
+option(MAYA_QWEN4MOE_ONLY "Build only maya-qwen4moe (the Qwen4 MoE engine)" OFF)
+if(MAYA_QWEN4MOE_ONLY)
+  include(cmake/qwen4moe.cmake)
+  return()
+endif()
 option(MAYA_PREFILL_MMQ "Build the GGML MMQ prompt path for HIP (a HIP build needs it)" OFF)
 if(MAYA_PREFILL_MMQ AND NOT MAYA_ENABLE_HIP)
   message(FATAL_ERROR "MAYA_PREFILL_MMQ requires MAYA_ENABLE_HIP=ON")
@@ -2612,6 +2618,8 @@ endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file
 include(cmake/glm_dsa.cmake OPTIONAL)
+# the Qwen4 MoE engine (maya-qwen4moe), kept in its own file
+include(cmake/qwen4moe.cmake)
 if(MAYA_CPU_X86 AND MSVC AND MAYA_ENABLE_SYCL)
   # (icx on Windows takes MSVC's switches but, as clang, wants each instruction set named: /arch:AVX512 has no VNNI / VBMI)
   #  - every CPU kernel file built with /arch:AVX512 gets them)

@@ -95,6 +95,20 @@ class Boxes(unittest.TestCase):
         self.assertIn("reports no tiers", out)
         self.assertNotIn("while it writes", out)
 
+    def test_qwen4moe_tiers(self):   # (maya-qwen4moe: its CPU backend sends no STAT; a GPU one GLM's keys, its own names)
+        for eng in ({"engine_kind": "qwen4moe"}, {"engine_kind": "qwen4moe", "backend": "CPU"}):
+            out = text(D.tiers({"engine": eng}, 120), 122)
+            self.assertIn("reports no tiers", out)
+            self.assertNotIn("while it writes", out)
+        gpu = {"engine_kind": "qwen4moe", "backend": "cuda", "experts": 10240}
+        self.assertIn("while it writes", text(D.tiers({"engine": gpu}, 120), 122))
+        m = {**METRICS, "engine": {**METRICS["engine"], **gpu}}
+        out = text(D.tiers(m, 120), 122)
+        for want in ("VRAM", "RAM", "Model file (in place)", "From RAM", "From the model file", "Promoted"):
+            self.assertIn(want, out)
+        for other in ("Pinned RAM", "SSD only", "From SSD"):        # (GLM's names: not this engine's)
+            self.assertNotIn(other, out)
+
     def test_the_tiers_bar_fits_when_the_tiers_overlap(self):   # (Maya-L on 9 GPUs: 10,813 + 1,571 of 12,096)
         now = {**METRICS["tiers"]["now"], "vram_used": 10813, "ram_used": 1571}
         m = {**METRICS, "engine": {**METRICS["engine"], "experts": 12096}, "tiers": {**METRICS["tiers"], "now": now}}

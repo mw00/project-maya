@@ -1,0 +1,655 @@
+# Project Maya - qwen4moe
+"""Qwen4-35B-A3B's setup, for maya.py (the "qwen4moe" family, engine maya-qwen4moe, docs/QWEN4MOE_PLAN.md 3B).
+
+maya.py runs the steps (the PC, the choices, the build, the download, the config) with its own helpers; this module
+holds what is Qwen4's own, without importing maya.py, so that it is tested on a fake install (tools/
+test_setup_qwen4moe.py):
+
+  - the 23 GGUF quants of unsloth's repo and the names Maya takes for them: the setup id "qwen4-ud-q4_k_xl", the
+    quant's name "UD-Q4_K_XL" (--qwen4moe-quant), "Qwen4-35B-A3B-UD-Q4_K_XL"; tools/maya_quants.py's ids,
+    names on screen and config names ("Qwen4-35B-A3B · UD-Q4_K_XL", maya-qwen4-ud-q4_k_xl.json) are the
+    ones used - this module's own only where that module does not know the family;
+  - the files, from the download manifest (MANIFEST, plan 8.1) with their sizes and sha256: a quant's numbered parts
+    (its last part holds only the engram table, per_layer_token_embd.weight), the four engram tables of the repo's
+    engram/ folder, the MTP file, the vision files (mmproj);
+  - the options: another engram table instead of the quant's own last file (loaded with --ple; the quant's own table
+    file is then not downloaded), the MTP block built into every main file (the default, plan D8) or the Q8_0 MTP
+    file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
+  - the quant suggested for a PC (plan D7), the disk space a download needs, the groups maya.py's offer_download
+    downloads (one a folder of the repo), the tokenizer (serve/qwen4_tokenizer.py) and the config's arguments.
+
+A model folder mirrors the repo: <folder>/UD-Q4_K_XL/<parts>, <folder>/engram/, <folder>/MTP/, <folder>/mmproj-*.gguf,
+so a folder that `hf download --local-dir` filled is used in place; a quant's parts straight in the folder are found
+too.  The engine reads the GGUF files in place (--model, the first part): nothing is converted.
+
+The manifest's form (tools/qwen/download_unsloth.json's conventions; any of these is read): "repo", "revision",
+"license"; "files": {path in the repo: [bytes, sha256]}; "quants": {"UD-Q4_K_XL": {"folder"?, "files": {name or path:
+[bytes, sha256]}, "table"?: "IQ4_NL"}}; "engram" / "mtp" / "vision": {"repo"?, "revision"?, "folder"?, "files": {...}}.
+A file is told by its path: the quant's folder, engram-<TYPE>.gguf_file, mtp-*.gguf, mmproj-<TYPE>.gguf."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import NamedTuple
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _q():
+    """tools/maya_quants.py where it is on the path (maya.py's run, the tests), else None."""
+    try:
+        import maya_quants
+        return maya_quants
+    except ImportError:
+        return None
+
+
+FAMILY = "qwen4moe"                       # maya.py's family, the config's installer.family
+ENGINE = "maya-qwen4moe"                  # the build target and the engine binary's name
+MODEL = "Qwen4-35B-A3B"                   # the model, the model folder's name, the files' prefix
+SHOWN = "Qwen4-35B-A3B"                   # on screen, before the quant: "Qwen4-35B-A3B · UD-Q4_K_XL"
+SEP = " · "
+MODEL_NAME = "qwen4-35b-a3b"              # what the API reports
+REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+LICENSE = "Apache-2.0"
+# the download manifest (plan 8.1): every file the setup downloads, pinned by the repo's commit, size and sha256 -
+# tools/maya_quants.py's QWEN4_MANIFEST, the one name the setup and the Models page's catalog read it by
+MANIFEST = getattr(_q(), "QWEN4_MANIFEST", None) or ROOT / "tools" / "qwen4" / "download.json"
+TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"   # the model's own template, when a GGUF has none
+PROFILE = ROOT / "data" / "expert-profile-qwen4moe.bin"         # the engine's starting expert profile, once shipped
+DIR = "maya-qwen4moe"                     # in the model folder: tokenizer/, the calibration file
+CAL_NAME = "qwen4moe-calibration.txt"
+SOURCES = "sources.json"                  # beside tokenizer/: what it was made from
+
+# the engine's flags for the optional files (the setup writes one only where the built engine lists it in --help)
+PLE_FLAG, MTP_FLAG, MMPROJ_FLAG = "--ple", "--mtp", "--mmproj"
+# the backends maya-qwen4moe computes on today (src/qwen4moe/q4_main.cpp: --backend cuda / hip / sycl are refused
+# until plan step 4's kernels are in; a config without --backend runs on the CPU): the setup says so on a GPU backend
+# not listed here, and the Intel picker offers the model once "sycl" is
+ENGINE_BACKENDS = ("cpu",)
+BACKEND_OF = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}    # maya.py's backend -> the engine's --backend
+# the flags a user sets by hand in the config: a setup again keeps them (each takes one value)
+KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--layer-split")
+
+# unsloth's quants at the pinned revision, the smallest main file first; each is the folder of the same name
+QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
+               "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
+               "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
+               "BF16")
+# the engram table each quant carries in its last part (the repo's engram/README.md)
+TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
+BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
+                 "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
+                 "BF16": "BF16"}
+MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan D8), or the Q8_0 MTP file
+VISION_CHOICES = ("F16", "BF16", "F32", "off")
+DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
+DEFAULT_QUANT = "UD-Q4_K_XL"
+SUGGESTED_TOP = "UD-Q8_K_XL"              # (the largest the setup suggests; BF16 is chosen by name only)
+# the room beside the main file in the GPUs' memory at the default context (plan D7's starting points: one V100 32 GB
+# takes UD-Q4_K_XL, 24.7 GB, not UD-Q5_K_S, 25.9 GB), and what each further 32K tokens of context adds - until the
+# fit planner (tools/qwen4moe_fit.py) and Step 9's measurements replace them
+ROOM_GB, ROOM_GB_PER_32K = 6.5, 0.5
+RAM_HEADROOM_GB = 6.0                     # (the RAM left to the OS when experts are kept in RAM)
+CONTEXTS = (8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+DEFAULT_CONTEXT = 32768                   # (the engine's own default: min(32768, the trained 1M))
+# sampling and effort when tools/maya_quants.py has none for the family: Qwen/Qwen4-35B-A3B's card, thinking mode
+# (temperature 1.0, top_p 0.95, top_k 20, min_p 0); the template's default effort, high
+DEFAULTS = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}, "high")
+
+SPLIT_RX = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+TABLE_RX = re.compile(r"engram-([A-Za-z0-9_]+)\.gguf(?:_file)?$")
+MMPROJ_RX = re.compile(r"^mmproj-([A-Za-z0-9_]+)\.gguf$")
+FLAG_RX = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
+
+
+class Refused(Exception):
+    """A setup that cannot go on: why, and what to do (maya.py's fail)."""
+
+    def __init__(self, why: str, hint: str | None = None):
+        super().__init__(why)
+        self.why, self.hint = why, hint
+
+
+class Pin(NamedTuple):
+    size: int
+    sha256: str
+    repo: str
+    revision: str
+
+
+class Want(NamedTuple):
+    """A file the setup needs: its path in the repo, its place on this PC, its pin; role: part, table, mtp, mmproj."""
+    role: str
+    hub: str
+    local: Path
+    pin: Pin
+
+
+def _known():
+    """tools/maya_quants.py when it knows the family (its names win), else None."""
+    Q = _q()
+    return Q if Q is not None and FAMILY in getattr(Q, "FAMILIES", ()) else None
+
+
+# ---------------------------------------------------------------------------------------------------- names
+def key_of(text) -> str | None:
+    """A quant's key ("ud-q4_k_xl") from any name Maya takes for it, or None: the key, the quant's name
+    ("UD-Q4_K_XL"), the setup id ("qwen4-ud-q4_k_xl"), the file prefix ("Qwen4-35B-A3B-UD-Q4_K_XL"), any case."""
+    low = str(text or "").strip().lower()
+    Q = _known()
+    got = Q.qwen4_key(low) if Q is not None and hasattr(Q, "qwen4_key") else None
+    if got:                                            # (also unsloth's Hugging Face name, repo:quant)
+        return got
+    for prefix in (MODEL.lower() + "-", "qwen4moe-", "qwen4-"):
+        if low.startswith(prefix):
+            low = low[len(prefix):]
+            break
+    return low if low in {n.lower() for n in QUANT_NAMES} else None
+
+
+def name_of(key) -> str | None:
+    """The quant's name in the repo ("UD-Q4_K_XL") for its key, or None."""
+    return next((n for n in QUANT_NAMES if n.lower() == str(key or "").lower()), None)
+
+
+MODEL_IDS = ("qwen4", "qwen4moe", MODEL.lower(), "qwen4-35b", "qwen4-a3b")
+
+
+def resolve(text) -> tuple | None:
+    """(FAMILY, key) for a name on maya.py's command line (key None: the model, its files then asked), or None."""
+    low = str(text or "").strip().lower()
+    Q = _known()
+    hit = Q.resolve(low) if Q is not None else None
+    if hit and hit[0] == FAMILY:
+        return hit
+    if low in MODEL_IDS:
+        return FAMILY, None
+    k = key_of(low) if low.startswith(("qwen4-", "qwen4moe-")) else None
+    return (FAMILY, k) if k else None
+
+
+def setup_id(key) -> str:
+    """The quant's setup id (--model): tools/maya_quants.py's, else "qwen4-<key>"."""
+    Q = _known()
+    got = Q.setup_id(FAMILY, str(key).lower()) if Q is not None else None
+    return got or f"qwen4-{str(key).lower()}"
+
+
+def config_stem(key) -> str:
+    """The config's file name without .json: tools/maya_quants.py's, else "maya-qwen4-<key>" (a GGUF of the user's
+    own: "maya-qwen4")."""
+    Q = _known()
+    got = Q.config_stem(FAMILY, str(key).lower() if key else None) if Q is not None else None
+    return got or (f"maya-qwen4-{str(key).lower()}" if key else "maya-qwen4")
+
+
+def shown(key=None, gb: float | None = None) -> str:
+    """The files as users see them, "Qwen4-35B-A3B · UD-Q4_K_XL (37 GB)" (tools/maya_quants.py's shown, else this
+    module's own); no key: the model."""
+    Q = _known()
+    if Q is not None:
+        return Q.shown(FAMILY, str(key).lower() if key else None, gb)
+    what = name_of(key) if key else None
+    return (SHOWN + SEP + what if what else SHOWN) + (f" ({gb:.0f} GB)" if gb else "")
+
+
+def ids() -> list:
+    """Every quant's setup id, the smallest first."""
+    return [setup_id(n.lower()) for n in QUANT_NAMES]
+
+
+def defaults(inst: dict) -> tuple:
+    """(sampling, reasoning_effort) for the config: tools/maya_quants.py's for the family once it has them, else the
+    model card's (DEFAULTS); copies."""
+    Q = _known()
+    if Q is not None and FAMILY in getattr(Q, "MODEL_DEFAULTS", {}):
+        return Q.model_defaults({"installer": inst, "exe": ENGINE})
+    return dict(DEFAULTS[0]), DEFAULTS[1]
+
+
+# ---------------------------------------------------------------------------------------------------- the manifest
+def load_manifest(path=None) -> dict:
+    """The download manifest ({} when it is not there yet or cannot be read)."""
+    try:
+        data = json.loads(Path(path or MANIFEST).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def published(man: dict) -> bool:
+    """Whether the setup may download from the manifest: it names the repo and the commit (40 hex digits)."""
+    return bool(man.get("repo")) and bool(re.fullmatch(r"[0-9a-f]{40}", str(man.get("revision") or "")))
+
+
+def _pin(value, repo: str, revision: str) -> Pin | None:
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        size, sha = value[0], value[1]
+    elif isinstance(value, dict):
+        size, sha = value.get("size", value.get("bytes")), value.get("sha256", value.get("sha"))
+    else:
+        return None
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+        return None
+    return Pin(size, sha.lower(), repo, revision)
+
+
+def pinned(man: dict) -> dict:
+    """{path in the repo: Pin} for every file the manifest pins with a size and a sha256."""
+    repo, rev = str(man.get("repo") or REPO), str(man.get("revision") or "")
+    out: dict = {}
+
+    def take(files, folder: str, r: str, v: str):
+        for name, value in (files or {}).items() if isinstance(files, dict) else ():
+            p = _pin(value, r, v)
+            if p is not None:
+                out[name if "/" in name or not folder else f"{folder}/{name}"] = p
+    sources = man.get("sources") if isinstance(man.get("sources"), dict) else {}
+    for name, value in (man.get("files") or {}).items() if isinstance(man.get("files"), dict) else ():
+        src = sources.get(name) if isinstance(sources.get(name), dict) else {}
+        take({name: value}, str(src.get("folder", man.get("folder") or "")), str(src.get("repo") or repo),
+             str(src.get("revision") or rev))
+    for qname, q in (man.get("quants") or {}).items() if isinstance(man.get("quants"), dict) else ():
+        if isinstance(q, dict):
+            take(q.get("files"), str(q.get("folder", qname)), str(q.get("repo") or repo), str(q.get("revision") or rev))
+    for section, folder in (("engram", "engram"), ("mtp", "MTP"), ("vision", "")):
+        s = man.get(section)
+        if isinstance(s, dict):
+            take(s.get("files"), str(s.get("folder", folder)), str(s.get("repo") or repo),
+                 str(s.get("revision") or rev))
+    return out
+
+
+def quant_parts(pins: dict, name: str) -> list:
+    """A quant's files in the repo, part 1 first ([] when the manifest does not pin all of them)."""
+    mine = [p for p in pins if p.rpartition("/")[0] == name and p.endswith(".gguf")]
+    if len(mine) == 1 and not SPLIT_RX.search(mine[0]):
+        return mine
+    numbered = {}
+    for p in mine:
+        m = SPLIT_RX.search(p)
+        if m:
+            numbered[(int(m.group(1)), int(m.group(2)))] = p
+    counts = {c for _, c in numbered}
+    if len(counts) != 1:
+        return []
+    count = counts.pop()
+    if sorted(n for n, _ in numbered) != list(range(1, count + 1)):
+        return []
+    return [numbered[(i, count)] for i in range(1, count + 1)]
+
+
+def listed(man: dict) -> list:
+    """The quants whose files the manifest pins, the smallest first."""
+    pins = pinned(man)
+    return [n for n in QUANT_NAMES if quant_parts(pins, n)]
+
+
+def bundled_table(man: dict, name: str) -> str | None:
+    """The engram table type a quant's last part carries (the manifest's "table", else the repo's README)."""
+    q = (man.get("quants") or {}).get(name) if isinstance(man.get("quants"), dict) else None
+    return (q or {}).get("table") or BUNDLED_TABLE.get(name)
+
+
+def table_path(pins: dict, table: str) -> str | None:
+    """The engram table file of a type in the repo (engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file), or None."""
+    return next((p for p in pins if (m := TABLE_RX.search(p.rpartition("/")[2])) and m.group(1) == table), None)
+
+
+def mtp_path(pins: dict) -> str | None:
+    """The MTP file in the repo (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf), the Q8_0 one first, or None."""
+    found = sorted(p for p in pins if p.rpartition("/")[2].startswith("mtp-") and p.endswith(".gguf"))
+    return next((p for p in found if "Q8_0" in p), found[0] if found else None)
+
+
+def mmproj_path(pins: dict, kind: str) -> str | None:
+    """The vision file of a type (mmproj-F16.gguf), or None."""
+    return next((p for p in pins if (m := MMPROJ_RX.match(p.rpartition("/")[2])) and m.group(1) == kind), None)
+
+
+def main_gb(man: dict, name: str) -> float | None:
+    """A quant's main files without its table (what sits in the GPUs), GB."""
+    pins = pinned(man)
+    parts = quant_parts(pins, name)
+    return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else \
+        (pins[parts[0]].size / 1e9 if parts else None)
+
+
+def download_gb(man: dict, name: str) -> float | None:
+    """A quant's files, its table included, GB."""
+    pins = pinned(man)
+    parts = quant_parts(pins, name)
+    return sum(pins[p].size for p in parts) / 1e9 if parts else None
+
+
+# ---------------------------------------------------------------------------------------------------- choices
+def room_gb(ctx: int) -> float:
+    """The GPU memory the context and the engine's buffers take beside the main file (D7's room)."""
+    return ROOM_GB + ROOM_GB_PER_32K * max(0, int(ctx) - DEFAULT_CONTEXT) / 32768
+
+
+def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT) -> str | None:
+    """Plan D7: the largest quant (up to UD-Q8_K_XL) whose main file fits the GPUs with room for the context; none
+    fits: UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it, else the largest they hold.  The
+    engram table stays in RAM (16 of its rows are read a token).  None: the manifest lists no quant."""
+    names = [n for n in listed(man) if QUANT_NAMES.index(n) <= QUANT_NAMES.index(SUGGESTED_TOP)]
+    if not names:
+        return None
+    gpu = sum(float(v or 0) for v in vrams) - room_gb(ctx)
+    fits = [n for n in names if main_gb(man, n) <= gpu]
+    if fits:
+        return fits[-1]
+    both = gpu + max(0.0, float(ram_gb or 0) - RAM_HEADROOM_GB)
+    if DEFAULT_QUANT in names and main_gb(man, DEFAULT_QUANT) <= both:
+        return DEFAULT_QUANT
+    held = [n for n in names if main_gb(man, n) <= both]
+    return held[-1] if held else names[0]
+
+
+def drafting_of(how, prev_args: list) -> str:
+    """The engine's --drafting from maya.py's: off by hand; mtp / on by hand (the MTP block, not measured); else auto
+    (the engine measures at its first start whether drafting pays).  Nothing given: what the config before says."""
+    if how is None and "--drafting" in prev_args[:-1]:
+        how = prev_args[prev_args.index("--drafting") + 1]
+    how = str(how or "auto").lower()
+    return "off" if how in ("off", "none", "0", "false") else "mtp" if how in ("mtp", "on", "1", "true") else "auto"
+
+
+def engine_backend(backend: str | None) -> str:
+    """The engine's --backend for maya.py's backend (cuda, hip, intel): its GPU backend once the engine computes on it
+    (ENGINE_BACKENDS), else "cpu"."""
+    b = BACKEND_OF.get(str(backend or ""))
+    return b if b in ENGINE_BACKENDS else "cpu"
+
+
+def flags_in_help(text: str) -> frozenset:
+    """The flags an engine's --help lists."""
+    return frozenset(FLAG_RX.findall(text or ""))
+
+
+# ---------------------------------------------------------------------------------------------------- the files
+def local_path(model_dir: Path, hub: str) -> Path:
+    """Where a file of the repo is (or goes) on this PC: the repo's layout under the model folder; a file already
+    straight in the folder (a quant's parts copied there) is used where it is."""
+    d = Path(model_dir)
+    flat = d / hub.rpartition("/")[2]
+    return flat if not (d / hub).exists() and flat.exists() and "/" in hub else d / hub
+
+
+def find_quant(man: dict, model_dir: Path) -> str | None:
+    """The pinned quant whose first part is in the folder (the repo's layout or straight in it), or None."""
+    pins = pinned(man)
+    for n in reversed(listed(man)):
+        parts = quant_parts(pins, n)
+        if parts and local_path(model_dir, parts[0]).is_file():
+            return n
+    return None
+
+
+def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = "builtin",
+         vision: str = DEFAULT_VISION, drafting: str = "auto", backend: str = "cuda",
+         engine_flags=frozenset()) -> dict:
+    """The files of a quant and its options:
+    {"name", "first" (part 1: --model), "wants" (every file to have), "table" / "mtp" / "mmproj" (the option's file or
+    None), "skipped" (the quant's own table part, when another table replaces it), "notes" (lines to say)}.
+    An option the built engine cannot take (its flag is not in engine_flags) is said and left out; on Intel no pictures
+    and no MTP file (plan D3: not there yet)."""
+    name = name_of(key)
+    if name is None:
+        raise Refused(f"{key!r} is not a quant of {MODEL}", "one of: " + ", ".join(ids()))
+    pins = pinned(man)
+    parts = quant_parts(pins, name)
+    if not parts:
+        raise Refused(f"{MANIFEST.name} pins no files for {shown(key)}",
+                      f"the manifest ({MANIFEST}) is not there yet or lists no {name}")
+    d = Path(model_dir)
+    notes: list = []
+    bundled = bundled_table(man, name)
+    use_table = table if table and table != bundled else None
+    if table and table not in TABLES:
+        raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
+    if use_table and len(parts) < 2:
+        notes.append(f"the engram table {use_table}: {name} keeps its table in its one file - its own is used")
+        use_table = None
+    if use_table and PLE_FLAG not in engine_flags:
+        notes.append(f"the engram table {use_table}: this {ENGINE} takes no {PLE_FLAG} yet - the quant's own "
+                     f"{bundled} table is used")
+        use_table = None
+    out = {"name": name, "key": name.lower(), "first": local_path(d, parts[0]), "table": None, "mtp": None,
+           "mmproj": None, "skipped": None, "notes": notes, "bundled": bundled}
+    wants = [Want("part", p, local_path(d, p), pins[p]) for p in parts]
+    if use_table:
+        hub = table_path(pins, use_table)
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no {use_table} engram table", "pick another table, or the quant's own")
+        out["skipped"] = wants.pop()                   # (its own table: not downloaded, the engine takes the other)
+        out["table"] = Want("table", hub, local_path(d, hub), pins[hub])
+        wants.append(out["table"])
+    if mtp == "q8" and drafting == "off":
+        notes.append("the MTP file: drafting is off, so it is not downloaded")
+    elif mtp == "q8" and backend == "intel":
+        notes.append("the MTP file: drafting is not on Intel GPUs yet - not downloaded")
+    elif mtp == "q8" and MTP_FLAG not in engine_flags:
+        notes.append(f"the MTP file: this {ENGINE} takes no {MTP_FLAG} yet - the MTP block in the main file drafts")
+    elif mtp == "q8":
+        hub = mtp_path(pins)
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with the MTP block of the main file")
+        out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
+        wants.append(out["mtp"])
+    if vision != "off" and backend == "intel":
+        notes.append("pictures are not on Intel GPUs yet: text only")
+    elif vision != "off" and MMPROJ_FLAG not in engine_flags:
+        notes.append(f"pictures: this {ENGINE} reads no pictures yet (no {MMPROJ_FLAG}) - text only")
+    elif vision != "off":
+        hub = mmproj_path(pins, vision)
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no mmproj-{vision}.gguf", "--no-vision sets it up without pictures")
+        out["mmproj"] = Want("mmproj", hub, local_path(d, hub), pins[hub])
+        wants.append(out["mmproj"])
+    out["wants"] = wants
+    return out
+
+
+def missing(p: dict) -> list:
+    """The plan's files that are not whole on this PC (by size)."""
+    return [w for w in p["wants"] if not w.local.is_file() or w.local.stat().st_size != w.pin.size]
+
+
+def need_bytes(p: dict) -> int:
+    """What the plan still downloads (a file partly there: the rest of it)."""
+    have = lambda w: w.local.stat().st_size if w.local.is_file() and w.local.stat().st_size <= w.pin.size else 0  # noqa
+    return sum(w.pin.size - have(w) for w in missing(p))
+
+
+def disk_shortfall(p: dict, free_bytes: int, spare_gb: float = 3.0) -> float:
+    """GB short of what the download needs (0: it fits), checked before anything is downloaded."""
+    return max(0.0, (need_bytes(p) + spare_gb * 1e9 - free_bytes) / 1e9)
+
+
+def groups(p: dict, about: str) -> list:
+    """What is still to download, as maya.py's offer_download takes it: one entry a folder of the repo (and repo,
+    commit) that has a file missing - [(the local folder, [its files], {"about", "repo", "revision", "folder",
+    "files", "sha256", "download_gb"})]; the first one also with "also_gb", the rest, so that its disk check covers
+    the whole download."""
+    out: dict = {}
+    todo = {id(w) for w in missing(p)}
+    for w in p["wants"]:
+        folder = w.hub.rpartition("/")[0]
+        g = out.setdefault((str(w.local.parent), w.pin.repo, w.pin.revision, folder),
+                           {"files": [], "todo": [], "m": {"about": about, "repo": w.pin.repo,
+                                                           "revision": w.pin.revision, "folder": folder, "files": {},
+                                                           "sha256": {}, "download_gb": 0.0}})
+        g["files"].append(w.local)
+        if id(w) in todo:
+            g["todo"].append(w)
+        g["m"]["files"][w.local.name] = w.pin.size
+        g["m"]["sha256"][w.local.name] = w.pin.sha256
+        g["m"]["download_gb"] += w.pin.size / 1e9
+    result = [(Path(k[0]), g["files"], g["m"], g["todo"]) for k, g in out.items() if g["todo"]]
+    if len(result) > 1:
+        result[0][2]["also_gb"] = sum(need_bytes({"wants": r[3]}) for r in result[1:]) / 1e9
+        result[0][2]["also_what"] = "the model's files in its other folders"
+    return [r[:3] for r in result]
+
+
+def own_model(where) -> Path | None:
+    """A Qwen4 MoE GGUF of the user's own in a folder (or the file): its first part, by tools/qwen4moe_detect.py."""
+    import qwen4moe_detect as QD
+    if not where or not Path(where).exists():
+        return None
+    found = [d for d in QD.scan(where) if d.kind == QD.QWEN4MOE]
+    return Path(found[0].path) if found else None
+
+
+def mmproj_beside(where: Path) -> Path | None:
+    """A vision file beside a model of the user's own (mmproj-F16 first)."""
+    d = Path(where) if Path(where).is_dir() else Path(where).parent
+    found = sorted(d.glob("mmproj-*.gguf"))
+    return next((f for f in found if f.name == f"mmproj-{DEFAULT_VISION}.gguf"), found[0] if found else None)
+
+
+# ---------------------------------------------------------------------------------------------------- tokenizer
+def tokenizer_hash() -> str:
+    """The tokenizer module's text: a change makes the setup write the tokenizer again."""
+    try:
+        return hashlib.sha256((ROOT / "serve" / "qwen4_tokenizer.py").read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: bool = False) -> tuple:
+    """<model folder>/maya-qwen4moe/tokenizer from the GGUF (serve/qwen4_tokenizer.py: tokenizer.json with pre
+    "qwen4", vocab.json, merges.txt, the chat template): (its folder, a line to say).  The template: a
+    chat_template.jinja beside the model wins, else the GGUF's own, else tools/qwen4/chat_template.jinja.  Written
+    again only when the GGUF, the template or the tokenizer module changed."""
+    tdir = Path(out) / "tokenizer"
+    sig = {"name": Path(first).name, "size": Path(first).stat().st_size, "tokenizer": tokenizer_hash(),
+           "template": hashlib.sha256(own_template.read_bytes()).hexdigest()[:16] if own_template else None}
+    try:
+        rec = json.loads((Path(out) / SOURCES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rec = {}
+    if not again and rec == sig and (tdir / "vocab.json").is_file() and (tdir / "tokenizer.json").is_file():
+        return tdir, f"tokenizer already written: {tdir}"
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from serve.qwen4_tokenizer import Qwen4Tokenizer, write_pack_dir
+    tok = Qwen4Tokenizer.from_gguf(first)
+    write_pack_dir(tok, tdir)
+    embedded = tok.chat_template
+    if own_template is not None:
+        (tdir / "chat_template.jinja").write_text(own_template.read_text(encoding="utf-8"), encoding="utf-8")
+        said = "the chat template beside the model"
+    elif embedded:
+        said = "the GGUF's own chat template"
+        if TEMPLATE.is_file() and TEMPLATE.read_text(encoding="utf-8").strip() != embedded.strip():
+            said += f" (it differs from {TEMPLATE.relative_to(ROOT)}; the GGUF's is used, as llama.cpp does)"
+    else:
+        (tdir / "chat_template.jinja").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
+        said = f"the model's chat template ({TEMPLATE.relative_to(ROOT)}: the GGUF has none)"
+    (Path(out) / SOURCES).write_text(json.dumps(sig, indent=1), encoding="utf-8")
+    return tdir, f"tokenizer: {tdir} (pre {tok.pre}, {tok.n_vocab} tokens; {said})"
+
+
+# ---------------------------------------------------------------------------------------------------- the config
+def engine_args(first: Path, ctx: int, kv: str, gpus: int, drafting: str, cal_file: Path,
+                reserve_gb: float | None = None, table: Path | None = None, mtp: Path | None = None,
+                mmproj: Path | None = None, backend: str = "cpu") -> list:
+    """The config's engine arguments (docs/qwen4moe/PROTOCOL.md 10.1): the GGUF read in place, the context, the
+    cache, the backend (none: the engine's default, the CPU), the GPUs as the engine counts them (0..N-1 of the
+    config's), the reserve, drafting, the options' files, the calibration file, the starting expert profile once
+    shipped."""
+    args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
+            "--kv", "q8" if str(kv).lower() in ("q8", "q8_0") else "f16"]
+    if backend and backend != "cpu":
+        args += ["--backend", backend]
+    if gpus > 1:
+        args += ["--gpus", ",".join(str(i) for i in range(gpus))]
+    if reserve_gb is not None:
+        args += ["--reserve-gb", f"{reserve_gb:.1f}"]
+    args += ["--drafting", drafting]
+    for flag, f in ((PLE_FLAG, table), (MTP_FLAG, mtp), (MMPROJ_FLAG, mmproj)):
+        if f is not None:
+            args += [flag, str(f)]
+    args += ["--cal-file", str(cal_file)]
+    if PROFILE.is_file():
+        args += ["--profile", str(PROFILE)]
+    return args
+
+
+def reserve_flag(mib: int) -> tuple:
+    """maya.py's --vram-reserve-mib as the engine's flag: ("--reserve-gb", GiB as text)."""
+    return "--reserve-gb", f"{mib / 1024:.3f}".rstrip("0").rstrip(".")
+
+
+def installer(key, quant: str, drafting: str, table: str | None, mtp: str, vision: str) -> dict:
+    """The config's installer record of the choices (maya.py adds the folders and the date)."""
+    return {"family": FAMILY, "quant": quant, **({"qwen4moe_quant": key} if key else {}), "drafting": drafting,
+            "engram": table, "mtp": mtp, "vision": vision}
+
+
+def is_config(cfg: dict) -> bool:
+    """A qwen4moe config: its installer record, or its engine."""
+    inst = cfg.get("installer") if isinstance(cfg.get("installer"), dict) else {}
+    return inst.get("family") == FAMILY or Path(str(cfg.get("exe") or "")).name.startswith(ENGINE)
+
+
+def cal_path(model_dir, key=None) -> Path:
+    """Where a config's engine keeps what it measured on this PC: <model folder>/maya-qwen4moe/, one file a quant (a
+    folder can hold several quants; a GGUF of the user's own: CAL_NAME)."""
+    k = str(key or "").lower()
+    name = CAL_NAME if not k else CAL_NAME.replace(".txt", f"-{k}.txt")
+    return Path(model_dir) / DIR / name
+
+
+def cal_file(cfg: dict) -> Path | None:
+    """The config's calibration file (installer.cal_file, else its --cal-file)."""
+    cf = (cfg.get("installer") or {}).get("cal_file")
+    args = [str(x) for x in cfg.get("args") or []]
+    if not cf and "--cal-file" in args[:-1]:
+        cf = args[args.index("--cal-file") + 1]
+    return Path(cf) if cf else None
+
+
+def model_files(cfg: dict) -> list:
+    """The files a config's engine opens: part 1 (--model) and its numbered parts beside it (a part the --ple table
+    stands in for may be missing), the --ple table, the MTP file, the vision file."""
+    args = [str(x) for x in cfg.get("args") or []]
+    val = lambda f: Path(args[args.index(f) + 1]) if f in args[:-1] else None  # noqa: E731
+    first, out = val("--model"), []
+    if first is not None:
+        out.append(first)
+        m = SPLIT_RX.search(first.name)
+        if m:
+            count = int(m.group(2))
+            parts = [first.with_name(first.name[:m.start()] + f"-{i:05d}-of-{count:05d}.gguf")
+                     for i in range(2, count + 1)]
+            out += parts[:-1] if val(PLE_FLAG) is not None else parts
+    out += [p for p in (val(PLE_FLAG), val(MTP_FLAG), val(MMPROJ_FLAG)) if p is not None]
+    return out
+
+
+def thinking_off(question: str) -> str:
+    """The model's chat template rendered for one user turn with thinking off (the effort system turn first): what
+    --bench sends when the server's template environment cannot render the file itself."""
+    return ("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n" + question +
+            "<|im_end|>\n<|im_start|>assistant\n<think></think>")
+
+
+def load_line(cfg: dict) -> list:
+    """The start's lines about loading (maya.py's server_command)."""
+    args = [str(x) for x in cfg.get("args") or []]
+    pictures = MMPROJ_FLAG in args[:-1]
+    backend = args[args.index("--backend") + 1] if "--backend" in args[:-1] else "cpu"
+    where = "on the CPU (its GPU kernels are not in this build yet)" if backend == "cpu" else "on the GPU"
+    return [f"{SHOWN}: the engine reads the GGUF files in place (no pack) and computes {where};",
+            "loading takes seconds to a minute, the engram table stays in RAM; one answer at a time" +
+            (", pictures read by the vision file." if pictures else ", text only.")]
