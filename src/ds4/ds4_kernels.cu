@@ -1532,7 +1532,9 @@ void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float
 // weighted sum
 template <int HD, int KF>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
-                                                               const uint8_t* __restrict__ kc, int heads, int n,
+                                                               const uint8_t* __restrict__ kc,
+                                                               const uint8_t* const* __restrict__ k_row, int heads,
+                                                               int n,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
                                                                Rows lim, float* __restrict__ out,
                                                                long long out_stride) {
@@ -1540,6 +1542,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     pdl_trigger();
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
+    const uint8_t* const kb = k_row != nullptr ? k_row[t] : kc;   // (a multi window's rows: a conversation's own)
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
     for (int i = threadIdx.x; i < heads; i += blockDim.x) qs[heads * HD + i] = w[(size_t) t * 64 + i];
     __syncthreads();
@@ -1560,7 +1563,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
         o[i] = -INFINITY;
         return;
     }
-    const uint8_t* kr = kc + (size_t) p * kv_row_bytes(KF, HD);
+    const uint8_t* kr = kb + (size_t) p * kv_row_bytes(KF, HD);
     float acc[32];
 #pragma unroll
     for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
@@ -4791,11 +4794,49 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
-        pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                   cand_stride, blk, lim, out, out_stride);
+        pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, nullptr, heads,
+                   n, cand, cand_stride, blk, lim, out, out_stride);
     else
-        pdl_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                   cand_stride, blk, lim, out, out_stride);
+        pdl_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, nullptr, heads,
+                   n, cand, cand_stride, blk, lim, out, out_stride);
+}
+
+// whether the tensor cores' index_score kernel is on here (its one base the rows variant does not take)
+bool index_rows_ok() {
+    static const int tc_env = [] {
+        const char* e = std::getenv("DS4_INDEX_TC");
+        return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+    }();
+#if defined(MAYA_USE_HIP)
+    static const bool tc_ok = tc_env != 0;
+#else
+    static const bool tc_ok = tc_env == 1;
+#endif
+    return !tc_ok;
+}
+
+// index_score over the rows of several conversations (k_row[t] that row's conversation's keys, null: k's) - the
+// portable kernel only, the same launches index_score's, each row's picks its per-run call's.  false: the tensor
+// cores' kernel on (its one base), or the shapes not covered - the caller its per-run calls
+bool index_score_rows(const float* q, const float* w, const void* const* k_row, int heads, int hd, int T, int n,
+                      const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                      cudaStream_t s, int kfmt) {
+    if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16) || k_row == nullptr) {
+        std::fprintf(stderr, "ds4 index_score_rows: %d heads of %d (keys %d, rows %p) not covered\n", heads, hd, kfmt,
+                     (const void*) k_row);
+        return false;
+    }
+    if (n <= 0 || T < 1 || T > kWin) return false;
+    if (!index_rows_ok()) return false;   // (the tensor cores' kernel one base only)
+    const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
+    const dim3 grid(cdiv(n, kThreads), T);
+    if (kfmt == kKvFp4p)
+        pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, nullptr,
+                   (const uint8_t* const*) k_row, heads, n, cand, cand_stride, blk, lim, out, out_stride);
+    else
+        pdl_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, nullptr,
+                   (const uint8_t* const*) k_row, heads, n, cand, cand_stride, blk, lim, out, out_stride);
+    return true;
 }
 
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
