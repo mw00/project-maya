@@ -40,8 +40,10 @@ It first asks which model to set up:
   GGUF through the OS page cache - from RAM where they fit, from the SSD otherwise - so it runs whatever the memory
   (more VRAM and RAM is faster; keep the files on an NVMe SSD; `--mmap-experts off` copies as many of them into RAM as
   fit instead, on huge pages split across the CPU sockets' memory - measured no faster than the page cache). Prompts
-  go through in chunks of 8192 tokens, also where tensor parallel falls back to one GPU per layer group (the log says
-  `tensor parallel 2 -> 1`, as with the Maya quants) - before v1.1.17 those ran every prompt in windows of 16 tokens,
+  go through in chunks of 8192 tokens, also where tensor parallel falls back to one GPU per layer group (the engine's
+  own width says `tensor parallel 2 -> 1` in the log, as with the Maya quants; a `--tp` you asked for that the pack's
+  shapes do not split in is an error instead of that fall-back, `MAYA_DS4_TP_FALLBACK=1` takes it back) - before
+  v1.1.17 those ran every prompt in windows of 16 tokens,
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
   99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.
 - **MiniMax-M3.1-Flash** (`--model MiniMax-M3.1-Flash`) - [Mia-AiLab's EXL3 quant at 3.5 bits](https://huggingface.co/Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.5-bpw)
