@@ -9,10 +9,13 @@
 
 #define Q4_GPU_PROBE_IMPL 1  // q4g_probe_kernel is defined in this file (q4_gpu.h)
 #include "q4_gpu.h"
+#include "q4_os.h"
 #include "q4g_ctx.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <utility>
@@ -56,12 +59,28 @@ void set_caps(q4_dev_info & d, int major, int minor) {
 #endif
 }
 
+#if !defined(Q4_GPU_EMU)
+// a sysfs file that holds one number; false when it is missing or unreadable
+bool read_u64(const std::string & path, uint64_t & v) {
+    std::FILE * f = std::fopen(path.c_str(), "r");
+    if (f == nullptr) {
+        return false;
+    }
+    uint64_t   x  = 0;
+    const bool ok = std::fscanf(f, "%" SCNu64, &x) == 1;
+    std::fclose(f);
+    v = ok ? x : 0;
+    return ok;
+}
+#endif
+
 }  // namespace
 
 struct q4g_ops_base::impl {
     struct dev_ctx {
         int          rt = 0;  // the runtime's id
         q4_dev_info  info;
+        std::string  sysfs;  // Linux: the device's PCI directory in sysfs (an integrated GPU's carve-out figures)
         q4g_stream_t q[q4_n_queues] = {};
     };
     struct ev_entry {
@@ -216,6 +235,12 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
             set_caps(di, pr.major, pr.minor);
+#if defined(__linux__) && !defined(Q4_GPU_EMU)
+            char pci[64];
+            std::snprintf(pci, sizeof pci, "/sys/bus/pci/devices/%04x:%02x:%02x.0/", (unsigned) pr.pciDomainID,
+                          (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID);
+            d.sysfs = pci;
+#endif
             for (int k = 0; k < q4_n_queues; ++k) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
             }
@@ -286,7 +311,30 @@ q4_dev_info q4g_ops_base::info(int dev) const {
     size_t fr = 0, tot = 0;
     Q4G_CTX(Q4G(MemGetInfo)(&fr, &tot));
     di.mem_free = fr;
+#if !defined(Q4_GPU_EMU)
+    // an integrated GPU (a 192 GB gfx1151 with a 512 MiB carve-out: the runtime reports 176 GiB that the GPU may map)
+    if (di.integrated) {
+        uint64_t carve_free = UINT64_MAX;
+        const std::string & sy = p_->devs[(size_t) dev].sysfs;
+        uint64_t vt = 0, vu = 0;
+        if (!sy.empty() && read_u64(sy + "mem_info_vram_total", vt) && read_u64(sy + "mem_info_vram_used", vu)) {
+            carve_free = vt > vu ? vt - vu : 0;
+        }
+        const q4::os::memory_info mi = q4::os::query_memory();
+        di.mem_free = q4g_integrated_free(fr, tot, mi.ram_total, q4::os::usable_ram(mi), carve_free);
+    }
+#endif
     return di;
+}
+
+uint64_t q4g_integrated_free(uint64_t rt_free, uint64_t rt_total, uint64_t ram_total, uint64_t ram_usable,
+                             uint64_t carve_free) {
+    const uint64_t keep = std::max<uint64_t>(8ull << 30, ram_total / 100 * 8);
+    const uint64_t host = ram_usable > keep ? ram_usable - keep : 0;
+    if (carve_free == UINT64_MAX) {
+        return rt_total > ram_total ? rt_free : std::min(rt_free, host);
+    }
+    return std::min(rt_free, carve_free > UINT64_MAX - host ? UINT64_MAX : carve_free + host);
 }
 
 void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {

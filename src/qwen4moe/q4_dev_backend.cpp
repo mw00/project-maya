@@ -72,29 +72,52 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: an MTP block from a separate file is not built yet (its own embedding and output)");
         }
 
-        // weights (every one on device 0; the token embedding stays on the host: its rows come in the record)
-        q4w_options wo;
-        wo.mtp     = mtp_;
-        wo.embd    = 0;
-        wo.backend = di.backend;
-        plan_      = q4w_make_plan(m, wo);
-        for (const q4w_tensor & t : plan_.tensors) {
-            if (t.experts && t.slots) {
-                throw error("GPU backend: experts outside VRAM (expert tiers) are not built yet");
-            }
-        }
-        q4w_upload(*ops_, plan_);
-
-        // state slots, KV pages, the record, the scratch
-        sl_       = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
-        kl_       = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
-        max_pg_   = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
-        pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
+        // state slots, KV pages, the record and the scratch first: the weights get the device's free memory less them
+        // and the reserve (an integrated GPU's free memory is bounded by the host's, q4g_ctx.cu)
+        sl_     = q4_plan_state(hp, 0, (int32_t) hp.n_layer, true, mtp_, kv_type_);
+        kl_     = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
+        max_pg_ = (int32_t) ((opt.n_ctx + kl_.page_cells - 1) / kl_.page_cells);
         q4_step_options so;
         so.tok_rows = true;
         so.n_slots  = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
         const q4_step_layout & lay = builder_->layout();
+        const int64_t  k0      = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const int64_t  np      = hp.kpool > 0 ? opt.n_ctx / hp.kpool + 1 : 0;
+        out_cap_               = std::min<int32_t>(64, Tc_);
+        const uint64_t b_state = sl_.slot_bytes * (uint64_t) n_s_;
+        const uint64_t b_pages = kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_;
+        const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
+        const uint64_t b_i32   = sizeof(int32_t) * (uint64_t) (Tc_ * (k0 + np));
+        const uint64_t b_f32   = sizeof(float) * (uint64_t) (Tc_ * k0);
+        const uint64_t b_logit = sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab;
+        const std::vector<uint64_t> b_bufs = q4_dev_forward_bufs(m, Tc_, opt.n_ctx, mtp_);
+        uint64_t other = opt.vram_reserve;
+        for (uint64_t b : { (uint64_t) lay.bytes, b_state, b_pages, b_ptab, b_i32, b_f32, b_logit }) {
+            other += b > 0 ? std::max<uint64_t>(b, 16) : 0;  // take()'s smallest allocation
+        }
+        for (uint64_t n : b_bufs) {
+            other += std::max<uint64_t>(n * sizeof(float), 16);
+        }
+
+        // weights (every one on device 0; the token embedding stays on the host: its rows come in the record)
+        q4w_options wo;
+        wo.mtp     = mtp_;
+        wo.embd    = 0;
+        wo.backend = di.backend;
+        wo.budget  = { di.mem_free > other ? di.mem_free - other : 0 };
+        plan_      = q4w_make_plan(m, wo);
+        for (const q4w_tensor & t : plan_.tensors) {
+            if (t.experts && t.slots) {
+                throw error("GPU backend: the routed experts do not fit in the " + fmt_mib(wo.budget[0]) +
+                            " of device memory left for weights, and experts outside VRAM (expert tiers) are not "
+                            "built yet");
+            }
+        }
+        q4w_upload(*ops_, plan_);
+
+        // the record, the scratch
+        pages_.reset(new q4_kv_pages(n_s_ * max_pg_, kl_.page_cells, n_s_, max_pg_));
         rec_h_.assign(lay.bytes + 16, 0);
 
         f_.ops       = ops_.get();
@@ -111,20 +134,17 @@ class dev_backend final : public q4::backend {
         f_.n_slots   = n_s_;
         f_.mtp       = mtp_;
         f_.rec       = static_cast<uint8_t *>(take(lay.bytes));
-        f_.state     = static_cast<uint8_t *>(take(sl_.slot_bytes * (uint64_t) n_s_));
-        ops_->fill(L_, f_.state, 0, (size_t) (sl_.slot_bytes * (uint64_t) n_s_));
+        f_.state     = static_cast<uint8_t *>(take(b_state));
+        ops_->fill(L_, f_.state, 0, (size_t) b_state);
         if (kl_.page_bytes > 0) {
-            f_.pages = static_cast<uint8_t *>(take(kl_.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_));
+            f_.pages = static_cast<uint8_t *>(take(b_pages));
         }
-        f_.page_tab = static_cast<int32_t *>(take(sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_));
+        f_.page_tab = static_cast<int32_t *>(take(b_ptab));
         upload_pages(true);
-        const int64_t k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
-        const int64_t np = hp.kpool > 0 ? opt.n_ctx / hp.kpool + 1 : 0;
-        f_.dev_i32       = static_cast<int32_t *>(take(sizeof(int32_t) * (uint64_t) (Tc_ * (k0 + np))));
-        f_.dev_f32       = static_cast<float *>(take(sizeof(float) * (uint64_t) (Tc_ * k0)));
-        out_cap_         = std::min<int32_t>(64, Tc_);
-        f_.logits        = static_cast<float *>(take(sizeof(float) * (uint64_t) out_cap_ * hp.n_vocab));
-        for (uint64_t n : q4_dev_forward_bufs(m, Tc_, opt.n_ctx, mtp_)) {
+        f_.dev_i32 = static_cast<int32_t *>(take(b_i32));
+        f_.dev_f32 = static_cast<float *>(take(b_f32));
+        f_.logits  = static_cast<float *>(take(b_logit));
+        for (uint64_t n : b_bufs) {
             f_.buf.push_back(static_cast<float *>(take(n * sizeof(float))));
         }
         ops_->sync(L_);

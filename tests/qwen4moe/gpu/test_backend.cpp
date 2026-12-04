@@ -14,6 +14,8 @@
 //            after it still match); after a restore the drafts equal those of the first run (bit for bit)
 //   f16      the same run with F16 KV stays within N(1e-1) of the reference (a smoke bar: the reference keeps FP32 K/V
 //            and the tiny models' random weights amplify the rounding; 4.0 sets the real target against the oracle);
+//   budget   (the first model; emulation only) room for everything but 16 KiB: refused with the backend's own
+//            message, nothing left allocated; 16 KiB to spare: made (the plan counts state, KV, record and scratch)
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>). Usage: run from the repository root.
@@ -252,6 +254,56 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
     }
 }
 
+// budget: the weights get the device's free memory less the reserve, the state, the KV pages, the record and the
+// scratch. With room for everything but 16 KiB the backend refuses with its own message before any upload (not an
+// out-of-memory error part way); with 16 KiB to spare it is made. Emulation only: a real device's free memory moves
+// with other processes (an APU's with the host's too).
+#if defined(Q4_GPU_EMU)
+size_t emu_free() {
+    size_t fr = 0, tot = 0;
+    CHECK(hipMemGetInfo(&fr, &tot) == hipSuccess, "budget: hipMemGetInfo");
+    return fr;
+}
+
+void test_budget(const std::string & name) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    q4::gpu_backend_options    go;
+    go.n_ctx        = 4096;
+    go.n_seq_max    = 2;
+    go.n_ubatch     = 64;
+    go.kv_type      = "f32";
+    go.repeatable   = true;
+    go.mtp          = m->has_mtp();
+    go.vram_reserve = 0;
+    const size_t fr0 = emu_free();
+    size_t       fr1 = 0;
+    {
+        auto gpu = q4::make_gpu_backend(*m, go);
+        fr1      = emu_free();
+    }
+    const uint64_t used = fr0 - fr1, margin = 16 << 10;
+    std::string    err;
+    go.vram_reserve = fr0 - used + margin;
+    try {
+        auto gpu = q4::make_gpu_backend(*m, go);
+    } catch (const std::exception & e) {
+        err = e.what();
+    }
+    CHECK(err.find("routed experts do not fit") != std::string::npos, "budget: refusal expected, got '%s'",
+          err.c_str());
+    const size_t fr2 = emu_free();
+    CHECK(fr2 == fr0, "budget: the refused backend left %zu bytes allocated", fr0 - fr2);
+    go.vram_reserve = fr0 - used - margin;
+    try {
+        auto gpu = q4::make_gpu_backend(*m, go);
+    } catch (const std::exception & e) {
+        CHECK(false, "budget: with %llu bytes to spare: %s", (unsigned long long) margin, e.what());
+    }
+    std::printf("%s: budget (%.1f MiB on the device) refused 16 KiB short, made with 16 KiB to spare\n",
+                name.c_str(), used / 1048576.0);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -263,6 +315,13 @@ int main(int argc, char ** argv) {
     // (the emulation is slow: the first model gets every check, the others the F32 rows and drafts; Q4T_FULL=all:
     // every check on every model)
     const bool full_all = std::getenv("Q4T_FULL") && std::string(std::getenv("Q4T_FULL")) == "all";
+#if defined(Q4_GPU_EMU)
+    try {
+        test_budget(names[0]);
+    } catch (const std::exception & e) {
+        CHECK(false, "budget: %s", e.what());
+    }
+#endif
     for (const std::string & n : names) {
         try {
             const bool full = full_all || n == names[0];

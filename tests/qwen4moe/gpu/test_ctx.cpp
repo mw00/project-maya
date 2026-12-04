@@ -14,6 +14,8 @@
 //            (a step record changed between launches), and is freed; copy_peer refuses while either device's compute
 //            queue is captured and leaves the capture usable
 //   families the kernel families are the derived class's (a stub here)
+//   igpu     q4g_integrated_free: GTT only (host bound), a known carve-out (carve-out + host part), an unknown one
+//            (bounded only while the runtime's total fits in RAM), a host without spare RAM
 // The emulation runs every copy when it is issued and its stream waits do nothing, so a missing wait between queues
 // or devices cannot fail here: tests/qwen4moe/sycl/test_ctx_sycl.cpp checks that ordering on an asynchronous runtime.
 // Usage: q4_gpu_test_ctx_w32 (and _w16, _w64).
@@ -94,6 +96,23 @@ void test_start(ctx_ops & ops) {
         CHECK(one.n_devices() == 1 && one.runtime_id(0) == 1 && one.info(0).index == 0);
     }
     std::printf("start: 2 devices probed at warp %d (%s), 4 queues\n", Q4_EMU_WARP, ops.info(0).name.c_str());
+}
+
+void test_igpu() {
+    const uint64_t G = 1ull << 30, U = UINT64_MAX;
+    // a 192 GiB host with a 512 MiB carve-out, 176 GiB of GTT (sun): the host's 150 GiB less 8% of RAM
+    CHECK(q4g_integrated_free(176 * G, 176 * G, 191 * G, 150 * G, G / 2) == G / 2 + 150 * G - 191 * G / 100 * 8);
+    CHECK(q4g_integrated_free(176 * G, 176 * G, 191 * G, 150 * G, U) == 150 * G - 191 * G / 100 * 8);
+    CHECK(q4g_integrated_free(20 * G, 176 * G, 191 * G, 150 * G, G / 2) == 20 * G);  // the runtime's own figure
+    // a 128 GiB host with a 96 GiB carve-out (Windows VGM): 31 GiB of RAM must not cap the carve-out
+    CHECK(q4g_integrated_free(95 * G, 96 * G, 31 * G, 20 * G, 95 * G) == 95 * G);
+    CHECK(q4g_integrated_free(95 * G, 96 * G, 31 * G, 20 * G, U) == 95 * G);
+    CHECK(q4g_integrated_free(110 * G, 112 * G, 31 * G, 20 * G, 94 * G) == 94 * G + 12 * G);
+    // no spare RAM: the 8 GiB floor of the headroom; nothing left but the carve-out
+    CHECK(q4g_integrated_free(30 * G, 30 * G, 32 * G, 6 * G, U) == 0);
+    CHECK(q4g_integrated_free(30 * G, 30 * G, 32 * G, 6 * G, G) == G);
+    CHECK(q4g_integrated_free(U, U, 32 * G, 16 * G, U - 1) == U);  // no overflow
+    std::printf("igpu: integrated free memory bounds\n");
 }
 
 void test_memory(ctx_ops & ops) {
@@ -297,6 +316,7 @@ int main() {
         test_copies(ops);
         test_events(ops);
         test_graphs(ops);
+        test_igpu();
         alignas(16) unsigned char none[64] = {};
         CHECK(throws([&] { ops.attn(on(0, 0), *reinterpret_cast<const q4a_attn *>(none)); }));
     } catch (const std::exception & ex) {

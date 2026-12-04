@@ -21,6 +21,7 @@
 #include "q4_dev.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -67,3 +68,11 @@ class q4g_ops_base : public q4_dev_ops {
     struct impl;
     std::unique_ptr<impl> p_;
 };
+
+// The free memory info() reports for an integrated GPU. Its memory is a carve-out of RAM that the host does not see
+// (the BIOS's UMA frame buffer, Windows' Variable Graphics Memory) plus host RAM the GPU maps (GTT); the runtime
+// reports what the GPU may map, not what the host can spare. So the host part is bounded by usable RAM less
+// max(8 GiB, 8% of RAM): free = min(rt_free, carve_free + that). carve_free UINT64_MAX (unknown: no sysfs figure,
+// Windows): the bound applies only when rt_total fits in RAM; a larger total holds a carve-out, and rt_free stands.
+uint64_t q4g_integrated_free(uint64_t rt_free, uint64_t rt_total, uint64_t ram_total, uint64_t ram_usable,
+                             uint64_t carve_free);
