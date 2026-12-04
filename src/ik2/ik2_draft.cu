@@ -444,6 +444,8 @@ struct Drafter {
     int sub_n = 0;
     int* sub_ids = nullptr;          // device [sub_n]: the token of each row
     uint16_t* sub_head = nullptr;    // device FP16 [sub_n][C]
+    int8_t* sub_q8 = nullptr;        // (a planar Q8_0 head: those rows' int8 [sub_n][C] and scales [sub_n][C / 32])
+    uint16_t* sub_q8d = nullptr;
     std::vector<int> sub_h;
     // a step's launches as a recorded CUDA graph, one a draft count (a GGUF drafter - no cuBLAS call in it): the
     // block's position and anchor go through par (pinned par_h copied in by the graph), the attention reads them there
@@ -904,9 +906,30 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 }
 
 namespace {
+// rows ids [n] of a planar Q8_0 matrix (q [rows][C] int8, qd [rows][C / 32] FP16) into sq / sqd
+__global__ void gather_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ qd, const int* __restrict__ ids,
+                                  int C, int8_t* __restrict__ sq, uint16_t* __restrict__ sqd) {
+    const int r = blockIdx.x, src = ids[r];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) sq[(size_t) r * C + i] = q[(size_t) src * C + i];
+    for (int i = threadIdx.x; i < C / 32; i += blockDim.x) sqd[(size_t) r * (C / 32) + i] = qd[(size_t) src * (C / 32) + i];
+}
 // the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]) or from planar Q8_0 (q8, q8d)
 void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int n_rows) {
     const int C = d->C, R = d->R;
+    if (!d->sub_h.empty() && !lm_f16 && q8 && C % 32 == 0 && (int) d->sub_h.size() < n_rows) {
+        // (a planar Q8_0 head - an EXL3 head's decode, a GGUF's Q8_0: the draft vocabulary's rows of it, the fold and
+        //  the step's base logits over those; set_head_q8 then takes them)
+        Track kept(&d->mem);
+        d->sub_n = (int) d->sub_h.size();
+        d->sub_ids = dalloc<int>(d->sub_n);
+        d->sub_q8 = dalloc<int8_t>((size_t) d->sub_n * C);
+        d->sub_q8d = dalloc<uint16_t>((size_t) d->sub_n * (C / 32));
+        cu(cudaMemcpy(d->sub_ids, d->sub_h.data(), (size_t) d->sub_n * sizeof(int), cudaMemcpyHostToDevice), "vocab");
+        MAYA_LAUNCH((unsigned) d->sub_n, 256, d->s, gather_q8p_kernel)(q8, q8d, d->sub_ids, C, d->sub_q8, d->sub_q8d);
+        cu(cudaStreamSynchronize(d->s), "vocab");
+        d->vram += (size_t) d->sub_n * (C + C / 16);
+        q8 = d->sub_q8, q8d = d->sub_q8d, n_rows = d->sub_n;
+    }
     if (!d->sub_h.empty() && lm_f16 && (int) d->sub_h.size() < n_rows) {   // (the draft vocabulary's rows of the head)
         Track kept(&d->mem);
         d->sub_n = (int) d->sub_h.size();
@@ -1227,6 +1250,7 @@ void destroy(Drafter* d) {
 }
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     d->head_q8 = q8, d->head_q8d = q8d;
+    if (d->sub_q8) d->head_q8 = d->sub_q8, d->head_q8d = d->sub_q8d;   // (the draft vocabulary's rows: fold_q8's)
     int dev = 0, major = 0;
     cu(cudaGetDevice(&dev), "cudaGetDevice");
     cu(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cudaDeviceGetAttribute");

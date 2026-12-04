@@ -13839,6 +13839,22 @@ int main(int argc, char** argv) {
                 } else {
                     const int8_t* hq = M.out_w.q8 ? M.out_w.q8 : g_x3_hq8;   // (an EXL3 head: its Q8_0 decode)
                     const uint16_t* hd = M.out_w.q8 ? M.out_w.q8d : g_x3_hq8d;
+                    // (IK2_DRAFT_VOCAB on a planar Q8_0 head too: the drafts among its first tokens, as the FP16 head's)
+                    if (const char* vf = getenv("IK2_DRAFT_VOCAB"); vf && *vf) {
+                        std::vector<int> ids;
+                        if (FILE* f = std::fopen(vf, "rb")) {
+                            int32_t v;
+                            std::vector<char> seen((size_t) c.n_vocab, 0);
+                            while (std::fread(&v, 4, 1, f) == 1)
+                                if (v >= 0 && v < c.n_vocab && !seen[v]) seen[v] = 1, ids.push_back(v);
+                            std::fclose(f);
+                        }
+                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 16384;
+                        const int n = std::min({(int) ids.size(), want, 65504}) / 32 * 32;
+                        if (n >= 1024) ik2::draft::set_vocab(dr, ids.data(), n);
+                        std::printf("drafter: a draft vocabulary of %d tokens (%d in %s)\n", n >= 1024 ? n : 0,
+                                    (int) ids.size(), vf);
+                    }
                     ik2::draft::fold_q8(dr, hq, hd, c.n_rows);
                     ik2::draft::set_head_q8(dr, hq, hd);
                 }
