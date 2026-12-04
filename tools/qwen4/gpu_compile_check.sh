@@ -7,17 +7,25 @@
 #   CUDA   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120      every nvcc found compiles the ones it supports: CUDA 12.0
 #          (sm_60 sm_61 sm_100 on request)                  sm_60..sm_90, CUDA 13 sm_75..sm_120 (the oldest and the
 #                                                           newest toolkit, so the overlap is compiled twice)
-#   HIP    gfx906 gfx90a (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201 when
-#          the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
+#   HIP    gfx906 gfx90a gfx942 (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200
+#          gfx1201 when the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
 #   SYCL   when icpx is found (tools/qwen4/sycl_toolchain.sh): every src/qwen4moe/sycl/*.cpp and *.h, and the headers
 #          of src/qwen4moe/gpu, at sub-groups 16 and 32, for spir64 and, when ocloc is there, ahead of time for the
 #          Arc B580 and A770 (intel_gpu_bmg_g21, intel_gpu_acm_g10; linked into a shared object, since DPC++ compiles
 #          the device code at the link)
 # with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off, icpx
 # -fno-fast-math -ffp-contract=off with correctly rounded divide and sqrt) and warnings as errors: nvcc -Werror
-# all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror; clang and icpx -Wall -Wextra -Werror. A lint
-# pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API, built-in index, barrier,
-# __shared__ or double in kernel files: everything goes through q4_gpu.h).
+# all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror -Wdouble-promotion; clang and icpx -Wall -Wextra
+# -Werror -Wdouble-promotion (an implicit float -> double promotion is an error; SYCL kernels also carry device_has(),
+# so any FP64 in one fails the compile). q4g_selftest.cu and sycl/q4s_selftest.cpp instantiate every helper of
+# q4_gpu.h as device code. A lint pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5:
+#   - no vendor API, built-in index, barrier, __shared__ or #pragma unroll in kernel files (everything goes through
+#     q4_gpu.h), no legacy or migration layer (dpct, sycl_compat, maya/ headers) in SYCL files;
+#   - no double and no long (32 bits on Windows) anywhere, and no floating literal without the f suffix (0.5 is a
+#     double: write 0.5f);
+#   - no Q4_WARP in launch code (q4g_*.cu, q4s_*.cpp, q4a_*.h): host-side sizes use Q4_RED_FLOATS(NT) and the like;
+#   - every __global__ entry point declares its work-group size (Q4_LAUNCH_BOUNDS(NT) on the same line), and every
+#     SYCL kernel carries Q4S_KERNEL(NT) (within two lines of its parallel_for), never the bare attributes.
 #
 #   tools/qwen4/gpu_compile_check.sh [options] [FILE...]       FILE: .cu or .h files (default: all of --src)
 #     --toolchains PREFIX   use the compilers installed by tools/qwen4/gpu_toolchains.sh PREFIX, and the SYCL ones
@@ -31,8 +39,8 @@
 #                           all found)
 #     --cuda-arch LIST      CUDA architectures (default: 70,75,80,86,89,90,120; 60, 61 and 100 on request)
 #     --sycl-targets LIST   SYCL targets (default: spir64, plus intel_gpu_bmg_g21,intel_gpu_acm_g10 with ocloc)
-#     --hip-arch LIST       AMD architectures (default: gfx906,gfx90a,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,
-#                           gfx1151,gfx1200,gfx1201)
+#     --hip-arch LIST       AMD architectures (default: gfx906,gfx90a,gfx942,gfx1030,gfx1100,gfx1101,gfx1102,
+#                           gfx1150,gfx1151,gfx1200,gfx1201)
 #     -j N                  parallel compiles (default 2)
 #     -I DIR                extra include directory (repeatable)
 #     -D NAME[=VALUE]       extra macro definition (repeatable)
@@ -58,7 +66,7 @@ SYCL_SRC=""
 SYCL_TARGETS=""
 ONLY=""
 CUDA_ARCHS="70,75,80,86,89,90,120"
-HIP_ARCHS="gfx906,gfx90a,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,gfx1151,gfx1200,gfx1201"
+HIP_ARCHS="gfx906,gfx90a,gfx942,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,gfx1151,gfx1200,gfx1201"
 JOBS=2
 KEEP=""
 RES_USAGE=0
@@ -244,28 +252,67 @@ fi
 # lint: the kernel rules (docs/qwen4moe/GPU_DESIGN.md, section 5)
 
 lint_fail=0
+lint_report() {  # lint_report FILE WHAT HITS
+    printf '[gpu_compile_check] lint: %s %s:\n%s\n' "$1" "$2" "$3" | sed '2,$s/^/    /'
+    lint_fail=1
+}
+
+lint_text() {  # lint_text FILE: the file without // comments, line numbers kept
+    sed 's@//.*$@@' "$1"
+}
+
+lint_code() {  # lint_code FILE: the file without // comments and string literals, line numbers kept
+    sed -e 's@//.*$@@' -e 's/"\([^"\\]\|\\.\)*"/""/g' "$1"
+}
+
+# a floating literal without the f suffix (a double), or with the l suffix (a long double)
+FLOAT_LITERAL='(?<![\w.])(?:\d+\.\d*|\.\d+|\d+(?=[eE][-+]?\d))(?:[eE][-+]?\d+)?(?:[lL]\b|(?![\w.]))'
+
+lint_numbers() {  # lint_numbers FILE: the checks every GPU file gets (kernel bodies, entry points, launchers)
+    local f=$1 hits
+    hits=$(lint_code "$f" | grep -nE '\b(double|long)\b' || true)
+    [ -z "$hits" ] || lint_report "$f" "uses double or long (no FP64 on Intel Arc; long is 32 bits on Windows: use float, int64_t, size_t)" "$hits"
+    hits=$(lint_code "$f" | grep -nP "$FLOAT_LITERAL" || true)
+    [ -z "$hits" ] || lint_report "$f" "has floating literals without the f suffix (doubles: write 0.5f, 1e-6f)" "$hits"
+    case "$(basename "$f")" in
+        q4g_*.cu | q4s_*.cpp | q4a_*.h)
+            hits=$(lint_code "$f" | grep -nE '\bQ4_WARP\b' || true)
+            [ -z "$hits" ] || lint_report "$f" "uses Q4_WARP in launch code (a device-pass constant: size host-side buffers with Q4_RED_FLOATS(NT) and other NT-only formulas)" "$hits"
+            ;;
+    esac
+}
+
 if [ "$LINT" = 1 ]; then
     for f in "${FILES[@]+"${FILES[@]}"}"; do
+        [ -f "$f" ] || continue
         b=$(basename "$f")
         case "$b" in q4_gpu.h | q4_gpu_emu.h) continue ;; esac
-        # strip // comments, then look for vendor names and constructs, built-in indices, barriers, __shared__ and
-        # double (Intel Arc has no FP64; host arithmetic belongs in src/qwen4moe/q4_dev_*.cpp)
-        hits=$(sed 's@//.*$@@' "$f" | grep -nE \
-            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b|\bdouble\b' ||
+        # vendor names and constructs, built-in indices, barriers, __shared__: everything goes through q4_gpu.h
+        hits=$(lint_text "$f" | grep -nE \
+            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b' ||
             true)
-        if [ -n "$hits" ]; then
-            printf '[gpu_compile_check] lint: %s breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points; float, not double):\n%s\n' \
-                "$f" "$hits" | sed '2,$s/^/    /'
-            lint_fail=1
-        fi
+        [ -z "$hits" ] || lint_report "$f" "breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points)" "$hits"
+        lint_numbers "$f"
+        # every entry point declares its work-group size, so the compilers budget registers for it (rule R4)
+        hits=$(lint_code "$f" | grep -nE '\b__global__\b' | grep -v 'Q4_LAUNCH_BOUNDS(' || true)
+        [ -z "$hits" ] || lint_report "$f" "has __global__ entry points without Q4_LAUNCH_BOUNDS(NT) on the same line" "$hits"
     done
     for f in "${SYCL_FILES[@]+"${SYCL_FILES[@]}"}"; do
-        hits=$(sed 's@//.*$@@' "$f" | grep -nE '\bdpct\b|sycl_compat|#[[:space:]]*include[[:space:]]*[<"]maya/|#[[:space:]]*pragma[[:space:]]+unroll' || true)
-        if [ -n "$hits" ]; then
-            printf '[gpu_compile_check] lint: %s uses a legacy or migration layer (use q4_sycl.h and q4_gpu.h):\n%s\n' \
-                "$f" "$hits" | sed '2,$s/^/    /'
-            lint_fail=1
-        fi
+        [ -f "$f" ] || continue
+        hits=$(lint_text "$f" | grep -nE '\bdpct\b|sycl_compat|#[[:space:]]*include[[:space:]]*[<"]maya/|#[[:space:]]*pragma[[:space:]]+unroll' || true)
+        [ -z "$hits" ] || lint_report "$f" "uses a legacy or migration layer (use q4_sycl.h and q4_gpu.h)" "$hits"
+        lint_numbers "$f"
+        [ "$(basename "$f")" = q4_sycl.h ] && continue  # it defines Q4S_KERNEL
+        # every kernel carries Q4S_KERNEL(NT): sub-group, work-group size and device_has(), never the bare attributes
+        hits=$(lint_code "$f" | awk '
+            /parallel_for/ { pend[NR] = $0 }
+            /Q4S_KERNEL\(/ { for (n in pend) if (NR - n <= 2) delete pend[n] }
+            /reqd_sub_group_size|reqd_work_group_size|device_has/ { bare[NR] = $0 }
+            END {
+                for (n in pend) printf "%d:%s (no Q4S_KERNEL)\n", n, pend[n]
+                for (n in bare) printf "%d:%s (use Q4S_KERNEL)\n", n, bare[n]
+            }' | sort -n || true)
+        [ -z "$hits" ] || lint_report "$f" "has SYCL kernels without Q4S_KERNEL(NT)" "$hits"
     done
 fi
 
@@ -299,7 +346,7 @@ cmd_for() {  # cmd_for TOOLCHAIN-ENTRY TU OUT ARCH...: prints the compile comman
         tl=$(printf '%s,' "$@")
         tl=${tl%,}
         printf '%s\n' "$cc" -fsycl -std=c++17 "-O$OPT" -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \
-            "-DQ4_SYCL_SG=$extra" "-fsycl-targets=$tl"
+            -Wdouble-promotion "-DQ4_SYCL_SG=$extra" "-fsycl-targets=$tl"
         if [ "$tl" = spir64 ]; then
             printf '%s\n' -c "$tu" -o "$out"
         else  # ahead of time: DPC++ compiles the device code at the link
@@ -307,14 +354,15 @@ cmd_for() {  # cmd_for TOOLCHAIN-ENTRY TU OUT ARCH...: prints the compile comman
         fi
     elif [ "$kind" = cuda ]; then
         printf '%s\n' "$cc" -std=c++17 "-O$OPT" --fmad=false -c "$tu" -o "$out" -Werror all-warnings \
-            -Xptxas --warning-as-error -Xcompiler -Wall,-Wextra,-Werror
+            -Xptxas --warning-as-error -Xcompiler -Wall,-Wextra,-Werror,-Wdouble-promotion
         [ -n "$extra" ] && printf '%s\n' -ccbin "$extra"
         [ "$RES_USAGE" = 1 ] && printf '%s\n' -Xptxas -v
         local a
         for a in "$@"; do printf '%s\n' -gencode "arch=compute_$a,code=sm_$a"; done
     else
         local rocm=${extra%%;*} dl=${extra#*;}
-        printf '%s\n' "$cc" -x hip -std=c++17 "-O$OPT" -ffp-contract=off -c "$tu" -o "$out" -Wall -Wextra -Werror
+        printf '%s\n' "$cc" -x hip -std=c++17 "-O$OPT" -ffp-contract=off -c "$tu" -o "$out" -Wall -Wextra -Werror \
+            -Wdouble-promotion
         [ -n "$rocm" ] && printf '%s\n' "--rocm-path=$rocm"
         [ -n "$dl" ] && printf '%s\n' "--rocm-device-lib-path=$dl"
         [ "$RES_USAGE" = 1 ] && printf '%s\n' -Rpass-analysis=kernel-resource-usage
