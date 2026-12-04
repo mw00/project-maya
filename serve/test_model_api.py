@@ -491,7 +491,8 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual(ud["name"], "Qwen-3.8-Flash-Next · unsloth UD-IQ2_XS")
         self.assertEqual(c["cyber-frost"]["group"], "maya")
         self.assertEqual(sorted(i for i, m in c.items() if m["family"] == "qwen"),
-                         ["cyber-frost", "qwen-ud-iq2_xs", "qwen4-35b-a3b"])
+                         ["cyber-frost", "qwen-ud-iq2_xs", "qwen4-35b-a3b",
+                          "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-ud-q8_k_xl"])
         self.assertNotIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat(ccs=(61,))})   # (Pascal: QWEN_MIN_CC)
         self.assertIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat(ccs=(70,))})
         self.assertIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat("hip", ())})
