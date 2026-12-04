@@ -8,6 +8,7 @@
 #if !defined(MAYA_USE_HIP)
 #include <mma.h>   // (nvcuda::wmma: CUDA only - on AMD the tensor-core MLA kernel's body is empty and never launched)
 #endif
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -4522,9 +4523,21 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
                   const uint16_t* k_pe, int n_sel_cap, const int* n_sel_dev, int T, int n_head, int kv_lora,
                   int qk_rope, float scale, float* part, float* ctx, cudaStream_t s, int kv_fmt,
                   const int* page_table) {
-    if (T <= 0 || n_head != 32 || kv_lora != kMlaLora || qk_rope != 64) return false;
-    // Opt-in I2 (MAYA_LING_MLA_DEC=2): only q8/f16 contiguous KV, no paging, no 4-bit latent.
-    // Everything else keeps the original v1 path below (byte-identical when the env is unset).
+    if (T <= 0) return false;
+    if (n_head != 32) {
+        // I2's grid is (splits, T) with 32 heads per block; TP (tp_h=16 in a 2-GPU split)
+        // cannot use it.  Warn once instead of silently degrading when MAYA_LING_MLA_DEC=2 is set.
+        if (g_mla_opts.kernel == 2) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                std::fprintf(stderr, "[ling] mla_dec_i2: n_head=%d (TP?) unsupported; falling back to glmd\n", n_head);
+        }
+        return false;
+    }
+    if (kv_lora != kMlaLora || qk_rope != 64) return false;
+    // Opt-in I2 (MAYA_LING_MLA_DEC=2): f16/q8/q8-unpack/nvfp4/rk4v4 latent, contiguous or
+    // paging (page_table).  Other formats keep the original v1 path below (byte-identical
+    // when the env is unset).
     if (g_mla_opts.kernel == 2 && (kv_fmt == 0 || kv_fmt == 1 || kv_fmt == 2)) {
         const int lq = kv_fmt == 1 ? 3 : kv_fmt == 2 ? 4 : (lat_q8 != 0 ? (g_mla_opts.unpack == 2 ? 2 : 1) : 0);
         const bool ok = lq == 4 ? mla_dec_i2_ok<4>() : lq == 3 ? mla_dec_i2_ok<3>() : lq == 2 ? mla_dec_i2_ok<2>() : lq == 1 ? mla_dec_i2_ok<1>() : mla_dec_i2_ok<0>();

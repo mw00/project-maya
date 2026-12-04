@@ -1884,7 +1884,18 @@ static int multi_serve_loop(ling::Model& model, int default_spec_k, float defaul
             int reused = 0;
             if (best_from_ram && best_ram_idx < ram_snaps.size())
                 ram_snaps[best_ram_idx].used = ++ram_clock;
-            if (model.paging_import_prefix(slot, *best, &reused)) {
+            bool imported = false;
+            try {
+                imported = model.paging_import_prefix(slot, *best, &reused);
+            } catch (const std::exception& e) {
+                // A paged snapshot with a mismatched KV format / layer size can throw while
+                // restoring KDA.  Treat it like the non-paging RAM path: invalidate the lineage
+                // and restart prefill from 0 instead of letting it reach main() and kill the engine.
+                slot_epoch[(size_t) slot] = ++next_epoch;
+                model.reset();
+                std::fprintf(stderr, "ling ram: paged restore skipped: %s\n", e.what());
+            }
+            if (imported) {
                 q->reused = (size_t) reused;
                 // Import rewired this slot's page table/KDA; any same-slot weak
                 // checkpoint from the previous lineage is no longer zero-copy safe.
@@ -2654,7 +2665,13 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     continue;
                 }
                 model.reset();                        // clear KDA/pf_counts before restoring
-                if (model.paging_import_prefix(0, paging_snaps[(size_t) best], nullptr)) reused = best_len;
+                try {
+                    if (model.paging_import_prefix(0, paging_snaps[(size_t) best], nullptr)) reused = best_len;
+                } catch (const std::exception& e) {
+                    model.reset();                    // drop any partially restored KDA
+                    reused = 0;
+                    std::fprintf(stderr, "ling restore: paged import skipped: %s\n", e.what());
+                }
             } else {
                 model.reset();
                 reused = 0;

@@ -1403,6 +1403,22 @@ bool Model::paging_export_prefix(int s, const std::vector<int>& tokens,
     out.rope_delta = rope_delta_; out.kv_q8 = kv_format_code(o_.kv_fmt, o_.kv_q8);
     out.seg_hashes.clear();
     out.seg.assign(gpus_.size(), std::vector<std::vector<int>>((size_t) c_.n_layers + 1));
+    // Preflight ALL (gpu, layer) ranges before sealing/ref'ing any of them.  A layer-local
+    // preflight still leaked refs from earlier layers when a later layer had -1 mappings.
+    for (size_t gi = 0; gi < gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[gi];
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            if (il >= c_.n_layers || c_.kda[il]) continue;
+            const auto& sm = paging_sessions_[(size_t) s].seg[gi][(size_t) il];
+            if (sm.empty()) continue;
+            for (int j = 0; j < nseg; ++j) {
+                if (sm[(size_t) j] < 0) {
+                    err = "paging_export_prefix: session has an unmapped logical segment (pool exhausted)";
+                    return false;
+                }
+            }
+        }
+    }
     for (size_t gi = 0; gi < gpus_.size(); ++gi) {
         Gpu& gp = gpus_[gi];
         for (int il = gp.l0; il < gp.l1; ++il) {
@@ -1415,10 +1431,6 @@ bool Model::paging_export_prefix(int s, const std::vector<int>& tokens,
             om.assign((size_t) nseg, -1);
             for (int j = 0; j < nseg; ++j) {
                 const int sid = sm[(size_t) j];
-                if (sid < 0) {
-                    err = "paging_export_prefix: session has an unmapped logical segment (pool exhausted)";
-                    return false;
-                }
                 if (sid >= (int) pool.state.size()) continue;
                 pool.state[(size_t) sid] = kPagingSegSealed;   // freeze even a short tail segment
                 pool.add_ref(sid);                              // the snapshot owns a ref
@@ -1472,6 +1484,25 @@ bool Model::paging_release_session(int d) {
 
 bool Model::paging_import_prefix(int d, const PagingPrefixSnap& snap, int* reused_out) {
     if (!paging_on_ || d < 0 || d >= n_seq_ || cur_seq_ != d || snap.n_tok <= 0) return false;
+    // Validate snapshot metadata BEFORE rewiring any refs/page tables.  restore_kda_snapshot()
+    // rejects the same conditions; checking first keeps a stale-format snapshot from leaving a
+    // half-imported segment map behind when the caller catches the exception.
+    if (snap.kv_q8 != kv_format_code(o_.kv_fmt, o_.kv_q8) ||
+        snap.kda.states.size() != restore_expect_.n_kda_layers ||
+        snap.kda.convs.size() != restore_expect_.n_kda_layers) {
+        std::fprintf(stderr, "ling paging: import skipped (KV format or KDA layer mismatch)\n");
+        return false;
+    }
+    const size_t st_elems = (size_t) c_.n_head * (size_t) c_.kda_head * (size_t) c_.kda_head;
+    const size_t cs_elems = (size_t) 3 * (size_t) c_.d_inner() * (size_t) (c_.d_conv - 1);
+    for (size_t i = 0; i < snap.kda.states.size(); ++i) {
+        if (snap.kda.states[i].size() != st_elems || snap.kda.convs[i].size() != cs_elems) {
+            std::fprintf(stderr, "ling paging: import skipped (KDA buffer size mismatch)\n");
+            return false;
+        }
+    }
+    if (!snap.kda.mla_lat.empty())
+        return false;   // contiguous-MLA snapshot is invalid under paging (restore would throw)
     // Imported seg ids live in the canonical COLD pool and have no HOT slot: force COLD before
     // rewiring the map / rebuilding the active page table.  Next admit may put d back into HOT.
     paging_rotate_release(d);
@@ -3720,7 +3751,7 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
                              (int) o_.kv_fmt, l.page_table)) {
             if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                                l.page_table, o_.ctx, gp.d_step + 2, H, KL, R,
-                               1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
+                               1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true, (int) o_.kv_fmt))
                 throw std::runtime_error("mla: paging mla_dec refused shape");
         }
     } else if (cells_poc_mode() == 1) {
@@ -3728,13 +3759,13 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
         poc_bump_nsel_kernel<<<1, 1, 0, s>>>(gp.d_step + 2, gp.d_poc_nsel);
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            gp.d_poc_cells, o_.ctx + 1, gp.d_poc_nsel, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true, (int) o_.kv_fmt))
             throw std::runtime_error("mla: poc mla_dec refused shape");
     } else if (cells_poc_mode() == 2) {
         // Same glmd kernel, cells=iota (identity), n=n_kv -- the fair control for the pad test.
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            gp.d_iota, o_.ctx, gp.d_step + 2, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true, (int) o_.kv_fmt))
             throw std::runtime_error("mla: poc fallback control refused shape");
     } else if (cells_poc_mode() == 3) {
         // Physical reordering: writer stored logical p at physical page_table[p]; attention reads
@@ -3742,7 +3773,7 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
         // so f32 accumulation order differs from the identity path (long outputs differ by rounding only).
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe,
                            gp.d_page_table, o_.ctx, gp.d_step + 2, H, KL, R,
-                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, (int) o_.kv_fmt, true))
+                           1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true, (int) o_.kv_fmt))
             throw std::runtime_error("mla: poc perm refused shape");
     } else if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                                 gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
@@ -3751,7 +3782,7 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
         // RX 7000 / 9000 as well as gfx1151, mla_dec's own default on HIP)
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx,
                            gp.d_step + 2, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s,
-                           (int) o_.kv_fmt, true))
+                           true, (int) o_.kv_fmt))
             throw std::runtime_error("mla: mla_dec refused shape");
     }
 
@@ -6453,7 +6484,7 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
                                l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, (paging_on_ && !is_mtp_layer) ? l.page_table : gp.d_iota, o_.ctx,
                                gp.d_step + k::kStepWinCounts + t, H,
                                KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s,
-                               (int) o_.kv_fmt, true))
+                               true, (int) o_.kv_fmt))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
     }
 

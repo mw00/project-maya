@@ -35,7 +35,7 @@ size_t mla_dec_part_bytes(int n_head);
 /// any_device: as mla_dec_ok's.
 bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
              const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head, int kv_lora,
-             int qk_rope, float scale, float* part, float* ctx, void* stream, int kv_fmt = 0,
-             bool any_device = false);
+             int qk_rope, float scale, float* part, float* ctx, void* stream, bool any_device = false,
+             int kv_fmt = 0);
 
 }  // namespace glmd

@@ -456,7 +456,7 @@ size_t mla_dec_part_bytes(int n_head) { return (size_t) kMaxSplits * n_head * kP
 
 bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
              const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head, int kv_lora,
-             int qk_rope, float scale, float* part, float* ctx, void* stream, int kv_fmt, bool any_device) {
+             int qk_rope, float scale, float* part, float* ctx, void* stream, bool any_device, int kv_fmt) {
     if (!mla_dec_ok(n_head, kv_lora, qk_rope, any_device) || !q_abs || !q || !lat || !k_pe || !part || !ctx ||
         n_sel < 0 || (n_sel > 0 && !cells) || q_stride % 4 || q_pe_off % 4 || ((uintptr_t) lat & 15u) ||
         ((uintptr_t) k_pe & 15u) || ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))

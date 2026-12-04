@@ -76,3 +76,15 @@ build-vision.bat
 /maya-nightly-*.log
 /maya-nightly-*.tokens.json
 /data/golden/
+
+# Local experiment / cache outputs (never let `git add -A` pick these up)
+/data/kv-restore-*/
+/data/*.log
+/data/*.json
+/data/ling-model-phase0-pre-*
+/data/needle-*.json
+*.pid
+*.stdout
+*.log.stdout
+answers.bak-*/
+*.bak-*
