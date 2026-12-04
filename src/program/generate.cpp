@@ -6013,7 +6013,7 @@ int main(int argc, char** argv) {
     //     99.53/99.34/99.15%, measured 99.5/99.4/99.0%).
     // Up to 3 GPUs every placement is tried; beyond, the layers are shared in proportion to speed.
     // MAYA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
-    const int64_t split_pf_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+    int64_t split_pf_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
     auto stage_room = [&](int dev, bool later) -> int64_t {
         const maya::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -6127,6 +6127,41 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < stages.size(); ++i) {
             stages[i]->lb = split_at[i];
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
+        }
+    }
+    // The prompt chunk a layer split can run: each stage's prompt path allocates its own buffers (a split borrows
+    // no cache slots), and they come out of that stage's expert cache room.  The reservation formula above does not
+    // scale with the expert blob, so with big blobs (Q8_0 3.3 MB, BF16 6.3 MB) and a tight stage (a 5060 at 500k
+    // context) the tightest cache can be left with no room for even one expert - the boot then stops at "expert
+    // cache: no room".  Halve the chunk until every stage holds at least its hottest profile pair; the caches are
+    // sized after this, so the reservation and the caches agree, and `--prefill auto` (2048) shrinks by itself.
+    if (multi_gpu && o.prefill_chunk > 0 && !stages.empty()) {
+        const auto& lay = maya::kernels::cpu::expert_layout();
+        auto chunk_fits = [&](int64_t pf_mib) -> bool {
+            for (const auto& stp : stages) {
+                GpuStage& st = *stp;
+                const maya::core::OnDevice on(st.dev);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { cudaGetLastError(); return true; }  // the open reports it
+                if (st.profile.empty()) return false;
+                const int64_t room = (int64_t) fb - (((int64_t) o.vram_reserve_mib + pf_mib + 1024) << 20);
+                const int64_t first = native_pack ? (int64_t) lay.blob_bytes(st.profile[0].first)
+                                                  : (int64_t) lay.max_blob;
+                if (room < first) return false;
+            }
+            return true;
+        };
+        for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) {
+            const int64_t pf = 160 + (c * 680) / 1024;
+            if (chunk_fits(pf)) {
+                if (c != o.prefill_chunk) {
+                    std::fprintf(stderr, "maya generate: layer split: the prompt chunk %lld -> %lld tokens so every "
+                                         "stage's expert cache keeps room\n", (long long) o.prefill_chunk, (long long) c);
+                    o.prefill_chunk = c;
+                    split_pf_mib = pf;
+                }
+                break;
+            }
         }
     }
     // THE HEAD BEFORE THE CACHE.  The expert cache takes what is free minus the reserve, so everything allocated
