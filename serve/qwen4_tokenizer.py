@@ -533,8 +533,9 @@ class Qwen4Tokenizer:
     def from_gguf(cls, path) -> "Qwen4Tokenizer":
         """The vocabulary of a GGUF file (only its key/value section is read)."""
         md = read_gguf_metadata(path, ("tokenizer.",))
-        missing = [k for k in ("tokenizer.ggml.model", "tokenizer.ggml.tokens") if k not in md]
-        if missing:
+        missing = [k for k in ("tokenizer.ggml.model", "tokenizer.ggml.tokens", "tokenizer.ggml.merges")
+                   if k not in md]
+        if missing:     # (llama.cpp refuses a BPE vocabulary without merges too)
             raise ValueError(f"{path}: no tokenizer in this GGUF (missing {', '.join(missing)})")
         return cls(md["tokenizer.ggml.tokens"], md.get("tokenizer.ggml.token_type"),
                    md.get("tokenizer.ggml.merges") or (), md.get("tokenizer.ggml.pre", "default"), md,
@@ -542,16 +543,21 @@ class Qwen4Tokenizer:
 
     @classmethod
     def from_hf_dir(cls, path, pre: str | None = None) -> "Qwen4Tokenizer":
-        """A Hugging Face tokenizer directory, as the qwen4exp converter turns it into a GGUF: tokenizer.json at the
-        root, else in tokenizer-compat/; pre "qwen4" when its model has ignore_merges, else "qwen35".  The family
-        is told by the pre-tokenizer's Split pattern (Qwen3.5's; the converter hashes a test text instead): pass
-        `pre` to read a directory whose pattern is spelled otherwise."""
+        """A Hugging Face tokenizer directory as the qwen4exp converter turns it into a GGUF: tokenizer.json at the
+        root, else in tokenizer-compat/.  The tokens and their types as the converter's get_vocab_base builds them
+        (vocab_size from the root's config.json, its text_config first), the rest as gguf-py's SpecialVocab reads
+        the tokenizer's directory (_hf_special_vocab); pre "qwen4" when the model has ignore_merges, else "qwen35".
+        The family is told by the pre-tokenizer's Split pattern (Qwen3.5's; the converter hashes a test text
+        instead): pass `pre` to read a directory whose pattern is spelled otherwise."""
         root = Path(path)
-        tdir = root if (root / "tokenizer.json").is_file() else root / "tokenizer-compat"
-        if not (tdir / "tokenizer.json").is_file():
+        tdir = _hf_tokenizer_dir(root)
+        if tdir is None:
             raise FileNotFoundError(f"{root}: no tokenizer.json (nor tokenizer-compat/tokenizer.json)")
-        tj = _read_json(tdir / "tokenizer.json")
-        model = tj.get("model") or {}
+        return cls._from_hf(root, tdir, _read_json(tdir / "tokenizer.json"), pre)
+
+    @classmethod
+    def _from_hf(cls, root: Path, tdir: Path, tj, pre: str | None) -> "Qwen4Tokenizer":
+        model = tj.get("model") if isinstance(tj, dict) else None
         if not isinstance(model, dict) or model.get("type") != "BPE":
             raise ValueError(f"{tdir / 'tokenizer.json'}: not a BPE tokenizer")
         if pre is None:
@@ -578,28 +584,31 @@ class Qwen4Tokenizer:
                 tokens.append(f"[PAD{i}]")
                 types.append(TYPE_UNUSED)
             elif t in added_text and i in added_by_id:
+                # (the converter also re-encodes a not-normalized added token through the HF tokenizer and keeps what
+                # decodes back: the same text for every added token of a Qwen tokenizer)
                 if added_by_id[i].get("special") or _looks_special(t):
                     types.append(TYPE_CONTROL)
                 else:
-                    t = t.replace("▁", " ")
+                    t = t.replace("\u2581", " ")
                     types.append(TYPE_USER_DEFINED)
                 tokens.append(t)
             else:
                 tokens.append(t)
                 types.append(TYPE_NORMAL)
-        meta, template = _hf_special_vocab(tdir, tj, added)
+        meta, template = _hf_special_vocab(tdir, tj)
         meta["tokenizer.ggml.model"] = "gpt2"
         return cls(tokens, types, meta.pop("merges"), pre, meta, template, source=os.fspath(root))
 
     @classmethod
     def from_pack_dir(cls, path) -> "Qwen4Tokenizer":
         """A Maya pack's tokenizer/ directory: vocab.json {text: id}, merges.txt, token_type.json and tokenizer.json
-        (the pack's facts: pre, special_ids by GGUF key, add_bos_token, ...); chat_template.jinja if there."""
+        (the pack's facts: pre, special_ids by GGUF key, add_bos_token, add_eos_token, clean_spaces, ...);
+        chat_template.jinja if there.  write_pack_dir writes one."""
         t = Path(path)
         vocab = _read_json(t / "vocab.json")
         tokens = [None] * len(vocab)
         for s, i in vocab.items():
-            if not 0 <= i < len(tokens) or tokens[i] is not None:
+            if not isinstance(i, int) or not 0 <= i < len(tokens) or tokens[i] is not None:
                 raise ValueError(f"{t / 'vocab.json'}: ids are not 0..{len(tokens) - 1}")
             tokens[i] = s
         meta = _read_json(t / "tokenizer.json") if (t / "tokenizer.json").is_file() else {}
@@ -608,6 +617,9 @@ class Qwen4Tokenizer:
         kv = {k: v for k, v in (meta.get("special_ids") or {}).items() if k.startswith("tokenizer.")}
         kv["tokenizer.ggml.add_bos_token"] = bool(meta.get("add_bos_token", False))
         kv["tokenizer.ggml.add_eos_token"] = bool(meta.get("add_eos_token", False))
+        for key, name in _PACK_KEYS:
+            if meta.get(name) is not None:
+                kv[key] = meta[name]
         tpl = t / "chat_template.jinja"
         return cls(tokens, types, [m for m in merges if m], meta.get("pre", "qwen35"), kv,
                    tpl.read_text(encoding="utf-8") if tpl.is_file() else None, source=os.fspath(t))
@@ -811,8 +823,9 @@ class Qwen4Tokenizer:
         return self.piece(int(tid), True)
 
     def detokenize(self, ids, remove_special: bool = False, unparse_special: bool = True) -> bytes:
-        """llama_detokenize: the pieces joined (clean_spaces is off for qwen4 / qwen35); remove_special drops a
-        leading BOS / trailing EOS where add_bos / add_eos put them."""
+        """llama_detokenize: the pieces joined - remove_special drops a leading BOS / trailing EOS where add_bos /
+        add_eos put them; the first piece loses a leading space for add_space_prefix (unless a BOS was dropped) and
+        the first rendered piece for prepend scheme "first"; then the clean-up passes where clean_spaces is on."""
         ids = [int(t) for t in ids]
         remove_space = self.add_space_prefix
         if remove_special and self.add_bos and ids and ids[0] == self.bos_id:
@@ -830,7 +843,8 @@ class Qwen4Tokenizer:
             if unparse_special or not self._attrs[tid] & _ATTR_SPECIAL:
                 first = False
             out.append(p)
-        return b"".join(out)
+        text = b"".join(out)
+        return _clean_spaces(text) if self.clean_spaces else text
 
     def decode(self, ids, errors: str = "replace", special: bool = True) -> str:
         """The text of `ids` (special tokens as their text unless special=False)."""
@@ -840,17 +854,41 @@ class Qwen4Tokenizer:
         return IncrementalDecoder(self, special, errors)
 
 
+_CLEAN_BEFORE_PUNCT = re.compile(rb" (?=[?!.,])")
+_CLEAN_BEFORE_CONTRACTION = re.compile(rb" (?='(?:[sm]|re|ve))")
+
+
+def _clean_spaces(text: bytes) -> bytes:
+    """llama_detokenize's clean_spaces, its three passes in order (in place there): a space goes before ? ! . and
+    ,; " ' " becomes "'" left to right (the pass zeroes the space after each match, so a match never starts on
+    it: str.replace's non-overlapping scan); a space goes before 's 'm 're 've (not 't 'd 'll)."""
+    text = _CLEAN_BEFORE_PUNCT.sub(b"", text)
+    text = text.replace(b" ' ", b"'")
+    return _CLEAN_BEFORE_CONTRACTION.sub(b"", text)
+
+
 class IncrementalDecoder:
     """Text of a token stream as it grows: push(id) returns the text it completes.  An incomplete UTF-8 sequence
     is held back until the token that completes it (an invalid one becomes U+FFFD, as decode() renders it);
-    flush() ends the stream.  The pushes' texts joined with flush() equal decode(ids)."""
+    flush() ends the stream.  The pushes' texts joined with flush() equal decode(ids) wherever clean_spaces is off
+    (every Qwen vocabulary): that clean-up needs the whole text, so with it on the stream has the pieces' text, as
+    llama-server streams token_to_piece."""
 
     def __init__(self, tok: Qwen4Tokenizer, special: bool = True, errors: str = "replace"):
         self.tok, self.special = tok, special
         self._dec = codecs.getincrementaldecoder("utf-8")(errors)
+        self._remove_space, self._first = tok.add_space_prefix, tok.remove_first_space
 
     def push(self, tid: int) -> str:
-        return self._dec.decode(self.tok.piece(int(tid), self.special))
+        tid = int(tid)
+        p = self.tok.piece(tid, self.special)
+        if self._remove_space or self._first:          # (detokenize's first-space rules; never for Qwen)
+            if p[:1] == b" ":
+                p = p[1:]
+            self._remove_space = False
+            if self.special or not self.tok._attrs[tid] & _ATTR_SPECIAL:
+                self._first = False
+        return self._dec.decode(p)
 
     def extend(self, ids) -> str:
         return "".join(self.push(t) for t in ids)
@@ -904,86 +942,201 @@ def _looks_special(text: str) -> bool:
             or (text.startswith("<unused") and text.endswith(">")))
 
 
-def _hf_special_vocab(tdir: Path, tj: dict, added: list) -> tuple[dict, str | None]:
-    """gguf SpecialVocab on a tokenizer directory: merges, special token ids (tokenizer_config.json's tokens
-    looked up among the added tokens, then config.json's *_token_id), add_bos / add_eos, the chat template."""
-    meta: dict = {}
-    raw = (tj.get("model") or {}).get("merges") or []
-    if raw and isinstance(raw[0], list):
-        merges = [" ".join("".join("Ġ" if c == " " else c for c in part) for part in pair) for pair in raw]
-    elif raw:
-        merges = list(raw)
-    elif (tdir / "merges.txt").is_file():
-        merges = []
-        lines = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
-        for k, line in enumerate(lines):
-            line = line.strip()
-            if not line or (k == 0 and line.startswith("#")):
-                continue
-            parts = line.split(None, 3)
-            if len(parts) == 2:
-                merges.append(f"{parts[0]} {parts[1]}")
-    else:
-        merges = []
-    meta["merges"] = merges
-    cfg = _read_json(tdir / "tokenizer_config.json") if (tdir / "tokenizer_config.json").is_file() else None
-    tc = cfg or {}
-    bos, eos = tc.get("bos_token"), tc.get("eos_token")
-    if not bos and tc.get("cls_token") and cfg:
-        cfg["bos_token"] = bos = tc["cls_token"]
-    if not eos and tc.get("sep_token") and cfg:
-        cfg["eos_token"] = eos = tc["sep_token"]
-    content = (lambda e: e.get("content") if isinstance(e, dict) else e)
-    add: dict[str, bool] = {}
-    post = tj.get("post_processor") or {}
-    for proc in post.get("processors", [post]) if isinstance(post, dict) else ():
-        kind = proc.get("type")
-        if kind == "ByteLevel":
-            add.setdefault("bos", False)
-            add.setdefault("eos", False)
-        elif kind == "RobertaProcessing":
-            add.update(bos=True, eos=True)
-        elif kind == "TemplateProcessing":
-            single = proc.get("single") or []
-            if len(single) > 1:
-                first = (single[0].get("SpecialToken") or {}).get("id")
-                last = (single[-1].get("SpecialToken") or {}).get("id")
-                if first:
-                    add["bos"] = first in (content(bos), content(tc.get("cls_token")))
-                if last:
-                    add["eos"] = last == content(eos)
+def _hf_tokenizer_dir(root: Path) -> Path | None:
+    """The directory whose tokenizer.json the qwen4exp converter reads: the root's, else tokenizer-compat/."""
+    if (root / "tokenizer.json").is_file():
+        return root
+    if (root / "tokenizer-compat" / "tokenizer.json").is_file():
+        return root / "tokenizer-compat"
+    return None
+
+
+def _hf_prepend_scheme(node) -> str | None:
+    """SpecialVocab._parse_pre_tokenizer: a Metaspace pre-tokenizer's prepend_scheme (in a Sequence: the last)."""
+    scheme = None
+    if isinstance(node, dict):
+        if node.get("type") == "Metaspace" and "prepend_scheme" in node:
+            scheme = node["prepend_scheme"]
+        elif node.get("type") == "Sequence":
+            for sub in node.get("pretokenizers", []):
+                scheme = _hf_prepend_scheme(sub) or scheme
+    return scheme
+
+
+def _read_merges_txt(path: Path) -> list[str]:
+    """SpecialVocab._try_load_merges_txt: a first line starting with "#" is a header, blank lines are skipped and a
+    line that does not split into exactly two parts is left out."""
+    out = []
+    for k, line in enumerate(path.read_text(encoding="utf-8").split("\n")):
+        line = line.strip()
+        if not line or (k == 0 and line.startswith("#")):
+            continue
+        parts = line.split(None, 3)
+        if len(parts) == 2:
+            out.append(f"{parts[0]} {parts[1]}")
+    return out
+
+
+def _hf_merges(tdir: Path, tj: dict) -> list[str]:
+    raw = (tj.get("model") or {}).get("merges")
+    if isinstance(raw, list) and raw:
+        if isinstance(raw[0], str):
+            return list(raw)
+        if isinstance(raw[0], list) and all(isinstance(pair, list) and len(pair) == 2 and
+                                            all(isinstance(x, str) for x in pair) for pair in raw):
+            # pairs (transformers 4.45 and later): a space inside a part is written "Ġ", as the byte map does
+            return [" ".join("".join("Ġ" if c == " " else c for c in part) for part in pair) for pair in raw]
+        raise ValueError(f"{tdir / 'tokenizer.json'}: unknown merges format")
+    return _read_merges_txt(tdir / "merges.txt") if (tdir / "merges.txt").is_file() else []
+
+
+def _hf_special_vocab(tdir: Path, tj: dict) -> tuple[dict, str | None]:
+    """gguf-py's SpecialVocab(tdir, load_merges=True), as the converter's _set_vocab_gpt2 runs it, and the GGUF keys
+    its add_to_gguf writes (a dict, plus "merges"), with the chat template apart:
+      - the merges of tokenizer.json, else merges.txt; a Metaspace pre-tokenizer's prepend scheme;
+      - the post-processor: ByteLevel leaves add_bos / add_eos off unless set; RobertaProcessing adds bos, eos and
+        sep; TemplateProcessing adds the ones its single template starts / ends with (its last token, where it is
+        not the eos token, becomes the eos token and the old one eot, or eom);
+      - only where tokenizer_config.json says anything: the chat template (chat_template.jinja, else
+        chat_template.json, else its own; a list of named templates gives the "default" one), clean_spaces
+        (clean_up_tokenization_spaces), the add_<type>_token flags the post-processor left open, and the ids of
+        its <type>_token entries looked up among the added tokens;
+      - then config.json's <type>_token_id, or its text_config's.
+    A type keeps the first id it gets.  (The converter reads the directory of the tokenizer.json it uses, so for
+    tokenizer-compat/ the compat directory's files.)"""
+    meta: dict = {"merges": _hf_merges(tdir, tj)}
+    scheme = _hf_prepend_scheme(tj.get("pre_tokenizer"))
+    if scheme is not None:
+        meta[_PREPEND_KEY] = scheme
+    types = list(_HF_SPECIAL_TYPES)
     ids: dict[str, int] = {}
-    for typ in ("bos", "eos", "unk", "sep", "pad", "cls", "mask"):
-        flag = tc.get(f"add_{typ}_token")
-        if isinstance(flag, bool):
-            add.setdefault(typ, flag)
-        want = content(tc.get(f"{typ}_token"))
-        if isinstance(want, str):
-            tid = next((a.get("id") for a in added if a.get("content") == want), None)
-            if isinstance(tid, int) and tid >= 0 and typ not in ids:
-                ids[typ] = tid
+    add: dict[str, bool] = {}
+
+    def set_id(typ, tid):
+        if not isinstance(tid, int):
+            return
+        if tid < 0:
+            raise ValueError(f"{tdir}: invalid value for special token type {typ}: {tid}")
+        ids.setdefault(typ, tid)
+
+    added = tj.get("added_tokens") or []
+    cfg_path = tdir / "tokenizer_config.json"
+    cfg = _read_json(cfg_path) if cfg_path.is_file() else None
+    if tj:
+        tc = cfg or {}
+        bos, cls_, eos, sep = tc.get("bos_token"), tc.get("cls_token"), tc.get("eos_token"), tc.get("sep_token")
+        if not bos and cls_ and cfg:
+            cfg["bos_token"] = bos = cls_
+        if not eos and sep and cfg:
+            cfg["eos_token"] = eos = sep
+        post = tj.get("post_processor")
+        for proc in (post.get("processors", [post]) if isinstance(post, dict) and post else ()):
+            kind = proc.get("type")
+            if kind == "ByteLevel":
+                add.setdefault("bos", False)
+                add.setdefault("eos", False)
+            elif kind == "RobertaProcessing":
+                add.update(bos=True, eos=True, sep=True)
+                if not cls_ and cfg:
+                    cfg["cls_token"] = cls_ = proc.get("cls", [bos])[0]
+                if not sep and cfg:
+                    cfg["sep_token"] = sep = proc.get("sep", [eos])[0]
+            elif kind == "TemplateProcessing":
+                single, pair = proc.get("single", []), proc.get("pair", [])
+                first = last = None
+                if len(single) > 1:
+                    first = single[0].get("SpecialToken", {}).get("id")
+                    if first:
+                        if not cfg:
+                            bos = first
+                        elif first not in (bos, cls_):
+                            if not bos:
+                                cfg["bos_token"] = bos = first
+                            if not cls_:
+                                cfg["cls_token"] = cls_ = first
+                        add["bos"] = first in (bos, cls_)
+                    last = single[-1].get("SpecialToken", {}).get("id")
+                    if last:
+                        if not cfg:
+                            eos = last
+                        elif last != eos:
+                            if "eot" not in types:
+                                types.append("eot")
+                                cfg["eot_token"] = eos
+                            elif "eom" not in types:
+                                types.append("eom")
+                                cfg["eom_token"] = eos
+                            cfg["eos_token"] = eos = last
+                        add["eos"] = last == eos
+                if pair:
+                    start = 1 if first and pair[0].get("SpecialToken", {}).get("id") == first else 0
+                    stop = -1 if last and pair[-1].get("SpecialToken", {}).get("id") == last else None
+                    pair = pair[start:stop]
+                    if pair:
+                        a_ = pair[0].get("Sequence", {}).get("id")
+                        b_ = pair[-1].get("Sequence", {}).get("id")
+                        mid = pair[1:-1]
+                        if a_ == "A" and b_ == "B" and mid:
+                            add_sep = False
+                            entry = mid[0].get("SpecialToken", {}).get("id")
+                            if entry and entry in (sep, eos) and not last:
+                                add_sep = True
+                            if len(mid) == 2:
+                                entry = mid[1].get("SpecialToken", {}).get("id")
+                                if entry and entry in (sep, eos):
+                                    add_sep = True
+                            add["sep"] = add_sep
+                            if add_sep and not sep and cfg:
+                                cfg["sep_token"] = eos
+    template = None
+    if cfg:
+        template = cfg.get("chat_template")
+        if (tdir / "chat_template.jinja").is_file():
+            template = (tdir / "chat_template.jinja").read_text(encoding="utf-8")
+        elif (tdir / "chat_template.json").is_file():
+            template = _read_json(tdir / "chat_template.json").get("chat_template")
+        if isinstance(template, list):
+            template = next((t.get("template") for t in template if isinstance(t, dict)
+                             and t.get("name") == "default"), None)
+        clean = cfg.get("clean_up_tokenization_spaces")
+        if isinstance(clean, bool):
+            meta[_CLEAN_KEY] = clean
+        for typ in types:
+            flag = cfg.get(f"add_{typ}_token")
+            if isinstance(flag, bool) and typ not in add:
+                add[typ] = flag
+            entry = cfg.get(f"{typ}_token")
+            if isinstance(entry, dict):
+                entry = entry.get("content")
+            if isinstance(entry, str):
+                set_id(typ, next((a.get("id") for a in added if isinstance(a, dict) and a.get("content") == entry),
+                                 None))
     if (tdir / "config.json").is_file():
         c = _read_json(tdir / "config.json")
-        for typ in ("bos", "eos", "unk", "sep", "pad", "cls", "mask"):
+        for typ in types:
             tid = c.get(f"{typ}_token_id")
-            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0 and typ not in ids:
-                ids[typ] = tid
+            if tid is None and isinstance(c.get("text_config"), dict):
+                tid = c["text_config"].get(f"{typ}_token_id")
+            set_id(typ, tid)
     for typ, tid in ids.items():
-        meta[_HF_ID_KEYS[typ]] = tid
-    for typ in ("bos", "eos"):
-        if typ in add:
-            meta[f"tokenizer.ggml.add_{typ}_token"] = add[typ]
-    template = tc.get("chat_template")
-    if (tdir / "chat_template.jinja").is_file():
-        template = (tdir / "chat_template.jinja").read_text(encoding="utf-8")
-    elif (tdir / "chat_template.json").is_file():
-        template = _read_json(tdir / "chat_template.json").get("chat_template")
+        if typ in _HF_ID_KEYS:          # (cls has no GGUF key)
+            meta[_HF_ID_KEYS[typ]] = tid
+    for typ, flag in add.items():
+        if typ in _HF_ADD_KEYS:
+            meta[_HF_ADD_KEYS[typ]] = flag
     return meta, template if isinstance(template, str) else None
+
+
+# a pack's tokenizer.json names for the vocabulary's switches (GGUF key, name)
+_PACK_KEYS = ((_CLEAN_KEY, "clean_spaces"), ("tokenizer.ggml.add_space_prefix", "add_space_prefix"),
+              (_PREPEND_KEY, "metaspace_prepend_scheme"))
 
 
 def write_pack_dir(tok: Qwen4Tokenizer, out_dir) -> Path:
     """A pack's tokenizer/ directory for `tok` (from_pack_dir reads it back the same): vocab.json, merges.txt,
-    token_type.json (the source's types), tokenizer.json with pre "qwen4" / "qwen35", chat_template.jinja."""
+    token_type.json (the source's types), tokenizer.json (pre "qwen4" / "qwen35", the special ids by GGUF key,
+    the add / clean-up switches, and for information ignore_merges and the end-of-generation ids),
+    chat_template.jinja."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     ascii_only = any("\ud800" <= c <= "\udfff" for t in tok.tokens for c in t)
@@ -993,52 +1146,62 @@ def write_pack_dir(tok: Qwen4Tokenizer, out_dir) -> Path:
     (out / "token_type.json").write_text(json.dumps(tok.file_token_types), encoding="utf-8")
     meta = {"model": "gpt2", "pre": tok.pre, "vocab_size": tok.n_vocab, "n_merges": len(tok.merges),
             "special_ids": dict(tok.special_ids), "add_bos_token": tok.add_bos, "add_eos_token": tok.add_eos,
+            "clean_spaces": tok.clean_spaces, "add_space_prefix": tok.add_space_prefix,
             "ignore_merges": tok.ignore_merges, "eog_ids": tok.eog_ids}
+    if tok.prepend_scheme is not None:
+        meta["metaspace_prepend_scheme"] = tok.prepend_scheme
     (out / "tokenizer.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     if tok.chat_template:
         (out / "chat_template.jinja").write_text(tok.chat_template, encoding="utf-8")
     return out
 
 
-def tokenizer_pre(path) -> str | None:
-    """The pre-tokenizer a tokenizer source names: a GGUF file's tokenizer.ggml.pre; a pack's tokenizer.json
-    "pre" (no tokenizer.json: "qwen35"); a Hugging Face tokenizer.json (root or tokenizer-compat/) of the Qwen3.5
-    family: "qwen4" with ignore_merges, else "qwen35"; None when the path holds no tokenizer this module knows."""
+def _source(path):
+    """(kind, pre, hf) of the tokenizer source at `path`: kind "gguf", "pack" or "hf" (hf: (directory of the
+    tokenizer.json, its contents)); None where there is none this module reads."""
     p = Path(path)
     if p.is_file():
         with open(p, "rb") as f:
             if f.read(4) != b"GGUF":
                 return None
-        return read_gguf_metadata(p, ("tokenizer.ggml.pre",)).get("tokenizer.ggml.pre")
+        return "gguf", read_gguf_metadata(p, ("tokenizer.ggml.pre",)).get("tokenizer.ggml.pre"), None
     if not p.is_dir():
         return None
-    tj = p / "tokenizer.json"
-    if tj.is_file():
-        data = _read_json(tj)
+    if (p / "tokenizer.json").is_file():
+        data = _read_json(p / "tokenizer.json")
+        if not isinstance(data, dict):
+            return None
         if isinstance(data.get("model"), dict):
-            return _hf_pre(data)
-        return data.get("pre", "qwen35")
+            return "hf", _hf_pre(data), (p, data)
+        return "pack", data.get("pre", "qwen35"), None
     if (p / "vocab.json").is_file():
-        return "qwen35"
-    if (p / "tokenizer-compat" / "tokenizer.json").is_file():
-        return tokenizer_pre(p / "tokenizer-compat")
+        return "pack", "qwen35", None   # a pack without tokenizer.json is qwen35 to the server's existing reader
+    tdir = _hf_tokenizer_dir(p)
+    if tdir is not None:
+        data = _read_json(tdir / "tokenizer.json")
+        if isinstance(data, dict) and isinstance(data.get("model"), dict):
+            return "hf", _hf_pre(data), (tdir, data)
     return None
 
 
-def load_tokenizer(path, fallback=None):
-    """The tokenizer for a GGUF file, a pack's tokenizer/ directory or a Hugging Face tokenizer directory.  Pre
-    "qwen4": Qwen4Tokenizer.  Anything else goes to `fallback(path)` when given (the server's existing tokenizer
-    module for the other families); without one a "qwen35" source is read here too, and others are refused."""
-    pre = tokenizer_pre(path)
-    if pre != "qwen4" and fallback is not None:
-        return fallback(path)
-    if pre not in PRE_TYPES:
-        raise ValueError(f"{path}: no qwen4 / qwen35 tokenizer here (pre {pre!r})")
-    p = Path(path)
-    if p.is_file():
-        return Qwen4Tokenizer.from_gguf(p)
-    tj = p / "tokenizer.json"
-    if (tj.is_file() and not isinstance(_read_json(tj).get("model"), dict)) or \
-            (not tj.is_file() and (p / "vocab.json").is_file()):
-        return Qwen4Tokenizer.from_pack_dir(p)
-    return Qwen4Tokenizer.from_hf_dir(p)
+def tokenizer_pre(path) -> str | None:
+    """The pre-tokenizer a tokenizer source names: a GGUF file's tokenizer.ggml.pre; a pack's tokenizer.json "pre"
+    (no tokenizer.json: "qwen35"); for a Hugging Face tokenizer.json (root or tokenizer-compat/) of the Qwen3.5
+    family "qwen4" with ignore_merges, else "qwen35"; None when the path holds no tokenizer this module knows."""
+    src = _source(path)
+    return src[1] if src else None
+
+
+def load_tokenizer(path, pre_types=("qwen4",)):
+    """The Qwen4Tokenizer of a GGUF file, a pack's tokenizer/ directory or a Hugging Face tokenizer directory whose
+    pre-tokenizer is one of `pre_types` (default: "qwen4" alone); None for any other source, or none, so the caller
+    keeps its existing loader for the other families.  A qwen4 source that cannot be read raises."""
+    src = _source(path)
+    if src is None or src[1] not in pre_types or src[1] not in PRE_TYPES:
+        return None
+    kind, pre, hf = src
+    if kind == "gguf":
+        return Qwen4Tokenizer.from_gguf(path)
+    if kind == "pack":
+        return Qwen4Tokenizer.from_pack_dir(path)
+    return Qwen4Tokenizer._from_hf(Path(path), hf[0], hf[1], pre)

@@ -444,9 +444,16 @@ class LoaderTests(unittest.TestCase):
         write_gguf(path, gguf_kv(self.v, pre="llama-bpe"))
         with self.assertRaises(ValueError):
             Q.Qwen4Tokenizer.from_gguf(path)
+        self.assertIsNone(Q.load_tokenizer(path))           # another family: the caller's own loader
+        kv = [e for e in gguf_kv(self.v) if e[0] != "tokenizer.ggml.merges"]
+        write_gguf(path, kv)
+        with self.assertRaises(ValueError):                 # llama.cpp refuses a BPE vocabulary without merges
+            Q.Qwen4Tokenizer.from_gguf(path)
+        write_gguf(path, gguf_kv(self.v) + [(Q._PREPEND_KEY, 8, "always", None)])
         with self.assertRaises(ValueError):
-            Q.load_tokenizer(path)
-        self.assertEqual(("fallback", path), Q.load_tokenizer(path, fallback=lambda p: ("fallback", p)))
+            Q.Qwen4Tokenizer.from_gguf(path)
+        self.assertIsNone(Q.load_tokenizer(self.tmp / "missing.gguf"))
+        self.assertIsNone(Q.load_tokenizer(bad))
 
     def test_vocabulary_checks(self):
         with self.assertRaises(ValueError):
@@ -519,7 +526,7 @@ class LoaderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Q.Qwen4Tokenizer.from_hf_dir(root)
         self.same(Q.Qwen4Tokenizer.from_hf_dir(root, pre="qwen4"))
-        self.assertEqual("fallback", Q.load_tokenizer(root, fallback=lambda p: "fallback"))
+        self.assertIsNone(Q.load_tokenizer(root))
 
     def test_pack_dir(self):
         tok = build(self.v)
@@ -528,20 +535,28 @@ class LoaderTests(unittest.TestCase):
         meta = json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))
         self.assertEqual(("gpt2", "qwen4"), (meta["model"], meta["pre"]))
         self.assertEqual("qwen4", Q.tokenizer_pre(out))
-        back = Q.load_tokenizer(out, fallback=lambda p: "fallback")
+        back = Q.load_tokenizer(out)
         self.assertIsInstance(back, Q.Qwen4Tokenizer)
         self.same(back)
         self.assertEqual(tok.special_ids, back.special_ids)
         self.assertEqual("{{ y }}", back.chat_template)
-        meta["pre"] = "glm4"
-        (out / "tokenizer.json").write_text(json.dumps(meta), encoding="utf-8")
-        self.assertEqual("fallback", Q.load_tokenizer(out, fallback=lambda p: "fallback"))
-        with self.assertRaises(ValueError):
-            Q.load_tokenizer(out)
-        meta["pre"] = "qwen35"           # qwen35 goes to the existing module when one is given
-        (out / "tokenizer.json").write_text(json.dumps(meta), encoding="utf-8")
-        self.assertEqual("fallback", Q.load_tokenizer(out, fallback=lambda p: "fallback"))
-        self.assertEqual("qwen35", Q.load_tokenizer(out).pre)
+        # the plan's contract: anything but a qwen4 source is None, so the caller keeps its existing loader
+        for pre in ("glm4", "qwen35"):
+            meta["pre"] = pre
+            (out / "tokenizer.json").write_text(json.dumps(meta), encoding="utf-8")
+            self.assertEqual(pre, Q.tokenizer_pre(out))
+            self.assertIsNone(Q.load_tokenizer(out))
+        self.assertEqual("qwen35", Q.load_tokenizer(out, pre_types=Q.PRE_TYPES).pre)
+        (out / "tokenizer.json").unlink()                # an existing pack: vocab.json, merges.txt, no tokenizer.json
+        self.assertEqual("qwen35", Q.tokenizer_pre(out))
+        self.assertIsNone(Q.load_tokenizer(out))
+        self.assertIsNone(Q.load_tokenizer(self.tmp / "nothing-here"))
+        # the switches go through the pack too
+        sw = build({**self.v, "meta": {**self.v["meta"], Q._CLEAN_KEY: True, "tokenizer.ggml.add_space_prefix": True,
+                                       Q._PREPEND_KEY: "first"}})
+        back = Q.Qwen4Tokenizer.from_pack_dir(Q.write_pack_dir(sw, self.tmp / "pack2"))
+        self.assertEqual((True, True, "first"), (back.clean_spaces, back.add_space_prefix, back.prepend_scheme))
+        self.assertEqual(sw.encode(" x. 's", True), back.encode(" x. 's", True))
 
 
 class UnicodeTests(unittest.TestCase):
