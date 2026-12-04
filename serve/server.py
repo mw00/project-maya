@@ -4335,6 +4335,9 @@ class Service:
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
             kwargs["enable_thinking"] = False
+            if getattr(self.template, "qwen4", False):   # (its template refuses an effort beside thinking off)
+                kwargs.pop("reasoning_effort", None)
+                kwargs.pop("effort_name", None)
         own_level = kwargs.get("reasoning_effort")  # (the request's own level, before the run config's below)
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
@@ -4565,7 +4568,8 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False))
+        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
+                                                 qwen4=getattr(self.template, "qwen4", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5182,7 +5186,8 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False), inkling_note=note)
+                                unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
+                                qwen4=getattr(self.template, "qwen4", False))
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
         # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
@@ -6773,7 +6778,8 @@ def make_handler(svc: Service):
             oreq["_api"] = "openai"
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
+                                                     qwen4=getattr(svc.template, "qwen4", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -7123,7 +7129,8 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                    if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False):   # (none / high)
+                    if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
+                            getattr(svc.template, "qwen4", False):   # (none / high; Qwen4: none / low / high / max)
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -7681,7 +7688,8 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
+                                                     qwen4=getattr(svc.template, "qwen4", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -7717,7 +7725,8 @@ def make_handler(svc: Service):
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
+                                                     qwen4=getattr(svc.template, "qwen4", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -7828,7 +7837,8 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
+                                                        qwen4=getattr(svc.template, "qwen4", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -8605,7 +8615,8 @@ def main() -> int:
                                                      else "none")
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
-        if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False):   # (Hy4-flash, Ling: none / high)
+        if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
+                getattr(svc.template, "qwen4", False):   # (Hy4-flash, Ling: none / high; Qwen4: none .. max)
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
