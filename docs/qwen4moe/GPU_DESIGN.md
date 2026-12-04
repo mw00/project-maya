@@ -582,7 +582,7 @@ std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_opt
 | --- | --- |
 | B | bitwise: every output has the same bits as the CPU canonical code (`q4_canon.h`), at widths 16, 32, 64 and SYCL 16, 32; an FP32 NaN only has to be a NaN (devices make different payloads: x86 0xffc00000, NVIDIA 0x7fffffff), while stored F16/BF16 values compare bit for bit, NaN included, since the conversions canonicalise it (R11) |
 | P(ε) | per element: `\|y − y_ref\| ≤ ε·Σ_i \|a_i·b_i\|` over the products the element sums (a dot or a matmul row), ε = 1e-6 unless stated |
-| U(n) | per element: `\|y − y_ref\| ≤ n` ulps of `y_ref` (elementwise math, norms) |
+| U(n) | per element: `\|y − y_ref\| ≤ n` ulps of `y_ref` (elementwise math, norms); a value after RoPE in ulps of its rotated pair's magnitude `hypot(y_ref,i, y_ref,pair)` (`q4t::ulps_rot`): `x0·c − x1·s` can cancel, so its own ulps measure the cancellation, not the kernel |
 | N(ε) | `‖y − y_ref‖₂ ≤ ε·‖y_ref‖₂` and `max \|y − y_ref\| ≤ 10ε·max \|y_ref\|` (composites: attention, GDN, whole layers) |
 | S | selections: the same sets, except where the reference's k-th and (k+1)-th scores differ by at most 1e-5 relative; such a step is flagged and the test continues with the reference's selection (forced-selection mode, plan section 5) |
 | F(ε) | fast path against the canonical path: N(ε) |
