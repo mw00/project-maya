@@ -8,10 +8,12 @@
 //      writing, a follow-up that reuses the state; no restore point is leaked; DP / DONE fields add up
 //   3. prompt lookup on a fake whose rows depend on the last input alone (a text that repeats): equal tokens, drafts
 //      kept
-//   4. seeded sampling: the same tokens with drafting on and off; sampler_test()
+//   4. sampling: a seed repeats its answer with drafts; sampled drafting is rejection sampling over the target's p
+//      and the head's q (sampler_test(): the rule's maths, greedy's tokens unchanged, and a chi-square over many
+//      seeds that drafting keeps the plain draw's distribution)
 //   5. the tiny models with an MTP block, through the CPU backend: MTP and lookup drafting against plain decoding,
 //      acceptance counts printed; a head that proposes the plain run's text (spoiled every few drafts): drafts kept,
-//      the same tokens and LP lines
+//      the same tokens and LP lines; sampled drafting through the same head's q
 
 #include "q4_backend.h"
 #include "q4_draft.h"
@@ -769,9 +771,103 @@ void test_tiny_mtp() {
             const reply e1 =
                 s.ask(gen_line(30, p, bans + " spec_min_p=0 spec=8 think_end=500 think_budget=9 logprobs=2"));
             CHECK(e0.T == e1.T && e0.lp == e1.lp && e1.T.size() > 9 && e1.T[9] == 500);
+            // a start mask with logprobs and drafting: the mask forces the three tokens, so drafting on and off write
+            // the same text, and the LP line of every one of them (a draft kept, a residual, the plain draw) is read
+            // from the masked row: the lines are equal, and each names only the one allowed token
+            {
+                const std::string chain = " starts=" + std::to_string(want.T[0]) + "," + std::to_string(want.T[1]) +
+                                          "," + std::to_string(want.T[2]);
+                const reply m0 =
+                    s.ask(gen_line(3, p, bans + " spec=1 temperature=0.9 seed=7 logprobs=3" + chain));
+                const reply m1 = s.ask(
+                    gen_line(3, p, bans + " spec_min_p=0 spec=8 temperature=0.9 seed=7 logprobs=3" + chain));
+                CHECKF(m0.ok && m1.ok && m0.T.size() == 3 && m1.T.size() == 3 && m0.T == m1.T &&
+                           std::equal(m1.T.begin(), m1.T.end(), want.T.begin()),
+                       "%s: masked tokens with drafts: %s vs %s", name, str(m1.T).c_str(), str(want.T).c_str());
+                size_t at = 0;
+                while (at < m0.lp.size() && at < m1.lp.size() && m0.lp[at] == m1.lp[at]) {
+                    ++at;
+                }
+                CHECKF(m0.lp.size() == 3 && at == m0.lp.size() && at == m1.lp.size(),
+                       "%s: masked LP lines differ with drafts at line %zu: %s vs %s", name, at,
+                       at < m1.lp.size() ? m1.lp[at].c_str() : "(none)",
+                       at < m0.lp.size() ? m0.lp[at].c_str() : "(none)");
+            }
+            // sampled drafting is rejection sampling over the head's distribution q and the target's p (the same
+            // sampler settings on both): the drafts are drawn, so they are sometimes rejected, a seed repeats its
+            // answer exactly, and the tokens are a draw of the plain request's distribution (sampler_test checks
+            // that distribution over many seeds; here it is the real head's q end to end)
             const reply g0 = s.ask(gen_line(30, p, bans + " spec=1 temperature=0.9 seed=5"));
             const reply g1 = s.ask(gen_line(30, p, bans + " spec_min_p=0 spec=8 temperature=0.9 seed=5"));
-            CHECK(g0.T == g1.T);
+            const reply g2 = s.ask(gen_line(30, p, bans + " spec_min_p=0 spec=8 temperature=0.9 seed=5"));
+            CHECK(g0.ok && g1.ok && g2.ok && g0.T.size() == 30 && g1.T.size() == 30);
+            CHECK(g1.T == g2.T);  // the same seed, the same answer (the drafts' stream comes from it)
+            CHECK(g1.dp.size() == 1);
+            if (g1.dp.size() == 1) {
+                auto   f = dp_fields(g1.dp[0]);
+                const long long kept = std::stoll(f["ds_kept"]), off = std::stoll(f["ds_offered"]);
+                CHECKF(kept > 0 && off > 0 && kept <= off, "%s sampled spec=8: kept %lld offered %lld", name, kept,
+                       off);
+                std::printf("tiny %s sampled temperature=0.9 spec=8 %s\n", name, g1.dp[0].c_str());
+            }
+            // ... and with a q in use the plain request's tokens are not this run's: a regression that dropped the q
+            // (or never filled it) writes the plain draw, which the chi-square below cannot tell apart
+            {
+                int ran = 0, differ = 0;
+                for (int sd = 5; sd <= 9; ++sd) {
+                    const reply a0 =
+                        s.ask(gen_line(16, p, bans + " spec=1 temperature=0.9 seed=" + std::to_string(sd)));
+                    const reply a1 = s.ask(
+                        gen_line(16, p, bans + " spec_min_p=0 spec=8 temperature=0.9 seed=" + std::to_string(sd)));
+                    if (a0.ok && a1.ok && a0.T.size() == 16 && a1.T.size() == 16) {
+                        ++ran;
+                        differ += a0.T != a1.T;
+                    }
+                }
+                CHECKF(ran == 5 && differ > 0,
+                       "%s: sampled spec=8 writes another 16 tokens than spec=1 on %d of %d seeds", name, differ, ran);
+            }
+            // the distribution: over many seeds the second written token's counts are the same with drafting on and
+            // off (chi-square of homogeneity; the plain run is the reference). That is the first token a draft round
+            // verifies (the first is the prompt's own row), and each arm runs in a session of its own so that no
+            // answer comes from the other's conversation cache.
+            {
+                constexpr int          N = 200;
+                std::map<int32_t, int> a, b;
+                bool                   ok_all = true;
+
+                {
+                    session s0(*be, so);
+                    for (int k = 0; k < N && ok_all; ++k) {
+                        const reply r = s0.ask(gen_line(3, p,
+                                                        bans + " spec=1 temperature=2 top_k=8 seed=" +
+                                                            std::to_string(1000 + k)));
+                        ok_all        = r.ok && r.T.size() >= 2;
+                        if (ok_all) {
+                            ++a[r.T[1]];
+                        }
+                    }
+                }
+                {
+                    session s1(*be, so);
+                    for (int k = 0; k < N && ok_all; ++k) {
+                        const reply r = s1.ask(gen_line(3, p,
+                                                        bans + " spec_min_p=0 spec=8 temperature=2 top_k=8 seed=" +
+                                                            std::to_string(1000 + k)));
+                        ok_all        = r.ok && r.T.size() >= 2;
+                        if (ok_all) {
+                            ++b[r.T[1]];
+                        }
+                    }
+                }
+                double       df = 0.0;
+                const double c2 = q4::chi2_homogeneity(a, b, df);
+                CHECKF(ok_all && q4::chi2_z(c2, df) < 4.5 && a.size() > 1,
+                       "%s: the second token's distribution, drafts on vs off: chi2 %.1f, %.0f df, z %.2f", name, c2,
+                       df, q4::chi2_z(c2, df));
+                std::printf("tiny %s sampled distribution: %d seeds, chi2 %.1f (%.0f df), z %.2f; %zu + %zu tokens\n",
+                            name, N, c2, df, q4::chi2_z(c2, df), a.size(), b.size());
+            }
         }
         // drafts that are kept: the head proposes the plain run's text, spoiled every few drafts
         ids_t text = p;

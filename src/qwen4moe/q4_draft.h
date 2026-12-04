@@ -12,15 +12,21 @@
 // and so on. The first written token that is not the next draft ends the round; it is the next pending token. So
 // every written token comes from the model's row at its own position, through the same sampler calls in the same
 // order as a decode without drafts, and whatever ends a request inside a window (an end id, max_new, a stop id, the
-// thinking budget's forced close, STOP, PAUSE, WRAP) ends it at the same token.
+// thinking budget's forced close, STOP, PAUSE, WRAP) ends it at the same token -- a greedy request, or one whose
+// drafts are point masses; a sampled request whose drafts carry a q (below) draws from a stream of its own, so its
+// tokens, the end included, are a draw of the same law and not the same draw.
 //   GREEDY: the tokens are those of plain decoding, on a backend whose rows do not depend on how its inputs were
 //   batched (the CPU reference; a GPU backend to its rounding, which can move a near tie).
-//   SAMPLED (temperature above 0): a draft d is a point mass, and it stands when the request's own draw from the
-//   row's distribution p is d. That is speculative sampling's rule for a point-mass draft: d stands with
-//   probability p(d), else the token is a draw from p with d removed, so the tokens keep the plain draw's
-//   distribution. Because the check IS the plain draw (one generator output per written token, with or without a
-//   draft), a seed gives more than the distribution: the same seed, prompt and keys write the same tokens with
-//   drafting on, off, or at any window, on a backend with batch-independent rows. sampler_test() checks both.
+//   SAMPLED (temperature above 0): the verify step is rejection sampling over the two distributions the request's
+//   own sampler gives, p of the target's row and q of the draft's (backend::draft_row, through a copy of the
+//   request's sampler: the same temperature, top_k, top_p, min_p, penalties and bias on both; the draft's penalty
+//   window is the tokens the request has written, the drafts themselves being the head's own conditioning). A draft d
+//   stands with probability min(1, p(d) / q(d)); when it does not, the written token is a draw from the normalised
+//   max(0, p - q). The written tokens then keep the plain draw's distribution exactly, whatever q is, and d stands
+//   sum(min(p, q)) of the time rather than p(the head's top token). A draft source that hands no distribution (the
+//   lookup's drafts, a backend without draft_row) drafts a point mass: d stands with probability p(d), the residual
+//   is p with d removed, and the check IS the plain draw, so with those sources a seed gives the same tokens with
+//   drafting on, off, or at any window. sampler_test() checks both.
 //
 // ROLLING BACK. Before a round with drafts the loop holds a restore point at the sequence's length. When drafts are
 // rejected the sequence goes back to that point (seq_restore) and the kept inputs are appended again: at once when
@@ -56,6 +62,7 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -99,14 +106,23 @@ struct draft_query {
     int32_t         n_max  = 0;        // drafts wanted at most
     int32_t         n_free = 0;        // the first n_free drafts are wanted whatever their confidence
     float           p_min  = 0.0f;     // after them, the floor of one draft's confidence
+    // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
+    // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
+    // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
+    sampler * q_smp = nullptr;
+    rng256 *  rng   = nullptr;
 };
 
 struct draft_proposal {
     std::vector<int32_t> tokens;
-    std::vector<float>   cum;  // the confidence that drafts 0..i are all right, non-increasing; one per token
+    std::vector<float>   cum;  // the confidence that drafts 0..i are all right, non-increasing; one per token: the
+                               // head's probability of each draft (the top token's without q, the drawn one's with)
+    std::vector<float>   q;    // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
+                               // (0 where the sampler gives no chance); empty for point-mass drafts
     void                 clear() {
         tokens.clear();
         cum.clear();
+        q.clear();
     }
 };
 
@@ -259,6 +275,10 @@ class spec_decoder {
 
   private:
     bool   consume(const float * row, int64_t at);
+    // The rest of a decode step, its token already chosen (sampled, forced, a draft kept, or a residual's draw):
+    // the history, the T / LP / STAT lines, the end set and the halt. `lp_done`: lp_ already holds the token's row.
+    bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
+    bool   forced_now() const;  // the thinking budget is spent, or WRAP came
     void   flush_carry();
     void   rp_drop();
     double rate(draft_source s) const;
@@ -288,6 +308,9 @@ class spec_decoder {
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;
+    std::unique_ptr<sampler>        q_smp_;  // the draft's distribution q: the request's settings, a copy
+    rng256                          d_rng_;  // the drafts' draws, the acceptance tests, the residuals
+    std::vector<std::pair<int32_t, double>> pdist_;  // the target's distribution at the row being verified
     logprob_out                     lp_;
     std::string                     buf_;
     draft_stats                     st_;
@@ -299,11 +322,17 @@ class spec_decoder {
 
 // --- checks ----------------------------------------------------------------------------------------------------------
 
-// `--sampler-test`: speculative sampling against the plain draw, on rows of its own (no model). For several sampler
-// settings and rows it checks that a draft d stands with probability p(d), that the tokens written with a draft
-// have the distribution p of the plain draw (a chi-square test), that a rejected draft's token has p with d
-// removed, and that a seeded run writes the same tokens with drafts and without. One line per check on `out`, then
-// `sampler-test: PASS|FAIL ...`. Returns the number of failed checks.
+// `--sampler-test`: speculative sampling against the plain draw, on rows of its own (no model) and on the decode
+// loop's made-up model. For several sampler settings and rows it checks the verify rule between two distributions
+// p and q (drafts stand min(1, p/q) of the time, the tokens have p's distribution, a rejected draft's token
+// max(0, p - q)), that greedy drafting writes the plain tokens, that a seeded sampled request repeats its answer,
+// and over many seeded requests (chi-square) that drafting keeps the plain draw's distribution. One line per check
+// on `out`, then `sampler-test: PASS|FAIL ...`. Returns the number of failed checks.
 int sampler_test(std::ostream & out, uint64_t seed = 1, int64_t draws = 200000);
+
+// The statistics those checks read, for any other check: the upper tail of a chi-square as a normal deviate, and the
+// chi-square of two count samples against "one distribution" (a 2 x K table, cells expecting under 5 draws pooled).
+double chi2_z(double chi2, double df);
+double chi2_homogeneity(const std::map<int32_t, int> & a, const std::map<int32_t, int> & b, double & df);
 
 }  // namespace q4

@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <ostream>
+#include <set>
 #include <utility>
 
 namespace q4 {
@@ -88,6 +89,73 @@ bool to_share(const std::string & s, float & v) {
     return true;
 }
 
+uint64_t mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+// --- the verify rule (rejection sampling) --------------------------------------------------------------------------
+// A draft d drawn from q stands with probability min(1, p(d) / q(d)): with u uniform on [0, 1), u * q(d) < p(d) is
+// the same thing (u < 1 always stands a draft the target does not rule out). llama.cpp's speculative sampling at
+// c1ba741d (common/speculative.cpp) and Maya's sampled drafting (docs/SETTINGS.md, MAYA_GLM_SPEC_SAMPLE) verify a
+// draft this way; the code is this engine's.
+bool spec_accept(double pd, double qd, double u) {
+    return qd > 0.0 && u * qd < pd;
+}
+
+// One draw from a distribution (id order, probabilities summing to 1) with u uniform on [0, 1).
+int32_t spec_draw(const std::vector<std::pair<int32_t, double>> & dist, double u) {
+    double acc = 0.0;
+    for (const auto & x : dist) {
+        acc += x.second;
+        if (u < acc) {
+            return x.first;
+        }
+    }
+    return dist.empty() ? -1 : dist.back().first;
+}
+
+// One draw from the normalised max(0, p - q): a rejected draft's token keeps the target's distribution. `q` is
+// indexed by id (n_vocab values); only p's support can have mass here (p is 0 elsewhere).
+int32_t spec_residual(const std::vector<std::pair<int32_t, double>> & p, const float * q, double u) {
+    double sum = 0.0;
+    for (const auto & x : p) {
+        const double r = x.second - (double) q[(size_t) x.first];
+        if (r > 0.0) {
+            sum += r;
+        }
+    }
+    if (!(sum > 0.0)) {
+        return p.empty() ? -1 : p.back().first;  // cannot happen: a test that rejects has q(d) > p(d)
+    }
+    const double target = u * sum;
+    double       acc    = 0.0;
+    int32_t      last   = p.back().first;
+    for (const auto & x : p) {
+        const double r = x.second - (double) q[(size_t) x.first];
+        if (r > 0.0) {
+            last = x.first;
+            acc += r;
+            if (target < acc) {
+                return x.first;
+            }
+        }
+    }
+    return last;
+}
+
+// The row a step reads must be finite: a NaN there is the conversation's state dropped.
+void check_row(const float * row, uint32_t n_vocab, int64_t at) {
+    for (uint32_t i = 0; i < n_vocab; ++i) {
+        if (!std::isfinite(row[i])) {
+            throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
+                             "dropped", (long long) at));
+        }
+    }
+}
+
 }  // namespace
 
 // --- keys ------------------------------------------------------------------------------------------------------------
@@ -157,6 +225,46 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
         return;
     }
     const int32_t last = q.hist[q.n_hist - 1];
+    // A request with a sample draws every draft from the head's own row through the request's sampler, one head
+    // step at a time so that each row follows the draft drawn before it; the row's distribution is the draft's q
+    // and the head's confidence in its top token (what draft() measures p_min against) is the same floor as there.
+    if (q.q_smp != nullptr && q.rng != nullptr) {
+        const uint32_t                         V = q.be->info().n_vocab;
+        std::vector<float>                     row;
+        std::vector<std::pair<int32_t, double>> dist;
+        int32_t                                tok = last;
+        float                                  c   = 1.0f;
+        bool                                   rows = false;
+        for (int32_t i = 0; i < q.n_max; ++i) {
+            float p_top = 0.0f;
+            if (!q.be->draft_row(q.seq, tok, i == 0, row, p_top) || row.size() != (size_t) V) {
+                break;
+            }
+            rows = true;
+            if (i >= q.n_free && p_top < q.p_min) {
+                break;
+            }
+            q.q_smp->distribution(row.data(), dist);
+            const int32_t d = spec_draw(dist, q.rng->uniform());
+            if (d < 0) {
+                break;
+            }
+            out.q.resize((out.tokens.size() + 1) * (size_t) V, 0.0f);
+            float * qr = out.q.data() + out.tokens.size() * (size_t) V;
+            for (const auto & x : dist) {
+                qr[(size_t) x.first] = (float) x.second;
+            }
+            out.tokens.push_back(d);
+            // the confidence in the draft that was drawn (what draft() reports for its top token when it is that one)
+            c *= std::min(1.0f, std::max(0.0f, qr[(size_t) d]));
+            out.cum.push_back(c);
+            tok = d;
+        }
+        if (rows) {
+            return;  // the head gave its rows: the drafts are drawn from q
+        }
+        out.clear();  // no rows: the point-mass path below
+    }
     // the first n_free drafts come whatever their confidence: the head is then asked without a floor and the
     // floor is applied here, from its confidences
     const bool own_floor = q.n_free > 0;
@@ -368,6 +476,14 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
     live0_      = s_.live->size();
     if (dp_.window > 1) {
         hist_.assign(s_.prompt, s_.prompt + s_.n_prompt);
+        // A sampled request that the MTP head drafts for verifies with rejection sampling: the draft's distribution
+        // q is the request's own sampler on the head's row. So a copy of the sampler (its settings and the history
+        // the prompt left) turns those rows into q, and a stream of its own draws the drafts, the acceptance tests
+        // and the residuals (the request's seed picks it, so a seed repeats its answer).
+        if (dp_.mtp && !s_.smp->greedy()) {
+            q_smp_.reset(new sampler(*s_.smp));
+            d_rng_.seed(mix64(s_.smp->seed() ^ 0x51ed270bf7d1a1e5ull));
+        }
         if (dp_.lookup) {
             lookup_.reset(new lookup_drafter(dp_.lookup_min));
             lookup_->begin(s_.prompt, s_.n_prompt);
@@ -411,6 +527,9 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
         if (p.cum[i] < dp_.cum) {
             p.tokens.resize(i);
             p.cum.resize(i);
+            if (p.q.size() > i * (size_t) n_vocab_) {
+                p.q.resize(i * (size_t) n_vocab_);  // (one row per token still: the verify step reads row j for j)
+            }
             return;
         }
     }
@@ -419,28 +538,36 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
 // One decode step on one row: the token (forced or sampled), its lines, and whether the request goes on. `at` is
 // the number of inputs the row follows (for the message of a row that is not finite).
 bool spec_decoder::consume(const float * row, int64_t at) {
-    for (uint32_t i = 0; i < n_vocab_; ++i) {
-        if (!std::isfinite(row[i])) {
-            throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
-                             "dropped", (long long) at));
+    check_row(row, n_vocab_, at);
+    if (forced_now()) {
+        // the budget is spent, or WRAP: close the reasoning now (PROTOCOL.md 6.2)
+        if (s_.want_lp) {
+            s_.smp->logprobs(row, s_.think_end, lp_);
         }
+        return write_token(row, at, s_.think_end, /*lp_done=*/true);
     }
-    int32_t tok    = -1;
-    bool    forced = false;
-    if (think_open_ && ((s_.think_budget >= 0 && n_gen_ >= s_.think_budget) || (s_.wrap && s_.wrap()))) {
-        tok    = s_.think_end;  // the budget is spent, or WRAP: close the reasoning now (PROTOCOL.md 6.2)
-        forced = true;
-    } else {
-        const float * r = s_.shape ? s_.shape(row) : row;
-        tok             = s_.smp->sample(r, s_.want_lp ? &lp_ : nullptr);
-        if (tok < 0) {
-            throw error("every token is banned (logit_bias): nothing can be written");
-        }
+    const float * r   = s_.shape ? s_.shape(row) : row;
+    const int32_t tok = s_.smp->sample(r, s_.want_lp ? &lp_ : nullptr);
+    if (tok < 0) {
+        throw error("every token is banned (logit_bias): nothing can be written");
     }
-    if (forced && s_.want_lp) {
-        s_.smp->logprobs(row, tok, lp_);
+    return write_token(row, at, tok, /*lp_done=*/s_.want_lp);
+}
+
+bool spec_decoder::forced_now() const {
+    return think_open_ && ((s_.think_budget >= 0 && n_gen_ >= s_.think_budget) || (s_.wrap && s_.wrap()));
+}
+
+// The rest of a step whose token is known: sampled, forced, a draft kept by the verify step, or a residual's draw.
+bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool lp_done) {
+    (void) at;
+    if (s_.want_lp && !lp_done) {
+        s_.smp->logprobs(row, tok, lp_);  // a token that was not drawn from the row (a draft, a forced close)
     }
     s_.smp->accept(tok);
+    if (q_smp_) {
+        q_smp_->accept(tok);  // the draft's sampler follows the same history (its settings are the request's)
+    }
     ++n_gen_;
     last_tok_ = tok;
     if (tok == s_.think_end || (s_.think_also >= 0 && tok == s_.think_also)) {
@@ -562,6 +689,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
         q.n_max  = n;
         q.n_free = std::min(dp_.n_min, n);
         q.p_min  = dp_.min_p;
+        q.q_smp  = q_smp_.get();
+        q.rng    = q_smp_ ? &d_rng_ : nullptr;
         for (drafter * d : s_.more) {
             if (d->reads_sequence()) {
                 flush_carry();
@@ -606,6 +735,12 @@ const spec_decoder::plan & spec_decoder::prepare() {
         }
         if (prop_.tokens.size() > (size_t) n) {
             prop_.tokens.resize((size_t) n);
+            if (prop_.cum.size() > (size_t) n) {
+                prop_.cum.resize((size_t) n);
+            }
+            if (prop_.q.size() > (size_t) n * (size_t) n_vocab_) {
+                prop_.q.resize((size_t) n * (size_t) n_vocab_);  // (the verify step wants one row per draft)
+            }
         }
         st_.draft_ms += ms_since(t);
     }
@@ -656,10 +791,48 @@ void spec_decoder::finish(const std::vector<float> & rows) {
         ++st_.pos_offered[i];
     }
     // row base_ + j follows the pending token and j drafts
-    size_t j = 0, kept = 0;
+    // The verify step. Greedy, and a request whose drafts are point masses, write the plain draw of each row and
+    // keep a draft that is that draw (the residual is p without d: the same law, and the same tokens for a seed).
+    // A request with a sample and drafts that carry their distributions q is rejection sampling: d stands with
+    // probability min(1, p(d)/q(d)) and a reject writes a draw from the normalised max(0, p - q), so the written
+    // tokens have the plain draw's distribution whatever the drafts were.
+    const bool            reject = !s_.smp->greedy() && prop_.q.size() >= k * (size_t) n_vocab_;
+    const size_t          V      = (size_t) n_vocab_;
+    size_t                j = 0, kept = 0;
     for (;;) {
-        const bool go  = consume(rows.data() + (base_ + j) * (size_t) n_vocab_, len0 + (int64_t) (base_ + 1 + j));
-        const bool hit = j < k && last_tok_ == prop_.tokens[j];
+        const float * row = rows.data() + (base_ + j) * V;
+        const int64_t at  = len0 + (int64_t) (base_ + 1 + j);
+        bool          go = false, hit = false;
+        if (!reject || j >= k || forced_now()) {
+            go  = consume(row, at);  // (a forced close ends the round before any draft is considered)
+            hit = j < k && last_tok_ == prop_.tokens[j];
+        } else {
+            check_row(row, n_vocab_, at);
+            const int32_t d = prop_.tokens[j];
+            // the row the plain path samples from (a start mask leaves this engine's own buffer): p is built from it,
+            // so the LP line of the accepted draft and of the residual's token comes from it too
+            const float * sr = s_.shape ? s_.shape(row) : row;
+            s_.smp->distribution(sr, pdist_);
+            double pd = 0.0;
+            for (const auto & x : pdist_) {
+                if (x.first == d) {
+                    pd = x.second;
+                    break;
+                }
+            }
+            const float * qr = prop_.q.data() + j * V;
+            const double  qd = (double) qr[(size_t) d];
+            if (spec_accept(pd, qd, d_rng_.uniform())) {
+                go  = write_token(sr, at, d, /*lp_done=*/false);
+                hit = true;
+            } else {
+                const int32_t t = spec_residual(pdist_, qr, d_rng_.uniform());
+                if (t < 0) {
+                    throw error("decode: the residual of the target's and the draft's distributions is empty");
+                }
+                go = write_token(sr, at, t, /*lp_done=*/false);
+            }
+        }
         if (hit) {
             ++kept;
             ++st_.kept[si];
@@ -713,13 +886,6 @@ void spec_decoder::settle() {
 // --- the sampler check -------------------------------------------------------------------------------------------------
 
 namespace {
-
-uint64_t mix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
-}
 
 // logits of a made-up model: a few likely tokens and a long tail, from a state
 void toy_row(uint64_t h, uint32_t n_vocab, float sharp, float * out) {
@@ -803,6 +969,24 @@ class toy_backend final : public backend {
         return (int32_t) out.size();
     }
 
+    // the head's own row: the same made-up model on a salt of its own and flatter, so q is p's shape and not p
+    bool draft_row(int32_t s, int32_t last, bool, std::vector<float> & out, float & p_top) override {
+        std::vector<int32_t> t = seqs_.at((size_t) s);
+        t.push_back(last);
+        out.resize(info_.n_vocab);
+        toy_row(state(t, t.size()) ^ 0x5bf03635ull, info_.n_vocab, sharp_ * 0.75f, out.data());
+        float  mx  = out[0];
+        double sum = 0.0;
+        for (float v : out) {
+            mx = std::max(mx, v);
+        }
+        for (float v : out) {
+            sum += std::exp((double) (v - mx));
+        }
+        p_top = (float) (1.0 / sum);
+        return true;
+    }
+
   private:
     backend_info                      info_;
     float                             sharp_;
@@ -813,7 +997,10 @@ class toy_backend final : public backend {
     std::vector<size_t>               rps_;
 };
 
-// the upper tail of a chi-square statistic as a normal deviate (Wilson and Hilferty)
+}  // namespace
+
+// the upper tail of a chi-square statistic as a normal deviate (Wilson and Hilferty); the checks' arithmetic, shared
+// with tests/qwen4moe/test_draft.cpp so that both read a statistic the same way
 double chi2_z(double chi2, double df) {
     if (df <= 0.0) {
         return 0.0;
@@ -821,6 +1008,40 @@ double chi2_z(double chi2, double df) {
     const double a = 2.0 / (9.0 * df);
     return (std::cbrt(chi2 / df) - (1.0 - a)) / std::sqrt(a);
 }
+
+// chi-square of two samples against "one distribution" (a 2 x K table), cells expecting under 5 draws pooled
+double chi2_homogeneity(const std::map<int32_t, int> & a, const std::map<int32_t, int> & b, double & df) {
+    std::set<int32_t> keys;
+    for (const auto & x : a) {
+        keys.insert(x.first);
+    }
+    for (const auto & x : b) {
+        keys.insert(x.first);
+    }
+    double chi2 = 0.0, pe = 0.0;
+    double pa = 0.0, pb = 0.0;
+    df        = -1.0;
+    for (int32_t k : keys) {
+        const double ca = (double) (a.count(k) ? a.at(k) : 0);
+        const double cb = (double) (b.count(k) ? b.at(k) : 0);
+        const double e  = 0.5 * (ca + cb);
+        if (e < 5.0) {
+            pe += e;
+            pa += ca;
+            pb += cb;
+            continue;
+        }
+        chi2 += (ca - e) * (ca - e) / e + (cb - e) * (cb - e) / e;
+        df += 1.0;
+    }
+    if (pe >= 5.0) {
+        chi2 += (pa - pe) * (pa - pe) / pe + (pb - pe) * (pb - pe) / pe;
+        df += 1.0;
+    }
+    return chi2;
+}
+
+namespace {
 
 // chi-square of counts against probabilities over n draws; cells expecting under 5 draws are pooled
 double chi2_of(const std::vector<uint64_t> & cnt, const std::vector<double> & p, uint64_t n, double & df) {
@@ -877,7 +1098,7 @@ std::vector<int32_t> toy_decode(const sampling_params & sp, uint64_t seed, int w
     ds.max_new    = n_new;
     ds.stat_every = 0;
     ds.draft.mtp    = window > 1;
-    ds.draft.lookup = window > 1;
+    ds.draft.lookup = window > 1 && sp.temperature <= 0.0f;  // (a sampled run drafts with the head alone: its q)
     ds.draft.window = window;
     ds.draft.min_p  = 0.0f;
     ds.emit = [&](const std::string & s) {
@@ -1003,46 +1224,163 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
         }
     }
 
-    // a seed with drafting on: the same tokens as without drafts, at every window, whatever the drafts were
+    // the verify rule itself, on two distributions of a made-up model: a draft d drawn from q stands
+    // min(1, p(d)/q(d)) of the time, and the tokens written have p's distribution either way
     for (size_t si = 0; si < sets.size(); ++si) {
-        const uint64_t             sd    = mix64(seed * 131 + si);
-        const std::vector<int32_t> plain = toy_decode(sets[si].sp, sd, 1, 0, 160, seed, nullptr);
-        bool                       same  = plain.size() == 160;
-        uint64_t                   kept = 0, offered = 0;
-        for (int window : {2, 3, 4, 8, 16}) {
-            for (int wrong : {0, 3, 1}) {
-                draft_stats                st;
-                const std::vector<int32_t> got = toy_decode(sets[si].sp, sd, window, wrong, 160, seed, &st);
-                same = same && got == plain;
-                kept += st.kept_all();
-                offered += st.offered_all();
+        constexpr uint32_t V2 = 24;
+        std::vector<float> ra(V2), rb(V2);
+        toy_row(mix64(seed * 613 + si), V2, 1.2f, ra.data());
+        toy_row(mix64(seed * 617 + si), V2, 1.2f, rb.data());
+        sampler smp((int32_t) V2);
+        smp.reset(sets[si].sp, mix64(seed + 97 * si));
+        std::vector<std::pair<int32_t, double>> p, q;
+        smp.distribution(ra.data(), p);
+        smp.distribution(rb.data(), q);
+        std::vector<double> pd(V2, 0.0), qd(V2, 0.0);
+        std::vector<float>  qf(V2, 0.0f);
+        for (const auto & x : p) {
+            pd[(size_t) x.first] = x.second;
+        }
+        for (const auto & x : q) {
+            qd[(size_t) x.first] = x.second;
+            qf[(size_t) x.first] = (float) x.second;
+        }
+        double smin = 0.0;
+        for (uint32_t i = 0; i < V2; ++i) {
+            smin += std::min(pd[i], qd[i]);
+        }
+        rng256                rng(mix64(seed + 5 * si));
+        std::vector<uint64_t> all(V2, 0), rej(V2, 0);
+        uint64_t              stood = 0;
+        for (int64_t i = 0; i < draws; ++i) {
+            const int32_t d = spec_draw(q, rng.uniform());
+            if (spec_accept(pd[(size_t) d], qd[(size_t) d], rng.uniform())) {
+                ++stood;
+                ++all[(size_t) d];
+            } else {
+                const int32_t t = spec_residual(p, qf.data(), rng.uniform());
+                ++all[(size_t) t];
+                ++rej[(size_t) t];
+            }
+        }
+        double       df = 0.0;
+        const double c1 = chi2_of(all, pd, (uint64_t) draws, df);
+        report(chi2_z(c1, df) < Z, strf("%s, two rows: the tokens written from q have p's distribution (chi2 %.1f, "
+                                        "%.0f df, z %.2f)", sets[si].name, c1, df, chi2_z(c1, df)));
+        const double sd = std::sqrt((double) draws * smin * (1.0 - smin));
+        const double zs = sd > 0.0 ? ((double) stood - (double) draws * smin) / sd : 0.0;
+        report(std::fabs(zs) < Z, strf("%s, two rows: drafts stand sum(min(p,q)) of the time (stood %llu of %lld, "
+                                       "%.5f, z %.2f)", sets[si].name, (unsigned long long) stood, (long long) draws,
+                                       smin, zs));
+        if (stood < (uint64_t) draws) {
+            std::vector<double> pr(V2, 0.0);
+            double              rs = 0.0;
+            for (uint32_t i = 0; i < V2; ++i) {
+                pr[i] = std::max(0.0, pd[i] - qd[i]);
+                rs += pr[i];
+            }
+            for (double & x : pr) {
+                x /= rs;
+            }
+            const double c3 = chi2_of(rej, pr, (uint64_t) draws - stood, df);
+            report(chi2_z(c3, df) < Z, strf("%s, two rows: a rejected draft's token is a draw from max(0, p - q) "
+                                            "(chi2 %.1f, %.0f df, z %.2f)", sets[si].name, c3, df, chi2_z(c3, df)));
+        }
+        // the test's power: q's own tokens (a draft taken with no verify step at all, as a greedy check would keep
+        // it) are told apart from p by the same test
+        {
+            std::vector<uint64_t> qc(V2, 0);
+            for (int64_t i = 0; i < draws; ++i) {
+                ++qc[(size_t) spec_draw(q, rng.uniform())];
+            }
+            double       df2 = 0.0;
+            const double c4  = chi2_of(qc, pd, (uint64_t) draws, df2);
+            report(chi2_z(c4, df2) > 8.0, strf("%s, two rows: q's tokens, unverified, are told apart from p (chi2 "
+                                               "%.1f, %.0f df, z %.2f)", sets[si].name, c4, df2, chi2_z(c4, df2)));
+        }
+    }
+
+    // greedy: the same tokens as without drafts, at every window, whatever the drafts were
+    {
+        sampling_params sp;  // temperature 0
+        bool            same = true;
+        uint64_t        kept = 0, offered = 0;
+        for (int i = 0; i < 20; ++i) {
+            const uint64_t             sd    = mix64(seed * 31 + (uint64_t) i);
+            const std::vector<int32_t> plain = toy_decode(sp, sd, 1, 0, 40, seed, nullptr);
+            same                             = same && plain.size() == 40;
+            for (int window : {2, 3, 4, 8, 16}) {
+                for (int wrong : {0, 3, 1}) {
+                    draft_stats                st;
+                    const std::vector<int32_t> got = toy_decode(sp, sd, window, wrong, 40, seed, &st);
+                    same                           = same && got == plain;
+                    kept += st.kept_all();
+                    offered += st.offered_all();
+                }
             }
         }
         report(same && offered > 0 && kept > 0 && kept < offered,
-               strf("%s seed=%llu: 160 tokens are the same without drafts and with them at windows 2, 3, 4, 8, 16 "
-                    "(%llu of %llu drafts kept)", sets[si].name, (unsigned long long) sd, (unsigned long long) kept,
+               strf("greedy, 20 seeds: 40 tokens are the same without drafts and with them at windows 2..16 "
+                    "(%llu of %llu drafts kept)", (unsigned long long) kept, (unsigned long long) offered));
+    }
+    // a seeded sampled request repeats its answer with drafting on (the drafts' stream comes from the seed), it is
+    // not the plain run's answer (the drafts carry a q, so the draws come from their own stream), and the drafts are
+    // drawn from a distribution of their own, so some are rejected
+    {
+        sampling_params sp;
+        sp.temperature = 0.9f;
+        sp.top_k       = 20;
+        bool     same = true, moved = true;
+        uint64_t kept = 0, offered = 0;
+        for (int i = 0; i < 12; ++i) {
+            const uint64_t sd = mix64(seed + 31 * (uint64_t) i);
+            draft_stats    s1, s2;
+            const std::vector<int32_t> x = toy_decode(sp, sd, 8, 0, 16, seed, &s1);
+            const std::vector<int32_t> y = toy_decode(sp, sd, 8, 0, 16, seed, &s2);
+            const std::vector<int32_t> p = toy_decode(sp, sd, 1, 0, 16, seed, nullptr);
+            same                         = same && x == y && x.size() == 16 && s1.kept_all() == s2.kept_all();
+            moved                        = moved && x != p;
+            kept += s1.kept_all();
+            offered += s1.offered_all();
+        }
+        report(same && moved && kept > 0 && kept < offered,
+               strf("sampled, 12 seeds: a seed writes the same 16 tokens twice with drafts, and not the 16 of the "
+                    "same seed without (%llu of %llu drafts kept)", (unsigned long long) kept,
                     (unsigned long long) offered));
     }
-    // ... and the distribution over many seeded requests: the first token after a draft round, drafts on against off
+    // ... and over many seeded requests the tokens' distribution with drafting on is the one without: chi-square
+    // over the third token of every run, drafts on against off
     {
         sampling_params sp;
         sp.temperature = 1.0f;
-        constexpr int   N = 4000;
+        constexpr int         N = 12000;
         std::map<int32_t, int> a, b;
-        bool same = true;
+        uint64_t               kept = 0, offered = 0, moved = 0;
         for (int i = 0; i < N; ++i) {
-            const std::vector<int32_t> x = toy_decode(sp, mix64(seed + 7919ull * (uint64_t) i), 1, 0, 3, seed, nullptr);
-            const std::vector<int32_t> y = toy_decode(sp, mix64(seed + 7919ull * (uint64_t) i), 8, 2, 3, seed, nullptr);
-            same = same && x == y;
-            ++a[x.back()];
-            ++b[y.back()];
+            const uint64_t sd = mix64(seed * 101 + 7919ull * (uint64_t) i);
+            draft_stats    st;
+            const std::vector<int32_t> plain = toy_decode(sp, sd, 1, 0, 3, seed, nullptr);
+            const std::vector<int32_t> spec  = toy_decode(sp, sd, 8, 0, 3, seed, &st);
+            ++a[plain.back()];
+            ++b[spec.back()];
+            moved += plain != spec;
+            kept += st.kept_all();
+            offered += st.offered_all();
         }
-        report(same && a == b && a.size() > 1,
-               strf("%d seeds: the third token's counts are the same with drafts and without (%zu different tokens)",
-                    N, a.size()));
+        double              df = 0.0;
+        const double        c2 = chi2_homogeneity(a, b, df);
+        // the distribution alone cannot tell a q that is used from the point-mass fallback (both write p): the drafts
+        // of this model stand at sum(min(p,q)) = 15% of the time, a point mass at the head's top token would keep 2%,
+        // and the fallback writes the plain run's very tokens (moved 0). Both are read here.
+        report(chi2_z(c2, df) < Z && kept > 0 && kept < offered && kept * 12 > offered && moved > (uint64_t) N / 2,
+               strf("%d seeds: the third token's distribution is the same with drafts and without, and the drafts are "
+                    "the ones drawn from q (chi2 %.1f, %.0f df, z %.2f; %zu tokens; %llu of %llu drafts kept; %llu of "
+                    "%d runs wrote another token)", N, c2, df, chi2_z(c2, df), a.size(), (unsigned long long) kept,
+                    (unsigned long long) offered, (unsigned long long) moved, N));
     }
     out << "sampler-test: " << (fails ? "FAIL" : "PASS") << " (" << checks - fails << " of " << checks
-        << " checks; speculative sampling keeps the plain draw's distribution, and a seed its tokens)\n";
+        << " checks; speculative sampling keeps the plain draw's distribution, greedy its tokens, and a seed its "
+           "answer)\n";
     out.flush();
     return fails;
 }

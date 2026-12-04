@@ -158,6 +158,7 @@ class sampler {
     int32_t                 n_vocab() const { return n_vocab_; }
     const sampling_params & params() const { return p_; }
     uint64_t                draws() const { return draws_; }  // generator outputs used since reset()
+    uint64_t                seed() const { return seed_; }    // reset()'s seed (another stream derives from it)
 
     // A seed for a request without one: the clock, std::random_device and a call counter. Not reproducible.
     static uint64_t entropy_seed();
@@ -187,6 +188,7 @@ class sampler {
 
     int32_t         n_vocab_;
     sampling_params p_;
+    uint64_t        seed_   = 0;
     bool            greedy_ = true;
     bool            adjust_ = false;  // a bias or penalties: the row is copied to work_ and changed there
     bool            pen_on_ = false;

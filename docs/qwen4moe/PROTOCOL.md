@@ -796,11 +796,15 @@ the turn token itself.
   suffix (default 2); `lookup_trust=0|1` a lookup proposal offered whole; `spec_mtp=0|1` the MTP block off / on. A
   request can turn a source off, never on one the start did not choose.
 - A round appends the last written token and its drafts in one step and reads every row; a token is written from the
-  row at its own position, through the same sampler calls as without drafts, so whatever ends a request (an end id,
-  `max_new`, a stop id, the thinking budget, STOP / PAUSE / WRAP) ends it at the same token. Rejected drafts go back
-  through a restore point. A greedy request writes the same tokens with and without drafting on the CPU reference (its
-  batched rows are bit-equal to single steps: tests/qwen4moe/test_draft.cpp); a sampled one keeps the plain draw's
-  distribution, and a seed its tokens (`maya-qwen4moe --sampler-test`).
+  row at its own position, through the same sampler calls as without drafts, so a greedy request, or one whose drafts
+  are point masses, ends a request (an end id, `max_new`, a stop id, the thinking budget, STOP / PAUSE / WRAP) at the
+  same token. Rejected drafts go back through a restore point. A greedy request writes the same tokens with and
+  without drafting on the CPU reference (its batched rows are bit-equal to single steps:
+  tests/qwen4moe/test_draft.cpp); a sampled one keeps the plain draw's distribution and a seed its tokens
+  (`maya-qwen4moe --sampler-test`): the MTP head's draft is drawn from its own
+  distribution q, with the request's sampler settings on both sides, it stands with probability min(1, p(d)/q(d)),
+  and a rejected one writes a draw from max(0, p - q) (the lookup's drafts and a backend without `draft_row` stay
+  point masses: d stands with probability p(d)).
 - Per request: DONE fields 6-7 and the DP line (4.7), with `ds_*` for the MTP drafts and `lk_*` for the prompt lookup.
 
 ### 8.1 Not done yet

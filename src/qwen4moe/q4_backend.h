@@ -305,6 +305,22 @@ class backend {
         return draft(seq, last, n_max, p_min, out);
     }
 
+    // The row a sampled drafter draws from, one head step at a time: the MTP block's logits for `last` (n_vocab
+    // values) and the head's confidence in the row's top token (the measure draft() applies p_min to). `first`:
+    // `last` is the pending token and the row follows the trunk's last hidden state; else `last` is the draft drawn
+    // before it and the row follows that step's hidden state. False when the backend has no head or does not give
+    // the row. A request with a sample (temperature above 0) turns each row into the draft's distribution q with the
+    // request's own sampler, so that its verify step can accept with min(1, p / q) and, on a reject, resample from
+    // max(0, p - q) (q4_draft.h). Without the rows such a request drafts a point mass, as a greedy one does.
+    virtual bool draft_row(int32_t seq, int32_t last, bool first, std::vector<float> & row, float & p_top) {
+        (void) seq;
+        (void) last;
+        (void) first;
+        row.clear();
+        p_top = 0.0f;
+        return false;
+    }
+
     // --- taps (optional): what a trained drafter reads --------------------------------------------------------------
     // The inputs of trunk layers, each as the mean of its HC streams (n_embd floats an input: llama.cpp's
     // t_layer_inp). tap_layers() names the layers to keep them for (empty: none) and returns false when the backend

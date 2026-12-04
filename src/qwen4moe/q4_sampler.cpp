@@ -317,6 +317,7 @@ void sampler::reset(const sampling_params & p, uint64_t seed) {
     }
 
     rng_.seed(seed);
+    seed_  = seed;
     draws_ = 0;
     wsum_  = 0;
 }

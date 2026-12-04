@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
@@ -138,6 +139,7 @@ class cpu_backend final : public backend {
         ref_.seq_free(seq);
         live_.erase(std::find(live_.begin(), live_.end(), seq));
         taps_.erase(seq);
+        chains_.erase(seq);
     }
 
     void seq_clear(int32_t seq) override {
@@ -385,6 +387,48 @@ class cpu_backend final : public backend {
         return (int32_t) out.size();
     }
 
+    bool draft_row(int32_t seq, int32_t last, bool first, std::vector<float> & row, float & p_top) override {
+        row.clear();
+        p_top = 0.0f;
+        need(seq);
+        if (!info_.mtp) {
+            return false;
+        }
+        // A sampled draft chain: the head's hidden state and the MTP position carry from one draft to the next, so
+        // each row follows the token the drafter drew (llama.cpp's draft-mtp samples a draft and feeds it back).
+        draft_chain & c = chains_[seq];
+        if (first || c.h.empty()) {
+            ref_.mtp_rollback(seq, ref_.seq_pos_max(seq) + 1);  // a chain an earlier round left
+            c.h   = ref_.last_hidden(seq);
+            c.pos = ref_.seq_pos_max(seq) + 1;
+        }
+        if (c.h.empty() || last < 0 || (int64_t) last >= (int64_t) info_.n_vocab) {
+            chains_.erase(seq);
+            return false;
+        }
+        row.resize((size_t) info_.n_vocab);
+        std::vector<float> h_next(c.h.size());
+        ref_.mtp_step(seq, last, c.pos, c.h.data(), row.data(), h_next.data());
+        ++c.pos;
+        c.h.swap(h_next);
+        // the confidence draft() measures p_min against: the top token's probability in a softmax over the top 10
+        const size_t k = std::min<size_t>(10, row.size());
+        std::vector<int32_t> ord(row.size());
+        for (size_t i = 0; i < ord.size(); ++i) {
+            ord[i] = (int32_t) i;
+        }
+        std::partial_sort(ord.begin(), ord.begin() + (ptrdiff_t) k, ord.end(), [&](int32_t a, int32_t b) {
+            return row[(size_t) a] > row[(size_t) b] || (row[(size_t) a] == row[(size_t) b] && a < b);
+        });
+        const float mx  = row[(size_t) ord[0]];
+        double      sum = 0.0;
+        for (size_t i = 0; i < k; ++i) {
+            sum += std::exp((double) (row[(size_t) ord[i]] - mx));
+        }
+        p_top = (float) (1.0 / sum);
+        return true;
+    }
+
     // the t_layer_inp tap: the mean of the HC streams of the residual entering each tapped layer, summed stream by
     // stream from the first and then scaled by 1 / hc, as llama.cpp's hc_stream_mean
     bool tap_layers(const std::vector<int32_t> & layers) override {
@@ -450,6 +494,12 @@ class cpu_backend final : public backend {
         std::vector<uint8_t> bytes;
     };
 
+    // A sampled draft chain (draft_row): the head's hidden state and the MTP position it carries. Empty: none open.
+    struct draft_chain {
+        std::vector<float> h;
+        int32_t            pos = 0;
+    };
+
     void need(int32_t seq) const {
         if (std::find(live_.begin(), live_.end(), seq) == live_.end()) {
             throw error(strf("cpu backend: no sequence %d", seq));
@@ -471,6 +521,7 @@ class cpu_backend final : public backend {
     uint64_t                   rp_bytes_  = 0;  // what a restore point holds
     std::vector<int32_t>       tap_;                // the tapped layers, in the order given
     std::map<int32_t, std::vector<std::vector<float>>> taps_;  // per sequence, per tapped layer: its last append
+    std::map<int32_t, draft_chain>                     chains_;  // per sequence: the sampled draft chain open, if any
     int32_t                    tap_n_layer_ = 0;
     int64_t                    tap_hc_      = 1;
 };
