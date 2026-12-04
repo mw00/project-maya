@@ -2092,7 +2092,7 @@ struct serve_session::impl {
     void multi_gen(const std::string & line, int64_t rid) {
         gen_req            tmp;
         std::vector<field> fs;
-        std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, fs, tmp);
+        std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
         if (rid < 0) {
             // (no rid: no request to end; the engine says so as an engine-wide line, 3.4)
             emit("ERR this engine runs several conversations: GEN needs rid=<id>\n");

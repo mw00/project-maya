@@ -2425,7 +2425,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `setup_title` | `FAMILY_TITLE.get(fam, Q.MODEL.get(fam, "")) [lookup]` | - | launcher-setup |
 | `maya.py` | `setup_title` | `Q.MODEL.get(fam, "") [lookup]` | - | launcher-setup |
 | `maya.py` | `parallel_ok` | `family == "ik2" [family]` | ik2 | parallel |
-| `maya.py` | `parallel_ok` | `family in PARALLEL_FAMILIES [family]` | ds4, maya, mm3 | parallel |
+| `maya.py` | `parallel_ok` | `family in PARALLEL_FAMILIES [family]` | ds4, maya, mm3, qwen4moe | parallel |
 | `maya.py` | `check_parallel` | `family == "ik2" [family]` | ik2 | parallel |
 | `maya.py` | `check_parallel` | `family == "deepseek" [family]` | ds4 | parallel |
 | `maya.py` | `check_parallel` | `family == "hy4" [family]` | hy4 | parallel |
@@ -2607,8 +2607,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 What `src/qwen4moe` has now, found with the same patterns (a `done` row's names are looked up the same way).
 
 - Flags (52): `--backend`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--cpu-threads`, `--ctx`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--headers-only`, `--help`, `--ids`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--manifest`, `--max-context`, `--mmproj`, `--model`, `--n-predict`, `--parallel`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--template`, `--tokens`, `--version`, `--vram-reserve-mib`
-- INFO / STAT keys (26): `arch`, `context`, `cpu_threads`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `tok_s`, `verify_ms`, `vision`, `watchdog_s`
-- GEN keys (26): `logit_bias`, `logprobs`, `lookup_trust`, `marks`, `min_p`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_end`, `think_end_also`, `top_k`, `top_p`
+- INFO / STAT keys (27): `arch`, `context`, `cpu_threads`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `watchdog_s`
+- GEN keys (31): `cold`, `logit_bias`, `logprobs`, `lookup_trust`, `marks`, `min_p`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
 
 ## 6. Plan section 3A against the rows
 
