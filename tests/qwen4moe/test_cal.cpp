@@ -6,6 +6,7 @@
 
 #include "q4_cal.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -37,8 +38,17 @@ void write_all(const std::string & path, const std::string & text) {
     f << text;
 }
 
+// One folder per run (the clock's count in its name): a fixed name fails where another user's run left it behind.
+const std::string & run_dir() {
+    static const std::string d =
+        (std::filesystem::temp_directory_path() /
+         ("q4_test_cal_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+            .string();
+    return d;
+}
+
 std::string tmp_dir() {
-    const std::string d = (std::filesystem::temp_directory_path() / "q4_test_cal").string();
+    const std::string d = run_dir();
     std::filesystem::remove_all(std::filesystem::path(d));
     std::filesystem::create_directories(std::filesystem::path(d));
     return d;
@@ -265,6 +275,8 @@ int main() {
     test_replace_and_keep();
     test_atomic();
     test_lines();
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(run_dir()), ec);
     std::printf("cal: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
