@@ -516,20 +516,24 @@ class UnslothUD(unittest.TestCase):
 
 
 class Engine(unittest.TestCase):
-    """maya-qwen's build in build-qwen/: its configure line, its stamp, and its rebuild at a start; cmake replaced."""
+    """maya-qwen's build in build-qwen/ and maya-qwen4's in build-qwen4/: their configure lines, their stamps, and
+    their rebuild at a start; cmake replaced."""
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
-        self.qbuild = self.d / "build-qwen"
+        self.qbuild, self.q4build = self.d / "build-qwen", self.d / "build-qwen4"
         self.qbuild.mkdir()
+        self.q4build.mkdir()
         self.nvcc = self.d / "nvcc"
         self.nvcc.touch()
         self.source = ["v1"]
-        self.confs = []
+        self.confs, self.bats = [], []
 
         def steps(conf, build, env, bat, **kw):
             self.confs.append((conf, build[build.index("--target") + 1], kw.get("log")))
-            (self.qbuild / "maya-qwen").touch()
+            self.bats.append(bat)
+            q4 = "-DMAYA_QWEN_GEOMETRY=q4_lite" in conf
+            (Path(conf[conf.index("-B") + 1]) / ("maya-qwen4" if q4 else "maya-qwen")).touch()
             return None
 
         def stop(msg, hint=None, **kw):
@@ -539,6 +543,9 @@ class Engine(unittest.TestCase):
         self.patches = [patch.object(maya, "QBUILD", self.qbuild),
                         patch.object(maya, "QEXE", self.qbuild / "maya-qwen"),
                         patch.object(maya, "QSTAMP", self.qbuild / "MAYA-BUILD.json"),
+                        patch.object(maya, "Q4BUILD", self.q4build),
+                        patch.object(maya, "Q4EXE", self.q4build / "maya-qwen4"),
+                        patch.object(maya, "Q4STAMP", self.q4build / "MAYA-BUILD.json"),
                         patch.object(maya, "STAMP", self.d / "build" / "MAYA-BUILD.json"),
                         patch.object(maya, "say"), patch.object(maya, "ok"), patch.object(maya, "fail", side_effect=stop),
                         patch.object(maya, "configs", return_value=[]),
@@ -604,15 +611,47 @@ class Engine(unittest.TestCase):
         self.assertEqual(len(self.confs), 1)
 
     def test_a_build_folder_per_backend(self):
-        """AMD's maya-qwen is built in build-qwen-hip/, NVIDIA's in build-qwen/, as Maya's other engines."""
+        """AMD's maya-qwen is built in build-qwen-hip/, NVIDIA's in build-qwen/, as Maya's other engines; maya-qwen4
+        likewise in build-qwen4-hip/ and build-qwen4/."""
         with patch.object(maya, "ROOT", self.d):
             maya.select_build_backend("hip")
-            hip = (maya.QBUILD, maya.QEXE.parent, maya.QSTAMP)
+            hip = (maya.QBUILD, maya.QEXE.parent, maya.QSTAMP, maya.Q4BUILD, maya.Q4EXE, maya.Q4STAMP)
             maya.select_build_backend("cuda")
-            cuda = (maya.QBUILD, maya.QEXE.parent, maya.QSTAMP)
+            cuda = (maya.QBUILD, maya.QEXE.parent, maya.QSTAMP, maya.Q4BUILD, maya.Q4EXE, maya.Q4STAMP)
         maya.select_build_backend("cuda")
-        self.assertEqual(hip, (self.d / "build-qwen-hip",) * 2 + (self.d / "build-qwen-hip" / "MAYA-BUILD.json",))
-        self.assertEqual(cuda, (self.d / "build-qwen",) * 2 + (self.d / "build-qwen" / "MAYA-BUILD.json",))
+        h, h4, c, c4 = (self.d / n for n in ("build-qwen-hip", "build-qwen4-hip", "build-qwen", "build-qwen4"))
+        self.assertEqual(hip, (h, h, h / "MAYA-BUILD.json", h4, h4 / "maya-qwen4", h4 / "MAYA-BUILD.json"))
+        self.assertEqual(cuda, (c, c, c / "MAYA-BUILD.json", c4, c4 / "maya-qwen4", c4 / "MAYA-BUILD.json"))
+
+    def test_qwen4_configure(self):
+        """q4_lite from src/qwen into build-qwen4/, as maya-qwen4, with its own stamp; maya-qwen's build untouched."""
+        meta = maya.qwen_build_step(self.args(), {"gpus": [{"index": 1}], "archs": [86], "nvcc": "x"}, "q4_lite")
+        conf, target, log = self.confs[-1]
+        self.assertEqual((conf[conf.index("-B") + 1], target, log, self.bats[-1]),
+                         (str(self.q4build), "strata", "build-qwen4.log", "build-maya-qwen4.bat"))
+        self.assertIn("-DMAYA_QWEN_GEOMETRY=q4_lite", conf)
+        self.assertNotIn("-DMAYA_QWEN_GEOMETRY=flash_next", conf)
+        self.assertEqual((meta["geometry"], meta["archs"]), ("q4_lite", [86]))
+        self.assertEqual(json.loads((self.q4build / "MAYA-BUILD.json").read_text()), meta)
+        self.assertFalse((self.qbuild / "MAYA-BUILD.json").exists())
+
+    def test_each_program_built_once(self):
+        """maya-qwen and maya-qwen4 from the same source: each compiled once, each kept after."""
+        pc = {"gpus": [{"index": 0}], "archs": [86], "nvcc": "x"}
+        for geometry in ("flash_next", "q4_lite", "flash_next", "q4_lite"):
+            maya.qwen_build_step(self.args(), pc, geometry)
+        self.assertEqual([c[0][c[0].index("-B") + 1] for c in self.confs], [str(self.qbuild), str(self.q4build)])
+
+    def test_cards_of_each_programs_configs(self):
+        """A maya-qwen config's card goes into maya-qwen's build, not into maya-qwen4's."""
+        cfg = self.d / "maya-qwen.json"
+        cfg.write_text(json.dumps({"exe": str(self.qbuild / "maya-qwen"), "gpu": [1]}))
+        pc = {"gpus": [{"index": 0}], "archs": [86], "nvcc": "x"}
+        with patch.object(maya, "configs", return_value=[cfg]), patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya, "config_gpu_archs", return_value={75}), \
+                patch.object(maya, "nvcc_builds", return_value=True):
+            self.assertEqual(maya.qwen_build_step(self.args(), pc, "q4_lite")["archs"], [86])
+            self.assertEqual(maya.qwen_build_step(self.args(), pc)["archs"], [75, 86])
 
     def test_start_after_an_update(self):
         """A start of a maya-qwen config compiles it again when src/qwen changed, as its stamp says, and only then."""
@@ -629,6 +668,17 @@ class Engine(unittest.TestCase):
         self.source[0] = "v3"
         with self.assertRaises(SystemExit):
             maya.refresh_engine(cfg)
+
+    def test_qwen4_start_after_an_update(self):
+        """A start of a maya-qwen4 config compiles maya-qwen4 again when src/qwen changed, and only it."""
+        maya.qwen_build_step(self.args(), {"gpus": [{"index": 0}], "archs": [86], "nvcc": "x"})
+        maya.qwen_build_step(self.args(), {"gpus": [{"index": 0}], "archs": [86], "nvcc": "x"}, "q4_lite")
+        self.source[0] = "v2"
+        maya.refresh_engine({"exe": str(self.q4build / "maya-qwen4"), "gpu": [0]})
+        self.assertEqual(len(self.confs), 3)
+        self.assertIn("-DMAYA_QWEN_GEOMETRY=q4_lite", self.confs[-1][0])
+        self.assertEqual(json.loads((self.q4build / "MAYA-BUILD.json").read_text())["src"], "v2")
+        self.assertEqual(json.loads((self.qbuild / "MAYA-BUILD.json").read_text())["src"], "v1")
 
 
 if __name__ == "__main__":

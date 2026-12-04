@@ -110,7 +110,11 @@ VSTAMP = VBUILD / "MAYA-BUILD.json"
 QBUILD = ROOT / "build-qwen"
 QEXE = QBUILD / ("maya-qwen.exe" if WIN else "maya-qwen")   # Qwen3.8-Flash-Next's engine (src/qwen)
 QSTAMP = QBUILD / "MAYA-BUILD.json"
+Q4BUILD = ROOT / "build-qwen4"
+Q4EXE = Q4BUILD / ("maya-qwen4.exe" if WIN else "maya-qwen4")   # Qwen4-35B-A3B's engine (src/qwen, q4_lite)
+Q4STAMP = Q4BUILD / "MAYA-BUILD.json"
 QWEN_SOURCES = ("src/qwen", "include/maya/qwen", "include/maya/platform")
+QWEN_GEOMETRIES = ("flash_next", "q4_lite")       # (src/qwen's model shapes: maya-qwen, maya-qwen4)
 MIN_CC = 60                                        # Pascal and newer (the GLM path; see arch_setting) ...
 VALIDATED_CC = 70                                  # ... Volta (V100) and newer validated, Pascal experimental (#212)
 SMALL_GPU_SHARE = 0.25                             # choose_gpus: a card under this share of the biggest one's VRAM is left out
@@ -1169,7 +1173,7 @@ def select_build_backend(backend: str) -> None:
     built without a GPU backend (MAYA_QWEN4MOE_ONLY, compile_engine_qwen4moe_cpu), for a PC with no GPU its GPU build
     takes - no other engine of Maya is built there."""
     global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE
-    global QBUILD, QEXE, QSTAMP
+    global QBUILD, QEXE, QSTAMP, Q4BUILD, Q4EXE, Q4STAMP
     BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu"}.get(
         backend, "build")
     QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
@@ -1183,6 +1187,9 @@ def select_build_backend(backend: str) -> None:
     QBUILD = ROOT / ("build-qwen-hip" if backend == "hip" else "build-qwen")
     QEXE = QBUILD / ("maya-qwen.exe" if WIN else "maya-qwen")
     QSTAMP = QBUILD / "MAYA-BUILD.json"
+    Q4BUILD = ROOT / ("build-qwen4-hip" if backend == "hip" else "build-qwen4")
+    Q4EXE = Q4BUILD / ("maya-qwen4.exe" if WIN else "maya-qwen4")
+    Q4STAMP = Q4BUILD / "MAYA-BUILD.json"
 
 
 def hip_unified_memory(g) -> bool:
@@ -4176,9 +4183,10 @@ def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
     (the targets share one stamp), so this one is still the old build."""
-    if Path(cfg["exe"]).resolve() == QEXE.resolve():
-        refresh_qwen()
-        return
+    for geometry in QWEN_GEOMETRIES:
+        if Path(cfg["exe"]).resolve() == qwen_program(geometry)[1].resolve():
+            refresh_qwen(geometry)
+            return
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
     target = "maya-ds4" if exe == DS4_EXE.resolve() else "maya-mm3" if exe == MM3_EXE.resolve() else \
@@ -4243,9 +4251,14 @@ def refresh_engine(cfg: dict) -> None:
     compile_engine(archs, gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
 
 
-def qwen_cards_in_use(hip: bool) -> set:
-    """The cards every installed maya-qwen config runs on: compute capabilities, or gfx archs on AMD."""
-    cfgs = [c for c in map(read_json, configs()) if c.get("exe") and Path(str(c["exe"])).resolve() == QEXE.resolve()]
+def qwen_program(geometry: str) -> tuple:
+    """(build folder, program, stamp) of src/qwen's engine for one model shape: maya-qwen, or maya-qwen4 (q4_lite)."""
+    return (Q4BUILD, Q4EXE, Q4STAMP) if geometry == "q4_lite" else (QBUILD, QEXE, QSTAMP)
+
+
+def qwen_cards_in_use(hip: bool, exe: Path) -> set:
+    """The cards every installed config of the program `exe` runs on: compute capabilities, or gfx archs on AMD."""
+    cfgs = [c for c in map(read_json, configs()) if c.get("exe") and Path(str(c["exe"])).resolve() == exe.resolve()]
     if not cfgs:
         return set()
     try:
@@ -4255,49 +4268,53 @@ def qwen_cards_in_use(hip: bool) -> set:
     return set().union(*((config_amd_archs if hip else config_gpu_archs)(c, found or []) for c in cfgs))
 
 
-def qwen_build_step(a, pc: dict) -> dict:
-    """maya-qwen for this setup's GPUs and every Qwen config's, compiled when missing, changed or short of a card."""
+def qwen_build_step(a, pc: dict, geometry: str = "flash_next") -> dict:
+    """src/qwen's engine of one model shape for this setup's GPUs and those of every config that runs it, compiled
+    when missing, changed or short of a card."""
     step(4, "the engine")
+    _, exe, stamp = qwen_program(geometry)
     src = S.source_hash(QWEN_SOURCES)
-    meta = read_json(QSTAMP)
+    meta = read_json(stamp)
     gpu_ids = [g["index"] for g in pc["gpus"]]
     if pc.get("backend") == "hip":
         own = sorted(str(x) for x in pc["archs"] if str(x) not in HIP_ARCHS_WAVE64)
         if not own:
             fail("Qwen's engine runs on AMD's wave32 GPUs (RDNA 2 to 4, Strix Halo), not on " +
                  ", ".join(str(x) for x in pc["archs"]), "an RDNA GPU, or an NVIDIA card from V100 on")
-        archs = sorted(set(own) | (qwen_cards_in_use(True) - set(HIP_ARCHS_WAVE64)))
+        archs = sorted(set(own) | (qwen_cards_in_use(True, exe) - set(HIP_ARCHS_WAVE64)))
         if archs != own:
             root, clang, _, env = hip_toolchain(pc)
             archs = archs if hip_builds(root, env, clang, archs) else own
-        if (QEXE.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
+        if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
                 and set(archs) <= set(meta.get("archs") or []) and meta.get("rocm") == pc["rocm"]):
-            ok("Qwen engine already compiled for AMD " + ", ".join(meta["archs"]) + f": {QEXE}")
+            ok("Qwen engine already compiled for AMD " + ", ".join(meta["archs"]) + f": {exe}")
             return meta
-        return compile_qwen({**pc, "archs": archs, "gpu_ids": gpu_ids}, src)
+        return compile_qwen({**pc, "archs": archs, "gpu_ids": gpu_ids}, src, geometry=geometry)
     own = sorted(int(x) for x in pc["archs"])
-    archs = sorted(set(own) | qwen_cards_in_use(False))
-    if (QEXE.exists() and not a.rebuild and meta.get("backend") == "cuda" and meta.get("src") == src
+    archs = sorted(set(own) | qwen_cards_in_use(False, exe))
+    if (exe.exists() and not a.rebuild and meta.get("backend") == "cuda" and meta.get("src") == src
             and set(archs) <= set(meta.get("archs") or [])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
             and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
-        ok("Qwen engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {QEXE}")
+        ok("Qwen engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
         return meta
     nvcc, hc = toolchain_for(archs, a.nvcc, a.host_compiler)
     if archs != own and not nvcc_builds(nvcc, archs):
         archs = own
         nvcc, hc = toolchain_for(archs, a.nvcc, a.host_compiler)
     return compile_qwen({"backend": "cuda", "archs": archs, "gpu_ids": gpu_ids, "nvcc": nvcc or pc["nvcc"],
-                         "host_compiler": hc}, src)
+                         "host_compiler": hc}, src, geometry=geometry)
 
 
-def compile_qwen(want: dict, src: str, soft: bool = False) -> dict:
-    """src/qwen's flash_next engine in build-qwen/, configured as Strata's release builds; soft: a start's rebuild."""
+def compile_qwen(want: dict, src: str, soft: bool = False, geometry: str = "flash_next") -> dict:
+    """src/qwen's engine of one model shape in its build folder (qwen_program), configured as Strata's release builds;
+    soft: a start's rebuild."""
+    build, exe, stamp = qwen_program(geometry)
     cmake = pick_cmake()
     if cmake is None:
         fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
     hip, archs, nvcc = want["backend"] == "hip", want["archs"], want.get("nvcc")
-    cache = QBUILD / "CMakeCache.txt"
+    cache = build / "CMakeCache.txt"
     gen = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", cache.read_text(errors="replace"), re.M) if cache.exists() else None
     ninja = venv_tool("ninja") or shutil.which("ninja")
     conf = [cmake]
@@ -4305,8 +4322,8 @@ def compile_qwen(want: dict, src: str, soft: bool = False) -> dict:
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}"]
     elif hip and WIN:
         fail("Ninja is needed to compile the HIP engine on Windows", f"run {ME} --setup again (pip puts it into .venv)")
-    conf += ["-S", str(ROOT / "src" / "qwen"), "-B", str(QBUILD), "-DCMAKE_BUILD_TYPE=Release",
-             "-DMAYA_QWEN_GEOMETRY=flash_next", "-DMAYA_QWEN_BUILD_TESTS=OFF"]
+    conf += ["-S", str(ROOT / "src" / "qwen"), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+             f"-DMAYA_QWEN_GEOMETRY={geometry}", "-DMAYA_QWEN_BUILD_TESTS=OFF"]
     vcvars = None
     if hip:
         root, clang, bindir, env = hip_toolchain(want)
@@ -4337,9 +4354,10 @@ def compile_qwen(want: dict, src: str, soft: bool = False) -> dict:
         where = ", ".join(f"sm_{x}" for x in archs)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    say(f"  Compiling Qwen's engine (maya-qwen) for {where} (a few minutes) ...")
-    stopped = cmake_steps(conf, [cmake, "--build", str(QBUILD), "--target", "strata", "-j", str(jobs)], env,
-                          "build-maya-qwen.bat", vcvars=vcvars, nvcc=nvcc, what="the Qwen engine", log="build-qwen.log")
+    say(f"  Compiling Qwen's engine ({exe.stem}) for {where} (a few minutes) ...")
+    stopped = cmake_steps(conf, [cmake, "--build", str(build), "--target", "strata", "-j", str(jobs)], env,
+                          f"build-{exe.stem}.bat", vcvars=vcvars, nvcc=nvcc, what="the Qwen engine",
+                          log=f"build-{exe.stem[5:]}.log")
     if stopped:
         if soft:
             fail(f"Maya's Qwen engine changed with this update, and compiling it stopped while {stopped}: the engine "
@@ -4348,19 +4366,20 @@ def compile_qwen(want: dict, src: str, soft: bool = False) -> dict:
         fail(f"the Qwen engine build stopped while {stopped} (the reason is above)",
              f"{ME} --setup --rebuild tries again" + ("" if hip else "; Volta and Pascal need CUDA 12.x"))
     if WIN and hip:
-        copy_hip_dlls(bindir, QEXE.parent)
-    meta = {"backend": want["backend"], "src": src, "archs": archs, "gpu_ids": list(want["gpu_ids"]),
-            "date": time.strftime("%Y-%m-%d %H:%M")}
+        copy_hip_dlls(bindir, exe.parent)
+    meta = {"backend": want["backend"], "geometry": geometry, "src": src, "archs": archs,
+            "gpu_ids": list(want["gpu_ids"]), "date": time.strftime("%Y-%m-%d %H:%M")}
     meta.update({"rocm": str(root), "lib_dirs": [str(bindir if WIN else root / "lib")]} if hip else
                 {"nvcc": nvcc, "host_compiler": want.get("host_compiler"), "lib_dirs": cuda_lib_dirs(nvcc)})
-    QSTAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    ok(f"Qwen engine compiled: {QEXE}")
+    stamp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(f"Qwen engine compiled: {exe}")
     return meta
 
 
-def refresh_qwen() -> None:
-    """At a start: maya-qwen compiled again when its source changed (an update), as its stamp says it was compiled."""
-    meta = read_json(QSTAMP)
+def refresh_qwen(geometry: str = "flash_next") -> None:
+    """At a start: src/qwen's engine of one model shape compiled again when its source changed (an update), as its
+    stamp says it was compiled."""
+    meta = read_json(qwen_program(geometry)[2])
     src = S.source_hash(QWEN_SOURCES)
     if not meta or meta.get("src") == src:
         return
@@ -4374,7 +4393,7 @@ def refresh_qwen() -> None:
     want = dict(meta)
     if hip and WIN and meta.get("lib_dirs"):
         want["rocm_bin"] = meta["lib_dirs"][0]
-    compile_qwen(want, src, soft=True)
+    compile_qwen(want, src, soft=True, geometry=geometry)
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
