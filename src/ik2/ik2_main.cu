@@ -3328,6 +3328,69 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 issue_ring(), ++ring_out;
                 return true;
             };
+#ifdef IK2_EXL3
+            // (an EXL3 pack on the offload path: as the AMD matrix-core path below - the used experts in batches of up
+            //  to half the ring's misses, the next batch's copies in flight while one runs - each batch one grouped
+            //  gate / up and down of the set kernels over its rows (consecutive experts: one row range, its rows
+            //  rotated once), every row at its place in lg, then one combine in expert order: the rows and the sums
+            //  of every expert in VRAM, whichever experts the tier holds)
+            static const bool x3_group_off = !(getenv("IK2_EXL3_GROUP") && !std::atoi(getenv("IK2_EXL3_GROUP")));
+            if (x3_group_off && x3_set && d < 0 && !p1 && !px && ring_n >= 2 && X.x3eptr && S > 0 &&
+                (size_t) S * (F + 2 * C) * 2 + 512 <= X.lg_cap * 4 && (size_t) S * 4 * C <= X.gu32_bytes) {
+                uint16_t* h16r = (uint16_t*) X.lg;                                         // [S][F]
+                float* y32r = (float*) (((uintptr_t) (h16r + (size_t) S * F) + 255) & ~(uintptr_t) 255);   // [S][C]
+                const int half = std::max(1, ring_n / 2);
+                std::vector<int> b_end, used;
+                for (int e = 0, m = 0; e < c.E; ++e) {
+                    if (!W.cnt[e]) continue;
+                    if (!X.slot_ptrs[e] && m == half) b_end.push_back((int) used.size()), m = 0;
+                    used.push_back(e);
+                    if (!X.slot_ptrs[e]) ++m;
+                }
+                b_end.push_back((int) used.size());
+                auto issue_batch = [&](int b) {
+                    for (int i = b ? b_end[b - 1] : 0; i < b_end[b]; ++i)
+                        if (!X.slot_ptrs[used[i]]) {
+                            while (X.miss_exps[issued] != used[i]) ++issued;   // (index order: the next miss)
+                            issue_ring();
+                        }
+                };
+                issue_batch(0);
+                for (size_t b = 0; b < b_end.size(); ++b) {
+                    if (b + 1 < b_end.size()) issue_batch((int) b + 1);
+                    const int i0 = b ? b_end[b - 1] : 0, i1 = b_end[b];
+                    if (i1 == i0) continue;
+                    unsigned long long* eh = X.x3eptr_h[ps] + (size_t) c.E * (b + 1);
+                    int* bh = X.x3bnd_h[ps] + (size_t) (c.E + 1) * (b + 1);
+                    const int R0 = W.start[used[i0]], R1 = W.start[used[i1 - 1] + 1];
+                    int max_rows = 0;
+                    for (int i = i0; i < i1; ++i) {
+                        const int e = used[i];
+                        const int r = X.miss_pos[e];
+                        if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
+                        max_rows = std::max(max_rows, W.cnt[e]);
+                    }
+                    for (int e = 0; e < c.E; ++e) eh[e] = (unsigned long long) X.slot_ptrs[e];
+                    for (int e = 0; e <= c.E; ++e) bh[e] = std::min(std::max(W.start[e], R0), R1);
+                    int* bd = X.x3bnd + (size_t) (c.E + 1) * (b + 1);
+                    CU(cudaMemcpyAsync(X.x3eptr, eh, (size_t) c.E * 8, cudaMemcpyHostToDevice, g_s));
+                    CU(cudaMemcpyAsync(bd, bh, (size_t) (c.E + 1) * 4, cudaMemcpyHostToDevice, g_s));
+                    ik2::exl3::SetArgs sa;
+                    sa.eptr = X.x3eptr, sa.lay = Ly.x3, sa.n_exp = c.E, sa.bounds = bd, sa.row0 = R0, sa.max_rows = max_rows;
+                    sa.n_embd = C, sa.n_ff = F, sa.gcap = c.gate_cap, sa.ucap = c.up_cap;
+                    sa.rot = X.gu32, sa.rows_total = R1 - R0;
+                    ik2::exl3::set_gate_up(sa, x32, C, X.gidx + R0, h16r + (size_t) R0 * F, F, g_s);
+                    ik2::exl3::set_down(sa, h16r + (size_t) R0 * F, F, y32r + (size_t) R0 * C, C, g_s);
+                    if (cst != g_s)
+                        for (int i = i0; i < i1; ++i)
+                            if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
+                }
+                k::moe_rows_combine(y32r, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
+                if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
+                X.pf_layers[l % Work::kPfRing] = -1;
+                return;
+            }
+#endif
 #ifdef MAYA_USE_HIP
             if (d < 0 && ring_n >= 2 && k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
                 // (AMD matrix cores, as the resident path's prompt: the layer's experts in batches of up to half the
@@ -13463,10 +13526,11 @@ int main(int argc, char** argv) {
         W.x3plan = dalloc<const uint8_t*>(std::max<size_t>(64, S_buf));
         W.x3part = dalloc<float>(std::max<size_t>(64, S_buf) * c.F);
         W.x3grp = dalloc<unsigned long long>(64 + (65 + 64 + 2) / 2 + 1);
-        W.x3bnd = dalloc<int>((size_t) (c.E + 1) * 17);   // (the prompt's starts, then the grouped path's 16 ranges')
-        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3bnd_h[p], (size_t) (c.E + 1) * 17 * 4, cudaHostAllocPortable));
+        // (the prompt's starts, then the grouped path's ranges - or the offload path's batches, one an expert at most)
+        W.x3bnd = dalloc<int>((size_t) (c.E + 1) * (c.E + 2));
+        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3bnd_h[p], (size_t) (c.E + 1) * (c.E + 2) * 4, cudaHostAllocPortable));
         W.x3eptr = dalloc<unsigned long long>((size_t) c.E);
-        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3eptr_h[p], (size_t) c.E * 8, cudaHostAllocPortable));
+        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3eptr_h[p], (size_t) c.E * (c.E + 1) * 8, cudaHostAllocPortable));
     }
     if (g_tp) W.tp_h = dalloc<uint16_t>(std::max<size_t>(64, S_buf) * c.F);   // (one expert's tokens; the token path's <= 64 rows)
     W.wtr = dalloc<float>(S_buf);
