@@ -135,6 +135,75 @@ class Setup(unittest.TestCase):
             self.assertFalse(maya.needs_speed_calibration(cfg))
 
 
+class Yarn(unittest.TestCase):
+    """Past the trained 256K, maya-qwen runs YaRN: --rope-scaling yarn --rope-scale ctx/256K at every start and context
+    change; a config on the old engine keeps 256K."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+
+    def cfg(self, exe: str, ctx: int) -> dict:
+        from serve import models as M
+        cfg = qwen_cfg(self.d / exe)
+        return {**cfg, "exe": f"/b/{exe}", "args": M.set_flag(cfg["args"], "--max-context", ctx)}
+
+    def test_the_setups_contexts(self):
+        from serve import models as M
+        self.assertEqual((maya.QWEN_CONTEXTS, maya.QWEN_TRAINED_CONTEXT), (M.QWEN_CONTEXTS, M.QWEN_TRAINED_CONTEXT))
+        self.assertEqual(maya.QWEN_CONTEXTS[-2:], [524288, 1048576])
+        self.assertEqual(maya.qwen_recommended_context(1000), 262144)   # (YaRN: chosen, never recommended)
+
+    def test_rope_by_context(self):
+        from serve import models as M
+        a = ["--pack", "p", "--max-context"]
+        yarn = ["--rope-scaling", "yarn", "--rope-scale"]
+        self.assertEqual(M.qwen_rope(a + ["262144"]), a + ["262144"])
+        self.assertEqual(M.qwen_rope(a + ["524288"]), a + ["524288"] + yarn + ["2"])
+        self.assertEqual(M.qwen_rope(a + ["1048576"] + yarn + ["2"]), a + ["1048576"] + yarn + ["4"])
+        self.assertEqual(M.qwen_rope(a + ["65536"] + yarn + ["4"]), a + ["65536"])
+
+    def test_at_a_start_and_a_context_change(self):
+        from serve.server import StrataEngine, engine_args
+        args = engine_args(self.cfg("maya-qwen", 1048576))
+        self.assertEqual(args[-4:], ["--rope-scaling", "yarn", "--rope-scale", "4"])
+        self.assertNotIn("--rope-scaling", engine_args(self.cfg("maya", 524288)))
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.spawn = ("/b/maya-qwen", args, None, None, None)
+        eng.set_context(524288)
+        self.assertEqual(eng.spawn[1][-6:], ["--max-context", "524288", "--rope-scaling", "yarn", "--rope-scale", "2"])
+        eng.set_context(131072)
+        self.assertEqual(eng.spawn[1][-2:], ["--max-context", "131072"])
+        self.assertNotIn("--rope-scaling", eng.spawn[1])
+
+    def test_models_page_range(self):
+        from serve import models as M
+        for exe, top in (("maya-qwen", 1048576), ("maya", 262144)):
+            p = self.d / f"{exe}.json"
+            p.write_text(json.dumps(self.cfg(exe, 65536)))
+            rng = M.describe(p, None)["context_range"]
+            self.assertEqual((rng["max"], rng["tested"]), (top, 262144), exe)
+
+    def test_the_running_models_range(self):
+        """Settings > Model and a running model's Context size (POST /api/context): up to 1M on maya-qwen."""
+        import threading
+        from types import SimpleNamespace
+        from serve.server import Service
+        for exe, top in (("maya-qwen", 1048576), ("maya", 262144)):
+            svc = Service.__new__(Service)
+            svc.trained_context, svc.reload, svc.status_lock = None, None, threading.Lock()
+            svc.engine = SimpleNamespace(info={}, max_context=65536, vram=None, load_s=None,
+                                         spawn=(f"/b/{exe}", [], None, None, None))
+            svc._reload = lambda *a: None
+            self.assertEqual(svc.context_limits()["max"], top, exe)
+            if exe == "maya-qwen":
+                self.assertEqual(svc.set_context(524288)["to"], 524288)
+            else:
+                with self.assertRaises(ValueError):
+                    svc.set_context(524288)
+
+
 class Dashboard(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_the_web_apps_names(self):

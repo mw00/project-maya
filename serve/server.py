@@ -1358,6 +1358,8 @@ class StrataEngine:
             args[args.index("--ctx") + 1] = str(int(n))
         else:
             args += ["--max-context", str(int(n))]
+        if models.qwen_yarn({"exe": exe}):              # (YaRN past the trained 256K)
+            args = models.qwen_rope(args)
         self.spawn = (exe, args, cwd, log, env)
 
     def stop(self, timeout: float = 60.0):
@@ -2714,6 +2716,8 @@ def engine_args(cfg: dict) -> list[str]:
                 print("[maya] --parallel %s capped to %d (MAYA_PAR_MAX): the requests beyond it wait in the "
                       "queue instead of starving the others" % (args[i + 1], cap), flush=True)
                 args[i + 1] = str(cap)
+    if models.qwen_yarn(cfg):                           # (YaRN past the trained 256K)
+        args = models.qwen_rope(args)
     return args
 
 
@@ -3587,6 +3591,8 @@ class Service:
         """The dashboard's Context size: the range it offers and the engine's measured cost of the current one."""
         info = dict(getattr(self.engine, "info", {}) or {})
         rng = models.context_range(self.trained_context, self.engine.max_context, str(info.get("engine_kind") or ""))
+        if models.qwen_yarn({"exe": (getattr(self.engine, "spawn", None) or ("",))[0]}):   # (YaRN past 256K)
+            rng["max"] = max(rng["max"], models.QWEN_CONTEXTS[-1])
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         # a streamed cache's RAM (KV streaming: maya-mm3's VRAM lines' kv_ram - every position's K / V in pinned RAM,

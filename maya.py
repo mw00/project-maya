@@ -763,7 +763,8 @@ QWEN_MANIFEST = ROOT / "tools" / "qwen" / "download.json"
 QWEN_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py", "tools/mtp_from_gguf.py", "tools/mtp_rt.py")
 QWEN_MODEL_NAME = "cyber-frost-3.8-ps"
 QWEN_SAMPLING, QWEN_EFFORT = Q.MODEL_DEFAULTS["qwen"]   # (its card's; its template's default level: Qwen's "xhigh")
-QWEN_CONTEXTS = [32768, 65536, 131072, 262144]     # (the model's native reach: 256K)
+QWEN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # (past the trained 256K: YaRN, serve/models.py)
+QWEN_TRAINED_CONTEXT = 262144                      # (the model's trained positions)
 QWEN_DEFAULT_CONTEXT = 65536
 QWEN_MIN_CC = 70                                   # (V100 on: the Qwen path's kernels are validated from Volta)
 QWEN_PROFILE = ROOT / "data" / "expert-profile-qwen.bin"
@@ -12448,10 +12449,12 @@ def qwen_kv_gb(ctx: int) -> float:
 
 def qwen_recommended_context(vram: float, starved: bool = False) -> int:
     """The context the setup recommends here: the largest whose KV cache takes at most ~12% of the VRAM (the rest stays
-    the experts' - a longer context makes every answer slower), at least the smallest.  On a PC where VRAM and RAM
+    the experts' - a longer context makes every answer slower), at least the smallest, at most the trained 256K
+    (YaRN past it: chosen, never recommended).  On a PC where VRAM and RAM
     together cannot hold every expert (starved) the rest are read from the SSD, and every expert slot in VRAM saves
     those reads - the KV cache then takes at most ~6% (a V100 32 GB with 30 GB of RAM: 128K, not 256K)."""
-    fits = [c for c in QWEN_CONTEXTS if qwen_kv_gb(c) <= (0.06 if starved else 0.12) * vram]
+    share = 0.06 if starved else 0.12
+    fits = [c for c in QWEN_CONTEXTS if c <= QWEN_TRAINED_CONTEXT and qwen_kv_gb(c) <= share * vram]
     return max(fits) if fits else QWEN_CONTEXTS[0]
 
 
@@ -12815,7 +12818,9 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     rec = qwen_recommended_context(vram, vram + total < m["memory_gb"])
     ctx = choose_context(a, prev_ctx, QWEN_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
-       f"; its KV cache: {qwen_kv_gb(ctx):.1f} GB of VRAM")
+       f"; its KV cache: {qwen_kv_gb(ctx):.1f} GB of VRAM" +
+       (f"; YaRN x{ctx / QWEN_TRAINED_CONTEXT:g} past the trained 256K (untested)"
+        if ctx > QWEN_TRAINED_CONTEXT else ""))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = qwen_dir(a, models, prev, quant)

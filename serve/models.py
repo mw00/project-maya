@@ -47,7 +47,8 @@ DELETE_FILE = ".maya-delete.json"           # ... and to the next server: delete
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (maya.py's DS4_CONTEXTS)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (maya.py's MM3_CONTEXTS)
-QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and CYBER-FROST (maya.py's QWEN_CONTEXTS)
+QWEN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... and Qwen (maya.py's QWEN_CONTEXTS)
+QWEN_TRAINED_CONTEXT = 262144   # Qwen3.8-Flash-Next's trained positions: a longer context runs YaRN (qwen_rope)
 HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]          # ... and Hy4-Flash (maya.py's HY4_CONTEXTS)
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
 CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does not say what it was trained for
@@ -130,6 +131,24 @@ def flag(args: list, name: str, default=None):
     """The value after `name` in the arguments, else `default`."""
     args = [str(a) for a in args]
     return args[args.index(name) + 1] if name in args[:-1] else default
+
+
+def qwen_yarn(cfg: dict) -> bool:
+    """A config on maya-qwen: its context reaches past the trained 256K by YaRN (qwen_rope)."""
+    return Path(str(cfg.get("exe", ""))).stem == "maya-qwen"
+
+
+def qwen_rope(args: list) -> list:
+    """A Qwen engine's arguments with the rope scaling its --max-context needs: YaRN past the trained positions."""
+    out = [str(a) for a in args]
+    for name in ("--rope-scaling", "--rope-scale"):
+        while name in out[:-1]:
+            i = out.index(name)
+            del out[i:i + 2]
+    ctx = flag(out, "--max-context", "")
+    if ctx.isdigit() and int(ctx) > QWEN_TRAINED_CONTEXT:
+        out += ["--rope-scaling", "yarn", "--rope-scale", f"{int(ctx) / QWEN_TRAINED_CONTEXT:g}"]
+    return out
 
 
 def set_flag(args: list, name: str, value) -> list:
@@ -1279,6 +1298,8 @@ def describe(path: Path, running: str | None) -> dict:
     ik2 = family(cfg) == "ik2"
     if family(cfg) == "hy4" and not hy4_plain(cfg):
         rng["max"] = min(rng["max"], max(hy4_fits + [CONTEXT_MIN, int(cur.get("context") or 0)]))
+    if qwen_yarn(cfg):                                  # (YaRN past the trained 256K: qwen_rope)
+        rng["max"] = max(rng["max"], QWEN_CONTEXTS[-1])
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
     # GLM-5.3 (744B): its name on screen beside the quant, and its cache's bytes a context token for the Context size's
