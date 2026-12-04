@@ -1,7 +1,8 @@
 // Project Maya - qwen4moe
 //
-// The engine's small modes besides --serve (docs/qwen4moe/PROTOCOL.md 10.1): a one-shot greedy run over prompt ids
-// given on the command line (--ids / --prompt-ids) or in a file (--tokens), its logit rows written to a file for
+// The engine's small modes besides --serve (docs/qwen4moe/PROTOCOL.md 10.1): a one-shot run over prompt ids
+// given on the command line (--ids / --prompt-ids) or in a file (--tokens), greedy or with --temperature and the other
+// sampler flags, its logit rows written to a file for
 // comparing two builds bit for bit (--dump-logits); the measurements against a reference (--ppl over sequences of
 // ids, --kld against a reference's logits, with --kld-save); the CPU lane's own speed (--bench-lane); and one picture
 // through the vision tower alone (--encode-image / --dump-image). q4_main parses the flags and prints; this file does
@@ -12,6 +13,7 @@
 #pragma once
 
 #include "q4_backend.h"
+#include "q4_sampler.h"  // sampling_params: --temperature and the other sampler flags of a one-shot run
 #include "q4_vision.h"  // rgb_image, image_size
 
 #include <cstdint>
@@ -28,9 +30,15 @@ std::string parse_id_text(const std::string & text, std::vector<int32_t> & out);
 
 struct ids_run_options {
     std::vector<int32_t> ids;            // the prompt: at least one id, each in [0, n_vocab)
-    int64_t              n_predict = 16;  // greedy tokens to write (0: only read the prompt)
+    int64_t              n_predict = 16;  // tokens to write (0: only read the prompt)
     std::vector<int32_t> end_ids;        // the answer ends at the first of these (it is written)
     int64_t              chunk     = 512;  // prompt inputs per step
+    // --temperature and the other sampler flags: sampled = false keeps the greedy pick (the default of a run
+    // without them, and of the protocol); with sampled = true sp's temperature must be above 0 and the seed is
+    // o.seed (q4_sampler.h has the chain, the same one --serve's GEN runs).
+    bool                 sampled = false;
+    sampling_params      sp;
+    uint64_t             seed    = 0;
     // --dump-logits: every row a token is picked from (with n_predict 0: the prompt's last row) goes to this file:
     // int32 n_vocab, int32 0, then the rows as float32, all little-endian. "": none.
     std::string dump_logits;
@@ -40,19 +48,49 @@ struct ids_run_options {
 
 struct ids_run_result {
     std::vector<int32_t> out;               // the tokens written
+    std::vector<float>   logprob;           // sampled: the chosen token's log-probability at its row (unused: empty)
     bool                 ended     = false;  // the last one is an end id
     int64_t              rows      = 0;      // rows written to the dump file
     double               prompt_ms = 0.0;
     double               decode_ms = 0.0;
+    uint64_t             seed      = 0;      // the seed the sampler ran with (sampled: what a repeated run needs)
 };
 
 // Greedy: the largest logit, the lowest id of equal ones; -inf and NaN never win (-1 when none is finite or +inf).
 int32_t greedy_pick(const float * logits, uint32_t n_vocab);
 
-// Reads the prompt into a new sequence, writes greedy tokens, frees the sequence. Throws q4::error on a bad option
-// (an id outside the vocabulary, a prompt plus n_predict past the context), a non-finite row, or a dump file that
-// cannot be written.
+// Reads the prompt into a new sequence, writes the tokens (greedy, or sampled with --temperature and the other
+// sampler flags), frees the sequence. Throws q4::error on a bad option (an id outside the vocabulary, a prompt plus
+// n_predict past the context, a sampler setting q4_sampler.h refuses), a non-finite row, or a dump file that cannot be
+// written.
 ids_run_result run_ids(backend & be, const ids_run_options & o);
+
+// --- --parts-check: the prompt read in one step and in parts -----------------------------------------------------
+//
+// The check-modes row's CPU part (docs/qwen4moe/PARITY.md 3, the other engines' --parts-check): the --ids / --tokens
+// prompt read as one step of the backend, then again in parts of --parts tokens, must give the last row's logits bit
+// for bit and the same greedy tokens after it. Bit for bit is what the CPU lane promises (the same arithmetic
+// whatever the number of rows a step holds: tests/qwen4moe/test_cpu_lane.cpp); a lane that breaks it shows here
+// before a real prompt does. The two reads are separate sequences, one after the other.
+
+struct parts_check_options {
+    std::vector<int32_t> ids;            // the prompt (two ids at least)
+    int64_t              n_predict = 8;  // greedy tokens compared after the prompt (0: the row alone)
+    int64_t              parts     = 0;  // tokens a part; 0: 8 parts, each the prompt's length / 8
+};
+
+struct parts_check_result {
+    int64_t              steps_whole = 0;  // steps the one-step read took (1)
+    int64_t              steps_parts = 0;
+    int64_t              part        = 0;  // tokens a part
+    bool                 same_row    = false;
+    bool                 same_tokens = false;
+    double               max_diff    = 0.0;  // the largest |whole - parts| of the last row
+    std::vector<int32_t> tokens;             // the greedy tokens after the prompt (the whole read's)
+};
+
+// Throws q4::error: an empty or one-id prompt, a part size outside 1..(the prompt's length - 1), a non-finite row.
+parts_check_result run_parts_check(backend & be, const parts_check_options & o);
 
 // --- the logits' log-softmax (--ppl and --kld) -------------------------------------------------------------------
 //

@@ -125,6 +125,17 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
     ids_run_result      r;
     std::vector<float>  logits;
     std::string         row;
+    // the sampler of a sampled run: reset on the prompt, then one draw a token (q4_sampler.h); greedy runs never
+    // build one, so their bits are the ones they always were
+    std::unique_ptr<sampler> smp;
+    if (o.sampled) {
+        if (!(o.sp.temperature > 0.0f) || !std::isfinite(o.sp.temperature)) {
+            throw error("--temperature: a number above 0 is needed for a sampled run (0 or less is greedy)");
+        }
+        smp.reset(new sampler((int32_t) bi.n_vocab));
+        smp->reset(o.sp, o.seed);  // throws, naming the setting it cannot use
+        r.seed = o.seed;
+    }
     auto                check_and_dump = [&](int64_t at) {
         if (logits.size() != bi.n_vocab) {
             throw error("the backend gave " + std::to_string(logits.size()) + " logits for a vocabulary of " +
@@ -165,14 +176,22 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         be.append(seq, in, ao);
         check_and_dump((int64_t) o.ids.size());
         r.prompt_ms = ms_since(t0);
+        if (smp) {
+            smp->accept(o.ids.data(), o.ids.size());  // the prompt counts for the penalties, as in --serve
+        }
 
         const clk::time_point t1 = clk::now();
+        logprob_out lp;  // (its vectors keep their capacity: one sample a token allocates nothing)
         for (int64_t k = 0; k < o.n_predict; ++k) {
-            const int32_t tok = greedy_pick(logits.data(), bi.n_vocab);
+            const int32_t tok = smp ? smp->sample(logits.data(), &lp) : greedy_pick(logits.data(), bi.n_vocab);
             if (tok < 0) {
                 throw error("no finite logit to pick from");
             }
             r.out.push_back(tok);
+            if (smp) {
+                r.logprob.push_back(lp.logprob);
+                smp->accept(tok);
+            }
             if (is_end[(size_t) tok]) {
                 r.ended = true;
                 break;
@@ -197,6 +216,97 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         throw;
     }
     be.seq_free(seq);
+    return r;
+}
+
+parts_check_result run_parts_check(backend & be, const parts_check_options & o) {
+    const backend_info & bi = be.info();
+    const int64_t        n  = (int64_t) o.ids.size();
+    if (n < 2) {
+        throw error("--parts-check: --ids / --tokens needs two prompt ids at least");
+    }
+    if (o.n_predict < 0) {
+        throw error("--parts-check: -n must be 0 or more");
+    }
+    if (n > bi.n_ctx || o.n_predict > bi.n_ctx - n) {
+        throw error("--parts-check: the prompt's " + std::to_string(n) + " tokens and -n " +
+                    std::to_string(o.n_predict) + " do not fit the context of " + std::to_string(bi.n_ctx) +
+                    " positions");
+    }
+    for (size_t i = 0; i < o.ids.size(); ++i) {
+        if (o.ids[i] < 0 || (uint32_t) o.ids[i] >= bi.n_vocab) {
+            throw error("--parts-check: the id " + std::to_string(o.ids[i]) + " (number " + std::to_string(i + 1) +
+                        ") is outside the vocabulary (0.." + std::to_string(bi.n_vocab - 1) + ")");
+        }
+    }
+    parts_check_result r;
+    r.part = o.parts > 0 ? o.parts : std::max<int64_t>(1, n / 8);
+    if (r.part < 1 || r.part > n - 1) {
+        throw error("--parts-check: --parts " + std::to_string(r.part) + " is outside 1.." +
+                    std::to_string(n - 1) + " (a part of the prompt, and two parts at least)");
+    }
+
+    // one read: the prompt in one step (the backend's chunk is the whole prompt), then the greedy tokens after it
+    auto read = [&](int64_t chunk, int64_t & steps, std::vector<int32_t> & tokens, std::vector<float> & last) {
+        const int32_t seq = be.seq_new();
+        try {
+            std::vector<float> logits;
+            seq_input          in;
+            in.n      = n;
+            in.tokens = o.ids.data();
+            append_options ao;
+            ao.logits     = logits_mode::last;
+            ao.logits_out = &logits;
+            ao.chunk      = chunk;
+            be.append(seq, in, ao);
+            steps = (n + chunk - 1) / chunk;
+            if (logits.size() != bi.n_vocab) {
+                throw error("the backend gave " + std::to_string(logits.size()) + " logits for a vocabulary of " +
+                            std::to_string(bi.n_vocab));
+            }
+            // the row is compared bit for bit below: a NaN's bits compare equal to their own, so a non-finite row
+            // would pass the check as "the same" (run_ids refuses the same rows, and this is its error)
+            for (size_t i = 0; i < logits.size(); ++i) {
+                if (!std::isfinite(logits[i])) {
+                    throw error("non-finite logits (NaN or infinity) at position " + std::to_string(i));
+                }
+            }
+            for (int64_t k = 0; k < o.n_predict; ++k) {
+                const int32_t tok = greedy_pick(logits.data(), bi.n_vocab);
+                if (tok < 0) {
+                    throw error("--parts-check: no finite logit to pick from");
+                }
+                tokens.push_back(tok);
+                if (k + 1 == o.n_predict) {
+                    break;  // the last token is written, not read
+                }
+                seq_input one;
+                one.n      = 1;
+                one.tokens = &tok;
+                append_options ad;
+                ad.logits     = logits_mode::last;
+                ad.logits_out = &logits;
+                be.append(seq, one, ad);
+            }
+            last = logits;
+        } catch (...) {
+            be.seq_free(seq);
+            throw;
+        }
+        be.seq_free(seq);
+    };
+    std::vector<float>    whole_row, parts_row;
+    std::vector<int32_t>  whole_tokens, parts_tokens;
+    read(n, r.steps_whole, whole_tokens, whole_row);
+    read(r.part, r.steps_parts, parts_tokens, parts_row);
+    r.tokens       = whole_tokens;
+    r.same_tokens  = whole_tokens == parts_tokens;
+    r.same_row     = whole_row.size() == parts_row.size() &&
+                 std::memcmp(whole_row.data(), parts_row.data(), whole_row.size() * sizeof(float)) == 0;
+    for (size_t i = 0; i < whole_row.size() && i < parts_row.size(); ++i) {
+        const double d = (double) whole_row[i] - (double) parts_row[i];
+        r.max_diff     = std::max(r.max_diff, std::fabs(d));
+    }
     return r;
 }
 

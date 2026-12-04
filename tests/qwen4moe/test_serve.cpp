@@ -792,6 +792,25 @@ void test_cache() {
     reply m = e.ask(gen_line(4, head(p, 10), NO_END));
     check_answer(m, 10, 4, {END_A, END_B}, "a shorter prompt");
     CHECK(m.T == q4test::fake_greedy(head(p, 10), V, 4, no_end()));
+
+    // GEN cold=1 (prefix-reuse row): the same prompt again, read from token 0 - nothing is reused, no restore point
+    // is taken, and the tokens are the ones the cache gave (a measurement's cold request reads what a fresh start
+    // reads); the request after it reuses again (the cold run took no point, so it reads from 0 too)
+    c0          = e.be.computed;
+    reply cold  = e.ask(gen_line(16, p, "cold=1"));
+    check_answer(cold, p.size(), 16, {END_A, END_B}, "cold");
+    CHECKF(cold.T == head(ref, 16), "%s want %s", str(cold.T).c_str(), str(head(ref, 16)).c_str());
+    CHECKF(cold.reused() == 0, "reused %lld", (long long) cold.reused());
+    CHECKF(e.be.computed - c0 == (int64_t) p.size() + 15, "%lld appends", (long long) (e.be.computed - c0));
+    for (const std::string & line : cold.pp) {  // PP done n ms tok/s reused: nothing reused, every step
+        CHECKF(!line.empty() && line.compare(line.size() - 2, 2, " 0") == 0, "%s", line.c_str());
+    }
+    reply warm = e.ask(gen_line(16, p, NO_END));
+    CHECK(warm.T == head(ref, 16));
+    CHECKF(warm.reused() >= (int64_t) p.size() - 1, "reused %lld", (long long) warm.reused());
+    // a value that is not 0 or 1 is refused, naming the key
+    check_refused(e.ask(gen_line(2, p, "cold=2")), p.size(), "cold=2");
+    check_refused(e.ask(gen_line(2, p, "cold=x")), p.size(), "cold=x");
 }
 
 // cold: reuse off (MAYA_Q4_NO_REUSE at the start, or cold=1 on one request) - every prompt read from token 0,
@@ -1612,6 +1631,73 @@ void test_modes() {
     // the sequence is freed every time (a later run still gets one)
     x.dump_logits.clear();
     CHECK(!refused(x));
+    // sampled (--temperature and the other sampler flags): the same seed gives the same tokens; top_k = 1 is the
+    // greedy pick; a temperature of 0 is refused (a run without --temperature is the greedy one)
+    {
+        x.n_predict = 12;
+        x.end_ids.clear();
+        x.sampled        = true;
+        x.sp.temperature = 0.9f;
+        x.seed           = 12345;
+        const q4::ids_run_result a1 = q4::run_ids(be, x);
+        const q4::ids_run_result a2 = q4::run_ids(be, x);
+        CHECKF(a1.out == a2.out && a1.out.size() == 12, "%s / %s", str(a1.out).c_str(), str(a2.out).c_str());
+        CHECK(a1.seed == 12345 && a1.logprob.size() == a1.out.size());
+        for (const float lp : a1.logprob) {
+            CHECK(lp <= 0.0f && std::isfinite(lp));  // a log-probability: at most 1, never +inf
+        }
+        x.sp.top_k = 1;  // one token left: the most likely one, whatever the temperature
+        const q4::ids_run_result g = q4::run_ids(be, x);
+        CHECKF(g.out == head(ref, 12), "%s want %s", str(g.out).c_str(), str(head(ref, 12)).c_str());
+        q4::ids_run_options bad = x;
+        bad.sp.temperature      = 0.0f;
+        CHECK(refused(bad));
+        bad.sp.temperature    = 0.5f;
+        bad.sp.repeat_penalty = 0.0f;  // the sampler refuses it, naming the setting
+        CHECK(refused(bad));
+    }
+    // --parts-check: the prompt read in one step and in parts (the fake backend is exact in every shape, so the two
+    // reads must agree bit for bit and in the tokens after them); the readings it refuses
+    {
+        q4::parts_check_options pc;
+        pc.ids       = prompt_of(62, 24);
+        pc.n_predict = 6;
+        const q4::parts_check_result a = q4::run_parts_check(be, pc);
+        CHECK(a.steps_whole == 1 && a.steps_parts == 8 && a.part == 3);
+        CHECKF(a.same_row && a.same_tokens, "row %d tokens %d (diff %g)", (int) a.same_row, (int) a.same_tokens,
+               a.max_diff);
+        CHECK(a.max_diff == 0.0);
+        CHECK(a.tokens == head(q4test::fake_greedy(pc.ids, V, 6), 6));
+        pc.parts = 5;  // 5 parts of 5, the last one short
+        const q4::parts_check_result b = q4::run_parts_check(be, pc);
+        CHECK(b.steps_parts == 5 && b.part == 5 && b.same_row && b.same_tokens);
+        auto pc_refused = [&](q4::parts_check_options x) {
+            try {
+                q4::run_parts_check(be, x);
+            } catch (const q4::error &) {
+                return true;
+            }
+            return false;
+        };
+        pc.ids = {5};
+        CHECK(pc_refused(pc));
+        pc.ids   = prompt_of(63, 4);
+        pc.parts = 4;  // one part of the whole prompt: no comparison
+        CHECK(pc_refused(pc));
+        pc.parts = 0;
+        pc.n_predict = 4096;
+        CHECK(pc_refused(pc));
+        // a non-finite row is refused, also with -n 0: nothing is picked from it, and two NaN bit patterns would
+        // otherwise compare equal and pass the check as "the same bit for bit" (as run_ids refuses the same row)
+        {
+            const int64_t keep = be.nan_at;
+            pc.ids             = prompt_of(62, 24);
+            pc.n_predict       = 0;
+            be.nan_at          = (int64_t) pc.ids.size();
+            CHECK(pc_refused(pc));
+            be.nan_at = keep;
+        }
+    }
 }
 
 // PROTOCOL.md 3.2 starts=: the answer opens with one of the sequences (the server's openings_left rule): the greedy

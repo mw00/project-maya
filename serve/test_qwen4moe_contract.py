@@ -1033,6 +1033,21 @@ class Qwen4moeContract(unittest.TestCase):
         self.quit(proc, "MAYA_Q4_SNAPSHOT_MIB=0")
         self.assertIn("MAYA_Q4_SNAPSHOT_MIB=0", log_path.read_text(encoding="utf-8"))
 
+    def test_25b_cold(self):
+        """3.2 `cold` (the prefix-reuse row): the same prompt read from token 0 - DONE's reused is 0 - writes what
+        the cached read wrote, and the request after it reuses again; a value that is not 0 or 1 is refused."""
+        ref = self.reference()
+        self.check(self.gen(REF_N, self.keys()), self.prompt, REF_N)   # (the state: this prompt and an answer)
+        warm = self.gen(REF_N, self.keys())
+        self.assertGreater(self.check(warm, self.prompt, REF_N)["reused"], 0, "the same prompt reused nothing")
+        self.assertEqual(warm["T"], ref)
+        cold = self.gen(REF_N, self.keys("cold=1"))
+        self.assertEqual(self.check(cold, self.prompt, REF_N)["reused"], 0, "cold=1 reused the cache")
+        self.assertEqual(cold["T"], ref, "a cold read wrote other tokens")
+        self.assertGreater(self.check(self.gen(REF_N, self.keys()), self.prompt, REF_N)["reused"], 0,
+                           "the request after a cold one reused nothing")
+        self.assertTrue(self.gen(2, self.keys("cold=2"), allow_err=True)["ERR"], "cold=2 was not refused")
+
     def test_26_glm_flags(self):
         """11.27 [1.1] a config the Models page wrote for GLM's engine (its fallback for an engine it does not know):
         GLM's flags are taken with their value and ignored, one log line each; --prefill auto is 512-token steps."""

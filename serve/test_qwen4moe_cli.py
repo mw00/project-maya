@@ -51,6 +51,12 @@ def run(args, timeout: float = 300, stdin_text: str | None = None):
     return p.returncode, p.stdout, p.stderr
 
 
+def run_bytes(args, timeout: float = 300):
+    """(return code, stdout, stderr) with the streams as bytes: a test that compares the engine's bytes exactly."""
+    p = subprocess.run([ENGINE, *args], capture_output=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
 def keys_of(line: str) -> dict:
     return dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
 
@@ -251,6 +257,115 @@ class TheModel(unittest.TestCase):
         self.assertTrue(line.startswith("ids"), f"stdout does not start with 'ids': {out[:200]!r}")
         rest = line[len("ids"):].strip()
         return [int(x) for x in rest.split(",")] if rest else []
+
+    def test_32_sampler(self):
+        """standalone-run: --temperature samples, the same --seed gives the same tokens, --greedy and --top-k 1 are
+        the greedy run, and a run without a seed reports the one it drew."""
+        ids = self.prompt(12)
+        base = ["--model", GGUF, "--ids", ",".join(map(str, ids)), "-n", "12"]
+        rc, gout, gerr = run(base)
+        self.assertEqual(rc, 0, f"the greedy run: exit code {rc}: {gerr[-600:]}")
+        greedy = self.ids_of(gout)
+        rc, out, err = run([*base, "--temperature", "0.8", "--seed", "424242"])
+        self.assertEqual(rc, 0, f"--temperature exit code {rc}: {err[-600:]}")
+        sampled = self.ids_of(out)
+        self.assertEqual(len(sampled), 12, f"a sampled run wrote {len(sampled)} of 12: {err[-300:]!r}")
+        self.assertIn("temperature 0.8, seed 424242", err, err[-400:])
+        rc, out2, _ = run([*base, "--temperature", "0.8", "--seed", "424242"])
+        self.assertEqual(out2, out, "the same seed and prompt gave different tokens")
+        # the greedy ways out: --greedy (whatever the temperature) and --top-k 1 (one token to draw from)
+        rc, out, err = run([*base, "--temperature", "0.8", "--seed", "424242", "--greedy"])
+        self.assertEqual((rc, self.ids_of(out)), (0, greedy), f"--greedy is not the greedy run: {err[-300:]!r}")
+        rc, out, err = run([*base, "--temperature", "0.8", "--seed", "7", "--top-k", "1"])
+        self.assertEqual((rc, self.ids_of(out)), (0, greedy), f"--top-k 1 is not the greedy run: {err[-300:]!r}")
+        # no --seed: one is drawn and reported, and it repeats the run
+        rc, out, err = run([*base, "--temperature", "0.8"])
+        self.assertEqual(rc, 0, err[-600:])
+        m = re.search(r"; temperature 0\.8, seed (\d+)", err)
+        if m is None:
+            self.fail(f"a sampled run without --seed reports no seed: {err[-400:]!r}")
+        rc, out2, _ = run([*base, "--temperature", "0.8", "--seed", m.group(1)])
+        self.assertEqual((rc, out2), (0, out), "the reported seed does not repeat the run")
+        # a seed of any length is taken modulo 2^64, as GEN's seed= is (never saturated at the largest value)
+        rc, out, err = run([*base, "--temperature", "0.8", "--seed", "123456789012345678901234567890"])
+        self.assertEqual(rc, 0, f"a long --seed exit code {rc}: {err[-300:]!r}")
+        self.assertIn("seed 14083847773837265618", err, err[-400:])
+        rc, out2, _ = run([*base, "--temperature", "0.8", "--seed", "14083847773837265618"])
+        self.assertEqual((rc, out2), (0, out), "the seed is not taken modulo 2^64")
+        # --repeatable promises the same bits on every run: a sampled run that would draw its seed is refused
+        rc, out, err = run([*base, "--temperature", "0.8", "--repeatable"])
+        self.assertEqual((rc, out), (2, ""), f"--repeatable with a drawn seed must exit 2: {rc} {err[-200:]!r}")
+        self.assertIn("needs --seed", err, err[-300:])
+        rc, out, err = run([*base, "--temperature", "0.8", "--seed", "11", "--repeatable"])
+        self.assertEqual(rc, 0, f"--repeatable with --seed: exit code {rc}: {err[-300:]!r}")
+        # a key the sampler refuses, and a flag that belongs to a run: exit 2 or 1, nothing on stdout
+        rc, out, err = run([*base, "--seed", "-1"])
+        self.assertEqual((rc, out), (2, ""), f"a signed --seed must exit 2: {rc} {err[-200:]!r}")
+        # the sampler flags belong to --ids / --tokens, not to --serve
+        rc, out, err = run(["--serve", "--model", GGUF, "--temperature", "0.8"], stdin_text="QUIT\n")
+        self.assertEqual((rc, out), (2, ""), f"--temperature with --serve must exit 2: {rc} {err[-200:]!r}")
+
+    def test_33_print_text(self):
+        """standalone-run: --print-text writes the text on stdout and the ids on stderr, the bytes being the pieces
+        serve/qwen4_tokenizer.py gives for the same ids; --no-stop does not end at an end id."""
+        from serve.qwen4_tokenizer import load_tokenizer
+
+        ids = self.prompt(12)
+        base = ["--model", GGUF, "--ids", ",".join(map(str, ids)), "-n", "8"]
+        # the streams as bytes: a decode with errors="replace" would turn a wrong byte in an invalid-UTF-8 position
+        # into U+FFFD on both sides and hide it
+        rc, out, errb = run_bytes([*base, "--temperature", "0.7", "--seed", "99", "--print-text"])
+        err = errb.decode("utf-8", "replace")
+        self.assertEqual(rc, 0, f"--print-text exit code {rc}: {err[-600:]}")
+        self.assertFalse(out.startswith(b"ids "), "stdout is still the line of ids")
+        lines = [x for x in err.splitlines() if x.startswith("ids ")]
+        self.assertEqual(len(lines), 1, f"stderr has no line of ids: {err[-400:]!r}")
+        got = [int(x) for x in lines[0][len("ids "):].split(",")]
+        tok = load_tokenizer(GGUF)
+        if tok is None:
+            self.fail(f"serve/qwen4_tokenizer.py does not load {GGUF}")
+        want = b"".join(tok.piece(t, True) for t in got)
+        if tok.add_space_prefix and want.startswith(b" "):
+            want = want[1:]
+        self.assertEqual(out, want + b"\n", f"the text is not the bytes of the pieces of {got}: {out!r} vs {want!r}")
+        # --no-stop: an end id that the run would stop at is written over instead
+        rc, out, err = run(base)
+        first = self.ids_of(out)[0]
+        stopped = run(["--model", GGUF, "--ids", ",".join(map(str, ids)), "-n", "8", "--eos", str(first)])
+        self.assertEqual(stopped[0], 0, stopped[2][-400:])
+        self.assertEqual(self.ids_of(stopped[1]), [first], f"an end id did not end the run: {stopped[2][-300:]!r}")
+        self.assertIn("ended at an end id", stopped[2])
+        nostop = run(["--model", GGUF, "--ids", ",".join(map(str, ids)), "-n", "8", "--eos", str(first), "--no-stop"])
+        self.assertEqual(nostop[0], 0, nostop[2][-400:])
+        self.assertEqual(self.ids_of(nostop[1]), self.ids_of(out), "--no-stop changed the tokens")
+        self.assertEqual(len(self.ids_of(nostop[1])), 8, "--no-stop stopped early")
+        self.assertIn("-n reached (--no-stop)", nostop[2])
+
+    def test_34_parts_check(self):
+        """check-modes: --parts-check reads the prompt in one step and again in parts; the last row and the tokens
+        after it are the same bit for bit, and a part size the prompt cannot be cut into is refused."""
+        ids = self.prompt(40)
+        base = ["--model", GGUF, "--ids", ",".join(map(str, ids)), "-n", "4"]
+        rc, out, err = run([*base, "--parts-check"])
+        self.assertEqual(rc, 0, f"--parts-check exit code {rc}: {err[-600:]}")
+        self.assertRegex(out, r"^parts-check: 40 prompt tokens read in 1 step and in 8 parts of 5: the last row is "
+                              r"the same bit for bit \(largest difference 0\), the 4 tokens after it the same: ")
+        # the tokens it reports are the ones a plain run writes
+        rc2, plain, err2 = run(base)
+        self.assertEqual(rc2, 0, f"the plain run: {err2[-400:]}")
+        self.assertEqual([int(x) for x in out.rstrip().rsplit(": ", 1)[1].split(",")], self.ids_of(plain))
+        rc, out, err = run([*base, "--parts-check", "--parts", "3"])
+        self.assertEqual(rc, 0, f"--parts 3 exit code {rc}: {err[-400:]}")
+        self.assertIn("in 14 parts of 3", out, out[:200])
+        # a part of the whole prompt: refused (the check needs two reads)
+        rc, out, err = run([*base, "--parts-check", "--parts", "40"])
+        self.assertEqual((rc, out), (1, ""), f"--parts 40 must be refused: {rc} {err[-300:]!r}")
+        self.assertIn("outside 1..39", err, err[-300:])
+        # --parts alone, and --parts-check with a sampler flag: a command line of their own
+        rc, out, err = run([*base, "--parts", "4"])
+        self.assertEqual((rc, out), (2, ""), f"--parts alone must exit 2: {rc} {err[-200:]!r}")
+        rc, out, err = run([*base, "--parts-check", "--temperature", "0.5"])
+        self.assertEqual((rc, out), (2, ""), f"--parts-check with --temperature must exit 2: {rc} {err[-200:]!r}")
 
 
 class Served(unittest.TestCase):

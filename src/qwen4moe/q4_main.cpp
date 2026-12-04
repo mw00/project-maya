@@ -35,6 +35,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -272,6 +273,18 @@ struct args {
     int64_t              n_predict  = 16;
     std::string          dump_logits;
     bool                 repeatable = false;
+    // the one-shot run's sampler (q4_sampler.h): --temperature, --top-p, --top-k, --min-p, --seed, --greedy,
+    // --print-text, --no-stop
+    q4::sampling_params  sp;
+    float                temperature = 0.0f;  // <= 0: greedy (a run without the flags is greedy, as it always was)
+    bool                 temperature_given = false;
+    bool                 greedy        = false;  // --greedy: greedy whatever --temperature says
+    bool                 seed_given    = false;
+    uint64_t             seed          = 0;
+    bool                 print_text    = false;  // --print-text: the written tokens' text on stdout
+    bool                 no_stop       = false;  // --no-stop: the end ids do not end the run
+    bool                 parts_check   = false;  // --parts-check: the prompt read in one step and in parts
+    int64_t              parts         = 0;      // --parts: tokens a part (0: eight parts)
     // the measurements of q4_modes: --ppl FILE, --kld FILE [--kld-save OUT] [--chunks N], --bench-lane [LAYER]
     std::string ppl;
     std::string kld;
@@ -345,7 +358,19 @@ const char * const USAGE =
     "  -n, --n-predict N        tokens a one-shot run writes (default 16; 0: only read the prompt)\n"
     "  --dump-logits F          with --ids / --tokens: every logit row a token is picked from, to F (int32 n_vocab,\n"
     "                           int32 0, then the rows as float32, little-endian), to compare two builds bit for bit\n"
-    "  --repeatable             the same bits on every run, start and backend lane (the CPU backend always is)\n"
+    "  --temperature T          with --ids / --tokens: sample with T instead of picking the largest logit (T > 0; the\n"
+    "                           chain is GEN's, q4_sampler.h; default 0: greedy)\n"
+    "  --top-p P, --top-k N, --min-p P   the sampler's nucleus, top-k and min-p (GEN's keys; default: off)\n"
+    "  --seed N                 the sampled run's seed: decimal digits (default: one drawn and reported on stderr)\n"
+    "  --greedy                 with --ids / --tokens: the largest logit whatever --temperature says\n"
+    "  --print-text             with --ids / --tokens: the written tokens' text on stdout, the line of ids on stderr\n"
+    "  --no-stop                with --ids / --tokens: the end ids do not end the run (all -n tokens are written)\n"
+    "  --parts-check            with --ids / --tokens: read the prompt in one step, then again in parts of --parts\n"
+    "                           tokens: the last row must be the same bit for bit and the -n tokens after it the\n"
+    "                           same (exit code 1 when they are not; the check-modes row)\n"
+    "  --parts N                with --parts-check: tokens a part (default: the prompt's length / 8)\n"
+    "  --repeatable             the same bits on every run, start and backend lane (the CPU backend always is); a\n"
+    "                           sampled run needs --seed with it (a drawn seed would differ)\n"
     "  --ppl FILE               perplexity: one sequence a line (token ids separated by commas or white space), each\n"
     "                           id from the second on scored against the row before it; a total line on stdout\n"
     "  --kld FILE               KL divergence against a reference logits file (a --kl-divergence-base file: \"_logits_\",\n"
@@ -499,6 +524,54 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.dump_logits) || a.dump_logits.empty()) {
                 return "--dump-logits needs a file";
             }
+        } else if (f == "--temperature" || f == "--top-p" || f == "--min-p") {
+            // the same readings --serve gives these keys (PROTOCOL.md 3.2): a finite number, nothing else
+            char * end = nullptr;
+            if (!value(v)) {
+                return f + " needs a number";
+            }
+            const float x = std::strtof(v.c_str(), &end);
+            if (end != v.c_str() + v.size() || !std::isfinite(x)) {
+                return f + " needs a finite number";
+            }
+            if (f == "--temperature") {
+                a.temperature       = x;
+                a.temperature_given = true;
+            } else if (f == "--top-p") {
+                a.sp.top_p = x;
+            } else {
+                a.sp.min_p = x;
+            }
+        } else if (f == "--top-k") {
+            // a whole number of any length, saturated like the protocol's (past int32: off)
+            if (!value(v) || !to_int(v, INT32_MIN, INT32_MAX, n)) {
+                return "--top-k needs a whole number (0: off)";
+            }
+            a.sp.top_k = (int32_t) n;
+        } else if (f == "--seed") {
+            // decimal digits only, any number of them, modulo 2^64: the protocol's reading of GEN's seed= (the loop
+            // of q4_serve.cpp's to_seed; strtoull would saturate at the largest value instead of wrapping)
+            if (!value(v) || v.empty() || v.find_first_not_of("0123456789") != std::string::npos) {
+                return "--seed needs decimal digits (an unsigned number)";
+            }
+            a.seed = 0;
+            for (const char c : v) {
+                a.seed = a.seed * 10u + (uint64_t) (c - '0');
+            }
+            a.seed_given = true;
+        } else if (f == "--greedy") {
+            a.greedy = true;
+        } else if (f == "--print-text") {
+            a.print_text = true;
+        } else if (f == "--no-stop") {
+            a.no_stop = true;
+        } else if (f == "--parts-check") {
+            a.parts_check = true;
+        } else if (f == "--parts") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
+                return "--parts needs a number of tokens from 1 up";
+            }
+            a.parts = n;
         } else if (f == "--ppl") {
             if (!value(a.ppl) || a.ppl.empty()) {
                 return "--ppl needs a file of sequences (a line of token ids each)";
@@ -683,6 +756,132 @@ std::string ids_and_texts(const std::vector<int32_t> & ids, const q4::vocab_fact
     return s.empty() ? std::string("none") : s;
 }
 
+// --- --print-text: the run's text -----------------------------------------------------------------------------------
+//
+// The GPT-2 byte-level alphabet every Qwen vocabulary uses, run backwards: a normal token is a run of characters that
+// each stand for one byte (the printable ones as themselves, the other 68 as U+0100.. in byte order). That is
+// llama_token_to_piece at c1ba741d (src/llama-vocab.cpp) written for this engine: a control, unknown or user-defined
+// token is its own text (a special token is not a byte string), an unused one has none, and a character outside the
+// map becomes llama.cpp's "[UNK_BYTE_0x<the code point's bytes in hex><the token>]". The pieces are joined without
+// llama_detokenize's clean-up passes, which a Qwen4 vocabulary turns off (tokenizer.ggml.clean_spaces false) and the
+// server's own tokenizer (serve/qwen4_tokenizer.py) does the same way.
+const std::map<uint32_t, uint8_t> & byte_level_inverse() {
+    static const std::map<uint32_t, uint8_t> inv = [] {
+        std::vector<int> bs;
+        for (int b = '!'; b <= '~'; ++b) {
+            bs.push_back(b);
+        }
+        for (int b = 0xA1; b <= 0xAC; ++b) {
+            bs.push_back(b);
+        }
+        for (int b = 0xAE; b <= 0xFF; ++b) {
+            bs.push_back(b);
+        }
+        std::vector<uint32_t> cs(bs.begin(), bs.end());  // the printable ones stand for themselves
+        int                   n = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+                bs.push_back(b);
+                cs.push_back(256u + (uint32_t) n);  // the other 68, in byte order
+                ++n;
+            }
+        }
+        std::map<uint32_t, uint8_t> m;
+        for (size_t i = 0; i < bs.size(); ++i) {
+            m[cs[i]] = (uint8_t) bs[i];
+        }
+        return m;
+    }();
+    return inv;
+}
+
+std::string utf8_of(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back((char) cp);
+    } else if (cp < 0x800) {
+        s.push_back((char) (0xC0 | (cp >> 6)));
+        s.push_back((char) (0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        s.push_back((char) (0xE0 | (cp >> 12)));
+        s.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back((char) (0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back((char) (0xF0 | (cp >> 18)));
+        s.push_back((char) (0x80 | ((cp >> 12) & 0x3F)));
+        s.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back((char) (0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+// One token's text as its bytes. A token whose text is not UTF-8 (no Qwen vocabulary has one) is kept as it reads.
+std::string piece_of(const std::string & text) {
+    std::string out;
+    size_t      i = 0;
+    while (i < text.size()) {
+        const unsigned char c   = (unsigned char) text[i];
+        const int           len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (len == 0 || i + (size_t) len > text.size()) {
+            out.push_back((char) c);
+            ++i;
+            continue;
+        }
+        uint32_t cp = len == 1 ? (uint32_t) c : (uint32_t) (c & (0xFF >> (len + 1)));
+        bool     ok = true;
+        for (int k = 1; k < len; ++k) {
+            const unsigned char cc = (unsigned char) text[i + (size_t) k];
+            if ((cc >> 6) != 2) {
+                ok = false;
+                break;
+            }
+            cp = (cp << 6) | (uint32_t) (cc & 0x3F);
+        }
+        if (!ok) {
+            out.push_back((char) c);
+            ++i;
+            continue;
+        }
+        const auto it = byte_level_inverse().find(cp);
+        if (it != byte_level_inverse().end()) {
+            out.push_back((char) it->second);
+        } else {
+            static const char * hex = "0123456789abcdef";
+            std::string         h;
+            for (const char b : utf8_of(cp)) {
+                h.push_back(hex[((unsigned char) b) >> 4]);
+                h.push_back(hex[((unsigned char) b) & 0xF]);
+            }
+            out += "[UNK_BYTE_0x" + h + text + "]";  // (llama.cpp's: the whole token, not the one character)
+        }
+        i += (size_t) len;
+    }
+    return out;
+}
+
+// These ids' pieces joined. token_type is tokenizer.ggml.token_type when the file has it (1 normal, 2 unknown,
+// 3 control, 4 user-defined, 5 unused, 6 byte; missing: normal). add_space_prefix (tokenizer.ggml.add_space_prefix,
+// false when absent) drops the first piece's leading space, as llama_detokenize does.
+std::string text_of_ids(const std::vector<int32_t> & ids, const q4::vocab_facts & v,
+                        const std::vector<int32_t> & token_type, bool add_space_prefix) {
+    std::string out;
+    for (const int32_t id : ids) {
+        if (id < 0 || (size_t) id >= v.tokens.size()) {
+            continue;
+        }
+        const int32_t t = (size_t) id < token_type.size() ? token_type[(size_t) id] : 1;
+        if (t == 5) {
+            continue;
+        }
+        std::string p = (t == 2 || t == 3 || t == 4) ? v.tokens[(size_t) id] : piece_of(v.tokens[(size_t) id]);
+        if (out.empty() && add_space_prefix && !p.empty() && p[0] == ' ') {
+            p.erase(0, 1);
+        }
+        out += p;
+    }
+    return out;
+}
+
 std::string id_list(const std::vector<int32_t> & v) {
     std::string s;
     for (size_t i = 0; i < v.size(); ++i) {
@@ -810,8 +1009,32 @@ int run(int argc, char ** argv) {
     if (!a.dump_logits.empty() && !a.ids_mode) {
         return fail("--dump-logits goes with --ids or --tokens", 2);
     }
+    // the one-shot run's sampler: --serve and the measurements have their own (GEN's keys, the model's)
+    if (!a.ids_mode && (a.temperature_given || a.seed_given || a.greedy || a.print_text || a.no_stop ||
+                        a.sp.top_k != 0 || a.sp.top_p != 1.0f || a.sp.min_p != 0.0f)) {
+        return fail("--temperature, --top-p, --top-k, --min-p, --seed, --greedy, --print-text and --no-stop go with "
+                    "--ids or --tokens (--serve takes the sampler keys on its GEN lines)",
+                    2);
+    }
 
-    // --encode-image: one picture through the vision tower, which reads no text model at all
+    // check-modes: --parts-check reads the prompt twice, greedy; --parts sets a part's size
+    if (a.parts_check && !a.ids_mode) {
+        return fail("--parts-check goes with --ids or --tokens (the prompt it reads)", 2);
+    }
+    if (a.parts > 0 && !a.parts_check) {
+        return fail("--parts goes with --parts-check", 2);
+    }
+    if (a.parts_check && (!a.dump_logits.empty() || a.temperature_given || a.seed_given || a.greedy ||
+                          a.print_text || a.no_stop || a.sp.top_k != 0 || a.sp.top_p != 1.0f ||
+                          a.sp.min_p != 0.0f)) {
+        return fail("--parts-check compares greedy reads of the prompt: not with --dump-logits, --print-text, "
+                    "--no-stop or the sampler flags",
+                    2);
+    }
+    // --repeatable is the promise of the same bits on every run: a sampled run whose seed is drawn cannot keep it
+    if (a.repeatable && a.ids_mode && a.temperature > 0.0f && !a.greedy && !a.seed_given) {
+        return fail("--repeatable: a sampled run needs --seed (a seed drawn here is not the same on two runs)", 2);
+    }
     if (!a.encode_image.empty()) {
         if (a.dump_image.empty()) {
             return fail("--encode-image needs --dump-image OUT (the rows it gives)", 2);
@@ -1259,28 +1482,83 @@ int run(int argc, char ** argv) {
         }
     }
 
+    if (a.ids_mode && a.parts_check) {
+        q4::parts_check_options po;
+        po.ids       = a.ids;
+        po.n_predict = a.n_predict;
+        po.parts     = a.parts;
+        try {
+            const q4::parts_check_result r = q4::run_parts_check(*be, po);
+            std::string                  toks;
+            for (size_t i = 0; i < r.tokens.size(); ++i) {
+                toks += (i ? "," : "") + std::to_string(r.tokens[i]);
+            }
+            const bool ok = r.same_row && r.same_tokens;
+            std::cout << strf("parts-check: %zu prompt tokens read in %lld step and in %lld part%s of %lld: the last "
+                              "row %s (largest difference %g), the %zu tokens after it %s%s\n",
+                              a.ids.size(), (long long) r.steps_whole, (long long) r.steps_parts,
+                              r.steps_parts == 1 ? "" : "s", (long long) r.part,
+                              r.same_row ? "is the same bit for bit" : "DIFFERS",
+                              r.same_row ? 0.0 : r.max_diff, r.tokens.size(),
+                              r.same_tokens ? "the same" : "DIFFER", toks.empty() ? "" : (": " + toks).c_str());
+            std::cout.flush();
+            if (!std::cout) {
+                return fail("stdout cannot be written", 1);
+            }
+            if (!ok) {
+                return 1;  // the check failed: the difference is on the line above
+            }
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
+    }
     if (a.ids_mode) {
         q4::ids_run_options io;
         io.ids         = a.ids;
         io.n_predict   = a.n_predict;
-        io.end_ids     = ends;
+        io.end_ids     = a.no_stop ? std::vector<int32_t>{} : ends;
         io.chunk       = a.prefill_chunk;
         io.dump_logits = a.dump_logits;
         io.cvec        = cvec_loaded;
         io.ablate      = ablate_loaded && a.ablate_default;
+        // --temperature above 0 samples, --greedy picks the largest logit whatever --temperature says; without a
+        // --seed a sampled run draws one and reports it, so a run can be repeated (a greedy run has no seed)
+        io.sampled = a.temperature > 0.0f && !a.greedy;
+        io.sp      = a.sp;
+        if (io.sampled) {
+            io.sp.temperature = a.temperature;
+            io.seed           = a.seed_given ? a.seed : q4::sampler::entropy_seed();
+        }
+        std::vector<int32_t> token_type;  // --print-text: tokenizer.ggml.token_type, when the file has it
+        bool                 space_prefix = false;
+        if (a.print_text) {
+            m->file().get_arr("tokenizer.ggml.token_type", token_type);
+            m->file().get("tokenizer.ggml.add_space_prefix", space_prefix);
+        }
         try {
             const q4::ids_run_result r = q4::run_ids(*be, io);
             std::string              line = "ids ";
             for (size_t i = 0; i < r.out.size(); ++i) {
                 line += (i ? "," : "") + std::to_string(r.out[i]);
             }
-            std::cout << line << "\n";
+            if (a.print_text) {
+                // the text on stdout (it is what a run is for), the line of ids a tool reads on stderr
+                std::cout << text_of_ids(r.out, vf, token_type, space_prefix) << "\n";
+                std::cerr << line << "\n";
+            } else {
+                std::cout << line << "\n";
+            }
             std::cout.flush();
-            say(strf("maya-qwen4moe: %s: prompt %zu tokens in %.1f ms; %zu tokens written in %.1f ms (%s)%s",
+            say(strf("maya-qwen4moe: %s: prompt %zu tokens in %.1f ms; %zu tokens written in %.1f ms (%s)%s%s%s",
                      a.ids_flag.c_str(), a.ids.size(), r.prompt_ms, r.out.size(), r.decode_ms,
-                     r.ended ? "ended at an end id" : "-n reached",
+                     r.ended ? "ended at an end id" : a.no_stop ? "-n reached (--no-stop)" : "-n reached",
+                     io.sampled ? strf("; temperature %g, seed %llu", (double) io.sp.temperature,
+                                       (unsigned long long) r.seed).c_str()
+                                : "",
                      a.dump_logits.empty() ? "" : strf("; %lld rows to %s", (long long) r.rows,
-                                                       a.dump_logits.c_str()).c_str()));
+                                                       a.dump_logits.c_str()).c_str(),
+                     a.print_text ? "; the text on stdout" : ""));
             if (!std::cout) {
                 return fail("stdout cannot be written", 1);
             }

@@ -210,8 +210,7 @@ and `/health`.
 - the networked part server;
 - the mixed AMD + NVIDIA helper GPU;
 - the aarch64 and ppc64le CPU lanes;
-- the check modes of plan 3A that are not here yet: `--ppl` and `--kld`, `--multi-check`, `--parts-check` and
-  `--marks-check`, `--spec-eval`, `--pack-info`, `--bench-lane`;
+- the check modes of plan 3A that are not here yet: `--multi-check`, `--marks-check` and `--spec-eval`, `--pack-info`;
 - drafting and pictures on Intel GPUs.
 
 **Also not on this branch:**
