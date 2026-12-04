@@ -854,6 +854,8 @@ struct Model::Impl {
     // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
     // 4 to 16 GB (8 when the RAM is not known)
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB"))
+            return std::max(0.0, std::atof(h)) * (1u << 30);
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
     }
