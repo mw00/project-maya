@@ -23,6 +23,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -271,26 +272,87 @@ std::string gguf_tensor::shape_str() const {
 // ---------------------------------------------------------------------------------------------------------------
 // file mapping
 
+#ifdef _WIN32
+// a UTF-8 path as UTF-16 for the wide Win32 calls; empty when it does not convert
+static std::wstring widen(const std::string & path) {
+    const int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wn <= 0) {
+        return std::wstring();
+    }
+    std::wstring w((size_t) wn, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], wn);
+    w.resize((size_t) wn - 1);  // drop the terminator the count includes
+    return w;
+}
+
+// UTF-16 to UTF-8; empty when it does not convert
+static std::string narrow(const wchar_t * w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) {
+        return std::string();
+    }
+    std::string s((size_t) n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
+    s.resize((size_t) n - 1);
+    return s;
+}
+
+// a Win32 error code in words, as strerror gives a POSIX one: the common ones in fixed words, others as the system
+// says them, with the code
+static std::string win_error(unsigned long e) {
+    std::string what;
+    switch (e) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND: what = "no such file or directory"; break;
+        case ERROR_ACCESS_DENIED: what = "access denied"; break;
+        case ERROR_SHARING_VIOLATION: what = "the file is in use by another program"; break;
+        default: {
+            wchar_t * buf = nullptr;
+            const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                               FORMAT_MESSAGE_IGNORE_INSERTS,
+                                           nullptr, (DWORD) e, 0, (LPWSTR) &buf, 0, nullptr);
+            if (n > 0 && buf) {
+                what = narrow(buf);
+                while (!what.empty() && (what.back() == '\n' || what.back() == '\r' || what.back() == ' ' ||
+                                         what.back() == '.')) {
+                    what.pop_back();
+                }
+            }
+            if (buf) {
+                LocalFree(buf);
+            }
+            break;
+        }
+    }
+    return (what.empty() ? std::string("error") : what) + fmt(" (Windows error %lu)", e);
+}
+#endif
+
 class mapped_file {
 public:
     explicit mapped_file(const std::string & path) : path_(path) {
 #ifdef _WIN32
-        const int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-        if (wn <= 0) {
+        const std::wstring wpath = widen(path);
+        if (wpath.empty()) {
             throw error("cannot convert the path to UTF-16: " + path);
         }
-        std::wstring wpath((size_t) wn, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wn);
+        // CreateFileW refuses a directory with "access denied": say what it is instead
+        const DWORD attr = GetFileAttributesW(wpath.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            throw error(path + " is a directory, not a GGUF file");
+        }
         file_ = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
+            const DWORD e = GetLastError();
             file_ = nullptr;
-            throw error("cannot open " + path + fmt(" (Windows error %lu)", (unsigned long) GetLastError()));
+            throw error("cannot open " + path + ": " + win_error(e));
         }
         LARGE_INTEGER sz;
         if (!GetFileSizeEx(file_, &sz)) {
+            const DWORD e = GetLastError();
             close();
-            throw error("cannot read the size of " + path);
+            throw error("cannot read the size of " + path + ": " + win_error(e));
         }
         size_ = (uint64_t) sz.QuadPart;
         if (size_ == 0) {
@@ -299,13 +361,15 @@ public:
         }
         mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!mapping_) {
+            const DWORD e = GetLastError();
             close();
-            throw error("cannot map " + path + fmt(" (Windows error %lu)", (unsigned long) GetLastError()));
+            throw error("cannot map " + path + ": " + win_error(e));
         }
         addr_ = (uint8_t *) MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0);
         if (!addr_) {
+            const DWORD e = GetLastError();
             close();
-            throw error("cannot map a view of " + path + fmt(" (Windows error %lu)", (unsigned long) GetLastError()));
+            throw error("cannot map a view of " + path + ": " + win_error(e));
         }
 #else
         fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -317,6 +381,10 @@ public:
             const std::string e = std::strerror(errno);
             close();
             throw error("cannot stat " + path + ": " + e);
+        }
+        if (S_ISDIR(st.st_mode)) {
+            close();
+            throw error(path + " is a directory, not a GGUF file");
         }
         size_ = (uint64_t) st.st_size;
         if (size_ == 0) {
@@ -383,51 +451,36 @@ private:
 // ---------------------------------------------------------------------------------------------------------------
 // parsing
 
-gguf_model_file::~gguf_model_file() = default;
+const char * const k_ple_table_tensor = "per_layer_token_embd.weight";
 
-std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path) {
-    std::unique_ptr<gguf_model_file> f(new gguf_model_file());
-    f->path_ = path;
-    f->parse_part(0, path, true);
+namespace {
 
-    uint32_t n_split = 1;
-    if (const gguf_kv * kv = f->kv("split.count")) {
-        n_split = int_as<uint32_t>(*kv, "split.count");
-    }
-    if (n_split > 1) {
-        uint32_t split_no = 0;
-        if (const gguf_kv * kv = f->kv("split.no")) {
-            split_no = int_as<uint32_t>(*kv, "split.no");
-        }
-        if (split_no != 0) {
-            throw error(path + " is part " + std::to_string(split_no + 1) + " of a split model: open part 1");
-        }
-        // "<prefix>-00001-of-0000N.gguf"
-        const std::string tail = fmt("-%05u-of-%05u.gguf", 1u, n_split);
-        if (path.size() <= tail.size() || path.compare(path.size() - tail.size(), tail.size(), tail) != 0) {
-            throw error(path + " says it is split in " + std::to_string(n_split) +
-                        " parts, but its name does not end in " + tail);
-        }
-        const std::string prefix = path.substr(0, path.size() - tail.size());
-        for (uint32_t i = 1; i < n_split; ++i) {
-            f->parse_part(i, prefix + fmt("-%05u-of-%05u.gguf", i + 1, n_split), false);
-        }
-        uint64_t want = 0;
-        if (const gguf_kv * kv = f->kv("split.tensors.count")) {
-            want = int_as<uint64_t>(*kv, "split.tensors.count");
-            if (want != f->tensors_.size()) {
-                throw error(fmt("%s: the split model lists %" PRIu64 " tensors, its parts hold %zu", path.c_str(), want,
-                                f->tensors_.size()));
+// one GGUF file, parsed: its metadata and its tensor directory, the tensors pointing into its mapping
+struct parsed_file {
+    std::unique_ptr<mapped_file> mf;
+    std::string                  path;
+    uint32_t                     version = 0;
+    std::vector<gguf_kv>         kvs;
+    std::vector<gguf_tensor>     tensors;
+
+    const gguf_kv * kv(const std::string & key) const {
+        for (const gguf_kv & k : kvs) {
+            if (k.key == key) {
+                return &k;
             }
         }
+        return nullptr;
     }
-    return f;
-}
+    // a PLE table file (convert_hf_to_gguf.py --ple-only): one tensor, the per-layer token embedding table
+    bool is_ple_only() const { return tensors.size() == 1 && tensors[0].name == k_ple_table_tensor; }
+    bool has_split_keys() const { return kv("split.no") || kv("split.count") || kv("split.tensors.count"); }
+};
 
-void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, bool first) {
-    parts_.push_back(std::make_unique<mapped_file>(path));
-    const mapped_file & mf = *parts_.back();
-    file_bytes_ += mf.size();
+parsed_file parse_file(const std::string & path) {
+    parsed_file pf;
+    pf.path = path;
+    pf.mf   = std::make_unique<mapped_file>(path);
+    const mapped_file & mf = *pf.mf;
 
     cursor c(mf.data(), mf.size(), path);
     const uint32_t magic = c.rd<uint32_t>("magic");
@@ -442,9 +495,7 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
         // a big-endian file reads as a huge version number
         throw error(path + fmt(" has GGUF version %u (supported: 2 and 3; big-endian files are not supported)", version));
     }
-    if (first) {
-        version_ = version;
-    }
+    pf.version = version;
     const uint64_t n_tensors = c.rd<uint64_t>("tensor count");
     const uint64_t n_kv      = c.rd<uint64_t>("key count");
     if (n_tensors > k_max_tensors || n_kv > k_max_kv) {
@@ -452,8 +503,8 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
     }
 
     uint32_t alignment = 32;
-    std::vector<gguf_kv> part_kvs;
-    part_kvs.reserve((size_t) n_kv);
+    std::unordered_map<std::string, size_t> seen;
+    pf.kvs.reserve((size_t) n_kv);
     for (uint64_t k = 0; k < n_kv; ++k) {
         gguf_kv kv;
         kv.key  = c.str("key name");
@@ -508,32 +559,14 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
             }
             alignment = a;
         }
-        part_kvs.push_back(std::move(kv));
+        if (!seen.emplace(kv.key, pf.kvs.size()).second) {
+            throw error(path + ": duplicate key " + kv.key);
+        }
+        pf.kvs.push_back(std::move(kv));
     }
 
-    if (first) {
-        for (gguf_kv & kv : part_kvs) {
-            if (kv_index_.count(kv.key)) {
-                throw error(path + ": duplicate key " + kv.key);
-            }
-            kv_index_[kv.key] = kvs_.size();
-            kvs_.push_back(std::move(kv));
-        }
-    } else {
-        // the later parts carry their own split.no; everything else comes from part 1
-        uint32_t no = part_no;
-        for (const gguf_kv & kv : part_kvs) {
-            if (kv.key == "split.no") {
-                no = int_as<uint32_t>(kv, kv.key);
-            }
-        }
-        if (no != part_no) {
-            throw error(path + fmt(" says it is part %u, expected part %u", no + 1, part_no + 1));
-        }
-    }
-
-    std::vector<gguf_tensor> part_tensors;
-    part_tensors.reserve((size_t) n_tensors);
+    seen.clear();
+    pf.tensors.reserve((size_t) n_tensors);
     for (uint64_t t = 0; t < n_tensors; ++t) {
         gguf_tensor ti;
         ti.name   = c.str("tensor name");
@@ -550,7 +583,6 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
         }
         ti.type   = c.rd<uint32_t>("tensor type");
         ti.offset = c.rd<uint64_t>("tensor offset");
-        ti.part   = part_no;
         if (!get_type_info(ti.type)) {
             throw error(path + fmt(": tensor %s has unknown type %u (a newer llama.cpp format?)", ti.name.c_str(),
                                    ti.type));
@@ -564,7 +596,10 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
             n *= (uint64_t) ti.ne[d];
         }
         ti.nbytes = row_bytes(ti.type, ti.ne[0]) * (uint64_t) (ti.ne[1] * ti.ne[2] * ti.ne[3]);
-        part_tensors.push_back(std::move(ti));
+        if (!seen.emplace(ti.name, (size_t) t).second) {
+            throw error(path + ": duplicate tensor " + ti.name);
+        }
+        pf.tensors.push_back(std::move(ti));
     }
 
     // the data section starts at the next multiple of the alignment
@@ -573,7 +608,7 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
         throw error(path + ": truncated before the tensor data");
     }
     const uint64_t data_size = mf.size() - data_off;
-    for (gguf_tensor & ti : part_tensors) {
+    for (gguf_tensor & ti : pf.tensors) {
         if (ti.offset % alignment != 0) {
             throw error(path + ": tensor " + ti.name + " is not aligned");
         }
@@ -581,13 +616,281 @@ void gguf_model_file::parse_part(uint32_t part_no, const std::string & path, boo
             throw error(path + ": tensor " + ti.name + " runs past the end of the file (truncated download?)");
         }
         ti.data = mf.data() + data_off + ti.offset;
-        data_bytes_ += ti.nbytes;
-        if (tensor_index_.count(ti.name)) {
-            throw error(path + ": duplicate tensor " + ti.name);
-        }
-        tensor_index_[ti.name] = tensors_.size();
-        tensors_.push_back(std::move(ti));
     }
+    return pf;
+}
+
+std::string file_name(const std::string & path) {
+    const size_t p = path.find_last_of("/\\");
+    return p == std::string::npos ? path : path.substr(p + 1);
+}
+
+bool ends_with(const std::string & s, const std::string & tail) {
+    return s.size() > tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+// llama.cpp takes a numbered part it cannot open (ggml_fopen fails) as one that held only the PLE table
+bool can_open(const std::string & path) {
+#ifdef _WIN32
+    const std::wstring w = widen(path);
+    if (w.empty()) {
+        return false;
+    }
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+
+}  // namespace
+
+gguf_model_file::~gguf_model_file() = default;
+
+std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path) {
+    return open(std::vector<std::string>{path});
+}
+
+std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & path) {
+    std::unique_ptr<gguf_model_file> f(new gguf_model_file());
+    parsed_file pf = parse_file(path);
+    f->path_    = path;
+    f->version_ = pf.version;
+    for (gguf_kv & kv : pf.kvs) {
+        f->kv_index_[kv.key] = f->kvs_.size();
+        f->kvs_.push_back(std::move(kv));
+    }
+    f->file_bytes_ = pf.mf->size();
+    f->parts_.push_back(std::move(pf.mf));
+    f->part_paths_.push_back(path);
+    for (gguf_tensor & t : pf.tensors) {
+        f->tensor_index_[t.name] = f->tensors_.size();
+        f->data_bytes_ += t.nbytes;
+        f->tensors_.push_back(std::move(t));
+    }
+    return f;
+}
+
+// Specification: src/llama-model-loader.cpp, the llama_model_loader constructor (the file set rules; SPEC.md 1.6).
+std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::string> & given) {
+    // the same path twice counts once, as common_params::get_paths() lists them
+    std::vector<std::string> paths;
+    for (const std::string & p : given) {
+        if (p.empty()) {
+            throw error("an empty model file path was given");
+        }
+        if (std::find(paths.begin(), paths.end(), p) == paths.end()) {
+            paths.push_back(p);
+        }
+    }
+    if (paths.empty()) {
+        throw error("no model file was given");
+    }
+    if (paths.size() > 65535) {
+        throw error("too many model files");
+    }
+
+    std::unique_ptr<gguf_model_file> f(new gguf_model_file());
+    gguf_model_file & m = *f;
+
+    // adds one file's tensors; an override may only replace a tensor of the model's own numbered parts
+    auto add = [&m](parsed_file & pf, bool allow_override, size_t n_backbone_files) {
+        const uint32_t idx = (uint32_t) m.parts_.size();
+        m.file_bytes_ += pf.mf->size();
+        m.parts_.push_back(std::move(pf.mf));
+        m.part_paths_.push_back(pf.path);
+        for (gguf_tensor & t : pf.tensors) {
+            t.part = idx;
+            auto it = m.tensor_index_.find(t.name);
+            if (it != m.tensor_index_.end()) {
+                gguf_tensor & old = m.tensors_[it->second];
+                if (!allow_override || old.part >= n_backbone_files) {
+                    throw error("invalid model: tensor " + t.name + " is in both " + m.part_paths_[old.part] +
+                                " and " + pf.path);
+                }
+                m.notes_.push_back("tensor " + t.name + " of " + m.part_paths_[old.part] + " replaced by the one in " +
+                                   pf.path);
+                m.data_bytes_ = m.data_bytes_ - old.nbytes + t.nbytes;
+                old           = std::move(t);
+                continue;
+            }
+            m.tensor_index_[t.name] = m.tensors_.size();
+            m.data_bytes_ += t.nbytes;
+            m.tensors_.push_back(std::move(t));
+        }
+    };
+
+    // the first file: the metadata of the model
+    const std::string fname = paths[0];
+    parsed_file first = parse_file(fname);
+    m.path_    = fname;
+    m.version_ = first.version;
+    for (gguf_kv & kv : first.kvs) {
+        m.kv_index_[kv.key] = m.kvs_.size();
+        m.kvs_.push_back(std::move(kv));
+    }
+    first.kvs.clear();
+    const uint64_t n_first_tensors = first.tensors.size();
+    add(first, false, 1);
+
+    // the numbered parts ("backbone") and the extra files
+    uint32_t n_split = 0;
+    if (const gguf_kv * kv = m.kv("split.count")) {
+        if (kv->type != gv::u16) {
+            throw error(fname + ": split.count has type " + gv_name(kv->type) + ", expected u16");
+        }
+        n_split = (uint32_t) kv->u;
+    }
+    size_t                   n_backbone = 1;
+    std::vector<std::string> list       = paths;
+    if (n_split > 1) {
+        const gguf_kv * kno = m.kv("split.no");
+        if (!kno) {
+            throw error(fname + fmt(" says it is split in %u parts, but has no split.no key", n_split));
+        }
+        if (kno->type != gv::u16) {
+            throw error(fname + ": split.no has type " + gv_name(kno->type) + ", expected u16");
+        }
+        const uint32_t idx = (uint32_t) kno->u;
+        if (idx != 0) {
+            throw error(fname + fmt(" is part %u of %u of a split model: load the model from part 1", idx + 1,
+                                    n_split));
+        }
+        const std::string tail = fmt("-%05u-of-%05u.gguf", 1u, n_split);
+        if (ends_with(fname, tail)) {
+            const std::string        prefix = fname.substr(0, fname.size() - tail.size());
+            std::vector<std::string> backbone, extras;
+            for (uint32_t i = 0; i < n_split; ++i) {
+                backbone.push_back(prefix + fmt("-%05u-of-%05u.gguf", i + 1, n_split));
+            }
+            for (const std::string & p : paths) {
+                auto it = std::find_if(backbone.begin(), backbone.end(),
+                                       [&](const std::string & b) { return file_name(b) == file_name(p); });
+                if (it != backbone.end()) {
+                    *it = p;  // a given path wins: the parts may be in different directories
+                } else {
+                    extras.push_back(p);
+                }
+            }
+            list = backbone;
+            list.insert(list.end(), extras.begin(), extras.end());
+        } else if (paths.size() != n_split) {
+            throw error(fname + fmt(" is part 1 of %u, but its name does not end in %s, so its other parts cannot "
+                                    "be found by name: give all %u parts, in order (%zu given)",
+                                    n_split, tail.c_str(), n_split, paths.size()));
+        }
+        n_backbone = n_split;
+    }
+    const bool has_extras = list.size() > n_backbone;
+
+    // the extra files first: a PLE table among them allows a numbered part to be missing
+    std::vector<parsed_file> extra_files;
+    bool                     ple_given = false;
+    for (size_t i = n_backbone; i < list.size(); ++i) {
+        extra_files.push_back(parse_file(list[i]));
+        ple_given = ple_given || extra_files.back().is_ple_only();
+    }
+
+    // a part that cannot be opened may only stand for the table if no part that was read holds it
+    auto holds_table = [](const parsed_file & pf) {
+        for (const gguf_tensor & t : pf.tensors) {
+            if (t.name == k_ple_table_tensor) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool                     backbone_has_table = m.tensor_index_.count(k_ple_table_tensor) > 0;
+    std::vector<std::string> missing;
+    size_t                   n_skipped          = 0;
+    size_t                   n_backbone_files   = 1;
+    uint64_t                 n_backbone_tensors = n_first_tensors;
+    for (size_t i = 1; i < list.size(); ++i) {
+        const std::string & p = list[i];
+        if (i < n_backbone) {
+            if (ple_given && !can_open(p)) {
+                m.notes_.push_back("part " + p + " cannot be opened: taken to have held only the PLE table, which is "
+                                   "given separately");
+                missing.push_back(p);
+                ++n_skipped;
+                continue;
+            }
+            parsed_file     pf  = parse_file(p);
+            const gguf_kv * kno = pf.kv("split.no");
+            if (!kno) {
+                throw error(p + ": a part of a split model must have the key split.no");
+            }
+            if (kno->type != gv::u16) {
+                throw error(p + ": split.no has type " + gv_name(kno->type) + ", expected u16");
+            }
+            if (kno->u != i) {
+                throw error(p + fmt(" says it is part %u, expected part %zu", (unsigned) kno->u + 1, i + 1));
+            }
+            if (ple_given && pf.is_ple_only()) {
+                m.notes_.push_back("part " + p + " skipped: it holds only the PLE table, which is given separately");
+                ++n_skipped;
+                continue;
+            }
+            backbone_has_table = backbone_has_table || holds_table(pf);
+            n_backbone_tensors += pf.tensors.size();
+            add(pf, false, n_backbone_files);
+            n_backbone_files = m.parts_.size();
+        } else {
+            parsed_file & pf  = extra_files[i - n_backbone];
+            const bool    ple = pf.is_ple_only();
+            m.notes_.push_back(std::string(ple ? "PLE table file " : "extra file ") + p +
+                               (pf.has_split_keys() ? " (its split numbering is ignored)" : ""));
+            add(pf, ple, n_backbone_files);
+        }
+    }
+    m.n_skipped_ = n_skipped;
+
+    if (!missing.empty() && backbone_has_table) {
+        // the table is already in a part that was read, so the missing part held something else
+        parse_file(missing[0]);  // throws "cannot open <part>: ..."
+        throw error("cannot open " + missing[0]);
+    }
+    if (n_skipped > 0) {
+        // the separate table can stand in for one tensor of the numbered set only
+        const gguf_kv * kd = m.kv("split.tensors.count");
+        if (!kd) {
+            throw error(fname + ": a split model without split.tensors.count cannot be checked for a skipped part");
+        }
+        const uint64_t declared = int_as<uint64_t>(*kd, "split.tensors.count");
+        if (n_skipped != 1 || n_backbone_tensors + 1 != declared) {
+            throw error(fmt("incomplete model: %zu part(s) of %s skipped, %" PRIu64 " of its %" PRIu64
+                            " tensors found in the other parts (only one part may be missing, and it may hold "
+                            "nothing but the PLE table)",
+                            n_skipped, fname.c_str(), n_backbone_tensors, declared));
+        }
+    }
+    if (n_split > 1 || has_extras) {
+        uint64_t declared = n_first_tensors;
+        if (const gguf_kv * kd = m.kv("split.tensors.count")) {
+            declared = int_as<uint64_t>(*kd, "split.tensors.count");
+        } else if (n_split > 1 && !has_extras) {
+            throw error(fname + ": a split model must have the key split.tensors.count");
+        }
+        if (declared != m.tensors_.size()) {
+            if (n_split > 1 && !has_extras) {
+                throw error(fmt("%s: the split model lists %" PRIu64 " tensors, its parts hold %zu (corrupted model)",
+                                fname.c_str(), declared, m.tensors_.size()));
+            }
+            m.notes_.push_back(fmt("%zu tensors in use, %s declares %" PRIu64, m.tensors_.size(), fname.c_str(),
+                                   declared));
+        }
+    }
+    return f;
 }
 
 const gguf_kv * gguf_model_file::kv(const std::string & key) const {
@@ -729,7 +1032,7 @@ bool gguf_model_file::get_key_or_arr(const std::string & key, std::vector<uint32
     if (!k) return false;
     if (k->type == gv::arr) {
         if (k->n != n) {
-            throw error(fmt("GGUF key %s has %" PRIu64 " entries, expected %zu (one per layer)", key.c_str(), k->n, n));
+            throw error(fmt("GGUF key %s has %" PRIu64 " entries, expected %zu", key.c_str(), k->n, n));
         }
         int_arr_as<uint32_t>(*k, key, out);
         return true;
@@ -743,7 +1046,7 @@ bool gguf_model_file::get_key_or_arr(const std::string & key, std::vector<float>
     if (!k) return false;
     if (k->type == gv::arr) {
         if (k->n != n) {
-            throw error(fmt("GGUF key %s has %" PRIu64 " entries, expected %zu (one per layer)", key.c_str(), k->n, n));
+            throw error(fmt("GGUF key %s has %" PRIu64 " entries, expected %zu", key.c_str(), k->n, n));
         }
         return get_arr(key, out);
     }
@@ -751,6 +1054,66 @@ bool gguf_model_file::get_key_or_arr(const std::string & key, std::vector<float>
     get(key, v);
     out.assign(n, v);
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// directories
+
+std::vector<std::string> list_files(const std::string & dir) {
+    std::vector<std::string> out;
+    const std::string d = dir.empty() ? std::string(".") : dir;
+#ifdef _WIN32
+    const std::wstring pattern = widen(d + "\\*");
+    if (pattern.empty()) {
+        return out;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            const std::string name = narrow(fd.cFileName);
+            if (!name.empty()) {
+                out.push_back(name);
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+#else
+    DIR * dp = opendir(d.c_str());
+    if (!dp) {
+        return out;
+    }
+    while (const struct dirent * e = readdir(dp)) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") {
+            continue;
+        }
+        struct stat st;
+        if (stat((d + "/" + name).c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            out.push_back(name);
+        }
+    }
+    closedir(dp);
+#endif
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool file_exists(const std::string & path) {
+#ifdef _WIN32
+    const std::wstring w = widen(path);
+    if (w.empty()) {
+        return false;
+    }
+    const DWORD a = GetFileAttributesW(w.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#endif
 }
 
 }  // namespace q4

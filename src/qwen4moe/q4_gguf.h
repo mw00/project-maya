@@ -1,8 +1,12 @@
 // Project Maya - qwen4moe
 //
-// GGUF reader for the qwen4moe engine. It maps a model file (and the other parts of a split model), parses the
-// key/value metadata and the tensor directory, and checks every size and offset against the file, so a damaged
-// or truncated file is reported as an error instead of being read out of bounds.
+// GGUF reader for the qwen4moe engine. It maps a model file (and the other parts of a split model, and any extra
+// files given with it), parses the key/value metadata and the tensor directory, and checks every size and offset
+// against the file, so a damaged or truncated file is reported as an error instead of being read out of bounds.
+//
+// Specification: llama.cpp PR #33626 (commit c1ba741d), MIT - the file set rules of src/llama-model-loader.cpp
+// (the llama_model_loader constructor: numbered parts, extra shards, the PLE table file), described in
+// docs/qwen4moe/SPEC.md 1.6.
 //
 // Self-contained: the C++ standard library and the operating system's file mapping (POSIX mmap, Win32 file mapping).
 
@@ -76,7 +80,7 @@ struct gguf_tensor {
     int64_t         ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
     uint32_t        type   = 0;             // ggml type id
     uint64_t        offset = 0;             // offset in its part's data section
-    uint32_t        part   = 0;             // which file of a split model holds it
+    uint32_t        part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
     const uint8_t * data   = nullptr;       // mapped bytes
     uint64_t        nbytes = 0;
 
@@ -87,11 +91,27 @@ struct gguf_tensor {
 
 class mapped_file;
 
+// the tensor a PLE table file (convert_hf_to_gguf.py --ple-only) holds, and nothing else
+extern const char * const k_ple_table_tensor;  // "per_layer_token_embd.weight"
+
 class gguf_model_file {
 public:
     // Opens a GGUF file. When it is part 1 of a split model (split.count > 1), the other parts are opened from the
     // same directory with the standard "<prefix>-NNNNN-of-MMMMM.gguf" names. Throws q4::error.
     static std::unique_ptr<gguf_model_file> open(const std::string & path);
+
+    // Opens a model given as several files, by the rules of llama.cpp's loader (-m with --shard / --ple):
+    //  - paths[0] is the model, or part 1 of a split model. Its numbered parts are found beside it by name; a given
+    //    path with the same file name as one of them replaces it (the parts may be in different directories). When
+    //    part 1's own name is not numbered, the paths must be exactly its parts, in order.
+    //  - Every other path is an extra file whose tensors join the model. A tensor name may not repeat, except that
+    //    an extra file holding only per_layer_token_embd.weight (a PLE table file) replaces the model's table.
+    //  - When such a PLE table file is given, one numbered part may be missing or hold only the table: it is then
+    //    taken to have held only the table, provided the other parts hold all the other tensors.
+    // The same path given twice counts once. Metadata comes from the first file only. Throws q4::error.
+    static std::unique_ptr<gguf_model_file> open(const std::vector<std::string> & paths);
+    // Opens one file on its own: split keys are not followed (a part of a split model reads as that part alone).
+    static std::unique_ptr<gguf_model_file> open_file(const std::string & path);
     ~gguf_model_file();
 
     gguf_model_file(const gguf_model_file &) = delete;
@@ -99,9 +119,13 @@ public:
 
     uint32_t            version() const { return version_; }
     const std::string & path() const { return path_; }
-    size_t              n_parts() const { return parts_.size(); }
-    uint64_t            data_bytes() const { return data_bytes_; }  // all tensor bytes, all parts
-    uint64_t            file_bytes() const { return file_bytes_; }  // all parts
+    size_t              n_parts() const { return parts_.size(); }  // files read (a skipped part is not one)
+    const std::string & part_path(size_t i) const { return part_paths_.at(i); }
+    size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
+    // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
+    const std::vector<std::string> & notes() const { return notes_; }
+    uint64_t            data_bytes() const { return data_bytes_; }  // the bytes of the tensors in use, all files
+    uint64_t            file_bytes() const { return file_bytes_; }  // all files read
 
     const std::vector<gguf_kv> & kvs() const { return kvs_; }
     const gguf_kv *              kv(const std::string & key) const;
@@ -135,17 +159,24 @@ public:
 
 private:
     gguf_model_file() = default;
-    void parse_part(uint32_t part_no, const std::string & path, bool first);
 
     std::string                                  path_;
     uint32_t                                     version_    = 0;
     uint64_t                                     data_bytes_ = 0;
     uint64_t                                     file_bytes_ = 0;
+    size_t                                       n_skipped_  = 0;
     std::vector<std::unique_ptr<mapped_file>>    parts_;
+    std::vector<std::string>                     part_paths_;
+    std::vector<std::string>                     notes_;
     std::vector<gguf_kv>                         kvs_;
     std::unordered_map<std::string, size_t>      kv_index_;
     std::vector<gguf_tensor>                     tensors_;
     std::unordered_map<std::string, size_t>      tensor_index_;
 };
+
+// The names of the regular files in a directory (UTF-8 on every OS), sorted; empty when it cannot be read.
+std::vector<std::string> list_files(const std::string & dir);
+// whether a regular file exists at path
+bool file_exists(const std::string & path);
 
 }  // namespace q4

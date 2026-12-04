@@ -300,6 +300,29 @@ Tier C, Maya policy (not llama.cpp behaviour):
    caches are refused by llama.cpp itself for this architecture (context.cpp:4547-4549).
 5. A file without trunk tensors (MTP-only, allowed by llama.cpp when L_mtp > 0, model.cpp:4252-4259).
 
+### 1.6 Model file sets
+
+A model may come as several files (upstream: loader.cpp, the `llama_model_loader` constructor; model.cpp:4248-4266
+for MTP-only and trunk-only files). These files are not vendored; the line numbers are from a checkout at c1ba741d.
+The rules, in our words:
+
+1. The first file given carries the model's keys. Repeated paths count once.
+2. Numbered parts: when the first file has `split.count` > 1 it must be part 1 (`split.no` = 0). Both keys are
+   u16, as any key of 1.2. If its name ends in `-00001-of-0000N.gguf` the other parts are found by that name in its
+   directory; a path given with a part's file name stands for that part (loader.cpp:614-631). Otherwise all N
+   parts must be given, in order. Every later part must hold `split.no` (u16) equal to its index.
+3. Extra files (shards) are the paths given beyond the numbered parts. A tensor may appear in only one file, except
+   that a PLE table file replaces the table of the numbered parts.
+4. A PLE table file holds exactly one tensor, `per_layer_token_embd.weight` (loader.cpp:647-649). When one is given,
+   a numbered part that holds only the table is skipped, and a numbered part that cannot be opened is taken to have
+   held only the table. The latter is accepted only if no part that was read holds the table, at most one part
+   is skipped or missing, and the parts read hold `split.tensors.count` - 1 tensors. Otherwise the load fails
+   (for a missing part, with the error of opening it).
+5. Without extra files, the parts must hold exactly `split.tensors.count` tensors.
+6. A file with an MTP block and no `blk.0.hc_attn_norm` is MTP-only, used as a separate draft model
+   (common/speculative.cpp); a file without the nextn tensors is trunk-only and runs without drafting
+   (model.cpp:4248-4266, presence rules of 1.4).
+
 ## 2. Primitive operations: exact CPU semantics
 
 This section fixes what each building block computes on the reference binary, so that the later sections can

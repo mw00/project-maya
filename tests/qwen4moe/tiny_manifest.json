@@ -298,6 +298,184 @@
       "maya_expect": "refuse (dense FFN, expert_count 0)"
     }
   },
+  "layouts": {
+    "q4tiny-trunk.gguf": {
+      "file": "layouts/q4tiny-trunk.gguf",
+      "role": "--no-mtp trunk of q4tiny-full",
+      "source": "q4tiny-full",
+      "sha256": "d42430be265bcf4863980608799c81c46fa190d8c59ca5603afe93ecf01d00f8",
+      "size": 3461600,
+      "n_tensors": 178,
+      "n_kv": 58,
+      "llama_cpp": "loads (draft-mtp with -md mtp-q4tiny-trunk.gguf)",
+      "maya_expect": "load; drafting from mtp-q4tiny-trunk.gguf beside it"
+    },
+    "mtp-q4tiny-trunk.gguf": {
+      "file": "layouts/mtp-q4tiny-trunk.gguf",
+      "role": "--mtp file of q4tiny-full (MTP-only)",
+      "source": "q4tiny-full",
+      "sha256": "52d0140b7165e733b264c16dc2a4973f8d19327bd57967a44956f3839896cdc2",
+      "size": 843936,
+      "n_tensors": 31,
+      "n_kv": 49,
+      "llama_cpp": "loads as the draft model of q4tiny-trunk.gguf",
+      "maya_expect": "the MTP file of q4tiny-trunk.gguf"
+    },
+    "no-ple-q4tiny-full.gguf": {
+      "file": "layouts/no-ple-q4tiny-full.gguf",
+      "role": "--no-ple q4tiny-full (table metadata kept)",
+      "source": "q4tiny-full",
+      "sha256": "3c31d17f7c4a1c9489a2e2c9c3251d0662bb4c101c061568f28f58daef148d75",
+      "size": 3923232,
+      "n_tensors": 206,
+      "n_kv": 59,
+      "llama_cpp": "loads with --ple ple-q4tiny-full.gguf",
+      "maya_expect": "load with ple-q4tiny-full.gguf beside it"
+    },
+    "ple-q4tiny-full.gguf": {
+      "file": "layouts/ple-q4tiny-full.gguf",
+      "role": "--ple-only table file of q4tiny-full (one tensor)",
+      "source": "q4tiny-full",
+      "sha256": "7dffb44321e25cabc36812b7c906b58dbc3abefa31eb082d72cf649873a114e0",
+      "size": 28992,
+      "n_tensors": 1,
+      "n_kv": 46,
+      "llama_cpp": "the --ple file of no-ple-q4tiny-full.gguf",
+      "maya_expect": "the PLE table file of no-ple-q4tiny-full.gguf"
+    },
+    "q4tiny-full-00001-of-00002.gguf": {
+      "file": "layouts/q4tiny-full-00001-of-00002.gguf",
+      "role": "2-way split of q4tiny-full, part 1",
+      "source": "q4tiny-full",
+      "sha256": "6adac531f58e7c62e89f14c0e2c0288ddbafdc1f50e4582b57a24902eee52ce6",
+      "size": 1907936,
+      "n_tensors": 104,
+      "n_kv": 62,
+      "llama_cpp": "loads from part 1 (byte-identical to llama-gguf-split --split-max-tensors 104)",
+      "maya_expect": "load from part 1"
+    },
+    "q4tiny-full-00002-of-00002.gguf": {
+      "file": "layouts/q4tiny-full-00002-of-00002.gguf",
+      "role": "2-way split of q4tiny-full, part 2",
+      "source": "q4tiny-full",
+      "sha256": "68a5dd419ce485359e68650bdb3c65cadfecbc76997b9b757064c72fd0b957a3",
+      "size": 2042112,
+      "n_tensors": 103,
+      "n_kv": 3,
+      "llama_cpp": "loads from part 1 (byte-identical to llama-gguf-split --split-max-tensors 104)",
+      "maya_expect": "load from part 1"
+    },
+    "q4tiny-tbl-00001-of-00002.gguf": {
+      "file": "layouts/q4tiny-tbl-00001-of-00002.gguf",
+      "role": "2-way split of q4tiny-full, part 2 only the PLE table, part 1",
+      "source": "q4tiny-full",
+      "sha256": "05f220e52b7e2d1d50973688f340f103f28bf97f9ec3feb8554782623133b8cd",
+      "size": 3923232,
+      "n_tensors": 206,
+      "n_kv": 62,
+      "llama_cpp": "loads from part 1; with --ple, part 2 may be skipped or missing",
+      "maya_expect": "load from part 1"
+    },
+    "q4tiny-tbl-00002-of-00002.gguf": {
+      "file": "layouts/q4tiny-tbl-00002-of-00002.gguf",
+      "role": "2-way split of q4tiny-full, part 2 only the PLE table, part 2",
+      "source": "q4tiny-full",
+      "sha256": "12747eab7e683cb1c87e8f749c2cd77ac7d3c2cfe1596eeb0c55dd8701ea0b41",
+      "size": 26816,
+      "n_tensors": 1,
+      "n_kv": 3,
+      "llama_cpp": "loads from part 1; with --ple, part 2 may be skipped or missing",
+      "maya_expect": "load from part 1"
+    },
+    "bad/no-ple-q4tiny-full.gguf": {
+      "file": "layouts/bad/no-ple-q4tiny-full.gguf",
+      "role": "a PLE model without its table (no ple-q4tiny-full.gguf beside it; the ple-*.gguf there are not its table)",
+      "source": "q4tiny-full",
+      "sha256": "3c31d17f7c4a1c9489a2e2c9c3251d0662bb4c101c061568f28f58daef148d75",
+      "size": 3923232,
+      "n_tensors": 206,
+      "n_kv": 59,
+      "llama_cpp": "refuses: check_tensor_dims: tensor 'per_layer_token_embd.weight' not found",
+      "maya_expect": "refuse: the model has a PLE layer but none of its files holds the table; none of the 2 ple-*.gguf beside it is its table"
+    },
+    "bad/mtp-q4tiny-hc2.gguf": {
+      "file": "layouts/bad/mtp-q4tiny-hc2.gguf",
+      "role": "--mtp file of an HC 2 twin of q4tiny-full",
+      "source": "q4tiny-full-hc2",
+      "sha256": "af01f5dbf6a8542fb3e730e596fac2ba5573fd9b94ce3ede1282d3eae8a1bef0",
+      "size": 811168,
+      "n_tensors": 31,
+      "n_kv": 49,
+      "llama_cpp": "refuses with q4tiny-trunk.gguf: GGML_ASSERT MTP input row width must match the target h_nextn width",
+      "maya_expect": "refuse: hyper_connection.count 2, the model's 4"
+    },
+    "bad/mtp-q4tiny-tok.gguf": {
+      "file": "layouts/bad/mtp-q4tiny-tok.gguf",
+      "role": "--mtp file of q4tiny-full, token 600 renamed",
+      "source": "q4tiny-full",
+      "sha256": "9af1538ff7e0066b75c956e0835d827d39e32740aabb7a07bc9d818d9b9d0e2a",
+      "size": 843936,
+      "n_tensors": 31,
+      "n_kv": 49,
+      "llama_cpp": "draft-mtp runs it as the -md of q4tiny-trunk.gguf (no token list check for an MTP draft)",
+      "maya_expect": "refuse: its token list differs (first difference at id 600)"
+    },
+    "bad/mtp-q4tiny-vocab.gguf": {
+      "file": "layouts/bad/mtp-q4tiny-vocab.gguf",
+      "role": "--mtp file of q4tiny-full with one more token (641: token list, embedding and output)",
+      "source": "q4tiny-full",
+      "sha256": "fcb89a294f2bb82fbf5043a77643dcfee2d393b85d2ad53fbed0dd7215f4c5da",
+      "size": 844480,
+      "n_tensors": 31,
+      "n_kv": 49,
+      "llama_cpp": "draft-mtp runs it as the -md of q4tiny-trunk.gguf (no vocabulary size check for an MTP draft)",
+      "maya_expect": "refuse: its vocabulary has 641 tokens, the model's 640"
+    },
+    "bad/mtp-q4tiny-eps.gguf": {
+      "file": "layouts/bad/mtp-q4tiny-eps.gguf",
+      "role": "--mtp file of q4tiny-full, attention.layer_norm_rms_epsilon 1e-5 (the model's 1e-6)",
+      "source": "q4tiny-full",
+      "sha256": "5744e20b5472ab9e65d3e1b272330ac912bf23ddb87141538cc3451b45cd5b78",
+      "size": 843936,
+      "n_tensors": 31,
+      "n_kv": 49,
+      "llama_cpp": "draft-mtp runs it as the -md of q4tiny-trunk.gguf (with its own epsilon)",
+      "maya_expect": "refuse: its attention.layer_norm_rms_epsilon is 1e-05, the model's is 1e-06"
+    },
+    "bad/ple-q4tiny-offsets.gguf": {
+      "file": "layouts/bad/ple-q4tiny-offsets.gguf",
+      "role": "--ple-only file of q4tiny-full whose ple.head_offsets differ (0, 97, 198, 309)",
+      "source": "q4tiny-full",
+      "sha256": "766a6c6db331a254020cbd205139bd1fba745fdee277e22d828123dbee39c85c",
+      "size": 28992,
+      "n_tensors": 1,
+      "n_kv": 46,
+      "llama_cpp": "loads with --ple, with the activations of q4tiny-full.gguf (the table file's keys are not read)",
+      "maya_expect": "refuse: its ple.head_offsets differs from the model's"
+    },
+    "bad/ple-q4tiny-short.gguf": {
+      "file": "layouts/bad/ple-q4tiny-short.gguf",
+      "role": "--ple-only file of q4tiny-full with 400 rows (the PLE head ranges index 408)",
+      "source": "q4tiny-full",
+      "sha256": "13fe9b7b5cbdefa589e1799191c1ce7d76f7c404dfa50ea2c36a636afc8e49c9",
+      "size": 27968,
+      "n_tensors": 1,
+      "n_kv": 46,
+      "llama_cpp": "refuses with --ple: per_layer_token_embd.weight has 400 rows, too few for the PLE head ranges (408)",
+      "maya_expect": "refuse: per_layer_token_embd.weight has too few rows for the PLE head ranges (408)"
+    },
+    "ple-q4tiny-full-bare.gguf": {
+      "file": "layouts/ple-q4tiny-full-bare.gguf",
+      "role": "the table of q4tiny-full alone: one tensor, no key",
+      "source": "q4tiny-full",
+      "sha256": "9d7d485a05bc225d612a2d7735915713a2db81eec492643328545004dc0457a4",
+      "size": 26720,
+      "n_tensors": 1,
+      "n_kv": 0,
+      "llama_cpp": "loads with --ple, with the activations of q4tiny-full.gguf",
+      "maya_expect": "the PLE table file of no-ple-q4tiny-full.gguf (given, in a list, or found by content)"
+    }
+  },
   "quantized": [
     {
       "file": "q4tiny-wide-Q8_0.gguf",

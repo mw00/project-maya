@@ -20,6 +20,24 @@
 #                  can produce every type; 45-bit PLE multipliers, no ple.image_token_id
 #   q4tiny-dense   expert_count 0: dense FFN; llama.cpp loads it, a Qwen4 MoE engine must refuse it
 #
+# File layouts (written with --variant all, into <out>/layouts/; docs/QWEN4MOE_PLAN.md 1.2(b) and 2.1b),
+# q4tiny-full in other files, as convert_hf_to_gguf.py and llama-gguf-split write them, with the same tensor bytes:
+#   q4tiny-trunk.gguf + mtp-q4tiny-trunk.gguf    --no-mtp trunk (block_count 8, no nextn key) and --mtp file
+#                                                (token_embd, output, blk.8.*; block_count 9; no PLE keys)
+#   no-ple-q4tiny-full.gguf + ple-q4tiny-full.gguf   --no-ple (table metadata kept) and --ple-only (one tensor,
+#                                                the hyperparameters but no tokenizer), loaded with --ple
+#   q4tiny-full-0000N-of-00002.gguf              llama-gguf-split --split-max-tensors 104 (2 parts)
+#   q4tiny-tbl-0000N-of-00002.gguf               a 2-way split whose part 2 holds only the PLE table: with the
+#                                                table given separately, part 2 may be skipped or missing
+#   ple-q4tiny-full-bare.gguf                    the table alone, without any key: a table file all the same
+#   bad/no-ple-q4tiny-full.gguf                  a PLE model without its table (refused: none of the ple-*.gguf
+#                                                beside it is its table)
+#   bad/mtp-q4tiny-hc2.gguf                      an MTP file of an HC 2 twin: does not match q4tiny-trunk (HC 4)
+#   bad/mtp-q4tiny-{tok,vocab,eps}.gguf          mtp-q4tiny-trunk.gguf with token 600 renamed, with one more token,
+#                                                with rms epsilon 1e-5: none matches q4tiny-trunk
+#   bad/ple-q4tiny-{offsets,short}.gguf          ple-q4tiny-full.gguf with other ple.head_offsets, with 8 rows
+#                                                fewer than the head ranges index
+#
 # Determinism: every tensor comes from a splitmix64 stream seeded with FNV-1a-64 of
 # "<variant>/<tensor name>"; values are exact integer sums (Irwin-Hall of four 24-bit uniforms)
 # scaled once in float64 and rounded to float32, so the files are byte-identical everywhere.
@@ -29,8 +47,10 @@
 
 --quantize also runs llama-quantize on q4tiny-wide for every type in QUANT_TYPES
 (binary from --llama-quantize, $LLAMA_QUANTIZE or PATH); failures are reported (exit 3).
---manifest writes the file names, sha256 and key hparams as JSON (tests/qwen4moe/tiny_manifest.json);
+--manifest writes the file names, sha256 and key hparams as JSON (tests/qwen4moe/tiny_manifest.json;
+the quantized entries of an existing manifest are kept when --quantize is not given);
 --check compares the files just written with such a manifest (exit 4 on any difference).
+--variant all also writes the file layouts into <out>/layouts/.
 """
 
 from __future__ import annotations
@@ -57,6 +77,9 @@ GENERATOR_VERSION = 1
 QUANT_TYPES = ("Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M",
                "Q6_K", "IQ4_NL", "IQ4_XS", "MXFP4_MOE", "F16", "BF16")
 QUANT_SOURCE = "q4tiny-wide"
+LAYOUT_DIR = "layouts"
+LAYOUT_SOURCE = "q4tiny-full"
+LAYOUT_SPLIT_MAX_TENSORS = 104  # llama-gguf-split --split-max-tensors: 207 tensors in two parts
 
 # merged tensors the converter can write (the first three by default, gate_up_exps with
 # --fuse-gate-up-exps)
@@ -513,6 +536,171 @@ def write_variant(name: str, out_dir: str, vocab: "tiny_bpe.TinyVocab") -> dict:
     return entry
 
 
+def write_file(path: str, kvs, tensors, data_of) -> tuple[int, int]:
+    """Writes one GGUF file: kvs as (key, value, type, subtype), tensors as (name, ne, kind, gain) whose data
+    data_of(name, ne, kind, gain) gives. Returns (size, number of key/values)."""
+    w = G.GGUFWriter()
+    for key, value, vtype, subtype in kvs:
+        w.add(key, value, vtype, subtype)
+    for tname, ne, kind, gain in tensors:
+        w.add_tensor(tname, data_of(tname, ne, kind, gain), G.GGML_F32, ne=ne)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    return w.write(path), len(w.kv)
+
+
+def _with_size_label(spec: Spec, kvs, tensors):
+    """The key/values with general.size_label computed from the tensors this file holds."""
+    return [(k, spec.size_label(tensors) if k == "general.size_label" else v, t, st) for k, v, t, st in kvs]
+
+
+def _set_kv(kvs, key: str, value, vtype: int | None = None, subtype: int | None = None):
+    """Replaces a key's value (keeping its place), or drops the key when value is None."""
+    out = []
+    for k, v, t, st in kvs:
+        if k != key:
+            out.append((k, v, t, st))
+        elif value is not None:
+            out.append((k, value, t if vtype is None else vtype, st if subtype is None else subtype))
+    return out
+
+
+def write_layouts(out_dir: str, vocab: "tiny_bpe.TinyVocab") -> dict:
+    """The file layouts of q4tiny-full (see the header): returns manifest entries by layout file."""
+    spec = Spec(LAYOUT_SOURCE, VARIANTS[LAYOUT_SOURCE], vocab.n_vocab)
+    full_tensors = spec.tensors()
+    full_kvs = spec.kvs(vocab, full_tensors)
+    a = ARCH + "."
+    n, n_all = spec.n_layer, spec.n_all
+    ldir = os.path.join(out_dir, LAYOUT_DIR)
+    entries: dict[str, dict] = {}
+
+    def is_mtp_block(name: str) -> bool:
+        return any(name.startswith(f"blk.{il}.") for il in range(n, n_all))
+
+    def emit(rel: str, kvs, tensors, role: str, llama_cpp: str, maya: str, sp: Spec = spec) -> None:
+        path = os.path.join(ldir, rel)
+        size, n_kv = write_file(path, kvs, tensors, sp.tensor_data)
+        entries[rel] = dict(file=f"{LAYOUT_DIR}/{rel}", role=role, source=sp.name, sha256=sha256_file(path),
+                            size=size, n_tensors=len(tensors), n_kv=n_kv, llama_cpp=llama_cpp, maya_expect=maya)
+
+    # --no-mtp trunk: block_count n, no nextn_predict_layers, per-layer arrays of n entries
+    trunk_t = [t for t in full_tensors if not is_mtp_block(t[0])]
+    trunk_kv = _set_kv(full_kvs, a + "block_count", n)
+    trunk_kv = _set_kv(trunk_kv, a + "nextn_predict_layers", None)
+    trunk_kv = _set_kv(trunk_kv, a + "attention.recurrent_layers", list(spec.recurrent[:n]))
+    trunk_kv = _set_kv(trunk_kv, a + "attention.compress_ratios",
+                       [0 if spec.recurrent[i] else spec.cfg["ratio"] for i in range(n)])
+    emit("q4tiny-trunk.gguf", _with_size_label(spec, trunk_kv, trunk_t), trunk_t,
+         "--no-mtp trunk of q4tiny-full", "loads (draft-mtp with -md mtp-q4tiny-trunk.gguf)",
+         "load; drafting from mtp-q4tiny-trunk.gguf beside it")
+
+    # --mtp file: the embedding, the output and the MTP block; block_count n + 1; no PLE keys
+    mtp_t = [t for t in full_tensors if t[0] in ("token_embd.weight", "output.weight") or is_mtp_block(t[0])]
+    mtp_kv = [kv for kv in full_kvs if not (kv[0].startswith(a + "ple.") or
+                                            kv[0] == a + "embedding_length_per_layer_input")]
+    emit("mtp-q4tiny-trunk.gguf", _with_size_label(spec, mtp_kv, mtp_t), mtp_t,
+         "--mtp file of q4tiny-full (MTP-only)", "loads as the draft model of q4tiny-trunk.gguf",
+         "the MTP file of q4tiny-trunk.gguf")
+
+    # --no-ple / --ple-only
+    table = "per_layer_token_embd.weight"
+    nople_t = [t for t in full_tensors if t[0] != table]
+    nople_kv = _with_size_label(spec, full_kvs, nople_t)
+    emit("no-ple-q4tiny-full.gguf", nople_kv, nople_t, "--no-ple q4tiny-full (table metadata kept)",
+         "loads with --ple ple-q4tiny-full.gguf", "load with ple-q4tiny-full.gguf beside it")
+    ple_t = [t for t in full_tensors if t[0] == table]
+    ple_kv = [kv for kv in full_kvs if not kv[0].startswith("tokenizer.")]
+    emit("ple-q4tiny-full.gguf", _with_size_label(spec, ple_kv, ple_t), ple_t,
+         "--ple-only table file of q4tiny-full (one tensor)", "the --ple file of no-ple-q4tiny-full.gguf",
+         "the PLE table file of no-ple-q4tiny-full.gguf")
+
+    # llama-gguf-split: the split keys follow the model's in part 1; the later parts carry only them; a tensor's
+    # trailing dimensions of 1 are dropped (gguf_add_tensor writes ggml_n_dims dimensions)
+    def split(prefix: str, parts: list[list], role: str, llama_cpp: str, maya: str) -> None:
+        def n_dims(ne: tuple[int, ...]) -> tuple[int, ...]:
+            while len(ne) > 1 and ne[-1] == 1:
+                ne = ne[:-1]
+            return ne
+        parts = [[(t[0], n_dims(t[1]), t[2], t[3]) for t in p] for p in parts]
+        n_parts, total = len(parts), sum(len(p) for p in parts)
+        for i, tensors in enumerate(parts):
+            keys = [("split.no", i, G.UINT16, None), ("split.tensors.count", total, G.INT32, None),
+                    ("split.count", n_parts, G.UINT16, None)]
+            kvs = (full_kvs + keys) if i == 0 else keys
+            emit(f"{prefix}-{i + 1:05d}-of-{n_parts:05d}.gguf", kvs, tensors, f"{role}, part {i + 1}",
+                 llama_cpp, maya)
+
+    m = LAYOUT_SPLIT_MAX_TENSORS
+    split("q4tiny-full", [full_tensors[:m], full_tensors[m:]], "2-way split of q4tiny-full",
+          "loads from part 1 (byte-identical to llama-gguf-split --split-max-tensors 104)", "load from part 1")
+    split("q4tiny-tbl", [nople_t, ple_t], "2-way split of q4tiny-full, part 2 only the PLE table",
+          "loads from part 1; with --ple, part 2 may be skipped or missing", "load from part 1")
+
+    # bad layouts
+    emit("bad/no-ple-q4tiny-full.gguf", nople_kv, nople_t,
+         "a PLE model without its table (no ple-q4tiny-full.gguf beside it; the ple-*.gguf there are not its table)",
+         "refuses: check_tensor_dims: tensor 'per_layer_token_embd.weight' not found",
+         "refuse: the model has a PLE layer but none of its files holds the table; none of the 2 ple-*.gguf beside it "
+         "is its table")
+    cfg = dict(VARIANTS[LAYOUT_SOURCE], hc=2)
+    twin = Spec(LAYOUT_SOURCE + "-hc2", cfg, vocab.n_vocab)
+    twin_tensors = twin.tensors()
+    twin_mtp_t = [t for t in twin_tensors if t[0] in ("token_embd.weight", "output.weight") or
+                  any(t[0].startswith(f"blk.{il}.") for il in range(twin.n_layer, twin.n_all))]
+    twin_kv = [kv for kv in twin.kvs(vocab, twin_tensors) if not (kv[0].startswith(a + "ple.") or
+                                                                    kv[0] == a + "embedding_length_per_layer_input")]
+    emit("bad/mtp-q4tiny-hc2.gguf", _with_size_label(twin, twin_kv, twin_mtp_t), twin_mtp_t,
+         "--mtp file of an HC 2 twin of q4tiny-full",
+         "refuses with q4tiny-trunk.gguf: GGML_ASSERT MTP input row width must match the target h_nextn width",
+         "refuse: hyper_connection.count 2, the model's 4", sp=twin)
+
+    # the --mtp file of q4tiny-full with one thing changed: a token's text, one more token, the norm epsilon.
+    # maya-qwen4moe checks an MTP file's vocabulary and hyperparameters against the model's (plan 2.1b); llama.cpp
+    # runs each as the draft-mtp model of q4tiny-trunk (common/speculative.cpp checks a vocabulary for draft-simple)
+    runs = "draft-mtp runs it as the -md of q4tiny-trunk.gguf"
+    tokens = list(vocab.tokens)
+    tokens[600] = "[UNUSED600]"  # "[PAD600]", a padding token
+    tok_kv = _set_kv(mtp_kv, "tokenizer.ggml.tokens", tokens)
+    emit("bad/mtp-q4tiny-tok.gguf", _with_size_label(spec, tok_kv, mtp_t), mtp_t,
+         "--mtp file of q4tiny-full, token 600 renamed", runs + " (no token list check for an MTP draft)",
+         "refuse: its token list differs (first difference at id 600)")
+    vocab_t = [(t[0], (t[1][0], t[1][1] + 1), t[2], t[3]) if t[0] in ("token_embd.weight", "output.weight") else t
+               for t in mtp_t]
+    vocab_kv = _set_kv(mtp_kv, "tokenizer.ggml.tokens", list(vocab.tokens) + [f"[PAD{vocab.n_vocab}]"])
+    vocab_kv = _set_kv(vocab_kv, "tokenizer.ggml.token_type", list(vocab.token_types) + [tiny_bpe.TOKEN_UNUSED])
+    emit("bad/mtp-q4tiny-vocab.gguf", _with_size_label(spec, vocab_kv, vocab_t), vocab_t,
+         f"--mtp file of q4tiny-full with one more token ({vocab.n_vocab + 1}: token list, embedding and output)",
+         runs + " (no vocabulary size check for an MTP draft)",
+         f"refuse: its vocabulary has {vocab.n_vocab + 1} tokens, the model's {vocab.n_vocab}")
+    eps_kv = _set_kv(mtp_kv, a + "attention.layer_norm_rms_epsilon", 1e-5)
+    emit("bad/mtp-q4tiny-eps.gguf", _with_size_label(spec, eps_kv, mtp_t), mtp_t,
+         "--mtp file of q4tiny-full, attention.layer_norm_rms_epsilon 1e-5 (the model's 1e-6)",
+         runs + " (with its own epsilon)",
+         "refuse: its attention.layer_norm_rms_epsilon is 1e-05, the model's is 1e-06")
+
+    # the --ple-only file of q4tiny-full with other PLE metadata, with too few rows, and without any key. llama.cpp
+    # takes the PLE metadata from the model file and only the table from this one; maya-qwen4moe also checks the
+    # table file's PLE keys, when it has them, against the model's (plan 2.1b)
+    offsets = list(spec.ple_offsets)
+    offsets[-1] += 8  # the last head's rows move up by 8: still inside the table's rows
+    off_kv = _set_kv(ple_kv, a + "ple.head_offsets", offsets)
+    emit("bad/ple-q4tiny-offsets.gguf", _with_size_label(spec, off_kv, ple_t), ple_t,
+         "--ple-only file of q4tiny-full whose ple.head_offsets differ (" + ", ".join(map(str, offsets)) + ")",
+         "loads with --ple, with the activations of q4tiny-full.gguf (the table file's keys are not read)",
+         "refuse: its ple.head_offsets differs from the model's")
+    need = spec.ple_offsets[-1] + spec.cfg["ple"]["vocab_sizes"][-1]
+    short_t = [(t[0], (t[1][0], need - 8), t[2], t[3]) for t in ple_t]
+    emit("bad/ple-q4tiny-short.gguf", _with_size_label(spec, ple_kv, short_t), short_t,
+         f"--ple-only file of q4tiny-full with {need - 8} rows (the PLE head ranges index {need})",
+         f"refuses with --ple: per_layer_token_embd.weight has {need - 8} rows, too few for the PLE head ranges "
+         f"({need})",
+         f"refuse: per_layer_token_embd.weight has too few rows for the PLE head ranges ({need})")
+    emit("ple-q4tiny-full-bare.gguf", [], ple_t, "the table of q4tiny-full alone: one tensor, no key",
+         "loads with --ple, with the activations of q4tiny-full.gguf",
+         "the PLE table file of no-ple-q4tiny-full.gguf (given, in a list, or found by content)")
+    return entries
+
+
 def to_json(obj, level: int = 0) -> str:
     """JSON with two-space indentation and lists of scalars on one line."""
     pad = "  " * level
@@ -592,6 +780,12 @@ def main(argv: list[str]) -> int:
         print(f"{e['file']}: {e['size']} bytes, {e['n_tensors']} tensors, {e['n_params']} params, "
               f"{e['size_label']}, sha256 {e['sha256']}")
 
+    layouts = None
+    if args.variant == "all":
+        layouts = write_layouts(args.out, vocab)
+        for e in layouts.values():
+            print(f"{e['file']}: {e['size']} bytes, {e['n_tensors']} tensors, sha256 {e['sha256']}")
+
     quant = None
     if args.quantize:
         binary = find_quantize(args.llama_quantize)
@@ -613,8 +807,16 @@ def main(argv: list[str]) -> int:
                            chat_template_sha256=tiny_bpe.CHAT_TEMPLATE_SHA256),
             variants=entries,
         )
+        if layouts is not None:
+            manifest["layouts"] = layouts
         if quant is not None:
             manifest["quantized"] = quant
+        elif os.path.isfile(args.manifest):
+            # keep the quantized entries of the manifest being replaced
+            with open(args.manifest, encoding="utf-8") as f:
+                old = json.load(f)
+            if "quantized" in old:
+                manifest["quantized"] = old["quantized"]
         with open(args.manifest, "w", encoding="utf-8") as f:
             f.write(to_json(manifest) + "\n")
 
@@ -623,13 +825,15 @@ def main(argv: list[str]) -> int:
             ref = json.load(f)
         want = {e["file"]: e["sha256"] for e in ref.get("variants", {}).values()}
         want.update({q["file"]: q["sha256"] for q in ref.get("quantized", []) if q.get("ok")})
+        want.update({e["file"]: e["sha256"] for e in ref.get("layouts", {}).values()})
         got = {e["file"]: e["sha256"] for e in entries.values()}
+        got.update({e["file"]: e["sha256"] for e in (layouts or {}).values()})
         got.update({q["file"]: q["sha256"] for q in (quant or []) if q["ok"]})
         bad = 0
         for fname, digest in got.items():
             status = "missing from manifest" if fname not in want else ("same" if want[fname] == digest else "DIFFERENT")
             bad += status != "same"
-            print(f"  check {fname:32s} {status}")
+            print(f"  check {fname:40s} {status}")
         if bad:
             print(f"{bad} file(s) differ from {args.check}", file=sys.stderr)
             return 4

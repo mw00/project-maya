@@ -376,6 +376,7 @@ struct ref_engine::impl {
 
     // weights
     wmat                 tok_embd, output, head_down, head_up, ple_tab;
+    wmat                 mtp_tok_embd, mtp_output;  // the MTP file's own (graph_mtp uses its model's), else the trunk's
     vecf                 head_norm;
     float                ple_scale     = 1.0f;
     bool                 has_ple_scale = false;
@@ -425,7 +426,7 @@ struct ref_engine::impl {
 
     void ple_rows(const block_mem & mem, const ubatch & ub, std::vector<int32_t> & idx) const;
     void head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
-              int il, float * logits);
+              const wmat & w_out, int il, float * logits);
 
     void trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows);
     void mtp_ubatch(seq_state & st, const ubatch & ub, const float * h_in, float * logits, float * h_out);
@@ -525,6 +526,10 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
     // weights
     tok_embd  = view2d(w.tok_embd);
     output    = view2d(w.output);
+    // graph_mtp gathers from and projects with model.tok_embd and model.output: those of the MTP file when it is a
+    // file of its own (the draft model), the trunk's when the block is in the model's file
+    mtp_tok_embd = w.mtp_tok_embd ? view2d(w.mtp_tok_embd) : tok_embd;
+    mtp_output   = w.mtp_output ? view2d(w.mtp_output) : output;
     head_norm = load_vec(w.hc_head_norm);
     head_down = view2d(w.hc_head_down);
     head_up   = view2d(w.hc_head_up);
@@ -1826,10 +1831,10 @@ void ref_engine::impl::ffn_layer(int il, const float * cur, int64_t T, float * o
 // output head: the final stream mixer is the output norm, then the output projection
 
 void ref_engine::impl::head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down,
-                            const wmat & w_up, int il, float * logits) {
+                            const wmat & w_up, const wmat & w_out, int il, float * logits) {
     vecf mixed((size_t) (n_out * n_embd));
     hc_mix(res_rows, n_out, w_norm, w_down, w_up, wmat{}, wmat{}, il, "result_norm", -1, mixed.data(), nullptr);
-    matmul(output, mixed.data(), n_embd, n_out, logits, n_vocab);
+    matmul(w_out, mixed.data(), n_embd, n_out, logits, n_vocab);
     dump("result_output", -1, logits, n_vocab, n_out);
 }
 
@@ -1925,7 +1930,7 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
             const int64_t t = ub.out_rows[(size_t) r];
             std::copy(res.begin() + t * hc_dim, res.begin() + (t + 1) * hc_dim, rows.begin() + r * hc_dim);
         }
-        head(rows.data(), n_out, head_norm, head_down, head_up, -1, logits);
+        head(rows.data(), n_out, head_norm, head_down, head_up, output, -1, logits);
     }
 }
 
@@ -1952,7 +1957,7 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
     vecf e((size_t) (T * n_embd));
     if (ub.tokens) {
         for (int64_t t = 0; t < T; ++t) {
-            dequantize_row(tok_embd.type, tok_embd.row(ub.tokens[t]), e.data() + t * n_embd, n_embd);
+            dequantize_row(mtp_tok_embd.type, mtp_tok_embd.row(ub.tokens[t]), e.data() + t * n_embd, n_embd);
         }
     } else {
         std::copy(ub.embd, ub.embd + T * n_embd, e.begin());
@@ -2025,7 +2030,7 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
         if (h_out) {
             std::copy(rows.begin(), rows.end(), h_out);
         }
-        head(rows.data(), n_out, L.head_norm, L.head_down, L.head_up, il, logits);
+        head(rows.data(), n_out, L.head_norm, L.head_down, L.head_up, mtp_output, il, logits);
     }
 }
 
