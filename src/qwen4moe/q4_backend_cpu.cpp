@@ -194,8 +194,11 @@ class cpu_backend final : public backend {
             if (sp.logits != ref_logits::none && !out.logits.empty()) {
                 if (rows_.empty()) {
                     rows_.swap(out.logits[0]);
-                } else {
-                    rows_.insert(rows_.end(), out.logits[0].begin(), out.logits[0].end());
+                } else {  // (resize + copy: GCC 13's -O2 reads a range insert here as an overflow, wrongly)
+                    const std::vector<float> & add = out.logits[0];
+                    const size_t               old = rows_.size();
+                    rows_.resize(old + add.size());
+                    std::copy(add.begin(), add.end(), rows_.begin() + (std::ptrdiff_t) old);
                 }
             }
             done = end;
@@ -224,7 +227,7 @@ class cpu_backend final : public backend {
         rp_data &     d  = rps_[id];
         d.pos            = len;
         d.bytes          = ref_.seq_save(seq);
-        return restore_point{id, len};
+        return restore_point{id, len, (uint64_t) d.bytes.size()};
     }
 
     void rp_free(int32_t rp) override { rps_.erase(rp); }

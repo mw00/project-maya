@@ -5,8 +5,10 @@
 // item of docs/qwen4moe/PROTOCOL.md section 11 (start lines, greedy answers, PP / T / STAT / DONE, the end ids,
 // max_new, sampling, keys, the conversation cache's reuse counts, STOP / PAUSE / WRAP / QUIT and the end of input at
 // the next step, strays, the thinking budget, refusals of malformed lines in one flush, commands, non-finite logits,
-// backend failures), plus LP lines and stop_ids. The control lines are synchronised, not timed: the fake backend
-// holds the engine at a chosen step until the reader has applied the line.
+// backend failures), plus LP lines, stop_ids and the restore points' byte budget. The control lines are
+// synchronised, not timed: the fake backend holds the engine at a chosen step until the reader has applied the line.
+// Then the start's decisions: the end set against llama.cpp's (tests/qwen4moe/eog_goldens.json) and the Qwen4 /
+// Qwen3.8 signals on the chat templates.
 // The last part runs the same protocol over the CPU reference backend (q4_backend_cpu) on bench/qwen4moe/
 // q4tiny-full.gguf when it is there (tools/qwen4/make_tiny_gguf.py), checking its restore points and steps against
 // the reference engine run directly.
@@ -31,6 +33,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <istream>
 #include <map>
@@ -38,6 +41,8 @@
 #include <mutex>
 #include <ostream>
 #include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -855,6 +860,68 @@ void test_cache_limits() {
     }
 }
 
+// at most snapshot_bytes in restore points (q4_main: MAYA_Q4_SNAPSHOT_MIB): the least recently used is given up
+// first, a point larger than the whole budget is not kept, 0 keeps none. Three prompts, each the one before + what
+// it wrote + 6 more, take points at 9, 19 and 29: 52, 92 and 132 bytes (the fake's 16 + 4 an input).
+void test_cache_bytes() {
+    struct run {
+        uint64_t             cap;
+        bool                 sizes;  // the backend says what a point holds (else the engine counts state_per_seq: 8)
+        std::vector<int64_t> held;   // the points held after the third prompt
+        int64_t              first;  // what the first prompt reuses then
+    };
+    const std::vector<run> runs = {
+        {UINT64_MAX, true, {9, 19, 29}, 9}, {276, true, {9, 19, 29}, 9}, {275, true, {19, 29}, 0},
+        {144, true, {29}, 0},               {131, true, {19}, 0},        {0, true, {}, 0},
+        {24, false, {9, 19, 29}, 9},        {16, false, {19, 29}, 0},
+    };
+    for (const run & u : runs) {
+        fake_backend::options bo;
+        bo.rp_sizes = u.sizes;
+        engine e(bo, [&u](q4::serve_options & o) {
+            o.snapshots_max  = 8;
+            o.snapshot_every = 0;
+            o.snapshot_bytes = u.cap;
+        });
+        const std::string tag = "cap " + std::to_string(u.cap) + (u.sizes ? "" : " (sizes not said)");
+        auto within = [&](const char * when) {
+            CHECKF(e.be.memory().restore_points == e.be.restore_bytes_held(), "%s", tag.c_str());
+            if (u.sizes) {
+                CHECKF(e.be.restore_bytes_held() <= u.cap, "%s, %s: %llu bytes held", tag.c_str(), when,
+                       (unsigned long long) e.be.restore_bytes_held());
+            } else {
+                CHECKF(e.be.restore_points_held() * 8 <= u.cap, "%s, %s: %zu points held", tag.c_str(), when,
+                       e.be.restore_points_held());
+            }
+        };
+        const ids_t p1 = prompt_of(40, 10);
+        reply       r1 = e.ask(gen_line(4, p1, NO_END));
+        within("first");
+        const ids_t p2 = cat(cat(p1, r1.T), prompt_of(41, 6));
+        reply       r2 = e.ask(gen_line(4, p2, NO_END));
+        CHECKF(r2.reused() == 13, "%s: reused %lld", tag.c_str(), (long long) r2.reused());
+        within("second");
+        const ids_t p3 = cat(cat(p2, r2.T), prompt_of(42, 6));
+        reply       r3 = e.ask(gen_line(4, p3, NO_END));
+        CHECKF(r3.reused() == 23, "%s: reused %lld", tag.c_str(), (long long) r3.reused());
+        within("third");
+        CHECKF(e.be.restore_positions() == u.held, "%s: held %zu points", tag.c_str(), e.be.restore_points_held());
+        if (u.cap == 0) {
+            CHECK(e.be.taken == 0);
+        }
+        if (u.cap == 131) {
+            // the point at 29 (132 bytes) was never kept: the second prompt again goes on from 19
+            reply r = e.ask(gen_line(4, p2, NO_END));
+            CHECKF(r.reused() == 19 && r.T == r2.T, "%s: reused %lld", tag.c_str(), (long long) r.reused());
+            continue;
+        }
+        reply r4 = e.ask(gen_line(4, p1, NO_END));
+        CHECKF(r4.reused() == u.first && r4.T == r1.T, "%s: the first prompt again reused %lld", tag.c_str(),
+               (long long) r4.reused());
+        within("again");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // control lines (D9, D10)
 
@@ -1171,9 +1238,23 @@ void test_refusals() {
         {"GEN 4 temperature=nan 5,5", 2, "temperature=nan"},
         {"GEN 4 top_p=inf 5,5", 2, "top_p=inf"},
         {"GEN 4 top_k=1.5 5,5", 2, "top_k=1.5"},
+        {"GEN 4 temperature=inf 5,5", 2, "temperature=inf"},
+        {"GEN 4 temperature=-inf 5,5", 2, "temperature=-inf"},
+        {"GEN 4 temperature=1e39 5,5", 2, "temperature=1e39 (infinite as a float)"},
+        {"GEN 4 min_p=1e400 5,5", 2, "min_p=1e400"},
+        {"GEN 4 penalty_freq=nan 5,5", 2, "penalty_freq=nan"},
+        {"GEN 4 penalty_present=-inf 5,5", 2, "penalty_present=-inf"},
         {"GEN 4 seed=-1 5,5", 2, "seed=-1"},
+        {"GEN 4 seed=+5 5,5", 2, "seed=+5"},
+        {"GEN 4 seed=1x 5,5", 2, "seed=1x"},
+        {"GEN 4 seed=1.5 5,5", 2, "seed=1.5"},
+        {"GEN 4 seed=0x10 5,5", 2, "seed=0x10"},
+        {"GEN 4 seed= 5,5", 2, "seed without digits"},
         {"GEN 4 penalty_last_n=-2 5,5", 2, "penalty_last_n=-2"},
-        {"GEN 4 penalty_repeat=0 5,5", 2, "penalty_repeat=0 (the sampler's check)"},
+        {"GEN 4 penalty_last_n=-99999999999999999999 5,5", 2, "penalty_last_n far below -1"},
+        {"GEN 4 think_budget=-99999999999999999999 think_end=3 5,5", 2, "think_budget far below 0"},
+        {"GEN 4 penalty_repeat=0 5,5", 2, "penalty_repeat=0"},
+        {"GEN 4 penalty_repeat=-1 5,5", 2, "penalty_repeat=-1"},
         {"GEN 4 logit_bias=5 5,5", 2, "logit_bias without a bias"},
         {"GEN 4 logit_bias=" + v + ":1 5,5", 2, "logit_bias outside the vocabulary"},
         {"GEN 4 logit_bias=5:nan 5,5", 2, "logit_bias nan"},
@@ -1185,10 +1266,17 @@ void test_refusals() {
         {"GENI 4 /tmp/pictures.sve 5,5", 2, "GENI on a text-only engine"},
         {"GENI 4 5,5", 0, "GENI without a file"},
         {"GEN 121 5,5,5", 3, "len + max_new + 8 > context"},
+        {"GEN 9223372036854775807 5,5,5", 3, "max_new = INT64_MAX (no overflow in the room check)"},
+        {"GEN 99999999999999999999999999999 5,5,5", 3, "max_new past int64"},
         {gen_line(1, prompt_of(21, 129)), 129, "a prompt longer than the context"},
     };
     for (const bad & c : cases) {
-        check_refused(e.ask(c.line), c.n, c.what);
+        const reply r = e.ask(c.line);
+        check_refused(r, c.n, c.what);
+        if (c.line.rfind("GEN 9223372036854775807 ", 0) == 0) {
+            CHECKF(!r.err.empty() && r.err[0].find("room for 117 new tokens") != std::string::npos, "%s",
+                   r.err.empty() ? "-" : r.err[0].c_str());
+        }
     }
     CHECK(e.be.clears == clears);  // nothing was read or dropped
     // at the limit: accepted
@@ -1197,6 +1285,21 @@ void test_refusals() {
     // and the conversation is as before the refusals... (the limit request replaced it): the first prompt again
     reply b = e.ask(gen_line(8, p, NO_END));
     CHECK(b.T == ref);
+
+    // accepted extremes: a 30-digit seed is taken modulo 2^64; top_k and penalty_last_n past int32 are off and the
+    // whole history; a think_budget past int64 is never reached
+    const std::string seeded = std::string(NO_END) + " temperature=0.9 seed=";
+    reply             s30    = e.ask(gen_line(8, p, seeded + "123456789012345678901234567890"));
+    reply             s64    = e.ask(gen_line(8, p, seeded + "14083847773837265618"));
+    CHECKF(s30.ok && s30.err.empty() && s30.T.size() == 8 && s30.T == s64.T, "%s / %s", str(s30.T).c_str(),
+           str(s64.T).c_str());
+    reply tk = e.ask(gen_line(8, p, std::string(NO_END) + " top_k=99999999999999999999"));
+    CHECK(tk.ok && tk.err.empty() && tk.T == ref);
+    reply pl = e.ask(gen_line(8, p, std::string(NO_END) + " penalty_present=5 penalty_last_n=99999999999999999999"));
+    reply pa = e.ask(gen_line(8, p, std::string(NO_END) + " penalty_present=5 penalty_last_n=-1"));
+    CHECK(pl.ok && pl.err.empty() && pl.T.size() == 8 && pl.T == pa.T);
+    reply tb = e.ask(gen_line(8, p, std::string(NO_END) + " think_budget=99999999999999999999 think_end=3"));
+    CHECK(tb.ok && tb.err.empty() && tb.T.size() == 8);
 
     // commands: one ERR line each, alone, never VLENT / VRECLAIMED
     for (const char * c : {"VLEND", "VRECLAIM", "ZZTOP 1"}) {
@@ -1264,6 +1367,438 @@ void test_failures() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// the start's decisions (q4_main): the end set (4.4), Qwen4 or Qwen3.8 (docs/QWEN4MOE_PLAN.md 2.3)
+
+// A JSON reader for the goldens: objects, arrays, strings (every escape), numbers, true, false, null.
+struct jv {
+    enum kind_t { j_null, j_bool, j_num, j_str, j_arr, j_obj } kind = j_null;
+    bool                     b   = false;
+    double                   num = 0.0;
+    std::string              s;
+    std::vector<jv>          items;  // an array's values, an object's values
+    std::vector<std::string> keys;   // an object's keys
+
+    const jv * get(const std::string & k) const {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i] == k) {
+                return &items[i];
+            }
+        }
+        return nullptr;
+    }
+};
+
+struct json_reader {
+    const std::string & t;
+    size_t              p = 0;
+
+    [[noreturn]] void fail(const char * what) const {
+        throw std::runtime_error(std::string("json: ") + what + " at byte " + std::to_string(p));
+    }
+    void ws() {
+        while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\n' || t[p] == '\r')) {
+            ++p;
+        }
+    }
+    bool eat(char c) {
+        ws();
+        if (p < t.size() && t[p] == c) {
+            ++p;
+            return true;
+        }
+        return false;
+    }
+    static void utf8(std::string & o, uint32_t c) {
+        if (c < 0x80) {
+            o += (char) c;
+        } else if (c < 0x800) {
+            o += (char) (0xC0 | (c >> 6));
+            o += (char) (0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            o += (char) (0xE0 | (c >> 12));
+            o += (char) (0x80 | ((c >> 6) & 0x3F));
+            o += (char) (0x80 | (c & 0x3F));
+        } else {
+            o += (char) (0xF0 | (c >> 18));
+            o += (char) (0x80 | ((c >> 12) & 0x3F));
+            o += (char) (0x80 | ((c >> 6) & 0x3F));
+            o += (char) (0x80 | (c & 0x3F));
+        }
+    }
+    uint32_t hex4() {
+        if (p + 4 > t.size()) {
+            fail("a short \\u escape");
+        }
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = t[p++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') {
+                v |= (uint32_t) (c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                v |= (uint32_t) (c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                v |= (uint32_t) (c - 'A' + 10);
+            } else {
+                fail("a \\u escape that is not hexadecimal");
+            }
+        }
+        return v;
+    }
+    std::string str() {
+        if (!eat('"')) {
+            fail("a string is needed");
+        }
+        std::string o;
+        for (;;) {
+            if (p >= t.size()) {
+                fail("a string without its end");
+            }
+            const char c = t[p++];
+            if (c == '"') {
+                return o;
+            }
+            if (c != '\\') {
+                o += c;
+                continue;
+            }
+            if (p >= t.size()) {
+                fail("an escape without its letter");
+            }
+            switch (t[p++]) {
+                case '"': o += '"'; break;
+                case '\\': o += '\\'; break;
+                case '/': o += '/'; break;
+                case 'b': o += '\b'; break;
+                case 'f': o += '\f'; break;
+                case 'n': o += '\n'; break;
+                case 'r': o += '\r'; break;
+                case 't': o += '\t'; break;
+                case 'u': {
+                    uint32_t c1 = hex4();
+                    if (c1 >= 0xD800 && c1 < 0xDC00) {
+                        if (p + 2 > t.size() || t[p] != '\\' || t[p + 1] != 'u') {
+                            fail("a lone surrogate");
+                        }
+                        p += 2;
+                        const uint32_t c2 = hex4();
+                        if (c2 < 0xDC00 || c2 >= 0xE000) {
+                            fail("a lone surrogate");
+                        }
+                        c1 = 0x10000 + ((c1 - 0xD800) << 10) + (c2 - 0xDC00);
+                    }
+                    utf8(o, c1);
+                    break;
+                }
+                default: fail("an unknown escape");
+            }
+        }
+    }
+    jv value() {
+        ws();
+        if (p >= t.size()) {
+            fail("a value is needed");
+        }
+        jv v;
+        if (t[p] == '{') {
+            ++p;
+            v.kind = jv::j_obj;
+            if (eat('}')) {
+                return v;
+            }
+            do {
+                v.keys.push_back(str());
+                if (!eat(':')) {
+                    fail("':' is needed");
+                }
+                v.items.push_back(value());
+            } while (eat(','));
+            if (!eat('}')) {
+                fail("'}' is needed");
+            }
+        } else if (t[p] == '[') {
+            ++p;
+            v.kind = jv::j_arr;
+            if (eat(']')) {
+                return v;
+            }
+            do {
+                v.items.push_back(value());
+            } while (eat(','));
+            if (!eat(']')) {
+                fail("']' is needed");
+            }
+        } else if (t[p] == '"') {
+            v.kind = jv::j_str;
+            v.s    = str();
+        } else if (t.compare(p, 4, "true") == 0) {
+            p += 4;
+            v.kind = jv::j_bool;
+            v.b    = true;
+        } else if (t.compare(p, 5, "false") == 0) {
+            p += 5;
+            v.kind = jv::j_bool;
+        } else if (t.compare(p, 4, "null") == 0) {
+            p += 4;
+        } else {
+            const char * b = t.c_str() + p;
+            char *       e = nullptr;
+            v.num          = std::strtod(b, &e);
+            if (e == b) {
+                fail("a value is needed");
+            }
+            p += (size_t) (e - b);
+            v.kind = jv::j_num;
+        }
+        return v;
+    }
+};
+
+jv parse_json(const std::string & text) {
+    json_reader r{text};
+    jv          v = r.value();
+    r.ws();
+    if (r.p != text.size()) {
+        r.fail("text after the value");
+    }
+    return v;
+}
+
+std::string read_file(const std::string & path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return std::string();
+    }
+    std::ostringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+q4::vocab_facts::id_key * id_key_of(q4::vocab_facts & v, const std::string & key) {
+    const std::pair<const char *, q4::vocab_facts::id_key *> keys[] = {
+        {"tokenizer.ggml.eos_token_id", &v.eos},         {"tokenizer.ggml.eot_token_id", &v.eot},
+        {"tokenizer.ggml.eom_token_id", &v.eom},         {"tokenizer.ggml.fim_pad_token_id", &v.fim_pad},
+        {"tokenizer.ggml.fim_rep_token_id", &v.fim_rep}, {"tokenizer.ggml.fim_sep_token_id", &v.fim_sep},
+    };
+    for (const auto & k : keys) {
+        if (key == k.first) {
+            return k.second;
+        }
+    }
+    return nullptr;
+}
+
+void test_end_set() {
+    // 1. llama.cpp's own answers (llama_vocab_is_eog over every id, tests/qwen4moe/eog_goldens.json) for the tiny
+    //    GGUFs and variants of their vocabulary: q4::default_end_ids over the same facts gives the same set
+    const std::string gpath = "tests/qwen4moe/eog_goldens.json";
+    const std::string text  = read_file(gpath);
+    CHECKF(!text.empty(), "%s is missing", gpath.c_str());
+    jv root;
+    try {
+        root = parse_json(text);
+    } catch (const std::exception & e) {
+        CHECKF(false, "%s: %s", gpath.c_str(), e.what());
+    }
+    const jv * cases = root.get("cases");
+    CHECK(cases != nullptr && cases->kind == jv::j_arr && cases->items.size() >= 20);
+    CHECK(root.get("command") != nullptr && root.get("llama_cpp") != nullptr);
+    std::map<std::string, q4::vocab_facts> files;
+    int                                    compared = 0, absent = 0;
+    const std::vector<jv>                  none;
+    for (const jv & c : cases ? cases->items : none) {
+        const jv * name = c.get("name");
+        const jv * file = c.get("file");
+        const jv * eog  = c.get("eog");
+        const jv * nv   = c.get("n_vocab");
+        CHECK(name && file && eog && nv);
+        if (!name || !file || !eog || !nv) {
+            continue;
+        }
+        const std::string & n = name->s;
+        std::error_code     ec;
+        if (!std::filesystem::exists(file->s, ec)) {
+            ++absent;
+            continue;
+        }
+        if (!files.count(file->s)) {
+            std::vector<std::string> notes;
+            files[file->s] = q4::vocab_facts_of(*q4::gguf_model_file::open(file->s), &notes);
+            CHECKF(notes.empty(), "%s: %s", file->s.c_str(), notes.empty() ? "" : notes[0].c_str());
+        }
+        q4::vocab_facts v = files[file->s];
+        if (const jv * rm = c.get("remove")) {
+            for (const jv & k : rm->items) {
+                q4::vocab_facts::id_key * ik = id_key_of(v, k.s);
+                CHECKF(ik != nullptr, "%s: remove %s", n.c_str(), k.s.c_str());
+                if (ik) {
+                    *ik = q4::vocab_facts::id_key();
+                }
+            }
+        }
+        if (const jv * su = c.get("set_u32")) {
+            for (size_t i = 0; i < su->keys.size(); ++i) {
+                q4::vocab_facts::id_key * ik = id_key_of(v, su->keys[i]);
+                CHECKF(ik != nullptr, "%s: set_u32 %s", n.c_str(), su->keys[i].c_str());
+                if (ik) {
+                    ik->present = true;
+                    ik->value   = (uint64_t) su->items[i].num;
+                }
+            }
+        }
+        if (const jv * ss = c.get("set_str")) {
+            for (size_t i = 0; i < ss->keys.size(); ++i) {
+                if (ss->keys[i] == "tokenizer.ggml.model") {
+                    v.model = ss->items[i].s;
+                } else if (ss->keys[i] == "tokenizer.ggml.pre") {
+                    v.pre = ss->items[i].s;
+                } else {
+                    CHECKF(false, "%s: set_str %s", n.c_str(), ss->keys[i].c_str());
+                }
+            }
+        }
+        if (const jv * tx = c.get("texts")) {
+            for (const jv & it : tx->items) {
+                const double id = it.items.size() == 2 ? it.items[0].num : -1.0;
+                const bool   ok = id >= 0.0 && id < (double) v.tokens.size();
+                CHECKF(ok, "%s: a text outside the vocabulary", n.c_str());
+                if (ok) {
+                    v.tokens[(size_t) id] = it.items[1].s;
+                }
+            }
+        }
+        CHECKF((double) v.tokens.size() == nv->num, "%s: %zu tokens, llama.cpp read %g", n.c_str(), v.tokens.size(),
+               nv->num);
+        std::vector<int32_t> want;
+        for (const jv & x : eog->items) {
+            want.push_back((int32_t) x.num);
+        }
+        std::vector<std::string> notes;
+        const std::vector<int32_t> got = q4::default_end_ids(v, &notes);
+        CHECKF(got == want, "%s: %s, llama.cpp: %s", n.c_str(), str(got).c_str(), str(want).c_str());
+        if (n == "fim-keys-outside" || n == "eos-outside") {
+            CHECKF(!notes.empty(), "%s: no note for a key outside the vocabulary", n.c_str());
+        }
+        ++compared;
+    }
+    std::printf("end set: %d of llama.cpp's cases compared, %d skipped (their file is absent)\n", compared, absent);
+
+    // 2. what the goldens do not reach (a vocabulary of 40 plain texts, the gpt2 model: its default eos is 11)
+    q4::vocab_facts u;
+    u.model = "gpt2";
+    u.pre   = "qwen4";
+    for (int i = 0; i < 40; ++i) {
+        u.tokens.push_back("t" + std::to_string(i));
+    }
+    CHECK(q4::default_end_ids(u) == std::vector<int32_t>{11});
+    {  // two texts for one FIM role: llama.cpp takes one by its hash order, the engine the lowest id, with a note
+        q4::vocab_facts w = u;
+        w.tokens[30]      = "<|fim_pad|>";
+        w.tokens[20]      = "<PAD>";
+        std::vector<std::string> notes;
+        CHECK(q4::default_end_ids(w, &notes) == (std::vector<int32_t>{11, 20}));
+        CHECKF(notes.size() == 1 && notes[0].find("fim_pad") != std::string::npos, "%zu notes", notes.size());
+    }
+    for (const char * m : {"no_vocab", "none"}) {  // no vocabulary: no end id, whatever the keys and texts say
+        q4::vocab_facts w = u;
+        w.model           = m;
+        w.eos             = {true, 5};
+        w.tokens[6]       = "<|im_end|>";
+        CHECK(q4::default_end_ids(w).empty());
+    }
+    {  // a tokenizer model llama.cpp does not know: no default eos, a note; keys and texts still count
+        q4::vocab_facts w = u;
+        w.model           = "sentencepiece";
+        w.eot             = {true, 7};
+        std::vector<std::string> notes;
+        CHECK(q4::default_end_ids(w, &notes) == std::vector<int32_t>{7});
+        CHECK(notes.size() == 1 && notes[0].find("sentencepiece") != std::string::npos);
+    }
+    {  // the default eos outside a small vocabulary: none; a text given twice: its later id, a note
+        q4::vocab_facts w;
+        w.model  = "gpt2";
+        w.tokens = {"a", "<|im_end|>", "b", "<|im_end|>"};
+        std::vector<std::string> notes;
+        CHECK(q4::default_end_ids(w, &notes) == std::vector<int32_t>{3});
+        CHECK(notes.size() == 1);
+    }
+}
+
+void test_qwen4_signal() {
+    using q4::qwen4_signal;
+    // Qwen4's template (the PR's models/templates/Qwen4-35B-A3B.jinja, copied as tools/qwen4/chat_template.jinja):
+    // with thinking off its generation prompt writes '<think>' and then '</think>' (effort 'off'), and it has the
+    // tool turn
+    int qwen4 = 0;
+    for (const char * path :
+         {"ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja", "tools/qwen4/chat_template.jinja"}) {
+        const std::string t = read_file(path);
+        if (t.empty()) {
+            std::printf("qwen4 signal: %s is absent: skipped\n", path);
+            continue;
+        }
+        ++qwen4;
+        CHECKF(q4::template_compact_think(t) && q4::template_tool_turn(t), "%s", path);
+        CHECK(q4::qwen4_decide("qwen35", t, 48) == qwen4_signal::template_think);
+        CHECK(q4::qwen4_decide("qwen4", t, 48) == qwen4_signal::pre);
+    }
+    // Qwen3.8's (serve/chat_template.jinja): '<think>\n\n</think>\n\n' as one literal, no tool turn
+    const std::string q38 = read_file("serve/chat_template.jinja");
+    if (!q38.empty()) {
+        CHECK(!q4::template_compact_think(q38) && !q4::template_tool_turn(q38));
+        CHECK(q4::qwen4_decide("qwen35", q38, 48) == qwen4_signal::none);
+        CHECK(q4::qwen4_decide("", q38, 48) == qwen4_signal::none);
+        CHECK(q4::qwen4_decide("qwen35", q38, 40) == qwen4_signal::trunk);
+        CHECK(q4::qwen4_decide("qwen4", q38, 48) == qwen4_signal::pre);
+    }
+
+    // made-up templates
+    const std::string qwen3 = R"({%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}
+{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}
+{%- endif %})";
+    const std::string qwq   = R"({%- set content = message.content.split('</think>')[-1] %}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %})";
+    const std::string split = R"({%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{{- '<think>' -}}
+{%- if not enable_thinking %}{{- '</think>' -}}{%- endif %}{%- endif %})";
+    const std::string dq    = R"({%- if add_generation_prompt %}{{ "<think>" }}{% if x %}{{ "</think>" }}{% endif %}
+{%- endif %})";
+    const std::string joined =
+        "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\\n<think></think>' }}{% endif %}";
+    const std::string before = R"({{- '<think>' }}{{- '</think>' }}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' }}{%- endif %})";
+    const std::string none   = "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
+    CHECK(!q4::template_compact_think(qwen3) && !q4::template_compact_think(qwq));
+    CHECK(q4::template_compact_think(split) && q4::template_compact_think(dq) && q4::template_compact_think(joined));
+    CHECK(!q4::template_compact_think(before) && !q4::template_compact_think(none));
+    CHECK(!q4::template_compact_think("{{ '</think>' }}{{ 'think' }}"));  // (no "<think>": no reasoning)
+
+    CHECK(q4::template_tool_turn("{{- '<|im_start|>tool\\n' }}"));
+    CHECK(q4::template_tool_turn("{{- '<|im_start|>tool' }}"));
+    CHECK(q4::template_tool_turn("x<|im_start|>tool"));
+    CHECK(!q4::template_tool_turn("{{- '<|im_start|>tool_response\\n' }}"));
+    CHECK(!q4::template_tool_turn("{{- '<|im_start|>tools' }}{{- '<|im_start|>tool2' }}"));
+    CHECK(q4::template_tool_turn("{{- '<|im_start|>tool_response\\n' }}{{- '<|im_start|>tool\\n' }}"));
+    CHECK(!q4::template_tool_turn(qwen3) && !q4::template_tool_turn(""));
+
+    // the order: pre, the thinking text, the tool turn, the trunk
+    const std::string tool = "{{- '<|im_start|>tool\\n' }}";
+    CHECK(q4::qwen4_decide("qwen4", qwen3, 48) == qwen4_signal::pre);
+    CHECK(q4::qwen4_decide("qwen35", split + tool, 40) == qwen4_signal::template_think);
+    CHECK(q4::qwen4_decide("qwen35", qwen3 + tool, 40) == qwen4_signal::template_tool);
+    CHECK(q4::qwen4_decide("qwen35", qwen3, 40) == qwen4_signal::trunk);
+    CHECK(q4::qwen4_decide("qwen35", qwen3, 0) == qwen4_signal::trunk);
+    CHECK(q4::qwen4_decide("qwen35", qwen3, 48) == qwen4_signal::none);
+    CHECK(q4::qwen4_decide("qwen35", "", 48) == qwen4_signal::none);
+    for (qwen4_signal s : {qwen4_signal::pre, qwen4_signal::template_think, qwen4_signal::template_tool,
+                           qwen4_signal::trunk}) {
+        CHECK(q4::qwen4_signal_text(s, 40).rfind("decided by ", 0) == 0);
+    }
+    CHECK(q4::qwen4_signal_text(qwen4_signal::trunk, 40).find("40") != std::string::npos);
+    CHECK(q4::qwen4_signal_text(qwen4_signal::none, 48).find("48") != std::string::npos);
+    std::printf("qwen4 signal: %d Qwen4 template file(s), Qwen3.8's %s\n", qwen4, q38.empty() ? "absent" : "read");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // the CPU reference backend (q4_backend_cpu) on a tiny model
 
 void test_cpu_backend() {
@@ -1275,12 +1810,20 @@ void test_cpu_backend() {
     }
     std::unique_ptr<q4::model> m = q4::model::load(path);
     const uint32_t             vocab = m->hp().n_vocab;
+    // the end set as q4_main makes it (llama.cpp's, 4.4)
+    std::vector<std::string>   notes;
+    const std::vector<int32_t> ends = q4::default_end_ids(q4::vocab_facts_of(m->file(), &notes), &notes);
+    CHECKF(ends == (std::vector<int32_t>{556, 558, 575, 576, 577}) && notes.empty(), "the end set %s",
+           str(ends).c_str());
     // the prompt: ordinary ids of the tiny vocabulary; the end ids banned as the contract test does
     ids_t p;
     for (int i = 0; i < 31; ++i) {
         p.push_back((int32_t) (32 + (7 * i) % 500));
     }
-    const std::string bans = "logit_bias=556:-100,558:-100";
+    std::string bans = "logit_bias=";
+    for (size_t i = 0; i < ends.size(); ++i) {
+        bans += (i ? "," : "") + std::to_string(ends[i]) + ":-100";
+    }
 
     // the reference: greedy over ref_engine's logits, token by token
     q4::ref_options ro;
@@ -1289,7 +1832,9 @@ void test_cpu_backend() {
     const int32_t       s0 = ref.seq_new();
     q4::sampler         smp((int32_t) vocab);
     q4::sampling_params sp;
-    sp.logit_bias = {{556, -100.0f}, {558, -100.0f}};
+    for (int32_t id : ends) {
+        sp.logit_bias.emplace_back(id, -100.0f);
+    }
     smp.reset(sp, 1);
     std::vector<float> l = ref.forward_tokens(s0, p);
     ids_t              want;
@@ -1311,7 +1856,7 @@ void test_cpu_backend() {
         std::istream      in(&pin);
         std::ostream      out(&pout), log(&plog);
         q4::serve_options so;
-        so.end_ids       = {556, 558};
+        so.end_ids       = ends;
         so.n_ctx         = 1024;
         so.prefill_chunk = chunk;
         q4::serve_session s(*be, so, in, out, log);
@@ -1392,6 +1937,9 @@ void test_cpu_backend() {
     const q4::append_result ar = be->append(q, in, ao);
     CHECK(ar.n_done == 10 && ar.snaps.size() == 2 && ar.snaps[0].pos == 4 && ar.snaps[1].pos == 9);
     CHECK(rows.size() == vocab);
+    // a point says what it holds (the whole sequence state: the later one holds more K/V), as memory() does
+    CHECK(ar.snaps.size() == 2 && ar.snaps[0].bytes > 0 && ar.snaps[1].bytes > ar.snaps[0].bytes &&
+          be->memory().restore_points == ar.snaps[0].bytes + ar.snaps[1].bytes);
     be->seq_restore(q, ar.snaps[0].id);
     CHECK(be->seq_len(q) == 4);
     bool threw = false;
@@ -1451,9 +1999,10 @@ int main() {
     const part parts[] = {
         {"start", test_start},          {"greedy", test_greedy},       {"end ids", test_end_ids},
         {"sampling", test_sampling},    {"logprobs", test_logprobs},   {"cache", test_cache},
-        {"cache limits", test_cache_limits}, {"long prompt", test_long_prompt}, {"stop", test_stop},
-        {"think", test_think},
+        {"cache limits", test_cache_limits}, {"cache bytes", test_cache_bytes}, {"long prompt", test_long_prompt},
+        {"stop", test_stop},            {"think", test_think},
         {"quit and eof", test_quit_and_eof}, {"refusals", test_refusals}, {"failures", test_failures},
+        {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},
         {"cpu backend", test_cpu_backend},
     };
     for (const part & pt : parts) {

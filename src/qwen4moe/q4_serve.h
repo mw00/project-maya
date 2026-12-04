@@ -14,22 +14,27 @@
 //   QUIT and the end of input end the request in flight as a STOP does (DONE ... cancel), then run() returns 0.
 //
 // A REQUEST (3, 4): `GEN <max_new>[ key=value]... <ids>` -> PP lines (one per prompt step, the last at read == total),
-// then per token `T <id>` (and `LP ...` with logprobs=), `STAT tok_s=.. ms_tok=..` after every 8th T, a
-// `qwen4moe serve: prompt ...` log line, and `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>
-// <hits> <lookups>`. finish: `stop` at an end id (its T last), `length` at max_new, `cancel` after STOP / PAUSE /
-// QUIT / the end of input or an error. A refused or failed request writes `ERR <message>` and its DONE in one flush.
+// then per token `T <id>` (and `LP <id> <logprob>[ <id>:<logprob>]...` with logprobs=, six decimals, -9999 for no
+// chance), `STAT tok_s=.. ms_tok=..` after every 8th T, a `qwen4moe serve: prompt ...` log line, and `DONE <generated>
+// <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused> <hits> <lookups>`. finish: `stop` at an end id (its T last),
+// `length` at max_new, `cancel` after STOP / PAUSE / QUIT / the end of input or an error. A refused or failed request
+// writes `ERR <message>` and its DONE in one flush.
 //   Keys: temperature top_p top_k min_p seed penalty_repeat penalty_freq penalty_present penalty_last_n logit_bias
 //   (sampling: q4_sampler.h), think_budget think_end (6.2), logprobs (LP lines, 4.5), and stop_ids=<id,...>, an
-//   engine extension that adds end ids for one request (the server sends none today). Any other key is ignored. A key
-//   above whose value does not parse refuses the request (4.9), as do an id outside the vocabulary, no ids,
-//   len(ids) + max_new + 8 > context, and GENI (this engine reads no pictures).
+//   engine extension that adds end ids for one request (the server sends none). Any other key is ignored. A key above
+//   whose value does not parse refuses the request (4.9), as do a real number that is not finite once it is a float
+//   (nan, inf, 1e39), penalty_repeat <= 0, a seed that is not all digits, an id outside the vocabulary, no ids,
+//   len(ids) + max_new + 8 > context, and GENI (this engine reads no pictures). Ranges follow llama.cpp: top_k <= 0
+//   or past the vocabulary is off, top_p <= 0 keeps the most likely token, min_p <= 0 is off, a penalty_last_n past
+//   int32 counts the whole history (as -1 does), a seed of any length is taken modulo 2^64.
 //   The thinking budget: with think_end=E (the prompt ends inside the reasoning), think_budget=N writes E as token
 //   N + 1 when the first N did not hold it, and WRAP writes E as the next token; E is then fed like any token and the
 //   answer goes on. Forced tokens skip the sampler (no bias, no penalty, no draw) but count as tokens.
 //
 // THE CONVERSATION CACHE (7). One backend sequence holds the last request's prompt and what it wrote (the last
 // written token not read). Restore points are taken at len(prompt) - 1 of every prompt and at every multiple of
-// snapshot_every inside a long one (at most snapshots_max kept, the least recently used given up first). A new prompt
+// snapshot_every inside a long one (at most snapshots_max kept, holding at most snapshot_bytes together, the least
+// recently used given up first; a point larger than snapshot_bytes alone is not kept). A new prompt
 // goes on from the longest of: the live sequence, when it is a prefix of the prompt and shorter than it; the restore
 // points whose inputs are a prefix of it, shorter than it. Anything else reads from 0. `reused` (DONE field 8, PP's
 // last value) says how many prompt tokens were not read. A failure (an error, non-finite logits) drops the state.
@@ -66,11 +71,70 @@ struct serve_options {
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
                                                  // live sequence)
+    uint64_t             snapshot_bytes = UINT64_MAX;  // the most bytes they hold together (restore_point::bytes;
+                                                 // UINT64_MAX: no limit, 0: none kept)
     int64_t              snapshot_every = 4096;  // a restore point every n inputs of a long prompt too (0: only at
                                                  // len(prompt) - 1)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
                                                  // logprobs= key is refused)
 };
+
+// --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------
+
+// THE END SET (4.4): llama.cpp's end-of-generation set at c1ba741d (llama_vocab_is_eog), from what its vocabulary
+// loader reads (src/llama-vocab.cpp, llama_vocab::impl::load):
+//   1. the default eos of the tokenizer model (gpt2, hybriddna, whitespace: 11; llama, plamo2, plamo3: 2; t5: 1; the
+//      others none; no_vocab / none: no end id at all), disabled when it is outside the vocabulary;
+//   2. the keys tokenizer.ggml.{eos,eot,eom,fim_pad,fim_rep,fim_sep}_token_id; a key outside the vocabulary keeps the
+//      default ("bad special token");
+//   3. eot, eom, fim_pad, fim_rep and fim_sep still without an id are found by their text (eot: <|eot_id|>
+//      <|im_end|> <|end|> ...; fim_pad: <|fim_pad|> <fim-pad> <fim_pad> <PAD> [PAD]; fim_rep: <|fim_repo|>
+//      <|repo_name|> <fim-repo> <REPO> <reponame>; fim_sep: <|file_sep|> <|plamo:file_separator|>). With two
+//      candidates for one FIM role llama.cpp takes the first in its hash map's order; here the lowest id, noted;
+//   4. the set: fim_pad, fim_rep, fim_sep, every id whose text is on llama.cpp's end list (<|im_end|>,
+//      <|endoftext|>, </s>, <|end|>, <|return|>, <|call|> ...; <|user|> and <|observation|> with the flint
+//      pre-tokenizer), eos (also by the soprano pre-tokenizer's rule), eot and eom; then <|end|> is dropped when
+//      <|return|> and <|call|> (or <|calls|> and <|flush|>) are in it, and </s> when the vocabulary has
+//      `<rfl:parameter name="` or the set holds <|tool_response> or <|plamo:eos|>.
+// For Qwen4's vocabulary that is <|endoftext|>, <|im_end|>, <|fim_pad|>, <|repo_name|> and <|file_sep|>.
+// tests/qwen4moe/eog_goldens.json holds llama.cpp's own answers for the tiny GGUFs and variants of them.
+struct vocab_facts {
+    struct id_key {
+        bool     present = false;  // the key is there with an unsigned integer value
+        uint64_t value   = 0;
+    };
+    std::string              model;   // tokenizer.ggml.model
+    std::string              pre;     // tokenizer.ggml.pre
+    std::vector<std::string> tokens;  // tokenizer.ggml.tokens
+    id_key eos, eot, eom, fim_pad, fim_rep, fim_sep;  // tokenizer.ggml.<name>_token_id
+};
+
+// What a GGUF says of them. Never throws: a key of another type counts as absent (a line in `notes`).
+vocab_facts          vocab_facts_of(const gguf_model_file & f, std::vector<std::string> * notes = nullptr);
+// The end set of 1-4, ascending; `notes` gets a line for what is odd (a key outside the vocabulary, an unknown
+// tokenizer model, two texts for one FIM role).
+std::vector<int32_t> default_end_ids(const vocab_facts & v, std::vector<std::string> * notes = nullptr);
+
+// QWEN4 OR QWEN3.8 (docs/QWEN4MOE_PLAN.md 2.3): a qwen4exp MoE file is Qwen4 when one of these holds, tried in this
+// order; with none it is Qwen3.8-Flash-Next, which Maya runs on its own engine.
+enum class qwen4_signal : uint8_t {
+    none,
+    pre,             // tokenizer.ggml.pre is "qwen4" (a hint: the converter writes it only with ignore_merges)
+    template_think,  // the chat template's thinking-off generation prompt ends in <think></think>, read from its text
+    template_tool,   // the chat template has Qwen4's <|im_start|>tool turn
+    trunk,           // block_count - nextn_predict_layers is not Qwen3.8's 48
+};
+// The PR's probe (common/parsers/qwen3-coder.cpp: a user turn "x" rendered with add_generation_prompt and
+// enable_thinking false ends in "<think></think>") read from the template's text, without rendering it: the template
+// has "<think>", and after its last `add_generation_prompt` it writes "<think></think>" or both '<think>' and
+// '</think>' as whole string literals. (Qwen4's writes `{{- '<think>' -}}{%- if effort == 'off' -%}{{- '</think>'
+// -}}`, and thinking off is effort 'off'; Qwen3.x writes '<think>\n\n</think>\n\n' as one literal.)
+bool         template_compact_think(const std::string & tmpl);
+// "<|im_start|>tool" not followed by a letter, a digit or '_' (not StepFun's <|im_start|>tool_response)
+bool         template_tool_turn(const std::string & tmpl);
+qwen4_signal qwen4_decide(const std::string & pre, const std::string & tmpl, uint32_t trunk_layers);
+// "decided by ..." for the log
+std::string  qwen4_signal_text(qwen4_signal s, uint32_t trunk_layers);
 
 // The stdout lines before READY: INFO key=value lines only (1.3, 2).
 std::vector<std::string> serve_info_lines(const backend & be, const serve_options & opt);

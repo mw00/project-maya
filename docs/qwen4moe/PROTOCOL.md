@@ -57,6 +57,15 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   at server.py:2106 (the QUIT one at server.py:1274 is shadowed by it), then `restart()` kills (server.py:1438-1445).
   Files the engine writes (calibration, kept conversations) MUST be written under a temporary name and renamed.
 - `cwd` is the config's `"cwd"` (Ling's: the Maya folder, maya.py:13224): relative paths in args are relative to it.
+- **GLM's flags.** The Models page writes a config's settings back into its args with its family's flags, and a
+  family it has no branch for gets GLM's (serve/models.py:683 and the `else` at 980-1027; a `maya-qwen4moe` config
+  is family `glm` there until Step 7, as above). Saving a qwen4moe config on that page can therefore write
+  `--dflash <file>` (serve/models.py:991-994), `--vram-reserve-mib <MiB>` (1003-1004), `--expert-cache auto|<N>`
+  (1008-1009), `--prefill auto|<N>` (1011-1012), `--kv-streaming on|off` (1018-1023) and `--kv-resident <N>`
+  (1025-1026), and the engine MUST still start. qwen4moe takes `--vram-reserve-mib`, `--expert-cache`,
+  `--kv-streaming`, `--kv-resident` and `--dflash` with their value and ignores each with one stderr line
+  (`maya-qwen4moe: <flag> <value>: a GLM engine's flag (...), ignored`), and reads `--prefill auto|<N>` as
+  `--prefill-chunk` (`auto`: 512). GLM's own contract test starts its engine with `--prefill auto` too (section 11).
 
 ### 1.2 Environment
 
@@ -67,7 +76,11 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   CPU path needs none of them.
 - `MAYA_RESERVE_RESTARTED=1` is set on the one restart that follows an `INFO reserve_short=` (server.py:1224-1234).
 - The engine MUST NOT need any variable to be set. Its own knobs SHOULD be `MAYA_Q4_*` and be named on a start line
-  in its log (as maya-ling's `ling env:` line, serve/test_ling_contract.py:147).
+  in its log (as maya-ling's `ling env:` line, serve/test_ling_contract.py:147). qwen4moe's are the restore points'
+  (7.2): `MAYA_Q4_SNAPSHOTS` (how many are kept, 0..64, default 8), `MAYA_Q4_SNAPSHOT_MIB` (the MiB they may hold
+  together, default what one sequence holds at the full context; 0 keeps none) and `MAYA_Q4_SNAPSHOT_EVERY` (one
+  every N tokens of a long prompt too, default 4096; 0: only the one at its end), all three on the start line
+  `maya-qwen4moe: env ...` (9.4). A value that is not a number in range is a `WARNING - ` line and the default.
 
 ### 1.3 stdout during the start, in order
 
@@ -127,7 +140,15 @@ step:
   with `cancel`), kept state is written, then the process exits (section 5.2). The server waits MAYA_ENGINE_QUIT_S
   (default 50 s) and then kills it (server.py:2116-2143); tests expect 0 (serve/test_engine_contract.py:279-285).
 - A start that fails: a last stderr line that says why (the setup screen shows the log's last line: maya.py:7631-7645)
-  and exit code 1. A bad command line: exit code 2.
+  and exit code 1. A bad command line: exit code 2. A file that is not a Qwen4 MoE model is refused the same way, with
+  exit code 2: another architecture, the dense Qwen4 (`expert_count` 0), and Qwen3.8-Flash-Next - a `qwen4exp` MoE
+  file with none of plan 2.3's Qwen4 signals (`tokenizer.ggml.pre` "qwen4"; a chat template whose thinking-off
+  generation prompt writes `<think></think>`; a template with the `<|im_start|>tool` turn; trunk layers,
+  `block_count - nextn_predict_layers`, other than Qwen3.8's 48). A Qwen4 start names the signal that decided it
+  (`maya-qwen4moe: <file> is Qwen4, decided by ...`, 9.4).
+- stdout closed under the engine (the server gone, or its pipe broken): the next write fails and the engine ends with
+  exit code 1 after the log line `maya-qwen4moe: the protocol output closed; ending`. SIGPIPE is ignored, so the
+  write fails instead of a signal killing the process (a death by signal reads as a lack of RAM below).
 - After an exit the server's death note reads the log's last 4 KB and the exit code (server.py:1353-1386): -2 / -15
   are "a signal from outside", -6 is "a check failed" (with the line holding `Assertion`, `terminate called`,
   `what():` or `GGML_ASSERT`), "issue #29" is a hang the engine caught, "a GPU's state is unknown" a GPU fault; any
@@ -168,7 +189,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `cpu_threads_max`, `pcie_share`, `cpu_experts` | calibrate_glm.py:311, 340; calibrate_ds4_tp.py:316; server.js:111-113 (ds4's `cpu_experts`) | int / float | CPU lane and PCIe tuning | later (GPU) |
 | `pcie_frac`, `spec_min_p`, `pool_workers` | tools/calibrate.py:136-138 | float / int | the defaults a calibration must beat | later |
 | `logit_bias` | server.py:3242-3243, 3264-3266 (requests with `logit_bias` or `ignore_eos` are refused without it) | 1 | GEN's `logit_bias=` is applied | **day one**: 1 |
-| `logprobs` | server.py:3271-3275 | int | LP lines with up to n alternatives | later: 20 (server.py:707) |
+| `logprobs` | server.py:3271-3275 (a request asking for logprobs is refused without it) | int | LP lines with up to n alternatives (4.5) | **day one**: `logprobs=20`, the server's most (TOP_LOGPROBS_MAX, server.py:707) |
 | `starts` | server.py:4298 | 1 | GEN's `starts=` is honoured | later / never |
 | `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded | later |
 | `cvec` | server.py:5731 | 0/1 | a control vector is loaded | later |
@@ -178,7 +199,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `kv_resident` | settings.js:525-526, 539; monitor.js:188 | int | KV streaming window | never |
 | `gpu_commit_capped_gb`, `pagefile_hint_gb` | `/v1/status` (server.py:4274-4278); monitor.js:37-38 | float | Windows' commit limit capped the RAM tier | later (Windows) |
 | `helper_*`, `lane`, `engram_lookups`, `room_*` | monitor.js:300-301, 326, 335; maya.py:10797-10876 | various | GLM / DeepSeek / Hy4 only | never |
-| `eos` (proposed) | serve/test_qwen4moe_contract.py | comma list | the engine's end ids (section 4.4) | **day one** (SHOULD) |
+| `eos` | serve/test_qwen4moe_contract.py (no server reader yet) | comma list | the engine's end set, ascending (section 4.4) | **day one**: llama.cpp's set, or `--eos` |
 
 `kv_ctx` and `kv_gb` are not INFO keys an engine sends: the server derives them from a log line (section 9.3).
 
@@ -193,7 +214,8 @@ GENI <max_new>[ <key>=<value>]... <file> <ids>
 
 Built at server.py:1754-1761 (one conversation) and server.py:1962-1966 (several):
 
-- `<max_new>`: decimal int >= 1, the most tokens to write. The server never sends 0, and more than
+- `<max_new>`: decimal int >= 1, the most tokens to write (qwen4moe reads any number of digits: one past int64 is
+  refused by the room check, 4.9, not wrapped). The server never sends 0, and more than
   `context - 8 - len(ids)` (server.py:4542-4554) in one corner only: the call after a blocked tool call, whose prompt
   holds the server's own tokens, gets `max(1, min(max_new - n, room))` (server.py:5374-5387), so a prompt that fills
   the context comes with `max_new` 1 and the engine refuses it (4.9). 1 is common: a prompt read alone (maya.py:6540
@@ -213,31 +235,43 @@ previous one's DONE (the server's FIFO, server.py:1153-1154), but stray control 
 
 ### 3.2 Keys
 
-| Key | Value | Meaning | When absent | The server sends it | qwen4moe |
-|---|---|---|---|---|---|
-| `temperature` | float >= 0 | `0`: greedy, whatever sampler keys the line has (the server sends none with it, but the penalties and `logit_bias` do come and apply: they change the logits greedy picks from, server.py:1647-1652); `> 0`: sampled | the engine's default, which MUST be greedy (server.py:1156-1158) | `0` for greedy, else `repr(float)` (server.py:1653-1655) | day one |
-| `top_p` | float in (0, 1) | nucleus | 1.0 (off) | only below 1 (server.py:1656-1658) | day one |
-| `top_k` | int 1..64 | top-k | no limit | `0` and values above 64 go as 64 (server.py:1659-1662) | day one |
-| `min_p` | float in (0, 1] | min-p | 0 (off) | (server.py:1663-1665) | day one |
-| `seed` | int > 0 | this request's random seed: the same seed, prompt and keys give the same tokens, whatever ran before and whatever the cache held | a random seed | only > 0 (server.py:1667-1669) | day one |
-| `penalty_repeat` | float != 1 | llama.cpp's repeat penalty: a logit among the window's tokens is divided by it (multiplied when negative) | 1 (off) | server.py:1689-1690 | day one |
-| `penalty_freq` | float != 0 | lowered by this for each time the token occurs in the window | 0 | server.py:1691-1692 | day one |
-| `penalty_present` | float != 0 | lowered by this once if the token occurs in the window | 0 | server.py:1693-1694 | day one |
-| `penalty_last_n` | int 1..4096 | the window: the last n tokens before the one being sampled, the prompt's end included (docs/SETTINGS.md:488-497) | 64 | only with a penalty; `-1` goes as 4096 (server.py:1695-1702, 855) | day one |
-| `think_budget` | int > 0 | section 6 | no budget | with `think_end`, both or neither (server.py:1596-1599) | day one |
-| `think_end` | int >= 0 | the id that closes the reasoning (`</think>`), section 6 | - | as above | day one |
-| `think_soft`, `think_stop`, `think_weak`, `think_dig` | int; id lists | section 6 | - | only with stop tables, built for the DeepSeek template (server.py:1605-1607, 5324-5332) | later |
-| `think_open`, `think_hard`, `think_after` | | Inkling 2's segment close (server.py:1600-1604) | - | never to qwen4moe | never |
-| `logit_bias` | `id:bias,...` | added to the token's logit before sampling or greedy (`-100` bans, `+100` forces); bias written `%g` (`-100`, `0.5`, `1e-05`), ids sorted (server.py:1640-1642) | none | with a request's `logit_bias` or `ignore_eos` (server.py:3238-3268) | day one |
-| `starts` | `ids;ids;...` | the answer opens with one of these sequences (server.py:686-693, 4295-4306) | none | only with INFO `starts=1` | later |
-| `marks`, `tail`, `shared` | positions | restore points, section 7.4 (server.py:1705-1719) | none | only for the DeepSeek and Ling templates (server.py:5339-5350) | later |
-| `logprobs` | int 0..20 | an LP line after each T (section 4.5) | none | server.py:1721-1726 | later |
-| `cvec` | 0 / 1 | the control vector off / on | on | server.py:1728-1733 | later |
-| `ablate` | 1 | project the refusal direction out | off | server.py:1735-1740 | later |
-| `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | ignore day one; later `spec`, `spec_min_p`, `cpu_threads` |
-| `rid` | int >= 0 | the request's id, section 3.4 | - | with `multi=` only (server.py:1962) | later |
+"Sends" is what the engine client writes (server.py:1594-1726): a request's sampling fields are checked for their
+JSON type only (server.py:858-900), so any number of the right type reaches the line, and Python's `json` reads
+`1e400` and `Infinity` as an infinity. "qwen4moe" is what the engine does with every value, the ones the server never
+sends included; the ranges follow llama.cpp's samplers (src/llama-sampler.cpp at c1ba741d). Every real number is read
+as a double and then made a float: one that is not finite as a float (`nan`, `inf`, `-inf`, `1e39`) is refused (4.9).
 
-A key the engine knows with a value it cannot parse is a malformed request (section 4.9).
+| Key | Meaning | When absent | The server sends | qwen4moe (all day one) |
+|---|---|---|---|---|
+| `temperature` | `<= 0`: greedy, whatever sampler keys the line has (the penalties and `logit_bias` still apply: they change the logits greedy picks from, server.py:1647-1652); `> 0`: sampled | greedy (the default MUST be greedy, server.py:1156-1158) | `temperature=0` for any value <= 0, and then no `top_p`, `top_k`, `min_p` or `seed` (server.py:1647-1652); else `repr(float)`: `0.7`, `1e-05`, and `inf` for a request's `1e400` or `Infinity` | `<= 0` greedy; any finite value above 0 sampled; not finite: ERR |
+| `top_p` | nucleus | 1 (off) | `repr(float)` for any value below 1: also `0.0`, negative values and `-inf` (server.py:1655-1657) | `>= 1` off; `<= 0` keeps the most likely token alone (llama.cpp's top_p always keeps one); not finite: ERR |
+| `top_k` | top-k | off | 1..64 as given; 0 and values above 64 as `64`; a negative one not at all (server.py:1658-1661) | a whole number of any length (past int32: saturated); `<= 0` or `>=` the vocabulary: off (llama.cpp's); not a whole number: ERR |
+| `min_p` | min-p | 0 (off) | only `0 < min_p <= 1` (server.py:1662-1664) | `<= 0` off; above 1 keeps the most likely token alone (llama.cpp's); not finite: ERR |
+| `seed` | this request's random seed: the same seed, prompt and keys give the same tokens, whatever ran before and whatever the cache held | a fresh random seed | only an int above 0, of any size (Python's ints; server.py:1666-1668) | decimal digits only, any number of them, taken modulo 2^64 (`123456789012345678901234567890` is `14083847773837265618`); a sign, a point or another character: ERR |
+| `penalty_repeat` | llama.cpp's repeat penalty: a logit of a token in the window is divided by it (multiplied when negative) | 1 (off) | `repr(float)` whenever it is not 1: also 0, negative values, `inf` and `nan` (server.py:1683-1690) | above 0 and finite; `<= 0` (llama.cpp would divide by 0 or flip the logits): ERR; not finite: ERR |
+| `penalty_freq` | lowered by this for each time the token occurs in the window | 0 | `repr(float)` whenever it is not 0 (server.py:1685-1692) | any finite value; not finite: ERR |
+| `penalty_present` | lowered by this once if the token occurs in the window | 0 | `repr(float)` whenever it is not 0 (server.py:1687-1694) | any finite value; not finite: ERR |
+| `penalty_last_n` | the window: the last n tokens before the one being sampled, the prompt's end included (docs/SETTINGS.md:488-497) | 64 | only with a penalty: a request's n > 0 as given (any size), `-1` as 4096, none as `64`; a request's 0 sends no penalty key at all, below -1 is a 400 (server.py:1680-1702, 855, 900-901) | `-1` the whole history, `0` no penalties, n the last n; past int32 the whole history; below -1 or not a whole number: ERR |
+| `logit_bias` | `id:bias,...`, added to the token's logit before sampling or greedy | none | ids sorted, biases `%g` from -100 to 100 (`-100`, `0.5`, `1e-05`), with a request's `logit_bias` or `ignore_eos` (server.py:912-938, 1640-1642, 3238-3268) | any finite bias; `-inf` bans the token and `+inf` forces it (llama.cpp's convention), a bias past float's range is that infinity; a `nan` bias, an id outside the vocabulary or an entry without `:<bias>`: ERR; every token banned: ERR once a token cannot be picked |
+| `logprobs` | an LP line after each T with n alternatives (4.5) | no LP lines | 0..20 with a request's `logprobs: true` (`top_logprobs`, server.py:711-735, 1722-1726) | 0..INFO `logprobs` (20); else ERR |
+| `think_budget` | section 6 | no budget | with `think_end`, both or neither, only `think_budget > 0` and `think_end >= 0` (server.py:1597-1599) | a whole number `>= 0` of any length (past int64: never reached); below 0: ERR |
+| `think_end` | the id that closes the reasoning (`</think>`), section 6 | - | as above | an id of the vocabulary; else ERR |
+| `stop_ids` | `id,...`: more end ids for this request only (4.4) | - | never: an engine extension for tests and tools | ids of the vocabulary; else ERR |
+| `think_soft`, `think_stop`, `think_weak`, `think_dig` | section 6 | - | only with stop tables, built for the DeepSeek template (server.py:1605-1607, 5324-5332) | later (ignored) |
+| `think_open`, `think_hard`, `think_after` | Inkling 2's segment close (server.py:1600-1604) | - | never to qwen4moe | never (ignored) |
+| `starts` | `ids;ids;...`: the answer opens with one of these sequences (server.py:686-693, 4295-4306) | none | only with INFO `starts=1` | later (ignored) |
+| `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | only for the DeepSeek and Ling templates (server.py:5339-5350) | later (ignored) |
+| `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | later (ignored) |
+| `ablate` | 1: project the refusal direction out | off | server.py:1735-1740 | later (ignored) |
+| `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | ignored day one; later `spec`, `spec_min_p`, `cpu_threads` |
+| `rid` | the request's id, section 3.4 | - | with `multi=` only (server.py:1962) | later |
+
+A key the engine knows with a value it cannot use refuses the request (ERR + DONE, 4.9); a key it does not know is
+ignored, whatever its value. The server sends a value qwen4moe refuses only for an API request that asks for it: a
+`temperature` of `1e400` or `Infinity`, a `top_p` of `-Infinity`, a penalty of `1e400`, `Infinity` or `NaN`
+(`NaN` as a temperature or a `top_p` is not sent at all), or a `repetition_penalty` <= 0. The Chat and the run config
+refuse those themselves (server.py:8025-8030, 8110-8121); the API's check reads the type only (server.py:858-900).
+The engine's refusal then reaches the client as the request's error (4.9).
 
 ### 3.3 GENI: the pictures' file
 
@@ -324,7 +358,39 @@ a negative id is read as a failed sample, an error for the request (server.py:76
 ### 4.4 The end ids (EOS)
 
 The engine ends a request at the first written token that is in its end set: that token's T line, then `DONE ...
-stop`. What the server does with the tokens it reads:
+stop`. qwen4moe's end set is llama.cpp's end-of-generation set for the GGUF's vocabulary: the ids
+`llama_vocab_is_eog` is true for at c1ba741d, from what src/llama-vocab.cpp's loader reads (`llama_vocab::impl::load`):
+
+1. the tokenizer model's default eos (`gpt2`, `hybriddna`, `whitespace`: 11; `llama`, `plamo2`, `plamo3`: 2; `t5`: 1;
+   the others none; `no_vocab` / `none`: no end id at all), dropped when it is outside the vocabulary;
+2. the keys `tokenizer.ggml.eos_token_id`, `eot_token_id`, `eom_token_id`, `fim_pad_token_id`, `fim_rep_token_id`
+   and `fim_sep_token_id`; a key outside the vocabulary keeps the default (llama.cpp's "bad special token"; a
+   `WARNING - ` line here);
+3. eot, eom and the three FIM roles still without an id, found by their text: eot by `<|eot_id|>`, `<|im_end|>`,
+   `<|end|>`, `<end_of_turn>`, `<|endoftext|>` and others; eom by `<|eom_id|>`; FIM pad by `<|fim_pad|>`,
+   `<fim-pad>`, `<fim_pad>`, `<PAD>`, `[PAD]`; FIM repo by `<|fim_repo|>`, `<|repo_name|>`, `<fim-repo>`, `<REPO>`,
+   `<reponame>`; FIM separator by `<|file_sep|>`, `<|plamo:file_separator|>`;
+4. the set: the three FIM ids, every id whose text is on llama.cpp's end list (`<|eot_id|>`, `<|eot|>`,
+   `<|im_end|>`, `<|end|>`, `<|return|>`, `<|call|>`, `<|flush|>`, `<|calls|>`, `<end_of_turn>`, `<|endoftext|>`,
+   `</s>`, `<|eom_id|>`, `<EOT>`, `_<EOT>`, `[EOT]`, `[EOS]`, `<|end_of_text|>`, `<end_of_utterance>`, `<eos>`,
+   `<turn|>`, `<|tool_response>`, DeepSeek's end of sentence, `[e~[`, `<|ifm|im_end|>`; `<|user|>` and
+   `<|observation|>` with the `flint` pre-tokenizer), eos, eot and eom; then `<|end|>` is dropped when `<|return|>`
+   and `<|call|>` (or `<|calls|>` and `<|flush|>`) are in it, and `</s>` when the vocabulary has
+   `<rfl:parameter name="` or the set holds `<|tool_response>` or `<|plamo:eos|>`.
+
+For Qwen4's vocabulary that is `<|endoftext|>`, `<|im_end|>`, `<|fim_pad|>`, `<|repo_name|>` and `<|file_sep|>`
+(556, 558, 575, 576 and 577 in the tiny test vocabulary). tests/qwen4moe/eog_goldens.json holds llama.cpp's own
+answers - `llama_vocab_is_eog` over every id, from libllama with the vocabulary loaded alone - for the five tiny GGUFs
+and 22 variants of their vocabulary (the keys removed or moved outside it, other tokenizer models, the texts of other
+families written over unused ids); the file records the command that made it, and test_serve compares the engine's
+set with every case. Where llama.cpp's choice depends on its hash map's order (two texts for one FIM role) the engine
+takes the lowest id and says so in a `WARNING - ` line; no Qwen vocabulary has two.
+
+`--eos <id,...>` replaces the set (as the DeepSeek and MiniMax engines' `--eos`, server.py:3219-3220, and
+maya-ik2's, docs/INKLING2.md:162-164). `INFO eos=<id,...>` says the set (ascending), and the start's log names each
+id with its text (9.4). A request can add end ids for itself with `stop_ids=` (3.2), a key the server never sends.
+
+What the server does with the tokens it reads:
 
 - its stop ids for this vocabulary: every one of `<|im_end|>`, `<|endoftext|>`, `<|user|>`, `<|observation|>` (and
   other families' markers) that is one special token in it (server.py:3167-3186) - for a Qwen vocabulary
@@ -336,28 +402,39 @@ stop`. What the server does with the tokens it reads:
 - inside the reasoning a stop id that is not in `eos_ids` is skipped (the engine is expected to go on) and one in
   `eos_ids` is taken as the engine's own end (server.py:5461-5471); outside it, a stop id ends the answer and the
   server STOPs the engine (server.py:5514-5517);
-- the answer's finish is `length` unless the server saw a stop id itself (server.py:5207, 5471, 5517): an engine that
-  ends at an id the server does not count makes every API report `length` for a finished answer.
+- the answer's finish is `length` unless the server saw a stop id itself (server.py:5207, 5471, 5517); `ignore_eos`
+  bans the stop ids and `eos_ids` with `logit_bias` -100 (server.py:3266).
 
-So the end set MUST be a subset of the server's stop ids and SHOULD equal `eos_ids`. qwen4moe ends at the GGUF's
-`tokenizer.ggml.eos_token_id`, `eot_token_id` and `eom_token_id` (those present) and at the ids of `<|im_end|>` and
-`<|endoftext|>` when the vocabulary has them (llama.cpp's end-of-generation set for such a vocabulary); for a Qwen
-vocabulary that is `<|im_end|>` and `<|endoftext|>`, the server's two stop ids. A GGUF end id whose text is neither
-SHOULD be named in a `WARNING - ` log line at the start. `bos_token_id` and `padding_token_id` are not end ids for
-that reason alone (the tiny test vocabulary's are `<|endoftext|>`, an end id by its name). The engine SHOULD take
-`--eos <id,...>` to replace the set (as the DeepSeek and MiniMax engines' `--eos`, server.py:3219-3220, and
-maya-ik2's, docs/INKLING2.md:162-164) and SHOULD say the set in `INFO eos=<id,...>` (a key proposed here; no reader
-yet). If the server's Qwen4 tokenizer is ever given a named `eos`, the two MUST agree (an open question, see the
-issues of this step).
+**The server's stop ids must gain the same ids (a later step, Step 7).** llama.cpp's set for a Qwen vocabulary has
+three ids the server does not count: `<|fim_pad|>`, `<|repo_name|>` and `<|file_sep|>`. An answer that ends at one
+of them (a model that starts writing code-completion markers) ends in the engine with `DONE ... stop`, but the server
+saw no stop id: every API reports it as `length`, a cut-short answer; and `ignore_eos` does not ban them, so such a
+request can still end before `max_tokens`. Following llama.cpp is the decision; the server's stop ids for a Qwen4
+vocabulary (server.py:3167-3186) and its `ignore_eos` bans are to take the engine's set (it is in `INFO eos=`), and
+if the server's Qwen4 tokenizer is ever given a named `eos`, the two MUST agree. `bos_token_id` and
+`padding_token_id` are not end ids for that reason alone (the tiny test vocabulary's are `<|endoftext|>`, an end id
+by its text).
 
-### 4.5 LP (later)
+### 4.5 LP
 
-`LP <id> <logprob> <id>:<logprob> ...` right after the T of the same id (server.py:744-762: a line for another id
-is ignored; several conversations: `LP <rid> ...`, server.py:2032-2035). After `<id> <logprob>` come up to n
-alternatives (`logprobs=n`), most likely first. The numbers are the softmax after the penalties, at temperature 1,
-before top_k / top_p / min_p; `-9999` for a token with no chance (server.py:707-708; docs/SETTINGS.md:551-572).
-The server holds each token until its LP line or the next other line (server.py:1769-1771, 1795-1797). Needs
-`INFO logprobs=20`.
+`LP <id> <logprob>[ <id>:<logprob>]...` right after the T of the same id, for every T of a request with
+`logprobs=<n>`, forced tokens included (several conversations: `LP <rid> ...`, server.py:2032-2035). The server reads
+it with `parse_lp` (server.py:744-753) and attaches it to its token when the ids agree (server.py:756-762: a line for
+another id is ignored). qwen4moe writes:
+
+- `<id>`: the T's id; `<logprob>`: its log-probability;
+- then the n most likely tokens that have a chance, as `<id>:<logprob>`, most likely first, a tie by the lower id (n
+  from `logprobs=`, 0..20; `logprobs=0` writes the token's own figure alone); a token banned by `logit_bias` is never
+  listed;
+- the numbers are the log-softmax of the row after `logit_bias` and the penalties, at temperature 1, over the whole
+  vocabulary, before top_k / top_p / min_p (OpenAI's convention, as server.py:702-708 states it: the same numbers
+  whatever the request's temperature, greedy included, so a sampled token may be missing from its own list; a greedy
+  one is always its first), in fixed notation with six decimals (`-0.693147`), and `-9999` for a token with no chance
+  (LOGPROB_FLOOR, server.py:708) - never `-inf`, `nan` or an exponent.
+
+Example: `T 1234` then `LP 1234 -0.223144 1234:-0.223144 98:-1.897120 7:-3.218876` (logprobs=3). The server holds
+each token until its LP line or the next other line (server.py:1769-1771, 1795-1797), so nothing comes between a T
+and its LP. `INFO logprobs=20` is the most n the engine takes; a `logprobs=` above it is refused (4.9).
 
 ### 4.6 STAT
 
@@ -419,8 +496,20 @@ finish from the tokens (server.py:5207, 5471, 5517), so `length` / `stop` must b
   NOTE lines may come: any other line ends the wait (server.py:1917-1918) and leaves the DONE to the next request.
   maya-ds4, maya-mm3 and maya-ling do so (serve/test_ling_contract.py:192-196).
 - Mid-answer (after some T lines): `ERR <message>` then `DONE <n> ... cancel ...` the same way; nothing more.
-- Refused before anything is read (no PP line): an id < 0 or >= the vocabulary, a malformed line or value, `len(ids)
-  + max_new + 8 > context` (server.py:261), GENI on a text-only engine.
+- Refused before anything is read (no PP line), the message naming what is wrong:
+  - the ids: none, an empty one, one that is not a decimal number, < 0 or >= the vocabulary;
+  - `max_new`: not a whole number, or < 1;
+  - room: `len(ids) + max_new + 8 > context` (server.py:261), counted without overflow for a `max_new` of any length
+    (`GEN 9223372036854775807 ...` and longer ones are refused: "there is room for <r> new tokens");
+  - a field between `max_new` and the ids that is not `key=value`, or has an empty key;
+  - a known key's value (3.2): a real number (`temperature`, `top_p`, `min_p`, `penalty_repeat`, `penalty_freq`,
+    `penalty_present`) that does not parse or is not finite once it is a float (`nan`, `inf`, `1e39`);
+    `penalty_repeat <= 0`; `top_k`, `penalty_last_n` or `think_budget` not a whole number, `penalty_last_n < -1`,
+    `think_budget < 0`; a `seed` that is not all decimal digits (`-1`, `+5`, `1x`, `1.5`, empty); a `think_end`, a
+    `logit_bias` id or a `stop_ids` id outside the vocabulary; a `logit_bias` entry without `:<bias>` or with a
+    `nan` bias; `logprobs` not a whole number from 0 to INFO `logprobs`;
+  - GENI on a text-only engine.
+- Refused once the answer starts: every token banned by `logit_bias` (ERR before the first T).
 - `<message>` is one sentence for a person: the server raises it as the request's error (server.py:1840, 5701-5706).
 - `non-finite` in the message (server.py:603-604) means a NaN or an infinity: the engine has dropped the
   conversation's state; before the first token the server runs the request again from token 0, once
@@ -557,13 +646,22 @@ cut to any length. Reusing position p therefore needs a snapshot of every recurr
 - while reading a prompt, snapshot the recurrent states at `len(prompt) - 1` (before the last prompt token);
 - for a new prompt, reuse the longest of those whose tokens are a prefix of it and shorter than it (one token at
   least is read, for the logits). That gives pattern 1 `len - 1`, pattern 2 `len(follow) - 1`, and pattern 3 the
-  previous prompt's snapshot (`len(prompt) - 1`); a prompt that shares nothing reads from 0 with `reused = 0`.
+  previous prompt's snapshot (`len(prompt) - 1`); a prompt that shares nothing reads from 0 with `reused = 0`;
+- a long prompt also gets one every `MAYA_Q4_SNAPSHOT_EVERY` tokens (4096; maya-ling keeps one every 16K,
+  server.py:1047-1050), the last few of them;
+- they are bounded twice: at most `MAYA_Q4_SNAPSHOTS` (8) and at most `MAYA_Q4_SNAPSHOT_MIB` MiB together, the least
+  recently used (taken or restored) given up first; a snapshot larger than the whole budget is not kept, and 0 keeps
+  none (a prompt is then reused from the live state only). The budget's default is what one sequence holds at the
+  full context (its recurrent state and its K/V at `--max-context`), because a CPU reference snapshot is a whole
+  sequence state (q4_ref keeps no other kind): together they hold at most about one more conversation. A GPU
+  backend's snapshot is the recurrent state alone (fixed in size, whatever the length), so the same budget holds
+  many. The start's log says both limits (`maya-qwen4moe: env ...`, 9.4). The budget is applied when a prompt's
+  read returns: during one read the backend holds that read's snapshots (at most `MAYA_Q4_SNAPSHOTS`) before the
+  oldest are given up.
 
 Later, in this order of payoff: the recurrent states of the last few decode positions (a ring of about 4: pattern 3
 then keeps the whole answer instead of reading it again), a snapshot where the prompt's last `<|im_start|>` is
-(pattern 4 with the reasoning dropped), snapshots every K tokens of a long prompt (maya-ling keeps one every 16K,
-server.py:1047-1050), restore points (7.4) and kept conversations (7.3). Each snapshot costs the recurrent state
-of every Gated DeltaNet layer (fixed in size, whatever the context).
+(pattern 4 with the reasoning dropped), restore points (7.4) and kept conversations (7.3).
 
 ### 7.3 PAUSE keep and kept conversations
 
@@ -644,14 +742,19 @@ DeepSeek and Ling templates (server.py:5339-5350): a Qwen4 rule (its `<|im_start
 | Line | When |
 |---|---|
 | `maya-qwen4moe: <version>, <cpu features>, <threads> threads` | first line of every start |
+| `maya-qwen4moe: <file> is Qwen4, decided by <signal>` | start: the plan 2.3 signal that decided (`tokenizer.ggml.pre "qwen4"`, `the chat template's text (...)`, `the chat template (it has the <|im_start|>tool turn)`, `the trunk layers (<n>; Qwen3.8 has 48)`) |
 | `maya-qwen4moe: model <file>: <arch>, <layers> layers (<gdn> recurrent, <attn> attention), <experts> experts top-<k>, vocabulary <n>, trained context <n>` | start |
 | `maya-qwen4moe: weights loaded <x> GiB at <y> GB/s` | start (the narrator's " loaded " / "GiB at") |
-| `maya-qwen4moe: context <n>, kv <f16|q8> <x> GiB, recurrent state <y> MiB, snapshots <k>` | start |
+| `maya-qwen4moe: <flag> <value>: a GLM engine's flag (...), ignored` | start, one per GLM flag in the args (1.1) |
+| `maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=<k> MAYA_Q4_SNAPSHOT_MIB=<m>[ (the default: ...)] MAYA_Q4_SNAPSHOT_EVERY=<n> (...)` | start: the knobs (1.2, 7.2) |
+| `maya-qwen4moe: context <n>, kv <f16|q8> ... <x> GiB at the full context, recurrent state <y> MiB, restore points at most <k> and <m> MiB (...)` | start |
+| `maya-qwen4moe: end ids <id> <text>, ... (llama.cpp's end-of-generation set ...; Maya's server stops on <|im_end|> and <|endoftext|> only, ...)` | start: the end set (4.4); `end ids <ids> (--eos)` with `--eos` |
 | `drafting: <choice> - <why>` | start |
 | `maya-qwen4moe: session is up (serve, context <n>)` | right before READY |
 | `qwen4moe serve: prompt <n> tokens (<r> reused) in <ms> ms, <x> tok/s; decode <g> tokens in <ms> ms, <y> tok/s; <finish>` | each request, before its DONE |
 | `maya-qwen4moe: WARNING - <text>` | something the user should act on |
-| `maya-qwen4moe: error: <text>` | a failure (also the last line of a start that fails) |
+| `maya-qwen4moe: error: <text>` | a failure (also the last line of a start that fails; `<file> is Qwen3.8-Flash-Next, not Qwen4 (no Qwen4 signal: ...)` for a Qwen3.8 file, exit code 2) |
+| `maya-qwen4moe: the protocol output closed; ending` | stdout closed under the engine: exit code 1 (1.6) |
 
 ## 10. Day one and later
 
@@ -686,11 +789,12 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--kv f16|q8` (`fp16` = `f16`: Ling's config writes `fp16`, maya.py:13204) | KV format; INFO `kv=` |
 | `--drafting auto|off` (`mtp` accepted, as Ling's) | accepted; `auto` is off on the CPU path |
 | `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
-| `--prefill-chunk <N>` | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
+| `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
 | `--cal-file <file>` | read at start if it is there, written atomically after a measurement; a bad file is a WARNING, never a failure |
 | `--gpus`, `--reserve-gb`, `--layer-split`, `--profile` | accepted and ignored on the CPU path (one stderr line) |
 | `--parallel <N>` | accepted; N > 1 runs one conversation on day one (a WARNING, no `multi=`) |
-| `--eos <id,...>` | replaces the end set (4.4) |
+| `--eos <id,...>` | replaces the end set (4.4; default: llama.cpp's set for the vocabulary) |
+| `--vram-reserve-mib <MiB>`, `--expert-cache auto|<N>`, `--kv-streaming on|off`, `--kv-resident <N>`, `--dflash <file>` | GLM's flags the Models page may write (1.1): taken with their value and ignored, one stderr line each |
 | anything else, a missing value, a missing `--model` | `maya-qwen4moe: error: <what>` as the last stderr line, exit code 2 |
 
 ### 10.2 Day one (Step 5, the CPU path)
@@ -698,40 +802,47 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 - D1 Command line as 10.1; `--serve` twice is fine; a flag given twice (or under two of its names) takes the
   last value.
 - D2 stdout start: INFO with `engine=<version> engine_kind=qwen4moe arch=<general.architecture> context=<N>
-  kv=f16|q8 experts=<n> expert_slots=0 ram_slots=<n> vision=none spec=off mtp=0 cpu_threads=<n> logit_bias=1` and
-  SHOULD `eos=<ids>`, none of the server's own names (2); nothing else but NOTE / INFO before `READY <N> stop pause`;
-  `<N>` = `--max-context`.
+  kv=f16|q8 experts=<n> expert_slots=0 ram_slots=<n> vision=none spec=off mtp=0 cpu_threads=<n> logit_bias=1
+  logprobs=20 eos=<ids>` (the end set of 4.4), none of the server's own names (2); nothing else but NOTE / INFO
+  before `READY <N> stop pause`; `<N>` = `--max-context`.
 - D3 stderr start: first line `maya-qwen4moe: ...`; `drafting: off - ...`; `maya-qwen4moe: session is up ...` before
   READY.
-- D4 GEN with every key of 3.2 marked day one; unknown keys ignored; whole-prompt ids on any line length.
+- D4 GEN with every key of 3.2 marked day one (`logprobs` and the engine's own `stop_ids` included); unknown keys
+  ignored; whole-prompt ids on any line length; LP lines as 4.5 (`LP <id> <logprob> <id>:<logprob> ...`, six
+  decimals, `-9999` for no chance) right after their T.
 - D5 Replies: PP (five values, one per chunk, the last `read == total`, all before the first T), T, `STAT tok_s ms_tok`
   right after every 8th T (before the DONE when that T is the last), the 10-field DONE with its invariants, the
   `qwen4moe serve:` log line; `max_new` 1 works.
 - D6 Sampling: greedy by default and with `temperature=0` (whatever sampler keys come with it); seeded requests
   reproducible; `logit_bias` and the penalties applied (llama.cpp's order: bias, penalties, top_k, top_p, min_p,
   temperature, draw).
-- D7 Ends at the end set of 4.4 (the end token's T last, `stop`) or at `max_new` (`length`).
+- D7 Ends at the end set of 4.4, llama.cpp's (the end token's T last, `stop`), or at `max_new` (`length`).
 - D8 The cache of 7.2: exact; same prompt `reused > 0`; the prompt + all that was written (after `length`, STOP or
   PAUSE) `reused == len(follow) - 1` and the same tokens as one request; the prompt + a rewritten tail at least
-  `len(prompt) - 1`; a prompt that shares nothing `reused == 0`.
+  `len(prompt) - 1`; a prompt that shares nothing `reused == 0`; a prompt stopped while it was read goes on from
+  what was read; restore points within `MAYA_Q4_SNAPSHOTS` and `MAYA_Q4_SNAPSHOT_MIB`.
 - D9 STOP (also between prompt chunks, and in the same write as its GEN), PAUSE, PAUSE keep, WRAP, QUIT as 5.1, at
   the next step as 5.3 measures it; stray ones ignored with no reply (5.2).
 - D10 `think_budget` / `think_end` as 6.2.
-- D11 ERR + DONE `cancel` in one flush for: bad ids, a malformed line, `len(ids) + max_new + 8 > context` (nothing
-  read, no PP), GENI (text only), non-finite numbers (`non-finite` in the message, state dropped). VLEND, VRECLAIM
-  and unknown commands: ERR alone.
-- D12 QUIT (also mid-request: DONE `cancel` first) and the end of stdin: exit code 0 within 50 s.
+- D11 ERR + DONE `cancel` in one flush for everything 4.9 lists: bad ids, a malformed line or value (non-finite
+  reals, `penalty_repeat <= 0`, a seed that is not digits, ...), `len(ids) + max_new + 8 > context` for a `max_new`
+  of any length (nothing read, no PP), GENI (text only), non-finite logits (`non-finite` in the message, state
+  dropped). VLEND, VRECLAIM and unknown commands: ERR alone.
+- D12 QUIT (also mid-request: DONE `cancel` first) and the end of stdin: exit code 0 within 50 s; stdout closed: exit
+  code 1 (1.6); a Qwen3.8-Flash-Next file: exit code 2 before READY (1.6).
 
 ### 10.3 Later
 
-`--parallel` with `multi=` (3.4); LP and `INFO logprobs=20` (4.5); MTP / prompt-lookup drafting with DP, `spec=`,
+`--parallel` with `multi=` (3.4); MTP / prompt-lookup drafting with DP, `spec=`,
 `--drafting auto` measured into `--cal-file` (8); the GPU path: VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
 `reserve_short`, `arena_mib`, END (9.3, 1.6); vision: MMI1 GENI with `INFO vision=qwen4moe` and the geometry keys
 (3.3); kept conversations, PAUSE keep across other requests and restore points (7.3, 7.4); `think_soft` (6.4);
 `starts=`, `cvec=`, `ablate=`; the tune keys `spec`, `spec_min_p`, `cpu_threads`. Server-side work these need is
 listed in this step's issues (web/monitor.js and settings.js entries, REPORT_LINES, models.py's trained context and
-CONTEXT_TESTED, the Qwen4 tokenizer's eos, the restore-point rule, a vision branch).
+CONTEXT_TESTED and a qwen4moe branch in its `apply()` instead of GLM's flags, the server's stop ids and `ignore_eos`
+bans for a Qwen4 vocabulary taking the engine's end set (4.4), the Qwen4 tokenizer's eos, the restore-point rule, a
+vision branch).
 
 ## 11. Checklist for the contract test
 
@@ -741,9 +852,11 @@ the GGUF's context_length up to 4096) starts the engine as the server does, `--s
 `</think>` and the vocabulary from the GGUF with its own reader (the key/value section, Python's standard library
 only). Its prompts are ids of that vocabulary in a chat turn's shape (`<|im_start|> ... <|im_end|> <|im_start|> ...
 <think>`); "the reference" is the prompt's greedy answer of 32 tokens with the end ids banned by `logit_bias` -100,
-as the server's `ignore_eos` bans its stop ids (server.py:3266), so answers run to `max_new`. Every answered request
-is checked against 4.1-4.8 (PP, T, STAT, the DONE's invariants) and every refusal against 4.9 (ERR, then the DONE
-`cancel` within 0.5 s, nothing read). Each item names the day-one rules of 10.2 it checks.
+as the server's `ignore_eos` bans its stop ids (server.py:3266), so answers run to `max_new`; the end ids are the
+engine's own `INFO eos=`. Every answered request is checked against 4.1-4.8 (PP, T, LP, STAT, the DONE's invariants)
+and every refusal against 4.9 (ERR, then the DONE `cancel` within 0.5 s, nothing read). Items 24-29 start more
+engines (each with its own log in the scratch folder) or write header-only GGUFs there. Each item names the day-one
+rules of 10.2 it checks.
 
 serve/test_engine_contract.py, which plan 5.1 names too, is GLM's: it starts the engine with `--glm-pack` and
 `--prefill auto` and expects GLM's INFO keys (`expert_cache_mib`, `vram_slots`, `vram_gb`, `ram_gb`, `pcie_share`,
@@ -753,14 +866,16 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
 
 1. `test_01_ready` [D1, D2] READY within MAYA_TEST_READY_S: `READY <N> stop pause`, no other flag; before it only
    NOTE / INFO / VRAM lines.
-2. `test_02_info` [D2] the day-one keys; `key=value` tokens only; none of the server's nine names (2);
-   `engine_kind=qwen4moe`; `engine` not all digits; `arch` = the GGUF's; `context = N`; `kv` in {f16, q8};
-   `experts` a positive multiple of the GGUF's expert count; `expert_slots + ram_slots <= experts` (equal with
-   `expert_slots=0`); `cpu_threads > 0`; `logit_bias=1`; `vision` text-only (`none`); `spec` and `mtp` valid; `eos=`
-   (if sent) ids of the vocabulary that hold the GGUF's `eos_token_id` unless `--eos` was given.
+2. `test_02_info` [D2] the day-one keys (`logprobs` and `eos` included); `key=value` tokens only; none of the
+   server's nine names (2); `engine_kind=qwen4moe`; `engine` not all digits; `arch` = the GGUF's; `context = N`;
+   `kv` in {f16, q8}; `experts` a positive multiple of the GGUF's expert count; `expert_slots + ram_slots <=
+   experts` (equal with `expert_slots=0`); `cpu_threads > 0`; `logit_bias=1`; `logprobs >= 1`; `vision` text-only
+   (`none`); `spec` and `mtp` valid; `eos=` ids of the vocabulary that hold, unless `--eos` was given, the GGUF's
+   `eos_token_id` and the ids of `<|im_end|>`, `<|endoftext|>`, `<|fim_pad|>`, `<|repo_name|>` and `<|file_sep|>`,
+   and equal tests/qwen4moe/eog_goldens.json's llama.cpp set when the GGUF is one of its files.
 3. `test_03_start_log` [D3] this start's log: the first line `maya-qwen4moe: `, a `drafting: ` line (`off` with
-   `spec=off`), `session is up`, a line `^maya-qwen4moe:|^qwen4moe ` matches; maya.py's and the server's
-   REPORT_LINES keep a line once they know that prefix.
+   `spec=off`), `session is up`, a line `^maya-qwen4moe:|^qwen4moe ` matches, `is Qwen4, decided by ` (plan 2.3),
+   `MAYA_Q4_SNAPSHOT_MIB=<n>`; maya.py's and the server's REPORT_LINES keep a line once they know that prefix.
 4. `test_04_greedy_gen` [D4, D5, D7] a GEN without keys is greedy: PP (five values, all before the first T, the last
    `read == total == len(ids)`, `reuse` = DONE's `reused`), T, STAT (`tok_s`, `ms_tok`) when 8 tokens or more, the
    10-field DONE, `stop` only at an end id (the last T); the `qwen4moe serve: prompt ...` log line; `GEN 1`: one T,
@@ -792,17 +907,37 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     the tokens before it the reference's, and the answer runs on (the test STOPs it 3 tokens past `think_end`); WRAP
     without `think_end`: the reference.
 18. `test_18_bad_requests` [D11] the ids `-1` and the vocabulary size, an id `x`, no ids, `max_new` `x`,
-    `temperature=abc`: each refused (4.9); then the engine answers as before.
-19. `test_19_room` [D11] a prompt of N + 1 ids (refused within 5 s) and `max_new = N`: refused; `len(ids) + max_new +
-    8 == N`: accepted.
+    `temperature=abc`, `temperature=inf`, `top_p=1e39`, `penalty_repeat=0`, `seed=-1`, `seed=1x`: each refused
+    (4.9); then the engine answers as before.
+19. `test_19_room` [D11] a prompt of N + 1 ids (refused within 5 s), `max_new = N`, `max_new = 2^63 - 1` and a
+    26-digit `max_new`: refused; `len(ids) + max_new + 8 == N`: accepted.
 20. `test_20_geni_text_only` [D11] GENI with an SVE1 file: refused.
 21. `test_21_commands` [D11] VLEND, VRECLAIM, `ZZTOP 1` between requests: one ERR line each (never VLENT /
     VRECLAIMED); then the engine answers as before.
 22. `test_90_quit_mid_request`, `test_99_end_of_input` [D12] QUIT after the second token: DONE `cancel` at the next
     step, then only NOTE lines, exit code 0 within MAYA_ENGINE_QUIT_S + 10 s; a second start (MAYA_TEST_Q4_EOF=0
     leaves it out) whose stdin is closed after the first token: DONE `cancel`, exit code 0.
+23. `test_22_logprobs` [D4] `logprobs=3 temperature=0`: the reference's tokens; right after every T an LP line for
+    its id, its logprob <= 0, then 1 to 3 alternatives `<id>:<logprob>`, each <= 0, most likely first, the chosen id
+    first with the same figure; a request without `logprobs=`: no LP line.
+24. `test_23_stop_in_a_chunked_prompt` [D9, D8] an engine with `--prefill-chunk 16` and a 700-token prompt, STOP at
+    its first PP: `DONE 0 ... cancel`, the PP reads 16, 32, ... short of 700; the same prompt again: `reused` = the
+    last PP's read (> 0), and the tokens the main engine wrote for it in one read.
+25. `test_24_non_ascii_model_path` [1.1] the GGUF copied to `<scratch>/модель-ü-日本/q4 tiny é.gguf`: READY, the
+    reference's first 8 tokens, the log names the path as given, QUIT exit code 0 (on Windows the engine rebuilds its
+    arguments from the UTF-16 command line).
+26. `test_25_no_restore_points` [D8, 7.2] `MAYA_Q4_SNAPSHOT_MIB=0`: the same prompt again `reused == 0` with the same
+    tokens; the prompt + what was written `reused == len(follow) - 1`; the log has `MAYA_Q4_SNAPSHOT_MIB=0`.
+27. `test_26_glm_flags` [1.1] `--vram-reserve-mib 512 --expert-cache auto --kv-streaming off --kv-resident 2 --dflash
+    draft.gguf --prefill auto`: READY, the reference's tokens, one `..., ignored` log line per GLM flag.
+28. `test_27_closed_stdout` [D12, 1.6] stdout's reader closed after READY, then a GEN: exit code 1 (not -13, a death
+    by SIGPIPE), `the protocol output closed` in the log.
+29. `test_28_qwen38_refused` [1.6, plan 2.3] header-only GGUFs written by the test: `qwen4exp`, 8 experts, 49 blocks
+    with 1 NextN layer, `tokenizer.ggml.pre` "qwen35" and Qwen3.8's chat template (serve/chat_template.jinja): exit
+    code 2, nothing on stdout, a last log line saying it is not Qwen4; with one signal each (pre "qwen4", Qwen4's
+    template, a `<|im_start|>tool` turn, 41 blocks): `is Qwen4, decided by <that signal>`, then exit code 1 (no
+    tensors to load).
 
 Later items, for when those features land: `multi=` (tags, `STOP <rid>`, busy ERR, interleaving as
-serve/fake_multi_engine.py), LP lines paired with their T (serve/test_logprobs.py), DP before DONE
-(serve/test_dspark_dp.py), VRAM / STAT tier keys (serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures,
-kept conversations across QUIT.
+serve/fake_multi_engine.py), DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys
+(serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures, kept conversations across QUIT.

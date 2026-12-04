@@ -3,8 +3,10 @@
 // maya-qwen4moe, the Qwen4 MoE engine process: the command line, the start lines Maya's server and tools read
 // (docs/qwen4moe/PROTOCOL.md sections 1, 2, 9 and 10.1), then the protocol loop (q4_serve). Exit codes: 0 after QUIT
 // or the end of input (and for --help, --version, --info); 1 when a start fails (the file cannot be read, the backend
-// cannot start); 2 for a bad command line and for a file that is not a Qwen4 MoE model (another architecture, the
-// dense Qwen4, Qwen3.8-Flash-Next). The last stderr line of a failed start says why.
+// cannot start) and when stdout closes under it (the server is gone; SIGPIPE is ignored so that a write fails
+// instead); 2 for a bad command line and for a file that is not a Qwen4 MoE model (another architecture, the dense
+// Qwen4, Qwen3.8-Flash-Next by plan 2.3's signals). The last stderr line of a failed start says why. On Windows the
+// arguments are read as UTF-8 from the wide command line, so a model path in any script opens.
 
 #include "q4_backend.h"
 #include "q4_gguf.h"
@@ -13,10 +15,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -25,7 +29,7 @@
 #include <thread>
 #include <vector>
 
-// --- platform: binary stdio on Windows, the CPU's features and cores ---------------------------------------------
+// --- platform: binary stdio and UTF-8 arguments on Windows, the CPU's features and cores --------------------------
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,6 +40,10 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include <shellapi.h>  // CommandLineToArgvW (shell32: in MinGW's and MSVC's default libraries)
+#if defined(_MSC_VER)
+#pragma comment(lib, "shell32.lib")
+#endif
 #elif defined(__linux__)
 #include <sched.h>
 #include <fstream>
@@ -59,6 +67,30 @@ void stdio_binary() {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
 }
+
+#if defined(_WIN32)
+// The command line as UTF-8: main's argv is in the ANSI code page, where a path's other characters become '?'.
+// q4_gguf opens a UTF-8 path with CreateFileW. False (argv kept) when Windows cannot give it.
+bool utf8_args(std::vector<std::string> & out) {
+    int      n = 0;
+    LPWSTR * w = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (w == nullptr) {
+        return false;
+    }
+    out.clear();
+    for (int i = 0; i < n; ++i) {
+        const int   len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s(len > 1 ? (size_t) len : 1, '\0');
+        if (len > 1) {
+            WideCharToMultiByte(CP_UTF8, 0, w[i], -1, &s[0], len, nullptr, nullptr);
+        }
+        s.resize(std::strlen(s.c_str()));
+        out.push_back(s);
+    }
+    LocalFree(w);
+    return n > 0;
+}
+#endif
 
 #if defined(Q4_X86)
 bool cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
@@ -187,6 +219,7 @@ struct args {
     bool                 eos_given = false;
     std::vector<int32_t> eos;
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
+    std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
 };
 
 const char * const USAGE =
@@ -202,15 +235,20 @@ const char * const USAGE =
     "  --drafting auto|off|mtp  speculative drafting (the CPU backend drafts nothing)\n"
     "  --cpu-threads N          CPU threads (default: the physical cores)\n"
     "  --prefill-chunk N        prompt tokens per step: one PP line each, STOP looked at between (default 512)\n"
-    "  --eos ID,...             the end ids (default: the GGUF's eos / eot / eom, <|im_end|>, <|endoftext|>)\n"
+    "  --prefill auto|N         the same (GLM's name; auto: 512)\n"
+    "  --eos ID,...             the end ids (default: llama.cpp's end-of-generation set for the GGUF's vocabulary:\n"
+    "                           its eos / eot / eom, the FIM pad / repo / file-separator tokens, <|im_end|>, ...)\n"
     "  --backend cpu|cuda|hip|sycl  the compute backend (default cpu)\n"
     "  --cal-file F             where measurements are kept (nothing is measured on the CPU backend)\n"
     "  --parallel N             conversations at once (this build: one)\n"
     "  --gpus L, --reserve-gb G, --layer-split V, --profile F   GPU placement (unused on the CPU backend)\n"
+    "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
+    "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --version, --help\n"
     "\n"
-    "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_EVERY (also one every N\n"
+    "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_MIB (the MiB they hold\n"
+    "together, default one sequence at the full context; 0: none kept), MAYA_Q4_SNAPSHOT_EVERY (also one every N\n"
     "tokens of a long prompt, default 4096; 0: only at the prompt's end)\n";
 
 bool to_int(const std::string & s, int64_t lo, int64_t hi, int64_t & v) {
@@ -291,6 +329,11 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--prefill-chunk needs a number of tokens from 1 up";
             }
             a.prefill_chunk = n;
+        } else if (f == "--prefill") {  // GLM's spelling (maya.py and the Models page write `--prefill auto`)
+            if (!value(v) || (v != "auto" && !to_int(v, 1, INT32_MAX, n))) {
+                return "--prefill needs auto or a number of tokens from 1 up";
+            }
+            a.prefill_chunk = v == "auto" ? 512 : n;
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) {
                 return "--parallel needs a number from 1 up";
@@ -322,6 +365,14 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
             a.gpu_only.push_back(f + " " + v);
+        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
+                   f == "--kv-resident" || f == "--dflash") {
+            // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
+            // config (serve/models.py apply()): taken with their value and ignored
+            if (!value(v)) {
+                return f + " needs a value";
+            }
+            a.glm_only.push_back(f + " " + v);
         } else {
             return "unknown argument '" + f + "' (maya-qwen4moe --help lists the flags)";
         }
@@ -339,43 +390,16 @@ int fail(const std::string & why, int code) {
     return code;
 }
 
-// The token ids of the end set (PROTOCOL.md 4.4) and the texts of those ids that are not a Qwen end marker.
-std::vector<int32_t> end_ids_of(const q4::model & m, std::vector<std::string> & odd) {
-    const q4::gguf_model_file & f = m.file();
-    const uint32_t              V = m.hp().n_vocab;
-    std::set<int32_t>           ids;
-    const q4::gguf_kv *         tk   = f.kv("tokenizer.ggml.tokens");
-    auto                        text = [&](int32_t id) -> std::string {
-        return tk && (size_t) id < tk->strs.size() ? tk->strs[(size_t) id] : std::string();
-    };
-    for (const char * k : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
-        uint32_t id = 0;
-        try {
-            if (!f.get(k, id)) {
-                continue;
-            }
-        } catch (const std::exception &) {
-            continue;
-        }
-        if (id >= V) {
-            odd.push_back(strf("%s %u is outside the vocabulary of %u (left out)", k, id, V));
-            continue;
-        }
-        ids.insert((int32_t) id);
-        const std::string t = text((int32_t) id);
-        if (t != "<|im_end|>" && t != "<|endoftext|>") {
-            odd.push_back(strf("%s %u is \"%s\", not <|im_end|> or <|endoftext|>: the server may not count it as "
-                               "an end", k, id, t.c_str()));
+// "556 <|endoftext|>, 558 <|im_end|>, ..." for the log
+std::string ids_and_texts(const std::vector<int32_t> & ids, const q4::vocab_facts & v) {
+    std::string s;
+    for (const int32_t id : ids) {
+        s += (s.empty() ? "" : ", ") + std::to_string(id);
+        if ((size_t) id < v.tokens.size()) {
+            s += " " + v.tokens[(size_t) id];
         }
     }
-    if (tk) {
-        for (size_t i = 0; i < tk->strs.size() && i < V; ++i) {
-            if (tk->strs[i] == "<|im_end|>" || tk->strs[i] == "<|endoftext|>") {
-                ids.insert((int32_t) i);
-            }
-        }
-    }
-    return std::vector<int32_t>(ids.begin(), ids.end());
+    return s.empty() ? std::string("none") : s;
 }
 
 std::string id_list(const std::vector<int32_t> & v) {
@@ -386,18 +410,27 @@ std::string id_list(const std::vector<int32_t> & v) {
     return s.empty() ? std::string("none") : s;
 }
 
-int env_int(const char * name, int64_t lo, int64_t hi, int64_t def) {
+// A MAYA_Q4_* knob: its value, or `def` when it is unset (also when it is not a number from lo to hi: a WARNING
+// that names def_text, or def); *given says whether the value was taken
+int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def, bool * given = nullptr,
+                const char * def_text = nullptr) {
     const char * v = std::getenv(name);
+    if (given) {
+        *given = false;
+    }
     if (v == nullptr || *v == 0) {
-        return (int) def;
+        return def;
     }
     int64_t n = 0;
     if (!to_int(v, lo, hi, n)) {
-        say(strf("maya-qwen4moe: WARNING - %s=%s is not a number from %lld to %lld; using %lld", name, v,
-                 (long long) lo, (long long) hi, (long long) def));
-        return (int) def;
+        say(strf("maya-qwen4moe: WARNING - %s=%s is not a number from %lld to %lld; using %s", name, v,
+                 (long long) lo, (long long) hi, def_text ? def_text : std::to_string(def).c_str()));
+        return def;
     }
-    return (int) n;
+    if (given) {
+        *given = true;
+    }
+    return n;
 }
 
 int run(int argc, char ** argv) {
@@ -433,7 +466,7 @@ int run(int argc, char ** argv) {
     // what the file is: anything but a Qwen4 MoE model is refused with exit code 2
     try {
         std::unique_ptr<q4::gguf_model_file> f = q4::gguf_model_file::open(a.model);
-        std::string                          arch, pre;
+        std::string                          arch, pre, tmpl;
         uint32_t                             experts = 0, blocks = 0, nextn = 0;
         if (!f->get("general.architecture", arch)) {
             return fail(a.model + " is not a model GGUF (no general.architecture)", 2);
@@ -447,13 +480,19 @@ int run(int argc, char ** argv) {
             return fail(a.model + " is the dense Qwen4 (expert_count 0): maya-qwen4moe runs the Qwen4 MoE models only",
                         2);
         }
+        // Qwen4 or Qwen3.8 (plan 2.3): Qwen4 when one signal holds - tokenizer.ggml.pre "qwen4", the chat template
+        // (thinking off writes <think></think>, or it has the <|im_start|>tool turn), trunk layers other than 48
         f->get("tokenizer.ggml.pre", pre);
+        f->get("tokenizer.chat_template", tmpl);
         f->get(arch + ".block_count", blocks);
         f->get(arch + ".nextn_predict_layers", nextn);
-        if (pre == "qwen35" && blocks - std::min(blocks, nextn) == 48) {
-            return fail(a.model + " is Qwen3.8-Flash-Next (tokenizer qwen35, 48 layers): it runs on Maya's engine "
-                        "for it, not on maya-qwen4moe", 2);
+        const uint32_t         trunk = blocks - std::min(blocks, nextn);
+        const q4::qwen4_signal sig   = q4::qwen4_decide(pre, tmpl, trunk);
+        if (sig == q4::qwen4_signal::none) {
+            return fail(a.model + " is Qwen3.8-Flash-Next, not Qwen4 (" + q4::qwen4_signal_text(sig, trunk) +
+                        "): it runs on Maya's engine for it, not on maya-qwen4moe", 2);
         }
+        say("maya-qwen4moe: " + a.model + " is Qwen4, " + q4::qwen4_signal_text(sig, trunk));
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
@@ -470,8 +509,21 @@ int run(int argc, char ** argv) {
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         n_recr += hp.is_recr[il] ? 1 : 0;
     }
+    // the end set (PROTOCOL.md 4.4): llama.cpp's end-of-generation set for this vocabulary, unless --eos
     std::vector<std::string> odd;
-    std::vector<int32_t>     ends = end_ids_of(*m, odd);
+    const q4::vocab_facts    vf   = q4::vocab_facts_of(m->file(), &odd);
+    std::vector<int32_t>     ends = q4::default_end_ids(vf, &odd);
+    {
+        std::vector<int32_t> in;
+        for (const int32_t id : ends) {
+            if ((uint32_t) id < hp.n_vocab) {
+                in.push_back(id);
+            } else {
+                odd.push_back(strf("the end id %d is past the model's %u logits (left out)", id, hp.n_vocab));
+            }
+        }
+        ends.swap(in);
+    }
     if (a.eos_given) {
         for (int32_t id : a.eos) {
             if ((uint32_t) id >= hp.n_vocab) {
@@ -494,7 +546,7 @@ int run(int argc, char ** argv) {
         std::cout << "types " << m->type_summary() << "\n";
         std::cout << "mtp " << (m->has_mtp() ? "usable" : "none") << (m->mtp_note().empty() ? "" : ": ")
                   << m->mtp_note() << "\n";
-        std::cout << "end ids " << id_list(ends) << (a.eos_given ? " (--eos)" : "") << "\n";
+        std::cout << "end ids " << (a.eos_given ? id_list(ends) + " (--eos)" : ids_and_texts(ends, vf)) << "\n";
         for (const std::string & o : odd) {
             std::cout << "note " << o << "\n";
         }
@@ -518,8 +570,8 @@ int run(int argc, char ** argv) {
         say("maya-qwen4moe: WARNING - " + o);
     }
     if (ends.empty()) {
-        say("maya-qwen4moe: WARNING - no end id (no eos in the GGUF, no <|im_end|> or <|endoftext|>): answers end at "
-            "max_new or a STOP");
+        say("maya-qwen4moe: WARNING - no end id (llama.cpp's end-of-generation set is empty for this vocabulary): "
+            "answers end at max_new or a STOP");
     }
 
     // the context
@@ -532,17 +584,21 @@ int run(int argc, char ** argv) {
                  "not work", (long long) ctx, hp.n_ctx_train));
     }
 
-    // the knobs
-    const int snaps = env_int("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
-    const int every = env_int("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
-    say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=%d MAYA_Q4_SNAPSHOT_EVERY=%d (restore points kept, and one every "
-             "N tokens of a long prompt besides the one at its end)", snaps, every));
+    // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)
+    const int     snaps     = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
+    const int     every     = (int) env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
+    bool          mib_given = false;
+    const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
     if (!a.gpu_only.empty()) {
         std::string s;
         for (const std::string & g : a.gpu_only) {
             s += (s.empty() ? "" : ", ") + g;
         }
         say("maya-qwen4moe: " + s + ": unused, the CPU backend places nothing on a GPU");
+    }
+    for (const std::string & g : a.glm_only) {
+        say("maya-qwen4moe: " + g + ": a GLM engine's flag (the Models page writes it into a config it takes for "
+            "GLM's), ignored");
     }
     if (a.parallel > 1) {
         say(strf("maya-qwen4moe: WARNING - --parallel %d: this build runs one conversation at a time", a.parallel));
@@ -563,11 +619,26 @@ int run(int argc, char ** argv) {
     const q4::backend_memory bm = be->memory();
     say(strf("maya-qwen4moe: backend %s: %s; ready in %.2f s", bi.name.c_str(), bi.description.c_str(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
+    // the restore points' budget: by default what one sequence at the full context holds (a CPU reference point is
+    // a whole sequence state, so they hold at most about one more live sequence together)
+    const uint64_t one_seq = bm.state_per_seq + (uint64_t) ctx * bm.kv_per_input;
+    const int64_t  mib     = mib_given ? mib_env : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
+    say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=%d MAYA_Q4_SNAPSHOT_MIB=%lld%s MAYA_Q4_SNAPSHOT_EVERY=%d (restore "
+             "points: at most %d, holding at most %lld MiB together, the least recently used given up first; one every "
+             "%d tokens of a long prompt besides the one at its end)", snaps, (long long) mib,
+             mib_given ? "" : " (the default: one sequence at the full context)", every, snaps, (long long) mib,
+             every));
     say(strf("maya-qwen4moe: context %lld, kv %s (the CPU reference keeps %s) %.2f GiB at the full context, recurrent "
-             "state %.2f MiB, snapshots %d (each a whole sequence state on the CPU backend)", (long long) ctx,
-             a.kv.c_str(), bi.kv_type.c_str(), (double) bm.kv_per_input * (double) ctx / (1u << 30),
-             (double) bm.state_per_seq / (1u << 20), snaps));
-    say("maya-qwen4moe: end ids " + id_list(ends) + (a.eos_given ? " (--eos)" : " (from the GGUF)"));
+             "state %.2f MiB, restore points at most %d and %lld MiB (each a whole sequence state on the CPU backend)",
+             (long long) ctx, a.kv.c_str(), bi.kv_type.c_str(), (double) bm.kv_per_input * (double) ctx / (1u << 30),
+             (double) bm.state_per_seq / (1u << 20), snaps, (long long) mib));
+    if (a.eos_given) {
+        say("maya-qwen4moe: end ids " + id_list(ends) + " (--eos)");
+    } else {
+        say("maya-qwen4moe: end ids " + ids_and_texts(ends, vf) + " (llama.cpp's end-of-generation set for this "
+            "vocabulary; Maya's server stops on <|im_end|> and <|endoftext|> only, and reads an answer that ends at "
+            "another as cut short)");
+    }
     if (!a.cal_file.empty()) {
         say("maya-qwen4moe: --cal-file " + a.cal_file + ": nothing to measure on the CPU backend");
     }
@@ -582,6 +653,7 @@ int run(int argc, char ** argv) {
     so.prefill_chunk  = a.prefill_chunk;
     so.end_ids        = ends;
     so.snapshots_max  = snaps;
+    so.snapshot_bytes = (uint64_t) mib << 20;
     so.snapshot_every = every;
 
     if (a.parallel > 1) {
@@ -607,6 +679,23 @@ int run(int argc, char ** argv) {
 }  // namespace
 
 int main(int argc, char ** argv) {
+#if !defined(_WIN32)
+    // a closed stdout (the server is gone) is a write that fails, answered with exit code 1 (q4_serve's emit), not a
+    // signal that kills the process
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+#if defined(_WIN32)
+    std::vector<std::string> wide_args;
+    std::vector<char *>      wide_argv;
+    if (utf8_args(wide_args)) {
+        for (std::string & s : wide_args) {
+            wide_argv.push_back(&s[0]);
+        }
+        wide_argv.push_back(nullptr);
+        argc = (int) wide_args.size();
+        argv = wide_argv.data();
+    }
+#endif
     stdio_binary();
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);

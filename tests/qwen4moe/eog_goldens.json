@@ -1,0 +1,253 @@
+{
+ "about": "Project Maya - qwen4moe: llama_vocab_is_eog over every id of the tiny Qwen4 GGUFs and of variants of their vocabulary: a variant is its file with `remove` keys removed, then `set_u32` / `set_str` keys set, then the token texts of `texts` replaced. Made by a scratch program against llama.cpp's libllama (each variant written without tensors and loaded with vocab_only); tests/qwen4moe/test_serve.cpp compares q4::default_end_ids with `eog`.",
+ "llama_cpp": "c1ba741d (ggml-org/llama.cpp PR #33626, add qwen4)",
+ "command": "eog_oracle.cpp (a scratch program, not kept in the repository) against llama.cpp c1ba741d built with cmake -B build-cpu: g++ -std=c++17 -O1 -o eog_oracle eog_oracle.cpp -I<llama.cpp>/include -I<llama.cpp>/ggml/include -I<llama.cpp>/vendor -L<llama.cpp>/build-cpu/bin -lllama -lggml -lggml-base && ./eog_oracle <repo> <scratch dir> tests/qwen4moe/eog_goldens.json \"<this text>\"",
+ "cases": [
+  {
+   "name": "q4tiny-full",
+   "why": "the file as it is",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "q4tiny-dense",
+   "why": "the file as it is",
+   "file": "bench/qwen4moe/q4tiny-dense.gguf",
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "q4tiny-sparse",
+   "why": "the file as it is",
+   "file": "bench/qwen4moe/q4tiny-sparse.gguf",
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "q4tiny-split",
+   "why": "the file as it is",
+   "file": "bench/qwen4moe/q4tiny-split.gguf",
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "q4tiny-wide",
+   "why": "the file as it is",
+   "file": "bench/qwen4moe/q4tiny-wide.gguf",
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "fim-keys",
+   "why": "FIM keys name other ids: the keys win, <|fim_pad|> <|repo_name|> <|file_sep|> are no end",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.fim_pad_token_id": 572, "tokenizer.ggml.fim_rep_token_id": 573, "tokenizer.ggml.fim_sep_token_id": 574},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 572, "fim_rep": 573, "fim_sep": 574},
+   "eog": [556, 558, 572, 573, 574]
+  },
+  {
+   "name": "fim-keys-outside",
+   "why": "a key outside the vocabulary keeps the default (none), so the text finds the id",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.fim_pad_token_id": 7000, "tokenizer.ggml.fim_rep_token_id": 640, "tokenizer.ggml.fim_sep_token_id": 574},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 574},
+   "eog": [556, 558, 574, 575, 576]
+  },
+  {
+   "name": "eos-absent",
+   "why": "gpt2's default eos, 11",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "remove": ["tokenizer.ggml.eos_token_id"],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 11, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [11, 556, 558, 575, 576, 577]
+  },
+  {
+   "name": "eos-outside",
+   "why": "bad special token: the default 11",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.eos_token_id": 9999},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 11, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [11, 556, 558, 575, 576, 577]
+  },
+  {
+   "name": "eot-eom-keys",
+   "why": "eot and eom keys are ends whatever their text",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.eot_token_id": 590, "tokenizer.ggml.eom_token_id": 591},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 590, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 590, 591]
+  },
+  {
+   "name": "fim-texts-other",
+   "why": "the other FIM texts llama.cpp detects",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[575, "<fim_pad>"], [576, "<reponame>"], [577, "<|plamo:file_separator|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "fim-none",
+   "why": "no FIM token: <|endoftext|> and <|im_end|> only",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[575, "[X575]"], [576, "[X576]"], [577, "[X577]"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": -1, "fim_rep": -1, "fim_sep": -1},
+   "eog": [556, 558]
+  },
+  {
+   "name": "harmony",
+   "why": "o200k_harmony: <|end|> is dropped",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[600, "<|return|>"], [601, "<|call|>"], [602, "<|end|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 602, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 600, 601]
+  },
+  {
+   "name": "solar-open",
+   "why": "solar-open: <|end|> is dropped",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[600, "<|calls|>"], [601, "<|flush|>"], [602, "<|end|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 602, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 600, 601]
+  },
+  {
+   "name": "end-alone",
+   "why": "<|end|> without <|return|> / <|call|>: an end",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[602, "<|end|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 602, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 602]
+  },
+  {
+   "name": "eos-is-end-harmony",
+   "why": "the harmony rule drops <|end|> even when it is the eos",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.eos_token_id": 602},
+   "texts": [[600, "<|return|>"], [601, "<|call|>"], [602, "<|end|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 602, "eot": 602, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 600, 601]
+  },
+  {
+   "name": "end-texts",
+   "why": "every other end text llama.cpp lists",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[600, "<|eot_id|>"], [601, "<|eot|>"], [602, "<end_of_turn>"], [603, "</s>"], [604, "<|eom_id|>"], [605, "<EOT>"], [606, "_<EOT>"], [607, "[EOT]"], [608, "[EOS]"], [609, "<|end_of_text|>"], [610, "<end_of_utterance>"], [611, "<eos>"], [612, "<turn|>"], [613, "[e~["], [614, "<|ifm|im_end|>"], [615, "<｜end▁of▁sentence｜>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 609, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 600, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610, 611, 612, 613, 614, 615]
+  },
+  {
+   "name": "s-with-tool-response",
+   "why": "</s> is a normal token beside <|tool_response>",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[600, "</s>"], [601, "<|tool_response>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 601]
+  },
+  {
+   "name": "s-with-rfl-marker",
+   "why": "</s> is a normal token in a vocabulary with beam's marker",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[600, "</s>"], [601, "<rfl:parameter name=\""]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "eos-is-s-with-tool-response",
+   "why": "the </s> rule drops it even when it is the eos",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.eos_token_id": 600},
+   "texts": [[600, "</s>"], [601, "<|tool_response>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 600, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 601]
+  },
+  {
+   "name": "plamo-eos-marker",
+   "why": "<|plamo:eos|> as eos makes </s> a normal token",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_u32": {"tokenizer.ggml.eos_token_id": 601},
+   "texts": [[600, "</s>"], [601, "<|plamo:eos|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 601, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 601]
+  },
+  {
+   "name": "flint",
+   "why": "<|user|> and <|observation|> end with the flint pre-tokenizer",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "set_str": {"tokenizer.ggml.pre": "flint"},
+   "texts": [[600, "<|user|>"], [601, "<|observation|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577, 600, 601]
+  },
+  {
+   "name": "not-flint",
+   "why": "... and only with it",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "texts": [[600, "<|user|>"], [601, "<|observation|>"]],
+   "n_vocab": 640,
+   "llama_ids": {"eos": 558, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  },
+  {
+   "name": "soprano-eos-absent",
+   "why": "soprano inserts the eos: the default 11 here",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "remove": ["tokenizer.ggml.eos_token_id"],
+   "set_str": {"tokenizer.ggml.pre": "soprano"},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 11, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [11, 556, 558, 575, 576, 577]
+  },
+  {
+   "name": "model-llama-eos-absent",
+   "why": "the llama tokenizer model's default eos, 2",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "remove": ["tokenizer.ggml.eos_token_id"],
+   "set_str": {"tokenizer.ggml.model": "llama"},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 2, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [2, 556, 558, 575, 576, 577]
+  },
+  {
+   "name": "model-t5-eos-absent",
+   "why": "the t5 tokenizer model's default eos, 1",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "remove": ["tokenizer.ggml.eos_token_id"],
+   "set_str": {"tokenizer.ggml.model": "t5"},
+   "n_vocab": 640,
+   "llama_ids": {"eos": 1, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [1, 556, 558, 575, 576, 577]
+  },
+  {
+   "name": "model-bert-eos-absent",
+   "why": "the bert tokenizer model has no default eos",
+   "file": "bench/qwen4moe/q4tiny-full.gguf",
+   "remove": ["tokenizer.ggml.eos_token_id"],
+   "set_str": {"tokenizer.ggml.model": "bert"},
+   "n_vocab": 640,
+   "llama_ids": {"eos": -1, "eot": 558, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577},
+   "eog": [556, 558, 575, 576, 577]
+  }
+ ]
+}

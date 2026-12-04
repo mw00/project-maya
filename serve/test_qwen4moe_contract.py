@@ -15,14 +15,20 @@ Without MAYA_TEST_Q4_ENGINE and MAYA_TEST_Q4_GGUF every test is skipped.  The en
 does this test: its prompts are ids picked from the GGUF's own vocabulary, and the end ids, </think> and the
 vocabulary size come from the GGUF's header, read by the small reader below (the key/value section only).
 The engine is started as the server starts it (`--serve` twice: the server's and the config's), in a scratch
-folder, so whatever it writes stays out of the repository.
+folder, so whatever it writes stays out of the repository.  A few tests start more engines on the same GGUF (another
+prompt step, a non-ASCII model path, no restore points, GLM's flags, a closed stdout) and on header-only GGUFs written
+here (Qwen3.8 refused, Qwen4's signals); each has its own log in the scratch folder.
 """
 from __future__ import annotations
 
+import filecmp
+import json
 import os
 import queue
 import re
+import select
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -53,7 +59,7 @@ REF_N = 32                  # the reference answer's length (greedy, end ids ban
 
 # PROTOCOL.md 2 and 10.2 (D2): the keys qwen4moe sends from day one, and the names the server keeps for itself
 DAY_ONE_INFO = ("engine", "engine_kind", "arch", "context", "kv", "experts", "expert_slots", "ram_slots", "vision",
-                "spec", "mtp", "cpu_threads", "logit_bias")
+                "spec", "mtp", "cpu_threads", "logit_bias", "logprobs", "eos")
 RESERVED_INFO = ("model", "model_label", "max_context", "images", "maya_version", "trained_context", "dspark",
                  "speculation", "version")
 SPEC_CHOICES = ("off", "mtp", "lookup", "mtp+lookup")
@@ -61,6 +67,11 @@ TEXT_ONLY_VISION = ("none", "0", "off")
 # PROTOCOL.md 9.2 / 9.4: the prefixes --report has to keep for qwen4moe
 REPORT_Q4 = re.compile(r"^maya-qwen4moe:|^qwen4moe ")
 SERVE_LINE = re.compile(r"^qwen4moe serve: prompt \d+ tokens", re.M)
+QWEN4_LINE = re.compile(r"^maya-qwen4moe: .* is Qwen4, decided by ", re.M)   # plan 2.3: the deciding signal
+EOG_GOLDENS = ROOT / "tests" / "qwen4moe" / "eog_goldens.json"   # llama.cpp's end sets for the tiny GGUFs
+# GLM's flags, as the Models page writes them into a config it takes for GLM's (serve/models.py): PROTOCOL.md 1.1
+GLM_FLAGS = (("--vram-reserve-mib", "512"), ("--expert-cache", "auto"), ("--kv-streaming", "off"),
+             ("--kv-resident", "2"), ("--dflash", "draft.gguf"))
 try:                                                   # tools/maya_bench.py: --bench reads the drafting choice so
     from maya_bench import DRAFT_LINE
 except Exception:  # noqa: BLE001 - the same pattern, should the tool not import here
@@ -125,12 +136,50 @@ def gguf_metadata(path) -> dict:
         return md
 
 
+def write_gguf_header(path, kvs) -> None:
+    """A GGUF v3 file of key/value pairs and no tensor: kvs [(key, str | int)], an int written as uint32."""
+    out = bytearray(b"GGUF") + struct.pack("<IQQ", 3, 0, len(kvs))
+    for key, value in kvs:
+        k = key.encode("utf-8")
+        out += struct.pack("<Q", len(k)) + k
+        if isinstance(value, str):
+            b = value.encode("utf-8")
+            out += struct.pack("<IQ", _STRING, len(b)) + b
+        else:
+            out += struct.pack("<II", 4, value)
+    out += bytes(-len(out) % 32)                       # (the data section's alignment: none follows)
+    Path(path).write_bytes(bytes(out))
+
+
+def golden_end_set(path):
+    """llama.cpp's end set for this GGUF when tests/qwen4moe/eog_goldens.json has the file as it is (sorted ids), or
+    None."""
+    try:
+        cases = json.loads(EOG_GOLDENS.read_text(encoding="utf-8"))["cases"]
+    except (OSError, ValueError, KeyError):
+        return None
+    for c in cases:
+        if any(k in c for k in ("remove", "set_u32", "set_str", "texts")):
+            continue
+        f = ROOT / c["file"]
+        try:
+            same = os.path.samefile(f, path) or (f.stat().st_size == Path(path).stat().st_size and
+                                                 filecmp.cmp(f, path, shallow=False))
+        except OSError:
+            continue
+        if same:
+            return sorted(c["eog"])
+    return None
+
+
 class Vocab:
     """What the test needs from the GGUF: the architecture, the expert count, the trained context, the vocabulary
-    size, the end ids (PROTOCOL.md 4.4: eos / eot / eom and the ids of <|im_end|> and <|endoftext|>), </think>, and
-    ordinary ids to build prompts from."""
+    size, the end ids (PROTOCOL.md 4.4: llama.cpp's end-of-generation set; the test takes the engine's INFO eos=, and
+    without it eos / eot / eom and the ids of <|im_end|>, <|endoftext|> and the FIM texts), </think>, and ordinary
+    ids to build prompts from."""
 
-    NAMES = ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>")
+    END_TEXTS = ("<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>")
+    NAMES = ("<|im_start|>", "<think>", "</think>") + END_TEXTS
 
     def __init__(self, path):
         md = gguf_metadata(path)
@@ -146,7 +195,8 @@ class Vocab:
         self.eos = md.get("tokenizer.ggml.eos_token_id")
         named = [md.get(f"tokenizer.ggml.{k}_token_id") for k in ("eos", "eot", "eom")]
         self.end = {i for i in named if isinstance(i, int) and 0 <= i < self.n_vocab} | \
-                   {self.ids[s] for s in ("<|im_end|>", "<|endoftext|>") if s in self.ids}
+                   {self.ids[s] for s in self.END_TEXTS if s in self.ids}
+        self.split = int(md.get("split.count", 1) or 1)
         self.think_end = self.ids.get("</think>")
         types = md.get("tokenizer.ggml.token_type") or []
         special = set(self.ids.values()) | self.end
@@ -191,6 +241,7 @@ class Qwen4moeContract(unittest.TestCase):
         cls.log_path = Path(os.environ.get("MAYA_TEST_LOG") or Path(cls.tmp.name) / "engine.log")
         cls.args = [ENGINE, "--serve", "--serve", "--model", GGUF, "--max-context", str(cls.context),
                     *shlex.split(os.environ.get("MAYA_TEST_ARGS", ""))]
+        cls.extra = []                                 # (the other engines started: [(process, log file)])
         cls.proc, cls.lines, cls.log, cls.log_start = cls.start()
         cls.ready, cls.before, cls.info, cls.info_lines = cls.wait_ready(cls.lines)
         cls.end = set(cls.v.end)
@@ -239,26 +290,70 @@ class Qwen4moeContract(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        for p in (cls.proc, getattr(cls, "proc2", None)):
+        for p in (cls.proc, getattr(cls, "proc2", None), *(x[0] for x in cls.extra)):
             if p is not None and p.poll() is None:
                 p.kill()
                 p.wait(timeout=30)
+        for p, _ in cls.extra:
+            try:
+                if p.stdin is not None:
+                    p.stdin.close()
+            except (OSError, ValueError):
+                pass
         cls.log.close()
         if getattr(cls, "log2", None):
             cls.log2.close()
+        for _, log in cls.extra:
+            log.close()
         cls.tmp.cleanup()
+
+    def spawn(self, name: str, args, env=None):
+        """Another engine (args as given, its own log in the scratch folder): (process, its stdout lines, log path).
+        Ended in tearDownClass when a test leaves it running."""
+        log_path = Path(self.tmp.name) / f"engine-{name}.log"
+        log = open(log_path, "a", encoding="utf-8")
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                                encoding="utf-8", bufsize=1, cwd=self.tmp.name, env=env)
+        type(self).extra.append((proc, log))
+        lines: queue.Queue = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                lines.put((time.monotonic(), line.rstrip("\r\n")))
+            lines.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        return proc, lines, log_path
+
+    def spawn_ready(self, name: str, args, env=None):
+        """spawn(), then its READY (the test fails without one): (process, lines, log path)."""
+        proc, lines, log_path = self.spawn(name, args, env)
+        ready, before, _, _ = self.wait_ready(lines)
+        if ready is None:
+            self.fail(f"{name}: no READY within {READY_S:.0f} s (exit code {proc.poll()}); stdout {before[-5:]}; log "
+                      f"{log_path}: {log_path.read_text(encoding='utf-8', errors='replace')[-800:]}")
+        return proc, lines, log_path
+
+    def quit(self, proc, what: str):
+        """QUIT to another engine between requests: exit code 0."""
+        self.send("QUIT", proc)
+        try:
+            rc = proc.wait(timeout=QUIT_S + 10)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{what}: QUIT did not end the engine within {QUIT_S + 10:.0f} s")
+        self.assertEqual(rc, 0, f"{what}: exit code {rc} after QUIT")
 
     # ---------------------------------------------------------------- helpers
     def setUp(self):
         if self.ready is None:
             self.fail(f"no READY within {READY_S:.0f} s; stdout {self.before[-5:]}; log {self.log_path}")
 
-    def send(self, text: str):
+    def send(self, text: str, proc=None):
+        proc = proc or self.proc
         try:
-            self.proc.stdin.write(text + "\n")
-            self.proc.stdin.flush()
+            proc.stdin.write(text + "\n")
+            proc.stdin.flush()
         except OSError as e:
-            self.fail(f"the engine's stdin is closed ({e}); exit code {self.proc.poll()}, log {self.log_path}")
+            self.fail(f"the engine's stdin is closed ({e}); exit code {proc.poll()}, log {self.log_path}")
 
     def read(self, timeout: float = LINE_S, lines=None):
         """(time, line) of the next stdout line."""
@@ -293,20 +388,23 @@ class Qwen4moeContract(unittest.TestCase):
         return " ".join(head + [m for m in more if m])
 
     def gen(self, max_new: int, keys: str = "", ids=None, on_token=None, allow_err: bool = False, raw=None,
-            then=None, lines=None) -> dict:
-        """One request -> {"T": ids, "PP"/"STAT"/"NOTE"/"other": lines, "ERR": [(time, line)], "order": the line
-        types in order, "DONE": its fields, "done_t", "sent_t"}.  raw: the request line as given; then: lines sent
-        in the same write after it; on_token(n, tokens) after the n-th T."""
+            then=None, lines=None, proc=None, on_line=None) -> dict:
+        """One request -> {"T": ids, "PP"/"STAT"/"NOTE"/"LP"/"other": lines, "ERR": [(time, line)], "order": the
+        line types in order, "DONE": its fields, "done_t", "sent_t"}.  raw: the request line as given; then: lines
+        sent in the same write after it; on_token(n, tokens) after the n-th T; on_line(type, line) after every line;
+        proc / lines: another engine's (spawn())."""
         ids = self.prompt if ids is None else ids
         line = raw if raw is not None else \
             f"GEN {max_new}{(' ' + keys) if keys else ''} {','.join(map(str, ids))}"
-        got = {"T": [], "T_t": [], "PP": [], "STAT": [], "NOTE": [], "ERR": [], "other": [], "order": [],
+        got = {"T": [], "T_t": [], "PP": [], "STAT": [], "NOTE": [], "LP": [], "ERR": [], "other": [], "order": [],
                "sent_t": time.monotonic()}
-        self.send("\n".join([line, *(then or [])]))
+        self.send("\n".join([line, *(then or [])]), proc)
         while True:
             t, line = self.read(lines=lines)
             head = line.split(" ", 1)[0]
             got["order"].append(head)
+            if on_line:
+                on_line(head, line)
             if head == "T":
                 f = line.split()
                 self.assertEqual(len(f), 2, f"a T line with other than one id (one conversation): {line!r}")
@@ -314,7 +412,7 @@ class Qwen4moeContract(unittest.TestCase):
                 got["T_t"].append(t)
                 if on_token:
                     on_token(len(got["T"]), got["T"])
-            elif head in ("PP", "STAT", "NOTE"):
+            elif head in ("PP", "STAT", "NOTE", "LP"):
                 got[head].append(line)
             elif head == "ERR":
                 got["ERR"].append((t, line))
@@ -465,12 +563,22 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertIn(i["vision"], TEXT_ONLY_VISION + ("qwen4moe",))
         self.assertIn(i["spec"], SPEC_CHOICES)
         self.assertIn(i["mtp"], ("0", "1"))
-        if "eos" in i:
-            ids = [x for x in str(i["eos"]).split(",") if x != ""]
-            self.assertTrue(ids and all(re.fullmatch(r"\d+", x) for x in ids), f"eos={i['eos']}")
-            self.assertTrue(all(int(x) < self.v.n_vocab for x in ids), f"eos={i['eos']}")
-            if isinstance(self.v.eos, int) and "--eos" not in self.args:
-                self.assertIn(self.v.eos, {int(x) for x in ids}, "INFO eos= lacks the GGUF's eos_token_id")
+        self.assertRegex(i["logprobs"], r"^\d+$")
+        self.assertGreaterEqual(int(i["logprobs"]), 1, "INFO logprobs=0: no LP lines (day one: 20)")
+        ids = [x for x in str(i["eos"]).split(",") if x != ""]
+        self.assertTrue(ids and all(re.fullmatch(r"\d+", x) for x in ids), f"eos={i['eos']}")
+        self.assertTrue(all(int(x) < self.v.n_vocab for x in ids), f"eos={i['eos']}")
+        if "--eos" not in self.args:                   # (PROTOCOL.md 4.4: llama.cpp's end set)
+            got = sorted(int(x) for x in ids)
+            if isinstance(self.v.eos, int):
+                self.assertIn(self.v.eos, got, "INFO eos= lacks the GGUF's eos_token_id")
+            texts = {s: self.v.ids[s] for s in Vocab.END_TEXTS if s in self.v.ids}
+            self.assertFalse({s: t for s, t in texts.items() if t not in got},
+                             f"INFO eos={i['eos']} lacks ids of llama.cpp's end set")
+            golden = golden_end_set(GGUF)
+            if golden is not None:
+                self.assertEqual(got, golden, "INFO eos= is not llama.cpp's end set for this GGUF "
+                                              "(tests/qwen4moe/eog_goldens.json)")
 
     def test_03_start_log(self):
         """11.3 [D3] the start's log: the first line, the drafting line, `session is up`; the report's prefix."""
@@ -483,6 +591,8 @@ class Qwen4moeContract(unittest.TestCase):
         if self.info.get("spec") == "off":
             self.assertEqual(drafting[-1], "off", f"INFO spec=off but the log says drafting: {drafting[-1]}")
         self.assertTrue(any("session is up" in x for x in lines), "no 'session is up' line before READY")
+        self.assertRegex(text, QWEN4_LINE, "no 'maya-qwen4moe: <file> is Qwen4, decided by ...' line (plan 2.3)")
+        self.assertRegex(text, r"MAYA_Q4_SNAPSHOT_MIB=\d+", "the restore points' byte budget is not in the log")
         self.assertTrue(any(REPORT_Q4.search(x) for x in lines), "no line --report would keep for qwen4moe")
         for where in ("maya", "serve.server"):             # (once REPORT_LINES knows qwen4moe's prefix: Step 7)
             try:
@@ -701,7 +811,12 @@ class Qwen4moeContract(unittest.TestCase):
         cases = [(f"GEN 4 -1,{w}", 2, "id -1"), (f"GEN 4 {self.v.n_vocab},{w}", 2, "id = the vocabulary size"),
                  (f"GEN 4 {w},x,{w}", None, "an id that is no number"), ("GEN 4", 0, "no ids"),
                  (f"GEN x {w},{w}", None, "max_new no number"),
-                 (f"GEN 4 temperature=abc {w},{w}", None, "a known key's value that does not parse")]
+                 (f"GEN 4 temperature=abc {w},{w}", None, "a known key's value that does not parse"),
+                 (f"GEN 4 temperature=inf {w},{w}", None, "temperature=inf (PROTOCOL.md 3.2: not finite)"),
+                 (f"GEN 4 top_p=1e39 {w},{w}", None, "top_p=1e39 (infinite as a float)"),
+                 (f"GEN 4 penalty_repeat=0 {w},{w}", None, "penalty_repeat=0"),
+                 (f"GEN 4 seed=-1 {w},{w}", None, "seed=-1 (digits only)"),
+                 (f"GEN 4 seed=1x {w},{w}", None, "seed=1x")]
         for line, n, what in cases:
             self.refused(self.gen(0, raw=line, allow_err=True), n, what)
         got = self.gen(8, self.keys())
@@ -716,6 +831,9 @@ class Qwen4moeContract(unittest.TestCase):
         self.refused(got, len(too_long), "a prompt longer than the context")
         self.assertLess(got["done_t"] - got["sent_t"], 5.0, "the refusal took long: was the prompt read?")
         self.refused(self.gen(self.context, allow_err=True), len(self.prompt), "max_new = context")
+        for huge in ("9223372036854775807", "99999999999999999999999999"):
+            self.refused(self.gen(0, raw=f"GEN {huge} {','.join(map(str, self.prompt))}", allow_err=True),
+                         len(self.prompt), f"max_new {huge}")
         n = self.context - CTX_SLACK - len(self.prompt)
         got = self.gen(n, self.keys(), on_token=self.after(1, "STOP", {}))
         self.check(got, self.prompt, n)                 # (exactly at the limit: no ERR)
@@ -743,6 +861,177 @@ class Qwen4moeContract(unittest.TestCase):
         got = self.gen(8, self.keys())
         self.check(got, self.prompt, 8)
         self.assertEqual(got["T"], ref[:8])
+
+    # ---------------------------------------------------------------- LP lines (D4)
+    def test_22_logprobs(self):
+        """11.23 [D4] logprobs=3 temperature=0: after every T an LP line for its id - its logprob, then at most 3
+        alternatives <id>:<logprob>, each <= 0, most likely first; greedy, so the chosen id is the first of them."""
+        ref = self.reference()
+        n = min(3, int(self.info.get("logprobs", "0") or 0))
+        if n < 1:
+            self.skipTest("INFO logprobs=0: this engine writes no LP lines")
+        got = self.gen(16, self.keys(f"logprobs={n} temperature=0"))
+        self.check(got, self.prompt, 16)
+        self.assertEqual(got["T"], ref[:16], "logprobs= changed the greedy tokens")
+        order = got["order"]
+        self.assertEqual(len(got["LP"]), len(got["T"]), "not one LP line per T")
+        for k, h in enumerate(order):
+            if h == "T":
+                self.assertEqual(order[k + 1:k + 2], ["LP"], f"T {order[:k + 1].count('T')} without its LP right after")
+        for tok, line in zip(got["T"], got["LP"]):
+            f = line.split()
+            self.assertGreaterEqual(len(f), 3, line)
+            self.assertEqual(int(f[1]), tok, f"an LP line for another id than its T: {line}")
+            lp = float(f[2])
+            self.assertLessEqual(lp, 0.0, line)
+            alts = []
+            for x in f[3:]:
+                i, sep, v = x.partition(":")
+                self.assertTrue(sep and re.fullmatch(r"\d+", i), f"an alternative that is not <id>:<logprob>: {line}")
+                alts.append((int(i), float(v)))
+            self.assertTrue(1 <= len(alts) <= n, f"{len(alts)} alternatives for logprobs={n}: {line}")
+            self.assertTrue(all(v <= 0.0 for _, v in alts), line)
+            values = [v for _, v in alts]
+            self.assertEqual(values, sorted(values, reverse=True), f"not most likely first: {line}")
+            self.assertEqual(alts[0][0], tok, f"greedy: the chosen id is not the most likely: {line}")
+            self.assertAlmostEqual(alts[0][1], lp, places=5, msg=line)
+            self.assertTrue(all(0 <= i < self.v.n_vocab for i, _ in alts), line)
+        plain = self.gen(8, self.keys())
+        self.check(plain, self.prompt, 8)
+        self.assertFalse(plain["LP"], "LP lines for a request without logprobs=")
+
+    # ---------------------------------------------------------------- more starts
+    def test_23_stop_in_a_chunked_prompt(self):
+        """11.24 [D9, D8] --prefill-chunk 16 and a 700-token prompt, STOP at its first PP line: DONE 0 ... cancel at
+        the next step; the same prompt again goes on from what was read (reused > 0) and writes the tokens of a
+        whole read (this engine's main one, 512-token steps)."""
+        n_new = 16
+        long = self.v.run_of(min(700, self.context - CTX_SLACK - n_new), 11)
+        want = self.gen(n_new, self.keys(), ids=long)
+        self.check(want, long, n_new)
+        proc, lines, log_path = self.spawn_ready("chunk16", [*self.args, "--prefill-chunk", "16"])
+        sent: dict = {}
+
+        def stop_at_first_pp(head, _line):
+            if head == "PP" and "t" not in sent:
+                sent["t"] = time.monotonic()
+                self.send("STOP", proc)
+        got = self.gen(n_new, self.keys(), ids=long, proc=proc, lines=lines, on_line=stop_at_first_pp)
+        r = self.check(got, long, n_new)
+        self.assertEqual((r["generated"], r["finish"]), (0, "cancel"), f"STOP during the prompt: DONE {got['DONE']}")
+        self.assertIn("t", sent)
+        reads = [int(x.split()[1]) for x in got["PP"]]
+        self.assertTrue(reads and reads[0] == 16 and reads[-1] < len(long), f"PP reads {reads[:3]} .. {reads[-1:]}")
+        self.assertTrue(all(b - a == 16 for a, b in zip(reads, reads[1:])), f"steps other than 16: {reads}")
+        again = self.gen(n_new, self.keys(), ids=long, proc=proc, lines=lines)
+        r = self.check(again, long, n_new)
+        self.assertGreater(r["reused"], 0, "the prompt again did not go on from what the stopped request read")
+        self.assertEqual(r["reused"], reads[-1], "the prompt again did not go on from exactly what was read")
+        self.assertEqual(again["T"], want["T"], "the prompt read in two requests wrote other tokens than one read")
+        self.quit(proc, "--prefill-chunk 16")
+
+    def test_24_non_ascii_model_path(self):
+        """11.25 [1.1] a model path with non-ASCII characters and a space (a Windows user's folder may have them; the
+        engine there reads its arguments as UTF-8): the engine opens it and answers."""
+        if self.v.split > 1:
+            self.skipTest("a split GGUF (every part would need copying)")
+        d = Path(self.tmp.name) / "модель-ü-日本"
+        d.mkdir(exist_ok=True)
+        model = d / "q4 tiny é.gguf"
+        shutil.copyfile(GGUF, model)
+        args = [str(model) if a == GGUF else a for a in self.args]
+        proc, lines, log_path = self.spawn_ready("non-ascii", args)
+        got = self.gen(8, self.keys(), proc=proc, lines=lines)
+        self.check(got, self.prompt, 8)
+        self.assertEqual(got["T"], self.reference()[:8], "the copy wrote other tokens")
+        self.quit(proc, "a non-ASCII path")
+        self.assertIn(str(model), log_path.read_text(encoding="utf-8"), "the log does not name the path as given")
+
+    def test_25_no_restore_points(self):
+        """11.26 [D8, 7] MAYA_Q4_SNAPSHOT_MIB=0 keeps no restore point: the same prompt again is read from 0 (with the
+        same tokens); the prompt + what was written still goes on from the live state."""
+        env = dict(os.environ, MAYA_Q4_SNAPSHOT_MIB="0")
+        proc, lines, log_path = self.spawn_ready("mib0", self.args, env)
+        a = self.gen(8, self.keys(), proc=proc, lines=lines)
+        self.check(a, self.prompt, 8)
+        b = self.gen(8, self.keys(), proc=proc, lines=lines)
+        self.assertEqual(self.check(b, self.prompt, 8)["reused"], 0, "a restore point was kept with a budget of 0")
+        self.assertEqual(b["T"], a["T"])
+        follow = self.prompt + b["T"]
+        c = self.gen(4, self.keys(), ids=follow, proc=proc, lines=lines)
+        self.assertEqual(self.check(c, follow, 4)["reused"], len(follow) - 1)
+        self.quit(proc, "MAYA_Q4_SNAPSHOT_MIB=0")
+        self.assertIn("MAYA_Q4_SNAPSHOT_MIB=0", log_path.read_text(encoding="utf-8"))
+
+    def test_26_glm_flags(self):
+        """11.27 [1.1] a config the Models page wrote for GLM's engine (its fallback for an engine it does not know):
+        GLM's flags are taken with their value and ignored, one log line each; --prefill auto is 512-token steps."""
+        flags = [x for pair in GLM_FLAGS for x in pair]
+        proc, lines, log_path = self.spawn_ready("glm", [*self.args, *flags, "--prefill", "auto"])
+        got = self.gen(8, self.keys(), proc=proc, lines=lines)
+        self.check(got, self.prompt, 8)
+        self.assertEqual(got["T"], self.reference()[:8])
+        self.quit(proc, "GLM's flags")
+        log = log_path.read_text(encoding="utf-8").splitlines()
+        for flag, value in GLM_FLAGS:
+            said = [x for x in log if x.startswith(f"maya-qwen4moe: {flag} {value}: ") and x.endswith("ignored")]
+            self.assertEqual(len(said), 1, f"{flag} {value}: {len(said)} log lines saying it is ignored")
+
+    def test_27_closed_stdout(self):
+        """11.28 [D12, 1.6] the server gone (its end of stdout closed) with a request under way: the engine's next
+        write fails and it ends with exit code 1 - SIGPIPE is ignored, so no signal kills it."""
+        if os.name != "posix":
+            self.skipTest("SIGPIPE is POSIX's")
+        log_path = Path(self.tmp.name) / "engine-closed.log"
+        log = open(log_path, "a", encoding="utf-8")
+        proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                cwd=self.tmp.name)
+        type(self).extra.append((proc, log))
+        out, end = b"", time.monotonic() + READY_S
+        while b"READY" not in out and time.monotonic() < end and proc.poll() is None:
+            if select.select([proc.stdout], [], [], 1.0)[0]:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                out += chunk
+        self.assertIn(b"READY", out, f"no READY (exit code {proc.poll()}); log {log_path}")
+        proc.stdout.close()                            # (no reader left: the engine's next write gets EPIPE)
+        proc.stdin.write(f"GEN {self.max_room(self.prompt)} {self.keys()} {','.join(map(str, self.prompt))}\n"
+                         .encode())
+        proc.stdin.flush()
+        try:
+            rc = proc.wait(timeout=LINE_S)
+        except subprocess.TimeoutExpired:
+            self.fail("the engine went on with nobody reading its stdout")
+        self.assertEqual(rc, 1, f"exit code {rc} with stdout closed (-13: killed by SIGPIPE)")
+        log.flush()
+        self.assertIn("the protocol output closed", log_path.read_text(encoding="utf-8"))
+
+    def test_28_qwen38_refused(self):
+        """11.29 [1.2, plan 2.3] a qwen4exp MoE file with no Qwen4 signal (tokenizer.ggml.pre "qwen35", Qwen3.8's
+        chat template, 48 trunk layers) is Qwen3.8-Flash-Next: exit code 2 and a last log line that says so.  One
+        signal each makes it Qwen4 (the log names it); these header-only files then fail to load (exit code 1)."""
+        q38 = (ROOT / "serve" / "chat_template.jinja").read_text(encoding="utf-8")
+        q4 = (ROOT / "tools" / "qwen4" / "chat_template.jinja").read_text(encoding="utf-8")
+        base = {"general.architecture": "qwen4exp", "qwen4exp.expert_count": 8, "qwen4exp.block_count": 49,
+                "qwen4exp.nextn_predict_layers": 1, "tokenizer.ggml.pre": "qwen35", "tokenizer.chat_template": q38}
+        variants = [("qwen38", {}, 2, "Qwen3.8-Flash-Next"),
+                    ("pre", {"tokenizer.ggml.pre": "qwen4"}, 1, 'decided by tokenizer.ggml.pre "qwen4"'),
+                    ("template", {"tokenizer.chat_template": q4}, 1, "decided by the chat template's text"),
+                    ("tool", {"tokenizer.chat_template": q38 + "{{- '<|im_start|>tool\\n' }}"}, 1,
+                     "decided by the chat template (it has the <|im_start|>tool turn)"),
+                    ("trunk", {"qwen4exp.block_count": 41}, 1, "decided by the trunk layers (40;")]
+        for name, change, code, said in variants:
+            path = Path(self.tmp.name) / f"header-{name}.gguf"
+            write_gguf_header(path, list({**base, **change}.items()))
+            r = subprocess.run([ENGINE, "--serve", "--serve", "--model", str(path)], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, encoding="utf-8", timeout=120, cwd=self.tmp.name)
+            log = [x for x in r.stderr.splitlines() if x.strip()]
+            self.assertEqual(r.returncode, code, f"{name}: exit code {r.returncode}: {log[-2:]}")
+            self.assertFalse(r.stdout.strip(), f"{name}: stdout {r.stdout[:200]!r}")
+            self.assertTrue(any(said in x for x in log), f"{name}: no {said!r} in the log: {log[-3:]}")
+            if code == 2:
+                self.assertIn("not Qwen4", log[-1], f"{name}: the last log line does not say why: {log[-1]!r}")
 
     # ---------------------------------------------------------------- the end (D12)
     def test_90_quit_mid_request(self):
