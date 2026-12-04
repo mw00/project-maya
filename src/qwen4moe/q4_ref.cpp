@@ -9,6 +9,7 @@
 
 #include "q4_quant.h"
 #include "q4_threads.h"
+#include "cpu/q4_cpu.h"  // [cpu lane]
 
 #include <algorithm>
 #include <array>
@@ -354,10 +355,11 @@ struct reader {
 // ===============================================================================================================
 
 struct ref_engine::impl {
-    const model &   m;
-    const hparams & hp;
-    ref_options     opt;
-    thread_pool     tp;
+    const model &     m;
+    const hparams &   hp;
+    ref_options       opt;
+    thread_pool       tp;
+    const cpu::lane * lane = nullptr;  // [cpu lane] the kernel lane of the products, or nullptr: plain FP32
 
     // geometry
     int64_t n_embd = 0, hc = 0, hc_dim = 0, n_vocab = 0, n_layer = 0, lr = 0;
@@ -465,6 +467,7 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
     if (opt.n_ubatch == 0) {
         throw error("ref_engine: n_ubatch must be greater than zero");
     }
+    lane = cpu::lane_for_reference(opt.cpu_lane);  // [cpu lane]
     if (hc_dim <= 0 || n_embd <= 0) {
         throw error("ref_engine: empty model");
     }
@@ -735,6 +738,10 @@ void ref_engine::impl::dump_i(const char * name, int il, const int32_t * data, i
 // y[t*ys + o] = row o of w . x[t*xs ...]: split over output rows; each output is one dot product in a fixed order
 void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
     if (T <= 0 || w.n_out <= 0) {
+        return;
+    }
+    if (lane != nullptr) {  // [cpu lane]
+        cpu::matmul(*lane, &tp, cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb}, x, xs, T, y, ys);
         return;
     }
     const int64_t n_in      = w.n_in;
@@ -1703,6 +1710,36 @@ void ref_engine::impl::ffn_layer(int il, const float * cur, int64_t T, float * o
             }
         }
         dump("ffn_moe_weights_norm", il, wts.data(), k0, T);
+    }
+
+    // [cpu lane] the experts and the shared expert through the kernel lane: the float operations below around the
+    // lane's products (the dumps need the path below; a shared expert without its gate is scaled by sigmoid(0) there)
+    if (lane != nullptr && !dumping() && (!L.down_sh || (L.up_sh && L.gate_sh && L.shexp_gate_inp))) {
+        auto view = [](const wmat & w) { return cpu::wmat_view{w.data, w.type, w.n_in, w.n_out, (size_t) w.rb}; };
+        std::vector<cpu::wmat_view> v[4];  // gate_up, gate, up, down
+        const std::vector<wmat> *   src[4] = {&L.gate_up_e, &L.gate_e, &L.up_e, &L.down_e};
+        for (int i = 0; i < 4; ++i) {
+            for (const wmat & w : *src[i]) {
+                v[i].push_back(view(w));
+            }
+        }
+        cpu::moe_weights mw;
+        mw.n_embd   = n_embd;
+        mw.n_ff     = nff;
+        mw.n_expert = ne;
+        mw.gate_up  = v[0].empty() ? nullptr : v[0].data();
+        mw.gate     = v[0].empty() ? v[1].data() : nullptr;
+        mw.up       = v[0].empty() ? v[2].data() : nullptr;
+        mw.down     = v[3].data();
+        if (L.down_sh) {
+            mw.n_ff_sh     = L.up_sh.n_out;
+            mw.sh_gate     = view(L.gate_sh);
+            mw.sh_up       = view(L.up_sh);
+            mw.sh_down     = view(L.down_sh);
+            mw.sh_gate_inp = view(L.shexp_gate_inp);
+        }
+        cpu::moe_ffn(*lane, &tp, mw, cur, n_embd, T, sel.data(), wts.data(), (int) k0, (int) k_il, out, n_embd);
+        return;
     }
 
     // the selected experts, grouped by expert so that each weight matrix is read once per micro-batch

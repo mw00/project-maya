@@ -61,6 +61,11 @@ struct ref_options {
     // BF16 -> BF16; Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, NVFP4 -> Q8_0; Q4_1, Q5_1 -> Q8_1; K-quants, IQ1-IQ4 -> Q8_K;
     // F32, F16 and F8_E4M3 keep FP32 activations. Off: the plain FP32 reference.
     bool     act_round = false;
+    // [cpu lane] matrix products and routed experts through the CPU kernel lane (cpu/q4_cpu.h): weights read in their
+    // block formats, activations rounded to 8 bits for quantized weights (F32/F16/BF16 weights: the same bits as
+    // without it). Off here, so that the reference stays the plain FP32 path; the CPU backend turns it on.
+    // MAYA_Q4_CPU_LANE=off turns it off everywhere, MAYA_Q4_REF_LANE=1 on everywhere.
+    bool     cpu_lane  = false;
 };
 
 // One named activation, reported as llama.cpp's eval callback (llama_context_params.cb_eval) sees it: the name

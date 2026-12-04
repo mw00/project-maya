@@ -9,6 +9,7 @@
 #include "q4_backend.h"
 #include "q4_model.h"
 #include "q4_ref.h"
+#include "cpu/q4_cpu.h"  // [cpu lane]
 
 #include <algorithm>
 #include <climits>
@@ -36,6 +37,7 @@ ref_options ref_opts(const cpu_backend_options & o) {
     r.n_threads = o.n_threads;
     r.n_ubatch  = o.n_ubatch;
     r.mtp       = o.mtp;
+    r.cpu_lane  = true;  // [cpu lane] products and experts through the CPU kernel lane (MAYA_Q4_CPU_LANE=off: not)
     return r;
 }
 
@@ -63,6 +65,11 @@ class cpu_backend final : public backend {
         info_.mtp           = ref_.mtp_enabled();
         info_.description   = strf("CPU, the FP32 reference (q4_ref), %d threads, micro-batches of %u%s",
                                    info_.n_threads, opt.n_ubatch, info_.mtp ? ", MTP block on" : "");
+        if (const cpu::lane * ln = cpu::lane_for_reference(true)) {  // [cpu lane] the lane ref_ runs through
+            info_.description = strf("CPU, the reference (q4_ref) with the %s, %d threads, micro-batches of %u%s",
+                                     cpu::describe(*ln, &m).c_str(), info_.n_threads, opt.n_ubatch,
+                                     info_.mtp ? ", MTP block on" : "");
+        }
 
         // sizes, for the start lines and the budgets (the reference keeps everything in FP32). One input adds its
         // cell and, per attention layer, K and V, the raw indexer key and 1 / kpool of a pooled key; with the MTP
