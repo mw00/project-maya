@@ -6076,6 +6076,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
+    qwen4 = getattr(svc.template, "qwen4", False)
     total, rounds, done = 0, 0, None
     messages = list(messages)
     while True:
@@ -6092,7 +6093,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     elif ev.kind == "tool_call":
                         calls.append(ev.call)
                     continue                             # its argument pieces are not streamed to the client
-                if ev.kind == "tool_call":
+                if ev.kind == "tool_call" and (ev.complete or not qwen4):
                     own_calls += 1
                 elif ev.kind == "content":
                     text.append(ev.text)
@@ -6100,7 +6101,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     reasoning.append(ev.text)
             yield kind, x
         total += done["completion_tokens"]
-        run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
+        run_them = (calls and not own_calls and done["finish"] == "stop"
+                    and not done.get("stop_sequence") and not cancel.is_set())
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False

@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 from serve import loop_guard
-from serve.frontend import ChatTemplate, anthropic_to_messages
+from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages
+from serve.qwen4_encoding import Qwen4ChatEncoder, parse_assistant_response_ids
 from serve.responses import response_events
 from serve.server import (MockEngine, Service, anthropic_collect, anthropic_events, openai_chunks, openai_collect,
                           run_with_mcp, serve)
@@ -84,6 +85,30 @@ class Qwen4Chat(unittest.TestCase):
         self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"zip": value}])
         self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"zip": value})
 
+    def test_multiline_parameter_only_closes_on_its_own_line(self):
+        encoder = Qwen4ChatEncoder(self.tok)
+        for nl in ("\n", "\r\n"):
+            for declared in ("string", None):
+                with self.subTest(nl=nl, declared=declared):
+                    value = nl.join(("</parameter>", "line 1", "</parameter> is literal", "</parameter>\rX", "line 3"))
+                    arguments = {"zip": value, "n": 2}
+                    segments = encoder.encode([{"role": "assistant", "tool_calls": [{"name": "lookup", "arguments": arguments}]}])
+                    body = "\n" + next(s.text for s in segments if s.tag == "tc/body")
+                    if nl == "\r\n":
+                        body = body.replace("\r\n", "\n").replace("\n", nl)
+                    ids = [self.tok.ids["<tool_call>"], *self.tok.tokenize_segment(body), self.tok.ids["</tool_call>"]]
+                    self.assertEqual(parse_assistant_response_ids(ids, self.tok)["tool_calls"][0]["arguments"], arguments)
+                    tools = [{"name": "lookup", "parameters": {"properties": {"zip": {"type": declared}}}}]
+                    parser = OutputParser(thinking=False, stream_tools=True, strict_tools=True, qwen4=True, tools=tools)
+                    events = parser.call_control("<tool_call>")
+                    for char in body:
+                        events.extend(parser.feed(char))
+                    events.extend(parser.call_control("</tool_call>"))
+                    call, = [e for e in events if e.kind == "tool_call"]
+                    self.assertTrue(call.complete)
+                    self.assertEqual(call.call.arguments, arguments)
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), arguments)
+
     def test_tool_schema_wrapper_is_literal_and_keeps_field_order(self):
         tool = {"function": {"name": "lookup", "description": "literal <think>"}, "type": "function", "strict": True}
         ids = self.service.tokenize({"messages": [{"role": "user", "content": "x"}], "tools": [tool]})["tokens"]
@@ -116,10 +141,7 @@ class Qwen4Chat(unittest.TestCase):
         service = self.service
         generate = Mock(wraps=service.engine.generate)
         service.engine.generate = generate
-        httpd = serve(service, port=0)
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
-        url = f"http://127.0.0.1:{httpd.server_port}/v1/responses"
+        url = self.responses_url()
         for overrides, expected in (({}, (0.7, 0.8)), ({"temperature": 0}, (0, 0.8))):
             with self.subTest(overrides=overrides):
                 payload = {"input": "x", "reasoning": {"effort": "none"}, **overrides}
@@ -129,6 +151,12 @@ class Qwen4Chat(unittest.TestCase):
                     reply = json.load(response)
                 for values in (generate.call_args.args[2], reply):
                     self.assertEqual((values.get("temperature"), values.get("top_p")), expected)
+
+    def responses_url(self):
+        httpd = serve(self.service, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_port}/v1/responses"
 
     def script_lookup(self, body):
         self.service.engine = MockEngine(self.tok, "<tool_call>\n<function=lookup>\n" + body)
@@ -150,6 +178,57 @@ class Qwen4Chat(unittest.TestCase):
         self.assertEqual([item["event"] for item in activity], ["start", "result"])
         self.assertEqual(activity[1]["id"], activity[0]["id"])
         self.assertTrue(activity[1]["skipped"])
+
+    def test_only_a_deliverable_client_call_takes_priority_over_mcp(self):
+        lookup = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+        client = "<tool_call>\n<function=client_tool>\n"
+        tools = [{"name": name, "parameters": {"type": "object"}} for name in ("lookup", "client_tool")]
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                script = lookup + client + ("</function>\n</tool_call>" if complete else "")
+                self.service.engine = MockEngine(self.tok, [script, "done"])
+                hub, activity = self.run_mcp(tools, {})
+                self.assertEqual(hub.call.call_count, int(not complete))
+                self.assertEqual(self.service.engine.turns, 1 if complete else 2)
+                self.assertEqual(activity[-1].get("skipped", False), complete)
+
+    def test_explicit_stop_after_complete_mcp_call_ends_the_request(self):
+        lookup = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+        for stop, suffix in (("<|im_end|>", ""), ("STOP", "STOP after")):
+            with self.subTest(stop=stop):
+                self.service.engine = MockEngine(self.tok, [lookup + suffix, "after"])
+                hub, activity = self.run_mcp([{"name": "lookup"}], {"stop": stop})
+                hub.call.assert_not_called()
+                self.assertEqual(self.service.engine.turns, 1)
+                self.assertTrue(activity[-1]["skipped"])
+
+    def test_unpaired_json_surrogate_never_reaches_mcp(self):
+        for value in (r'{"items":["\ud800"]}', r'{"\udfff":0}'):
+            with self.subTest(value=value):
+                tools = self.script_lookup(f"<parameter=zip>\n{value}\n</parameter>\n</function>\n</tool_call>")
+                tools[0]["parameters"]["properties"]["zip"]["type"] = "object"
+                hub, activity = self.run_mcp(tools, {})
+                hub.call.assert_not_called()
+                self.assertTrue(activity[-1]["skipped"])
+
+    def test_unicode_surrogate_pair_and_literal_escape_reach_mcp(self):
+        value = r'{"\ud83d\udc31":"\\ud800"}'
+        tools = self.script_lookup(f"<parameter=zip>\n{value}\n</parameter>\n</function>\n</tool_call>")
+        tools[0]["parameters"]["properties"]["zip"]["type"] = "object"
+        hub, _ = self.run_mcp(tools, {})
+        self.assertEqual(hub.call.call_args.args[1], {"zip": {"🐱": r"\ud800"}})
+
+    def test_surrogate_error_terminates_http_responses_stream(self):
+        tools = self.script_lookup('<parameter=zip>\n{"x":"\\ud800"}\n</parameter>\n</function>\n</tool_call>')
+        tools[0]["parameters"]["properties"]["zip"]["type"] = "object"
+        payload = {"input": "x", "tools": [dict(type="function", **tools[0])], "reasoning": {"effort": "none"},
+                   "stream": True}
+        req = urllib.request.Request(self.responses_url(), data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as res:
+            events = [json.loads(line[6:]) for line in res if line.startswith(b"data: ")]
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertNotIn("response.function_call_arguments.done", [e["type"] for e in events])
 
     def test_malformed_parameter_never_executes(self):
         for body in ("<parameter=zip>75001\n</parameter>\n", "garbage\n<parameter=zip>\n75001\n</parameter>\n",

@@ -723,9 +723,9 @@ _TOOLCALL_RE = re.compile(
     re.DOTALL,
 )
 _PARAMETER_RE = re.compile(
-    r"(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n"
-    r"(?P<value>.*?)\r?\n</parameter>",
-    re.DOTALL,
+    r"^<parameter=(?P<key>[^>\r\n]*)>\r?\n"
+    r"(?P<value>.*?)\r?\n</parameter>\r?\n",
+    re.MULTILINE | re.DOTALL,
 )
 
 
