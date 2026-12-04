@@ -20,6 +20,7 @@
 #include "maya/qwen/platform/numa_balancing.hpp"
 #include "maya/qwen/core/win_hip_risky.hpp"
 #include "maya/qwen/platform/io_priority.hpp"
+#include "maya/platform/env_alias.hpp"
 #include "maya/qwen/core/adapt_async_default.hpp"
 #include "maya/qwen/core/arch_defaults.hpp"
 #include "maya/qwen/core/prompt_checkpoint_grid.hpp"
@@ -3796,6 +3797,7 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+    maya::platform::env_aliases();   // (MAYA_* settings under their older names too)
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.

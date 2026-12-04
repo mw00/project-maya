@@ -428,5 +428,121 @@ class UnslothUD(unittest.TestCase):
         self.assertIn("mmproj-F16.gguf", json.loads((dst.parent / maya.VERIFIED).read_text()))
 
 
+class Engine(unittest.TestCase):
+    """maya-qwen's build in build-qwen/: its configure line, its stamp, and its rebuild at a start; cmake replaced."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.qbuild = self.d / "build-qwen"
+        self.qbuild.mkdir()
+        self.nvcc = self.d / "nvcc"
+        self.nvcc.touch()
+        self.source = ["v1"]
+        self.confs = []
+
+        def steps(conf, build, env, bat, **kw):
+            self.confs.append((conf, build[build.index("--target") + 1], kw.get("log")))
+            (self.qbuild / "maya-qwen").touch()
+            return None
+
+        def stop(msg, hint=None, **kw):
+            raise SystemExit(msg)
+
+        rocm = (Path("/opt/rocm"), Path("/opt/rocm/llvm/bin/clang++"), Path("/opt/rocm/bin"), {})
+        self.patches = [patch.object(maya, "QBUILD", self.qbuild),
+                        patch.object(maya, "QEXE", self.qbuild / "maya-qwen"),
+                        patch.object(maya, "QSTAMP", self.qbuild / "MAYA-BUILD.json"),
+                        patch.object(maya, "STAMP", self.d / "build" / "MAYA-BUILD.json"),
+                        patch.object(maya, "say"), patch.object(maya, "ok"), patch.object(maya, "fail", side_effect=stop),
+                        patch.object(maya, "configs", return_value=[]),
+                        patch.object(maya.S, "source_hash", side_effect=lambda *_: self.source[0]),
+                        patch.object(maya, "pick_cmake", return_value="cmake"),
+                        patch.object(maya, "venv_tool", return_value=None),
+                        patch.object(maya.shutil, "which", return_value=None),
+                        patch.object(maya, "toolchain_for", side_effect=lambda archs, nv, hc: (str(self.nvcc), None)),
+                        patch.object(maya, "toolkit_root_defs", return_value=[]),
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]),
+                        patch.object(maya, "hip_toolchain", return_value=rocm),
+                        patch.object(maya, "hip_clang", return_value=rocm[1]),
+                        patch.object(maya, "cmake_steps", side_effect=steps)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def args(self, rebuild=False):
+        return type("A", (), dict(rebuild=rebuild, nvcc=None, host_compiler=None))()
+
+    def test_cuda_configure(self):
+        """flash_next from src/qwen into build-qwen/, target strata; Volta takes Strata's sm_60 community build."""
+        meta = maya.qwen_build_step(self.args(), {"gpus": [{"index": 1}], "archs": [70], "nvcc": "x"})
+        conf, target, log = self.confs[-1]
+        self.assertEqual((conf[conf.index("-S") + 1], conf[conf.index("-B") + 1], target, log),
+                         (str(maya.ROOT / "src" / "qwen"), str(self.qbuild), "strata", "build-qwen.log"))
+        for flag in ("-DMAYA_QWEN_GEOMETRY=flash_next", "-DMAYA_QWEN_BUILD_TESTS=OFF", "-DMAYA_QWEN_ENABLE_CUDA=ON",
+                     "-DMAYA_QWEN_EXPERIMENTAL_SM60=ON", "-DCMAKE_CUDA_ARCHITECTURES=70",
+                     f"-DCMAKE_CUDA_COMPILER={self.nvcc}"):
+            self.assertIn(flag, conf)
+        self.assertEqual((meta["backend"], meta["archs"], meta["gpu_ids"], meta["nvcc"]),
+                         ("cuda", [70], [1], str(self.nvcc)))
+        self.assertEqual(json.loads((self.qbuild / "MAYA-BUILD.json").read_text()), meta)
+        maya.qwen_build_step(self.args(rebuild=True), {"gpus": [{"index": 0}], "archs": [86], "nvcc": "x"})
+        self.assertIn("-DMAYA_QWEN_EXPERIMENTAL_SM60=OFF", self.confs[-1][0])
+
+    def test_built_once_per_source(self):
+        """The same source and cards: the build kept; a changed source, or a card it lacks, compiles again."""
+        pc = {"gpus": [{"index": 0}], "archs": [86], "nvcc": "x"}
+        maya.qwen_build_step(self.args(), pc)
+        maya.qwen_build_step(self.args(), pc)
+        self.assertEqual(len(self.confs), 1)
+        maya.qwen_build_step(self.args(), {"gpus": [{"index": 0}], "archs": [89], "nvcc": "x"})
+        self.source[0] = "v2"
+        maya.qwen_build_step(self.args(), {"gpus": [{"index": 0}], "archs": [89], "nvcc": "x"})
+        self.assertEqual(len(self.confs), 3)
+
+    def test_amd_wave32_only(self):
+        """AMD: the wave32 GPUs compiled for; a PC with only wave64 GPUs stops with the reason."""
+        pc = {"backend": "hip", "rocm": "/opt/rocm", "gpus": [{"index": 0}, {"index": 1}],
+              "archs": ["gfx1100", "gfx942"]}
+        meta = maya.qwen_build_step(self.args(), pc)
+        conf = self.confs[-1][0]
+        self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100", conf)
+        self.assertIn("-DMAYA_QWEN_ENABLE_HIP=ON", conf)
+        self.assertEqual((meta["backend"], meta["archs"], meta["rocm"]), ("hip", ["gfx1100"], "/opt/rocm"))
+        with self.assertRaises(SystemExit):
+            maya.qwen_build_step(self.args(), dict(pc, archs=["gfx942"]))
+        self.assertEqual(len(self.confs), 1)
+
+    def test_a_build_folder_per_backend(self):
+        """AMD's maya-qwen is built in build-qwen-hip/, NVIDIA's in build-qwen/, as Maya's other engines."""
+        with patch.object(maya, "ROOT", self.d):
+            maya.select_build_backend("hip")
+            hip = (maya.QBUILD, maya.QEXE.parent, maya.QSTAMP)
+            maya.select_build_backend("cuda")
+            cuda = (maya.QBUILD, maya.QEXE.parent, maya.QSTAMP)
+        maya.select_build_backend("cuda")
+        self.assertEqual(hip, (self.d / "build-qwen-hip",) * 2 + (self.d / "build-qwen-hip" / "MAYA-BUILD.json",))
+        self.assertEqual(cuda, (self.d / "build-qwen",) * 2 + (self.d / "build-qwen" / "MAYA-BUILD.json",))
+
+    def test_start_after_an_update(self):
+        """A start of a maya-qwen config compiles it again when src/qwen changed, as its stamp says, and only then."""
+        maya.qwen_build_step(self.args(), {"gpus": [{"index": 2}], "archs": [86], "nvcc": "x"})
+        cfg = {"exe": str(self.qbuild / "maya-qwen"), "gpu": [2]}
+        maya.refresh_engine(cfg)
+        self.assertEqual(len(self.confs), 1)
+        self.source[0] = "v2"
+        maya.refresh_engine(cfg)
+        self.assertEqual(len(self.confs), 2)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=86", self.confs[-1][0])
+        self.assertEqual(json.loads((self.qbuild / "MAYA-BUILD.json").read_text())["src"], "v2")
+        self.nvcc.unlink()
+        self.source[0] = "v3"
+        with self.assertRaises(SystemExit):
+            maya.refresh_engine(cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

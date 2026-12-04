@@ -107,6 +107,10 @@ STAMP = BUILD / "MAYA-BUILD.json"                  # what the engine in build/ w
 VBUILD = ROOT / "build-vision"
 VEXE = VBUILD / "bin" / ("maya-vision.exe" if WIN else "maya-vision")  # the image encoder (llama.cpp's mtmd)
 VSTAMP = VBUILD / "MAYA-BUILD.json"
+QBUILD = ROOT / "build-qwen"
+QEXE = QBUILD / ("maya-qwen.exe" if WIN else "maya-qwen")   # Qwen3.8-Flash-Next's engine (src/qwen)
+QSTAMP = QBUILD / "MAYA-BUILD.json"
+QWEN_SOURCES = ("src/qwen", "include/maya/qwen", "include/maya/platform")
 MIN_CC = 60                                        # Pascal and newer (the GLM path; see arch_setting) ...
 VALIDATED_CC = 70                                  # ... Volta (V100) and newer validated, Pascal experimental (#212)
 SMALL_GPU_SHARE = 0.25                             # choose_gpus: a card under this share of the biggest one's VRAM is left out
@@ -1164,6 +1168,7 @@ def select_build_backend(backend: str) -> None:
     built without a GPU backend (MAYA_QWEN4MOE_ONLY, compile_engine_qwen4moe_cpu), for a PC with no GPU its GPU build
     takes - no other engine of Maya is built there."""
     global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE
+    global QBUILD, QEXE, QSTAMP
     BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu"}.get(
         backend, "build")
     QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
@@ -1174,6 +1179,9 @@ def select_build_backend(backend: str) -> None:
     IK2_EXE = BUILD / ("maya-ik2.exe" if WIN else "maya-ik2")
     LING_EXE = BUILD / ("maya-ling.exe" if WIN else "maya-ling")
     STAMP = BUILD / "MAYA-BUILD.json"
+    QBUILD = ROOT / ("build-qwen-hip" if backend == "hip" else "build-qwen")
+    QEXE = QBUILD / ("maya-qwen.exe" if WIN else "maya-qwen")
+    QSTAMP = QBUILD / "MAYA-BUILD.json"
 
 
 def hip_unified_memory(g) -> bool:
@@ -4167,6 +4175,9 @@ def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
     (the targets share one stamp), so this one is still the old build."""
+    if Path(cfg["exe"]).resolve() == QEXE.resolve():
+        refresh_qwen()
+        return
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
     target = "maya-ds4" if exe == DS4_EXE.resolve() else "maya-mm3" if exe == MM3_EXE.resolve() else \
@@ -4229,6 +4240,139 @@ def refresh_engine(cfg: dict) -> None:
     if extra and nvcc_builds(nvcc, sorted({int(x) for x in meta["archs"]} | extra)):
         archs = sorted({int(x) for x in meta["archs"]} | extra)
     compile_engine(archs, gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
+
+
+def qwen_cards_in_use(hip: bool) -> set:
+    """The cards every installed maya-qwen config runs on: compute capabilities, or gfx archs on AMD."""
+    cfgs = [c for c in map(read_json, configs()) if c.get("exe") and Path(str(c["exe"])).resolve() == QEXE.resolve()]
+    if not cfgs:
+        return set()
+    try:
+        found = (S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()) if hip else S.gpus()
+    except Exception:  # noqa: BLE001 - no GPU list: none
+        found = []
+    return set().union(*((config_amd_archs if hip else config_gpu_archs)(c, found or []) for c in cfgs))
+
+
+def qwen_build_step(a, pc: dict) -> dict:
+    """maya-qwen for this setup's GPUs and every Qwen config's, compiled when missing, changed or short of a card."""
+    src = S.source_hash(QWEN_SOURCES)
+    meta = read_json(QSTAMP)
+    gpu_ids = [g["index"] for g in pc["gpus"]]
+    if pc.get("backend") == "hip":
+        own = sorted(str(x) for x in pc["archs"] if str(x) not in HIP_ARCHS_WAVE64)
+        if not own:
+            fail("Qwen's engine runs on AMD's wave32 GPUs (RDNA 2 to 4, Strix Halo), not on " +
+                 ", ".join(str(x) for x in pc["archs"]), "an RDNA GPU, or an NVIDIA card from V100 on")
+        archs = sorted(set(own) | (qwen_cards_in_use(True) - set(HIP_ARCHS_WAVE64)))
+        if archs != own:
+            root, clang, _, env = hip_toolchain(pc)
+            archs = archs if hip_builds(root, env, clang, archs) else own
+        if (QEXE.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
+                and set(archs) <= set(meta.get("archs") or []) and meta.get("rocm") == pc["rocm"]):
+            ok("Qwen engine already compiled for AMD " + ", ".join(meta["archs"]) + f": {QEXE}")
+            return meta
+        return compile_qwen({**pc, "archs": archs, "gpu_ids": gpu_ids}, src)
+    own = sorted(int(x) for x in pc["archs"])
+    archs = sorted(set(own) | qwen_cards_in_use(False))
+    if (QEXE.exists() and not a.rebuild and meta.get("backend") == "cuda" and meta.get("src") == src
+            and set(archs) <= set(meta.get("archs") or [])
+            and (not a.nvcc or a.nvcc == meta.get("nvcc"))
+            and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
+        ok("Qwen engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {QEXE}")
+        return meta
+    nvcc, hc = toolchain_for(archs, a.nvcc, a.host_compiler)
+    if archs != own and not nvcc_builds(nvcc, archs):
+        archs = own
+        nvcc, hc = toolchain_for(archs, a.nvcc, a.host_compiler)
+    return compile_qwen({"backend": "cuda", "archs": archs, "gpu_ids": gpu_ids, "nvcc": nvcc or pc["nvcc"],
+                         "host_compiler": hc}, src)
+
+
+def compile_qwen(want: dict, src: str, soft: bool = False) -> dict:
+    """src/qwen's flash_next engine in build-qwen/, configured as Strata's release builds; soft: a start's rebuild."""
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    hip, archs, nvcc = want["backend"] == "hip", want["archs"], want.get("nvcc")
+    cache = QBUILD / "CMakeCache.txt"
+    gen = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", cache.read_text(errors="replace"), re.M) if cache.exists() else None
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    conf = [cmake]
+    if ninja and (gen is None or gen.group(1).strip() == "Ninja"):
+        conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}"]
+    elif hip and WIN:
+        fail("Ninja is needed to compile the HIP engine on Windows", f"run {ME} --setup again (pip puts it into .venv)")
+    conf += ["-S", str(ROOT / "src" / "qwen"), "-B", str(QBUILD), "-DCMAKE_BUILD_TYPE=Release",
+             "-DMAYA_QWEN_GEOMETRY=flash_next", "-DMAYA_QWEN_BUILD_TESTS=OFF"]
+    vcvars = None
+    if hip:
+        root, clang, bindir, env = hip_toolchain(want)
+        conf += ["-DMAYA_QWEN_ENABLE_HIP=ON", "-DMAYA_QWEN_ENABLE_CUDA=OFF", f"-DCMAKE_HIP_ARCHITECTURES={';'.join(archs)}",
+                 f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}"]
+        if WIN:                                        # (ROCm's clang for the host code too, as compile_engine_hip)
+            bitcode = Path(env["HIP_DEVICE_LIB_PATH"])
+            conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                     f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}",
+                     "-DMAYA_QWEN_PORTABLE=ON"]
+            if " " not in str(root) + str(bitcode):
+                conf.append(f"-DCMAKE_HIP_FLAGS=--rocm-path={root.as_posix()} --rocm-device-lib-path={bitcode.as_posix()}")
+            vcvars = S.find_vcvars(cuda=False)
+        elif root == Path("/usr"):
+            conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
+        jobs, where = max(1, min(4, (os.cpu_count() or 4) // 2)), "AMD " + ", ".join(archs)
+    else:
+        conf += ["-DMAYA_QWEN_ENABLE_CUDA=ON", "-DMAYA_QWEN_ENABLE_HIP=OFF",
+                 # (Pascal and Volta: the build Strata's CUDA 12 release ships for them)
+                 f"-DMAYA_QWEN_EXPERIMENTAL_SM60={'ON' if min(archs) < 75 else 'OFF'}",
+                 f"-DCMAKE_CUDA_ARCHITECTURES={arch_setting(archs)}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
+                 *toolkit_root_defs(nvcc)]
+        if want.get("host_compiler"):
+            conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(want['host_compiler']) or want['host_compiler']}")
+        env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
+                   CUDA_VISIBLE_DEVICES=",".join(str(i) for i in want["gpu_ids"]))
+        jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+        where = ", ".join(f"sm_{x}" for x in archs)
+    if S.ARM and S.arm_cpu_arch():
+        conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+    say(f"  Compiling Qwen's engine (maya-qwen) for {where} (a few minutes) ...")
+    stopped = cmake_steps(conf, [cmake, "--build", str(QBUILD), "--target", "strata", "-j", str(jobs)], env,
+                          "build-maya-qwen.bat", vcvars=vcvars, nvcc=nvcc, what="the Qwen engine", log="build-qwen.log")
+    if stopped:
+        if soft:
+            fail(f"Maya's Qwen engine changed with this update, and compiling it stopped while {stopped}: the engine "
+                 "from before does not match this version, so it is not started",
+                 "the reason is above - fix it, then start Maya again (it compiles again)")
+        fail(f"the Qwen engine build stopped while {stopped} (the reason is above)",
+             f"{ME} --setup --rebuild tries again" + ("" if hip else "; Volta and Pascal need CUDA 12.x"))
+    if WIN and hip:
+        copy_hip_dlls(bindir, QEXE.parent)
+    meta = {"backend": want["backend"], "src": src, "archs": archs, "gpu_ids": list(want["gpu_ids"]),
+            "date": time.strftime("%Y-%m-%d %H:%M")}
+    meta.update({"rocm": str(root), "lib_dirs": [str(bindir if WIN else root / "lib")]} if hip else
+                {"nvcc": nvcc, "host_compiler": want.get("host_compiler"), "lib_dirs": cuda_lib_dirs(nvcc)})
+    QSTAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(f"Qwen engine compiled: {QEXE}")
+    return meta
+
+
+def refresh_qwen() -> None:
+    """At a start: maya-qwen compiled again when its source changed (an update), as its stamp says it was compiled."""
+    meta = read_json(QSTAMP)
+    src = S.source_hash(QWEN_SOURCES)
+    if not meta or meta.get("src") == src:
+        return
+    hip = meta.get("backend") == "hip"
+    if (hip and hip_clang(Path(meta.get("rocm") or "/opt/rocm")) is None) or \
+            (not hip and not Path(meta.get("nvcc") or "").is_file()):
+        fail("Maya's Qwen engine changed with this update, but the compiler it was compiled with is gone: the engine "
+             "from before does not match this version, so it is not started",
+             f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+    say("  The Qwen engine's source changed since it was compiled (an update): compiling what changed ...")
+    want = dict(meta)
+    if hip and WIN and meta.get("lib_dirs"):
+        want["rocm_bin"] = meta["lib_dirs"][0]
+    compile_qwen(want, src, soft=True)
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
@@ -12677,6 +12821,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
+    qwen_build_step(a, pc)                             # (maya-qwen, src/qwen's engine)
     files = qwen_model_step(a, d, quant, models)       # 5
     if files is None:
         return None
