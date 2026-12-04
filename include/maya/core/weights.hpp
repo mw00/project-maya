@@ -27,6 +27,7 @@
 // logits.  Python wrote the manifest and already parses it correctly.
 #pragma once
 
+#include <climits>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -94,6 +95,16 @@ struct WeightRef {
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
 };
+
+inline const uint16_t* packed_bf16_matrix(const WeightRef& w) {
+    if (!w.resident || !w.data || w.kind != WeightKind::Bf16InF32 || w.quantized() ||
+        w.codes_bytes || w.scales_bytes || w.offset_bytes || w.has_offset ||
+        reinterpret_cast<uintptr_t>(w.data) % alignof(uint32_t) ||
+        w.ne0 <= 0 || w.ne0 > INT_MAX || w.ne0 % 2 || w.ne1 <= 0 || w.ne1 > INT_MAX ||
+        w.elements != w.ne0 * w.ne1 || w.bytes != (uint64_t) w.elements * sizeof(uint16_t))
+        return nullptr;
+    return static_cast<const uint16_t*>(w.data);
+}
 
 struct LoadReport {
     size_t tensors = 0;

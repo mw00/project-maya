@@ -5433,7 +5433,8 @@ int main(int argc, char** argv) {
 
     maya::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key) ||
+            !maya::core::check_native_projections(wt, g, err)) {
             std::fprintf(stderr, "maya generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -5689,7 +5690,9 @@ int main(int argc, char** argv) {
                          err.empty() ? "the weight arena does not fit" : err.c_str());
             return 1;
         }
-        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+        if (!o.native_dense_gguf.empty() &&
+            (!st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key) ||
+             !maya::core::check_native_projections(st.wt, g, err))) {
             std::fprintf(stderr, "maya generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return 1;

@@ -50,7 +50,100 @@ def write_gguf(path, tensors, metadata=None, split=None):
     writer.close()
 
 
+NATIVE_GEOMETRY = {
+    "embedding_length": 256, "block_count": 5, "nextn_predict_layers": 1,
+    "hyper_connection.count": 2, "hyper_connection.low_rank": 32,
+    "ssm.time_step_rank": 4, "ssm.state_size": 16, "ssm.group_count": 2, "ssm.inner_size": 64,
+    "ssm.conv_kernel": 4, "full_attention_interval": 4, "attention.head_count": 4,
+    "attention.head_count_kv": 2, "attention.key_length": 64, "attention.value_length": 64,
+    "rope.dimension_count": 64, "attention.indexer.head_count": 2,
+    "attention.indexer.key_length": 32, "attention.indexer.top_k": 16, "expert_count": 8,
+    "expert_used_count": 2, "expert_feed_forward_length": 128, "expert_shared_feed_forward_length": 128,
+    "rope.freq_base": 10000.0, "attention.layer_norm_rms_epsilon": 1e-5,
+    "attention.compress_ratios": [0, 0, 0, 4, 4], "ple.layers": [1], "tokenizer.ggml.tokens": ["token"],
+}
+
+
+def bf16_split_fixture(root, *, merged_rows=192, mixed=False):
+    first = root / "model-00001-of-00002.gguf"
+    second = root / "model-00002-of-00002.gguf"
+    values = np.arange(512 * 256, dtype=np.float32).reshape(-1, 256) / 400
+    merged_type = Q.Q8_0 if mixed else Q.BF16
+    attention = [
+        ("blk.0.attn_qkv_gate.weight", values[:merged_rows], merged_type),
+        ("blk.0.ssm_out.weight", values[:256, :64], Q.BF16),
+        ("blk.3.attn_q.weight", -values, merged_type),
+        ("blk.3.attn_k.weight", values[:128], Q.BF16),
+        ("blk.3.attn_v.weight", -values[:128], Q.BF16),
+        ("blk.3.attn_output.weight", values[:256], Q.BF16),
+    ]
+    for layer in (1, 2):
+        prefix = f"blk.{layer}"
+        attention.extend([(f"{prefix}.attn_qkv_gate.weight", values[:192], Q.BF16),
+                          (f"{prefix}.ssm_out.weight", values[:256, :64], Q.BF16)])
+    shared = [(f"blk.{layer}.ffn_{role}_shexp.weight", data, Q.BF16)
+              for layer in range(4)
+              for role, data in (("gate", values[:128]), ("up", -values[:128]), ("down", values[:256, :128]))]
+    control = [("blk.0.ssm_norm.weight", values[0, :16], Q.F32),
+               ("blk.1.ple_key.weight", values, Q.BF16)]
+    count = len(attention) + len(shared) + len(control)
+    write_gguf(first, control + shared, NATIVE_GEOMETRY, split=(0, 2, count))
+    write_gguf(second, attention, split=(1, 2, count))
+    expected = {"blk.0.attn_qkv.weight": values[:128], "blk.0.attn_gate.weight": values[128:192],
+                "blk.3.attn_q.weight": -values}
+    return first, second, expected
+
+
 class CompatibilityTests(unittest.TestCase):
+    def test_native_overlay_may_be_empty_for_packed_bf16(self):
+        executable = os.environ.get("MAYA_NATIVE_DENSE_HOST_TEST")
+        if not executable:
+            self.skipTest("set MAYA_NATIVE_DENSE_HOST_TEST to the native_dense_views_test executable")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            first, second, expected = bf16_split_fixture(root)
+            self.assertEqual(iq_pack.index_standalone(first, root, iq_pack.Model(first), True, block_count=4), 0)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            packed = (root / "dense.bin").read_bytes()
+            for name, view in expected.items():
+                self.assertEqual(rows[name][2], "4")
+                off, size = map(int, rows[name][3:5])
+                self.assertEqual(packed[off:off + size], quants.quantize(view, Q.BF16).tobytes())
+            result = subprocess.run([executable, "--empty", first, second], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_empty_overlay_rejects_malformed_bf16_shards(self):
+        executable = os.environ.get("MAYA_NATIVE_DENSE_HOST_TEST")
+        if not executable:
+            self.skipTest("set MAYA_NATIVE_DENSE_HOST_TEST to the native_dense_views_test executable")
+        for malformed in ("shape", "span"):
+            with self.subTest(malformed=malformed), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                root = Path(tmp)
+                first, second, _ = bf16_split_fixture(root, merged_rows=191 if malformed == "shape" else 192)
+                if malformed == "span":
+                    second.write_bytes(second.read_bytes()[:-256])
+                result = subprocess.run([executable, "--empty", first, second], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("incompatible merged matrix blk.0.attn_qkv_gate.weight" if malformed == "shape"
+                              else "truncated payload blk.2.ssm_out.weight", result.stderr)
+
+    def test_native_mixed_and_bf16_residency_and_projection_parity(self):
+        executable = os.environ.get("MAYA_NATIVE_DENSE_TEST")
+        if not executable:
+            self.skipTest("set MAYA_NATIVE_DENSE_TEST to the native_dense_views_test executable")
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                root = Path(tmp)
+                first, second, expected = bf16_split_fixture(root, mixed=mixed)
+                self.assertEqual(iq_pack.index_standalone(first, root, iq_pack.Model(first), True, block_count=4), 0)
+                for name, values in expected.items():
+                    (root / (name + ".bin")).write_bytes(quants.quantize(values, Q.Q8_0 if mixed else Q.BF16).tobytes())
+                result = subprocess.run([executable, "--coverage", root, first, second, *(expected if mixed else ())],
+                                        capture_output=True, text=True)
+                if result.returncode == 77:
+                    self.skipTest("no GPU for the residency and projection checks")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_native_upload_reads_merged_views_on_a_later_shard(self):
         default = Path(__file__).resolve().parents[1] / "build" / "native_dense_views_test"
         executable = Path(os.environ.get("MAYA_NATIVE_DENSE_TEST", default.with_suffix(".exe") if os.name == "nt" else default))
@@ -60,18 +153,8 @@ class CompatibilityTests(unittest.TestCase):
             root = Path(tmp)
             first = root / "model-00001-of-00002.gguf"
             second = root / "model-00002-of-00002.gguf"
-            dims = {"embedding_length": 256, "block_count": 5, "nextn_predict_layers": 1,
-                    "hyper_connection.count": 2, "hyper_connection.low_rank": 32,
-                    "ssm.time_step_rank": 4, "ssm.state_size": 16, "ssm.group_count": 2, "ssm.inner_size": 64,
-                    "ssm.conv_kernel": 4, "full_attention_interval": 4, "attention.head_count": 4,
-                    "attention.head_count_kv": 2, "attention.key_length": 64, "attention.value_length": 64,
-                    "rope.dimension_count": 64, "attention.indexer.head_count": 2,
-                    "attention.indexer.key_length": 32, "attention.indexer.top_k": 16, "expert_count": 8,
-                    "expert_used_count": 2, "expert_feed_forward_length": 128, "expert_shared_feed_forward_length": 128,
-                    "rope.freq_base": 10000.0, "attention.layer_norm_rms_epsilon": 1e-5,
-                    "attention.compress_ratios": [0, 0, 0, 4, 4], "ple.layers": [1], "tokenizer.ggml.tokens": ["token"]}
             values = np.arange(512 * 256, dtype=np.float32).reshape(-1, 256) / 400
-            write_gguf(first, [("blk.0.ssm_norm.weight", values[0, :16], Q.F32)], dims, split=(0, 2, 5))
+            write_gguf(first, [("blk.0.ssm_norm.weight", values[0, :16], Q.F32)], NATIVE_GEOMETRY, split=(0, 2, 5))
             write_gguf(second, [("blk.0.attn_qkv_gate.weight", values[:192], Q.Q8_0),
                                 ("blk.3.attn_q.weight", -values, Q.Q8_0),
                                 ("blk.4.attn_q.weight", values, Q.Q8_0),

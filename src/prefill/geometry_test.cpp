@@ -1,3 +1,4 @@
+#include "maya/prefill/gemm.hpp"
 #include "maya/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -140,6 +141,48 @@ bool attention_gate(int heads) {
     return q.back() == -1.0f && gated.back() == 0xffff;
 }
 
+constexpr int projection_width = 16;
+// At 1 + 1/256 the BF16 tie rounds down; the FP32 value just above it rounds up.
+constexpr float above_bf16_tie = 1.0f + 1.0f / 256 + 1.0f / 8192;
+
+bool bf16_prefill_projection(const Buffer<uint16_t>& input) {
+    std::vector<uint16_t> copy_first(projection_width, 0);
+    copy_first.front() = 0x3f80;
+    Buffer<uint16_t> weight(copy_first);
+    std::vector<float> result(1, 0);
+    Buffer<float> out(result);
+    maya::prefill::Gemm gemm;
+    std::string err;
+    if (!gemm.init(nullptr, 0, err)) throw std::runtime_error(err);
+    gemm.bf16(input.data, weight.data, out.data, 1, 1, projection_width);
+    out.read(result);
+    return result[0] == 1.0f + 1.0f / 128;
+}
+
+bool gdn_output_bf16() {
+    Buffer<float> normalized(std::vector<float>(projection_width, above_bf16_tie));
+    Buffer<uint16_t> image(std::vector<uint16_t>(projection_width, 0xffff));
+    maya::prefill::to_bf16(normalized.data, image.data, projection_width, nullptr);
+    return bf16_prefill_projection(image);
+}
+
+bool attention_gate_bf16() {
+    Buffer<float> projected(std::vector<float>(2 * projection_width, 0.0f));
+    Buffer<float> attn(std::vector<float>(projection_width, 2 * above_bf16_tie));
+    Buffer<uint16_t> output(std::vector<uint16_t>(projection_width, 0xffff));
+    maya::prefill::gate_attn(attn.data, projected.data, output.data, 1, projection_width, nullptr, true);
+    return bf16_prefill_projection(output);
+}
+
+bool shared_swiglu_bf16() {
+    // exp(-128) is too small to affect the FP32 sigmoid.
+    Buffer<float> gate(std::vector<float>(projection_width, 128.0f));
+    Buffer<float> up(std::vector<float>(projection_width, above_bf16_tie / 128));
+    Buffer<uint16_t> output(std::vector<uint16_t>(projection_width, 0xffff));
+    maya::prefill::swiglu_pair(gate.data, up.data, output.data, 1, projection_width, nullptr, true);
+    return bf16_prefill_projection(output);
+}
+
 bool routing(int experts, int k) {
     constexpr int tokens = 2;
     std::vector<float> logits(tokens * experts);
@@ -197,5 +240,17 @@ int main() {
             std::fprintf(stderr, "incorrect QSA query split or attention gate with %d heads\n", heads);
             return 1;
         }
+    }
+    if (!gdn_output_bf16()) {
+        std::fprintf(stderr, "GDN output projection did not consume BF16 rounded directly from FP32\n");
+        return 1;
+    }
+    if (!attention_gate_bf16()) {
+        std::fprintf(stderr, "QSA gate did not round its FP32 product directly to BF16\n");
+        return 1;
+    }
+    if (!shared_swiglu_bf16()) {
+        std::fprintf(stderr, "shared SwiGLU did not round its FP32 product directly to BF16\n");
+        return 1;
     }
 }

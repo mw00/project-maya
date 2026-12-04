@@ -465,11 +465,12 @@ __global__ void swiglu_split_kernel(const float* __restrict__ gu, uint16_t* __re
     h16[i] = hf(g / (1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
-                                   int64_t n) {
+                                   int64_t n, bool bf16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float a = g[i];
-    h16[i] = hf(a / (1.0f + __expf(-a)) * u[i]);
+    const float h = a / (1.0f + __expf(-a)) * u[i];
+    h16[i] = bf16 ? bf(h) : hf(h);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
@@ -519,12 +520,13 @@ __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__
     q[i] = qf[head * (2 * dim) + i % dim];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
-                                 int64_t rows, int dim) {
+                                 int64_t rows, int dim, bool bf16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * dim) return;
     const int64_t head = i / dim;
     const float gate = qf[head * (2 * dim) + dim + i % dim];
-    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
+    const float output = a[i] * (1.0f / (1.0f + expf(-gate)));
+    o16[i] = bf16 ? bf(output) : hf(output);
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -709,9 +711,9 @@ void swiglu_split(const float* gu, uint16_t* h16, int64_t n, int width, void* st
     swiglu_split_kernel<<<blocks_for(n * width), 256, 0, (cudaStream_t) stream>>>(gu, h16, n, width);
     check("swiglu_split");
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t rows, int width, void* stream) {
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t rows, int width, void* stream, bool bf16) {
     const int64_t n = rows * width;
-    swiglu_pair_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+    swiglu_pair_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n, bf16);
     check("swiglu_pair");
 }
 namespace {
@@ -750,8 +752,8 @@ void split_q(const float* q_full, float* q, int64_t rows, int dim, void* stream)
     split_q_kernel<<<blocks_for(rows * dim), 256, 0, (cudaStream_t) stream>>>(q_full, q, rows, dim);
     check("split_q");
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t rows, int dim, void* stream) {
-    gate_attn_kernel<<<blocks_for(rows * dim), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, rows, dim);
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t rows, int dim, void* stream, bool bf16) {
+    gate_attn_kernel<<<blocks_for(rows * dim), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, rows, dim, bf16);
     check("gate_attn");
 }
 

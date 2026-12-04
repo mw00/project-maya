@@ -54,6 +54,12 @@ void layer_set_native_bf16(bool enabled);
 // Diagnostic vector-attention adapter; configure before capture, context <=256.
 void layer_set_native_flash_attn_short(bool enabled);
 
+namespace detail {
+// Native blocks consume the prepared Q8_1 image; packed BF16 consumes the unrounded FP32 rows.
+void project_dense_fp32(const WeightRef& w, const float* x, const void* x_q8_1, float* out,
+                        int64_t n_in, int64_t n_out, int n_tok, const char* name, void* stream);
+}
+
 /// Every buffer one GDN layer needs, carved from an arena ONCE.  Sizes are functions of `ModelGeometry`, and
 /// `gdn_buffers_bytes` returns the total so a caller can size the arena before committing.
 struct GdnBuffers {

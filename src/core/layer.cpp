@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 namespace maya::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
@@ -135,25 +136,8 @@ void project_bf16(const float* x, const uint16_t* x_bf16, const uint16_t* weight
 //
 // `x80` and `xq8k` are the two quantized images of the SAME activation; a caller produces both once and this
 /// picks.  Producing only the one it thinks it needs is how the assumption gets baked in again.
-bool gemv_quantized(const WeightRef& w, const Planes& p, const maya::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32 = nullptr, bool x_q8_1_ready = false) {
+bool gemv_quantized(const WeightRef& w, const Planes& p, const maya::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err) {
     using namespace maya::kernels;
-    if (w.native_data) {
-        if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
-            err = name + ": native projection requires matching FP32 input and session scratch";
-            return false;
-        }
-        try {
-            // Plan v0.3 P3: a caller whose previous native projection quantized the SAME x into the shared
-            // scratch, with no native projection in between, passes x_q8_1_ready and the quantize is skipped.
-            if (!x_q8_1_ready) native_quantize_q8_1(x_f32, w.native_q8_1, (int) n_in, 1, stream);
-            native_mmvq(w.native_type, w.native_data, w.native_q8_1, y,
-                        (int) n_in, (int) n_out, 1, stream);
-        } catch (const std::exception& error) {
-            err = name + ": " + error.what();
-            return false;
-        }
-        return true;
-    }
     if ((w.code_bits == 2 || !w.wants_q8k()) ? !x80 : !xq8k) {
         err = name + ": missing canonical quantized activation";
         return false;
@@ -167,8 +151,60 @@ if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form
 // from `ffn_down_shexp` is Q2_0, whose attributes happen to be S2's.  Q5_0 and Q5_K are both 8-bit with
 // bias -16 and differ only in `has_offset`; IQ4_NL and IQ4_XS differ in NOTHING the S-form carries.  The
 // kind therefore comes from the manifest's `source_type`, through the index (LEDGER L54/L55).
-if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}}
+if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}
+
+bool uses_canonical_quant(const WeightRef& w) {
+    return !w.native_data && w.kind != WeightKind::Bf16InF32;
+}
+
+bool canonical_planes(const WeightRef& w, const std::string& name, maya::kernels::SForm& form, Planes& planes,
+                      std::string& err) {
+    if (!w.resident || !w.data) {
+        err = name + ": missing canonical quantized weights";
+        return false;
+    }
+    return sform_of(w, form, name, err) && plane_ptrs(w, name, planes, err);
+}
+
+bool gemv_projection(const WeightRef& w, const float* x, const uint8_t* x80, const uint8_t* xq8k,
+                     float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,
+                     std::string& err, bool x_q8_1_ready = false) {
+    using namespace maya::kernels;
+    if (uses_canonical_quant(w)) {
+        SForm form;
+        Planes planes;
+        return canonical_planes(w, name, form, planes, err) &&
+               gemv_quantized(w, planes, form, x80, xq8k, y, n_in, n_out, name, stream, err);
+    }
+    try {
+        if (w.native_data && !x_q8_1_ready)
+            native_quantize_q8_1(x, w.native_q8_1, (int) n_in, 1, stream);
+        detail::project_dense_fp32(w, x, w.native_q8_1, y, n_in, n_out, 1, name.c_str(), stream);
+    } catch (const std::exception& error) {
+        err = error.what();
+        return false;
+    }
+    return true;
+}
+}
 // namespace
+void detail::project_dense_fp32(const WeightRef& w, const float* x, const void* x_q8_1, float* out,
+                                int64_t n_in, int64_t n_out, int n_tok, const char* name, void* stream) {
+    using namespace maya::kernels;
+    try {
+        if (w.ne0 != n_in || w.ne1 != n_out) throw std::invalid_argument("projection shape mismatch");
+        if (w.native_data) {
+            native_mmvq(w.native_type, w.native_data, x_q8_1, out, (int) n_in, (int) n_out, n_tok, stream);
+        } else if (const auto* bf16 = packed_bf16_matrix(w)) {
+            bf16_gemv_fp32_mmvf_multi(x, n_in, bf16, out, n_out, n_in, n_out, n_tok, stream);
+        } else {
+            throw std::invalid_argument("expected native or resident packed BF16 projection");
+        }
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string(name) + ": " + error.what());
+    }
+}
+
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false; }
@@ -223,19 +259,22 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
 // The conv kernel and the two norms are F32 source types, and the loader copied them verbatim - so their
 // device bytes ARE f32 and can be handed straight to the kernels that want `const float*`.
-const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    maya::kernels::SForm f_qkv, f_gate, f_out;    if (!sform_of(*w_qkv, f_qkv, v.name("attn_qkv.weight"), err)) return false;    if (!sform_of(*w_gate, f_gate, v.name("attn_gate.weight"), err)) return false;    if (!sform_of(*w_out, f_out, v.name("ssm_out.weight"), err)) return false;    Planes p_qkv, p_gate, p_out;    if (!plane_ptrs(*w_qkv, v.name("attn_qkv.weight"), p_qkv, err)) return false;    if (!plane_ptrs(*w_gate, v.name("attn_gate.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_out, v.name("ssm_out.weight"), p_out, err)) return false;    using namespace maya::kernels;    cudaStream_t st = (cudaStream_t) stream;
+const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    using namespace maya::kernels;    cudaStream_t st = (cudaStream_t) stream;
 // ---- 1. the activation, in EVERY format a weight on this layer might ask for.  BOTH quantized images are
 //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
 st_begin(layer, 8, stream);
     // Plan v0.3 P3: the canonical activation images only when a canonical projection reads them.
-    if (!w_qkv->native_data || !w_gate->native_data) {
+    if (uses_canonical_quant(*w_qkv) || uses_canonical_quant(*w_gate)) {
         quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
     }
     st_end(layer, 8, stream);
 // ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
-st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
+st_begin(layer, 9, stream);
+if (!gemv_projection(*w_qkv, mixed, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,
+                     v.name("attn_qkv.weight"), stream, err)) return false;
+st_end(layer, 9, stream);
 // ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
 //         `ref/gdn.py` L262 says and what makes the split a reshape rather than a copy.
 st_begin(layer, 10, stream);
@@ -313,8 +352,8 @@ st_begin(layer, 12, stream);
 // it live at the end of the alpha/beta/gate line above, because the gate and the step are one sequence.
 // ---- 7. z, then y = rms_norm(o) * ssm_norm * sigmoid(z).  SIGMOID, not SiLU.
 // qkv's native quantize of `mixed` is still in the shared q8_1 scratch: nothing native ran in between.
-if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
-                    w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
+if (!gemv_projection(*w_gate, mixed, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim,
+                     v.name("attn_gate.weight"), stream, err, w_qkv->native_data != nullptr)) return false;
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, g.norm_eps, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
@@ -324,10 +363,15 @@ try {
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
-    if (!w_out->native_data) {
+    if (uses_canonical_quant(*w_out)) {
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
+    }
+    if (!gemv_projection(*w_out, b.y, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,
+                         v.name("ssm_out.weight"), stream, err)) return false;
+    st_end(layer, 15, stream);
+    return true;
+}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
 // x_bf16
@@ -385,8 +429,20 @@ if (db != nullptr && g_publish_kernel) {
 // forever and the host would never see a change.
 maya::kernels::doorbell_ring(db->d_seq, stream);    }    return true;}
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace maya::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
-// ---- the shared expert.  Its three weights are quantized, so they need their planes.
-SForm f_gate, f_up, f_down;    if (!sform_of(*w_sgate, f_gate, v.name("ffn_gate_shexp.weight"), err)) return false;    if (!sform_of(*w_sup, f_up, v.name("ffn_up_shexp.weight"), err)) return false;    if (!sform_of(*w_sdown, f_down, v.name("ffn_down_shexp.weight"), err)) return false;    Planes p_gate, p_up, p_down;    if (!plane_ptrs(*w_sgate, v.name("ffn_gate_shexp.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_sup, v.name("ffn_up_shexp.weight"), p_up, err)) return false;    if (!plane_ptrs(*w_sdown, v.name("ffn_down_shexp.weight"), p_down, err)) return false;
+    SForm f_gate{}, f_up{}, f_down{};
+    Planes p_gate, p_up, p_down;
+    NativeSharedWeights native;
+    auto prepare = [&](const WeightRef& w, const char* suffix, SForm& form, Planes& planes, const uint16_t*& bf16) {
+        if (w.native_data) return true;
+        if (uses_canonical_quant(w)) return canonical_planes(w, v.name(suffix), form, planes, err);
+        bf16 = packed_bf16_matrix(w);
+        if (bf16) return true;
+        err = v.name(suffix) + ": expected resident packed BF16 projection";
+        return false;
+    };
+    if (!prepare(*w_sgate, "ffn_gate_shexp.weight", f_gate, p_gate, native.gate_bf16) ||
+        !prepare(*w_sup, "ffn_up_shexp.weight", f_up, p_up, native.up_bf16) ||
+        !prepare(*w_sdown, "ffn_down_shexp.weight", f_down, p_down, native.down_bf16)) return false;
 // `ffn_gate_inp_shexp` is a 1-D BF16 vector, so THE ARENA HOLDS 2 BYTES PER ELEMENT, not 4 - the loader
 // re-rounded it to the engine form like any other BF16 tensor.  Reading it as f32 is 5120 bytes past the
 // end of a 5120-byte tensor inside a 4.5 GiB arena, where nothing faults.  Refuse here rather than trust
@@ -397,11 +453,10 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
 // Q8_0/Q2_0, `n_in` 640 so Q8_K is impossible).  So BOTH quantized images of the activation are produced
 // and each projection takes the one its own form asks for.
 f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
-    if (!w_sgate->native_data || !w_sup->native_data) {
+    if (uses_canonical_quant(*w_sgate) || uses_canonical_quant(*w_sup)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
-    NativeSharedWeights native;
     native.gate_type = w_sgate->native_type; native.gate_data = w_sgate->native_data;
     native.up_type = w_sup->native_type; native.up_data = w_sup->native_data;
     native.down_type = w_sdown->native_type; native.down_data = w_sdown->native_data;
@@ -861,7 +916,7 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // Reading one as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+if (uses_canonical_quant(*w_attnk) || uses_canonical_quant(*w_attnv) || uses_canonical_quant(*w_attnq)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -884,12 +939,14 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
         if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }    }
 // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
 project_bf16(x, b.x_bf16, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, false, stream);
-// ---- 4. K and V, in Q8_K, then norm and rotate K only
-SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
-// k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
-// artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
-// and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
-if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);    if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+// ---- 4. Project K and V, then normalize and rotate K only.
+if (!gemv_projection(*w_attnk, x, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,
+                     v.name("attn_k.weight"), stream, err) ||
+    !gemv_projection(*w_attnv, x, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,
+                     v.name("attn_v.weight"), stream, err, w_attnk->native_data != nullptr)) return false;
+dump_slot(dump, g, layer, b.vcur, (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,
+          (uint64_t) g.n_head_kv * g.head_dim, stream);
+if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
@@ -918,7 +975,8 @@ if (st.kv_hybrid) {
 // four, and this line used to call `s2_gemv_q8` unconditionally - so TEN of the twelve layers decoded an
 // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
 // vector, and the difference is 0.6-1.4%.
-if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+if (!gemv_projection(*w_attnq, x, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,
+                     v.name("attn_q.weight"), stream, err, w_attnk->native_data || w_attnv->native_data)) return false;
 // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
@@ -975,10 +1033,14 @@ try {
     if (native_qsa_enabled()) native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
     else qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
-    if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);    if (w_attno->native_data) {
-    if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
-        g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
+if (!uses_canonical_quant(*w_attno)) {
+    if (!gemv_projection(*w_attno, b.attn32, nullptr, nullptr, out, g.n_head * g.head_dim, g.n_embd,
+                         v.name("attn_output.weight"), stream, err)) return false;
 } else {
+    SForm f_o;
+    Planes p_o;
+    if (!canonical_planes(*w_attno, v.name("attn_output.weight"), f_o, p_o, err)) return false;
+    quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
 }    return true;}

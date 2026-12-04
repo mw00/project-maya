@@ -110,4 +110,7 @@ bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer
 /// indices, every GDN layer having the GDN set and no QSA tensor, and vice versa.  Returns the first failure.
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err);
 
+// Check the projection roles after attaching the native overlay, before starting either session path.
+bool check_native_projections(const WeightTable& table, const ModelGeometry& g, std::string& err);
+
 }  // namespace maya::core

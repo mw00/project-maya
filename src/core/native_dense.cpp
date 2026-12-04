@@ -15,6 +15,8 @@
 
 namespace maya::core {
 namespace {
+constexpr int ggml_bf16 = 30;
+
 bool eligible(const maya::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -62,13 +64,15 @@ std::vector<DenseShard> projection_shards(const std::vector<std::string>& paths,
             throw std::runtime_error("duplicate split shard number");
         for (const auto& tensor : gguf.tensors()) {
             const auto& name = tensor.name;
-            if (!name.starts_with("blk.") || std::atoi(name.c_str() + 4) >= geometry.n_layers ||
-                !maya::kernels::native_mmvq_supported(tensor.type)) continue;
+            if (!name.starts_with("blk.") || std::atoi(name.c_str() + 4) >= geometry.n_layers) continue;
+            const bool native = maya::kernels::native_mmvq_supported(tensor.type);
+            if (!native && tensor.type != ggml_bf16) continue;
             if (name.ends_with(".attn_qkv_gate.weight")) {
                 // conversion/qwen4exp.py::_merge_shared_input concatenates [qkv | gate] on output rows.
                 const uint64_t cols = geometry.n_embd, qkv = geometry.ssm_conv_channels, gate = geometry.ssm_value_dim;
                 if (tensor.shape.size() != 2 || tensor.shape[0] != cols || tensor.shape[1] != qkv + gate)
                     throw std::runtime_error("incompatible merged matrix " + name);
+                if (!native) continue;  // The pack already has the two BF16 views.
                 const auto qkv_bytes = maya::kernels::native_mmvq_weight_bytes(tensor.type, (int)cols, (int)qkv);
                 if (qkv_bytes > UINT64_MAX - tensor.offset) throw std::runtime_error("offset overflow " + name);
                 const auto prefix = name.substr(0, name.rfind(".attn_qkv_gate.weight"));
@@ -76,7 +80,7 @@ std::vector<DenseShard> projection_shards(const std::vector<std::string>& paths,
                 shard.views.push_back({prefix + ".attn_gate.weight", {cols, gate}, tensor.type, tensor.offset + qkv_bytes});
             } else if (eligible(tensor, include_ple_key)) {
                 if (tensor.shape.size() != 2) throw std::runtime_error("incompatible matrix " + name);
-                shard.views.push_back(tensor);
+                if (native) shard.views.push_back(tensor);
             }
         }
         for (const auto& view : shard.views) {
@@ -115,7 +119,7 @@ NativeDense::~NativeDense() {
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key) {
-    if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
+    if (loaded_) { err = "native dense: already loaded"; return false; }
     try {
         std::vector<Pending> pending;
         int max_in = 0;
@@ -163,7 +167,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
                 }
                 auto& ref = found->second;
-                if (ref.native_data) { err = "native dense: override already attached"; return false; }
+                if (ref.native_data) { err = "native dense: override already attached: " + tensor.name; return false; }
                 if (!ref.quantized() ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
@@ -184,7 +188,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        if (pending.empty()) {
+            loaded_ = true;
+            return true;
+        }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, maya::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
@@ -199,6 +206,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         }
         scratch_ = scratch.release();
         bytes_ = total;
+        loaded_ = true;
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();

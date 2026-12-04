@@ -53,8 +53,8 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, int width, void* stream);
-/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate)
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t rows, int width, void* stream);
+/// h16[n, r] = silu(g[n, r]) * u[n, r], rounded to the down projection's input format.
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t rows, int width, void* stream, bool bf16 = false);
 /// h16[n, r] = fp16(silu(gu[n, r]) * gu[n, width + r])   (the grouped products' gate|up rows -> FP16 H)
 void swiglu_split(const float* gu, uint16_t* h16, int64_t n, int width, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
@@ -74,7 +74,8 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 /// Split [tokens * heads, 2 * head_dim] (q | gate per head) into contiguous q.
 void split_q(const float* q_full, float* q, int64_t head_rows, int head_dim, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, head_dim + d]) -> out16.
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t head_rows, int head_dim, void* stream);
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t head_rows, int head_dim, void* stream,
+               bool bf16 = false);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.

@@ -219,6 +219,49 @@ void shared_output(const WeightRef& router, const WeightRef& gate, cudaStream_t 
     }
     shared_expert_set_native_bf16(false);
 }
+
+void shared_projection_formats(const uint16_t* gate_inp, cudaStream_t stream, bool mixed) {
+    constexpr int tokens = 4, ff = 32, q8_0 = 8;
+    Buffer<float> x(tokens * hidden), scalar(tokens * hidden), batch(tokens * hidden);
+    Buffer<float> gate(tokens * ff), up(tokens * ff), raw_gate(tokens);
+    Buffer<uint8_t> xq(native_q8_1_bytes(hidden, tokens)), blocks(native_mmvq_weight_bytes(q8_0, hidden, ff));
+    Buffer<uint16_t> bf16(hidden * ff);
+    Buffer<float> scratch(shared_expert_scratch_bytes(ff) / sizeof(float));
+    const auto host_x = activations(hidden);
+    x.upload(std::vector<float>(host_x.begin(), host_x.begin() + x.size));
+    bf16.upload(std::vector<uint16_t>(bf16.size, bf16_from_f32(1.0f / 128)));
+    if (mixed) {
+        std::vector<uint8_t> packed(blocks.size, 1);
+        const uint16_t scale = f16_from_f32(1.0f / 64);
+        for (size_t block = 0; block < packed.size(); block += 34) std::memcpy(&packed[block], &scale, sizeof(scale));
+        blocks.upload(packed);
+    }
+
+    NativeSharedWeights weights;
+    weights.gate_bf16 = weights.up_bf16 = weights.down_bf16 = bf16.data;
+    if (mixed) {
+        weights.gate_data = blocks.data;
+        weights.gate_type = q8_0;
+        weights.q8_1 = xq.data;
+    }
+    NativeSharedWeights scalar_weights = weights;
+    if (mixed) scalar_weights.gate_bf16 = nullptr;
+    shared_expert_set_native_bf16(true);
+    const SForm none{};
+    for (int t = 0; t < tokens; ++t) {
+        shared_expert(nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr,
+                      none, nullptr, nullptr, nullptr, gate_inp, scratch.data, scalar.data + t * hidden,
+                      hidden, ff, 32, stream, x.data + t * hidden, &scalar_weights);
+    }
+    bf16_gemv_fp32_mmvf_multi(x.data, hidden, gate_inp, raw_gate.data, 1, hidden, 1, tokens, stream);
+    shared_expert_multi(tokens, x.data, nullptr, weights, nullptr, gate.data, up.data, raw_gate.data,
+                        batch.data, hidden, ff, stream, true);
+    check(cudaStreamSynchronize(stream));
+    const auto expected = scalar.read();
+    require(std::isfinite(expected.front()) && expected.front() != 0.0f, "degenerate spec-4 shared fixture");
+    identical(expected, batch.read(), mixed ? "mixed shared expert" : "BF16 shared expert", tokens);
+    shared_expert_set_native_bf16(false);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -244,6 +287,10 @@ int main(int argc, char** argv) {
         check(cudaStreamCreate(&stream));
         if (!default_off) strided_projection(d_router.data, d_gate.data, stream);
         shared_output(bf16_weight(d_router.data, experts), bf16_weight(d_gate.data, 0), stream, default_off);
+        if (!default_off) {
+            shared_projection_formats(d_gate.data, stream, false);
+            shared_projection_formats(d_gate.data, stream, true);
+        }
         check(cudaStreamDestroy(stream));
         std::puts(default_off ? "Qwen4 default router, 2..8 rows: gate scratch untouched, separate gate bit-identical"
                               : "Qwen4 router + shared gate, 2..8 rows: bit-identical");

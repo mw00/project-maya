@@ -1,6 +1,7 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "maya/core/layout.hpp"
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/kernels/native_mmvq.hpp"
 
 #include <climits>
 #include <cmath>
@@ -17,6 +18,7 @@ struct Want2 {
     int64_t ne1;
     bool qsa_only;
     bool gdn_only;
+    bool native_projection = false;
 };
 
 /// A required element count and ENGINE FORM for a 1-D tensor.
@@ -45,7 +47,7 @@ bool fail(std::string& err, const LayerView& v, const char* suffix, const char* 
     return false;
 }
 
-bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std::string& err) {
+bool check_matrices(const WeightTable& t, const ModelGeometry& g, int64_t layer, bool native_only, std::string& err) {
     const LayerView v(t, layer);
     const bool qsa = is_qsa_layer(g, layer);
 
@@ -61,27 +63,28 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"hc_ffn_inject.weight", g.hc_dim(), g.hc, false, false},
         // MoE, EVERY layer
         {"ffn_gate_inp.weight", g.n_embd, g.n_expert, false, false},
-        {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_up_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_down_shexp.weight", g.n_ff, g.n_embd, false, false},
+        {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false, true},
+        {"ffn_up_shexp.weight", g.n_embd, g.n_ff, false, false, true},
+        {"ffn_down_shexp.weight", g.n_ff, g.n_embd, false, false, true},
         // GDN only
-        {"attn_qkv.weight", g.n_embd, g.ssm_conv_channels, false, true},
-        {"attn_gate.weight", g.n_embd, g.ssm_value_dim, false, true},
-        {"ssm_out.weight", g.ssm_value_dim, g.n_embd, false, true},
+        {"attn_qkv.weight", g.n_embd, g.ssm_conv_channels, false, true, true},
+        {"attn_gate.weight", g.n_embd, g.ssm_value_dim, false, true, true},
+        {"ssm_out.weight", g.ssm_value_dim, g.n_embd, false, true, true},
         {"ssm_conv1d.weight", g.ssm_d_conv, g.ssm_conv_channels, false, true},
         {"ssm_alpha.weight", g.n_embd, g.ssm_v_heads, false, true},
         {"ssm_beta.weight", g.n_embd, g.ssm_v_heads, false, true},
         // QSA only
-        {"attn_q.weight", g.n_embd, 2 * g.n_head * g.head_dim, true, false},
-        {"attn_k.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false},
-        {"attn_v.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false},
-        {"attn_output.weight", g.n_head * g.head_dim, g.n_embd, true, false},
+        {"attn_q.weight", g.n_embd, 2 * g.n_head * g.head_dim, true, false, true},
+        {"attn_k.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false, true},
+        {"attn_v.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false, true},
+        {"attn_output.weight", g.n_head * g.head_dim, g.n_embd, true, false, true},
         // THE INDEXER.  `q_proj` is the QUERY count and `k_proj` is the KEY width, and they are different
         // numbers - conflating them is what made the planner's indexer term 4x too big in round 194.
         {"indexer.q_proj.weight", g.n_embd, g.idx_q_heads * g.idx_key_dim, true, false},
         {"indexer.k_proj.weight", g.n_embd, g.idx_key_dim, true, false},
     };
     for (const Want2& w : want2) {
+        if (native_only && !w.native_projection) continue;
         if (w.qsa_only && !qsa) continue;
         if (w.gdn_only && qsa) continue;
         const WeightRef* r = v.get(w.suffix);
@@ -91,8 +94,30 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         }
         if (r->ne0 != w.ne0) return fail(err, v, w.suffix, "ne0", r->ne0, w.ne0);
         if (r->ne1 != w.ne1) return fail(err, v, w.suffix, "ne1", r->ne1, w.ne1);
+        if (!native_only) continue;
+        if (r->native_data || r->native_q8_1 || r->native_type != -1) {
+            int block_elements, block_bytes;
+            if (!r->native_data || !r->native_q8_1 || !r->quantized() ||
+                !maya::kernels::native_mmvq_supported(r->native_type) ||
+                !maya::block_geometry(r->native_type, block_elements, block_bytes) ||
+                w.ne0 <= 0 || w.ne0 > INT_MAX || w.ne0 % block_elements || w.ne1 <= 0 || w.ne1 > INT_MAX) {
+                err = v.name(w.suffix) + ": invalid native projection override";
+                return false;
+            }
+        } else if (!packed_bf16_matrix(*r)) {
+            err = v.name(w.suffix) + ": expected native projection or resident packed BF16, got form " +
+                  std::to_string((int) r->kind) + " with " + std::to_string(r->bytes) + " bytes" +
+                  (r->resident && r->data ? "" : " (no resident data)");
+            return false;
+        }
     }
+    return true;
+}
 
+bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std::string& err) {
+    if (!check_matrices(t, g, layer, false, err)) return false;
+    const LayerView v(t, layer);
+    const bool qsa = is_qsa_layer(g, layer);
     // ---- the 1-D set.  EVERY ONE OF THESE IS `F32` EXCEPT the shared expert's scalar gate, which is BF16 -
     // and that single exception is the one a reader would not guess, so it is written down rather than
     // inferred from the tensor count.
@@ -221,6 +246,12 @@ ModelGeometry ModelGeometry::from_gguf(const GgufFile& file, bool draft) {
 
 std::string LayerView::name(const char* suffix) const {
     return "blk." + std::to_string(layer_) + "." + suffix;
+}
+
+bool check_native_projections(const WeightTable& table, const ModelGeometry& g, std::string& err) {
+    for (int64_t layer = 0; layer < g.n_layers; ++layer)
+        if (!check_matrices(table, g, layer, true, err)) return false;
+    return true;
 }
 
 bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err) {

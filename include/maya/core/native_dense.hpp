@@ -32,5 +32,6 @@ private:
     std::vector<void*> weights_;
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
+    bool loaded_ = false;
 };
 } // namespace maya::core
