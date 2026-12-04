@@ -4661,6 +4661,8 @@ struct Model::Impl {
                     CK(cudaMallocHost(&gm.hs_stage, blob * kStage));
                     CK(cudaMallocHost(&gm.hs_pmap, sizeof(int) * g.n_expert));
                 }
+            if (const char* ls = std::getenv("HY4_LANE_SMALL_FAST"); ls && std::atoi(ls) != 0)
+                info.push_back("INFO HY4_LANE_SMALL_FAST: adaptive small-batch CPU lane dispatch enabled");
             char buf[240];
             std::snprintf(buf, sizeof buf, "INFO CPU lane: %d of %d routed experts in VRAM (%.0f%%), the rest on %d CPU "
                           "threads from the model's file%s", n_res, n_all, 100.0 * n_res / std::max(1, n_all),

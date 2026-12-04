@@ -1,5 +1,6 @@
 // src/hy4/hy4_lane.cpp - maya-hy4's CPU lane (hy4_lane.hpp).
 #include "hy4_lane.hpp"
+#include "hy4_lane_plan.hpp"
 
 #include "maya/kernels/cpu/pool.hpp"
 
@@ -138,7 +139,10 @@ struct Lane::Impl {
     static constexpr int kMaxNodes = 8;
     std::vector<std::thread> th;
     std::vector<int> wnode;   // each worker's node
+    std::vector<int> wrank;   // each worker's 0-based ordinal inside its node
+    std::atomic<int> node_limit[kMaxNodes]{};
     int n_nodes = 1, caller_node = 0, caller_core = -1;
+    uint64_t gen_seq = 0;
     std::mutex mu;
     std::condition_variable cv;
     const std::function<void(int)>* f = nullptr;
@@ -148,7 +152,7 @@ struct Lane::Impl {
     alignas(64) std::atomic<int> done{0};
     alignas(64) std::atomic<int> active{0};
     alignas(64) std::atomic<bool> open{false};
-    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<uint64_t> gen_cfg{0};
     alignas(64) std::atomic<int> sleepers{0};
     std::atomic<bool> quit{false};
     // the core reserve (hy4_lane.hpp LaneReserve): the workers from `limit` on are parked - asleep on park_cv, out of
@@ -163,9 +167,19 @@ struct Lane::Impl {
     std::chrono::steady_clock::time_point s_at{};
     static constexpr int64_t kSampleUs = 250000;   // the samples' least spacing
 
+    void refresh_node_limits(int lim) {
+        int counts[kMaxNodes] = {};
+        const int nw = std::min(lim, (int) wnode.size());
+        for (int i = 0; i < nw; ++i) {
+            const int q = wnode[(size_t) i];
+            if (q >= 0 && q < kMaxNodes) ++counts[q];
+        }
+        for (int q = 0; q < kMaxNodes; ++q) node_limit[q].store(counts[q], std::memory_order_relaxed);
+    }
     void set_limit(int v) {
         std::lock_guard<std::mutex> lk(mu);   // (a parked worker checks it under the lock: no lost wake-up)
         limit.store(v);
+        refresh_node_limits(v);
         park_cv.notify_all();
     }
     // at a job's start (the caller): a sample once kSampleUs have passed since the last one - at the first job after
@@ -202,6 +216,7 @@ struct Lane::Impl {
                 const int q = (node + k) % n_nodes;
                 const std::vector<int>& v = items[q];
                 const int nn = (int) v.size();
+                if (nn == 0) continue;
                 for (int i; (i = next[q].fetch_add(1, std::memory_order_relaxed)) < nn;) {
                     (*f)(v[(size_t) i]);
                     ++local_done;
@@ -210,7 +225,7 @@ struct Lane::Impl {
         }
         if (local_done > 0) done.fetch_add(local_done, std::memory_order_release);
     }
-    void loop(int idx, int core, int node) {
+    void loop(int idx, int core, int node, int rank) {
         if (core >= 0) maya::kernels::cpu::pin_current_thread(core);
 #if defined(__linux__)
         else {   // (a worker beyond the cores: the process's CPUs, not the mask of the thread that started it)
@@ -228,9 +243,10 @@ struct Lane::Impl {
                 if (quit.load()) return;
             }
             auto t0 = std::chrono::steady_clock::now();
-            uint64_t g;
+            uint64_t gc = 0, g = 0;
             for (int k = 0;; ++k) {   // (spin, then sleep)
-                g = gen.load(std::memory_order_acquire);
+                gc = gen_cfg.load(std::memory_order_acquire);
+                g = cfg_gen(gc);
                 if (g != seen || quit.load(std::memory_order_relaxed)) break;
                 if (idx >= limit.load(std::memory_order_relaxed)) break;
                 cpu_relax();
@@ -238,7 +254,7 @@ struct Lane::Impl {
                                               std::chrono::microseconds(spin_us.load(std::memory_order_relaxed))) {
                     std::unique_lock<std::mutex> lk(mu);
                     sleepers.fetch_add(1);
-                    cv.wait(lk, [&] { return gen.load() != seen || quit.load(); });
+                    cv.wait(lk, [&] { return cfg_gen(gen_cfg.load()) != seen || quit.load(); });
                     sleepers.fetch_sub(1);
                     t0 = std::chrono::steady_clock::now();
                 }
@@ -246,6 +262,9 @@ struct Lane::Impl {
             if (quit.load()) return;
             if (idx >= limit.load(std::memory_order_relaxed)) continue;   // (the job, if one came, is the others')
             seen = g;
+            const uint8_t nmask = cfg_node_mask(gc);
+            const uint8_t wcap = cfg_worker_cap(gc);
+            if (!((nmask >> node) & 1u) || (wcap < kLaneNoWorkerCap && rank >= (int) wcap)) continue;
             active.fetch_add(1, std::memory_order_seq_cst);
             if (open.load(std::memory_order_seq_cst)) work(node);
             active.fetch_sub(1, std::memory_order_release);
@@ -408,12 +427,16 @@ Lane::Lane(int threads) : p(new Impl) {
     // the caller's core: node 0's first, the one no worker takes (not pinned: the caller left where the system runs
     // it - beside a worker, on its core's second thread, when it comes back from a wait)
     if (threads > 0 && !nodes[0].empty() && lw.pin_caller) p->caller_core = nodes[0][0];
+    int rank_in_node[Impl::kMaxNodes] = {};
     for (int i = 0; i < threads; ++i) {
         const int core = i < (int) order.size() ? order[(size_t) i].first : -1;
         const int node = i < (int) order.size() ? order[(size_t) i].second : 0;
+        const int rank = node >= 0 && node < Impl::kMaxNodes ? rank_in_node[node]++ : i;
         p->wnode.push_back(node);
-        p->th.emplace_back([this, i, core, node] { p->loop(i, core, node); });
+        p->wrank.push_back(rank);
+        p->th.emplace_back([this, i, core, node, rank] { p->loop(i, core, node, rank); });
     }
+    p->refresh_node_limits(p->limit.load(std::memory_order_relaxed));
 }
 Lane::~Lane() {
     {
@@ -451,6 +474,11 @@ bool Lane::idle() const {
     return !p->th.empty() && p->sleepers.load() + p->parked.load() == (int) p->th.size();
 }
 int Lane::nodes() const { return p->n_nodes; }
+int Lane::caller_node() const { return p->caller_node; }
+void Lane::active_workers_per_node(int* out, int max_nodes) const {
+    const int m = std::min(max_nodes, Impl::kMaxNodes);
+    for (int q = 0; q < m; ++q) out[q] = p->node_limit[q].load(std::memory_order_relaxed);
+}
 
 int Lane::node_of_page(const void* ptr) {
 #if defined(__linux__) && defined(SYS_move_pages)
@@ -481,12 +509,31 @@ bool Lane::move_to_node(const void* ptr, size_t bytes, int node) {
 }
 
 void Lane::parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of) {
+    parallel_for_cfg(n, f, node_of, kLaneAllNodes, kLaneNoWorkerCap, true);
+}
+
+void Lane::parallel_for_cfg(int n, const std::function<void(int)>& f, const std::vector<int>* node_of,
+                            uint8_t node_mask, uint8_t worker_cap, bool caller_helps) {
     if (n <= 0) return;
-    if (p->th.empty() || n == 1) {
+    if (p->th.empty() || n == 1 || worker_cap == 0) {
         for (int i = 0; i < n; ++i) f(i);
         return;
     }
     if (p->reserve_mode == LaneReserve::kMeasured) p->watch_load(std::chrono::steady_clock::now());
+    int masked_workers = 0;
+    for (int q = 0; q < p->n_nodes; ++q) {
+        if ((node_mask >> q) & 1u) masked_workers += p->node_limit[q].load(std::memory_order_relaxed);
+    }
+    if (masked_workers <= 0) {
+        if (!caller_helps) {
+            node_mask = kLaneAllNodes;
+            worker_cap = kLaneNoWorkerCap;
+            caller_helps = true;
+        } else {
+            for (int i = 0; i < n; ++i) f(i);
+            return;
+        }
+    }
     if (p->n_nodes == 1 && !node_of) {
         p->direct_n = n;
         p->next[0].store(0, std::memory_order_relaxed);
@@ -520,12 +567,13 @@ void Lane::parallel_for(int n, const std::function<void(int)>& f, const std::vec
     p->f = &f;
     p->done.store(0, std::memory_order_relaxed);
     p->open.store(true, std::memory_order_release);
-    p->gen.fetch_add(1, std::memory_order_seq_cst);
+    p->gen_seq = (p->gen_seq + 1) & ((1ull << 48) - 1);
+    p->gen_cfg.store(pack_gen_cfg(p->gen_seq, node_mask, worker_cap), std::memory_order_seq_cst);
     if (p->sleepers.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lk(p->mu);   // (a sleeper checks gen under the lock: no lost wake-up)
         p->cv.notify_all();
     }
-    p->work(p->caller_node);
+    if (caller_helps) p->work(p->caller_node);
     while (p->done.load(std::memory_order_acquire) < n) cpu_relax();
     p->open.store(false, std::memory_order_seq_cst);
     while (p->active.load(std::memory_order_seq_cst) > 0) cpu_relax();
@@ -585,6 +633,7 @@ struct Scratch {
     std::vector<uint8_t> xq, hq;      // the tokens' quantized activations, the entries' quantized h
     std::vector<int> toks, order;     // the tokens that have entries; the entries by expert
     std::vector<int> t_off, t_cur, t_ent;   // per-token entry index lists for parallel reduction
+    std::vector<int> gu_node, dn_node;      // NUMA node assignment per chunk
 };
 
 }  // namespace
@@ -786,19 +835,44 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         for (int a = i; a < j; a += gn) groups.push_back({e, a, std::min(gn, j - a), q4});
         i = j;
     }
-    const int gu_chunks = (F + kRowChunk - 1) / kRowChunk, dn_chunks = (E + kRowChunk - 1) / kRowChunk;
-    // each group's expert's NUMA node - e % nodes, where place_experts puts its pages - the work items routed by it
-    std::vector<int> gu_node, dn_node;
-    if (lane.nodes() > 1)
+    static const bool small_fast = [] {
+        const char* v = std::getenv("HY4_LANE_SMALL_FAST");
+        return v && std::atoi(v) != 0;
+    }();
+    const int ng = (int) groups.size();
+    const int gu_rc = choose_row_chunk(ng, F, T, small_fast);
+    const int dn_rc = choose_row_chunk(ng, E, T, small_fast);
+    const int gu_chunks = (F + gu_rc - 1) / gu_rc, dn_chunks = (E + dn_rc - 1) / dn_rc;
+    const int nnodes = lane.nodes();
+    int gu_node_items[8] = {}, dn_node_items[8] = {}, node_workers[8] = {};
+    sc.gu_node.clear();
+    sc.dn_node.clear();
+    if (nnodes > 1) {
+        sc.gu_node.reserve((size_t) ng * (size_t) gu_chunks);
+        sc.dn_node.reserve((size_t) ng * (size_t) dn_chunks);
         for (const Grp& gr : groups) {
-            const int q = gr.e % lane.nodes();
-            for (int c = 0; c < gu_chunks; ++c) gu_node.push_back(q);
-            for (int c = 0; c < dn_chunks; ++c) dn_node.push_back(q);
+            const int q = gr.e % nnodes;
+            gu_node_items[q] += gu_chunks;
+            dn_node_items[q] += dn_chunks;
+            for (int c = 0; c < gu_chunks; ++c) sc.gu_node.push_back(q);
+            for (int c = 0; c < dn_chunks; ++c) sc.dn_node.push_back(q);
         }
+    } else {
+        gu_node_items[0] = ng * gu_chunks;
+        dn_node_items[0] = ng * dn_chunks;
+    }
+    lane.active_workers_per_node(node_workers, nnodes);
+    const int n_gu = ng * gu_chunks, n_dn = ng * dn_chunks;
+    const SmallDispatchPlan gu_plan = plan_small_dispatch(
+        n_gu, nnodes, lane.caller_node(), gu_node_items, node_workers, lane.threads(), gu_rc,
+        small_fast && T == 1 && ng <= 4, true);
+    const SmallDispatchPlan dn_plan = plan_small_dispatch(
+        n_dn, nnodes, lane.caller_node(), dn_node_items, node_workers, lane.threads(), dn_rc,
+        small_fast && T == 1 && ng <= 4, true);
     const double tp1 = clk();
-    lane.parallel_for((int) groups.size() * gu_chunks, [&](int it) {
+    lane.parallel_for_cfg(n_gu, [&](int it) {
         const Grp& gr = groups[(size_t) (it / gu_chunks)];
-        const int r0 = (it % gu_chunks) * kRowChunk, r1 = std::min(F, r0 + kRowChunk);
+        const int r0 = (it % gu_chunks) * gu_rc, r1 = std::min(F, r0 + gu_rc);
         const void* act[kMaxNt];
         float* ff[kMaxNt];
         for (int k = 0; k < gr.c; ++k) {
@@ -811,7 +885,7 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         else
             iqc::iq_cpu_gate_up(f, ex.G((size_t) gr.e), ex.U((size_t) gr.e), act,
                                 gr.c, ff, r0, r1, ex.limit);
-    }, gu_node.empty() ? nullptr : &gu_node);
+    }, sc.gu_node.empty() ? nullptr : &sc.gu_node, gu_plan.node_mask, gu_plan.worker_cap, gu_plan.caller_helps);
     // each entry's h quantized once (each down item quantized its entries' h before: 12 times over in a decode)
     sc.hq.resize((size_t) n * f.h_bytes);
     const auto qh = [&](int i) {
@@ -819,12 +893,15 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
     };
     if (n <= 2)
         for (int i = 0; i < n; ++i) qh(i);
+    else if (small_fast && n <= 4)
+        lane.parallel_for_cfg(n, qh, nullptr, (uint8_t) (1u << lane.caller_node()),
+                              (uint8_t) std::max(1, n - 1), true);
     else
         lane.parallel_for(n, qh);
     const double tp2 = clk();
-    lane.parallel_for((int) groups.size() * dn_chunks, [&](int it) {
+    lane.parallel_for_cfg(n_dn, [&](int it) {
         const Grp& gr = groups[(size_t) (it / dn_chunks)];
-        const int r0 = (it % dn_chunks) * kRowChunk, r1 = std::min(E, r0 + kRowChunk);
+        const int r0 = (it % dn_chunks) * dn_rc, r1 = std::min(E, r0 + dn_rc);
         const void* hq[kMaxNt];
         float* y[kMaxNt];
         for (int k = 0; k < gr.c; ++k) {
@@ -836,7 +913,7 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
             iqc::iq_cpu_q4x_down(f, gr.q4 + 2 * ex.q4x_gu, hq, gr.c, y, r0, r1);
         else
             iqc::iq_cpu_down(f, ex.D((size_t) gr.e), hq, gr.c, y, r0, r1);
-    }, dn_node.empty() ? nullptr : &dn_node);
+    }, sc.dn_node.empty() ? nullptr : &sc.dn_node, dn_plan.node_mask, dn_plan.worker_cap, dn_plan.caller_helps);
     const double tp3 = clk();
     // each token's weighted sum, in its entries' order (parallel across tokens when several tokens are present)
     if (nq >= 4) {
