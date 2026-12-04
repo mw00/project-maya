@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/maya/core/verify.hpp.
 #include "maya/core/verify.hpp"
+#include "verify_router.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -9,7 +10,6 @@
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/bf16_gemv.hpp"
-#include "maya/kernels/native_router.hpp"
 #include "maya/kernels/native_moe.hpp"
 #include "maya/kernels/cpu/expert.hpp"
 #include "maya/kernels/elementwise.hpp"
@@ -623,20 +623,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
-        // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (MAYA_DEC_BATCH=0: old)
-        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
-            try {
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
-            } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
-        } else
-        for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
-            mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
-            if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+        // A batched projection reads the router weight once; top-k uses the same kernel as per-token routing.
+        constexpr const char* router_name = "ffn_gate_inp.weight";
+        bool routed;
+        try {
+            routed = detail::try_batch_verify_router(v.get(router_name), xm, logits_ + tb * NE, ids_ + tb * K,
+                                                     w_ + tb * K, N, NE, K, n, dec_batch, cs);
+        } catch (const std::exception& e) {
+            err = "verify router: " + v.name(router_name) + ": " + e.what();
+            return false;
+        }
+        if (!routed) {
+            for (int t = tb; t < te; ++t) {
+                MoEBuffers mb = ss.moe;
+                mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+                if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+            }
         }
         if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
