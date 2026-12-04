@@ -602,7 +602,10 @@ class RealEngineCpu(unittest.TestCase):
             self.assertEqual(st["c-cpu"], "not_available", h.results["c-cpu"]["reason"])
             self.assertIn("tiny GGUFs", h.results["c-cpu"]["reason"])  # every fixture's token checks passed
             self.assertEqual(st["speed-cpu"], "pass", h.results["speed-cpu"]["reason"])
-            self.assertEqual(st["f-cpu"], "not_available", h.results["f-cpu"]["reason"])  # the CPU drafts nothing
+            self.assertEqual(st["f-cpu"], "pass", h.results["f-cpu"]["reason"])  # the tiny model's MTP block drafts
+            # the tiny model keeps no draft (random MTP weights), so row f checks the rejection path only; kept
+            # drafts are covered by test_draft.cpp's oracle head
+            self.assertGreater(h.results["f-cpu"]["details"]["drafts_offered"], 0)
             self.assertEqual(st["j-cpu"], "not_available", h.results["j-cpu"]["reason"])
 
 

@@ -1455,20 +1455,21 @@ class Harness:
             return "known_fail", f"{summary} (known: {', '.join(failed)})", det
         return "fail", summary + (f"; failed: {', '.join(failed)}" if failed else ""), det
 
-    def greedy(self, it, backend, model, prompts, n, extra=(), env=None, logprobs=2, two_in_session=False):
+    def greedy(self, it, backend, model, prompts, n, extra=(), env=None, logprobs=2, two_in_session=False, keys=None):
         """Each prompt in a fresh session (plus, when asked, a second request after another prompt in one session)."""
+        keys = dict(keys or {})
         out = []
         args = self.engine_args(backend) + list(extra)
         env = self.gpu_env(backend) if env is None else env
         for ids in prompts:
             with Engine(self.runner, self.exe(backend), model, args, self.log_of(it), env=env) as e:
-                r = e.gen(ids, n, logprobs=logprobs)
+                r = e.gen(ids, n, logprobs=logprobs, **keys)
                 r["ready_s"] = e.ready_s
                 r["info"] = dict(e.info)
                 if two_in_session:
                     other = [x for x in prompts if x is not ids][0]
-                    e.gen(other, 4)
-                    r["second"] = e.gen(ids, n, logprobs=logprobs)
+                    e.gen(other, 4, **keys)
+                    r["second"] = e.gen(ids, n, logprobs=logprobs, **keys)
             out.append(r)
         return out
 
@@ -1673,11 +1674,15 @@ class Harness:
         model = real if real and real.is_file() else self.tiny_dir / "q4tiny-full.gguf"
         prompts = self.real_prompts(model)[0] if model == real else list(TINY_PROMPTS)
         n = self.tokens(model == real)
-        on = self.greedy(it, it.backend, model, prompts[:1], n, extra=["--drafting", "mtp"])
+        # the tiny models' MTP block is random weights: no draft reaches the default confidence floor (spec_min_p
+        # 0.5, PROTOCOL.md 8), so the request asks for drafts whatever their confidence (spec_n_min) - every draft is
+        # offered and checked; the real model drafts at the engine's own settings
+        keys = {} if model == real else {"spec_n_min": 3}
+        on = self.greedy(it, it.backend, model, prompts[:1], n, extra=["--drafting", "mtp"], keys=keys)
         if on[0]["info"].get("mtp") != "1":
             return "not_available", f"the engine drafts nothing on {it.backend} yet (INFO mtp=" \
                                     f"{on[0]['info'].get('mtp', '?')}, spec={on[0]['info'].get('spec', '?')})", {}
-        on = on + self.greedy(it, it.backend, model, prompts[1:], n, extra=["--drafting", "mtp"])
+        on = on + self.greedy(it, it.backend, model, prompts[1:], n, extra=["--drafting", "mtp"], keys=keys)
         off = self.greedy(it, it.backend, model, prompts, n, extra=["--drafting", "off"])
         problems = []
         for i, (a, b) in enumerate(zip(off, on)):
@@ -1685,12 +1690,14 @@ class Harness:
                 problems.append(f"prompt {i}: {compare_tokens(a['tokens'], b['tokens'])[1]}")
         acc = sum(r["done"].get("drafts_accepted", 0) for r in on)
         offered = sum(r["done"].get("drafts_offered", 0) for r in on)
-        det = {"drafts_accepted": acc, "drafts_offered": offered, "model": model.name}
+        det = {"drafts_accepted": acc, "drafts_offered": offered, "model": model.name, "keys": keys}
         if problems:
             return "fail", "MTP on != off: " + "; ".join(problems), det
         if offered == 0:
             return "fail", "MTP said on but offered no draft", det
-        return "pass", f"on = off on {len(prompts)} prompts; drafts accepted {acc}/{offered}", det
+        why = "; rejection path only (the tiny model's random MTP block keeps no draft; kept drafts: test_draft.cpp)" \
+            if acc == 0 and model != real else ""
+        return "pass", f"on = off on {len(prompts)} prompts; drafts accepted {acc}/{offered}{why}", det
 
     def row_j(self, it, guard):
         miss = self.need_exe(it.backend)

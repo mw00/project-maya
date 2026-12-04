@@ -448,7 +448,7 @@
     "branch:maya.py:speed_calibration",
     "branch:maya.py:speed_calibration_ds4"
    ],
-   "status": "planned: 3A (Calibration: tools/calibrate_qwen4moe.py, without a restart) and 3B (maya.py: calibration reset, --calibrate and --speed-calibration); --cal-file is accepted today and nothing is measured on the CPU backend",
+   "status": "planned: 3A (Calibration: tools/calibrate_qwen4moe.py, without a restart) and 3B (maya.py: calibration reset, --calibrate and --speed-calibration); --cal-file holds today only the --drafting auto record (each choice measured on --draft-ids requests, PROTOCOL.md 8); nothing else is measured",
    "qwen4moe": [
     "--cal-file"
    ]
@@ -1033,11 +1033,23 @@
     "branch:maya.py:hy4_both_drafters",
     "branch:serve/server.py:speculation_modes"
    ],
-   "status": "planned: 3A (--drafting auto, measured on Qwen4 request ids and kept in the cal-file); --drafting auto|off|mtp is accepted today and the CPU backend drafts nothing (INFO spec=off)",
+   "status": "partial: --drafting auto|on|off|mtp|lookup|mtp+lookup is built (INFO spec, mtp, lookup; the stderr line drafting: <choice> - <why>); auto measures every choice on --draft-ids / MAYA_Q4_DRAFT_IDS and keeps the winner in the cal-file. The server does not send draft ids yet, so auto without them is off on the CPU reference: 3A (--drafting auto measured on Qwen4 request ids; PROTOCOL.md 8.1)",
    "qwen4moe": [
     "--drafting",
+    "--draft-ids",
+    "--cal-file",
+    "env:MAYA_Q4_DRAFT_IDS",
     "key:spec"
-   ]
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp",
+    "tools/test_qwen4moe_hw_validate.py"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
   },
   {
    "id": "mtp-drafting",
@@ -1056,10 +1068,21 @@
     "setting:MAYA_GLM_SPEC_WIN",
     "setting:HY4_MTP_*"
    ],
-   "status": "planned: 3A (MTP speculative decoding with the model's own head, with a verify window; --mtp-check); INFO mtp=0 today",
+   "status": "partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes",
    "qwen4moe": [
-    "key:mtp"
-   ]
+    "key:mtp",
+    "gen:spec_mtp",
+    "gen:spec"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp",
+    "tools/test_qwen4moe_hw_validate.py"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
   },
   {
    "id": "lookup-drafting",
@@ -1075,7 +1098,20 @@
     "setting:MAYA_DS4_LOOKUP_TRUST",
     "setting:MAYA_MM3_LOOKUP_TRUST"
    ],
-   "status": "planned: 3A (prompt-lookup / suffix n-gram drafting; lookup_trust)"
+   "status": "partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7",
+   "qwen4moe": [
+    "key:lookup",
+    "gen:suffix_draft",
+    "gen:lookup_trust"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
   },
   {
    "id": "draft-length",
@@ -1096,7 +1132,22 @@
     "setting:IK2_DRAFT_CONF",
     "setting:IK2_DRAFT_WIDTH"
    ],
-   "status": "planned: 3A (Draft length adapts: a confidence floor --spec-min-p, a cumulative cut spec_cum, learned per PC)"
+   "status": "partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration)",
+   "qwen4moe": [
+    "--spec-min-p",
+    "key:spec_min_p",
+    "gen:spec_min_p",
+    "gen:spec_cum",
+    "gen:spec_n_min"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
   },
   {
    "id": "draft-stats",
@@ -1109,7 +1160,22 @@
     "key:drafts",
     "key:verify_ms"
    ],
-   "status": "planned: 3A (Drafting with --parallel above 1: one DP line per request, kept / offered per draft source)"
+   "status": "partial: per request the DONE's drafts kept / offered and a DP line (ds_* MTP, lk_* lookup, pos=), and STAT draft_rounds, draft_ms, verify_ms with drafting on (test_draft.cpp, the harness's row f); with --parallel above 1 (DP <rid>): 3A (Drafting with --parallel above 1)",
+   "qwen4moe": [
+    "key:draft_rounds",
+    "key:draft_ms",
+    "key:verify_ms",
+    "code:src/qwen4moe/q4_draft.cpp:DP "
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp",
+    "tools/test_qwen4moe_hw_validate.py"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
   },
   {
    "id": "spec-sampling",
@@ -1119,7 +1185,18 @@
     "flag:--check-sampling",
     "setting:MAYA_GLM_SPEC_SAMPLE"
    ],
-   "status": "planned: 3A (Speculative sampling for sampled requests; --sampler-test checks it)"
+   "status": "done",
+   "qwen4moe": [
+    "--sampler-test"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU sampler and CPU drafting only; the GPU backends draft nothing yet (4.1-4.6)",
+   "hip": "CPU sampler and CPU drafting only; the GPU backends draft nothing yet (4.1-4.6)",
+   "sycl": "CPU sampler and CPU drafting only; the SYCL backend drafts nothing yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
   },
   {
    "id": "other-drafters",
@@ -1146,7 +1223,7 @@
     "setting:IK2_DRAFT_*",
     "setting:IK2_SPEC_LOG"
    ],
-   "status": "n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe keeps the t_layer_inp tap and a drafter interface so that one can be added"
+   "status": "n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe has the drafting rounds, the DP line's ds_* source and the layer tap (backend::tap_layers / tap_read, on the CPU backend) so that one can be added; INFO dspark, dflash, dfly2 are never written (PROTOCOL.md 8.1); --dflash is taken and ignored (a Models-page config)"
   },
   {
    "id": "spec-follow",
@@ -1181,7 +1258,23 @@
     "gen:spec_n_min",
     "setting:MAYA_GLM_READ_CHUNKS"
    ],
-   "status": "planned: 3A (GEN keys: the per-request tuning keys that calibration measures with)"
+   "status": "partial: the drafting keys spec, spec_n_min, spec_min_p, spec_cum, suffix_draft and lookup_trust are read and checked (a bad value refused; test_draft.cpp); pcie_frac, cpu_threads, read_chunks, miss_skip_w and miss_skip_from are taken and ignored until calibration and the GPU tiers use them: 3A (GEN keys: the per-request tuning keys that calibration measures with)",
+   "qwen4moe": [
+    "gen:spec",
+    "gen:spec_n_min",
+    "gen:spec_min_p",
+    "gen:spec_cum",
+    "gen:suffix_draft",
+    "gen:lookup_trust"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
   },
   {
    "id": "parallel",

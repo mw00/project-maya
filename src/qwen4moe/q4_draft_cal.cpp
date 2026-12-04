@@ -75,16 +75,16 @@ bool record_of(const std::string & line, std::string & model, std::string & be, 
         if (e == std::string::npos) {
             continue;
         }
-        const std::string k = w.substr(0, e), v = w.substr(e + 1);
-        if (k == "model") {
+        const std::string field = w.substr(0, e), v = w.substr(e + 1);
+        if (field == "model") {
             model = v;
-        } else if (k == "backend") {
+        } else if (field == "backend") {
             be = v;
-        } else if (k == "engine") {
+        } else if (field == "engine") {
             engine = v;
-        } else if (k == "choice") {
+        } else if (field == "choice") {
             choice = v;
-        } else if (k == "spec_min_p") {
+        } else if (field == "spec_min_p") {
             char *       end = nullptr;
             const double p   = std::strtod(v.c_str(), &end);
             if (end && *end == 0 && p >= 0.0 && p <= 1.0) {
