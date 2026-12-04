@@ -9,6 +9,7 @@
 // arguments are read as UTF-8 from the wide command line, so a model path in any script opens.
 
 #include "q4_backend.h"
+#include "q4_check.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_serve.h"
@@ -227,6 +228,7 @@ const char * const USAGE =
     "\n"
     "usage: maya-qwen4moe --serve --model <file.gguf> [options]\n"
     "       maya-qwen4moe --info --model <file.gguf>\n"
+    "       maya-qwen4moe --check-file FILE... (headers only: the llama.cpp c1ba741d format? --check-file --help)\n"
     "\n"
     "  --serve                  speak the protocol on stdin / stdout (docs/qwen4moe/PROTOCOL.md); may repeat\n"
     "  --model, --gguf, -m F    the model: a Qwen4 MoE GGUF (architecture qwen4exp)\n"
@@ -434,6 +436,11 @@ int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def, bool * g
 }
 
 int run(int argc, char ** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--check-file") {
+            return q4::check::main_check_file(argc, argv);  // plan 8.0: reads headers only, loads no model
+        }
+    }
     args              a;
     const std::string bad = parse_args(argc, argv, a);
     if (a.help) {
@@ -448,7 +455,8 @@ int run(int argc, char ** argv) {
     }
 
     const int threads = a.cpu_threads > 0 ? a.cpu_threads : physical_cores();
-    say(strf("maya-qwen4moe: %s, %s, %d threads", q4::engine_version(), cpu_features().c_str(), threads));
+    say(strf("maya-qwen4moe: %s, %s, %d threads, spec_ref=%s", q4::engine_version(), cpu_features().c_str(), threads,
+             q4::check::k_spec_ref));
     if (!bad.empty()) {
         return fail(bad, 2);
     }
@@ -655,6 +663,7 @@ int run(int argc, char ** argv) {
     so.snapshots_max  = snaps;
     so.snapshot_bytes = (uint64_t) mib << 20;
     so.snapshot_every = every;
+    so.info_extra.push_back(std::string("spec_ref=") + q4::check::k_spec_ref);
 
     if (a.parallel > 1) {
         std::cout << "NOTE maya-qwen4moe runs one conversation at a time (--parallel " << a.parallel << " asked)\n";
