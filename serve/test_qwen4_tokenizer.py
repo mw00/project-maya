@@ -31,6 +31,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from serve import qwen4_tokenizer as Q  # noqa: E402
+# the real Qwen4-35B-A3B vocabulary (tests/qwen4moe/tokenizer/real-vocab.gguf.xz) against llama.cpp's goldens
+from serve.test_qwen4_tokenizer_real import RealVocabTests  # noqa: E402,F401
 
 GOLDENS = ROOT / "tests" / "qwen4moe" / "tokenizer" / "goldens.json"
 
