@@ -578,7 +578,10 @@ struct BlockSmem {
 // no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
-template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
+// (Pf 2: the tile words two chunks ahead - the routed experts' kernels, a block's few warps then keep more loads in
+//  flight: a token's 8 experts' gate / up 39.9 -> 36.9 us on a 3090; the dense GEMV keeps one, 5% slower with two.
+//  The same words, the same bits)
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, int Pf = 1>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
                            const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -588,10 +591,12 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     uint32_t* st = sm.stage + warp * W;
     const bool rot = warp < nc;
     const int nq = (k1 - k0) / kCols;
-    uint32_t wc[8][R], wn[8][R];
+    uint32_t wc[8][R], wn[8][R], wn2[Pf == 2 ? 8 : 1][R];
     float xv[4], xs4[4];
     if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     load_tiles<K2>(tile, sstride, lane, wc);
+    if constexpr (Pf == 2)
+        if (nq > 1) load_tiles<K2>(tile + (size_t) 8 * sstride, sstride, lane, wn);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
@@ -605,7 +610,11 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         __syncthreads();
         if (q + 1 < nq) {
             if (rot) chunk_load(x, suh, k0 + (q + 1) * kCols, lane, xv, xs4);
-            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            if constexpr (Pf == 2) {
+                if (q + 2 < nq) load_tiles<K2>(tile + (size_t) (q + 2) * 8 * sstride, sstride, lane, wn2);
+            } else {
+                load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            }
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -661,7 +670,10 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
 #pragma unroll
         for (int s = 0; s < 8; ++s)
 #pragma unroll
-            for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
+            for (int r = 0; r < R; ++r) {
+                wc[s][r] = wn[s][r];
+                if constexpr (Pf == 2) wn[s][r] = wn2[s][r];
+            }
     }
     const int o = warp * 16 + g;
 #if defined(EXL3_TC)
@@ -966,7 +978,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
         return;
     }
 #else
-    EXL3_DECODE_INLINE block_gemv<K2, cb>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, kTok, 2>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
                                          (const uint16_t*) (blob + a.suh[r]), 1, sm);
 #endif
     const size_t row = (size_t) ei * a.n_ff + g * kCols;
@@ -1004,7 +1016,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
             return;
         }
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, kTok, 2>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
                                              (const uint16_t*) (blob + a.suh[2]), 1, sm);
 #endif
         if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
@@ -1092,7 +1104,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, 2>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
                                              (const uint16_t*) (blob + a.suh[r]), nc, sm);
         if (warp < nc)
 #endif
@@ -1133,7 +1145,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, 2>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
                                              (const uint16_t*) (blob + a.suh[2]), nc, sm);
         if (warp < nc)
 #endif
