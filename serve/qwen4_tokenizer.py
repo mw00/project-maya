@@ -1,0 +1,967 @@
+# Project Maya - qwen4moe
+# Specification: llama.cpp PR #33626 (commit c1ba741d), MIT: src/llama-vocab.cpp, src/unicode.cpp, src/unicode-data.cpp
+"""The Qwen4 / Qwen3.5 tokenizer: byte-level BPE with the pre-tokenizers "qwen4" and "qwen35".
+
+Text -> ids and ids -> text exactly as llama.cpp's `llama_tokenize` / `llama_token_to_piece` / `llama_detokenize`
+do it at commit c1ba741d for a vocabulary whose `tokenizer.ggml.pre` is "qwen4" or "qwen35".  New code, written
+from that specification (see docs/QWEN4MOE_PLAN.md section 4); checked against `llama-tokenize` by
+serve/test_qwen4_tokenizer.py (goldens: tools/qwen4/make_tokenize_goldens.py).
+
+encode(text):
+  1. Special tokens.  The vocabulary's control, user-defined and unknown tokens, longest (in bytes) first, each
+     split every remaining run of raw text at all its non-overlapping occurrences.  Control and unknown tokens take
+     part only with parse_special; user-defined ones always.  A vocabulary whose special texts cannot overlap is
+     scanned with one regex (`_special_re`, the same result); otherwise the exact partition runs.
+  2. The pre-tokenizer on each raw run: llama.cpp's qwen35 split (src/unicode.cpp), i.e. the regex
+         (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}
+         | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+     with llama.cpp's own character classes: its Unicode 15.1 letter / mark / number tables (a code point the
+     installed `regex` module classifies differently is mapped to one it classifies as llama.cpp does, for the
+     split only) and its 25 whitespace code points.
+  3. The GPT-2 byte-level map: each UTF-8 byte of a piece becomes one character.
+  4. "qwen4" only (ignore_merges): a piece that is a token of the vocabulary is that token, whole.
+  5. BPE: merge the adjacent pair of lowest merge rank, the leftmost of equals, until no pair has a rank.  A result
+     that is not a token falls back to the tokens of its single UTF-8 bytes (bytes without one are dropped).
+  No normalization (llama.cpp applies NFC to a BPE vocabulary only for the RAON pre-tokenizer, though the
+  converter writes tokenizer.ggml.normalizer.nfc) and no clean-up of spaces on decode (clean_spaces is off).
+
+decode / token_bytes: llama_token_to_piece - control, unknown and user-defined tokens are their text (control and
+unknown ones only when special tokens are rendered), normal tokens map back through the byte-level map, unused and
+undefined tokens are empty.  IncrementalDecoder streams that text and holds an incomplete UTF-8 sequence back.
+
+Sources of a vocabulary: a GGUF file (from_gguf), a Hugging Face tokenizer directory with tokenizer.json at its
+root or in tokenizer-compat/ (from_hf_dir, as the qwen4exp converter reads it), or a Maya pack's tokenizer/
+directory (from_pack_dir; write_pack_dir writes one).  load_tokenizer(path) picks."""
+from __future__ import annotations
+
+import base64
+import bisect
+import codecs
+import heapq
+import json
+import mmap
+import os
+import re
+import struct
+import threading
+import zlib
+from pathlib import Path
+
+import regex
+
+__all__ = ["Qwen4Tokenizer", "IncrementalDecoder", "load_tokenizer", "read_gguf_metadata", "write_pack_dir",
+           "tokenizer_pre", "PRE_TYPES"]
+
+PRE_TYPES = ("qwen4", "qwen35")
+
+# token types (tokenizer.ggml.token_type) and llama.cpp's token attributes (llama_token_attr bits)
+TYPE_UNDEFINED, TYPE_NORMAL, TYPE_UNKNOWN, TYPE_CONTROL, TYPE_USER_DEFINED, TYPE_UNUSED, TYPE_BYTE = range(7)
+ATTR_UNDEFINED, ATTR_UNKNOWN, ATTR_UNUSED, ATTR_NORMAL = 0, 1, 2, 4
+ATTR_CONTROL, ATTR_USER_DEFINED, ATTR_BYTE = 8, 16, 32
+_ATTR_OF_TYPE = {TYPE_UNKNOWN: ATTR_UNKNOWN, TYPE_UNUSED: ATTR_UNUSED, TYPE_NORMAL: ATTR_NORMAL,
+                 TYPE_CONTROL: ATTR_CONTROL, TYPE_USER_DEFINED: ATTR_USER_DEFINED, TYPE_BYTE: ATTR_BYTE}
+_ATTR_SPECIAL = ATTR_UNKNOWN | ATTR_CONTROL                       # hidden unless special tokens are rendered
+_ATTR_PARTITION = ATTR_CONTROL | ATTR_USER_DEFINED | ATTR_UNKNOWN  # split out of the text before the BPE
+
+# GGUF keys of the special token ids, in the order llama.cpp reads them (the deprecated fim keys last: they win)
+_ID_KEYS = (("bos", "tokenizer.ggml.bos_token_id"), ("eos", "tokenizer.ggml.eos_token_id"),
+            ("eot", "tokenizer.ggml.eot_token_id"), ("eom", "tokenizer.ggml.eom_token_id"),
+            ("unk", "tokenizer.ggml.unknown_token_id"), ("sep", "tokenizer.ggml.seperator_token_id"),
+            ("pad", "tokenizer.ggml.padding_token_id"), ("mask", "tokenizer.ggml.mask_token_id"),
+            ("fim_pre", "tokenizer.ggml.fim_pre_token_id"), ("fim_suf", "tokenizer.ggml.fim_suf_token_id"),
+            ("fim_mid", "tokenizer.ggml.fim_mid_token_id"), ("fim_pad", "tokenizer.ggml.fim_pad_token_id"),
+            ("fim_rep", "tokenizer.ggml.fim_rep_token_id"), ("fim_sep", "tokenizer.ggml.fim_sep_token_id"),
+            ("fim_pre", "tokenizer.ggml.prefix_token_id"), ("fim_suf", "tokenizer.ggml.suffix_token_id"),
+            ("fim_mid", "tokenizer.ggml.middle_token_id"))
+# the converter's special token types -> GGUF keys (gguf SpecialVocab.add_to_gguf)
+_HF_ID_KEYS = {"bos": "tokenizer.ggml.bos_token_id", "eos": "tokenizer.ggml.eos_token_id",
+               "unk": "tokenizer.ggml.unknown_token_id", "sep": "tokenizer.ggml.seperator_token_id",
+               "pad": "tokenizer.ggml.padding_token_id", "cls": "tokenizer.ggml.cls_token_id",
+               "mask": "tokenizer.ggml.mask_token_id"}
+
+# llama.cpp's load-time detection of special tokens by their text (llama_vocab::impl::load)
+_EOT_TEXTS = ("<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>",
+              "_<EOT>", "[EOT]", "<｜end▁of▁sentence｜>", "<end_of_utterance>")
+_EOM_TEXTS = ("<|eom_id|>",)
+_FIM_TEXTS = (
+    ("fim_pre", ("<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<｜fim▁begin｜>", "<PRE>",
+                 "▁<PRE>", "<|code_prefix|>", "<|prefix|>", "<|plamo:fim_prefix|>")),
+    ("fim_suf", ("<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<｜fim▁hole｜>", "<SUF>",
+                 "▁<SUF>", "<|code_suffix|>", "<|suffix|>", "<|plamo:fim_suffix|>")),
+    ("fim_mid", ("<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<｜fim▁end｜>", "<MID>",
+                 "▁<MID>", "<|code_middle|>", "<|middle|>", "<|plamo:fim_middle|>")),
+    ("fim_pad", ("<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]")),
+    ("fim_rep", ("<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>")),
+    ("fim_sep", ("<|file_sep|>", "<|plamo:file_separator|>")),
+)
+_EOG_TEXTS = frozenset((
+    "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
+    "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>",
+    "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>", "<｜end▁of▁sentence｜>", "[e~[",
+    "<|ifm|im_end|>"))   # (<|user|> and <|observation|> only for the FLINT pre-tokenizer)
+_ALWAYS_RENDERED = ("<|channel|>", "<|message|>", "<|start|>", "<|constrain|>")   # forced user-defined
+
+# ---------------------------------------------------------------------------------------------------------------
+# characters
+
+# GPT-2 byte-level map: printable Latin-1 bytes stand for themselves, the other 68 become U+0100.. in byte order
+_KEEP = set(range(0x21, 0x7F)) | set(range(0xA1, 0xAD)) | set(range(0xAE, 0x100))
+_B2U = {}
+for _b in range(256):
+    _B2U[_b] = chr(_b) if _b in _KEEP else chr(0x100 + sum(1 for _x in range(_b) if _x not in _KEEP))
+_TO_BYTE_LEVEL = str.maketrans({chr(_b): _u for _b, _u in _B2U.items()})       # latin-1 text -> byte-level text
+_FROM_BYTE_LEVEL = str.maketrans({_u: chr(_b) for _b, _u in _B2U.items()})     # byte-level text -> latin-1 text
+_U2B = {ord(_u): _b for _b, _u in _B2U.items()}                                 # code point -> byte
+_BYTE_LEVEL_CHARS = frozenset(_B2U.values())
+del _b
+
+# llama.cpp's whitespace (unicode_set_whitespace): the 25 White_Space code points
+_WS = "\t\n\x0b\x0c\r \x85\xa0  -     　"
+# the qwen35 split (unicode_regex_split_custom_qwen35), alternative by alternative
+_SPLIT_RE = regex.compile(
+    r"'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL])"
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+    r"|\p{N}"
+    r"| ?[^" + _WS + r"\p{L}\p{M}\p{N}]+[\r\n]*"
+    r"|[" + _WS + r"]*[\r\n]+"
+    r"|[" + _WS + r"]+(?![^" + _WS + r"])"
+    r"|[" + _WS + r"]+")
+
+# llama.cpp's letter / mark / number classes (src/unicode-data.cpp at c1ba741d, Unicode 15.1): zlib + base85 of
+# varints, one per run of code points: (run length << 2) | class, class 0 = none of them, 1 = L, 2 = M, 3 = N
+_LMN_TABLE = (
+    "c-mD}Z%AC(73bVJ_j=#+&C7kyH{%<f8Q+YfadM3rt!7;@MpF}FsO+w?yS2@<NvRZJ(-K(Q$YSfH$zmXZ*d|nqLKh+=kbwwm)3lY<"
+    "W%FU%P20c<3cCw|NJ(jFp<mW-J#WmmUGB_%@4kEP`SZKKbIv;G<b*%*d*I1x<W?2OeOSb4yko2O?pTr|AACO&Lqj^qeU4G&_zFH^"
+    "SVl}Qa9jY%{bdM#4Jgp0A%b(td9%$c!)sa@;#vfGTGkmRx`vKQ-p|F<_vH?2<K6l)G#iRbA;(<a%xxY&Ic}?i-dRlKvUlJ+_%>{V"
+    "%}?=k-jo^#Y|KbQj$w-2bfh4)rnGq=lz~waFl4>tD5Q-EwI^nTLkf&560}5;B1md8Dq3x9qCoaUVx%dHHrkT+8l)!2>+pY;_Vz25"
+    "lJ;{$$m?4K$AlF{$1(^H!!oR>)vn@}jV{3<x?kvwXUIYk2g1{&&rO<0(aX?6(14sQRQB_G`u8M!ayQg(h=LnBxD4jr7Wbl}flR-I"
+    "30e+WXUTsqQ<hM5gnHK3((K#-VWhoO7WE>8PQ~yn&3R!oa~Y$zG-~P006%T|qjZRdGBY>_Y6Q(#8~zM(;whA2glj+HIySeBbkyzY"
+    ";6l4{0g!uKmH}5ybR=B>&C5X3W%%#<2=0W7YfRd?QEQ-oo5_T=QX`M!gjZ(PzD#n+%?;bFLuR3if-?(`;UZXEaUr#@2W=GE-(ks^"
+    "c?AUb7Ff$PcBqaPJtbqUE1)L)LpPupSDSDEe<(>-ck<xJA3%H!PGl@S*j%uu4jXy}dJ1ze5@;)`=Rh_k%OIouHooSFgfMLGmBdB1"
+    "EoFj&qA5eJhhti9LWNjSOcA*fs>`Fdk0MoE)_Vj=*GKR+43e`lPeL(&@05cFrQ^jE$3KHnyA}U8{DysVtLCkHjW?@&$2M|RUqJT+"
+    "lDt<Gb1D4txCoSZAKOONclXy374{j5U^8VDpD}bOhj5o!H7zArhk+T;7aH*>Jr?2Uj9K~<%&^sW`BnA+<f^m=wDIy9xOf1k%>|~-"
+    "8_*<|BC^E13LDN0h^TM`0Vu5cmd8*qKZH{)+CP=Bh`>Uh&&uNA!ldP{K~FaY920pRBL?>5q9Q}2^otg^Kct(n4KrqP!OukH!MKc?"
+    "EeV1#Q3;IPebIju$zmu!_bDqB)kC;G%N|tAJCS)v6=EJ2dF;ZFk707IL@q(O`ecd8ZTJ<mt7HAgW>^fD@N1Qt)Vjm0igp>j3hg+7"
+    "!*u3|d~p{35h>h<!e3#q`h$p=#YyWS^ok#-64c~gsmfG&3lR6FB#}FVwYOmxLw`Wg?;Qvz_Jeq&lH1RpSJ|gVZmcD9CV_VVn{KcK"
+    "6_OR8yymhf8;i1GI@rGsWZkPBt5*~A><Or9<E!#_K#6R6u0wpDl(rK4Pfu3k<h~im;CWNk_HRSWm~0&O8i!6dtg~hI2|R+%N06+a"
+    "12@p~#!o_nre)k^_N3;)SX<2-L+)*Owc+Jr&fbK+*0+RV@|?R0ZAsBNp47fQ2R*12H+gUkgycDU19}|gqN$0IYP59-$2)vsh|i&t"
+    "mK0$=xdt7c_TB%lYH03NwXj@yF;k|k_+8wDQ;w&Vh+f!$5uy#b$k!k(n@>CDENs9Di?`}|suG8(kZ!>_*{8muQcw8`^xcS**h_^B"
+    "mADM4KU+r}aET>mLC>>{Tp}fD@=v_M54;0u?gk>@Z4cm>#ZNA?McITmA&Xhw`y;xxZ(z?Y7CN~AbynC^(p&^omFP<e;<S#3){S8|"
+    "M?CDpD?q+?>Mh25U%v~_lJk-GB7<|{-pJ)h??$FyB>HYoFS$>zu^lHljoM#hG)>8P>jtEAPC;V>zUmFH$4czmw<2Yx1pf?@Zr2PW"
+    "07R?V{p39ewwrH5)8a3fQvvUq(aYbYYToSxE7tXs<%rj1H6`<wdFkiyTae%SoH{{Wkd^5R?qAUUdt|gQdN1<5Mcib##Hb@t8=!95"
+    "PS=yd%arE?Sqjh7T~S_GDST|oaU7=>{N;Z}{t;%>XQ2K7f#?=rk7M6@cG^#TEYf&FrbAr3UAP2dJ+cZ`IwgrEm&_?KxB{-;vd_DE"
+    "zBWZhD24E*ko(iOV2-7^(x3SM1Zw&<_t<^FqqD-nb0owm2l6D&!?v&X>Rt5t_b*1c3L$YSa(O&XMKgxSue&c?eO=E7rTgX#JS%~}"
+    "E98}Tq5I)8=zUN#JG`rA50!rjUg@W>{<ku`U$y?PL;nFun`sR")
+
+
+def lmn_runs() -> list[tuple[int, int, int]]:
+    """llama.cpp's classes as runs (first code point, end, class): class 0 none, 1 letter, 2 mark, 3 number."""
+    raw = zlib.decompress(base64.b85decode(_LMN_TABLE))
+    runs, v, shift, pos = [], 0, 0, 0
+    for b in raw:
+        v |= (b & 0x7F) << shift
+        if b & 0x80:
+            shift += 7
+            continue
+        n, cls = v >> 2, v & 3
+        runs.append((pos, pos + n, cls))
+        pos, v, shift = pos + n, 0, 0
+    if pos != 0x110000:
+        raise AssertionError("the letter/mark/number table does not cover the code space")
+    return runs
+
+
+_FIX = None
+_FIX_LOCK = threading.Lock()
+
+
+def class_fix() -> tuple[frozenset, dict]:
+    """The code points the installed `regex` module puts in another letter / mark / number class than llama.cpp's
+    Unicode 15.1 tables (the characters Unicode 16 and 17 added, with a recent `regex`): (their characters, a
+    str.translate map to a stand-in of llama.cpp's class).  Computed once per process (~50 ms)."""
+    global _FIX
+    if _FIX is None:
+        with _FIX_LOCK:
+            if _FIX is None:
+                stand_in = {0: "￿", 1: "一", 2: "̀", 3: "٠"}   # none, letter, mark, number
+                other = {0: r"[\p{L}\p{M}\p{N}]", 1: r"[^\p{L}]", 2: r"[^\p{M}]", 3: r"[^\p{N}]"}
+                parts: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
+                every = "".join(map(chr, range(0x110000)))
+                for a, b, cls in lmn_runs():
+                    parts[cls].append(every[a:b])
+                fix = {}
+                for cls, chunks in parts.items():
+                    for ch in regex.findall(other[cls], "".join(chunks)):
+                        fix[ord(ch)] = stand_in[cls]
+                _FIX = (frozenset(map(chr, fix)), fix)
+    return _FIX
+
+
+def _llama_cpts(raw: bytes) -> list[int]:
+    """unicode_cpts_from_utf8: UTF-8 -> code points, an invalid byte -> U+FFFD (one byte consumed)."""
+    out, i, n = [], 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c < 0x80:
+            out.append(c)
+            i += 1
+            continue
+        need, lo, cp = (1, 0x80, c & 0x1F) if c & 0xE0 == 0xC0 else (2, 0x800, c & 0x0F) if c & 0xF0 == 0xE0 else \
+            (3, 0x10000, c & 0x07) if c & 0xF8 == 0xF0 else (0, 0, 0)
+        if need and i + need < n + 0 and all(raw[i + k] & 0xC0 == 0x80 for k in range(1, need + 1)) \
+                if i + need < n else False:
+            for k in range(1, need + 1):
+                cp = (cp << 6) | (raw[i + k] & 0x3F)
+            if lo <= cp <= 0x10FFFF:
+                out.append(cp)
+                i += need + 1
+                continue
+        out.append(0xFFFD)
+        i += 1
+    return out
+
+
+def _byte_level_decode(text: str) -> bytes:
+    """llama_decode_text: a normal token's byte-level text -> its bytes; a character outside the map becomes
+    "[UNK_BYTE_0x<its UTF-8 in hex><the whole token text>]", as llama.cpp writes it."""
+    if _BYTE_LEVEL_CHARS.issuperset(text):
+        return text.translate(_FROM_BYTE_LEVEL).encode("latin-1")
+    raw = text.encode("utf-8", "surrogateescape")
+    out = bytearray()
+    for cp in _llama_cpts(raw):
+        b = _U2B.get(cp)
+        if b is not None:
+            out.append(b)
+        else:
+            out += b"[UNK_BYTE_0x" + chr(cp).encode("utf-8", "surrogatepass").hex().encode() + raw + b"]"
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# GGUF metadata
+
+_GGUF_SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+
+def read_gguf_metadata(path, prefixes=("tokenizer.", "general.")) -> dict:
+    """A GGUF file's key/value section (v2 or v3, little-endian) -> {key: value} for the keys that start with one
+    of `prefixes` (every key with prefixes=None).  Strings decode as UTF-8 with surrogateescape, so a token's
+    bytes survive whatever they are."""
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < 24:
+            raise ValueError(f"{path}: too small for a GGUF file")
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            try:
+                return _parse_gguf_kv(mm, size, prefixes)
+            except (struct.error, IndexError) as e:
+                raise ValueError(f"{path}: truncated or corrupt GGUF ({e})") from None
+
+
+def _parse_gguf_kv(buf, size: int, prefixes) -> dict:
+    if buf[:4] != b"GGUF":
+        raise ValueError("not a GGUF file")
+    (version,) = struct.unpack_from("<I", buf, 4)
+    if version not in (2, 3):
+        raise ValueError(f"GGUF version {version} (byte order?) is not supported")
+    _, n_kv = struct.unpack_from("<QQ", buf, 8)
+    unpack_from = struct.unpack_from
+
+    def string(pos):
+        (n,) = unpack_from("<Q", buf, pos)
+        end = pos + 8 + n
+        if end > size:
+            raise ValueError("a string runs past the end of the file")
+        return buf[pos + 8:end].decode("utf-8", "surrogateescape"), end
+
+    def value(pos, vtype, keep):
+        if vtype == 8:
+            return string(pos)
+        if vtype in _GGUF_SCALARS:
+            fmt = "<" + _GGUF_SCALARS[vtype]
+            return unpack_from(fmt, buf, pos)[0], pos + struct.calcsize(fmt)
+        if vtype != 9:
+            raise ValueError(f"unknown GGUF value type {vtype}")
+        sub, n = unpack_from("<IQ", buf, pos)
+        pos += 12
+        if sub in _GGUF_SCALARS:
+            width = struct.calcsize("<" + _GGUF_SCALARS[sub])
+            if pos + n * width > size:
+                raise ValueError("an array runs past the end of the file")
+            items = list(unpack_from("<%d%s" % (n, _GGUF_SCALARS[sub]), buf, pos)) if keep else None
+            return items, pos + n * width
+        items = []
+        for _ in range(n):
+            if sub == 8 and not keep:
+                (m,) = unpack_from("<Q", buf, pos)
+                pos += 8 + m
+                continue
+            item, pos = value(pos, sub, keep)
+            items.append(item)
+        if pos > size:
+            raise ValueError("an array runs past the end of the file")
+        return (items if keep else None), pos
+
+    out, pos = {}, 24
+    for _ in range(n_kv):
+        key, pos = string(pos)
+        (vtype,) = unpack_from("<I", buf, pos)
+        keep = prefixes is None or key.startswith(tuple(prefixes))
+        val, pos = value(pos + 4, vtype, keep)
+        if keep:
+            out[key] = val
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+
+def _overlapping(texts: list[str]) -> bool:
+    """True when a scan that takes the first (longest) special token at the leftmost position could differ from
+    llama.cpp's longest-first partition: some special text ends with the start of another at least as long."""
+    by_len = sorted(set(texts), key=len)
+    for i, a in enumerate(by_len):
+        for b in by_len[i:]:
+            if b is a or not b:
+                continue
+            for k in range(1, len(a)):
+                if a.endswith(b[:k]):
+                    return True
+    return False
+
+
+def _merged_spans(plain) -> list[tuple[int, int]]:
+    spans = []
+    for a, b in sorted((int(a), int(b)) for a, b in plain):
+        if b <= a:
+            continue
+        if spans and a <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], b))
+        else:
+            spans.append((a, b))
+    return spans
+
+
+class Qwen4Tokenizer:
+    """A byte-level BPE vocabulary with the "qwen4" or "qwen35" pre-tokenizer, loaded as llama.cpp loads it.
+
+    tokens: the token texts by id (a GGUF's bytes decoded with surrogateescape); token_types: tokenizer.ggml.
+    token_type (None: all normal); merges: "left right" strings in rank order; meta: the GGUF's other tokenizer
+    keys (tokenizer.ggml.bos_token_id, ..., tokenizer.ggml.add_bos_token, ...).
+
+    What the server reads: encode(text, parse_special, plain), decode, token_bytes, special_tokens {text: id},
+    special_ids {GGUF key: id, as the source names them}, token_types (after llama.cpp's load-time overrides),
+    _special_re / _encode_segment (PromptMemo), aliases.  Also: eog_ids (the end-of-generation set), bos_id,
+    eos_id, add_bos, add_eos, chat_template."""
+
+    CACHE_MAX = 1 << 17   # remembered pieces (pre-tokenizer output -> ids)
+
+    def __init__(self, tokens, token_types=None, merges=(), pre: str = "qwen4", meta: dict | None = None,
+                 chat_template: str | None = None, source: str = ""):
+        if pre not in PRE_TYPES:
+            raise ValueError(f"the {pre!r} pre-tokenizer is not this tokenizer's (it reads {', '.join(PRE_TYPES)})")
+        meta = dict(meta or {})
+        model = meta.get("tokenizer.ggml.model", "gpt2")
+        if model != "gpt2":
+            raise ValueError(f"expected a byte-level BPE vocabulary (tokenizer.ggml.model 'gpt2'), got {model!r}")
+        scheme = meta.get("tokenizer.ggml.metaspace.prepend_scheme")
+        if scheme == "always":
+            raise ValueError("tokenizer.ggml.metaspace.prepend_scheme 'always' is not supported")
+        self.pre, self.ignore_merges, self.source = pre, pre == "qwen4", source
+        self.chat_template = chat_template if chat_template is not None else meta.get("tokenizer.chat_template")
+        self.aliases: dict[int, str] = {}
+
+        # tokens (an empty one is renamed, as llama.cpp does; a duplicate aborts llama.cpp's load)
+        self.tokens = [t if t else f"[EMPTY_{i}]" for i, t in enumerate(tokens)]
+        n = self.n_vocab = len(self.tokens)
+        self.vocab = {t: i for i, t in enumerate(self.tokens)}
+        if len(self.vocab) != n:
+            seen, dups = set(), []
+            for t in self.tokens:
+                (dups if t in seen else seen).append(t) if t in seen else seen.add(t)
+            raise ValueError(f"the vocabulary has duplicate tokens: {dups[:5]!r}")
+        types = list(token_types) if token_types is not None else [TYPE_NORMAL] * n
+        if len(types) < n:
+            raise ValueError(f"{len(types)} token types for {n} tokens")
+        self.file_token_types = types[:n]
+        attrs = [_ATTR_OF_TYPE.get(int(t), ATTR_UNDEFINED) for t in self.file_token_types]
+        if any(a & ATTR_BYTE for a in attrs):
+            raise ValueError("a byte-level BPE vocabulary with BYTE tokens (llama.cpp aborts on them)")
+
+        # merges: llama.cpp splits a line at its first space after the first byte; the first of duplicates counts.
+        # Keyed by the line itself: the pairs looked up never hold a space (" " is "Ġ" after the byte map)
+        self.merges = list(merges)
+        ranks: dict[str, int] = {}
+        for r, line in enumerate(self.merges):
+            if line.find(" ", 1) > 0 and line not in ranks:
+                ranks[line] = r
+        self._ranks = ranks
+
+        # special ids: defaults of a gpt2 vocabulary, then the file's keys (out of range: the default stays)
+        ids = {"bos": 11, "eos": 11}
+        for name in ("bos", "eos"):
+            if ids[name] >= n:
+                ids[name] = None
+        self.special_ids = {}
+        for name, key in _ID_KEYS:
+            v = meta.get(key)
+            if isinstance(v, bool) or not isinstance(v, int):
+                continue
+            self.special_ids[key] = v
+            if 0 <= v < n:
+                ids[name] = v
+        self.add_bos = bool(meta.get("tokenizer.ggml.add_bos_token", False))
+        self.add_eos = bool(meta.get("tokenizer.ggml.add_eos_token", False))
+        self.add_space_prefix = bool(meta.get("tokenizer.ggml.add_space_prefix", False))
+        self.remove_first_space = scheme == "first"
+
+        # the special tokens llama.cpp recognizes by their text (the first candidate by id where it would take one
+        # in its hash order: a vocabulary holds at most one candidate of each kind in practice)
+        def force_control(i):
+            attrs[i] |= ATTR_CONTROL
+        by_text = self.vocab
+        for name, texts in (("eot", _EOT_TEXTS), ("eom", _EOM_TEXTS)) + _FIM_TEXTS:
+            if ids.get(name) is None:
+                found = sorted(by_text[t] for t in texts if t in by_text)
+                if found:
+                    ids[name] = found[0]
+                    force_control(found[0])
+        for i, t in enumerate(self.tokens):          # control tokens named "unused..." are unused too
+            if attrs[i] & ATTR_CONTROL and "unused" in t.split("\x00", 1)[0]:
+                attrs[i] |= ATTR_UNUSED
+        eog = {ids[k] for k in ("fim_pad", "fim_rep", "fim_sep") if ids.get(k) is not None}
+        for t in _EOG_TEXTS:
+            i = by_text.get(t)
+            if i is not None:
+                eog.add(i)
+                force_control(i)
+        for t in _ALWAYS_RENDERED:
+            if t in by_text:
+                attrs[by_text[t]] = ATTR_USER_DEFINED
+        for k in ("eos", "eot", "eom"):
+            if ids.get(k) is not None:
+                eog.add(ids[k])
+        eog_text = {self.tokens[i]: i for i in eog if 0 <= i < n}
+        has_call = "<|call|>" in eog_text or "<|calls|>" in eog_text
+        if "<|end|>" in eog_text and has_call and ("<|return|>" in eog_text or "<|flush|>" in eog_text):
+            eog.discard(eog_text["<|end|>"])
+            attrs[eog_text["<|end|>"]] = ATTR_USER_DEFINED
+        if "</s>" in eog_text and ('<rfl:parameter name="' in by_text or "<|tool_response>" in eog_text
+                                   or "<|plamo:eos|>" in eog_text):
+            eog.discard(eog_text["</s>"])
+            attrs[eog_text["</s>"]] = ATTR_NORMAL
+        self.eog_ids = sorted(eog)
+        self._ids = ids
+        self.bos_id, self.eos_id, self.eot_id = ids.get("bos"), ids.get("eos"), ids.get("eot")
+        self.pad_id = ids.get("pad")
+        self._attrs = attrs
+        self.token_types = [TYPE_CONTROL if a & ATTR_CONTROL else TYPE_USER_DEFINED if a & ATTR_USER_DEFINED else
+                            TYPE_UNKNOWN if a & ATTR_UNKNOWN else TYPE_UNUSED if a & ATTR_UNUSED else
+                            TYPE_NORMAL if a & ATTR_NORMAL else TYPE_UNDEFINED for a in attrs]
+
+        # the special tokens split out of the text (cache_special_tokens): longest in bytes first
+        part = [i for i in range(n) if attrs[i] & _ATTR_PARTITION]
+        part.sort(key=lambda i: (-len(self.tokens[i].encode("utf-8", "surrogateescape")), i))
+        self._specials_all = [(self.tokens[i], i) for i in part]
+        self._specials_always = [(t, i) for t, i in self._specials_all if not attrs[i] & _ATTR_SPECIAL]
+        self.special_tokens = {t: i for t, i in self._specials_all}
+        self._special_re = self._scan_re(self._specials_all)
+        self._always_re = self._scan_re(self._specials_always)
+
+        self._cache: dict[str, tuple] = {}
+        self._pieces: list[bytes | None] = [None] * n
+
+    @staticmethod
+    def _scan_re(specials):
+        texts = [t for t, _ in specials]
+        if not texts or _overlapping(texts):
+            return None
+        return re.compile("|".join(map(re.escape, texts)))
+
+    def __len__(self) -> int:
+        return self.n_vocab
+
+    def __repr__(self) -> str:
+        return (f"Qwen4Tokenizer(pre={self.pre!r}, n_vocab={self.n_vocab}, n_merges={len(self.merges)}, "
+                f"specials={len(self._specials_all)}{', ' + self.source if self.source else ''})")
+
+    # -- loading ---------------------------------------------------------------------------------------------------
+    @classmethod
+    def from_gguf(cls, path) -> "Qwen4Tokenizer":
+        """The vocabulary of a GGUF file (only its key/value section is read)."""
+        md = read_gguf_metadata(path, ("tokenizer.",))
+        missing = [k for k in ("tokenizer.ggml.model", "tokenizer.ggml.tokens") if k not in md]
+        if missing:
+            raise ValueError(f"{path}: no tokenizer in this GGUF (missing {', '.join(missing)})")
+        return cls(md["tokenizer.ggml.tokens"], md.get("tokenizer.ggml.token_type"),
+                   md.get("tokenizer.ggml.merges") or (), md.get("tokenizer.ggml.pre", "default"), md,
+                   source=os.fspath(path))
+
+    @classmethod
+    def from_hf_dir(cls, path) -> "Qwen4Tokenizer":
+        """A Hugging Face tokenizer directory, as the qwen4exp converter turns it into a GGUF: tokenizer.json at the
+        root, else in tokenizer-compat/; pre "qwen4" when its model has ignore_merges, else "qwen35" (the
+        directory is taken to hold a Qwen3.5-family tokenizer: the converter's hash check is not repeated)."""
+        root = Path(path)
+        tdir = root if (root / "tokenizer.json").is_file() else root / "tokenizer-compat"
+        if not (tdir / "tokenizer.json").is_file():
+            raise FileNotFoundError(f"{root}: no tokenizer.json (nor tokenizer-compat/tokenizer.json)")
+        tj = _read_json(tdir / "tokenizer.json")
+        model = tj.get("model") or {}
+        if not isinstance(model, dict) or model.get("type") != "BPE":
+            raise ValueError(f"{tdir / 'tokenizer.json'}: not a BPE tokenizer")
+        pre = "qwen4" if model.get("ignore_merges") else "qwen35"
+        added = [a for a in (tj.get("added_tokens") or []) if isinstance(a, dict) and "id" in a]
+        vocab = dict(model.get("vocab") or {})
+        for a in added:
+            vocab[a["content"]] = a["id"]
+        reverse = {i: t for t, i in vocab.items()}
+        hp = _read_json(root / "config.json") if (root / "config.json").is_file() else {}
+        if isinstance(hp.get("text_config"), dict):
+            hp = {**hp, **hp["text_config"]}
+        n = int(hp.get("vocab_size") or (max(reverse) + 1 if reverse else 0))
+        if reverse and max(reverse) >= n:
+            raise ValueError(f"{root}: token id {max(reverse)} is outside vocab_size {n}")
+        added_by_id = {a["id"]: a for a in added}
+        added_text = {a["content"] for a in added}
+        tokens, types = [], []
+        for i in range(n):
+            t = reverse.get(i)
+            if t is None:
+                tokens.append(f"[PAD{i}]")
+                types.append(TYPE_UNUSED)
+            elif t in added_text and i in added_by_id:
+                if added_by_id[i].get("special") or _looks_special(t):
+                    types.append(TYPE_CONTROL)
+                else:
+                    t = t.replace("▁", " ")
+                    types.append(TYPE_USER_DEFINED)
+                tokens.append(t)
+            else:
+                tokens.append(t)
+                types.append(TYPE_NORMAL)
+        meta, template = _hf_special_vocab(tdir, tj, added)
+        meta["tokenizer.ggml.model"] = "gpt2"
+        return cls(tokens, types, meta.pop("merges"), pre, meta, template, source=os.fspath(root))
+
+    @classmethod
+    def from_pack_dir(cls, path) -> "Qwen4Tokenizer":
+        """A Maya pack's tokenizer/ directory: vocab.json {text: id}, merges.txt, token_type.json and tokenizer.json
+        (the pack's facts: pre, special_ids by GGUF key, add_bos_token, ...); chat_template.jinja if there."""
+        t = Path(path)
+        vocab = _read_json(t / "vocab.json")
+        tokens = [None] * len(vocab)
+        for s, i in vocab.items():
+            if not 0 <= i < len(tokens) or tokens[i] is not None:
+                raise ValueError(f"{t / 'vocab.json'}: ids are not 0..{len(tokens) - 1}")
+            tokens[i] = s
+        meta = _read_json(t / "tokenizer.json") if (t / "tokenizer.json").is_file() else {}
+        types = _read_json(t / "token_type.json") if (t / "token_type.json").is_file() else None
+        merges = (t / "merges.txt").read_text(encoding="utf-8").split("\n") if (t / "merges.txt").is_file() else []
+        kv = {k: v for k, v in (meta.get("special_ids") or {}).items() if k.startswith("tokenizer.")}
+        kv["tokenizer.ggml.add_bos_token"] = bool(meta.get("add_bos_token", False))
+        kv["tokenizer.ggml.add_eos_token"] = bool(meta.get("add_eos_token", False))
+        tpl = t / "chat_template.jinja"
+        return cls(tokens, types, [m for m in merges if m], meta.get("pre", "qwen35"), kv,
+                   tpl.read_text(encoding="utf-8") if tpl.is_file() else None, source=os.fspath(t))
+
+    # -- encoding --------------------------------------------------------------------------------------------------
+    def encode(self, text: str, parse_special: bool = False, plain=(), add_special: bool = False) -> list[int]:
+        """llama_tokenize(text, add_special, parse_special).  `plain`: (start, end) character spans of `text` in
+        which no special token starts (text a user typed: it stays text even where it spells one).  add_special:
+        the vocabulary's BOS / EOS where tokenizer.ggml.add_bos_token / add_eos_token ask for them."""
+        out = []
+        if add_special and self.add_bos:
+            if self.bos_id is None:
+                raise ValueError("add_bos_token is set but the vocabulary has no BOS token")
+            out.append(self.bos_id)
+        if text:
+            out += self._encode_text(text, parse_special, plain, exact=False)
+        if add_special and self.add_eos:
+            if self.eos_id is None:
+                raise ValueError("add_eos_token is set but the vocabulary has no EOS token")
+            out.append(self.eos_id)
+        return out
+
+    def _encode_text(self, text, parse_special, plain, exact):
+        specials = self._specials_all if parse_special else self._specials_always
+        if not specials:
+            return self._encode_segment(text)
+        pat = self._special_re if parse_special else self._always_re
+        if pat is not None and not exact:
+            return self._encode_matching(text, pat, plain)
+        return self._encode_partition(text, specials, plain)
+
+    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
+        """The special tokens the regex finds left to right (one skipped where a `plain` span holds its start: the
+        scan goes on after it), the text between them encoded alone - the loop PromptMemo repeats."""
+        out, pos, ids = [], 0, self.special_tokens
+        it = iter(sorted(plain))
+        upcoming = next(it, None)
+        plain_end = 0
+        for m in pat.finditer(text):
+            start = m.start()
+            while upcoming is not None and upcoming[0] <= start:
+                plain_end = max(plain_end, upcoming[1])
+                upcoming = next(it, None)
+            if start < plain_end:
+                continue
+            if start > pos:
+                out += self._encode_segment(text[pos:start])
+            out.append(ids[m.group(0)])
+            pos = m.end()
+        if pos < len(text):
+            out += self._encode_segment(text[pos:])
+        return out
+
+    def _encode_partition(self, text: str, specials, plain=()) -> list[int]:
+        """tokenizer_st_partition: each special token, longest first, splits every raw run at all its
+        non-overlapping occurrences (an occurrence starting inside a `plain` span stays text)."""
+        spans = _merged_spans(plain)
+        starts = [a for a, _ in spans]
+        frags: list = [(0, len(text))]
+        for s, tid in specials:
+            if s not in text:
+                continue
+            new = []
+            for f in frags:
+                if type(f) is int:
+                    new.append(f)
+                    continue
+                a, b = f
+                i = text.find(s, a, b)
+                while i >= 0:
+                    k = bisect.bisect_right(starts, i) - 1
+                    if k < 0 or i >= spans[k][1]:
+                        if i > a:
+                            new.append((a, i))
+                        new.append(tid)
+                        a = i + len(s)
+                    i = text.find(s, i + len(s), b)
+                if a < b:
+                    new.append((a, b))
+            frags = new
+        out = []
+        for f in frags:
+            if type(f) is int:
+                out.append(f)
+            else:
+                out += self._encode_segment(text[f[0]:f[1]])
+        return out
+
+    def _encode_segment(self, text: str) -> list[int]:
+        """Raw text (no special tokens) -> ids: the qwen35 split, then each piece through the byte map and the BPE
+        (remembered: a piece always encodes the same)."""
+        if not text:
+            return []
+        if text.isascii():
+            pieces = _SPLIT_RE.findall(text)
+        else:
+            chars, fix = class_fix()
+            if chars.isdisjoint(text):
+                pieces = _SPLIT_RE.findall(text)
+            else:
+                pieces = [text[m.start():m.end()] for m in _SPLIT_RE.finditer(text.translate(fix))]
+        cache = self._cache
+        get = cache.get
+        out = []
+        for p in pieces:
+            ids = get(p)
+            if ids is None:
+                ids = self._encode_piece(p)
+                if len(cache) >= self.CACHE_MAX:
+                    cache.clear()
+                cache[p] = ids
+            out += ids
+        return out
+
+    def _encode_piece(self, piece: str) -> tuple:
+        word = piece.encode("utf-8", "surrogatepass").decode("latin-1").translate(_TO_BYTE_LEVEL)
+        if self.ignore_merges:
+            tid = self.vocab.get(word)
+            if tid is not None:
+                return (tid,)
+        return tuple(self._bpe(word))
+
+    def _bpe(self, word: str) -> list[int]:
+        """llm_tokenizer_bpe_session: the pair of lowest (rank, left position) merges first; a pair whose
+        symbols changed since it was queued is skipped (their sizes no longer add up)."""
+        ranks, n = self._ranks, len(word)
+        syms = list(word)
+        if n > 1:
+            heap = []
+            for i in range(n - 1):
+                r = ranks.get(syms[i] + " " + syms[i + 1])
+                if r is not None:
+                    heap.append((r, i, i + 1, 2))
+            if heap:
+                heapq.heapify(heap)
+                lens = [1] * n
+                nxt = list(range(1, n + 1))
+                nxt[-1] = -1
+                prv = list(range(-1, n - 1))
+                pop, push = heapq.heappop, heapq.heappush
+                while heap:
+                    _, i, j, size = pop(heap)
+                    li, lj = lens[i], lens[j]
+                    if not li or not lj or li + lj != size:
+                        continue
+                    syms[i] += syms[j]
+                    syms[j] = ""
+                    lens[i], lens[j] = li + lj, 0
+                    k = nxt[j]
+                    nxt[i] = k
+                    if k >= 0:
+                        prv[k] = i
+                    p = prv[i]
+                    if p >= 0:
+                        r = ranks.get(syms[p] + " " + syms[i])
+                        if r is not None:
+                            push(heap, (r, p, i, lens[p] + lens[i]))
+                    if k >= 0:
+                        r = ranks.get(syms[i] + " " + syms[k])
+                        if r is not None:
+                            push(heap, (r, i, k, lens[i] + lens[k]))
+                syms = [s for s in syms if s]
+        out, vocab = [], self.vocab
+        for s in syms:
+            tid = vocab.get(s)
+            if tid is not None:
+                out.append(tid)
+                continue
+            for b in s.encode("utf-8"):         # not a token: the tokens of its single bytes, where they exist
+                tid = vocab.get(chr(b) if b < 0x80 else chr(0xDC00 + b))
+                if tid is not None:
+                    out.append(tid)
+        return out
+
+    # -- decoding --------------------------------------------------------------------------------------------------
+    def piece(self, tid: int, special: bool = True) -> bytes:
+        """llama_token_to_piece(tid, lstrip=0, special): the bytes the token stands for."""
+        if not 0 <= tid < self.n_vocab:
+            raise IndexError(f"token id {tid} is outside the vocabulary ({self.n_vocab})")
+        if not special and self._attrs[tid] & _ATTR_SPECIAL:
+            return b""
+        p = self._pieces[tid]
+        if p is None:
+            attr, text = self._attrs[tid], self.tokens[tid]
+            if attr & (_ATTR_SPECIAL | ATTR_USER_DEFINED):
+                p = text.encode("utf-8", "surrogateescape")
+            elif attr & ATTR_NORMAL:
+                p = _byte_level_decode(text)
+            else:                                   # unused, undefined
+                p = b""
+            self._pieces[tid] = p
+        return p
+
+    def token_bytes(self, tid: int) -> bytes:
+        """The bytes a token stands for in the output, special tokens as their text."""
+        return self.piece(int(tid), True)
+
+    def detokenize(self, ids, remove_special: bool = False, unparse_special: bool = True) -> bytes:
+        """llama_detokenize: the pieces joined (clean_spaces is off for qwen4 / qwen35); remove_special drops a
+        leading BOS / trailing EOS where add_bos / add_eos put them."""
+        ids = [int(t) for t in ids]
+        remove_space = self.add_space_prefix
+        if remove_special and self.add_bos and ids and ids[0] == self.bos_id:
+            remove_space = False
+            ids = ids[1:]
+        if remove_special and self.add_eos and ids and ids[-1] == self.eos_id:
+            ids = ids[:-1]
+        first = self.remove_first_space
+        out = []
+        for tid in ids:
+            p = self.piece(tid, unparse_special)
+            if (remove_space or first) and p[:1] == b" ":
+                p = p[1:]
+            remove_space = False
+            if unparse_special or not self._attrs[tid] & _ATTR_SPECIAL:
+                first = False
+            out.append(p)
+        return b"".join(out)
+
+    def decode(self, ids, errors: str = "replace", special: bool = True) -> str:
+        """The text of `ids` (special tokens as their text unless special=False)."""
+        return self.detokenize(ids, False, special).decode("utf-8", errors)
+
+    def incremental_decoder(self, special: bool = True, errors: str = "replace") -> "IncrementalDecoder":
+        return IncrementalDecoder(self, special, errors)
+
+
+class IncrementalDecoder:
+    """Text of a token stream as it grows: push(id) returns the text it completes.  An incomplete UTF-8 sequence
+    is held back until the token that completes it (an invalid one becomes U+FFFD, as decode() renders it);
+    flush() ends the stream.  The pushes' texts joined with flush() equal decode(ids)."""
+
+    def __init__(self, tok: Qwen4Tokenizer, special: bool = True, errors: str = "replace"):
+        self.tok, self.special = tok, special
+        self._dec = codecs.getincrementaldecoder("utf-8")(errors)
+
+    def push(self, tid: int) -> str:
+        return self._dec.decode(self.tok.piece(int(tid), self.special))
+
+    def extend(self, ids) -> str:
+        return "".join(self.push(t) for t in ids)
+
+    def pending(self) -> bytes:
+        """The bytes held back (the start of a character the next tokens complete)."""
+        return self._dec.getstate()[0]
+
+    def flush(self) -> str:
+        return self._dec.decode(b"", True)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# sources
+
+def _read_json(path: Path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _looks_special(text: str) -> bool:
+    """The converter's does_token_look_special."""
+    return (text in ("<pad>", "<mask>", "<2mass>", "[@BOS@]") or (text.startswith("<|") and text.endswith("|>"))
+            or (text.startswith("<｜") and text.endswith("｜>"))
+            or (text.startswith("<unused") and text.endswith(">")))
+
+
+def _hf_special_vocab(tdir: Path, tj: dict, added: list) -> tuple[dict, str | None]:
+    """gguf SpecialVocab on a tokenizer directory: merges, special token ids (tokenizer_config.json's tokens
+    looked up among the added tokens, then config.json's *_token_id), add_bos / add_eos, the chat template."""
+    meta: dict = {}
+    raw = (tj.get("model") or {}).get("merges") or []
+    if raw and isinstance(raw[0], list):
+        merges = [" ".join("".join("Ġ" if c == " " else c for c in part) for part in pair) for pair in raw]
+    elif raw:
+        merges = list(raw)
+    elif (tdir / "merges.txt").is_file():
+        merges = []
+        lines = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
+        for k, line in enumerate(lines):
+            line = line.strip()
+            if not line or (k == 0 and line.startswith("#")):
+                continue
+            parts = line.split(None, 3)
+            if len(parts) == 2:
+                merges.append(f"{parts[0]} {parts[1]}")
+    else:
+        merges = []
+    meta["merges"] = merges
+    cfg = _read_json(tdir / "tokenizer_config.json") if (tdir / "tokenizer_config.json").is_file() else None
+    tc = cfg or {}
+    bos, eos = tc.get("bos_token"), tc.get("eos_token")
+    if not bos and tc.get("cls_token") and cfg:
+        cfg["bos_token"] = bos = tc["cls_token"]
+    if not eos and tc.get("sep_token") and cfg:
+        cfg["eos_token"] = eos = tc["sep_token"]
+    content = (lambda e: e.get("content") if isinstance(e, dict) else e)
+    add: dict[str, bool] = {}
+    post = tj.get("post_processor") or {}
+    for proc in post.get("processors", [post]) if isinstance(post, dict) else ():
+        kind = proc.get("type")
+        if kind == "ByteLevel":
+            add.setdefault("bos", False)
+            add.setdefault("eos", False)
+        elif kind == "RobertaProcessing":
+            add.update(bos=True, eos=True)
+        elif kind == "TemplateProcessing":
+            single = proc.get("single") or []
+            if len(single) > 1:
+                first = (single[0].get("SpecialToken") or {}).get("id")
+                last = (single[-1].get("SpecialToken") or {}).get("id")
+                if first:
+                    add["bos"] = first in (content(bos), content(tc.get("cls_token")))
+                if last:
+                    add["eos"] = last == content(eos)
+    ids: dict[str, int] = {}
+    for typ in ("bos", "eos", "unk", "sep", "pad", "cls", "mask"):
+        flag = tc.get(f"add_{typ}_token")
+        if isinstance(flag, bool):
+            add.setdefault(typ, flag)
+        want = content(tc.get(f"{typ}_token"))
+        if isinstance(want, str):
+            tid = next((a.get("id") for a in added if a.get("content") == want), None)
+            if isinstance(tid, int) and tid >= 0 and typ not in ids:
+                ids[typ] = tid
+    if (tdir / "config.json").is_file():
+        c = _read_json(tdir / "config.json")
+        for typ in ("bos", "eos", "unk", "sep", "pad", "cls", "mask"):
+            tid = c.get(f"{typ}_token_id")
+            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0 and typ not in ids:
+                ids[typ] = tid
+    for typ, tid in ids.items():
+        meta[_HF_ID_KEYS[typ]] = tid
+    for typ in ("bos", "eos"):
+        if typ in add:
+            meta[f"tokenizer.ggml.add_{typ}_token"] = add[typ]
+    template = tc.get("chat_template")
+    if (tdir / "chat_template.jinja").is_file():
+        template = (tdir / "chat_template.jinja").read_text(encoding="utf-8")
+    elif (tdir / "chat_template.json").is_file():
+        template = _read_json(tdir / "chat_template.json").get("chat_template")
+    return meta, template if isinstance(template, str) else None
+
+
+def write_pack_dir(tok: Qwen4Tokenizer, out_dir) -> Path:
+    """A pack's tokenizer/ directory for `tok` (from_pack_dir reads it back the same): vocab.json, merges.txt,
+    token_type.json (the source's types), tokenizer.json with pre "qwen4" / "qwen35", chat_template.jinja."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    ascii_only = any("\ud800" <= c <= "\udfff" for t in tok.tokens for c in t)
+    (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tok.tokens)}, ensure_ascii=ascii_only),
+                                    encoding="utf-8")
+    (out / "merges.txt").write_text("\n".join(tok.merges), encoding="utf-8")
+    (out / "token_type.json").write_text(json.dumps(tok.file_token_types), encoding="utf-8")
+    meta = {"model": "gpt2", "pre": tok.pre, "vocab_size": tok.n_vocab, "n_merges": len(tok.merges),
+            "special_ids": dict(tok.special_ids), "add_bos_token": tok.add_bos, "add_eos_token": tok.add_eos,
+            "ignore_merges": tok.ignore_merges, "eog_ids": tok.eog_ids}
+    (out / "tokenizer.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    if tok.chat_template:
+        (out / "chat_template.jinja").write_text(tok.chat_template, encoding="utf-8")
+    return out
+
+
+def tokenizer_pre(path) -> str | None:
+    """The pre-tokenizer a tokenizer source names: a GGUF file's tokenizer.ggml.pre; a pack's tokenizer.json
+    "pre" (no tokenizer.json: "qwen35"); a Hugging Face tokenizer.json (root or tokenizer-compat/): "qwen4" with
+    ignore_merges, else "qwen35" for a BPE model; None when the path holds no tokenizer this module knows."""
+    p = Path(path)
+    if p.is_file():
+        with open(p, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+        return read_gguf_metadata(p, ("tokenizer.ggml.pre",)).get("tokenizer.ggml.pre")
+    if not p.is_dir():
+        return None
+    tj = p / "tokenizer.json"
+    if tj.is_file():
+        data = _read_json(tj)
+        if isinstance(data.get("model"), dict):
+            if data["model"].get("type") != "BPE":
+                return None
+            return "qwen4" if data["model"].get("ignore_merges") else "qwen35"
+        return data.get("pre", "qwen35")
+    if (p / "vocab.json").is_file():
+        return "qwen35"
+    if (p / "tokenizer-compat" / "tokenizer.json").is_file():
+        return tokenizer_pre(p / "tokenizer-compat")
+    return None
+
+
+def load_tokenizer(path, fallback=None):
+    """The tokenizer for a GGUF file, a pack's tokenizer/ directory or a Hugging Face tokenizer directory.  Pre
+    "qwen4": Qwen4Tokenizer.  Anything else goes to `fallback(path)` when given (the server's existing tokenizer
+    module for the other families); without one a "qwen35" source is read here too, and others are refused."""
+    pre = tokenizer_pre(path)
+    if pre != "qwen4" and fallback is not None:
+        return fallback(path)
+    if pre not in PRE_TYPES:
+        raise ValueError(f"{path}: no qwen4 / qwen35 tokenizer here (pre {pre!r})")
+    p = Path(path)
+    if p.is_file():
+        return Qwen4Tokenizer.from_gguf(p)
+    tj = p / "tokenizer.json"
+    if (tj.is_file() and not isinstance(_read_json(tj).get("model"), dict)) or \
+            (not tj.is_file() and (p / "vocab.json").is_file()):
+        return Qwen4Tokenizer.from_pack_dir(p)
+    return Qwen4Tokenizer.from_hf_dir(p)
