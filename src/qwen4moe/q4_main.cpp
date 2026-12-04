@@ -11,6 +11,7 @@
 #include "q4_backend.h"
 #include "q4_cal.h"
 #include "q4_check.h"
+#include "q4_dev.h"  // make_gpu_backend (linked when Q4_WITH_CUDA or Q4_WITH_HIP)
 #include "q4_draft.h"
 #include "q4_draft_cal.h"
 #include "q4_gguf.h"
@@ -856,7 +857,34 @@ int run(int argc, char ** argv) {
     if (a.model.empty()) {
         return fail("--model <file.gguf> is needed", 2);
     }
-    if (a.backend != "cpu") {
+#if defined(Q4_WITH_CUDA)
+    const std::string gpu_name = "cuda";
+#elif defined(Q4_WITH_HIP)
+    const std::string gpu_name = "hip";
+#else
+    const std::string gpu_name;
+#endif
+    // the GPU backend of this build (q4_dev.h), or the CPU reference
+    const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp) {
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+        if (a.backend == gpu_name) {
+            q4::gpu_backend_options g;
+            g.n_ctx     = n_ctx;
+            g.n_seq_max = std::max(1, a.parallel);
+            g.kv_type   = a.kv;  // (the backend refuses a KV type it does not build yet)
+            g.mtp        = mtp;
+            g.repeatable = a.repeatable;  // the canonical paths only
+            return q4::make_gpu_backend(mm, g);
+        }
+#endif
+        q4::cpu_backend_options c;
+        c.n_threads = th;
+        c.n_ctx     = n_ctx;
+        c.n_seq_max = std::max(1, a.parallel);
+        c.mtp       = mtp;  // (the block runs over every input: only when it drafts)
+        return q4::make_cpu_backend(mm, c);
+    };
+    if (a.backend != "cpu" && a.backend != gpu_name) {
         return fail("the " + a.backend + " backend is not built into this maya-qwen4moe yet; --backend cpu runs the "
                     "CPU reference", 2);
     }
@@ -1070,14 +1098,7 @@ int run(int argc, char ** argv) {
                     (err.empty() ? strf("%zu lines are not ids of the vocabulary (left out)", skipped) : err));
             }
         }
-        const q4::backend_factory make = [&](bool mtp) {
-            q4::cpu_backend_options mo;
-            mo.n_threads = threads;
-            mo.n_ctx     = ctx;
-            mo.n_seq_max = 1;
-            mo.mtp       = mtp;
-            return q4::make_cpu_backend(*m, mo);
-        };
+        const q4::backend_factory make = [&](bool mtp) { return make_backend(*m, threads, ctx, mtp); };
         dc = q4::choose_drafting(rq, make, std::cerr);
         std::cerr.flush();
     }
@@ -1085,12 +1106,7 @@ int run(int argc, char ** argv) {
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
-        q4::cpu_backend_options co;
-        co.n_threads = threads;
-        co.n_ctx     = ctx;
-        co.n_seq_max = std::max(1, a.parallel);
-        co.mtp       = dc.mtp;  // (the block runs over every input: only when it drafts)
-        be           = q4::make_cpu_backend(*m, co);
+        be = make_backend(*m, threads, ctx, dc.mtp);  // (CPU: n_seq_max = --parallel, as before)
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
