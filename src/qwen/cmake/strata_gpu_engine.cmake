@@ -315,7 +315,8 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(maya_qwen_engine STATIC core/layer.cpp core/session.cpp core/expert_source.cpp core/remote_experts.cpp
     core/remote_expert_opt.cu
-    core/expert_cache.cpp core/native_head.cpp core/native_dense.cpp core/verify.cpp core/mtp.cpp core/dflash2.cpp
+    core/expert_cache.cpp core/native_head.cpp core/native_dense.cpp core/lora_adapter.cpp
+    core/verify.cpp core/mtp.cpp core/dflash2.cpp
     core/conversation_snapshot.cpp core/conversation_state.cpp core/conversation_memory.cpp core/peer_experts.cpp
     core/arch_defaults.cpp core/nv_defaults.cpp core/vmm.cpp core/conversation_file.cpp)
   target_include_directories(maya_qwen_engine PUBLIC ${MAYA_QWEN_INCLUDE_ROOT})
@@ -404,6 +405,11 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     target_link_libraries(native_dense_ple_key_test PRIVATE maya_qwen_engine)
     add_test(NAME native_dense_ple_key_test COMMAND native_dense_ple_key_test)
     set_tests_properties(native_dense_ple_key_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # --lora: which adapters NativeDense takes, and on a device the merged Q8_0 it serves and its pricing
+    add_executable(native_dense_lora_test tests/core/native_dense_lora_test.cpp)
+    target_link_libraries(native_dense_lora_test PRIVATE maya_qwen_engine)
+    add_test(NAME native_dense_lora_test COMMAND native_dense_lora_test)
+    set_tests_properties(native_dense_lora_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # a layer split prices a later stage's projections (with the Q8_0 hyper-connection rows) as `load` allocates them
     add_executable(native_dense_price_test tests/core/native_dense_price_test.cpp)
     target_link_libraries(native_dense_price_test PRIVATE maya_qwen_engine)

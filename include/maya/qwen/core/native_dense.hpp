@@ -8,6 +8,7 @@
 namespace maya::qwen::core {
 class WeightTable;
 struct WeightRef;
+class LoraAdapter;
 
 // Experimental GDN/QSA/shared-expert projection overrides. Upload unchanged native GGUF
 // blocks once, then attach them to the matching canonical WeightRef. Unsupported
@@ -36,6 +37,10 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// --lora: the adapter `load` merges into the projections it names, served as Q8_0 (nullptr: none).  Process-wide.
+    static void set_lora(const LoraAdapter* adapter);
+    /// Whether each pair names a projection `load` serves from these shards, of its shape and a type the merge reads.
+    static bool lora_targets(const std::vector<std::string>& shards, const LoraAdapter& adapter, std::string& err);
     /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
     /// filters, each matrix rounded up to the granule cudaMalloc backs it with (with STRATA_HC_Q8 the Q8_0
     /// hyper-connection rows `load` copies too) - reading the GGUF headers and `table`

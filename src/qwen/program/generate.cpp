@@ -127,6 +127,7 @@
 #if defined(MAYA_QWEN_PREFILL_MMQ)
 #include "maya/qwen/prefill/moe_mmq.hpp"
 #endif
+#include "maya/qwen/core/lora_adapter.hpp"
 #include "maya/qwen/core/native_dense.hpp"
 #include "maya/qwen/program/adapt_decay.hpp"
 #include "maya/qwen/program/batch_read.hpp"
@@ -1227,6 +1228,9 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// --lora FILE / --lora-scaled FILE:SCALE: a llama.cpp LoRA adapter merged into the projections it names at load
+    std::string lora_file;
+    float lora_scale = 1.0f;
 #ifdef MAYA_QWEN_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
@@ -1417,6 +1421,10 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --lora FILE          a llama.cpp LoRA adapter GGUF, merged at load into the native projections it\n"
+                 "                       names, which are then served as Q8_0 (needs --native)\n"
+                 "  --lora-scaled FILE:SCALE  the same at SCALE (default 1; the adapter's alpha / rank\n"
+                 "                       applies on top)\n"
 #ifdef MAYA_QWEN_WITH_LOOP
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
@@ -4368,6 +4376,27 @@ int main(int argc, char** argv) {
                 o.cvec_files.push_back({item.substr(0, colon), sc});
             }
         }
+        else if (a == "--lora" || a == "--lora-scaled") {
+            const bool scaled = a == "--lora-scaled";
+            std::string item = next(scaled ? "--lora-scaled" : "--lora");
+            if (!o.lora_file.empty()) {
+                std::fprintf(stderr, "%s: one adapter at a time (already %s)\n", scaled ? "--lora-scaled" : "--lora",
+                             o.lora_file.c_str());
+                return 2;
+            }
+            if (scaled) {   // FILE:SCALE, split at the last colon like --control-vector-scaled
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                    std::fprintf(stderr, "--lora-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    return 2;
+                }
+                o.lora_scale = sc;
+                item.resize(colon);
+            }
+            o.lora_file = item;
+        }
         else if (a == "--control-vector-layer-range") {
             o.cvec_first = std::atoi(next("--control-vector-layer-range"));
             o.cvec_last = std::atoi(next("--control-vector-layer-range"));
@@ -5423,6 +5452,30 @@ int main(int argc, char** argv) {
 #endif
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    // --lora: the adapter, checked against the projections it names before any weight loads
+    maya::qwen::core::LoraAdapter lora;
+    if (!o.lora_file.empty()) {
+        if (o.native_dense_gguf.empty()) {
+            std::fprintf(stderr, "strata generate: --lora is merged into the native projections: it needs --native\n");
+            return 2;
+        }
+        std::string arch, lerr;
+        try {
+            maya::qwen::GgufFile first(o.native_dense_gguf.front());
+            if (const auto* v = first.get("general.architecture")) arch = v->s;
+        } catch (const std::exception& e) {
+            lerr = std::string("--lora: ") + e.what();
+        }
+        if (!lerr.empty() || !lora.open(o.lora_file, arch, o.lora_scale, lerr) ||
+            !maya::qwen::core::NativeDense::lora_targets(o.native_dense_gguf, lora, lerr)) {
+            std::fprintf(stderr, "strata generate: %s\n", lerr.c_str());
+            return 2;
+        }
+        maya::qwen::core::NativeDense::set_lora(&lora);
+        std::fprintf(stderr, "strata generate: LoRA %s: %zu projections, merged at load and served as Q8_0 "
+                             "(scale %g)\n",
+                     o.lora_file.c_str(), lora.pairs().size(), (double) o.lora_scale);
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -14456,6 +14509,7 @@ int main(int argc, char** argv) {
                 in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<maya::qwen::core::SessionModelFile> files = maya::qwen::core::session_model_inputs(in);
+                if (!o.lora_file.empty()) files.push_back({"lora adapter", o.lora_file});
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
                 if (!o.pack.empty()) {
                     for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
@@ -14505,6 +14559,11 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                if (!o.lora_file.empty()) {   // --lora: its scale (the file is a model input)
+                    int32_t bits = 0;
+                    std::memcpy(&bits, &o.lora_scale, sizeof bits);
+                    c.switches.push_back({"lora_scale_bits", bits});
+                }
 #ifdef MAYA_QWEN_WITH_LOOP
                 if (maya::qwen::kernels::loop_adapter().loaded()) {
                     const auto& lad = maya::qwen::kernels::loop_adapter();
