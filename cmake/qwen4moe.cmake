@@ -63,10 +63,10 @@ if(MAYA_QWEN4MOE)
   # each with its own instruction-set flags (nothing else is); the dispatcher enters them only on a CPU, and an OS,
   # that runs them (CPUID + XGETBV). VNNI is never a file flag: the kernels that use it carry a target attribute and are
   # registered only when CPUID reports it; Q4_CPU_CC_* tell those files that the compiler can build them.
-  option(MAYA_Q4_CPU_SIMD "Build the AVX2 and AVX-512 kernels of the qwen4moe CPU lane (x86-64)" ON)
+  option(Q4_CPU_SIMD "Build the AVX2 and AVX-512 kernels of the qwen4moe CPU lane (x86-64)" ON)
   target_sources(q4_core PRIVATE "${_q4_src}/cpu/q4_cpu.cpp")
   set(_q4_cpu_x86_64 OFF)
-  if(MAYA_Q4_CPU_SIMD)
+  if(Q4_CPU_SIMD)
     if(MSVC)
       if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^[xX]64$")
         set(_q4_cpu_x86_64 ON)
@@ -237,8 +237,7 @@ if(MAYA_QWEN4MOE)
         target_compile_options(q4_test_cpu_lane PRIVATE -ffp-contract=off)  # its reference sums round as q4_ref's
       endif()
       foreach(_l generic avx2 avx512 off)
-        add_test(NAME q4_test_cpu_lane_env_${_l} COMMAND q4_test_cpu_lane --override WORKING_DIRECTORY "${_q4_root}")
-        set_tests_properties(q4_test_cpu_lane_env_${_l} PROPERTIES ENVIRONMENT "MAYA_Q4_CPU_LANE=${_l}")
+        add_test(NAME q4_test_cpu_lane_env_${_l} COMMAND q4_test_cpu_lane --override=${_l} WORKING_DIRECTORY "${_q4_root}")
       endforeach()
       # one test per weight type, named after it, on every lane the CPU runs (q4_test_cpu_lane runs them all too)
       foreach(_t F32 F16 BF16 Q8_0 Q5_1 IQ4_NL Q4_K Q5_K Q6_K IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M)

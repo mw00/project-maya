@@ -136,7 +136,7 @@ The values are case-insensitive.
 
 - `q4_cpu.cpp` is part of `q4_core` everywhere and uses its flags (`-Wall -Wextra -ffp-contract=off`, or
   `/W4 /permissive-`).
-- The two ISA files are added only on x86-64 (`MAYA_Q4_CPU_SIMD`, ON by default), each with its own flags:
+- The two ISA files are added only on x86-64 (`Q4_CPU_SIMD`, ON by default), each with its own flags:
 
 | Compiler | `q4_cpu_avx2.cpp` | `q4_cpu_avx512.cpp` | VNNI |
 |---|---|---|---|
@@ -146,7 +146,7 @@ The values are case-insensitive.
 | MinGW GCC | as GCC, plus `-Wa,-muse-unaligned-vector-move` when the assembler supports it | same | as GCC |
 
 - `Q4_CPU_HAVE_AVX2=1` and `Q4_CPU_HAVE_AVX512=1` are defined on `q4_cpu.cpp` only when the ISA files are built. On
-  aarch64, ppc64le, or with `-DMAYA_Q4_CPU_SIMD=OFF`, only the generic lane exists.
+  aarch64, ppc64le, or with `-DQ4_CPU_SIMD=OFF`, only the generic lane exists.
 - x86-64 is detected from `CMAKE_CXX_COMPILER_ARCHITECTURE_ID` for MSVC and from `CMAKE_SYSTEM_PROCESSOR` otherwise
   (not on an arm64 macOS build).
 - About the MinGW flag: GCC on Windows cannot always align the stack for 32- and 64-byte spills, so the assembler is

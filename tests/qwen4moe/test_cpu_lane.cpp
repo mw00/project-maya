@@ -1124,8 +1124,17 @@ int main(int argc, char ** argv) {
         if (a == "--override") {
             return run_override();
         }
+        if (a.rfind("--override=", 0) == 0) {  // ctest's form: the variable set here, before the dispatcher's first use
+            const std::string v = a.substr(11);
+#ifdef _WIN32
+            _putenv_s("MAYA_Q4_CPU_LANE", v.c_str());
+#else
+            setenv("MAYA_Q4_CPU_LANE", v.c_str(), 1);
+#endif
+            return run_override();
+        }
         if (a == "--help" || a == "-h") {
-            std::printf("usage: q4_test_cpu_lane [--override] [part ...]   parts: lanes quant F32 ... IQ1_M scalar moe "
+            std::printf("usage: q4_test_cpu_lane [--override[=LANE]] [part ...]   parts: lanes quant F32 ... IQ1_M scalar moe "
                         "models\n");
             return 0;
         }

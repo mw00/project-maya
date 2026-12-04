@@ -38,13 +38,20 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# Maya's quant table (tools/maya_quants.py) is handed in by the Maya side: maya_quants registers itself here when it
+# is imported (use_names), so this module imports nothing of Maya's (clean room, plan section 4).
+_NAMES = None
+
+
+def use_names(table) -> None:
+    """Maya's quant table (tools/maya_quants.py): its names win where it knows the family."""
+    global _NAMES
+    _NAMES = table
+
+
 def _q():
-    """tools/maya_quants.py where it is on the path (maya.py's run, the tests), else None."""
-    try:
-        import maya_quants
-        return maya_quants
-    except ImportError:
-        return None
+    """Maya's quant table if the Maya side has handed it in (use_names), else None."""
+    return _NAMES
 
 
 FAMILY = "qwen4moe"                       # maya.py's family, the config's installer.family
@@ -57,7 +64,7 @@ REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 LICENSE = "Apache-2.0"
 # the download manifest (plan 8.1): every file the setup downloads, pinned by the repo's commit, size and sha256 -
 # tools/maya_quants.py's QWEN4_MANIFEST, the one name the setup and the Models page's catalog read it by
-MANIFEST = getattr(_q(), "QWEN4_MANIFEST", None) or ROOT / "tools" / "qwen4" / "download.json"
+MANIFEST = ROOT / "tools" / "qwen4" / "download.json"   # (tools/maya_quants.py QWEN4_MANIFEST names the same file)
 TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"   # the model's own template, when a GGUF has none
 PROFILE = ROOT / "data" / "expert-profile-qwen4moe.bin"         # the engine's starting expert profile, once shipped
 DIR = "maya-qwen4moe"                     # in the model folder: tokenizer/, the calibration file

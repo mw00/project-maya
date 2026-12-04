@@ -567,3 +567,13 @@ def glm53_quant(key) -> str | None:
         return None
     key = str(key)
     return key[len("GLM-5.3-"):] if key.lower().startswith("glm-5.3-") and len(key) > len("GLM-5.3-") else key
+
+
+# The Qwen4 engine's setup module imports nothing of Maya's (clean room): this table is handed to it here.
+try:
+    import qwen4moe_setup as _qwen4moe_setup
+except ImportError:                     # (tools/ not on the path: the setup module then uses its own names)
+    _qwen4moe_setup = None
+if _qwen4moe_setup is not None:
+    import sys as _sys
+    _qwen4moe_setup.use_names(_sys.modules[__name__])
