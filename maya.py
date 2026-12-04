@@ -12436,16 +12436,41 @@ def qwen_model_step(a, d: Path, quant: str = "q5_k_m", models: Path | None = Non
     return files
 
 
+def qwen4_pack_path(d: Path, files: list, quant: str) -> Path:
+    """Keep the original pack path when it belongs to these shards; use a separate path in shared directories."""
+    def recorded_files(pack: Path) -> set[str]:
+        stamped = {r["name"] for r in read_json(pack / PACK_SOURCES).get("files") or []}
+        source = read_json(pack / "compat-bf16.json").get("source")
+        if source:
+            shard = Path(source).name
+            if stamped and shard not in stamped:
+                fail(f"{pack}: the pack source records disagree ({shard} vs {', '.join(sorted(stamped))})",
+                     "use a separate --model-dir for this quant")
+            return stamped | {shard}
+        return stamped
+
+    names = {f.name for f in files}
+    pack = d / "pack"
+    recorded = recorded_files(pack)
+    if recorded and recorded <= names:
+        return pack
+    default_pack = quant == Q.QWEN4_QUANT or d.name == qwen_dir_name(quant)
+    if not recorded and default_pack and (not pack.exists() or (pack.is_dir() and not any(pack.iterdir()))):
+        return pack
+
+    pack = d / f"pack-{quant}"
+    foreign = recorded_files(pack) - names
+    if foreign:
+        fail(f"{pack}: the pack belongs to other model files ({', '.join(sorted(foreign))})",
+             "use a separate --model-dir for this quant")
+    return pack
+
+
 def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None,
                    quant: str = "q5_k_m") -> Path:
     """Build the native pack and its MTP drafter again when their tools or source files change."""
     step(6, "the pack (the engine's index of the model file) and the MTP drafter")
-    pack = d / "pack"
-    if quant in Q.QWEN4_MODEL_IDS and quant != Q.QWEN4_QUANT:
-        # A custom model directory may hold several quants, including an existing Q6 pack.
-        source = read_json(pack / "compat-bf16.json").get("source")
-        if d.name != qwen_dir_name(quant) or (source and Path(source).name != files[0].name):
-            pack = d / f"pack-{quant}"
+    pack = qwen4_pack_path(d, files, quant) if quant in Q.QWEN4_MODEL_IDS else d / "pack"
     tools = S.source_hash(QWEN_PACK_TOOLS)
     need = PACK_FILES + ("mtp/dense.txt", "mtp/dense.bin", "mtp/experts.bin", "mtp/geometry.gguf")
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
@@ -12686,9 +12711,11 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
         return None
     vd = d / "vision"
     if qwen4:
-        # A local copy of the Hub snapshot keeps the projector at its root, beside the quant's folder.
-        root = d.parent if d.name == quant.upper() else d
-        vd = next((p for p in (root / "vision", root) if all((p / n).is_file() for n in m["files"])), root / "vision")
+        candidates = [vd, d]
+        if d.name == quant.upper():
+            vd = d.parent / "vision"
+            candidates.extend((vd, d.parent))
+        vd = next((p for p in candidates if all((p / n).is_file() for n in m["files"])), vd)
     files = [vd / n for n in m["files"]]
     for f in files:
         if models is not None and file_incomplete(m, f):

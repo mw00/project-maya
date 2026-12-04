@@ -31,6 +31,20 @@ VARIANTS = {
 }
 
 
+def fake_pack_tool(argv, *, env):
+    out = Path(argv[argv.index("--out") + 1])
+    out.mkdir(parents=True, exist_ok=True)
+    if Path(argv[1]).name == "iq_pack.py":
+        pack_files = maya.PACK_FILES
+    else:
+        assert Path(argv[1]).name == "mtp_from_gguf.py"
+        pack_files = ("dense.txt", "dense.bin", "experts.bin", "geometry.gguf")
+    for f in pack_files:
+        p = out / f
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("fixture")
+
+
 class Qwen4Setup(unittest.TestCase):
     def test_pick_qwen4_next_to_qwen38(self):
         a = SimpleNamespace(model=None, gguf_dir=None, draft=None, model_dir=None, yes=False)
@@ -166,19 +180,10 @@ class Qwen4Setup(unittest.TestCase):
                 q6_before = {f: f.read_bytes() for f in (q6_cfg, q6_run, q6_index)}
 
                 def pack_tool(argv, *, env):
-                    src, out = Path(argv[argv.index("--gguf") + 1]), Path(argv[argv.index("--out") + 1])
-                    self.assertEqual(src, shard1)
-                    out.mkdir(parents=True, exist_ok=True)
+                    self.assertEqual(Path(argv[argv.index("--gguf") + 1]), shard1)
                     if Path(argv[1]).name == "iq_pack.py":
                         self.assertIn("--compat-bf16", argv)
-                        pack_files = maya.PACK_FILES
-                    else:
-                        self.assertEqual(Path(argv[1]).name, "mtp_from_gguf.py")
-                        pack_files = ("dense.txt", "dense.bin", "experts.bin", "geometry.gguf")
-                    for f in pack_files:
-                        p = out / f
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        p.write_text("fixture")
+                    fake_pack_tool(argv, env=env)
 
                 geometry = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1, "qwen4exp.expert_count": 256}
                 pc = {"gpus": [{"index": 2, "vram_gb": 24}], "backend": "cuda"}
@@ -224,6 +229,93 @@ class Qwen4Setup(unittest.TestCase):
                 description = models.describe(p, None)
                 self.assertEqual((description["shown"], description["quant"]), ("Qwen4-35B-A3B", f"unsloth {folder}"))
                 self.assertEqual(description["contexts"], maya.Q.QWEN4_CONTEXTS)
+
+    def test_q6_repack_does_not_replace_q8_pack_in_shared_model_dir(self):
+        q8 = "ud-q8_k_xl"
+        for record in ("compat-bf16.json", maya.PACK_SOURCES):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                directory = root / "Qwen4-35B-A3B-UD-Q8_K_XL"
+                q8_pack = directory / "pack"
+                q8_pack.mkdir(parents=True)
+                q6_files = [directory / name for name in SHARDS]
+                q8_files = [directory / name for name in maya.qwen_entry(q8)["files"]]
+                for f in q6_files + q8_files:
+                    f.touch()
+                q8_index = q8_pack / "index.txt"
+                q8_index.write_text("Q8 index")
+                if record == maya.PACK_SOURCES:
+                    maya.stamp_pack(q8_pack, q8_files)
+                else:
+                    (q8_pack / record).write_text(json.dumps({"source": str(q8_files[0])}))
+                original = {f: f.read_bytes() for f in q8_pack.iterdir()}
+
+                with patch.object(maya, "run", side_effect=fake_pack_tool):
+                    pack = maya.qwen_pack_step(SimpleNamespace(repack=True), directory, q6_files, root, quant=KEY)
+                self.assertEqual(pack, directory / f"pack-{KEY}")
+                self.assertEqual({f: f.read_bytes() for f in q8_pack.iterdir()}, original)
+
+    def test_qwen4_can_resume_its_own_canonical_partial_pack(self):
+        quant = "ud-q8_k_xl"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "Qwen4-35B-A3B-UD-Q8_K_XL"
+            pack = directory / "pack"
+            pack.mkdir(parents=True)
+            files = [directory / name for name in maya.qwen_entry(quant)["files"]]
+            for f in files:
+                f.touch()
+            (pack / "compat-bf16.json").write_text(json.dumps({"source": str(files[0])}))
+            with patch.object(maya, "run", side_effect=fake_pack_tool):
+                result = maya.qwen_pack_step(SimpleNamespace(repack=False), directory, files, root, quant=quant)
+            self.assertEqual(result, pack)
+
+    def test_q6_keeps_legacy_pack_path_in_custom_model_dir(self):
+        for already_built in (False, True):
+            with self.subTest(already_built=already_built), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                files = [root / name for name in SHARDS]
+                for f in files:
+                    f.touch()
+                pack = root / "pack"
+                if already_built:
+                    pack.mkdir()
+                    maya.stamp_pack(pack, files)
+                with patch.object(maya, "run", side_effect=fake_pack_tool):
+                    result = maya.qwen_pack_step(SimpleNamespace(repack=True), root, files, root, quant=KEY)
+                self.assertEqual(result, pack)
+
+    def test_qwen4_repack_refuses_fallback_owned_by_another_quant(self):
+        quant = "ud-q8_k_xl"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fallback = root / f"pack-{quant}"
+            fallback.mkdir()
+            source = fallback / "compat-bf16.json"
+            old = json.dumps({"source": str(root / SHARDS[0])})
+            source.write_text(old)
+            q8_files = [root / name for name in maya.qwen_entry(quant)["files"]]
+            for f in q8_files:
+                f.touch()
+            with patch.object(maya, "run", side_effect=fake_pack_tool) as run, self.assertRaises(SystemExit):
+                maya.qwen_pack_step(SimpleNamespace(repack=True), root, q8_files, root, quant=quant)
+            run.assert_not_called()
+            self.assertEqual(source.read_text(), old)
+
+    def test_qwen4_repack_refuses_disagreeing_pack_source_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pack = root / "pack"
+            pack.mkdir()
+            q6_files = [root / name for name in SHARDS]
+            for f in q6_files:
+                f.touch()
+            maya.stamp_pack(pack, q6_files)
+            q8_shard1 = next(iter(maya.qwen_entry("ud-q8_k_xl")["files"]))
+            (pack / "compat-bf16.json").write_text(json.dumps({"source": str(root / q8_shard1)}))
+            with patch.object(maya, "run", side_effect=fake_pack_tool) as run, self.assertRaises(SystemExit):
+                maya.qwen_pack_step(SimpleNamespace(repack=True), root, q6_files, root, quant=KEY)
+            run.assert_not_called()
 
     def test_config_uses_its_own_defaults(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -276,3 +368,26 @@ class Qwen4Setup(unittest.TestCase):
                 vision = maya.qwen_vision_step(a, {}, {}, root, root, files[0], quant=KEY)
                 self.assertEqual(vision["mmproj"], str(root / PROJECTOR))
                 self.assertNotIn("model", vision)
+
+    def test_explicit_quant_folder_uses_projector_from_direct_or_snapshot_layout(self):
+        quant = "ud-q8_k_xl"
+        for local, in_vision in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(local=local, in_vision=in_vision), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                shards = root / "UD-Q8_K_XL"
+                shards.mkdir()
+                base = shards if local else root
+                projector = (base / "vision" if in_vision else base) / PROJECTOR
+                projector.parent.mkdir(exist_ok=True)
+                projector.touch()
+                if local:
+                    (root / PROJECTOR).touch()
+                shard1 = shards / next(iter(maya.qwen_entry(quant)["files"]))
+                a = SimpleNamespace(no_vision=False)
+                with patch.object(maya, "file_incomplete", side_effect=lambda m, p: not p.is_file()), \
+                        patch.object(maya, "sha256_checked", return_value=True) as verify, \
+                        patch.object(maya, "vision_encoder_ready", return_value=True), \
+                        patch.object(maya, "offer_download", side_effect=AssertionError("unexpected download")):
+                    vision = maya.qwen_vision_step(a, {}, {}, root, shards, shard1, quant=quant)
+                self.assertEqual(vision["mmproj"], str(projector))
+                verify.assert_called_once_with(projector, PROJECTOR_SHA)

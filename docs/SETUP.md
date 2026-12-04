@@ -26,9 +26,10 @@ It first asks which model to set up:
   table. The optional `mmproj-F16.gguf` (0.90 GB) supplies 2,048-wide image embeddings; `--no-vision` skips it.
   Setup verifies sizes and SHA-256 hashes from [`tools/qwen/download_qwen4.json`](../tools/qwen/download_qwen4.json).
   For existing files, pass `--model-dir DIR` with the shards directly in `DIR` or in `DIR/UD-Q*_K_XL/` for the
-  selected quant, and put the projector at `DIR/mmproj-F16.gguf` or `DIR/vision/mmproj-F16.gguf`.
-  The pack normally goes in `DIR/pack/`; Q4 and Q8 use `DIR/pack-<lowercase-quant>/` in a custom folder not named
-  for that preset, so their packs can coexist with Q6 in the same snapshot.
+  selected quant. Setup looks for `mmproj-F16.gguf` in `DIR/vision/` and `DIR/`. If `DIR` is the quant's snapshot
+  subfolder, setup also checks the snapshot root and its `vision/` folder.
+  The pack normally goes in `DIR/pack/`. Maya uses `DIR/pack-<lowercase-quant>/` if `DIR/pack/` already
+  belongs to another quant, or for a new Q4 or Q8 pack outside its default model folder.
   Auto-prefill and layer split both need `--expert-profile`: setup generates a neutral, round-robin
   `expert-profile.bin` in the pack using shard 1's **40 decoder layers × 256 experts**, excluding the MTP layer.
   To calibrate it for a workload, use the engine's `--dump-routing TRACE` and
