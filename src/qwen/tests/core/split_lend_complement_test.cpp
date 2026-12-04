@@ -1,0 +1,323 @@
+// The resident RAM mode with a layer split: the compact copy holds the experts no stage's cache holds AND each
+// stage's LEND REGION - the experts in the cache slots the prompt path borrows - so a prompt streams the
+// borrowed experts from RAM instead of reading the model files through page faults.  Runs on a CPU-only
+// PC: the device calls are wrapped at the link (`--wrap` in CMakeLists.txt, conversation_transfer_test's
+// pattern), the memory is ordinary memory, and `pin = false` keeps the copy pageable.
+#include "maya/qwen/core/expert_source.hpp"
+#include "maya/qwen/kernels/cpu/expert_layout.hpp"
+
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+// ---- the wrapped device calls: memory is ordinary memory and every operation completes at once.
+extern "C" cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
+    *p = std::malloc(n);
+    return *p ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+extern "C" cudaError_t __wrap_cudaFree(void* p) { std::free(p); return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaMemset(void* d, int v, size_t n) { std::memset(d, v, n); return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
+    std::memcpy(d, s, n);
+    return cudaSuccess;
+}
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t st) {
+    std::memcpy(d, s, n);
+    return cudaSuccess;
+}
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t st) { return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaDeviceSynchronize(void) { return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaGetLastError(void) { return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaSetDevice(int d) { return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_b, size_t* total_b) {
+    *free_b = 64ull << 30;
+    *total_b = 128ull << 30;
+    return cudaSuccess;
+}
+extern "C" cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned f) {
+    *p = std::malloc(n);
+    return *p ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+extern "C" cudaError_t __wrap_cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int64_t kLayers = 2;      // stage 0 owns layer 0, stage 1 owns layer 1 (the split's `claimed` layers)
+constexpr int64_t kExperts = 4;
+
+void require(bool ok, const std::string& message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+struct TempDirectory {
+    fs::path path;
+
+    explicit TempDirectory(const fs::path& base = fs::temp_directory_path()) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = base / ("strata-split-lend-test-" + std::to_string(stamp));
+        fs::create_directories(path);
+    }
+
+    ~TempDirectory() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+};
+
+const uint8_t truth_byte(int64_t l, int64_t e, size_t i) {
+    return (uint8_t) ((i * 131u + (size_t) (l * kExperts + e) * 37u) ^ (i >> 8));
+}
+
+// one fully-built fixture: experts.bin written, the source open, both stage caches open with their
+// own layer's experts admitted and filled (highest slot = highest expert, as the
+// cache fills from slot 0 up)
+struct Rig {
+    std::vector<std::vector<uint8_t>> truth;   // [layer * kExperts + expert]
+    TempDirectory dir;
+    maya::qwen::core::FileExpertSource src;
+    maya::qwen::core::ExpertCache stage0, stage1;   // the two split stages' caches
+    size_t blob = 0;
+
+    explicit Rig(const char* tag) {
+        std::string err;
+        require(maya::qwen::kernels::cpu::expert_layout_load(dir.path.string(), kLayers, kExperts, err), err);
+        blob = (size_t) maya::qwen::kernels::cpu::BLOB;
+        truth.resize((size_t) kLayers * kExperts);
+        {
+            std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+            for (int64_t l = 0; l < kLayers; ++l)
+                for (int64_t e = 0; e < kExperts; ++e) {
+                    std::vector<uint8_t>& t = truth[(size_t) l * kExperts + e];
+                    t.resize(blob);
+                    for (size_t i = 0; i < blob; ++i) t[i] = truth_byte(l, e, i);
+                    out.write((const char*) t.data(), (std::streamsize) blob);
+                }
+            require((bool) out, std::string(tag) + ": fixture write failed");
+        }
+        require(src.open(dir.path.string(), kLayers, kExperts, err), err);
+        // kExperts slots each: every layer of the stage, and the tail the prompt path borrows
+        require(stage0.open(kExperts, kLayers, kExperts, blob, err), err);
+        require(stage1.open(kExperts, kLayers, kExperts, blob, err), err);
+        for (int64_t e = 0; e < kExperts; ++e) {
+            const int32_t s0 = stage0.admit(0, e);
+            require(s0 >= 0 && stage0.fill_slot_blocking(s0, truth[(size_t) e].data(), err), err);
+            const int32_t s1 = stage1.admit(1, e);
+            require(s1 >= 0 && stage1.fill_slot_blocking(s1, truth[(size_t) kExperts + e].data(), err), err);
+        }
+    }
+
+    // every expert of stage 1's cache, the way generate hands the later stages to pin_cache_complement
+    std::vector<std::pair<int32_t, int32_t>> stage1_pairs() const {
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        for (int64_t e = 0; e < kExperts; ++e) pairs.emplace_back(1, (int32_t) e);
+        return pairs;
+    }
+};
+
+// both stage caches hold everything of their layer: the complement - the experts NO cache
+// holds - is empty, so before this feature the copy kept no bytes at all and every expert a prompt borrowed
+// came back through page faults from the mapped files.
+void test_split_lend_region_served_from_ram() {
+    Rig rig("split lend region");
+    std::string err;
+
+    // each stage lends its two highest slots to the prompt path: pairs listed highest slot first,
+    // as the borrowing takes them
+    rig.src.stage_lend_regions({{{0, 3}, {0, 2}}, {{1, 3}, {1, 2}}});
+    require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), -1, 0, 0), err);
+
+    require(rig.src.resident_bytes() == 4 * (uint64_t) rig.blob,
+            "the copy is the empty complement plus the two stages' lend regions");
+    require(rig.src.resident_lent_slots() == 4, "the copy reports both stages' lend regions");
+    for (int64_t l = 0; l < kLayers; ++l)
+        for (int64_t e = 0; e < kExperts; ++e) {
+            const bool in_a_cache = true;   // every pair is held by some stage's cache: none is in the complement
+            require(rig.src.has_resident(l, e) == (e >= 2), "the copy holds exactly the two stages' lent experts");
+        }
+
+    // the borrowed experts are served from the RAM copy: the lookup resolves into the copy, the bytes match
+    // the file's, and not one read touched the file source
+    std::vector<uint8_t> dst(rig.blob);
+    for (int64_t l = 0; l < kLayers; ++l)
+        for (int64_t e = 2; e < kExperts; ++e) {
+            require(rig.src.blob(l, e) == rig.src.resident_blob(l, e), "a lent expert is not served from the copy");
+            require(rig.src.copy_blob(l, e, dst.data()) &&
+                        dst == rig.truth[(size_t) l * kExperts + e],
+                    "the copy serves wrong bytes for a lent expert");
+        }
+    require(rig.src.file_reads() == 0 && rig.src.file_read_bytes() == 0,
+            "the prompt path's borrowed experts came from the file source, not the RAM copy");
+}
+
+// a --resident-budget-gib smaller than the regions: the copy keeps the bytes it can - the same budget
+// caps the region walk - and the experts past it keep the file fallback that reads the same bytes
+void test_split_lend_region_budget() {
+    Rig rig("split lend region budget");
+    std::string err;
+
+    rig.src.stage_lend_regions({{{0, 3}, {0, 2}}, {{1, 3}, {1, 2}}});
+    const uint64_t budget = 2 * (uint64_t) rig.blob;   // room for one stage's region, not both
+    require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), -1, 0, budget), err);
+
+    require(rig.src.resident_bytes() == budget, "the budget did not cap the stage lend regions");
+    require(rig.src.resident_lent_slots() == 2, "the clamped regions kept the wrong count");
+    require(rig.src.has_resident(0, 3) && rig.src.has_resident(0, 2), "the first stage's region was not kept");
+    require(!rig.src.has_resident(1, 3) && !rig.src.has_resident(1, 2), "bytes past the budget entered the copy");
+
+    std::vector<uint8_t> dst(rig.blob);
+    require(rig.src.copy_blob(0, 3, dst.data()) && dst == rig.truth[3], "wrong bytes from the region inside the cap");
+    require(rig.src.file_reads() == 0, "an expert the copy holds was read from the file");
+    require(rig.src.copy_blob(1, 3, dst.data()) && dst == rig.truth[kExperts + 3],
+            "the expert past the budget lost its file fallback");
+    require(rig.src.file_reads() == 0 && rig.src.file_read_bytes() == (uint64_t) rig.blob,
+            "the expert past the budget was served by the file source, exactly one blob read");
+}
+
+// the #848 shape, with no stage regions set: with the later stage's pairs handed over as
+// `additional_gpu_pairs` the copy keeps NOTHING (the complement is empty and the single lend region is off), so
+// this is the state that measured 3.7 GB of NVMe reads over one 73K-token prompt on 2026-10-06
+void test_split_without_regions_keeps_nothing() {
+    Rig rig("split without regions");
+    std::string err;
+
+    require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), -1, 0, 0), err);
+    require(rig.src.complement_ready(), "the empty complement did not complete");
+    require(rig.src.resident_bytes() == 0 && rig.src.resident_lent_slots() == 0,
+            "without stage regions the copy should hold no expert at all");
+    for (int64_t l = 0; l < kLayers; ++l)
+        for (int64_t e = 0; e < kExperts; ++e)
+            require(!rig.src.has_resident(l, e), "an expert neither in a cache's complement region entered the copy");
+}
+
+// #6583: under a --resident-budget-gib smaller than (complement + stage lend regions), the copy reserves
+// room for the borrowed stage lend regions before filling the coldest complement tail, so every borrowed
+// slot stays RAM-backed instead of reading from SSD on every prompt chunk.
+void test_split_lend_region_budget_with_complement() {
+    Rig rig("split lend region budget with complement");
+    std::string err;
+
+    // Rebuild stage0 and stage1 holding only 3 of the 4 experts per layer (e = 0,1,2), leaving (0,3) and (1,3)
+    // in the complement: rank puts (0,3) hot and (1,3) cold.
+    maya::qwen::core::ExpertCache s0, s1;
+    require(s0.open(3, kLayers, kExperts, rig.blob, err), err);
+    require(s1.open(3, kLayers, kExperts, rig.blob, err), err);
+    for (int64_t e = 0; e < 3; ++e) {
+        const int32_t a0 = s0.admit(0, e);
+        require(a0 >= 0 && s0.fill_slot_blocking(a0, rig.truth[(size_t) e].data(), err), err);
+        const int32_t a1 = s1.admit(1, e);
+        require(a1 >= 0 && s1.fill_slot_blocking(a1, rig.truth[(size_t) kExperts + e].data(), err), err);
+    }
+    std::vector<std::pair<int32_t, int32_t>> s1_pairs{{1, 0}, {1, 1}, {1, 2}};
+    std::vector<std::pair<int32_t, int32_t>> rank{{0, 3}, {1, 3}};
+
+    // Each stage borrows 2 slots (4 blobs total), plus 2 complement blobs = 6 blobs; budget is 5 blobs.
+    rig.src.stage_lend_regions({{{0, 2}, {0, 1}}, {{1, 2}, {1, 1}}});
+    const uint64_t budget = 5 * (uint64_t) rig.blob;
+    require(rig.src.pin_cache_complement(s0, err, false, s1_pairs, -1, 0, budget, &rank), err);
+
+    require(rig.src.resident_bytes() == budget, "copy did not fill the 5-blob budget");
+    require(rig.src.resident_lent_slots() == 4, "all 4 borrowed stage lend slots must be kept in RAM");
+    require(rig.src.has_resident(0, 2) && rig.src.has_resident(0, 1) &&
+            rig.src.has_resident(1, 2) && rig.src.has_resident(1, 1),
+            "borrowed lend slots were crowded out by the cold complement tail");
+    require(rig.src.has_resident(0, 3), "hottest complement expert should fit in the remaining 1 blob");
+    require(!rig.src.has_resident(1, 3), "coldest complement expert should be the one left on file fallback");
+}
+
+void set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+// #7089: the share of the lend regions the budget reserves before the complement: all by default, the setting changes it.
+void test_lend_reserve_percent_rule() {
+    using maya::qwen::core::detail::split_lend_reserve_percent;
+    std::string why;
+    require(split_lend_reserve_percent(nullptr, &why) == 100 && !why.empty(), "unset reserves all (#6583)");
+    require(split_lend_reserve_percent("") == 100, "empty reserves all");
+    require(split_lend_reserve_percent("auto") == 100, "auto is the default: all");
+    require(split_lend_reserve_percent("0") == 0, "0 reserves nothing (PR #7091)");
+    require(split_lend_reserve_percent("full") == 100, "full reserves all");
+    require(split_lend_reserve_percent("100") == 100, "100 reserves all");
+    require(split_lend_reserve_percent("25") == 25, "a percent is taken as given");
+    require(split_lend_reserve_percent("101") == 100, "an out-of-range number falls back to all");
+    require(split_lend_reserve_percent("-5") == 100, "a negative number falls back to all");
+    require(split_lend_reserve_percent("yes") == 100, "an unknown word falls back to all");
+}
+
+// #7089: the same fixture at the three reservations, budget 4 blobs, complement (0,3) hot + (1,3) cold, each stage lends 2 slots.
+//   all   : reserve 4 -> no complement, all 4 lent slots kept
+//   half  : reserve 2 (the first slot of each region) -> both complement experts, the two first slots, no more room
+//   none  : both complement experts first, then region 0 takes what is left: the stages are not balanced
+void run_percent(const char* setting, int64_t want_lent, bool c03, bool c13, bool l02, bool l01, bool l12, bool l11) {
+    Rig rig("split lend partial reservation");
+    std::string err;
+    maya::qwen::core::ExpertCache s0, s1;
+    require(s0.open(3, kLayers, kExperts, rig.blob, err), err);
+    require(s1.open(3, kLayers, kExperts, rig.blob, err), err);
+    for (int64_t e = 0; e < 3; ++e) {
+        const int32_t a0 = s0.admit(0, e);
+        require(a0 >= 0 && s0.fill_slot_blocking(a0, rig.truth[(size_t) e].data(), err), err);
+        const int32_t a1 = s1.admit(1, e);
+        require(a1 >= 0 && s1.fill_slot_blocking(a1, rig.truth[(size_t) kExperts + e].data(), err), err);
+    }
+    std::vector<std::pair<int32_t, int32_t>> s1_pairs{{1, 0}, {1, 1}, {1, 2}};
+    std::vector<std::pair<int32_t, int32_t>> rank{{0, 3}, {1, 3}};
+    rig.src.stage_lend_regions({{{0, 2}, {0, 1}}, {{1, 2}, {1, 1}}});
+    set_env("MAYA_SPLIT_LEND_RESERVE", setting);
+    const uint64_t budget = 4 * (uint64_t) rig.blob;
+    const bool ok = rig.src.pin_cache_complement(s0, err, false, s1_pairs, -1, 0, budget, &rank);
+    set_env("MAYA_SPLIT_LEND_RESERVE", nullptr);
+    require(ok, err);
+    const std::string tag = std::string("MAYA_SPLIT_LEND_RESERVE=") + setting + ": ";
+    require(rig.src.resident_bytes() == budget, tag + "the copy did not fill the 4-blob budget");
+    require(rig.src.resident_lent_slots() == want_lent, tag + "lent slots kept: " + std::to_string(rig.src.resident_lent_slots()));
+    require(rig.src.has_resident(0, 3) == c03, tag + "complement (0,3)");
+    require(rig.src.has_resident(1, 3) == c13, tag + "complement (1,3)");
+    require(rig.src.has_resident(0, 2) == l02, tag + "lend (0,2)");
+    require(rig.src.has_resident(0, 1) == l01, tag + "lend (0,1)");
+    require(rig.src.has_resident(1, 2) == l12, tag + "lend (1,2)");
+    require(rig.src.has_resident(1, 1) == l11, tag + "lend (1,1)");
+}
+
+void test_split_lend_partial_reservation() {
+    run_percent("full", 4, false, false, true, true, true, true);
+    run_percent("50", 2, true, true, true, false, true, false);
+    run_percent("0", 2, true, true, true, true, false, false);
+}
+
+}  // namespace
+
+int main() {
+    try {
+        test_split_lend_region_served_from_ram();
+        test_split_lend_region_budget();
+        test_split_without_regions_keeps_nothing();
+        test_split_lend_region_budget_with_complement();
+        test_lend_reserve_percent_rule();
+        test_split_lend_partial_reservation();
+        std::cout << "split_lend_complement_test: PASS\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "split_lend_complement_test: " << error.what() << '\n';
+        return 1;
+    }
+}

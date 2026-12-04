@@ -1,0 +1,13 @@
+Random-byte blocks (seed 20261201; every half field finite) and the float32 values of FORMAT-SPEC.md sections 11-17.
+Q2_0: q2_0.bin = 4 blocks (72 bytes), q2_0.expected.txt = 256 float32 values (%.9g)
+Q4_0: q4_0.bin = 4 blocks (72 bytes), q4_0.expected.txt = 128 float32 values (%.9g)
+Q4_1: q4_1.bin = 4 blocks (80 bytes), q4_1.expected.txt = 128 float32 values (%.9g)
+Q5_0: q5_0.bin = 4 blocks (88 bytes), q5_0.expected.txt = 128 float32 values (%.9g)
+Q5_1: q5_1.bin = 4 blocks (96 bytes), q5_1.expected.txt = 128 float32 values (%.9g)
+Q5_K: q5_k.bin = 4 blocks (704 bytes), q5_k.expected.txt = 1024 float32 values (%.9g)
+IQ4_NL: iq4_nl.bin = 4 blocks (72 bytes), iq4_nl.expected.txt = 128 float32 values (%.9g)
+IQ4_XS: iq4_xs.bin = 4 blocks (544 bytes), iq4_xs.expected.txt = 1024 float32 values (%.9g)
+IQ2_XS: iq2_xs.bin = 4 blocks (296 bytes), iq2_xs.expected.txt = 1024 float32 values (%.9g)
+IQ2_S: iq2_s.bin = 4 blocks (328 bytes), iq2_s.expected.txt = 1024 float32 values (%.9g)
+IQ3_XXS: iq3_xxs.bin = 4 blocks (392 bytes), iq3_xxs.expected.txt = 1024 float32 values (%.9g)
+IQ3_S: iq3_s.bin = 4 blocks (440 bytes), iq3_s.expected.txt = 1024 float32 values (%.9g)
