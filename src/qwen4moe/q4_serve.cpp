@@ -21,6 +21,7 @@
 #include <exception>
 #include <istream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <ostream>
 #include <set>
@@ -560,7 +561,8 @@ const char * halt_name(halt h) {
 struct channel {
     struct item {
         std::string line;
-        int64_t     index = 0;  // a GEN / GENI: its number (1, 2, ...); 0 for another line
+        int64_t     index = 0;   // a GEN / GENI: its number (1, 2, ...); 0 for another line
+        int64_t     rid   = -1;  // several conversations: the GEN's rid=<id> (-1: none)
     };
 
     std::mutex              m;
@@ -569,6 +571,7 @@ struct channel {
     bool                    ended     = false;  // QUIT or the end of input: nothing comes after what q holds
     int64_t                 gens_read = 0;      // GEN / GENI lines read
     int64_t                 dones     = 0;      // the highest request number whose DONE is written
+    bool                    multi     = false;  // several conversations (READY's multi=): the rid fields are used
 
     // set by the reader, read by the worker between steps: the request number each control line is for
     std::atomic<int64_t> stop_at{0};
@@ -578,11 +581,20 @@ struct channel {
     std::atomic<int>     ending{0};  // 1: QUIT, 2: the end of input
     std::atomic<bool>    reader_done{false};
 
-    void push(std::string && line, bool gen) {
+    // several conversations: each request's control, by its rid, and the requests in flight (pushed, no DONE yet)
+    std::map<int64_t, halt> halt_of_rid;
+    std::set<int64_t>       wrap_of_rid;
+    std::set<int64_t>       running;
+
+    void push(std::string && line, bool gen, int64_t rid = -1) {
         std::lock_guard<std::mutex> lk(m);
         item                        it;
         it.line  = std::move(line);
         it.index = gen ? ++gens_read : 0;
+        it.rid   = gen ? rid : -1;
+        if (gen && rid >= 0) {
+            running.insert(rid);
+        }
         q.push_back(std::move(it));
         cv.notify_all();
     }
@@ -601,6 +613,49 @@ struct channel {
             pause_keep.store(h == halt::pause_keep);
             pause_at.store(gens_read);
         }
+    }
+
+    // Several conversations (3.4): STOP <rid> / PAUSE <rid> [keep] concern that request, WRAP <rid> that one's
+    // thinking, and a bare STOP / PAUSE / WRAP every request in flight. A rid with no request is a stray (5.2).
+    void control_rid(int64_t rid, halt h, bool all) {
+        std::lock_guard<std::mutex> lk(m);
+        if (all) {
+            if (h == halt::none) {
+                wrap_of_rid.insert(running.begin(), running.end());
+            } else {
+                for (int64_t r : running) {
+                    halt_of_rid[r] = h;
+                }
+            }
+            return;
+        }
+        if (!running.count(rid)) {
+            return;
+        }
+        if (h == halt::none) {
+            wrap_of_rid.insert(rid);
+        } else {
+            halt_of_rid[rid] = h;
+        }
+    }
+
+    // The halt a conversation has been asked for (taken: once only), and whether its thinking is to be wrapped
+    halt halt_of(int64_t rid, bool & wrap) {
+        std::lock_guard<std::mutex> lk(m);
+        halt                        h  = halt::none;
+        auto                        it = halt_of_rid.find(rid);
+        if (it != halt_of_rid.end()) {
+            h = it->second;
+            halt_of_rid.erase(it);
+        }
+        wrap = wrap_of_rid.count(rid) > 0;
+        return h;
+    }
+
+    // WRAP <rid>: its thinking is to be closed at the next token (it stays set for the rest of that request)
+    bool wrap_of(int64_t rid) {
+        std::lock_guard<std::mutex> lk(m);
+        return wrap_of_rid.count(rid) > 0;
     }
 
     void end(int how) {
@@ -623,15 +678,92 @@ struct channel {
         return true;
     }
 
+    // Several conversations: the worker takes what waits without blocking while a conversation runs.
+    bool try_pop(item & it) {
+        std::lock_guard<std::mutex> lk(m);
+        if (q.empty()) {
+            return false;
+        }
+        it = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
+
     void done(int64_t index) {
         std::lock_guard<std::mutex> lk(m);
         dones = std::max(dones, index);
     }
+
+    // A conversation's request has its DONE: its id is free again, and its control lines are done
+    void done_rid(int64_t rid) {
+        std::lock_guard<std::mutex> lk(m);
+        running.erase(rid);
+        halt_of_rid.erase(rid);
+        wrap_of_rid.erase(rid);
+    }
+
+    bool is_ended() {
+        std::lock_guard<std::mutex> lk(m);
+        return ended && q.empty();
+    }
 };
+
+// The rid= of a GEN line, in the several-conversation mode: the field after the command word that starts `rid=`, its
+// value all decimal digits (an id of any length, saturated). False when there is none or it is not that shape.
+bool rid_field(const std::string & line, size_t b, size_t, int64_t & rid) {
+    const size_t e = line.size();
+    size_t       p = b;
+    for (int word = 0; p < e; ++word) {
+        while (p < e && is_space(line[p])) {
+            ++p;
+        }
+        size_t q = p;
+        while (q < e && !is_space(line[q])) {
+            ++q;
+        }
+        if (word >= 1 && q - p > 4 && line.compare(p, 4, "rid=") == 0) {
+            const char * v0 = line.data() + p + 4;
+            const char * v1 = line.data() + q;
+            if (v0 == v1) {
+                return false;
+            }
+            for (const char * c = v0; c < v1; ++c) {
+                if (*c < '0' || *c > '9') {
+                    return false;
+                }
+            }
+            return to_i64_sat(v0, v1, rid);
+        }
+        p = q;
+    }
+    return false;
+}
+
+// The decimal id after a control word (`STOP 3`): false when the second field is missing or not digits.
+bool id_field(const std::string & line, size_t e, int64_t & rid) {
+    size_t p = e;
+    while (p < line.size() && is_space(line[p])) {
+        ++p;
+    }
+    size_t q = p;
+    while (q < line.size() && !is_space(line[q])) {
+        ++q;
+    }
+    if (p == q) {
+        return false;
+    }
+    for (size_t c = p; c < q; ++c) {
+        if (line[c] < '0' || line[c] > '9') {
+            return false;
+        }
+    }
+    return to_i64_sat(line.data() + p, line.data() + q, rid);
+}
 
 void reader_main(std::shared_ptr<channel> ch, std::istream * in) {
     std::string line;
-    int         how = 2;
+    int         how   = 2;
+    const bool  multi = ch->multi;
     while (std::getline(*in, line)) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
@@ -649,17 +781,49 @@ void reader_main(std::shared_ptr<channel> ch, std::istream * in) {
         }
         const std::string word = line.substr(b, e - b);
         if (word == "STOP") {
-            ch->control(halt::stop, false);  // (`STOP <rid>` of several conversations: one is all there is)
+            if (multi) {
+                int64_t rid = -1;
+                if (id_field(line, e, rid)) {
+                    ch->control_rid(rid, halt::stop, false);
+                } else if (line.find_first_not_of(" \t", e) == std::string::npos) {
+                    ch->control_rid(-1, halt::stop, true);  // a bare STOP: every conversation
+                }
+            } else {
+                ch->control(halt::stop, false);  // (`STOP <rid>` with one conversation: one is all there is)
+            }
         } else if (word == "PAUSE") {
             const bool keep = line.find(" keep", e) != std::string::npos || line.find("\tkeep", e) != std::string::npos;
-            ch->control(keep ? halt::pause_keep : halt::pause, false);
+            if (multi) {
+                int64_t rid = -1;
+                if (id_field(line, e, rid)) {
+                    ch->control_rid(rid, keep ? halt::pause_keep : halt::pause, false);
+                } else if (line.find_first_not_of(" \t", e) == std::string::npos) {
+                    ch->control_rid(-1, keep ? halt::pause_keep : halt::pause, true);
+                }
+            } else {
+                ch->control(keep ? halt::pause_keep : halt::pause, false);
+            }
         } else if (word == "WRAP") {
-            ch->control(halt::none, true);
+            if (multi) {
+                int64_t rid = -1;
+                if (id_field(line, e, rid)) {
+                    ch->control_rid(rid, halt::none, false);
+                } else if (line.find_first_not_of(" \t", e) == std::string::npos) {
+                    ch->control_rid(-1, halt::none, true);
+                }
+            } else {
+                ch->control(halt::none, true);
+            }
         } else if (word == "QUIT") {
             how = 1;
             break;
         } else {
-            ch->push(std::move(line), word == "GEN" || word == "GENI");
+            const bool    gen = word == "GEN" || word == "GENI";
+            int64_t       rid = -1;
+            if (gen && multi) {
+                rid_field(line, b, e, rid);  // (-1 when it has none: the worker refuses it)
+            }
+            ch->push(std::move(line), gen, rid);
             line = std::string();
         }
     }
@@ -734,7 +898,11 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
 }
 
 std::string serve_ready_line(const backend & be, const serve_options & opt) {
-    return strf("READY %lld stop pause", (long long) context_of(be, opt));
+    std::string l = strf("READY %lld stop pause", (long long) context_of(be, opt));
+    if (opt.parallel > 1) {
+        l += strf(" multi=%d", opt.parallel);
+    }
+    return l;
 }
 
 // --- the start's decisions: the end set, Qwen4 or Qwen3.8 ------------------------------------------------------
@@ -1065,6 +1233,37 @@ struct serve_session::impl {
     // the conversation cache (7): q4_convo
     convo cv;
 
+    // Several conversations (--parallel, 3.4): a slot per conversation, each with its own sequence (its own convo),
+    // sampler, end set, logits and request. One thread drives them (the worker), a step each in turn.
+    struct mslot {
+        int64_t              rid = -1;      // its request in flight (-1: free)
+        gen_req              r;             // the request
+        std::unique_ptr<sampler> smp;       // its sampler: its history and seed, its picks
+        std::unique_ptr<convo>   cv;        // its conversation state (7)
+        std::vector<uint8_t> end_mask;      // the end set plus its request's stop_ids (1 / 2)
+        std::vector<float>   logits;        // the row its next token is picked from
+        logprob_out          lp;
+        enum class ph : uint8_t { free, prompt, decode } ph = ph::free;
+        bool    prepared = false;           // cv.prepare has run
+        int64_t n = 0, n_gen = 0, reused = 0, read = 0, off = 0;  // prompt length, written, reused, read, read here
+        double  prompt_ms = 0.0, decode_ms = 0.0;
+        clk::time_point  t0, t_dec;
+        backend_counters c0;
+        std::string      finish   = "cancel";
+        std::string      err;
+        halt             stopped_by = halt::none;
+        bool             want_lp = false, think_open = false, st_on = false;
+        std::vector<int32_t>                    st_written;  // starts= (3.2)
+        std::vector<std::pair<int32_t, float>>  st_keep;
+        std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
+        int32_t          pending = -1;      // the token written, not yet appended (the batched step)
+        bool             fresh   = false;   // logits holds the row to pick from
+        uint64_t         used    = 0;       // when this slot was last used
+    };
+    int                                 n_par = 1;  // conversations at once (1: the path above)
+    std::vector<std::unique_ptr<mslot>> slots;
+    uint64_t                            use_clock = 0;
+
     // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (0: none), writes under way
     std::atomic<int64_t>    wd_last{0};
     std::atomic<int64_t>    wd_req{0};
@@ -1083,7 +1282,7 @@ struct serve_session::impl {
         out(w),
         log(l),
         smp((int32_t) std::max<uint32_t>(1, b.info().n_vocab)),
-        cv(b, convo_options_of(o), [&l](const std::string & s) {
+        cv(b, convo_options_of(o, o.parallel <= 1), [&l](const std::string & s) {
             l << s << '\n';
             l.flush();
         }) {
@@ -1108,9 +1307,34 @@ struct serve_session::impl {
             end_mask[(size_t) id] = 1;
         }
         logits.reserve(n_vocab);
+        if (o.parallel > 1) {
+            if (o.parallel > bi.n_seq_max) {
+                throw error(strf("serve: --parallel %d, and the backend holds %d sequence%s at once", o.parallel,
+                                 bi.n_seq_max, bi.n_seq_max == 1 ? "" : "s"));
+            }
+            n_par = o.parallel;
+            for (int i = 0; i < n_par; ++i) {
+                slots.emplace_back(new mslot());
+                mslot & s = *slots.back();
+                s.smp.reset(new sampler((int32_t) std::max<uint32_t>(1, n_vocab)));
+                // the first conversation keeps the conversations set aside in the file; the others in RAM only
+                s.cv.reset(new convo(be, convo_options_of(opt, i == 0), [this](const std::string & x) { say(x); }));
+                s.end_mask = end_mask;
+                s.logits.reserve(n_vocab);
+                s.used = ++use_clock;
+            }
+            ch->multi = true;
+            say(strf("maya-qwen4moe: %d conversations at once (--parallel): a GEN carries rid=<id>, its lines are tagged "
+                     "with it; STOP <rid> / PAUSE <rid> end that one, a bare STOP / WRAP every one",
+                     n_par));
+            if (!opt.keep_file.empty()) {
+                say(strf("maya-qwen4moe: kept conversations are written to %s from the first conversation's state; the "
+                         "others keep theirs in RAM", opt.keep_file.c_str()));
+            }
+        }
     }
 
-    static convo_options convo_options_of(const serve_options & o) {
+    static convo_options convo_options_of(const serve_options & o, bool keep_file) {
         convo_options c;
         c.points_max    = o.snapshots_max;
         c.points_bytes  = o.snapshot_bytes;
@@ -1120,8 +1344,8 @@ struct serve_session::impl {
         c.keep_max      = o.keep_max;
         c.keep_bytes    = o.keep_bytes;
         c.keep_min      = o.keep_min;
-        c.file          = o.keep_file;
-        c.key           = o.keep_key;
+        c.file          = keep_file ? o.keep_file : std::string();
+        c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
         return c;
     }
@@ -1203,7 +1427,17 @@ struct serve_session::impl {
     // STAT's conversation-state keys (7.5): MiB held now (sequences, restore points, kept conversations), and kv_cap
     std::string kv_stat() const {
         const backend_memory m = be.memory();
-        return " kv_used=" + num((double) (m.sequences + m.restore_points + cv.kept_bytes()) / (1u << 20), 3) +
+        // with several conversations every slot owns its own state, so the kept ones are the slots' (the single
+        // conversation's `cv` is not used then: n_par > 1 has every slot its own)
+        uint64_t kept = 0;
+        if (n_par > 1) {
+            for (const auto & sp : slots) {
+                kept += sp->cv->kept_bytes();
+            }
+        } else {
+            kept = cv.kept_bytes();
+        }
+        return " kv_used=" + num((double) (m.sequences + m.restore_points + kept) / (1u << 20), 3) +
                " kv_cap=" + num(kv_cap_mib(be, opt), 3);
     }
 
@@ -1494,7 +1728,484 @@ struct serve_session::impl {
         ch->done(idx);
     }
 
+    // --- several conversations (3.4) -----------------------------------------------------------------------------
+
+    static bool finite_row_of(const std::vector<float> & v) {
+        for (float x : v) {
+            if (!std::isfinite(x)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    mslot * slot_of(int64_t rid) {
+        for (auto & sp : slots) {
+            if (sp->rid == rid) {
+                return sp.get();
+            }
+        }
+        return nullptr;
+    }
+
+    // The conversation to take a request: a free one whose state its prompt goes on from furthest, else the least
+    // recently used (the same choice brings a conversation back to the state it left).
+    mslot * slot_for(const std::vector<int32_t> & ids) {
+        mslot * best     = nullptr;
+        size_t  best_pre = 0;
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0) {
+                continue;
+            }
+            const std::vector<int32_t> & live = s.cv->live();
+            size_t                       pre  = 0;
+            while (pre < live.size() && pre < ids.size() && live[pre] == ids[pre]) {
+                ++pre;
+            }
+            if (best == nullptr || pre > best_pre || (pre == best_pre && s.used < best->used)) {
+                best     = &s;
+                best_pre = pre;
+            }
+        }
+        return best;
+    }
+
+    // The halt this conversation has been asked for: QUIT and the end of input concern every one (5.1)
+    halt halted_rid(int64_t rid) {
+        const int how = ch->ending.load();
+        if (how) {
+            return how == 1 ? halt::quit : halt::eof;
+        }
+        bool wrap = false;
+        return ch->halt_of(rid, wrap);
+    }
+
+    std::string lp_text(const mslot & s, int32_t tok) const {
+        std::string b = strf("LP %lld %d %s", (long long) s.rid, tok,
+                             std::isfinite(s.lp.logprob) ? num(s.lp.logprob, 6).c_str() : "-9999");
+        for (const auto & a : s.lp.top) {
+            b += strf(" %d:%s", a.first, std::isfinite(a.second) ? num(a.second, 6).c_str() : "-9999");
+        }
+        return b + "\n";
+    }
+
+    // starts= (3.2), one conversation's: while the answer may still open with one of them, only their next tokens
+    void starts_mask(mslot & s) {
+        const size_t n = s.st_written.size();
+        s.st_keep.clear();
+        for (const std::vector<int32_t> & q : s.r.starts) {
+            if (q.size() < n || !std::equal(s.st_written.begin(), s.st_written.end(), q.begin())) {
+                continue;
+            }
+            if (q.size() == n) {
+                s.st_on = false;
+                return;
+            }
+            s.st_keep.emplace_back(q[n], s.logits[(size_t) q[n]]);
+        }
+        if (s.st_keep.empty()) {
+            s.st_on = false;
+            return;
+        }
+        std::fill(s.logits.begin(), s.logits.end(), -std::numeric_limits<float>::infinity());
+        for (const auto & k : s.st_keep) {
+            s.logits[(size_t) k.first] = k.second;
+        }
+    }
+
+    void refuse_rid(int64_t rid, const std::string & why, int64_t n_ids) {
+        const std::string msg = one_line(why);
+        say("qwen4moe serve: refused a request: " + msg);
+        // the rid has no request before its DONE is written: a control line for it is a stray (5.2), and none is kept
+        // for a rid that has ended (a client that reuses the rid: tools/maya_bench.py's rid=0)
+        ch->done_rid(rid);
+        emit(strf("ERR %lld %s\nDONE %lld 0 %lld 0.0 0.0 cancel 0 0 0 0 0\n", (long long) rid, msg.c_str(),
+                  (long long) rid, (long long) n_ids));
+    }
+
+    // A conversation's request is over: its log line, the DONE (and ERR, in the same flush), its id free again
+    void slot_end(mslot & s) {
+        const int64_t rid = s.rid;
+        if (s.ph == mslot::ph::decode) {
+            s.decode_ms = ms_between(s.t_dec, clk::now());
+        }
+        if (s.err.empty() && s.stopped_by == halt::pause_keep) {
+            try {
+                s.cv->keep();  // PAUSE keep: this conversation's state stays for its next turn (7.3)
+            } catch (const std::exception & e) {
+                s.err = e.what();
+            }
+        }
+        std::string fin = s.finish;
+        if (!s.err.empty()) {
+            fin += " (error)";
+        } else if (s.stopped_by != halt::none && s.finish == "cancel") {
+            fin += strf(" (%s)", halt_name(s.stopped_by));
+        }
+        say(strf("qwen4moe serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
+                 "%s tok/s; %s", (long long) s.n, (long long) s.reused, num(s.prompt_ms, 1).c_str(),
+                 num(s.prompt_ms > 0.0 ? (double) s.read * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
+                 (long long) s.n_gen, num(s.decode_ms, 1).c_str(),
+                 num(s.decode_ms > 0.0 ? (double) s.n_gen * 1000.0 / s.decode_ms : 0.0, 1).c_str(), fin.c_str()));
+        const backend_counters c1 = be.counters();
+        std::string            tail;
+        if (!s.err.empty()) {
+            say("maya-qwen4moe: error: " + one_line(s.err));
+            tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
+        }
+        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+                     (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
+                     (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
+                     (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
+        // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
+        // cannot be stored for a request that has ended (a client that reuses the rid)
+        ch->done_rid(rid);
+        emit(tail);
+        s.rid       = -1;
+        s.ph        = mslot::ph::free;
+        s.prepared  = false;
+        s.pending   = -1;
+        s.fresh     = false;
+        s.err.clear();
+        s.finish     = "cancel";
+        s.stopped_by = halt::none;
+        s.used       = ++use_clock;
+    }
+
+    // A conversation failed: nothing of its state is trusted; its request ends with ERR + DONE
+    void slot_error(mslot & s, const std::string & what) {
+        if (s.rid < 0) {
+            return;
+        }
+        if (s.ph != mslot::ph::decode) {
+            s.prompt_ms = ms_between(s.t0, clk::now());
+        }
+        s.pending = -1;
+        s.fresh   = false;
+        try {
+            s.cv->drop();
+        } catch (...) {
+        }
+        s.err    = what.empty() ? std::string("the request failed") : what;
+        s.finish = "cancel";
+        slot_end(s);
+    }
+
+    // A step of one conversation, a failure ending it
+    template <class F> void run_step(mslot & s, F fn) {
+        wd_req.store(s.rid);
+        try {
+            fn();
+        } catch (const std::exception & e) {
+            slot_error(s, e.what());
+        } catch (...) {
+            slot_error(s, "the request failed");
+        }
+    }
+
+    // One prompt step: the next chunk of ids, a PP line, and on the last one the row the first token is picked from
+    void prompt_step(mslot & s) {
+        const halt h = halted_rid(s.rid);
+        if (h != halt::none) {
+            s.stopped_by = h;
+            s.finish     = "cancel";
+            slot_end(s);
+            return;
+        }
+        if (!s.prepared) {
+            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at);
+            s.prepared = true;
+        }
+        const int64_t total = (int64_t) s.r.ids.size() - s.reused;
+        const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk), total - s.off);
+        append_options ao;
+        ao.logits     = logits_mode::last;
+        ao.logits_out = &s.logits;
+        ao.chunk      = chunk;
+        seq_input pin;
+        pin.n      = chunk;
+        pin.tokens = s.r.ids.data() + s.reused + s.off;
+        s.logits.clear();
+        const append_result ar = be.append(s.cv->seq(), pin, ao);
+        s.cv->read(s.r.ids, s.reused + s.off, ar.n_done, ar.snaps);
+        s.off += ar.n_done;
+        s.read      = s.off;
+        s.prompt_ms = ms_between(s.t0, clk::now());
+        emit(strf("PP %lld %lld %lld %s %s %lld\n", (long long) s.rid, (long long) (s.reused + s.off),
+                  (long long) s.n, num(s.prompt_ms, 1).c_str(),
+                  num(s.prompt_ms > 0.0 ? (double) s.off * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
+                  (long long) s.reused));
+        if (s.off < total) {
+            return;  // the rest at its next turn: another conversation's step in between
+        }
+        s.read  = s.off;
+        s.t_dec = clk::now();
+        if (s.logits.size() != n_vocab) {
+            throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
+        }
+        if (!finite_row_of(s.logits)) {
+            const int64_t n = s.n;
+            s.cv->drop();
+            throw error(strf("non-finite logits (NaN or infinity) after the prompt's %lld tokens: the "
+                             "conversation's state was dropped", (long long) n));
+        }
+        s.smp->accept(s.r.ids.data(), s.r.ids.size());
+        s.ph    = mslot::ph::decode;
+        s.fresh = true;
+    }
+
+    // One decode step: a token picked from the row, its T (and LP, STAT), then the end checks; else it is held for the
+    // batched step (every conversation's token appended in one call)
+    void decode_step(mslot & s) {
+        s.fresh = false;
+        if (s.logits.size() != n_vocab) {
+            throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
+        }
+        if (!finite_row_of(s.logits)) {
+            const int64_t at = (int64_t) s.cv->live().size();
+            s.cv->drop();
+            throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
+                             "dropped", (long long) at));
+        }
+        const bool wrap = ch->wrap_of(s.rid);
+        int32_t    tok  = -1;
+        bool       forced = false;
+        if (s.think_open && ((s.r.think_budget >= 0 && s.n_gen >= s.r.think_budget) || wrap)) {
+            tok    = s.r.think_end;  // the budget is spent, or WRAP: close the reasoning now (6.2)
+            forced = true;
+        } else {
+            if (s.st_on) {
+                starts_mask(s);
+            }
+            tok = s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
+            if (tok < 0) {
+                throw error("every token is banned (logit_bias): nothing can be written");
+            }
+        }
+        if (forced && s.want_lp) {
+            s.smp->logprobs(s.logits.data(), tok, s.lp);
+        }
+        s.smp->accept(tok);
+        if (s.st_on) {
+            s.st_written.push_back(tok);
+        }
+        ++s.n_gen;
+        if (tok == s.r.think_end || (s.r.think_also >= 0 && tok == s.r.think_also)) {
+            s.think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
+        }
+        std::string b = strf("T %lld %d\n", (long long) s.rid, tok);
+        if (s.want_lp) {
+            b += lp_text(s, tok);
+        }
+        if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
+            const double ms = ms_between(s.t_dec, clk::now());
+            b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
+                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+        }
+        emit(b);
+        if (s.end_mask[(size_t) tok]) {
+            s.finish = "stop";
+            slot_end(s);
+            return;
+        }
+        if (s.n_gen >= s.r.max_new) {
+            s.finish = "length";
+            slot_end(s);
+            return;
+        }
+        const halt h = halted_rid(s.rid);
+        if (h != halt::none || out_broken) {
+            s.stopped_by = h;
+            s.finish     = "cancel";
+            slot_end(s);
+            return;
+        }
+        s.pending = tok;
+    }
+
+    // A turn: a prompt chunk each, the held tokens in one batched step, then a token each
+    void multi_round() {
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+                run_step(s, [&] { prompt_step(s); });
+            }
+        }
+        std::vector<step_input> items;
+        std::vector<mslot *>    owners;
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0) {
+                step_input si;
+                si.seq        = s.cv->seq();
+                si.token      = s.pending;
+                si.logits_out = &s.logits;
+                items.push_back(si);
+                owners.push_back(&s);
+            }
+        }
+        if (!items.empty()) {
+            std::string why;
+            try {
+                be.step_batch(items);
+            } catch (const std::exception & e) {
+                why = e.what();
+            } catch (...) {
+                why = "the batched step failed";
+            }
+            if (!why.empty()) {
+                for (mslot * s : owners) {
+                    slot_error(*s, why);  // the sequences it worked on are unknown: cleared
+                }
+            } else {
+                for (size_t i = 0; i < items.size(); ++i) {
+                    mslot & s = *owners[i];
+                    try {
+                        s.cv->written(s.pending);  // the token is in the sequence now
+                    } catch (const std::exception & e) {
+                        slot_error(s, e.what());
+                        continue;
+                    }
+                    s.pending = -1;
+                    s.fresh   = true;
+                }
+            }
+        }
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh) {
+                run_step(s, [&] { decode_step(s); });
+            }
+        }
+        // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
+        // (the single path's `watch` disarms at its request's end: an idle engine must not look like a hang)
+        bool any = false;
+        for (auto & sp : slots) {
+            any = any || sp->rid >= 0;
+        }
+        if (!any) {
+            wd_req.store(0);
+        }
+    }
+
+    void multi_gen(const std::string & line, int64_t rid) {
+        gen_req            tmp;
+        std::vector<field> fs;
+        std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, fs, tmp);
+        if (rid < 0) {
+            // (no rid: no request to end; the engine says so as an engine-wide line, 3.4)
+            emit("ERR this engine runs several conversations: GEN needs rid=<id>\n");
+            return;
+        }
+        if (slot_of(rid) != nullptr) {
+            emit(strf("ERR %lld request %lld is already running\n", (long long) rid, (long long) rid));
+            return;
+        }
+        mslot * sp = slot_for(tmp.ids);
+        if (sp == nullptr) {
+            refuse_rid(rid, strf("all %d conversation states are busy", n_par), tmp.n_ids);
+            return;
+        }
+        mslot & s = *sp;
+        // len(ids) + max_new + 8 > context, without the sum
+        const int64_t room = n_ctx - 8 - (int64_t) tmp.ids.size();
+        if (why.empty() && tmp.max_new > room) {
+            why = strf("the prompt's %lld tokens and max_new %lld do not fit the context of %lld positions with 8 kept "
+                       "free: there is room for %lld new tokens", (long long) tmp.ids.size(), (long long) tmp.max_new,
+                       (long long) n_ctx, (long long) std::max<int64_t>(0, room));
+        }
+        if (why.empty()) {
+            try {
+                s.smp->reset(tmp.sp, tmp.has_seed ? tmp.seed : sampler::entropy_seed());
+            } catch (const std::exception & e) {
+                why = e.what();
+            }
+        }
+        if (!why.empty()) {
+            refuse_rid(rid, why, tmp.n_ids);
+            return;
+        }
+        s.rid      = rid;
+        s.r        = std::move(tmp);
+        // the watchdog (1.6) watches this request from now, as the single path's `watch` does
+        wd_last.store(now_ns());
+        wd_req.store(rid);
+        s.end_mask = end_mask;
+        for (int32_t id : s.r.stop_ids) {
+            if (s.end_mask[(size_t) id] == 0) {
+                s.end_mask[(size_t) id] = 2;
+            }
+        }
+        s.n         = (int64_t) s.r.ids.size();
+        s.n_gen     = 0;
+        s.read      = 0;
+        s.off       = 0;
+        s.reused    = 0;
+        s.prepared  = false;
+        s.prompt_ms = 0.0;
+        s.decode_ms = 0.0;
+        s.t0        = clk::now();
+        s.t_dec     = s.t0;
+        s.c0        = be.counters();
+        s.finish    = "cancel";
+        s.err.clear();
+        s.stopped_by = halt::none;
+        s.want_lp    = s.r.logprobs >= 0;
+        s.think_open = s.r.think_end >= 0;
+        s.st_written.clear();
+        s.st_on = !s.r.starts.empty();
+        s.snap_at.clear();
+        s.pending = -1;
+        s.fresh   = false;
+        s.ph      = mslot::ph::prompt;
+        s.used    = ++use_clock;
+    }
+
+    // The worker with several conversations: the lines that wait, then a turn
+    int work_multi() {
+        for (;;) {
+            if (out_broken) {
+                return 1;  // the server is gone: no request of ours can be answered (1.6)
+            }
+            channel::item it;
+            while (!out_broken && ch->try_pop(it)) {
+                if (it.index > 0) {
+                    multi_gen(it.line, it.rid);
+                } else {
+                    command(it.line);
+                }
+            }
+            bool busy = false;
+            for (auto & sp : slots) {
+                if (sp->rid >= 0) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) {
+                if (ch->is_ended()) {
+                    return out_broken ? 1 : 0;
+                }
+                channel::item w;
+                if (!ch->pop(w)) {
+                    return out_broken ? 1 : 0;
+                }
+                if (w.index > 0) {
+                    multi_gen(w.line, w.rid);
+                } else {
+                    command(w.line);
+                }
+                continue;
+            }
+            multi_round();
+        }
+    }
+
     int work() {
+        if (n_par > 1) {
+            return work_multi();
+        }
         channel::item it;
         while (!out_broken && ch->pop(it)) {
             if (it.index > 0) {
@@ -1516,7 +2227,12 @@ serve_session::~serve_session() = default;
 int serve_session::run() {
     impl & P = *p_;
     P.say(strf("maya-qwen4moe: session is up (serve, context %lld)", (long long) P.n_ctx));
-    P.cv.load();  // the conversations kept at the last QUIT (7.3): before READY, so the start time covers it
+    // the conversations kept at the last QUIT (7.3): before READY, so the start time covers it
+    if (P.n_par > 1) {
+        P.slots[0]->cv->load();
+    } else {
+        P.cv.load();
+    }
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
@@ -1551,7 +2267,12 @@ int serve_session::run() {
         throw;
     }
     wd_end();
-    P.cv.save();  // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
+    // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
+    if (P.n_par > 1) {
+        P.slots[0]->cv->save();
+    } else {
+        P.cv.save();
+    }
     if (P.ch->reader_done.load() || !P.out_broken) {
         rd.join();
     } else {

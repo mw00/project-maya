@@ -290,7 +290,7 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | later (ignored) |
 | `ablate` | 1: project the refusal direction out | off | server.py:1735-1740 | later (ignored) |
 | `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | `spec`, `spec_n_min`, `spec_min_p`, `spec_cum`, `suffix_draft`, `lookup_trust` and the engine's own `spec_mtp` (0/1) are read (8); a bad value is refused (4.9); the others ignored |
-| `rid` | the request's id, section 3.4 | - | with `multi=` only (server.py:1962) | later |
+| `rid` | the request's id, section 3.4 | - | with `multi=` only (server.py:1962) | only in the `multi=` mode: no rid, or one already running, is refused |
 
 A key the engine knows with a value it cannot use refuses the request (ERR + DONE, 4.9); a key it does not know is
 ignored, whatever its value. The server sends a value qwen4moe refuses only for an API request that asks for it: a
@@ -319,7 +319,7 @@ qwen4moe later: its own Qwen3-VL tower (plan section 3) fits MMI1 with `INFO vis
 plus a `serve/qwen4moe_vision.py` and a branch beside server.py:8525-8559. The server deletes the file after the
 request; the engine MUST read it during the request and not keep the path.
 
-### 3.4 Several conversations (`multi=`, later)
+### 3.4 Several conversations (`multi=`)
 
 With `READY ... multi=<n>` (`--parallel n`, docs/SETTINGS.md:649-687):
 
@@ -903,7 +903,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
 | `--cal-file <file>` | read at start if it is there, written atomically after a measurement; a bad file is a WARNING, never a failure |
 | `--gpus`, `--reserve-gb`, `--layer-split`, `--profile` | accepted and ignored on the CPU path (one stderr line) |
-| `--parallel <N>` | accepted; N > 1 runs one conversation on day one (a WARNING, no `multi=`) |
+| `--parallel <N>` | conversations at once: N > 1 runs N of them, a sequence each, and READY carries `multi=<N>` (3.4) |
 | `--eos <id,...>` | replaces the end set (4.4; default: llama.cpp's set for the vocabulary) |
 | `--vram-reserve-mib <MiB>`, `--expert-cache auto|<N>`, `--kv-streaming on|off`, `--kv-resident <N>`, `--dflash <file>` | GLM's flags the Models page may write (1.1): taken with their value and ignored, one stderr line each |
 | `--prompt-cache <N>` | restore points kept per conversation, 0..64 (7.2) |
@@ -1067,6 +1067,5 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
     leaves this one there goes on from exactly `pos`; without the key it goes back to the prompt's own point (a
     lesser position).
 
-Later items, for when those features land: `multi=` (tags, `STOP <rid>`, busy ERR, interleaving as
-serve/fake_multi_engine.py), DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys
+Later items, for when those features land: DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys
 (serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures.

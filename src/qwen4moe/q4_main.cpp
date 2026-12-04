@@ -325,7 +325,7 @@ const char * const USAGE =
     "                           its eos / eot / eom, the FIM pad / repo / file-separator tokens, <|im_end|>, ...)\n"
     "  --backend cpu|cuda|hip|sycl  the compute backend (default cpu)\n"
     "  --cal-file F             where measurements are kept (nothing is measured on the CPU backend)\n"
-    "  --parallel N             conversations at once (this build: one)\n"
+    "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
     "  --gpus L, --reserve-gb G, --layer-split V, --profile F   GPU placement (unused on the CPU backend)\n"
     "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
@@ -908,7 +908,7 @@ int run(int argc, char ** argv) {
             "GLM's), ignored");
     }
     if (a.parallel > 1) {
-        say(strf("maya-qwen4moe: WARNING - --parallel %d: this build runs one conversation at a time", a.parallel));
+        say(strf("maya-qwen4moe: --parallel %d: %d conversations at once, a sequence each", a.parallel, a.parallel));
     }
 
     // drafting (q4_draft_cal.h): what this start drafts with, measured once on this PC for auto
@@ -964,7 +964,7 @@ int run(int argc, char ** argv) {
         q4::cpu_backend_options co;
         co.n_threads = threads;
         co.n_ctx     = ctx;
-        co.n_seq_max = 1;
+        co.n_seq_max = std::max(1, a.parallel);
         co.mtp       = dc.mtp;  // (the block runs over every input: only when it drafts)
         be           = q4::make_cpu_backend(*m, co);
     } catch (const std::exception & e) {
@@ -972,6 +972,13 @@ int run(int argc, char ** argv) {
     }
     const q4::backend_info   bi = be->info();
     const q4::backend_memory bm = be->memory();
+    if (a.parallel > 1) {
+        say(strf("maya-qwen4moe: %d sequences of %lld positions: %.2f GiB each, %.2f GiB for the state alone",
+                 a.parallel, (long long) ctx,
+                 ((double) bm.state_per_seq + (double) ctx * (double) bm.kv_per_input) / (1u << 30),
+                 (double) a.parallel * ((double) bm.state_per_seq + (double) ctx * (double) bm.kv_per_input) /
+                     (1u << 30)));
+    }
     say(strf("maya-qwen4moe: backend %s: %s; ready in %.2f s", bi.name.c_str(), bi.description.c_str(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
     if (a.repeatable) {
@@ -1167,8 +1174,7 @@ int run(int argc, char ** argv) {
     }
 
     if (a.parallel > 1) {
-        std::cout << "NOTE maya-qwen4moe runs one conversation at a time (--parallel " << a.parallel << " asked)\n";
-        std::cout.flush();
+        so.parallel = a.parallel;
     }
     int rc = 0;
     try {

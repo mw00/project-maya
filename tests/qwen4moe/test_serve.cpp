@@ -132,6 +132,10 @@ std::vector<std::string> words(const std::string & line) {
     return w;
 }
 
+bool digits(const std::string & s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 std::string gen_line(int64_t max_new, const ids_t & ids, const std::string & keys = "") {
     return "GEN " + std::to_string(max_new) + (keys.empty() ? "" : " " + keys) + " " + str(ids);
 }
@@ -2411,6 +2415,563 @@ void test_cpu_backend() {
     const q4::append_result sr = be->append(q, in, st);
     CHECK(sr.n_done == 4 && be->seq_len(q) == 14);
     CHECK(be->memory().restore_points > 0 && be->memory().weights > 0);
+
+    // the default step_batch skips an entry with no logits to write, as its contract says (a caller with nothing to
+    // read: nothing appended, no throw)
+    {
+        q4::cpu_backend_options c3;
+        c3.n_threads = 1;
+        c3.n_ctx     = 64;
+        c3.n_seq_max = 1;
+        std::unique_ptr<q4::backend> be3 = q4::make_cpu_backend(*m, c3);
+        const int32_t                q3  = be3->seq_new();
+        std::vector<float>           row;
+        std::vector<q4::step_input>  two(2);
+        two[0].seq        = q3;
+        two[0].token      = 40;
+        two[0].logits_out = &row;
+        two[1].seq        = q3;
+        two[1].token      = 41;
+        two[1].logits_out = nullptr;
+        be3->step_batch(two);
+        CHECKF(be3->seq_len(q3) == 1 && row.size() == (size_t) vocab, "a skipped entry was appended: %lld, %zu logits",
+               (long long) be3->seq_len(q3), row.size());
+        std::vector<q4::step_input> none(1);
+        none[0].seq   = q3;
+        none[0].token = 42;
+        be3->step_batch(none);
+        CHECK(be3->seq_len(q3) == 1);
+    }
+
+    // several conversations on the CPU backend itself: two at once write what they write alone (the same bits)
+    {
+        q4::cpu_backend_options c2;
+        c2.n_threads = 2;
+        c2.n_ctx     = 1024;
+        c2.n_seq_max = 2;
+        std::unique_ptr<q4::backend> be2 = q4::make_cpu_backend(*m, c2);
+        // the reference answers of the second prompt
+        ids_t p2;
+        for (int i = 0; i < 27; ++i) {
+            p2.push_back((int32_t) (32 + (11 * i) % 500));
+        }
+        const int32_t      s2 = ref.seq_new();
+        q4::sampler        smp2((int32_t) vocab);
+        smp2.reset(sp, 2);
+        std::vector<float> l2 = ref.forward_tokens(s2, p2);
+        ids_t              want2;
+        for (int i = 0; i < 20; ++i) {
+            const int32_t t = smp2.sample(l2.data());
+            want2.push_back(t);
+            l2 = ref.forward_tokens(s2, {t});
+        }
+
+        q4test::pipe_in pin2;
+        pipe_out        pout2, plog2;
+        std::istream    in2(&pin2);
+        std::ostream    out2(&pout2), log2(&plog2);
+        q4::serve_options so2;
+        so2.end_ids      = ends;
+        so2.n_ctx        = 1024;
+        so2.parallel     = 2;
+        q4::serve_session sess(*be2, so2, in2, out2, log2);
+        int               rc2 = -1;
+        std::thread       th2([&] { rc2 = sess.run(); });
+        pipe_out::line    ln2;
+        std::string       ready;
+        while (pout2.next(ln2, 60.0)) {
+            if (ln2.text.rfind("READY", 0) == 0) {
+                ready = ln2.text;
+                break;
+            }
+        }
+        CHECKF(ready == "READY 1024 stop pause multi=2", "cpu parallel: %s", ready.c_str());
+        pin2.write("GEN 20 " + bans + " rid=1 " + str(p) + "\n");
+        pin2.write("GEN 20 " + bans + " rid=2 " + str(p2) + "\n");
+        std::map<int64_t, reply> got;
+        int                      dones = 0;
+        while (dones < 2 && pout2.next(ln2, 300.0)) {
+            const auto w = words(ln2.text);
+            if (w.size() < 3 || !digits(w[1])) {
+                continue;  // (STAT is the engine's, untagged)
+            }
+            reply & r = got[std::stoll(w[1])];
+            if (w[0] == "T" && w.size() == 3) {
+                r.T.push_back((int32_t) std::stol(w[2]));
+            } else if (w[0] == "PP") {
+                r.pp.push_back(ln2.text);
+            } else if (w[0] == "ERR") {
+                r.err.push_back(ln2.text);
+            } else if (w[0] == "DONE") {
+                r.done = std::vector<std::string>(w.begin() + 2, w.end());
+                r.ok   = true;
+                ++dones;
+            }
+        }
+        CHECK(dones == 2);
+        CHECKF(got[1].T == head(want, 20), "cpu parallel rid 1: %s vs %s", str(got[1].T).c_str(),
+               str(head(want, 20)).c_str());
+        CHECKF(got[2].T == head(want2, 20), "cpu parallel rid 2: %s vs %s", str(got[2].T).c_str(),
+               str(head(want2, 20)).c_str());
+        CHECK(got[1].err.empty() && got[2].err.empty());
+        CHECK(got[1].ok && got[1].done.size() == 10 && got[2].ok && got[2].done.size() == 10);
+        pin2.write("QUIT\n");
+        th2.join();
+        CHECK(rc2 == 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// several conversations (--parallel: READY's multi=, GEN rid=, the tagged lines, the batched step)
+
+// One conversation's reply lines, from the tagged stream.
+struct mreply {
+    ids_t                    T;
+    std::vector<std::string> pp, lp, err, order;
+    std::vector<std::string> done;  // the DONE's ten fields (after its rid)
+    bool                     ok = false;
+
+    int64_t     generated() const { return done.size() == 10 ? std::stoll(done[0]) : -1; }
+    int64_t     prompt() const { return done.size() == 10 ? std::stoll(done[1]) : -1; }
+    std::string finish() const { return done.size() == 10 ? done[4] : std::string("?"); }
+    int64_t     reused() const { return done.size() == 10 ? std::stoll(done[7]) : -1; }
+};
+
+struct mlines {
+    std::map<int64_t, mreply>                    by;     // by rid
+    std::vector<std::string>                     stat;   // STAT, untagged
+    std::vector<std::string>                     other;  // untagged lines, and tagged ones of no request
+    std::vector<std::pair<int64_t, std::string>> order;  // (rid, keyword) in arrival order
+    int                                          dones = 0;
+};
+
+// The lines of `want_dones` requests (T / LP / PP / ERR / DONE tagged with their rid; STAT untagged).
+mlines collect_multi(engine & e, int want_dones, double timeout = 20.0) {
+    mlines          m;
+    pipe_out::line  l;
+    while (m.dones < want_dones && e.pout.next(l, timeout)) {
+        const auto        w = words(l.text);
+        const std::string h = w.empty() ? std::string() : w[0];
+        if (h == "STAT") {
+            m.stat.push_back(l.text);
+            continue;
+        }
+        if ((h != "T" && h != "LP" && h != "PP" && h != "ERR" && h != "DONE") || w.size() < 2 || !digits(w[1])) {
+            m.other.push_back(l.text);
+            continue;
+        }
+        const int64_t rid = std::stoll(w[1]);
+        mreply &      r   = m.by[rid];
+        m.order.emplace_back(rid, h);
+        r.order.push_back(h);
+        if (h == "T" && w.size() == 3) {
+            r.T.push_back((int32_t) std::stol(w[2]));
+        } else if (h == "PP") {
+            r.pp.push_back(l.text);
+        } else if (h == "LP") {
+            r.lp.push_back(l.text);
+        } else if (h == "ERR") {
+            r.err.push_back(l.text);
+        } else if (h == "DONE") {
+            r.done = std::vector<std::string>(w.begin() + 2, w.end());
+            r.ok   = true;
+            ++m.dones;
+        }
+    }
+    return m;
+}
+
+// PROTOCOL.md 4.1-4.8 for one conversation of a multi run
+void check_multi(const mreply & r, size_t n_ids, int64_t max_new, const std::string & what) {
+    CHECKF(r.ok, "%s: no DONE", what.c_str());
+    if (!r.ok) {
+        return;
+    }
+    CHECKF(r.done.size() == 10, "%s: DONE has %zu fields", what.c_str(), r.done.size());
+    CHECKF(r.generated() == (int64_t) r.T.size(), "%s: generated %lld, %zu T lines", what.c_str(),
+           (long long) r.generated(), r.T.size());
+    CHECKF(r.prompt() == (int64_t) n_ids, "%s: prompt_tokens %lld of %zu", what.c_str(), (long long) r.prompt(), n_ids);
+    CHECKF(r.err.empty(), "%s: ERR %s", what.c_str(), r.err.empty() ? "" : r.err[0].c_str());
+    const std::string f = r.finish();
+    CHECKF(f == "stop" || f == "length" || f == "cancel", "%s: finish %s", what.c_str(), f.c_str());
+    if (f == "length") {
+        CHECKF(r.generated() == max_new, "%s: length after %lld", what.c_str(), (long long) r.generated());
+    } else if (f == "stop") {
+        CHECKF(!r.T.empty() && (r.T.back() == END_A || r.T.back() == END_B), "%s: stop without the end id last",
+               what.c_str());
+    }
+    CHECKF(r.reused() >= 0 && r.reused() < (int64_t) n_ids, "%s: reused %lld", what.c_str(), (long long) r.reused());
+    if (!r.T.empty()) {
+        CHECKF(!r.pp.empty(), "%s: no PP line", what.c_str());
+        const auto w = words(r.pp.back());
+        CHECKF(w.size() >= 7 && std::stoll(w[2]) == std::stoll(w[3]), "%s: last PP %s", what.c_str(),
+               r.pp.back().c_str());
+    }
+}
+
+ids_t alone(engine & e, const ids_t & p, int64_t max_new, const std::string & keys = NO_END) {
+    reply r = e.ask(gen_line(max_new, p, keys));
+    check_answer(r, p.size(), max_new, {END_A, END_B}, "alone");
+    return r.T;
+}
+
+void test_parallel() {
+    // READY: multi=<n>; --parallel above what the backend holds refuses the start
+    {
+        engine e(fake_backend::options(), [](q4::serve_options & o) { o.parallel = 2; });
+        CHECKF(e.ready == "READY 4096 stop pause multi=2", "READY %s", e.ready.c_str());
+        bool said = false;
+        for (const auto & l : e.plog.all()) {
+            said = said || l.text.find("2 conversations at once (--parallel)") != std::string::npos;
+        }
+        CHECK(said);
+    }
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 4;
+        engine e(bo, [](q4::serve_options & o) { o.parallel = 4; });
+        CHECKF(e.ready == "READY 4096 stop pause multi=4", "READY %s", e.ready.c_str());
+    }
+    {
+        fake_backend be;
+        q4test::pipe_in pin;
+        pipe_out        pout, plog;
+        std::istream    in(&pin);
+        std::ostream    out(&pout), log(&plog);
+        q4::serve_options o;
+        o.parallel  = 3;  // (the fake holds 2)
+        bool        threw = false;
+        std::string msg;
+        try {
+            q4::serve_session s(be, o, in, out, log);
+        } catch (const std::exception & ex) {
+            threw = true;
+            msg   = ex.what();
+        }
+        CHECKF(threw && msg.find("holds 2 sequences") != std::string::npos, "%s", msg.c_str());
+    }
+
+    // Each conversation's tokens are the ones it writes alone: 1, 2 and 4 at once
+    {
+        const ids_t p1 = prompt_of(41, 24), p2 = prompt_of(42, 31), p3 = prompt_of(43, 9), p4 = prompt_of(44, 17);
+        const std::vector<ids_t> ps = {p1, p2, p3, p4};
+        ids_t                    solo[4];
+        {
+            engine s;  // one conversation at a time: the reference answers
+            for (int i = 0; i < 4; ++i) {
+                solo[i] = alone(s, ps[(size_t) i], 20);
+            }
+            CHECK(s.be.batch_calls == 0);  // (the single path never batches)
+        }
+        for (int n : {1, 2, 4}) {
+            fake_backend::options bo;
+            bo.n_seq_max = n;
+            engine e(bo, [n](q4::serve_options & o) { o.parallel = n; });
+            if (n == 1) {
+                for (int i = 0; i < 4; ++i) {
+                    reply r = e.ask(gen_line(20, ps[(size_t) i], NO_END));
+                    check_answer(r, ps[(size_t) i].size(), 20, {END_A, END_B}, "parallel 1");
+                    CHECK(r.T == solo[i]);
+                }
+                CHECK(e.be.batch_calls == 0);
+                continue;
+            }
+            for (int i = 0; i < n; ++i) {
+                e.send(gen_line(20, ps[(size_t) i], std::string(NO_END) + " rid=" + std::to_string(i + 1)));
+            }
+            mlines m = collect_multi(e, n);
+            CHECKF(m.dones == n && m.other.empty(), "parallel %d: %d DONEs, %zu odd lines", n, m.dones,
+                   m.other.size());
+            for (int i = 0; i < n; ++i) {
+                const mreply & r = m.by[i + 1];
+                check_multi(r, ps[(size_t) i].size(), 20, "parallel " + std::to_string(n) + " rid " + std::to_string(i + 1));
+                CHECKF(r.T == solo[i], "parallel %d rid %d: %s vs alone %s", n, i + 1, str(r.T).c_str(),
+                       str(solo[i]).c_str());
+            }
+            // the batched step: every token after the first is appended in a batched call (19 per conversation), and a
+            // round appends every conversation that has a held token at once. The conversations are stepped in one
+            // call each round while they are in step; a request whose line the reader handed over after the first
+            // round began is one round ahead of the others, and then each one's token takes its own call - the
+            // number of calls follows that scheduling, the appends do not
+            CHECKF(e.be.batch_items == 19LL * n, "parallel %d: %lld batched appends, wanted %lld", n,
+                   (long long) e.be.batch_items, 19LL * n);
+            CHECKF(e.be.batch_calls >= 19 && e.be.batch_calls <= 19LL * n, "parallel %d: %lld batched steps of %lld",
+                   n, (long long) e.be.batch_calls, (long long) e.be.batch_items);
+            // STAT is the engine's, untagged
+            CHECK(!m.stat.empty() && m.stat[0].rfind("STAT tok_s=", 0) == 0);
+        }
+    }
+
+    // Two conversations at once take turns: the one that holds the worker has its token, then the other's comes
+    // between its own (a round gives every running conversation one token)
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 2;
+        engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
+        const ids_t p1 = prompt_of(45, 20), p2 = prompt_of(46, 20);
+        hold_after(e, p1.size(), 2);  // (its second token's step holds the worker)
+        e.send(gen_line(20, p1, std::string(NO_END) + " rid=1"));
+        CHECK(e.g.wait_held());
+        e.send(gen_line(20, p2, std::string(NO_END) + " rid=2"));  // (the second while the first runs)
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines m = collect_multi(e, 2);
+        e.be.on_step = nullptr;  // (only once the worker is idle: the hook is the worker's)
+        std::vector<std::pair<int64_t, int>> runs;  // (rid, how many of its tokens came in a row)
+        for (const auto & o : m.order) {
+            if (o.second != "T") {
+                continue;
+            }
+            if (!runs.empty() && runs.back().first == o.first) {
+                ++runs.back().second;
+            } else {
+                runs.emplace_back(o.first, 1);
+            }
+        }
+        CHECKF(runs.size() > 20, "the two conversations did not take turns: %zu runs", runs.size());
+        for (size_t k = 1; k + 1 < runs.size(); ++k) {
+            CHECKF(runs[k].second == 1, "run %zu: %lld tokens of one conversation in a row", k,
+                   (long long) runs[k].second);
+        }
+        CHECK(m.by[1].T == q4test::fake_greedy(p1, V, 20, no_end()));
+        CHECK(m.by[2].T == q4test::fake_greedy(p2, V, 20, no_end()));
+    }
+
+    // STOP <rid> ends that request; the other goes on; both wrote what they write alone
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 2;
+        engine       e(bo, [](q4::serve_options & o) { o.parallel = 2; });
+        const ids_t  p1 = prompt_of(51, 16), p2 = prompt_of(52, 16);
+        const ids_t  g1 = q4test::fake_greedy(p1, V, 40, no_end()), g2 = q4test::fake_greedy(p2, V, 40, no_end());
+        hold_after(e, p1.size(), 3);  // the third token's batched step holds the worker
+        e.send(gen_line(40, p1, std::string(NO_END) + " rid=1"));
+        e.send(gen_line(40, p2, std::string(NO_END) + " rid=2"));
+        CHECK(e.g.wait_held());
+        e.send("STOP 1");
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines m = collect_multi(e, 2, 60.0);
+        CHECK(m.dones == 2);
+        CHECKF(m.by[1].finish() == "cancel", "rid 1: %s", m.by[1].finish().c_str());
+        CHECKF(m.by[1].T.size() >= 3 && m.by[1].T == head(g1, m.by[1].T.size()), "rid 1: %s of %s",
+               str(m.by[1].T).c_str(), str(g1).c_str());
+        CHECKF(m.by[2].finish() == "length" && m.by[2].T == g2, "rid 2: %s, %s", m.by[2].finish().c_str(),
+               str(m.by[2].T).c_str());
+        e.be.on_step = nullptr;
+        // the stopped conversation goes on from what was written: the same tokens as the alone run
+        const ids_t f = cat(p1, m.by[1].T);
+        e.send(gen_line(20, f, std::string(NO_END) + " rid=3"));
+        mlines m2 = collect_multi(e, 1);
+        const mreply & c = m2.by[3];
+        CHECKF(c.reused() == (int64_t) f.size() - 1, "the stopped conversation reused %lld of %zu",
+               (long long) c.reused(), f.size());
+        CHECKF(cat(m.by[1].T, c.T) == head(g1, m.by[1].T.size() + 20), "%s + %s vs %s", str(m.by[1].T).c_str(),
+               str(c.T).c_str(), str(head(g1, m.by[1].T.size() + 20)).c_str());
+    }
+
+    // PAUSE <rid> keep: the state stays for its next turn, beside another conversation's answers
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 2;
+        engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
+        const ids_t p1 = prompt_of(53, 14), p2 = prompt_of(54, 12);
+        const ids_t g1 = q4test::fake_greedy(p1, V, 40, no_end()), g2 = q4test::fake_greedy(p2, V, 24, no_end());
+        hold_after(e, p1.size(), 2);
+        e.send(gen_line(40, p1, std::string(NO_END) + " rid=1"));
+        e.send(gen_line(24, p2, std::string(NO_END) + " rid=2"));
+        CHECK(e.g.wait_held());
+        e.send("PAUSE 1 keep");
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines m = collect_multi(e, 2, 60.0);
+        CHECK(m.by[1].finish() == "cancel" && m.by[2].finish() == "length" && m.by[2].T == g2);
+        CHECK(head(g1, m.by[1].T.size()) == m.by[1].T);
+        e.be.on_step = nullptr;
+        // the kept conversation comes back: the prompt + what it wrote reads one token and goes on as alone
+        const ids_t f   = cat(p1, m.by[1].T);
+        const size_t was = m.by[1].T.size();
+        e.send(gen_line(20, f, std::string(NO_END) + " rid=3"));
+        mlines m2 = collect_multi(e, 1);
+        CHECKF(m2.by[3].reused() == (int64_t) f.size() - 1, "the kept conversation reused %lld of %zu",
+               (long long) m2.by[3].reused(), f.size());
+        CHECK(cat(m.by[1].T, m2.by[3].T) == head(g1, was + 20));
+    }
+
+    // the refusals of the mode: no rid, a rid already running, every conversation busy; strays are silent
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 2;
+        engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
+        const ids_t p = prompt_of(61, 12);
+        // a GEN with no rid: an engine-wide ERR, and the mode goes on
+        e.send(gen_line(4, p, NO_END));
+        CHECK(e.pin.wait_drained());
+        mlines m0 = collect_multi(e, 1, 2.0);
+        CHECK(m0.dones == 0);
+        CHECKF(m0.other.size() == 1 && m0.other[0] == "ERR this engine runs several conversations: GEN needs rid=<id>",
+               "%s", m0.other.empty() ? "" : m0.other[0].c_str());
+        e.send(gen_line(4, p, std::string(NO_END) + " rid=1"));
+        mlines ma = collect_multi(e, 1);
+        check_multi(ma.by[1], p.size(), 4, "after a GEN with no rid");
+        // a rid already running; every conversation busy
+        hold_after(e, 0, 1);  // both prompts read from 0: the first step holds
+        e.send(gen_line(6, prompt_of(65, 12), std::string(NO_END) + " rid=1"));
+        e.send(gen_line(6, prompt_of(62, 12), std::string(NO_END) + " rid=2"));
+        CHECK(e.g.wait_held());
+        e.send(gen_line(6, prompt_of(63, 12), std::string(NO_END) + " rid=1"));
+        e.send(gen_line(6, prompt_of(64, 12), std::string(NO_END) + " rid=3"));
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines m = collect_multi(e, 3, 60.0);
+        CHECK(m.dones == 3);
+        CHECKF(m.by[1].err.size() == 1 && m.by[1].err[0] == "ERR 1 request 1 is already running", "%zu ERRs",
+               m.by[1].err.size());
+        // a busy refusal: ERR + DONE, as the mode's other refusals (4.1: the same rule serves both modes)
+        CHECKF(m.by[3].err.size() == 1 && m.by[3].err[0] == "ERR 3 all 2 conversation states are busy", "%zu ERRs",
+               m.by[3].err.size());
+        CHECKF(m.by[3].done.size() == 10 && m.by[3].generated() == 0 && m.by[3].prompt() == 12 &&
+                   m.by[3].finish() == "cancel" && m.by[3].done[2] == "0.0" && m.by[3].done[3] == "0.0" &&
+                   m.by[3].done[5] == "0" && m.by[3].done[6] == "0" && m.by[3].reused() == 0 &&
+                   m.by[3].done[8] == "0" && m.by[3].done[9] == "0",
+               "the busy refusal's DONE is not 0 tokens of %zu, cancel, all zero", m.by[3].done.size());
+        for (int64_t rid : {1, 2}) {  // (the two that held the states answered in full)
+            CHECKF(m.by[rid].finish() == "length" && m.by[rid].generated() == 6,
+                   "rid %lld: finish %s, %lld tokens", (long long) rid, m.by[rid].finish().c_str(),
+                   (long long) m.by[rid].generated());
+        }
+        CHECK(m.by[2].err.empty());  // (rid 1's one ERR is its duplicate GEN's, above)
+        e.be.on_step = nullptr;
+        // a refused rid has no request: a control line for it is a stray (5.2) and the rid is free again
+        e.send("STOP 3");
+        CHECK(e.pin.wait_drained());
+        CHECK(e.quiet(0.2).empty());
+        e.send(gen_line(6, prompt_of(63, 12), std::string(NO_END) + " rid=3"));
+        mlines m3 = collect_multi(e, 1);
+        CHECKF(m3.by[3].err.empty() && m3.by[3].finish() == "length" && m3.by[3].generated() == 6,
+               "the refused rid kept a halt: finish %s, %lld tokens, %zu ERRs", m3.by[3].finish().c_str(),
+               (long long) m3.by[3].generated(), m3.by[3].err.size());
+        // strays: a control line for no request is silent, and the next request runs as ever
+        for (const char * l : {"STOP 9", "PAUSE 9 keep", "WRAP 9", "STOP 9x"}) {
+            e.send(l);
+        }
+        CHECK(e.pin.wait_drained());
+        CHECK(e.quiet(0.2).empty());
+        e.send(gen_line(6, p, std::string(NO_END) + " rid=4"));
+        mlines mb = collect_multi(e, 1);
+        check_multi(mb.by[4], p.size(), 6, "strays");
+    }
+
+    // logprobs with several conversations: every LP line tagged, one after its T
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 2;
+        engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
+        const ids_t p1 = prompt_of(71, 10), p2 = prompt_of(72, 11);
+        e.send(gen_line(6, p1, std::string(NO_END) + " rid=1 logprobs=3"));
+        e.send(gen_line(6, p2, std::string(NO_END) + " rid=2 logprobs=3"));
+        mlines m = collect_multi(e, 2);
+        for (int64_t rid : {1, 2}) {
+            const mreply & r = m.by[rid];
+            CHECK(r.lp.size() == r.T.size());
+            for (size_t i = 0; i < r.lp.size(); ++i) {
+                const auto w = words(r.lp[i]);
+                CHECKF(w.size() >= 5 && w[0] == "LP" && std::stoll(w[1]) == rid && std::stoll(w[2]) == r.T[i],
+                       "rid %lld: %s", (long long) rid, r.lp[i].c_str());
+            }
+        }
+    }
+
+    // a bare STOP and WRAP concern every conversation; QUIT ends them all with DONE cancel
+    {
+        fake_backend::options bo;
+        bo.n_seq_max = 2;
+        engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
+        const ids_t p1 = prompt_of(81, 10), p2 = prompt_of(82, 10);
+        hold_after(e, p1.size(), 2);
+        e.send(gen_line(20, p1, std::string(NO_END) + " rid=1"));
+        e.send(gen_line(20, p2, std::string(NO_END) + " rid=2"));
+        CHECK(e.g.wait_held());
+        e.send("STOP");  // bare: both
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines m = collect_multi(e, 2, 60.0);
+        CHECK(m.by[1].finish() == "cancel" && m.by[2].finish() == "cancel");
+        e.be.on_step = nullptr;
+        // WRAP <rid>: that conversation's thinking closes, the other's does not. The worker is held mid-answer so the
+        // WRAP lands while rid 5 runs: sent with the two GENs it can be read after its answer, and dropped as a
+        // stray (5.2)
+        const ids_t q1 = prompt_of(83, 12), q2 = prompt_of(84, 12);
+        hold_after(e, q1.size(), 3);
+        e.send(gen_line(20, q1, std::string(NO_END) + " rid=5 think_end=3"));  // (no think_budget: thinks till WRAP)
+        e.send(gen_line(20, q2, std::string(NO_END) + " rid=6"));
+        CHECK(e.g.wait_held());
+        e.send("WRAP 5");
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        mlines w = collect_multi(e, 2, 60.0);
+        e.be.on_step = nullptr;
+        CHECK(!w.by[5].T.empty() && w.by[5].T.back() != THINK);  // (it went on after the forced token)
+        size_t hits = 0;
+        for (int32_t t : w.by[5].T) {
+            hits += t == THINK;
+        }
+        CHECKF(hits == 1, "WRAP 5: %zu think-end tokens", hits);
+        size_t other = 0;
+        for (int32_t t : w.by[6].T) {
+            other += t == THINK;
+        }
+        CHECK(other == 0);
+        // QUIT in flight: both end with DONE cancel
+        hold_after(e, q1.size(), 2);
+        e.send(gen_line(20, q1, std::string(NO_END) + " rid=7"));
+        e.send(gen_line(20, q2, std::string(NO_END) + " rid=8"));
+        CHECK(e.g.wait_held());
+        e.send("QUIT");
+        CHECK(e.pin.wait_taken());
+        // the reader takes the characters of the line before it ends the channel: a moment for it, else the gate lets
+        // the two run to their max_new first (finish length, not cancel)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        e.g.release();
+        mlines q = collect_multi(e, 2, 60.0);
+        CHECK(q.by[7].finish() == "cancel" && q.by[8].finish() == "cancel");
+        CHECK(e.wait_end());
+        CHECK(e.rc.load() == 0);
+    }
+}
+
+// PROTOCOL.md 1.6 with several conversations: an engine whose requests are all answered watches nothing (an idle
+// engine is not a hang), and a request that comes after an idle is watched from its own start
+void test_parallel_watchdog() {
+    struct hangs {
+        std::mutex               m;
+        std::vector<std::string> lines;
+        size_t size() {
+            std::lock_guard<std::mutex> lk(m);
+            return lines.size();
+        }
+    };
+    auto                 h = std::make_shared<hangs>();
+    fake_backend::options bo;
+    bo.n_seq_max = 2;
+    engine e(bo, [h](q4::serve_options & o) {
+        o.parallel   = 2;
+        o.watchdog_s = 0.25;
+        o.on_hang    = [h](const std::string & l) {
+            std::lock_guard<std::mutex> lk(h->m);
+            h->lines.push_back(l);
+        };
+    });
+    const ids_t p = prompt_of(43, 10);
+    e.send(gen_line(8, p, std::string(NO_END) + " rid=1"));
+    mlines m = collect_multi(e, 1);
+    CHECKF(m.by[1].finish() == "length", "the first: %s", m.by[1].finish().c_str());
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));  // (idle with --parallel: nothing to watch)
+    CHECKF(h->size() == 0, "%zu watchdog lines while idle with --parallel", h->size());
+    e.send(gen_line(8, p, std::string(NO_END) + " rid=2"));  // (its clock starts at its own start)
+    mlines m2 = collect_multi(e, 1);
+    CHECKF(m2.by[2].finish() == "length", "the second: %s", m2.by[2].finish().c_str());
+    CHECKF(h->size() == 0, "%zu watchdog lines for a request after an idle", h->size());
 }
 
 }  // namespace
@@ -2431,6 +2992,7 @@ int main() {
         {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},
         {"cpu backend", test_cpu_backend}, {"watchdog", test_watchdog},
         {"starts", test_starts},       {"modes", test_modes},
+        {"parallel", test_parallel},     {"parallel watchdog", test_parallel_watchdog},
     };
     for (const part & pt : parts) {
         const int  f0 = g_fail, c0 = g_checks;

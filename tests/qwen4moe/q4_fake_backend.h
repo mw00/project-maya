@@ -108,6 +108,7 @@ class fake_backend final : public q4::backend {
     int64_t              computed = 0;  // inputs run through the "model": prompt tokens read + decode steps
     std::vector<int64_t> steps;         // the size of every step, in order
     int64_t              restores = 0, clears = 0, taken = 0;
+    int64_t              batch_calls = 0, batch_items = 0;  // step_batch: the calls, and their entries together
     uint64_t             peak_rp_bytes = 0;  // the most bytes restore points held at once
     size_t               peak_rps      = 0;  // the most restore points held at once
     bool                 io            = true;  // state_io()
@@ -260,6 +261,14 @@ class fake_backend final : public q4::backend {
             opt.logits_out->swap(rows);
         }
         return r;
+    }
+
+    // A batched step: the engine's several conversations append a token each in one call. Counted, then the default
+    // (one append after another: the same bits as one at a time).
+    void step_batch(const std::vector<q4::step_input> & in) override {
+        ++batch_calls;
+        batch_items += (int64_t) in.size();
+        q4::backend::step_batch(in);
     }
 
     q4::restore_point rp_take(int32_t seq) override {

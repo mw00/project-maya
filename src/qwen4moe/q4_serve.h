@@ -1,7 +1,9 @@
 // Project Maya - qwen4moe
 //
 // The engine's side of Maya's stdio protocol, as docs/qwen4moe/PROTOCOL.md describes it (written from that document;
-// section numbers below are its sections). One conversation at a time: READY carries `stop pause`, not `multi=`.
+// section numbers below are its sections). One conversation at a time unless `parallel` is above 1: then READY carries
+// `multi=<n>`, a GEN carries `rid=<id>`, its lines are tagged with it (T / LP / PP / DONE / ERR), STOP <rid> and
+// PAUSE <rid> concern it alone, and n conversations take turns a step each (3.4).
 //
 // THREADS. run() starts a reader thread on `in` and answers on the calling thread (the worker):
 //   - the reader takes the input line by line (no length limit, a trailing '\r' dropped) and applies the control
@@ -48,6 +50,17 @@
 // field 8, PP's last value) says how many prompt tokens were not read. A failure (an error, non-finite logits) drops
 // the live state. PAUSE keep pins the conversation until its next turn; keep_file holds the kept ones across starts.
 //
+// SEVERAL CONVERSATIONS (3.4). With parallel N above 1, READY carries `multi=N`: N conversations take turns, a step
+// each (a prompt chunk, or a token), so a long prompt does not hold another conversation's answer. Each conversation
+// has its own sequence, sampler, restore points and kept states (its own convo, 7); their tokens are stepped through
+// the backend's batched call (backend::step_batch: one token each in one call) so a batching backend can run them
+// together. A conversation's tokens are the ones it writes alone: its logits never depend on what runs beside it. The
+// keep file belongs to the first conversation (the others keep theirs in RAM only). Lines of a request carry its rid
+// after the keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ...); STAT and NOTE stay untagged; STOP <rid> / PAUSE
+// <rid> concern that request, a bare STOP / WRAP every one. A GEN with no rid, or one for a rid already running, is
+// refused; a GEN when every conversation is busy gets `ERR <rid> all <n> conversation states are busy`.
+
+//
 // The start lines (1.3-1.5): run() writes `maya-qwen4moe: session is up (serve, context N)` to the log, then the INFO
 // lines and READY to `out` (q4_main writes the lines before those).
 
@@ -80,6 +93,7 @@ struct serve_options {
     std::vector<std::string> info_extra;  // more key=value tokens for INFO
 
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
+    int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
     int64_t              prefill_chunk  = 512;   // prompt inputs per step: one PP line each, STOP looked at between
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)

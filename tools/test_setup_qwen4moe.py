@@ -246,9 +246,8 @@ class Names(TempDir):
         cfg = {"exe": str(maya.exe_for_target("maya-qwen4moe")), "installer": {"family": "qwen4moe"}}
         self.assertEqual(maya.config_family(cfg), "qwen4moe")
         self.assertEqual(maya.bench_exe(cfg), maya.exe_for_target("maya-qwen4moe"))
-        got, out = said(maya.check_parallel, args(parallel=2), "qwen4moe")
-        self.assertIsInstance(got, SystemExit)
-        self.assertIn("Qwen4-35B-A3B serves one request at a time", out)
+        self.assertIn("qwen4moe", maya.PARALLEL_FAMILIES)      # (--parallel: a sequence each, PROTOCOL 3.4)
+        self.assertTrue(maya.parallel_ok(args(parallel=2), "qwen4moe"))
 
     def test_the_setups_picker(self):
         """Qwen4-35B-A3B's row, just after Qwen-3.8-Flash-Next's, once its download list is published or where it was

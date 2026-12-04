@@ -23,6 +23,10 @@
 // are cut away. A point costs the uncuttable part only (fixed in size, whatever the length), on every backend.
 // An append that throws has freed the points it took on the way.
 //
+// BATCHED STEPS. step_batch() appends one input to each of several sequences in one call and gives each its row: what
+// several conversations' decode wants (3.4). A backend that runs them in one pass is faster; one that does not keeps
+// the bits append() gives, and a conversation's tokens never depend on what runs beside it.
+//
 // STATE AS BYTES (optional: state_io()). seq_write / seq_read turn a whole sequence state into bytes and back,
 // rp_write / rp_read a restore point: what kept conversations on disk are made of (q4_convo). The layout is
 // docs/qwen4moe/STATE.md's, the same for every backend that stores the same K/V type, so a file written on one
@@ -128,6 +132,13 @@ struct append_result {
     std::vector<restore_point> snaps;       // the restore points taken (in snap_at order)
 };
 
+// One entry of a batched step: the next input of one sequence, and the logits it wants back.
+struct step_input {
+    int32_t              seq        = -1;      // an existing sequence
+    int32_t              token      = 0;       // one input appended to it (a decode step: one token)
+    std::vector<float> * logits_out = nullptr; // resized to n_vocab floats: the row of that input
+};
+
 class backend {
   public:
     virtual ~backend() = default;
@@ -155,6 +166,29 @@ class backend {
     // id is outside the vocabulary, or the input is malformed. On a stop the sequence holds exactly the inputs of the
     // completed steps: n_done of them.
     virtual append_result append(int32_t seq, const seq_input & in, const append_options & opt) = 0;
+
+    // --- a batched step ------------------------------------------------------------------------------------------
+    // One input (a token) appended to each of several sequences and each one's last row of logits, in one call: what
+    // the engine's several conversations (--parallel) step with. The default appends them one after another through
+    // append(), so a backend that does not batch gives exactly the rows append() gives. A backend that runs them in one
+    // pass must give every sequence the same logits: a conversation's tokens do not depend on the others it runs
+    // beside (the engine's promise to the server). Throws as append() does; the sequences already appended stay
+    // appended (the caller clears the ones it cannot trust). An entry with seq < 0 or a logits_out that is null is
+    // skipped.
+    virtual void step_batch(const std::vector<step_input> & in) {
+        for (const step_input & s : in) {
+            if (s.seq < 0 || s.logits_out == nullptr) {
+                continue;
+            }
+            seq_input one;
+            one.n      = 1;
+            one.tokens = &s.token;
+            append_options ao;
+            ao.logits     = logits_mode::last;
+            ao.logits_out = s.logits_out;
+            append(s.seq, one, ao);
+        }
+    }
 
     // --- restore points -----------------------------------------------------------------------------------------
     // A restore point at seq's current length (> 0).
