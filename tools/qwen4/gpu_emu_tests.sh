@@ -135,11 +135,11 @@ build_core() {  # build_core DIR FLAGS...: prints nothing, returns non-zero on a
     shift
     mkdir -p "$dir"
     local newest_h
-    newest_h=$(find "$SRC" -maxdepth 1 -name '*.h' -printf '%T@\n' | sort -n | tail -n 1)
+    newest_h=$(find "$SRC" "$SRC/cpu" -maxdepth 1 -name '*.h' -printf '%T@\n' | sort -n | tail -n 1)
     local list="$dir/sources.txt"
     : >"$list"
     local f n o
-    for f in "$SRC"/*.cpp; do
+    for f in "$SRC"/*.cpp "$SRC"/cpu/q4_cpu.cpp; do  # and the CPU lane's generic kernels (the reference calls them)
         n=$(basename "$f" .cpp)
         [ "$n" = q4_main ] && continue
         o="$dir/$n.o"
@@ -150,7 +150,7 @@ build_core() {  # build_core DIR FLAGS...: prints nothing, returns non-zero on a
     # objects of sources that are gone
     for o in "$dir"/*.o; do
         [ -e "$o" ] || continue
-        [ -f "$SRC/$(basename "$o" .o).cpp" ] || rm -f "$o"
+        [ -f "$SRC/$(basename "$o" .o).cpp" ] || [ -f "$SRC/cpu/$(basename "$o" .o).cpp" ] || rm -f "$o"
     done
     if [ -s "$list" ]; then
         say "core ($(basename "$dir")): compiling $(wc -l <"$list") sources"

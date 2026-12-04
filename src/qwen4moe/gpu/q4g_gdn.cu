@@ -1,0 +1,136 @@
+// Project Maya - qwen4moe
+//
+// q4g_gdn.cu - the CUDA / HIP / emulation entry points and launchers of the gated DeltaNet kernels (gpu/q4k_gdn.h,
+// docs/qwen4moe/GPU_DESIGN.md 4.9). The SYCL twin is sycl/q4s_gdn.cpp. Each launcher is one q4_dev_ops method of
+// q4_dev.h (gdn_conv, gdn_prep, gdn_scan, gdn_wy, gdn_out) on a native stream:
+//
+//   void q4g_gdn_conv(q4g_stream_t s, const q4a_gdn & a);  grid (ceil(cd / 256), ceil(T_cap / 16))
+//   void q4g_gdn_prep(q4g_stream_t s, const q4a_gdn & a);  grid (max(ceil(2 Hk / 16), ceil(Hv / 256)), T_cap)
+//   void q4g_gdn_scan(q4g_stream_t s, const q4a_gdn & a);  grid (Hv S / 16)
+//   void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a);    grid (ceil(T_cap / 64), Hv), then (Hv S / 16)
+//   void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a);   grid (ceil(Hv / 16), T_cap)
+//   void q4g_gdn_check();                                  at context creation (rule R4): every instance the
+//                                                          launchers use runs 256 threads on this device
+//
+// Work-groups of 256 threads (Q4K_GDN_NT). A bad shape throws q4::error before anything is queued; the launch is
+// checked (Q4G_CHECK on the last error).
+
+#include "q4k_gdn.h"
+
+#include <algorithm>
+#include <string>
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_conv_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_conv<NT>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_prep_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_prep<NT>(q4_item(), lds, a);
+}
+
+template <int NT, int R> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_scan_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_scan<NT, R>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_out_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_out<NT>(q4_item(), lds, a);
+}
+
+template <int NT, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_mat_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_wy_mat<NT, C>(q4_item(), lds, a);
+}
+
+template <int NT, int R, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_state_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_wy_state<NT, R, C>(q4_item(), lds, a);
+}
+
+namespace {
+
+constexpr int q4g_gdn_nt = Q4K_GDN_NT;
+constexpr int q4g_gdn_c  = Q4A_GDN_WY_C;
+
+unsigned q4g_gdn_cdiv(int64_t n, int64_t d) {
+    return (unsigned) ((n + d - 1) / d);
+}
+
+}  // namespace
+
+void q4g_gdn_conv(q4g_stream_t s, const q4a_gdn & a) {
+    q4a_check_gdn(a, "conv");
+    auto * k = &q4k_gdn_conv_entry<q4g_gdn_nt>;
+    Q4_LAUNCH(k, dim3(q4g_gdn_cdiv(q4a_gdn_cd(a), q4g_gdn_nt), q4g_gdn_cdiv(a.seq.T_cap, Q4K_GDN_CONV_TT)),
+              dim3((unsigned) q4g_gdn_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gdn_prep(q4g_stream_t s, const q4a_gdn & a) {
+    q4a_check_gdn(a, "prep");
+    const unsigned gx = std::max(q4g_gdn_cdiv(2 * a.Hk, q4g_gdn_nt / 16), q4g_gdn_cdiv(a.Hv, q4g_gdn_nt));
+    auto *         k  = &q4k_gdn_prep_entry<q4g_gdn_nt>;
+    Q4_LAUNCH(k, dim3(gx, (unsigned) a.seq.T_cap), dim3((unsigned) q4g_gdn_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gdn_scan(q4g_stream_t s, const q4a_gdn & a) {
+    q4a_check_gdn(a, "scan");
+    void (*k)(const q4a_gdn) = nullptr;
+    switch (a.S) {
+        case 16: k = &q4k_gdn_scan_entry<q4g_gdn_nt, 1>; break;
+        case 32: k = &q4k_gdn_scan_entry<q4g_gdn_nt, 2>; break;
+        case 64: k = &q4k_gdn_scan_entry<q4g_gdn_nt, 4>; break;
+        case 128: k = &q4k_gdn_scan_entry<q4g_gdn_nt, 8>; break;
+        default: k = &q4k_gdn_scan_entry<q4g_gdn_nt, 16>; break;  // 256 (q4a_check_gdn)
+    }
+    const unsigned gx = q4g_gdn_cdiv((int64_t) a.Hv * a.S, q4g_gdn_nt / 16);
+    Q4_LAUNCH(k, dim3(gx), dim3((unsigned) q4g_gdn_nt), q4k_gdn_scan_lds_bytes(a.S), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a) {
+    q4a_check_gdn(a, "wy");
+    auto * km = &q4k_gdn_wy_mat_entry<q4g_gdn_nt, q4g_gdn_c>;
+    Q4_LAUNCH(km, dim3(q4g_gdn_cdiv(a.seq.T_cap, q4g_gdn_c), (unsigned) a.Hv), dim3((unsigned) q4g_gdn_nt),
+              q4k_gdn_wy_mat_lds_bytes(), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+    void (*k)(const q4a_gdn) = nullptr;
+    switch (a.S) {
+        case 16: k = &q4k_gdn_wy_state_entry<q4g_gdn_nt, 1, q4g_gdn_c>; break;
+        case 32: k = &q4k_gdn_wy_state_entry<q4g_gdn_nt, 2, q4g_gdn_c>; break;
+        case 64: k = &q4k_gdn_wy_state_entry<q4g_gdn_nt, 4, q4g_gdn_c>; break;
+        default: k = &q4k_gdn_wy_state_entry<q4g_gdn_nt, 8, q4g_gdn_c>; break;  // 128 (q4a_check_gdn)
+    }
+    const unsigned gx = q4g_gdn_cdiv((int64_t) a.Hv * a.S, q4g_gdn_nt / 16);
+    Q4_LAUNCH(k, dim3(gx), dim3((unsigned) q4g_gdn_nt), q4k_gdn_wy_state_lds_bytes(a.S), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gdn_out(q4g_stream_t s, const q4a_gdn & a) {
+    q4a_check_gdn(a, "out");
+    auto * k = &q4k_gdn_out_entry<q4g_gdn_nt>;
+    Q4_LAUNCH(k, dim3(q4g_gdn_cdiv(a.Hv, q4g_gdn_nt / 16), (unsigned) a.seq.T_cap), dim3((unsigned) q4g_gdn_nt), 0,
+              s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gdn_check() {
+    const int nt = q4g_gdn_nt;
+    q4g_check_kernel(&q4k_gdn_conv_entry<q4g_gdn_nt>, nt, "q4k_gdn_conv<256>");
+    q4g_check_kernel(&q4k_gdn_prep_entry<q4g_gdn_nt>, nt, "q4k_gdn_prep<256>");
+    q4g_check_kernel(&q4k_gdn_out_entry<q4g_gdn_nt>, nt, "q4k_gdn_out<256>");
+    q4g_check_kernel(&q4k_gdn_scan_entry<q4g_gdn_nt, 1>, nt, "q4k_gdn_scan<256, 1>");
+    q4g_check_kernel(&q4k_gdn_scan_entry<q4g_gdn_nt, 2>, nt, "q4k_gdn_scan<256, 2>");
+    q4g_check_kernel(&q4k_gdn_scan_entry<q4g_gdn_nt, 4>, nt, "q4k_gdn_scan<256, 4>");
+    q4g_check_kernel(&q4k_gdn_scan_entry<q4g_gdn_nt, 8>, nt, "q4k_gdn_scan<256, 8>");
+    q4g_check_kernel(&q4k_gdn_scan_entry<q4g_gdn_nt, 16>, nt, "q4k_gdn_scan<256, 16>");
+    q4g_check_kernel(&q4k_gdn_wy_mat_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat<256, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 1, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 1, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 2, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 2, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 4, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 4, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 8, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 8, 64>");
+}
