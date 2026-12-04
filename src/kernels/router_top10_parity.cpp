@@ -30,6 +30,8 @@
 
 namespace {
 
+using maya::core::detail::VerifyRouterPath;
+
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
@@ -162,7 +164,7 @@ int qwen4_router_weight_validation() {
     for (const auto& mode : modes) {
         if ((!mode.batch || mode.tokens == 1) &&
             try_batch_verify_router(&valid, nullptr, nullptr, nullptr, nullptr, hidden, experts, top_k, mode.tokens,
-                                    mode.batch, nullptr)) {
+                                    mode.batch, nullptr) != VerifyRouterPath::PerToken) {
             std::fprintf(stderr, "Qwen4 router: valid weight did not take the scalar path (%s)\n", mode.name);
             ++bad;
         }
@@ -265,8 +267,8 @@ int qwen4_window_parity() {
         check(cudaMemsetAsync(logits, 0xff, tokens * experts * sizeof(float), stream), "poison logits");
         check(cudaMemsetAsync(ids, 0xff, tokens * top_k * sizeof(int), stream), "poison ids");
         check(cudaMemsetAsync(weights, 0xff, tokens * top_k * sizeof(float), stream), "poison weights");
-        if (!maya::core::detail::try_batch_verify_router(&router, x, logits, ids, weights, hidden, experts,
-                                                         top_k, tokens, true, stream)) {
+        if (maya::core::detail::try_batch_verify_router(&router, x, logits, ids, weights, hidden, experts,
+                                                        top_k, tokens, true, stream) != VerifyRouterPath::Batch) {
             std::fprintf(stderr, "Qwen4 router: %d-row batch was declined\n", tokens);
             ++bad;
             continue;

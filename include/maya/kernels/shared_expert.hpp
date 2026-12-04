@@ -24,6 +24,8 @@ namespace maya::kernels {
 /// Configure before session capture; captured graphs retain their selected kernels.
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);
+/// Whether shared_expert_multi would launch the native batched BF16/F32 scalar gate for this window.
+bool shared_expert_uses_batched_native_gate(int n_tok);
 
 /// Optional native GGUF projections. Each supported type with nonnull data
 /// replaces only that canonical projection; absent or unsupported entries fall
@@ -72,9 +74,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
 /// `x` (n_tok, n_embd) f32, `x_bf16` the same rounded (only read when the native BF16 gate is off), `gate`/`up`
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
+/// With raw_gate_ready, `g` already holds this group's native FP32 dot products on the same stream.
+/// The batched sigmoid still updates `g` in place before scaling `out`; `gate_inp_bf16` is unused.
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream);
+                         int64_t n_ff, void* stream, bool raw_gate_ready = false);
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///

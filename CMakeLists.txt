@@ -1862,6 +1862,16 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_link_libraries(shared_expert_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
 
+  add_executable(router_shared_gate_parity src/kernels/router_shared_gate_parity.cpp)
+  target_include_directories(router_shared_gate_parity PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(router_shared_gate_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+  add_test(NAME router_shared_gate_weights COMMAND router_shared_gate_parity --weights-only)
+  add_test(NAME router_shared_gate_parity COMMAND router_shared_gate_parity)
+  set_tests_properties(router_shared_gate_parity PROPERTIES LABELS gpu ENVIRONMENT "MAYA_DEC_BATCH=1;MAYA_QWEN4_ROUTER_SHARED_GATE=1")
+  add_test(NAME router_shared_gate_default_off COMMAND ${CMAKE_COMMAND} -E env --unset=MAYA_QWEN4_ROUTER_SHARED_GATE
+           MAYA_DEC_BATCH=1 $<TARGET_FILE:router_shared_gate_parity> --default-off)
+  set_tests_properties(router_shared_gate_default_off PROPERTIES LABELS gpu)
+
   add_executable(gr_parity src/kernels/gr_parity.cpp)
   target_include_directories(gr_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})

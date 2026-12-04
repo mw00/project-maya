@@ -625,15 +625,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         gr_read_group(1, true, inj_, inj2_);
         // A batched projection reads the router weight once; top-k uses the same kernel as per-token routing.
         constexpr const char* router_name = "ffn_gate_inp.weight";
-        bool routed;
+        const WeightRef* wgi = need(v, "ffn_gate_inp_shexp.weight", err);
+        if (!wgi) return false;
+        detail::VerifyRouterPath route;
         try {
-            routed = detail::try_batch_verify_router(v.get(router_name), xm, logits_ + tb * NE, ids_ + tb * K,
-                                                     w_ + tb * K, N, NE, K, n, dec_batch, cs);
+            route = detail::try_batch_verify_router(v.get(router_name), xm, logits_ + tb * NE, ids_ + tb * K,
+                                                    w_ + tb * K, N, NE, K, n, dec_batch, cs, wgi, sh_g_ + tb);
         } catch (const std::exception& e) {
             err = "verify router: " + v.name(router_name) + ": " + e.what();
             return false;
         }
-        if (!routed) {
+        if (route == detail::VerifyRouterPath::PerToken) {
             for (int t = tb; t < te; ++t) {
                 MoEBuffers mb = ss.moe;
                 mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
@@ -649,9 +651,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
         stamp(l, 17, grp);
         {
-            const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+            const WeightRef *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
-            if (!wgi || !wsg || !wsu || !wsd) return false;
+            if (!wsg || !wsu || !wsd) return false;
             if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
                 !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
                 return false;
@@ -664,7 +666,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs);
+                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
+                                    route == detail::VerifyRouterPath::BatchWithSharedGate);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
