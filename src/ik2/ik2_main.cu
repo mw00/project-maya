@@ -728,14 +728,19 @@ std::string x3_name(const std::string& n) {   // <name>.weight -> <name>.exl3
 }
 bool x3_has(const Shards& S, const std::string& n) { return g_exl3_dense && S.info(x3_name(n)) != nullptr; }
 int x3_rows(const Shards& S, const std::string& n) {   // the blob's outputs (n)
+    const std::string xn = x3_name(n);
+    const auto* t = S.info(xn);
+    if (!t || t->elements() < 256) die(xn + ": not an EXL3 blob (format 2)");
     int32_t h[10];
-    std::memcpy(h, S.data(x3_name(n)), 40);
+    std::memcpy(h, S.data(xn), 40);
+    if (h[0] != 0x334C5845 || h[1] != 2 || h[3] <= 0) die(xn + ": not an EXL3 blob (format 2)");
     return h[3];
 }
 // <name>.exl3 (the pack's blob: a 256-byte header, then suh | svh | trellis) to the device, as m's segment from row r0
 void x3_push(const Shards& S, const std::string& n, int r0, int Kd, Mat& m) {
     const std::string xn = x3_name(n);
     const auto* t = S.info(xn);
+    if (!t || t->elements() < 256) die(xn + ": not an EXL3 blob (format 2)");
     const uint8_t* p = S.data(xn);
     int32_t h[10];
     int64_t total = 0;
@@ -744,6 +749,13 @@ void x3_push(const Shards& S, const std::string& n, int r0, int Kd, Mat& m) {
     if (h[0] != 0x334C5845 || h[1] != 2) die(xn + ": not an EXL3 blob (format 2)");
     if (h[2] != Kd) die(xn + ": " + std::to_string(h[2]) + " inputs, expected " + std::to_string(Kd));
     if ((uint64_t) total != t->elements()) die(xn + ": its size");
+    {   // (the header's parts inside the blob, after its 256 bytes: a damaged pack is refused, never read past)
+        const int64_t k = h[2], nn = h[3];
+        const auto inside = [&](int64_t off, int64_t bytes) { return off >= 256 && bytes > 0 && off + bytes <= total; };
+        if (k <= 0 || nn <= 0 || h[4] <= 0 || h[4] > 16 || !inside(h[6], 2 * k) || !inside(h[7], 2 * nn) || (h[8] & 3) ||
+            !inside(h[8], (int64_t) ik2::exl3::trellis_bytes_k2(k, nn, h[4])))
+            die(xn + ": a damaged EXL3 blob (its parts' offsets)");
+    }
     uint8_t* d = dalloc<uint8_t>((size_t) total);
     CU(cudaMemcpy(d, p, (size_t) total, cudaMemcpyHostToDevice));
     Mat::X3Seg sg;
@@ -907,6 +919,7 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
     m.f16 = dalloc<uint16_t>((size_t) N_tot * Kd);
     int row = 0;
     for (const auto& pt : parts) {
+        if (pt.f32.empty() && !S.info(pt.name)) die("no tensor " + pt.name);
         if (pt.f32.empty() && (int) S.info(pt.name)->type == kGgF16) {
             if (S.info(pt.name)->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": shape");
             CU(cudaMemcpy(m.f16 + (size_t) row * Kd, S.data(pt.name), (size_t) pt.N * Kd * 2, cudaMemcpyHostToDevice));
@@ -1012,7 +1025,6 @@ void x3_mv(const Mat& m, const float* x, size_t x_ld, int T, float* y, size_t ld
         if (nj && !ik2::exl3::mv(jobs, nj, g_s)) die("exl3 mv: a product failed");
     }
 }
-#endif
 // IK2_EXL3_MV_BENCH=1: the dense EXL3 products a layer visit makes (a sliding layer's q k v r gate and output, a
 // global layer's q r gate, k, v), and the head - x3_mv for 1 and 8 activations, each the fastest of 7 rounds of 20
 void x3_mv_bench(const std::vector<std::pair<const char*, const Mat*>>& mats) {
@@ -1048,6 +1060,7 @@ void x3_mv_bench(const std::vector<std::pair<const char*, const Mat*>>& mats) {
     }
     std::fflush(stdout);
 }
+#endif
 // one token's product over a dense matrix kept as the GGUF's blocks, or planar
 void mv1(const Mat& m, const float* x, float* y) {
     if (m.nseg) {
@@ -13008,6 +13021,10 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < nr; ++i) {
                     const int r = pr.second[i];
                     const int k2 = r < 2 ? c.exl3_k2_gu[l] : c.exl3_k2_dn[l];
+#ifdef IK2_EXL3
+                    if (!ik2::exl3::k2_supported(k2, c.exl3_cb))
+                        die(n + ": an EXL3 bitrate the kernels do not take (k2 " + std::to_string(k2) + ")");
+#endif
                     const int64_t kk = r < 2 ? C : c.F, nn = r < 2 ? c.F : C;
                     const size_t bb = up((size_t) kk * 2) + up((size_t) nn * 2) +
                                       up((size_t) (kk / 16) * (size_t) (nn / 16) * 16u * (size_t) k2);
@@ -13986,6 +14003,7 @@ int main(int argc, char** argv) {
                 // (a BLAS call refused - #1514: a ROCm build whose BLAS could not load its kernel for the GPU - leaves
                 //  the GPU as it was: the model then runs without drafting, the same answers, said in one line)
                 if (!std::strstr(e.what(), ": cuBLAS ")) die(e.what());
+                if (g_dr_note == dr) g_dr_note = nullptr;
                 if (dr) ik2::draft::destroy(dr);
                 (void) cudaGetLastError();
                 std::printf("NOTE maya-ik2: the drafter left out: %s - the GPU's BLAS library refused it; the answers "
@@ -14002,6 +14020,7 @@ int main(int argc, char** argv) {
                 break;
             }
             short_b = (off_dr ? off_keep : keep) - fr_now;
+            if (g_dr_note == dr) g_dr_note = nullptr;
             ik2::draft::destroy(dr);
             CU(cudaFree(g_taps));
             g_taps = nullptr;
@@ -14026,6 +14045,13 @@ int main(int argc, char** argv) {
                             "GiB short%s) - a smaller --max-context leaves it room\n", short_b / 1073741824.0,
                             kv_want == "f16" ? " with FP16 context rows" : "");
             draft_path.clear();
+#ifdef IK2_EXL3
+            if (g_x3_hq8 && !M.out_w.q8) {   // (an EXL3 head's planar Q8_0 copy: only the drafter read it)
+                CU(cudaFree(g_x3_hq8));
+                CU(cudaFree(g_x3_hq8d));
+                g_x3_hq8 = nullptr, g_x3_hq8d = nullptr;
+            }
+#endif
             if (off_dr && !g_lookup) {   // (no window then: its staging back to the tier)
                 for (auto& st : g_offs.wstage) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
                 g_offs.wstage.clear();
@@ -15552,7 +15578,7 @@ int main(int argc, char** argv) {
             if (reqs.empty() && lane_meas) {
                 std::printf("NOTE maya-ik2: drafting off, not measured against plain decoding here (no requests to time "
                             "it on: IK2_DRAFT_IDS) - lane parity, as without a drafter; --drafting on drafts (mode A)\n");
-                drafter = nullptr, g_lookup = false;
+                drafter = nullptr, g_lookup = false, g_dr_note = nullptr;
             } else if (reqs.empty()) {
                 std::printf("NOTE maya-ik2: drafting on, not measured (no requests to time it on: IK2_DRAFT_IDS)\n");
             } else {
@@ -15622,7 +15648,7 @@ int main(int argc, char** argv) {
                                                  "this PC keeps lane parity, at every start");
             }
             if (draft_choice >= 0) {   // (the sources not chosen: off - the drafter's room stays as it was planned)
-                if (draft_choice < 2) drafter = nullptr;
+                if (draft_choice < 2) drafter = nullptr, g_dr_note = nullptr;
                 if (draft_choice != 1 && draft_choice != 3) g_lookup = false;
             }
         }

@@ -1034,6 +1034,8 @@ void off_gate_up_x3(const uint8_t* const* blob, const int* cls, int K, const Off
 void off_down_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* h, int C, int F,
                  float* y, cudaStream_t s) {
     const size_t sm = ((size_t) (F + 512) + (size_t) kX3Words) * 4;
+    if (sm > 48 * 1024)   // (a model wider than Mini's, as off_gate_up_x3)
+        cudaFuncSetAttribute(off_x3_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
     MAYA_LAUNCH_DYN(dim3(C / 128, K), 512, sm, s, off_x3_kernel<1>)(blob, cls, lay, 2, h, (size_t) F, F, C, nullptr,
                                                                     nullptr, 0.0f, 0.0f, y);
 }

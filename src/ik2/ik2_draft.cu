@@ -455,6 +455,7 @@ struct Drafter {
     std::vector<int> slot_tok;      // host [dyn_n]
     const int8_t* full_q8 = nullptr;
     const uint16_t* full_q8d = nullptr;
+    int full_rows = 0;              // (the whole head's rows: a token past them is never a row)
     float *fold_hc = nullptr, *fold_hb = nullptr;   // device: hidden_out [C][R] and its bias [C], F32 (the fold's)
     int* dyn_pairs = nullptr;       // device [2 dyn_n]: (row, token)
     // a step's launches as a recorded CUDA graph, one a draft count (a GGUF drafter - no cuBLAS call in it): the
@@ -948,7 +949,7 @@ __global__ void vocab_activate_kernel(const int* __restrict__ pairs, const int8_
                                       const uint16_t* __restrict__ q8d, const float* __restrict__ hc,
                                       const float* __restrict__ hb, const float* __restrict__ sc, int C, int R, int ld,
                                       int8_t* sub_q8, uint16_t* sub_q8d, int8_t* fold_q, uint16_t* fold_b, int* sub_ids) {
-    extern __shared__ float lm[];   // [C]
+    MAYA_SHARED_DYN(float, lm);   // [C]
     const int s = pairs[2 * blockIdx.x], t = pairs[2 * blockIdx.x + 1];
     for (int i = threadIdx.x; i < C; i += blockDim.x) {
         const int8_t v = q8[(size_t) t * C + i];
@@ -992,7 +993,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         d->sub_q8d = dalloc<uint16_t>((size_t) d->sub_n * (C / 32));
         cu(cudaMemcpy(d->sub_ids, d->sub_h.data(), (size_t) d->sub_n * sizeof(int), cudaMemcpyHostToDevice), "vocab");
         MAYA_LAUNCH((unsigned) d->sub_n, 256, d->s, gather_q8p_kernel)(q8, q8d, d->sub_ids, C, d->sub_q8, d->sub_q8d);
-        d->full_q8 = q8, d->full_q8d = q8d;   // (note_tokens' rows come from the whole head)
+        d->full_q8 = q8, d->full_q8d = q8d, d->full_rows = n_rows;   // (note_tokens' rows come from the whole head)
         cu(cudaStreamSynchronize(d->s), "vocab");
         d->vram += (size_t) d->sub_n * (C + C / 16);
         q8 = d->sub_q8, q8d = d->sub_q8d, n_rows = d->sub_n;
@@ -1352,7 +1353,7 @@ void note_tokens(Drafter* d, const int* ids, int n) {
     std::vector<int> pairs;
     for (int i = 0; i < n; ++i) {
         const int t = ids[i];
-        if (t < 0) continue;
+        if (t < 0 || t >= d->full_rows) continue;
         if (t >= (int) d->present.size()) d->present.resize((size_t) t + 1, 0);
         if (d->present[t]) continue;
         const int slot = d->dyn_next;
