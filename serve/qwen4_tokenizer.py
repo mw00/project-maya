@@ -1,6 +1,6 @@
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT: src/llama-vocab.cpp, src/unicode.cpp, src/unicode-data.cpp
-"""The Qwen4 / Qwen3.5 tokenizer: byte-level BPE with the pre-tokenizers "qwen4" and "qwen35".
+r"""The Qwen4 / Qwen3.5 tokenizer: byte-level BPE with the pre-tokenizers "qwen4" and "qwen35".
 
 Text -> ids and ids -> text exactly as llama.cpp's `llama_tokenize` / `llama_token_to_piece` / `llama_detokenize`
 do it at commit c1ba741d for a vocabulary whose `tokenizer.ggml.pre` is "qwen4" or "qwen35".  New code, written
@@ -34,6 +34,7 @@ root or in tokenizer-compat/ (from_hf_dir, as the qwen4exp converter reads it), 
 directory (from_pack_dir; write_pack_dir writes one).  load_tokenizer(path) picks."""
 from __future__ import annotations
 
+import array
 import base64
 import bisect
 import codecs
@@ -43,6 +44,7 @@ import mmap
 import os
 import re
 import struct
+import sys
 import threading
 import zlib
 from pathlib import Path
@@ -186,7 +188,11 @@ def class_fix() -> tuple[frozenset, dict]:
                 stand_in = {0: "￿", 1: "一", 2: "̀", 3: "٠"}   # none, letter, mark, number
                 other = {0: r"[\p{L}\p{M}\p{N}]", 1: r"[^\p{L}]", 2: r"[^\p{M}]", 3: r"[^\p{N}]"}
                 parts: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
-                every = "".join(map(chr, range(0x110000)))
+                if array.array("I").itemsize == 4:   # every code point, surrogates too (the fast way)
+                    every = array.array("I", range(0x110000)).tobytes().decode(
+                        "utf-32-le" if sys.byteorder == "little" else "utf-32-be", "surrogatepass")
+                else:
+                    every = "".join(map(chr, range(0x110000)))
                 for a, b, cls in lmn_runs():
                     parts[cls].append(every[a:b])
                 fix = {}
@@ -198,7 +204,8 @@ def class_fix() -> tuple[frozenset, dict]:
 
 
 def _llama_cpts(raw: bytes) -> list[int]:
-    """unicode_cpts_from_utf8: UTF-8 -> code points, an invalid byte -> U+FFFD (one byte consumed)."""
+    """unicode_cpts_from_utf8: UTF-8 -> code points; a byte that starts no valid sequence -> U+FFFD (one byte
+    consumed).  Surrogates pass, overlong forms do not."""
     out, i, n = [], 0, len(raw)
     while i < n:
         c = raw[i]
@@ -206,13 +213,18 @@ def _llama_cpts(raw: bytes) -> list[int]:
             out.append(c)
             i += 1
             continue
-        need, lo, cp = (1, 0x80, c & 0x1F) if c & 0xE0 == 0xC0 else (2, 0x800, c & 0x0F) if c & 0xF0 == 0xE0 else \
-            (3, 0x10000, c & 0x07) if c & 0xF8 == 0xF0 else (0, 0, 0)
-        if need and i + need < n + 0 and all(raw[i + k] & 0xC0 == 0x80 for k in range(1, need + 1)) \
-                if i + need < n else False:
+        if c & 0xE0 == 0xC0:
+            need, low, cp = 1, 0x80, c & 0x1F
+        elif c & 0xF0 == 0xE0:
+            need, low, cp = 2, 0x800, c & 0x0F
+        elif c & 0xF8 == 0xF0:
+            need, low, cp = 3, 0x10000, c & 0x07
+        else:
+            need, low, cp = 0, 0, 0
+        if need and i + need < n and all(raw[i + k] & 0xC0 == 0x80 for k in range(1, need + 1)):
             for k in range(1, need + 1):
                 cp = (cp << 6) | (raw[i + k] & 0x3F)
-            if lo <= cp <= 0x10FFFF:
+            if low <= cp <= 0x10FFFF:
                 out.append(cp)
                 i += need + 1
                 continue
@@ -316,15 +328,16 @@ def _parse_gguf_kv(buf, size: int, prefixes) -> dict:
 # ---------------------------------------------------------------------------------------------------------------
 
 def _overlapping(texts: list[str]) -> bool:
-    """True when a scan that takes the first (longest) special token at the leftmost position could differ from
+    """True when a scan that takes the longest special token at the leftmost position could differ from
     llama.cpp's longest-first partition: some special text ends with the start of another at least as long."""
-    by_len = sorted(set(texts), key=len)
-    for i, a in enumerate(by_len):
-        for b in by_len[i:]:
-            if b is a or not b:
-                continue
-            for k in range(1, len(a)):
-                if a.endswith(b[:k]):
+    starts: dict[str, list[str]] = {}
+    for t in set(texts):
+        for k in range(1, len(t) + 1):
+            starts.setdefault(t[:k], []).append(t)
+    for a in set(texts):
+        for k in range(1, len(a)):
+            for b in starts.get(a[-k:], ()):
+                if b != a and len(b) >= len(a):
                     return True
     return False
 
@@ -377,7 +390,9 @@ class Qwen4Tokenizer:
         if len(self.vocab) != n:
             seen, dups = set(), []
             for t in self.tokens:
-                (dups if t in seen else seen).append(t) if t in seen else seen.add(t)
+                if t in seen:
+                    dups.append(t)
+                seen.add(t)
             raise ValueError(f"the vocabulary has duplicate tokens: {dups[:5]!r}")
         types = list(token_types) if token_types is not None else [TYPE_NORMAL] * n
         if len(types) < n:
@@ -497,10 +512,11 @@ class Qwen4Tokenizer:
                    source=os.fspath(path))
 
     @classmethod
-    def from_hf_dir(cls, path) -> "Qwen4Tokenizer":
+    def from_hf_dir(cls, path, pre: str | None = None) -> "Qwen4Tokenizer":
         """A Hugging Face tokenizer directory, as the qwen4exp converter turns it into a GGUF: tokenizer.json at the
-        root, else in tokenizer-compat/; pre "qwen4" when its model has ignore_merges, else "qwen35" (the
-        directory is taken to hold a Qwen3.5-family tokenizer: the converter's hash check is not repeated)."""
+        root, else in tokenizer-compat/; pre "qwen4" when its model has ignore_merges, else "qwen35".  The family
+        is told by the pre-tokenizer's Split pattern (Qwen3.5's; the converter hashes a test text instead): pass
+        `pre` to read a directory whose pattern is spelled otherwise."""
         root = Path(path)
         tdir = root if (root / "tokenizer.json").is_file() else root / "tokenizer-compat"
         if not (tdir / "tokenizer.json").is_file():
@@ -509,7 +525,10 @@ class Qwen4Tokenizer:
         model = tj.get("model") or {}
         if not isinstance(model, dict) or model.get("type") != "BPE":
             raise ValueError(f"{tdir / 'tokenizer.json'}: not a BPE tokenizer")
-        pre = "qwen4" if model.get("ignore_merges") else "qwen35"
+        if pre is None:
+            pre = _hf_pre(tj)
+            if pre is None:
+                raise ValueError(f"{tdir / 'tokenizer.json'}: its pre-tokenizer is not the Qwen3.5 split")
         added = [a for a in (tj.get("added_tokens") or []) if isinstance(a, dict) and "id" in a]
         vocab = dict(model.get("vocab") or {})
         for a in added:
@@ -818,6 +837,32 @@ def _read_json(path: Path):
         return json.load(f)
 
 
+# the Split pattern of a Qwen3.5-family tokenizer.json (llama-vocab.cpp quotes it for LLAMA_VOCAB_PRE_TYPE_QWEN35)
+_QWEN35_HF_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
+                      r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+
+def _hf_split_patterns(node) -> list[str]:
+    out = []
+    if isinstance(node, dict):
+        pattern = node.get("pattern")
+        if node.get("type") == "Split" and isinstance(pattern, dict) and isinstance(pattern.get("Regex"), str):
+            out.append(pattern["Regex"])
+        for sub in node.get("pretokenizers") or ():
+            out += _hf_split_patterns(sub)
+    return out
+
+
+def _hf_pre(tj: dict) -> str | None:
+    """"qwen4" / "qwen35" for a Qwen3.5-family tokenizer.json (with / without ignore_merges), else None."""
+    model = tj.get("model")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        return None
+    if _QWEN35_HF_PATTERN not in _hf_split_patterns(tj.get("pre_tokenizer")):
+        return None
+    return "qwen4" if model.get("ignore_merges") else "qwen35"
+
+
 def _looks_special(text: str) -> bool:
     """The converter's does_token_look_special."""
     return (text in ("<pad>", "<mask>", "<2mass>", "[@BOS@]") or (text.startswith("<|") and text.endswith("|>"))
@@ -923,8 +968,8 @@ def write_pack_dir(tok: Qwen4Tokenizer, out_dir) -> Path:
 
 def tokenizer_pre(path) -> str | None:
     """The pre-tokenizer a tokenizer source names: a GGUF file's tokenizer.ggml.pre; a pack's tokenizer.json
-    "pre" (no tokenizer.json: "qwen35"); a Hugging Face tokenizer.json (root or tokenizer-compat/): "qwen4" with
-    ignore_merges, else "qwen35" for a BPE model; None when the path holds no tokenizer this module knows."""
+    "pre" (no tokenizer.json: "qwen35"); a Hugging Face tokenizer.json (root or tokenizer-compat/) of the Qwen3.5
+    family: "qwen4" with ignore_merges, else "qwen35"; None when the path holds no tokenizer this module knows."""
     p = Path(path)
     if p.is_file():
         with open(p, "rb") as f:
@@ -937,9 +982,7 @@ def tokenizer_pre(path) -> str | None:
     if tj.is_file():
         data = _read_json(tj)
         if isinstance(data.get("model"), dict):
-            if data["model"].get("type") != "BPE":
-                return None
-            return "qwen4" if data["model"].get("ignore_merges") else "qwen35"
+            return _hf_pre(data)
         return data.get("pre", "qwen35")
     if (p / "vocab.json").is_file():
         return "qwen35"
