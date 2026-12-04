@@ -329,15 +329,17 @@ def _parse_gguf_kv(buf, size: int, prefixes) -> dict:
 
 def _overlapping(texts: list[str]) -> bool:
     """True when a scan that takes the longest special token at the leftmost position could differ from
-    llama.cpp's longest-first partition: some special text ends with the start of another at least as long."""
+    llama.cpp's longest-first partition: some special text ends with the start of another at least as long in
+    bytes (the partition's order: "bé" goes no later than "aab", and splits "aabé" its way)."""
+    size = {t: len(t.encode("utf-8", "surrogateescape")) for t in texts}
     starts: dict[str, list[str]] = {}
-    for t in set(texts):
+    for t in size:
         for k in range(1, len(t) + 1):
             starts.setdefault(t[:k], []).append(t)
-    for a in set(texts):
+    for a in size:
         for k in range(1, len(a)):
             for b in starts.get(a[-k:], ()):
-                if b != a and len(b) >= len(a):
+                if b != a and size[b] >= size[a]:
                     return True
     return False
 

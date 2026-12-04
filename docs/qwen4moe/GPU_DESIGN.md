@@ -11,6 +11,13 @@ work into packages that agents can write in parallel. It is the detail behind st
   if the file moves, the function and dump names find the place). Dump names (`"hc_mixed"`, ...) are the names it
   passes to its dump callback (`ref_engine::set_dump`, `q4_ref.cpp:2372`); parity tests read them. Appendix A
   indexes every operation.
+- What an operation means is llama.cpp's graph at commit `c1ba741d` (PR 33626); each kernel section names it on a
+  **Spec** line. `qwen4exp.cpp:NNN` is `ref/llama.cpp-qwen4/src/models/qwen4exp.cpp`, `dnb.cpp:NNN` its
+  `models/delta-net-base.cpp`, `hidx.cpp:NNN` `ref/llama.cpp-qwen4/src/llama-memory-hybrid-idx.cpp`; `graph.cpp`
+  (`src/llama-graph.cpp`), `model.cpp` (`src/llama-model.cpp`), `models.h` (`src/models/models.h`) and `ops.cpp`
+  (`ggml/src/ggml-cpu/ops.cpp`: the CPU definition of each ggml op the graph calls) are files of the full llama.cpp
+  checkout at the same commit (the four vendored files are identical to it). `q4_ref.cpp` implements these lines in
+  FP32; the GPU kernels are tested against `q4_ref.cpp` (its dumps), which is tested against llama.cpp by its owner.
 - Files that exist today: `src/qwen4moe/gpu/q4_gpu.h` (portability layer), `src/qwen4moe/gpu/q4_gpu_emu.h` (CPU
   emulation), `src/qwen4moe/sycl/q4_sycl.h` (SYCL half of the layer), `tools/qwen4/gpu_toolchains.sh`,
   `tools/qwen4/gpu_compile_check.sh`. Everything else named here is to be written (section 8).
@@ -47,11 +54,11 @@ versions and its compiler still runs.
 | `rocm/` | Ubuntu noble's HIP 5.7.1: hipcc, clang 17, lld 17, `libamdhip64-dev`, `rocm-device-libs-17`, unpacked from the .debs | gfx906, gfx90a, gfx942, gfx1030, gfx1100 to gfx1102, gfx1150, gfx1151 | 391 MB |
 | `rocm/gfx12-bitcode/` | the system's clang 18 with the HIP 5.7 headers, the device libraries and ISA-version stubs | gfx1200, gfx1201 (compile-only stand-in; real RDNA4 builds need ROCm 6.3 or newer) | (in rocm) |
 
-Verified: a fresh install took 38.8 s, a second run 3.96 s (every part skipped). `env.sh` exports `Q4_CUDA13_HOME`,
-`Q4_CUDA12_HOME`, `Q4_CUDA12_CCBIN`, `Q4_ROCM_HOME`, `Q4_ROCM_CLANG`, `Q4_ROCM_DEVICE_LIBS`, `Q4_GFX12_CLANG`,
-`Q4_GFX12_BITCODE` and `HIP_PATH`. The SYCL compilers come from the SYCL role's `tools/qwen4/sycl_toolchain.sh PREFIX`
-(icpx 2026.2.0, ocloc 24.52, AdaptiveCpp 25.10, all from conda-forge; `PREFIX/sycl_env.sh`); the two scripts can
-share one prefix.
+Verified: a fresh install took 38.8 s; re-runs took 3.96 s and 4.69 s (every part skipped). `env.sh` exports
+`Q4_CUDA13_HOME`, `Q4_CUDA12_HOME`, `Q4_CUDA12_CCBIN`, `Q4_ROCM_HOME`, `Q4_ROCM_CLANG`, `Q4_ROCM_DEVICE_LIBS`,
+`Q4_GFX12_CLANG`, `Q4_GFX12_BITCODE` and `HIP_PATH`. The SYCL compilers come from the SYCL role's
+`tools/qwen4/sycl_toolchain.sh PREFIX` (icpx 2026.2.0, ocloc 24.52, AdaptiveCpp 25.10, all from conda-forge;
+`PREFIX/sycl_env.sh`); the two scripts can share one prefix.
 
 ### 1.2 `tools/qwen4/gpu_compile_check.sh`
 
@@ -89,9 +96,9 @@ Re-run on 2026-12-04 after the last edits of `q4_gpu.h` and of the compile check
 | Proof kernels (scratch: 16-lane reductions, canonical dot, ballot, F16, int8 dot, rule-breaking cases) and their SYCL launcher | cuda12 sm_70..90, cuda13 sm_75..120, hip gfx906..gfx1151, gfx12 stand-in, sycl16 and sycl32 (spir64 + bmg_g21 + acm_g10): 10 compile jobs passed in 24 s |
 | Extra CUDA targets | cuda12 sm_60 sm_61 sm_70, cuda13 sm_100 sm_120: passed in 2 s |
 | Lint, negative | a body with `__shared__`, `threadIdx`, `double`, `__syncthreads`, `blockIdx` fails on exactly those five lines, exit 1 |
-| Wave size seen by the compiler | `.wavefront_size 64` for gfx906 and gfx90a, 32 for gfx1030 to gfx1201; `ds_bpermute` count 18 (wave64) and 15 (wave32) in the same body; the int8 dot becomes `v_dot4_i32_i8` (gfx906), `v_dot4c_i32_i8` (gfx90a, gfx1030), `v_dot4_i32_iu8` (gfx11, gfx12) |
+| Wave size seen by the compiler | `.wavefront_size 64` for gfx906 and gfx90a, 32 for gfx1030 to gfx1201; `ds_bpermute` count 24 (wave64) and 22 (wave32) in the same bodies; the int8 dot becomes `v_dot4_i32_i8` (gfx906), `v_dot4c_i32_i8` (gfx90a, gfx1030), `v_dot4_i32_iu8` (gfx11, gfx12) |
 | One body, every width, same bits (5.3) | emulation W=16, 32, 64: block-sum hash `de2c7bcbd0cb46ae`, dot hash `7782928a0b6a8054`, 0 of 64 results differ from the scalar canonical code; dot error against a double evaluation 6.33e-9 of Σ\|w·x\|; 140.7, 157.4, 177.3 ms |
-| The same under SYCL (icpx 2026.2, OpenCL CPU device) | sub-group 16 and 32: probe reports width 16/32 and consecutive lanes; the same two hashes, 0 differ (1.0 ms, 1.5 ms); the AOT binary (spir64 + bmg_g21 + acm_g10, 7.1 s / 6.3 s to build) runs on the CPU device |
+| The same under SYCL (icpx 2026.2, OpenCL CPU device) | sub-group 16 and 32: probe reports width 16/32 and consecutive lanes; the same two hashes, 0 differ (1.0 ms, 1.5 ms); the AOT binaries (spir64 + bmg_g21 + acm_g10, 7.6 s / 7.8 s to build) run on the CPU device with the same hashes |
 | Emulation under sanitizers | ASan+UBSan (threads mode) W=16: pass, 8.0 s; TSan W=32: pass, 17.4 s, and it reports the planted shared-memory race of rule case 3 (exit 66) |
 | Emulation rule checks, W=16/32/64 | a lane leaving while its warp shuffles: caught; `__syncthreads` after a thread returned: caught; planted race: 127 of 128 results differ (fibers), 114 in threads mode (varies by run) |
 
@@ -176,8 +183,15 @@ those decoders are tested on random blocks against `tests/qwen4moe/quant_goldens
 
 ### 2.3 The real model
 
-Known: 40 layers, "35B-A3B". Everything else below is an **assumption** (Qwen3.5-like widths), labelled A35, used
-only to size buffers and estimate costs; every kernel takes the dimensions from `hparams` at run time.
+What the PR fixes: 40 layers make the type `35B_A3B`, the PR's one change to the loader (`qwen4exp.cpp:168-171`; 48
+layers, type `A3B`, was there before); without a recurrent-layer array every 4th layer is attention
+(`full_attention_interval` defaults to 4, `qwen4exp.cpp:151-159`), so 10 QSA and 30 GDN layers; one compress ratio
+kp > 1 for every QSA layer, dividing `top_k` (`qwen4exp.cpp:64-80`); PLE only on linear-attention layers
+(`qwen4exp.cpp:161-166`); the MTP block is a QSA layer (`conversion/qwen4exp.py:128-133`); the PLE table may stay
+FP8 with one F32 scale (`qwen4exp.cpp:199-224`, `conversion/qwen4exp.py:259-260`). The converter's example is
+`Qwen/Qwen3.8-Flash-Next` (`conversion/qwen4exp.py:20`); no file of the PR gives a width. Everything else below is
+an **assumption** (Qwen3.5-like widths), labelled A35, used only to size buffers and estimate costs; every kernel
+takes the dimensions from `hparams` at run time.
 
 A35: E 2048, hc 4 (D 8192), R 64; 10 QSA layers (every 4th) and 30 GDN; nh 16, nkv 2, hd 256, n_rot 64; ih 32,
 idim 128, top_k 2048, kp 4 (512 pools picked); Hk 16, Hv 32, S 128, dc 4; 256 experts, k 8, nff 512, nsh 512;
@@ -352,10 +366,10 @@ per-family temporaries named in section 4. The residual is the only activation t
 
 ### 3.6 KV cache and indexer keys
 
-- Pages of 256 cells per sequence, from the persistent arena; a sequence's page table (device array) maps cell `c` to
-  page `c / 256`. A page holds, for every QSA or dense layer of the trunk (and the MTP layer), K and V
-  `[256][nkv][hd]` and the 64 pooled keys `[64][idim]` of its cells. Pools never straddle pages (256 is a multiple of
-  every kp ≤ 256).
+- Pages of `P = lcm(256, kp)` cells per sequence (256 for kp = 4 and 8, the values seen), from the persistent arena;
+  a sequence's page table (device array) maps cell `c` to its page `c / P`. A page holds, for every QSA or dense
+  layer of the device (and the MTP layer), K and V `[P][nkv][hd]` and the pooled keys `[P/kp][idim]` of its cells, so
+  a pool never straddles two pages. Layout and addressing: 4.14.
 - K, V types: F16 (default, round to nearest even), Q8_0 (blocks of 32 along hd, quantised exactly as
   `q4::quantize_row(T_Q8_0)`: the same bits on every backend), F32 (parity tests: the reference keeps FP32,
   `q4_ref.cpp:1385`). Later: FP8 E4M3 and K8/V4 (plan 3A), each with its own bar against the F16 run.
@@ -475,6 +489,10 @@ template <uint32_t TYPE> struct q4d {      // one specialisation per type of 3.4
     Q4_DEV static void run(const uint8_t * block, int i0, float (&v)[N]);
 };
 ```
+- **Spec**: ggml's `dequantize_row_*` (`ggml/src/ggml-quants.c`: Q4_K :1539, Q5_K :1741, Q6_K :1949, Q8_0 :556,
+  IQ4_XS :2759, IQ3_S :2623, IQ3_XXS :2591, IQ2_XXS :2504, IQ2_XS :2532, IQ2_S :2559, MXFP4 :572, Q2_K :970, Q3_K
+  :1315, Q4_0 :462, IQ4_NL :2741, NVFP4 :592; F16 and BF16 `ggml/src/ggml-impl.h:439`, `:709`), which
+  `q4::dequantize_row` reproduces bit for bit (`quant_goldens.bin`).
 - Bit-exact with `q4::dequantize_row` (`src/qwen4moe/q4_quant.cpp`): the same operations in the same order, no
   contraction (scale products like `d·sc` then `·q`, `− dmin·m` are separate roundings exactly where the CPU code has
   them). Lattice tables (IQ2/IQ3 grids, IQ4 values, MXFP4 values) come from `third_party/ggml/ggml-common.h`, which
@@ -489,7 +507,6 @@ template <uint32_t TYPE> struct q4d {      // one specialisation per type of 3.4
 ```cpp
 struct q4a_mm {
     q4_wdesc      w;
-    const int32_t * expert = nullptr;   // MoE: expert id per column block (4.7); nullptr otherwise
     const float * x;  int32_t ldx;      // [T][ldx] activations
     float *       y;  int32_t ldy;      // [T][ldy]
     int32_t       T;                    // columns
@@ -499,6 +516,9 @@ struct q4a_mm {
     int32_t       n_lo = 0;             //   the split row of q4_epi_scale_silu_lo
     float *       y2 = nullptr;  int32_t ldy2 = 0;  // rows >= n_lo go here (the HC inject), when set
     const float * col_scale = nullptr;  // q4_epi_col: y = v·col_scale[t] (the shared expert's sigmoid gate)
+    const int32_t * cols = nullptr;     // gather/scatter: column t reads x row cols[t] and writes y row cols[t]
+    const int32_t * tiles = nullptr;    // grouped GEMM (4.7): [n_tiles][3] = expert, first column, columns (≤ 64)
+    int32_t       n_tiles = 0;
 };
 ```
 - `q4k_gemv<NT = 256, TYPE, TC>`, TC ∈ {1, 2, 4, 8} (T rounded up; extra columns are computed, not stored). Grid
@@ -509,6 +529,11 @@ struct q4a_mm {
   Then `q4_sum16` per column, the epilogue in the reference's order (`v·alpha`, then `silu`), lane 0 stores.
 - Canonical, class B against `q4c_gemv_row` (`q4_canon.h`). Against the reference `matmul` (`q4_ref.cpp:654`, `dot`
   `q4_ref.cpp:43`; epilogues `q4_ref.cpp:771-798`): P(1e-6) (the proof measured 6.3e-9).
+- **Spec**: every projection is `build_lora_mm` (`graph.cpp:1908`), a `ggml_mul_mat` of the weight with FP32
+  activations; the epilogues are the graph's next ops (`qwen4exp.cpp:384-393`, `:1271`). ggml's CPU backend first
+  converts the activations to the weight type's `vec_dot_type` (Q8_K, Q8_0, ...; `ggml-cpu/ggml-cpu.c:1365-1366`,
+  `:1419`), which the FP32 reference and our canonical path do not: that difference sits in the reference's own
+  tolerance against llama.cpp, not in the GPU's.
 - Fast `q4k_gemv_q8<TYPE, TC>` (repeatable off): activations quantised once per step to blocks of 32 int8 with an
   FP32 scale and sum (as llama.cpp's MMVQ idea, our own layout), dot via `q4_dp4a` (sm_61+, gfx906+ `sdot4`,
   RDNA3+ `sudot4`; portable fallback). Bar: `|y − y_canon| ≤ 2^-7·Σ_i |w_i|·m_b(i) + 1e-6·Σ|w_i x_i|`, m_b the max
@@ -554,6 +579,13 @@ struct q4a_norm {
   and `:907`; L2 `q4_ref.cpp:1087`; gated `q4_ref.cpp:1143`; per head `q4_ref.cpp:1344`, `:1361`).
 - The reference sums the squares in double; ours is the FP32 canonical dot: U(4) against the reference, B against
   `q4c_norm`.
+- **Spec**: `build_norm(..., LLM_NORM_RMS)` (`graph.cpp:2026-2034`) is `ggml_rms_norm` times the weight;
+  `ggml_rms_norm` sums the squares in `ggml_float` (double), `mean = sum/n` in float, `scale = 1/sqrtf(mean + eps)`
+  (`ops.cpp:4263-4270`). Uses: the HC norm grouped over one stream with an `[E][hc]` weight (`qwen4exp.cpp:375`),
+  q and k norms per head (`:1042`, `:1052`), indexer norms (`:859`, `:875`), PLE norms (`:1454-1460`, `:1477-1480`),
+  MTP `hnorm`/`enorm` (`:642`, `:645`); the GDN L2 norm is `rms_norm(x, eps/n)·(1/sqrt(n))` (`models.h:14`, used at
+  `qwen4exp.cpp:1203-1204`), and the gated norm is `rms_norm·w·sigmoid(z)` (`qwen4exp.cpp:714-724`, used at
+  `:1216`; Qwen3.5 had silu there).
 
 ### 4.5 IMRoPE (host rows, device rotation)
 
@@ -569,6 +601,11 @@ struct q4a_norm {
   (`:1219-1223`).
 - The device applies NeoX halves inside the norm kernels: `x0' = x0·c − x1·s`, `x1' = x0·s + x1·c` on pairs
   `(i, i + n_rot/2)`, no FMA (`rope_apply`, `q4_ref.cpp:733`). Dimensions past n_rot are untouched.
+- **Spec**: `build_rope` (`graph.cpp:1878`) → `ggml_rope_multi` (`graph.cpp:1859-1868`) in IMRoPE mode; the cache
+  rows are `ggml_mrope_cache_init` (`ops.cpp:6351-6420`: sector `(i0/2) % Σsec`, the interleaved t/h/w choice at
+  `:6387-6396`) with `rope_yarn` (`ops.cpp:6318`), and the rotation is `rotate_pairs` (`ops.cpp:6423`). Applied to
+  q and k after their norms (`qwen4exp.cpp:1065-1066`), to the indexer queries (`:876`) and to new pooled keys at
+  the pool position (`:862`; `new_pool_pos` = `(pos, y, x, pos)` of the pool's first cell, `hidx.cpp:884-890`).
 
 ### 4.6 Hyper-connections (`gpu/q4k_hc.h`)
 
@@ -583,6 +620,14 @@ hc_mix (`q4_ref.cpp:748`), per sub-block (attention, FFN, head):
 - `q4k_hc_combine`: `w = sigmoid(inject[t][s])·2`, `res = blk·w + res`, mul then add (`hc_combine`, `:827-837`).
   Grid over `T·D/256`. Elementwise: B against the reference except the sigmoid, U(2).
 - Bars: `hc_mixed`, `hc_inject`, `hc_combine` dumps N(1e-6); B against `q4c_*`.
+- **Spec**: `build_hc_mix` (`qwen4exp.cpp:361-428`): grouped RMSNorm with the `[E][hc]` weight (`:375`); merged
+  `[down | inject]` matmul scaled by `1/hc` before the split (`:381-389`), or separate `down` (`:391`) and `inject`
+  (`:422-425`) each scaled by `1/hc`; `silu(lo)` (`:393`); `gate = w_up·lo` (`:394`); `xn·sigmoid(gate)`, the streams
+  summed in order 0, 1, ..., then `·1/hc` (`:405-418`; the fused `ggml_dsv4_hc_pre_gated` of `:398-403` is an
+  optional op of the same value, `ops.cpp:11697`; the reference follows the unfused graph). `build_hc_combine`
+  (`:430-458`): `w = 2·sigmoid(inject)` (`:439-440`), `res + b·w` (`:453`). The residual starts as hc copies of the
+  embedding (`:499-505`); per layer: PLE, attention mix, attention or GDN, combine, FFN mix, FFN, combine
+  (`:507-563`); the head mix has no inject and is the output norm (`:576-582`).
 
 ### 4.7 MoE (`gpu/q4k_moe.h`)
 
@@ -625,45 +670,82 @@ Routed experts, decode (T ≤ 8):
 - Expert pointers come from the tier table (`q4_wdesc::experts`, nullptr = not resident).
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), a scan, `q4k_moe_fill` (slot
-lists per expert), then per expert the canonical GEMM of 4.3 over its gathered rows for gate/up (then `q4k_swiglu`)
-and for down, which writes each slot's `d` row into the `lane` buffer `[T][k][E]`; then `q4k_moe_down` in its
-combine-only form (every `d_j` from the buffer). A slot's result does not depend on where it lands in the lists, so
-the fill needs no ordering.
+lists per expert, cut into tiles of at most 64 slots: at most `⌈T·k_il/64⌉ + ne` tiles), then one grouped launch of
+the canonical GEMM of 4.3 for gate/up (`q4a_mm::tiles`, `cols`: grid `(⌈n_out/64⌉, n_tiles)`, the expert's weights
+from the tile), `q4k_swiglu`, and one for down, which writes each slot's `d` row into the `lane` buffer `[T][k][E]`;
+then `q4k_moe_down` in its combine-only form (every `d_j` from the buffer). A slot's result does not depend on where
+it lands in the lists, so the fill needs no ordering.
 - Bars: `ffn_moe_*` dumps P(1e-6) per matmul, `ffn_out` N(1e-6); lane parity B (any expert on the CPU lane or the
   GPU gives the same `ffn_out` bits).
+- **Spec**: `build_layer_ffn` (`qwen4exp.cpp:1227-1281`) calls `build_moe_ffn` with softmax gating, `norm_w = true`
+  and `hparams.expert_weights_scale` (`:1239-1250`), which this architecture never reads, so it stays 0 and no scale
+  is applied (`graph.cpp:2569`). In `build_moe_ffn` (`graph.cpp:2409`): softmax of the router logits
+  (`:2454-2457`; `ops.cpp:6023-6039`: max, `expf`, the sum in double, `·(1/sum)`); group-limited routing when the
+  file has `expert_group_count` (read for every architecture, `model.cpp:1629-1630`): a group's score is the sum of
+  its top two probabilities, the best `n_group_used` groups stay and the rest become −inf (`:2494-2516`); top-k by
+  `ggml_argsort_top_k` (`:2522`); weights = the chosen probabilities (`:2538`), divided by their sum clamped to at
+  least 6.103515625e-5 (`:2547-2566`); merged `[gate | up]` rows split at n_ff (`:2612-2626`); `silu(gate)·up`
+  (`:2653-2678`); down (`:2748`); `·weight` (`:2788`); the expert outputs added in slot order over the first
+  `n_expert_used(il)` slots (`:2802-2823`). Shared expert: `build_ffn` with `silu(gate)·up` (`qwen4exp.cpp:1255-1261`,
+  `graph.cpp:2237-2261`), times `sigmoid(ffn_gate_inp_shexp·x)` (`qwen4exp.cpp:1265-1271`), added to the routed sum
+  (`:1274`). A layer without `ffn_gate_inp` would be a dense FFN (`:1228-1237`); the engine is MoE-only and refuses
+  such files at load.
 
 ### 4.8 QSA attention (`gpu/q4k_attn.h`, `gpu/q4k_qsa.h`)
 
-4.8.1 Projections: `mm(attn_qkv_gate or wq/wk/wv)`. `wq` gives per head `[q_h | gate_h]` (`q4_ref.cpp:1331-1338`).
+4.8.1 Projections: `mm(wq)`, `mm(wk)`, `mm(wv)`, three GEMVs of the same input; `wq` gives per head `[q_h | gate_h]`
+(`q4_ref.cpp:1331-1338`). Spec: `qwen4exp.cpp:268-269` (`wq` holds `[q | gate]` interleaved per head), `:1033-1039`
+(the q view, stride 2·hd per head), `:1045-1053` (k, v), `:1055-1059` (the gate view). `attn_qkv_gate` is the GDN's
+`[qkv | z]` (4.9), not an attention tensor; `build_layer_attn` reads only `wq`, `wk`, `wv`, so a fused `attn_qkv`
+(which `create_tensor_qkv`, `model.cpp:4210`, would accept) cannot occur in a working file.
+
+Spec of the whole QSA layer: `build_layer_attn` (`qwen4exp.cpp:1018-1093`) with `build_qsa_sel` (`:821-956`) and
+`build_attn_qsa` (`:959-1016`); the indexer cache layout (raw key | pooled key per cell) and the pool bookkeeping are
+`llama-memory-hybrid-idx.cpp`: pools are runs of kp consecutive cells in sequence order (`hidx.cpp:449`), a pool's
+pooled key lives in the row of its last member (`hidx.cpp:872`), and `n_pool` is padded to `kpool_pad` =
+`max(64, round_up(n + 1, 64))` (`hidx.cpp:364-367`).
 
 4.8.2 `q4k_attn_prep<NT = 256>`: one 16-group per (token, q head) and per (token, kv head), grid
 `(⌈(nh + 2·nkv)/16⌉, T)`. q: norm (eps) `· q_norm`, RoPE → `q [T][nh][hd]`; gate copied to `gate [T][nh][hd]`; k:
 norm `· k_norm`, RoPE → K page at cell `n0 + t`; v → V page (`:1344-1389`). Conversion to F16 (round to nearest even,
 `q4_f32_to_f16`) or Q8_0 (as `q4::quantize_row`) or F32. Bars: `Qcur`, `Kcur`, `Vcur` U(4); stored K/V B against the
-CPU conversion of those.
+CPU conversion of those. Spec: `qwen4exp.cpp:1042` (q norm per head), `:1052` (k norm), `:1065-1066` (IMRoPE),
+`:1055-1059` (the gate); K and V go into the attention cache in its type (F16 by default).
 
 4.8.3 Indexer keys and pools (`:1184-1228`): `mm(idx_k)` gives raw keys `[T][idim]`. `q4k_qsa_pool<NT = 64>`, one
 16-group per pool completed by the step (`pool0 .. n_pools − 1`), grid `(⌈n_new/4⌉)`: the members come from the
 state's unfinished block (cells before n0) and the new raw keys; `acc = k_first`, then `acc = acc + k_m` for the next
 members in order, `acc = acc·(1/kp)`, norm (eps), `· idx_k_norm`, RoPE at the pool row; write the pooled key. The new
 unfinished block goes back to the state. Bars: `indexer_pool_k_new` U(4) (only the norm's sum differs from the
-reference), `indexer_k` likewise.
+reference), `indexer_k` likewise. Spec: the raw key `index_k_proj·x` is stored without norm or RoPE
+(`qwen4exp.cpp:837-843`); the members of each new pool are summed in member order, then scaled by `1/kp`
+(`:852-858`), normed with `index_k_norm` (`:859`) and rotated at `new_pool_pos` (`:862`, `hidx.cpp:884-890`); new
+pools are those the ubatch completes (`hidx.cpp:858-897`); the stale and regroup rules of `hidx.cpp:386-480` (a cut
+inside a pool, a restore) are what the state's unfinished block and the restore points of 3.7 reproduce.
 
 4.8.4 Indexer queries (`:1230-1248`): `mm(idx_q)` → `[T][ih][idim]`, then 4.4 per head with `idx_q_norm` and RoPE at
-the token row. Bar: `indexer_q` U(4).
+the token row. Bar: `indexer_q` U(4). Spec: `qwen4exp.cpp:873-877`.
 
 4.8.5 Scores `q4k_qsa_score<NT = 256>` (`:1250-1270`): grid `(⌈n_pools/64⌉, T)`, LDS `ih·idim·4` (token's queries).
 Each 16-group scores 4 pools; for pool p < nv(t) = `min(n_pools, (n0 + t + 1)/kp)`: for h = 0 .. ih − 1,
 `d = dot(q_h, k_p)` (canonical), `s = s + max(d, 0)·wgt` (mul then add, `wgt = 1/sqrt(idim)` rounded as the
 reference), score `s + 0.0f`; other pools −inf. Bar: `indexer_score` P(1e-6) per pool over Σ_h Σ_i |q_hi k_pi|·wgt.
 Fast (prefill): MMA over (tokens × heads) × pools, F(2e-3), and its selections S against the canonical scores.
+Spec: `ggml_lightning_indexer` with every head weight `1/sqrt(idim)` (`qwen4exp.cpp:879-883`): score = Σ_h
+`max(q_h·k, 0)·w[h]` + mask (`ops.cpp:12794-12797`); a pool is visible to a token when it ends at or before it,
+`nv = min(pools, (rank + 1)/kp)` (`hidx.cpp:937-954`).
 
 4.8.6 Top-k `q4k_qsa_topk<NT = 1024>` (`:1272-1299`): grid `(T)`, LDS 16 KB. `n_top = min(kpool_pad(n_pools),
 top_k/kp)` (`kpool_pad`, `:226`). Radix select on the order-preserving 32-bit key of the score (two passes of 11 bits
 and one of 10), ties broken by ascending pool index (a total order; the reference's `std::partial_sort` plus the swap
 of the first two has no defined tie order). Keep the valid pools (index < n_pools, score > −inf), sort them ascending
 (bitonic in LDS), write `pools [T][n_top]`, `n_sel [T]`, and the tail length `(n0 + t + 1) % kp`. Bar: S against
-`indexer_top_k`/`indexer_sel`; on q4tiny-sparse (2 of up to 150 pools picked) every step is checked.
+`indexer_top_k`/`indexer_sel`; on q4tiny-sparse (2 of up to 150 pools picked) every step is checked. Spec:
+`n_top = min(n_pool, top_k/kp)` with `n_pool` the padded count (`qwen4exp.cpp:832`, `:885-887`); `ggml_top_k` is
+`std::partial_sort` by score then a swap of the first two, "order not important" (`ops.cpp:8939-8948`); the kept
+cells are the picked live pools' cells plus the tail (`:892-955`, `ggml_top_k_mask`, `ops.cpp:11871`), the tail
+being the last `(rank + 1) % kp` cells of the token's own unfinished pool (`hidx.cpp:977-996`), so a token keeps
+at most `n_sel = kp·n_top + kp − 1` cells (`qwen4exp.cpp:804`).
 
 4.8.7 Attention `q4k_attn<NT = 256>` (`:1391-1438`), decode and prefill alike: kept cells of token t are the cells of
 its selected pools in ascending order, then its tail (`:1281-1297`); a dense layer keeps every cell the mask of
@@ -679,6 +761,11 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
   `m`, `l`) U(16). Then `mm(wo)` (`:1451`).
 - Fast prefill: query tiles of 16 tokens sharing the union of their pools, MMA for `QKᵀ` and `PV`, online softmax;
   F(2e-3).
+- Spec: `build_attn_qsa` (`qwen4exp.cpp:959-1016`) gives `build_attn_mha` (`graph.cpp:3197`) the selection in
+  place of the causal mask and `n_sel` kept entries; `kq_scale = 1/sqrt(hd)` unless the file sets
+  `attention.scale` (`qwen4exp.cpp:1072`); `softmax(kq·scale + mask)` (`graph.cpp:3339`, `ops.cpp:6003-6039`:
+  the scale first, max, `expf`, sum in double, `·(1/sum)`); a dense layer uses `build_attn` with the causal mask
+  (`qwen4exp.cpp:1077-1080`); then `·sigmoid(gate)` (`:1083-1087`) and `wo` (`:1089`).
 
 ### 4.9 Gated DeltaNet (`gpu/q4k_gdn.h`)
 
@@ -687,16 +774,27 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
 
 - `q4k_gdn_conv<NT = 256>`: thread per channel c, grid `(⌈cd/256⌉)`: window `[state (dc − 1) | qkv of the step]`,
   `sum = Σ_{i<dc} win[t + i]·w[c][i]` (i ascending, mul then add), `silu`, and the last dc − 1 inputs back to the
-  state (`:1043-1073`). B against the reference except silu: U(2).
+  state (`:1043-1073`). B against the reference except silu: U(2). Spec: the window is `concat(conv state, x)`
+  (`build_conv_state_at`, `qwen4exp.cpp:1386-1417`, called at `:1160-1161`; channels `2·kd + vd`, `:1158`),
+  `ggml_ssm_conv` sums the taps in order (`ops.cpp:10122-10128`), then `silu` (`:1170`).
 - `q4k_gdn_prep<NT = 256>`: per (t, key head) 16-groups for q and k: norm with `eps/S`, then `· (1/sqrt(S))`
   (`:1087-1099`); per (t, value head): `beta = sigmoid(b)`, `g = softplus(alpha + dt[h])·a[h]` (`:1025-1038`;
-  `q4x_softplus` = `x > 20 ? x : q4x_log1pf(q4x_expf(x))`, `q4_ref.cpp:39`).
+  `q4x_softplus` = `x > 20 ? x : q4x_log1pf(q4x_expf(x))`, `q4_ref.cpp:39`). Spec: q, k, v are views of the
+  convolved channels (`qwen4exp.cpp:1178-1194`); L2 norm `rms_norm(x, eps/S)·(1/sqrt(S))` (`:1203-1204`,
+  `models.h:14`); `beta = sigmoid(b)` (`:1139`); `g = softplus(alpha + ssm_dt)·ssm_a` (`:1142-1146`, `ssm_a` =
+  −exp(A_log), `conversion/qwen.py:471-472`); merged `[beta | alpha]` rows (`:1120-1128`) or separate (`:1129-1135`).
 - `q4k_gdn_scan<NT = 256>`, decode and the canonical prefill: one 16-group per state row (h, j), grid `(Hv·S/16)`; the
   row stays in registers (S/16 values per lane) for all T tokens of the step; per token (key head `kh = h % Hk`,
   `:1112`): `M_j *= q4x_expf(g)`, `d = dot(M_j, k)`, `delta = (v_j − d)·beta`, `M_j[i] = M_j[i] + k[i]·delta` (mul then
   add), `o_j = dot(M_j, q)·(1/sqrt(S))` (`:1105-1135`). k and q of the token are staged in LDS. One step of T tokens
   gives the same bits as T steps of one token (B), so chunked prefill = one-shot = decode. Bars: `attn_output`,
   `new_state` N(1e-5) after 600 tokens of each tiny model.
+- Spec: `build_recurrent_attn` (`dnb.cpp:287-319`, called at `qwen4exp.cpp:1210`) → `build_delta_net`
+  (`dnb.cpp:8-51`) → `ggml_gated_delta_net_ext`, whose CPU loop per token is (`ops.cpp:11440-11481`): `M *=
+  exp(g)` (`:11452-11461`), `delta_j = (v_j − dot(M_j, k))·beta` (`:11464-11468`), `M_j += k·delta_j`
+  (`:11471-11473`), `o_j = dot(M_j, q)·(1/sqrt(S))` (`:11479-11480`); value head h reads key head `h % Hk`
+  (`ops.cpp:11378-11379`). With `rs_replay` (`dnb.cpp:127-285`) llama.cpp re-runs the kept tokens after a
+  rollback; the engine restores a snapshot instead (3.7), the same state by the property above.
 - `q4k_gdn_wy` (fast prefill, repeatable off): chunks of C = 64 tokens per head. With `G = cumsum(g)` in the chunk,
   `D[r][s] = exp(G_r − G_s)`, `A[r][s] = beta_r·D[r][s]·(k_s·k_r)` for s < r, `U = (I + A)^-1 (diag(beta)·V −
   diag(beta·e^G)·K·M0ᵀ)` (forward substitution), `o_r = scale·(e^{G_r}·M0·q_r + Σ_{s≤r} D[r][s]·(k_s·q_r)·u_s)`,
@@ -705,7 +803,9 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
   C = 64); with MMA (TF32/F16 inputs) F(2e-3). The sequential scan is cheap (about 30 µs per layer and 512 tokens on
   a V100 at full occupancy), so the WY path matters only for long prompts on small GPUs.
 - `q4k_gdn_out`: 4.4 with `ssm_norm` and the gate `sigmoid(z)` (`:1143-1153`), then `mm(ssm_out)` (`:1158`). Bars:
-  `final_output` N(1e-5), `linear_attn_out` N(1e-5).
+  `final_output` N(1e-5), `linear_attn_out` N(1e-5). Spec: `build_norm_gated` (`qwen4exp.cpp:714-724`, at
+  `:1216`), `ssm_out` (`:1221`). The layer: `build_layer_attn_linear` (`:1095-1225`), qkvz split as `[qkv | z]` rows
+  of one matmul or two matmuls (`:681-712`).
 
 ### 4.10 PLE
 
@@ -714,8 +814,45 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
   at a missing token or EOS (`:863-883`), `mixed` = XOR over j < n of `ctx[j]·mult[j]` in wrapping 64-bit
   arithmetic, row = `mixed % vocab_h + offset_h` (`:884-895`). The table rows are decoded on the host
   (`q4::dequantize_row`, times the table's scale when there is one) into the record's PLE area (`:1714-1730`): B
-  against `ple_embd`. Per token `ple_heads·ple_hd·4` bytes; no device table, so no row cache is needed (a VRAM row
-  cache is an option if a future table is large and hot).
+  against `ple_embd`. Per input `ple_heads` rows (`ple_heads = (ngram − 1)·heads_per_ngram`, `ple_heads·ple_hd = E`),
+  `E·4` bytes in the record (8 KB for E = 2048). The rows come through the row cache below, never from a device
+  table: the gather is a hash over the whole table, so a device copy would have to hold all of it.
+- Row cache (`src/qwen4moe/q4_dev_ple.h/.cpp`, host code in `q4_core`; package G1). Why: llama.cpp does not load
+  the table; it marks it `TENSOR_READ_LAZY` and prefetches the rows a ubatch needs (`qwen4exp.cpp:217-218`,
+  `:1372-1379`), because the table is the hash range of every n-gram head (rows ≥ max_h(offset_h + vocab_h),
+  `:200-212`), possibly FP8. Its size for the real model is not known (the tiny tables have 416 and 1021 rows); at
+  8 heads × 256 values and 1 M rows per head it would be 2 GB in FP8, 4 GB in F16, and every input reads 8 random
+  rows of it. The engine maps the GGUF (the loader's mapping), so a row costs a page-cache hit (about 1 µs) or a
+  page fault to the SSD (about 100 µs on NVMe, 4 KiB per row); the cache keeps hot rows and turns the faults into
+  parallel reads issued before the rows are needed.
+  - Content: raw rows exactly as in the file (`q4::row_bytes(type, ple_hd)` each: 256 B for FP8, 512 B for F16 at
+    ple_hd = 256), decoded at gather time with `q4::dequantize_row` and the scale, so a hit and a miss give the same
+    bits (B). Shared by all sequences: a row id names the same bytes for everyone.
+  - Structure: a slab of `cap` row slots, an open-addressing table of `2·cap` (power of two) `uint32_t` row id → slot
+    (linear probing, deletion by backward shift), CLOCK replacement (one reference bit per slot, the hand skips
+    pinned slots). Rows of the step being built are pinned until its record is written. One mutex; lookups are
+    batched per step.
+  - Size: `gpu_backend_options::ple_cache_mb` (proposed; default min(512 MiB, RAM/16); 0 reads every row through the
+    mapping). With the table's size known at load: a table smaller than the budget is read whole at load, in the
+    background, and the cache never misses after that.
+  - Prefetch, prefill: all T inputs of a step are known, so the planner hashes them while the device runs the
+    previous step (the record is double-buffered, 3.8), deduplicates the misses, sorts them by file offset and reads
+    them with the lane threads (`pread` into the slots; `madvise(MADV_WILLNEED)` / `PrefetchVirtualMemory` for
+    neighbouring pages). A cold 512-input step misses at most 512·ple_heads rows (4096 for 8 heads): about 8 ms at
+    500 K random reads per second, hidden behind the step before it (a 512-input A35 step is far longer).
+  - Prefetch, decode: the next token is known only after sampling, its n − 1 predecessors already. When the logits
+    arrive, before sampling, the host starts fetching the rows of the top 4 candidates (4·ple_heads lookups); the
+    sampled token's rows are then usually present. With MTP the draft tokens' rows are fetched while the draft loop
+    runs, so a verification step finds them. A miss in the decode path costs one parallel batch of reads (about
+    0.1 ms), not one fault per row.
+  - Embedding rows (images) hash the image token, or EOS when the file has no image token (`qwen4exp.cpp:1314-1323`):
+    a few hot rows. An EOS in the window cuts it (`:1344-1356`): the inputs right after an EOS hash only (token, EOS,
+    ...), a smaller, hotter set.
+  - Counters: hits, lookups, bytes read; `q4_backend.h` counters have only the expert pair, so they are exported
+    when its owner adds them (issue 9.14).
+  - Tests (G1): the records of a 600-input run on q4tiny-full and q4tiny-wide are bit-identical with the cache at 0,
+    1, 3 and all rows and with prefetch on and off; the table structure against a `std::unordered_map` model under
+    random insert, lookup and pin sequences.
 - Device (`gpu/q4k_ple.h`), at the PLE layer before the attention mix (`:1757-1759`): `mm(ple_key)` → `[T][D]`,
   `mm(ple_value)` → `[T][E]` (`:903-904`); 4.4 grouped norms: `keyn` with `ple_norm_key`, `query` of `res` with
   `ple_norm_query` (`:907-918`). `q4k_ple_gate`: per (t, s) one 16-group: `d = dot(keyn, query)` (canonical; the
@@ -724,6 +861,14 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
   `padded = [history (ple_hist) | normalized]`, `sum = Σ_k w[c][k]·padded[t + k·ngram]` (k ascending, mul then add),
   `silu`, `res = res + (gated + conv)`, history = the last ple_hist of padded (`:948-978`). Bars: `ple_gate` U(8),
   `ple_gated_value` U(8), `ple_conv_out` N(1e-6).
+- Spec: rows `llm_graph_input_qwen4exp_ple::set_input` (`qwen4exp.cpp:1311-1382`: predecessors from the cells'
+  tokens, `get_prev_tokens`, `:1340-1342`; the cut `:1344-1356`; `mixed` and the row of head `(n − 2)·per_gram + g`
+  `:1358-1369`); gather, scale and flatten with the head index slowest (`build_inp_ple`, `:1419-1440`); the layer
+  `build_ple` (`:1442-1514`): key and value matmuls (`:1450-1451`), grouped norms (`:1454-1460`), `s = Σ key·query /
+  sqrt(E)` per stream (`:1463-1464`), `gate = sigmoid(sgn(s)·sqrt(clamp(|s|, 1e-6)))` (`:1466-1467`), value broadcast
+  to the streams times the gate (`:1470-1475`), `norm_conv` (`:1477-1480`), the causal depthwise conv dilated by
+  `ngram` over `hist = (K − 1)·ngram` earlier inputs kept per sequence (`:1482-1507`, `build_conv_state_at`), `silu`
+  (`:1509`), `hidden + (gated + conv)` (`:1513`); it runs before the layer's attention mix (`:514-516`).
 
 ### 4.11 Output head, logits, MTP
 
@@ -738,12 +883,20 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
   top-10 lists merged in LDS), `p_top = 1 / Σ_{j<10} q4x_expf(l_j − l_0)` summed in rank order (`mtp_draft`,
   `q4_ref.cpp:2341-2352`); `p_top < p_min` sets the stop flag, else the token is the top id. Bars: the token S (equal
   where the top-1/top-2 logit margin exceeds 1e-4), `p_top` U(16).
+- Spec: the trunk's hc-wide output before the head mix is `h_nextn` (`qwen4exp.cpp:565-568`); the head is the
+  hc mix with the head weights and no inject, which is the output norm (`:576-582`), then `output` (`:585`); rows
+  without output are dropped before the last layer's combine when possible (`:535-543`, `:570-574`). The MTP graph
+  (`:590-679`): the token embedding (`:616`), `hnorm` per stream of the previous `h_nextn` (`:642`), `enorm` of the
+  embedding copied to every stream (`:645-647`), `eh_proj` of `concat(e_norm, h_norm)` per stream (`:649`), one QSA
+  layer with its own memory (`:652-660`), its own `h_nextn` (`:664-667`) and its own head mixer (`:669-678`).
 
 ### 4.12 Sampling
 
 On the host (`q4_sampler`), from the FP32 logits rows the backend returns. Nothing samples on the device in the first
 version; a device top-k pre-filter (to shrink the 993 KB copy) is an optimisation for later, with the sampler's own
-tests as its bar.
+tests as its bar. Spec: the sampler role's (`q4_sampler.*` follows llama.cpp's `src/llama-sampler.cpp`); the GPU
+backend only has to return the same logits rows as the CPU backend (`result_output`, `qwen4exp.cpp:585-587`). The
+host also uses the logits for the PLE prefetch of 4.10 before it samples.
 
 ### 4.13 The schedule of one step (`q4_dev_forward.cpp`)
 
@@ -753,18 +906,54 @@ for each layer il:
   [PLE layer]  mm key, mm value, norm ×2, ple_gate, norm, ple_conv                          :899
   hc_mix(attn): norm, mm(di/down) [, mm(inj)], hc_up_mix                                     :748
   GDN:   mm qkvz, mm ba, gdn_conv, gdn_prep, gdn_scan (or gdn_wy), gdn_out, mm ssm_out        :985
-  QSA:   mm qkv, attn_prep, mm idx_k, qsa_pool, mm idx_q, norm(+rope), qsa_score, qsa_topk,
-         attn, attn_merge, mm wo                                                             :1165
-  dense: mm qkv, attn_prep, attn (mask), attn_merge, mm wo
+  QSA:   mm q, mm k, mm v, attn_prep, mm idx_k, qsa_pool, mm idx_q, norm(+rope), qsa_score,
+         qsa_topk, attn, attn_merge, mm wo                                                   :1165
+  dense: mm q, mm k, mm v, attn_prep, attn (mask), attn_merge, mm wo
   hc_combine                                                                                 :827
   hc_mix(ffn); mm router, mm shexp gate, router, mm shexp up/gate, swiglu, mm shexp down,
          moe_up, moe_down (+ CPU lane, 6.2); hc_combine                                      :1458
 head: hc_mix(head), mm output (out rows) → copy logits; record event                         :1688
 [MTP alongside, 6.4]
 ```
-About 15 launches per layer, 600 per A35 token: at 3 to 5 µs per launch that is 2 to 3 ms, as much as the whole
-weight read on a V100, hence graphs (6.3) and, later, fusing the small kernels (norm + RoPE + KV write, combine + next
-norm).
+The order is llama.cpp's graph: `qwen4exp.cpp:478-505` (PLE rows, embedding, hc copies), `:507-563` (layers),
+`:565-587` (`h_nextn`, head), `:590-679` (MTP). About 15 launches per layer, 600 per A35 token: at 3 to 5 µs per
+launch that is 2 to 3 ms, as much as the whole weight read on a V100, hence graphs (6.3) and, later, fusing the
+small kernels (norm + RoPE + KV write, combine + next norm).
+
+### 4.14 Shared argument pieces (`gpu/q4a_common.h`, G1)
+
+The argument structs shown in section 4 (`q4a_mm`, `q4a_norm`, `q4a_router` and the pieces below) are fixed. Each
+family's other structs (`q4a_hc`, `q4a_moe`, `q4a_attn`, `q4a_qsa`, `q4a_gdn`, `q4a_ple`, `q4a_head`) belong to its
+package and are built from the fields its section names plus these pieces, which every family that touches a
+sequence uses, so that the step planner (G1), the backend (G12) and the kernels agree on one layout:
+
+```cpp
+struct q4a_seq {                     // the live sizes of a step, read on the device (a graph replays them, 6.3)
+    const q4_step * step;            // device copy of the record (3.8): T, n0, slot, n_pools, pool0, offsets
+    const uint8_t * rec;             // the record's base; the off_* fields are byte offsets from it
+    int32_t         T_cap;           // what the grid is sized for: 1 in a decode graph, else n_ubatch
+};
+struct q4a_state {                   // one layer's part of the per-sequence block (3.7)
+    uint8_t * base;                  // slot s (a sequence or a restore point) at base + s·slot_bytes
+    uint64_t  slot_bytes;
+    uint64_t  off;                   // this layer's part in a slot: GDN conv window then state, PLE history,
+};                                   // QSA unfinished pool, last_h (offsets from the planner of G1)
+struct q4a_kv {                      // one attention layer's view of the KV pages (3.6)
+    uint8_t *       pages;           // page p at pages + p·page_bytes; a page holds page_cells cells of every
+    uint64_t        page_bytes;      // attention layer on this device
+    int32_t         page_cells;      // lcm(256, kp)
+    const int32_t * page_tab;        // [n_seq_max][max_pages]: the page of each block of page_cells cells, per slot
+    int32_t         max_pages;
+    uint64_t        k_off, v_off;    // this layer's K and V in a page: [page_cells][nkv] rows of hd values of kv_type
+    uint64_t        kp_off;          // this layer's pooled keys in a page: [page_cells / kp][idim] FP32 (QSA layers)
+    uint32_t        kv_type;         // T_F16, T_Q8_0 or T_F32
+    int32_t         nkv, hd;
+    const int32_t * cell_pos;        // [n_seq_max][n_ctx][3]: t, y, x of every cell (dense mask, pool RoPE rows)
+    int32_t         n_ctx;
+};
+```
+Cell c of the sequence in slot s: `page = page_tab[s·max_pages + c / page_cells]`, its K row for kv head h at
+`pages + page·page_bytes + k_off + ((c % page_cells)·nkv + h)·q4::row_bytes(kv_type, hd)`.
 
 ## 5. Portability
 
@@ -875,9 +1064,10 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   -foffload-fp32-prec-sqrt`), FP32 subnormals kept (no flush to zero), round to nearest.
 - Test `tests/qwen4moe/test_exact.cpp`: every one of the 2^32 inputs against a double-precision evaluation (error
   below 1 ulp), and host bits = emulation bits.
-- **Lane parity.** An expert's contribution `v_j` (4.7) computed by the canonical GPU kernels or by the CPU lane
-  (`q4_dev_lane.cpp`: `q4::dequantize_row`, `q4c_dot16`, `q4x_silu`) has the same bits, and the combine runs in slot
-  order on the GPU, so the MoE output does not depend on where an expert ran. This is the property docs/SETTINGS.md
+- **Lane parity.** An expert's down-projection dots `d_j` (4.7), computed by the canonical GPU kernels or by the CPU
+  lane (`q4_dev_lane.cpp`: `q4::dequantize_row` and `q4c_dot16` for gate, up and down, `q4x_silu` between), have the
+  same bits, and the weighting and the combine run in slot order on the GPU, so the MoE output does not depend on
+  where an expert ran. This is the property docs/SETTINGS.md
   describes for `IK2_LANE` ("every expert ... in one exact arithmetic ... fixed-order FP32 sums, our own exp"); as
   there, the fast (tensor-core) paths are outside it.
 
@@ -928,19 +1118,20 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   run one after the other at T = 1; prefill can pipeline micro-batches of 64 inputs across devices (later).
 - jupiter (3 × V100 PCIe Gen3, no NVLink) is where 1, 2 and 3 GPUs are measured; GPU index 3 there (Quadro P400) is
   never used.
-- Expert parallelism (later): a layer's experts spread over devices; each device computes its `v_j`, the owner of
-  the layer combines them in slot order (bits unchanged, 4.7).
+- Expert parallelism (later): a layer's experts spread over devices; each device computes its `d_j` rows, the owner
+  of the layer weights and combines them in slot order (bits unchanged, 4.7).
 
 ### 6.2 Expert tiers and the CPU lane
 
-- A table per (layer, expert): VRAM slot, RAM, or file only. The plan (`q4_dev_weights.cpp`) fills VRAM with the
-  non-expert weights first, then the experts by a static score (the shared expert of each layer first, then by index;
-  later by measured routing frequency), within `free − vram_reserve − KV − scratch`.
-- At an MoE layer with any expert outside VRAM, the router's choices (`T·k` int32) are copied to the host. For each
-  missing expert: with 4 or more inputs of the step routed to it, it is copied into a VRAM slot (least recently used
-  out) on the copy queue and runs on the GPU; with fewer, the CPU lane computes its `v_j` rows (`q4_dev_lane.cpp`,
-  threads, the canonical arithmetic of 5.4) and uploads them (`E·4` bytes each) into the buffer `q4k_moe_down`
-  reads. Same bits either way. The counters give `expert_hits` / `expert_lookups`.
+- A table per (layer, routed expert): VRAM slot, RAM, or file only. The plan (`q4_dev_weights.cpp`) fills VRAM with
+  the non-expert weights first (the shared experts among them), then the routed experts by a static score (by index
+  first; later by measured routing frequency), within `free − vram_reserve − KV − scratch`.
+- At an MoE layer with any expert outside VRAM, the router's choices (`T·k` int32) and the layer's input rows (`T·E`
+  floats) are copied to the host. For each missing expert: with 4 or more inputs of the step routed to it, it is
+  copied into a VRAM slot (least recently used out) on the copy queue and runs on the GPU; with fewer, the CPU lane
+  computes its `d_j` rows (`q4_dev_lane.cpp`, threads, the canonical arithmetic of 5.4) and uploads them (`E·4` bytes
+  each) into the `lane` buffer `q4k_moe_down` reads. Same bits either way. The counters give `expert_hits` /
+  `expert_lookups`.
 - RAM tier: pinned when allowed (WSL pins only about 1 GB: plan), else the mapped file's pages; the SSD tier is the
   mapped file, read ahead by the lane threads for the experts the router chose (later: predicted from the previous
   layer).
@@ -1035,14 +1226,15 @@ section 8).
 ## 8. Work breakdown
 
 Each package owns its files; nobody else edits them. Shared headers change only through their owner: `q4_gpu.h`,
-`q4_gpu_emu.h`, `sycl/q4_sycl.h`, `q4_exact.h`, `q4_canon.h` (G0); `q4_dev.h`, `q4_dev_step.h` (G1); `gpu/q4a_mm.h`
-(G2). Argument structs are fixed by section 4 and only grow at the end. Every package keeps the compile gate green and
-names its tests after itself. Order: G0 → G1, G2 → G3, G5 → G4, G6 to G11 in parallel → G12.
+`q4_gpu_emu.h`, `sycl/q4_sycl.h`, `q4_exact.h`, `q4_canon.h` (G0); `q4_dev.h`, `q4_dev_step.h`, `gpu/q4a_common.h`
+(G1); `gpu/q4a_mm.h` (G2). The argument structs shown in section 4 are fixed and only grow at the end; the other
+structs follow 4.14. Every package keeps the compile gate green and names its tests after itself. Order: G0 → G1, G2
+→ G3, G5 → G4, G6 to G11 in parallel → G12.
 
 | Package | Owns (new unless marked) | Tests | Acceptance |
 | --- | --- | --- | --- |
 | G0 Foundation | exist: `gpu/q4_gpu.h`, `gpu/q4_gpu_emu.h`, `sycl/q4_sycl.h`, `tools/qwen4/gpu_toolchains.sh`, `gpu_compile_check.sh`, this document; new: `q4_exact.h`, `q4_canon.h`, `tests/qwen4moe/gpu/q4_test_util.h`, `tools/qwen4/gpu_emu_tests.sh` | `test_exact.cpp`; `gpu/test_layer.cpp` and `sycl/test_layer_sycl.cpp` (the proof kernels: reductions, dot, ballot, F16, int8, rule breaks) | `q4x_*` below 1 ulp on all 2^32 inputs, host = emulation bits; B at 16/32/64 and SYCL 16/32; rule breaks caught |
-| G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `gpu/q4g_ctx.cu`, `sycl/q4s_ctx.cpp` | `test_dev_step.cpp` (host); `gpu/test_ctx.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
+| G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `gpu/q4a_common.h`, `gpu/q4g_ctx.cu`, `sycl/q4s_ctx.cpp` | `test_dev_step.cpp` (host); `gpu/test_ctx.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
 | G2 Weights and decoders | `q4_dev_weights.h/.cpp`, `gpu/q4a_mm.h`, `gpu/q4k_decode.h`, `gpu/q4g_decode.cu`, `sycl/q4s_decode.cpp` | `gpu/test_decode.cpp`, `sycl/test_decode_sycl.cpp` | B against `q4::dequantize_row` for every type of 3.4 on `quant_goldens.bin`, random blocks and the 15 tiny copies; the plan of every tiny model matches the reference's views |
 | G3 GEMV | `gpu/q4k_gemv.h`, `gpu/q4g_gemv.cu`, `sycl/q4s_gemv.cpp` | `gpu/test_gemv.cpp` (+ SYCL) | B against `q4c_gemv_row` (types × sizes × T 1..8 × epilogues); P(1e-6) against the reference's matmul dumps; the dp4a path within its bar |
 | G4 GEMM | `gpu/q4k_gemm.h`, `gpu/q4k_mma_nv.h`, `gpu/q4k_mma_amd.h`, `sycl/q4s_xmx.h`, `gpu/q4g_gemm.cu`, `sycl/q4s_gemm.cpp` | `gpu/test_gemm.cpp` (+ SYCL) | B equal to the GEMV column by column for T up to 600 and odd shapes; fast paths compile on every target; F on hardware (Step 9) |

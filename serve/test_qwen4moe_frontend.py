@@ -3,15 +3,17 @@
 
   * render: every case of render_cases.json, rendered by the server's ChatTemplate, is its golden byte for byte (or
     the template's error, word for word); and every case sent as a request (openai_to_messages, Service.render_ids,
-    the prompt's ids read back) gives the golden's prompt, except where the server reads a request its own way (a
-    documented list below: REQUEST_RENDER);
+    the prompt's ids read back; and over HTTP, /tokenize) gives the golden's prompt or error, except where the server
+    reads a request its own way (a documented list below: REQUEST_RENDER);
   * parse: every case of parse_cases.json through the server's answer path (Service.prepare, Service.run with a
     scripted engine, openai_chunks merged by openai_collect), and over HTTP as a client sees it (Chat Completions and
     Anthropic Messages, whole and streamed); its partial states from the server parser's events while the answer
     streams; and the parser fed whole, a character and three characters at a time.  The server's own choices where
     llama.cpp's parser differs are listed in PARSE_DEVIATIONS;
   * the effort map (the server's words -> Qwen4's off / low / high / xhigh), and "off" read like "none" for every model;
-  * every template-error golden over HTTP: a 400 with the template's message; /health shows Qwen4's levels.
+  * every template-error golden over HTTP: a 400 with the template's message; /health shows Qwen4's levels;
+  * beyond the goldens: outputs llama.cpp's parser reads otherwise, read as the server reads them for every model
+    (ServerChoices); the loop guard's own turns in Qwen4's form; the template the GGUFs carry is this one.
 
     python -m unittest serve.test_qwen4moe_frontend
 
@@ -22,8 +24,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import re
+import sys
 import tempfile
 import threading
 import unittest
@@ -32,7 +36,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from serve import frontend, qwen4moe_chat, server
+from serve import frontend, loop_guard, qwen4moe_chat, server
 from serve.frontend import (ChatTemplate, OutputParser, TemplateError, anthropic_to_messages, deepseek_effort_kwargs,
                             effort_kwargs, effort_level, openai_to_messages)
 from serve.server import THINK_STOP_NOTE, MockEngine, Service, openai_chunks, openai_collect
@@ -621,8 +625,9 @@ def anthropic_request(case: dict) -> dict:
     if not o.get("enable_thinking", True):
         req["thinking"] = {"type": "disabled"}
     if o.get("tools"):
-        req["tools"] = [{"name": TOOLS[n]["function"]["name"], "description": TOOLS[n]["function"].get("description", ""),
-                         "input_schema": TOOLS[n]["function"].get("parameters", {})} for n in o["tools"]]
+        fns = [TOOLS[n]["function"] for n in o["tools"]]
+        req["tools"] = [{"name": fn["name"], "description": fn.get("description", ""),
+                         "input_schema": fn.get("parameters", {})} for fn in fns]
         req["tool_choice"] = {"type": {"auto": "auto", "required": "any", "none": "none"}[o.get("tool_choice", "auto")]}
     return req
 
@@ -830,9 +835,33 @@ class ServerOnline(unittest.TestCase):
             return e.code, e.read()
 
 
-class ParseOverHttp(ServerOnline):
-    """Every served parse case as a client sees it: Chat Completions and Anthropic Messages, whole and streamed (the
-    stream's deltas merged as a client merges them)."""
+class GoldensOverHttp(ServerOnline):
+    """The goldens as a client sees them: every render case's prompt (/tokenize), every served parse case through
+    Chat Completions and Anthropic Messages, whole and streamed (the stream's deltas merged as a client merges them)."""
+
+    def test_every_render_golden_over_http(self):
+        """Every render case through the server's /tokenize (a chat request's whole prompt, as /api/tokens counts it):
+        the golden's prompt, or its error as the 400's message - the server's own readings as REQUEST_RENDER has
+        them."""
+        t, n = self.svc.template, 0
+        for case in RENDER["cases"]:
+            with self.subTest(case["id"]):
+                want_case = REQUEST_RENDER[case["id"]]() if case["id"] in REQUEST_RENDER else case
+                frontend._TOOL_ORDERS.clear()
+                code, raw = self.post("/tokenize", request_of(case))
+                out = json.loads(raw.decode("utf-8"))
+                want = want_case if isinstance(want_case, str) else template_render(t, want_case)
+                if isinstance(want, str) and isinstance(want_case, dict):
+                    if not want_case.get("add_generation_prompt") or want_case.get("continue_final_message") is False:
+                        want = template_render(t, {**want_case, "add_generation_prompt": True,
+                                                   "continue_final_message": False})
+                    self.assertEqual(code, 200, out)
+                    self.assertEqual(self.tok.decode(out["tokens"]), want)
+                else:
+                    message = want if isinstance(want, str) else f"malformed request ({want['error']})"
+                    self.assertEqual((code, out["error"]["message"]), (400, message))
+                n += 1
+        self.assertEqual(n, 110)
 
     def test_chat_completions(self):
         n = 0
@@ -866,7 +895,8 @@ class ParseOverHttp(ServerOnline):
 
 
 class Http(ServerOnline):
-    """What a client sees: every template-error golden as a 400 with the template's message, and /health's levels."""
+    """What a client sees: every template-error golden as a 400 with the template's message, /health's levels, the run
+    config's level in the prompt, and the Responses API."""
 
     @classmethod
     def setUpClass(cls):
@@ -914,7 +944,8 @@ class Http(ServerOnline):
                  "malformed request (Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.)"),
                 ({"messages": hi, "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": False,
                                                                                        "reasoning_effort": "high"}},
-                 "malformed request (Conflicting thinking settings: enable_thinking=false with reasoning_effort=high.)"),
+                 "malformed request (Conflicting thinking settings: enable_thinking=false with "
+                 "reasoning_effort=high.)"),
                 ({"messages": [{"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "a.wav"}}]}]},
                  qwen4moe_chat.AUDIO_REFUSED)):
             with self.subTest(body):
@@ -928,6 +959,177 @@ class Http(ServerOnline):
         msg = out["choices"][0]["message"]
         self.assertEqual((msg.get("reasoning_content"), msg["content"]), ("Hmm.", "Hello."))
         self.assertIn("Reasoning effort is set to xhigh.", self.tok.decode(self.svc.engine.last_prompt))
+
+    def test_responses_api(self):
+        """The Responses API: a call, then its results (sent in another order) in tool turns, ordered by the calls."""
+        tool = {"type": "function", "name": "get_time", "description": TOOLS["get_time"]["function"]["description"],
+                "parameters": TOOLS["get_time"]["function"]["parameters"]}
+        code, out = self.call("/v1/responses", {"model": "qwen4", "input": "Time in Paris?", "tools": [tool],
+                                                "reasoning": {"effort": "low"}},
+                              "Need the time.</think><tool_call>\n<function=get_time>\n<parameter=city>\nParis\n"
+                              "</parameter>\n</function>\n</tool_call>")
+        self.assertEqual(code, 200, out)
+        self.assertEqual([c["text"] for o in out["output"] if o["type"] == "reasoning" for c in o["content"]],
+                         ["Need the time."])
+        made = [(o["name"], json.loads(o["arguments"])) for o in out["output"] if o["type"] == "function_call"]
+        self.assertEqual(made, [("get_time", {"city": "Paris"})])
+        prompt = self.tok.decode(self.svc.engine.last_prompt)
+        self.assertTrue(prompt.startswith("<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n"))
+        self.assertTrue(prompt.endswith("<|im_start|>user\nTime in Paris?<|im_end|>\n" + OPEN))
+        call = '{"city": "%s"}'
+        code, out = self.call("/v1/responses", {"model": "qwen4", "tools": [tool], "input": [
+            {"role": "user", "content": "Time in Paris and Tokyo?"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Two cities."}]},
+            {"type": "function_call", "call_id": "c1", "name": "get_time", "arguments": call % "Paris"},
+            {"type": "function_call", "call_id": "c2", "name": "get_time", "arguments": call % "Tokyo"},
+            {"type": "function_call_output", "call_id": "c2", "output": "Tokyo: 9:00"},
+            {"type": "function_call_output", "call_id": "c1", "output": "Paris: 2:00"}]}, "Done.</think>Both noted.")
+        self.assertEqual(code, 200, out)
+        prompt = self.tok.decode(self.svc.engine.last_prompt)
+        calls = "".join(f"<tool_call>\n<function=get_time>\n<parameter=city>\n{c}\n</parameter>\n</function>\n"
+                        "</tool_call>" for c in ("Paris", "Tokyo"))
+        self.assertTrue(prompt.endswith(
+            "<|im_start|>user\nTime in Paris and Tokyo?<|im_end|>\n<|im_start|>assistant\n<think>Two cities.</think>"
+            + calls + "<|im_end|>\n<|im_start|>tool\nParis: 2:00\n<|im_end|>\n<|im_start|>tool\nTokyo: 9:00\n"
+            "<|im_end|>\n" + OPEN), prompt[-400:])
+
+
+# ------------------------------------------------------------------------------------------------ beyond the goldens
+SF_CALL = "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>"
+SFO_CALL = ("<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n2\n</parameter>\n</function>\n"
+            "</tool_call>")
+JSON_BODY = '<tool_call>\n{"name": "special_function", "arguments": {"arg1": 1}}\n</tool_call>'
+# Outputs no golden covers (thinking off), each read by llama.cpp's own parser at c1ba741d too: (id, tools, output, the
+# server's message, whether the server reads it the same way for Qwen3.8 - a choice it makes for every model, kept for
+# Qwen4).  Each one keeps what the model wrote, where llama.cpp drops it.
+SERVER_CHOICES = (
+    # a <tool_call> inside a code fence or inline code is a quoted example, never a call.  llama.cpp: the fenced one
+    # is a call (content "Example:\n```", the text after it dropped); the inline one ends the content ("Use `")
+    ("fenced-call", ("special_function",), "Example:\n```\n" + SF_CALL + "\n```\nDone.",
+     {"content": "Example:\n```\n" + SF_CALL + "\n```\nDone.", "tool_calls": []}, True),
+    ("inline-code-call", ("special_function",), "Use `<tool_call>` tags.",
+     {"content": "Use `<tool_call>` tags.", "tool_calls": []}, True),
+    # text between two calls (parallel calls on) is the answer's text.  llama.cpp: the first call, the rest dropped
+    ("text-between-calls", ("special_function", "special_function_with_opt"), SF_CALL + "Some text" + SFO_CALL,
+     {"content": "Some text", "tool_calls": [_call(SF, arg1=1), _call("special_function_with_opt", arg1=2)]}, True),
+    # a call whose </function> is missing ends at its </tool_call>.  llama.cpp drops the call
+    ("call-without-function-end", ("special_function",),
+     "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</tool_call>",
+     {"content": "", "tool_calls": [_call(SF, arg1=1)]}, True),
+    # a call in another model's form (JSON) is the answer's text, as written (Qwen4's own rule: only Qwen's form is a
+    # call; Qwen3.8's parser takes the JSON for a tool's name).  llama.cpp drops it
+    ("json-call-body", ("special_function",), JSON_BODY, {"content": JSON_BODY, "tool_calls": []}, False),
+)
+
+
+class ServerChoices(unittest.TestCase):
+    """SERVER_CHOICES: the parser fed whole, a character and three characters at a time; the server's answer path; and
+    Qwen3.8's parser, which reads the shared ones alike."""
+
+    @staticmethod
+    def parse(text: str, tools, step: int, qwen4: bool = True) -> dict:
+        p = OutputParser(thinking=False, tools=[TOOLS[n]["function"] for n in tools], stream_tools=True, qwen4=qwen4)
+        step = step or len(text)
+        events = []
+        for i in range(0, len(text), step):
+            events += p.feed(text[i:i + step])
+        return state_of(events + p.finish())
+
+    def test_the_parser(self):
+        for cid, tools, text, want, _ in SERVER_CHOICES:
+            for step in (0, 1, 3):
+                with self.subTest(cid, step=step):
+                    self.assertEqual(self.parse(text, tools, step), {"reasoning_content": "", **want})
+
+    def test_through_the_server(self):
+        svc, tok = service()
+        for cid, tools, text, want, _ in SERVER_CHOICES:
+            with self.subTest(cid):
+                req = {"messages": [{"role": "user", "content": "Hey there!"}], "tools": [TOOLS[n] for n in tools],
+                       "chat_template_kwargs": {"enable_thinking": False}, "parallel_tool_calls": True}
+                prompt, msg, _ = answered(svc, tok, req, text)
+                self.assertTrue(prompt.endswith(OFF))
+                self.assertEqual(as_golden(msg), {"reasoning_content": "", **want})
+
+    def test_qwen38_reads_the_shared_ones_alike(self):
+        for cid, tools, text, want, shared in SERVER_CHOICES:
+            with self.subTest(cid):
+                same = self.parse(text, tools, 1, qwen4=False) == {"reasoning_content": "", **want}
+                self.assertEqual(same, shared)
+
+
+class LoopGuard(unittest.TestCase):
+    """The loop guard's own turns (Service.prepare with the guard on) in Qwen4's form: a blocked call's result is a tool
+    turn and the answer opens Qwen4's thinking after it; so do the turn that keeps a repeating conversation going and
+    the one that resumes a thinking after a quoted end-of-turn token - which opens <think></think> with thinking off."""
+
+    ROUNDS = (("nmcli -s connection show net | grep pmf", "pmf: 0 (default)"),
+              ("grep -n RETRY src/uplink.cpp", "13:#define RETRY 2000"))
+
+    def request(self, rounds: int) -> dict:
+        msgs = [{"role": "user", "content": "find out why the module is offline"}]
+        for i in range(rounds):
+            cmd, out = self.ROUNDS[i % 2]
+            call = {"id": f"c{i}", "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps({"command": cmd})}}
+            msgs += [{"role": "assistant", "content": "", "tool_calls": [call]},
+                     {"role": "tool", "tool_call_id": f"c{i}", "content": out}]
+        return {"messages": msgs, "tools": [{"type": "function", "function": {
+            "name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]}
+
+    def test_its_turns(self):
+        svc, tok = service()
+        # the first command made TOOL_BLOCK times with the same result: blocked in this answer
+        messages, tools, kw = openai_to_messages(self.request(2 * loop_guard.TOOL_BLOCK - 1), qwen4=True)
+        ids, thinking, _ = svc.prepare(messages, tools, kw, 100, guard=True)
+        self.assertTrue(thinking)
+        self.assertTrue(tok.decode(ids).endswith(OPEN))
+        blocked = {k: v for k, v in (kw.get("_blocked") or {}).items() if k != "_keep"}
+        self.assertEqual([name for name, _ in blocked], ["bash"])
+        for rep, suffix, thinks in blocked.values():
+            text = tok.decode(suffix)
+            self.assertTrue(text.startswith("<|im_end|>\n<|im_start|>tool\n[Not run."), text[:80])
+            self.assertTrue(text.endswith(OPEN) and thinks, text[-80:])
+        keep, thinks = kw["_blocked"]["_keep"][:2]
+        self.assertTrue(tok.decode(keep).endswith("<|im_end|>\n" + OPEN) and thinks)
+        resume, thinks = kw["_think_resume"]
+        self.assertTrue(tok.decode(resume).startswith("<|im_end|>\n<|im_start|>user\n") and thinks)
+        self.assertTrue(tok.decode(resume).endswith(OPEN))
+        resume, thinks = svc._keep_suffix(tools, {"enable_thinking": False}, server.THINK_NOTE)
+        self.assertTrue(tok.decode(resume).endswith(OFF))
+        self.assertFalse(thinks)
+
+
+class PackTemplate(unittest.TestCase):
+    """The model's own template: a pack's chat_template.jinja is the one the server renders with (chat_template_path),
+    and the template every tiny Qwen4 GGUF carries (tokenizer.chat_template; bench/qwen4moe/, made by
+    tools/qwen4/make_tiny_gguf.py - not in the repository, so skipped where there is none) is tools/qwen4's copy."""
+
+    def test_a_packs_own_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_dir = Path(tmp) / "tokenizer"
+            tok_dir.mkdir()
+            (tok_dir / "chat_template.jinja").write_bytes(qwen4moe_chat.TEMPLATE_FILE.read_bytes())
+            path = server.chat_template_path(tok_dir)
+            self.assertEqual(path, tok_dir / "chat_template.jinja")
+            t = ChatTemplate(path)
+            self.assertEqual((t.qwen4, t.qwen), (True, False))
+            for case in RENDER["cases"]:
+                with self.subTest(case["id"]):
+                    self.assertEqual(template_render(t, case), GOLDENS[case["id"]])
+
+    def test_the_ggufs_template(self):
+        files = sorted((ROOT / "bench" / "qwen4moe").glob("q4tiny-*.gguf"))
+        if not files:
+            self.skipTest("no tiny Qwen4 GGUF in bench/qwen4moe/ (tools/qwen4/make_tiny_gguf.py writes them)")
+        spec = importlib.util.spec_from_file_location("q4gguf_frontend_test", ROOT / "tools" / "qwen4" / "q4gguf.py")
+        q4gguf = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = q4gguf
+        spec.loader.exec_module(q4gguf)
+        want = qwen4moe_chat.TEMPLATE_FILE.read_text(encoding="utf-8")
+        for path in files:
+            with self.subTest(path.name), q4gguf.GGUFReader(path) as gguf:
+                self.assertEqual(gguf.get("tokenizer.chat_template"), want)
 
 
 if __name__ == "__main__":

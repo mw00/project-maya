@@ -5,9 +5,9 @@
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
 #
 # usage: tools/qwen4/oracle/build.sh LLAMA_DIR [LLAMA_BUILD_DIR] [ORACLE_BUILD_DIR]
-#   LLAMA_DIR         the llama.cpp checkout. When it does not exist, https://github.com/ggml-org/llama.cpp is cloned
-#                     there at commit c1ba741d (the head of PR #33626). An existing checkout is used as it is and
-#                     never modified; it must be at that commit.
+#   LLAMA_DIR         the llama.cpp checkout. When it does not exist or is empty, https://github.com/ggml-org/llama.cpp
+#                     is cloned there at commit c1ba741d (the head of PR #33626). An existing checkout is used as it
+#                     is and never modified; it must be at that commit.
 #   LLAMA_BUILD_DIR   its CPU build, default LLAMA_DIR/build-cpu. Configured and built (target llama, shared
 #                     libraries, GGML_NATIVE) only when it holds no libllama yet; an existing build is reused.
 #   ORACLE_BUILD_DIR  default <repo>/build/qwen4-oracle. The binary is ORACLE_BUILD_DIR/q4_oracle.
@@ -38,8 +38,8 @@ ORACLE_BUILD=${3:-$REPO/build/qwen4-oracle}
 say() { printf 'build.sh: %s\n' "$*"; }
 die() { printf 'build.sh: error: %s\n' "$*" >&2; exit 1; }
 
-# 1. the checkout
-if [ ! -e "$LLAMA_DIR" ]; then
+# 1. the checkout (a missing or empty directory is cloned into)
+if [ ! -e "$LLAMA_DIR" ] || { [ -d "$LLAMA_DIR" ] && [ -z "$(ls -A "$LLAMA_DIR")" ]; }; then
     command -v git >/dev/null || die "git is needed to clone $REMOTE"
     say "cloning $REMOTE at $COMMIT into $LLAMA_DIR"
     mkdir -p "$LLAMA_DIR"

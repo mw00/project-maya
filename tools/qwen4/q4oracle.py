@@ -28,6 +28,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -218,8 +219,8 @@ def cmd_info(args):
 
 
 def max_abs_diff(a, b):
-    a = a.astype(_np.float64)
-    b = b.astype(_np.float64)
+    a = _np.atleast_1d(a).astype(_np.float64)
+    b = _np.atleast_1d(b).astype(_np.float64)
     both_inf = _np.isinf(a) & _np.isinf(b) & (_np.sign(a) == _np.sign(b))
     d = _np.abs(a - b)
     d[both_inf] = 0.0
@@ -258,23 +259,97 @@ def _q4o_files(root):
     return sorted(out)
 
 
+def _diff_files(path_a, path_b):
+    """None if the two files have identical bytes, else the max abs diff over their records (inf if they do not
+    hold the same records)."""
+    with open(path_a, "rb") as x, open(path_b, "rb") as y:
+        if x.read() == y.read():
+            return None
+    if _np is None or not path_a.endswith(".q4o"):
+        return math.inf
+    fa, fb = read(path_a), read(path_b)
+    if list(fa) != list(fb):
+        return math.inf
+    worst = 0.0
+    for name, ra in fa.items():
+        rb = fb[name]
+        if ra.dims != rb.dims or ra.dtype != rb.dtype:
+            return math.inf
+        worst = max(worst, max_abs_diff(ra.array(), rb.array()))
+    return worst
+
+
 def cmd_same(args):
     fa, fb = _q4o_files(args.a), _q4o_files(args.b)
     if fa != fb:
-        print("different file lists: %s vs %s" % (sorted(set(fa) ^ set(fb)), ""))
+        print("different file lists, only in one of them: %s" % sorted(set(fa) ^ set(fb)))
         return 1
     bad = 0
     for rel in fa:
-        with open(os.path.join(args.a, rel), "rb") as x, open(os.path.join(args.b, rel), "rb") as y:
-            if x.read() != y.read():
-                print("  differs: %s" % rel)
-                bad += 1
+        d = _diff_files(os.path.join(args.a, rel), os.path.join(args.b, rel))
+        if d is not None:
+            print("  differs: %s (max |diff| %.3g)" % (rel, d))
+            bad += 1
     print("%d files, %d differ" % (len(fa), bad))
     return 1 if bad else 0
 
 
 # records that hold a mask: -inf marks a cell or pool that is not selected
 MASK_PREFIXES = ("indexer_sel", "indexer_score")
+
+
+def _check_selection(batch, sel_rec):
+    """QSA selection of one layer of a one-sequence batch run (cell c holds position c): (ok, detail).
+
+    A token of rank r sees (r+1) div ratio complete pools and a tail of (r+1) mod ratio cells; it keeps the top
+    min(complete, n_top) pools by indexer_score plus the tail, and nothing after itself (plan, section 1)."""
+    layer = sel_rec.name[len("indexer_sel"):]
+    a = sel_rec.array()                                   # [T, n_kv]: 0 = selected, -inf = not
+    score = batch["indexer_score" + layer].array()        # [T, n_pool], -inf for pools not visible
+    n_top = batch["indexer_top_k" + layer].dims[1]        # [T, n_top]
+    T, n_kv = a.shape
+    n_pool = score.shape[1]
+    if n_kv % n_pool:
+        return False, "n_kv %d is not a multiple of n_pool %d" % (n_kv, n_pool)
+    ratio = n_kv // n_pool
+    bad = []
+    n_sel = (a == 0).sum(axis=1)
+    fewer = []
+    for p in range(T):
+        complete, tail = (p + 1) // ratio, (p + 1) % ratio
+        want = min(complete, n_top) * ratio + tail
+        cells = _np.nonzero(a[p] == 0)[0]
+        tail_cells = set(range(p + 1 - tail, p + 1))
+        pools = sorted({c // ratio for c in cells if c not in tail_cells})
+        vis = _np.isfinite(score[p])
+        problems = []
+        if n_sel[p] != want:
+            problems.append("%d cells selected, %d expected" % (n_sel[p], want))
+        if (cells > p).any():
+            problems.append("a cell after the token is selected")
+        if not tail_cells <= set(cells.tolist()):
+            problems.append("the tail is not selected")
+        if any(int(((cells >= q * ratio) & (cells < (q + 1) * ratio)).sum()) != ratio for q in pools):
+            problems.append("a pool is selected in part")
+        if int(vis.sum()) != complete or (complete and not vis[:complete].all()):
+            problems.append("visible pools %d, expected %d" % (int(vis.sum()), complete))
+        unpicked = [q for q in range(complete) if q not in pools]
+        if pools and unpicked and min(score[p, pools]) < max(score[p, unpicked]):
+            problems.append("a pool with a lower score is kept over a higher one")
+        if problems:
+            bad.append("position %d: %s" % (p, "; ".join(problems)))
+        if n_sel[p] < p + 1:
+            fewer.append(p)
+    shown = [q for q in (11, 17, T - 1) if q < T]
+    detail = "ratio %d, top %d pools; selected/visible at positions %s: %s" % (
+        ratio, n_top, shown, ", ".join("%d/%d" % (n_sel[q], q + 1) for q in shown))
+    if fewer:
+        detail += "; fewer than visible at %d positions, from position %d on" % (len(fewer), fewer[0])
+    else:
+        detail += "; every visible cell selected at every position"
+    if bad:
+        detail += "; " + " | ".join(bad[:3])
+    return not bad, detail
 
 
 def check_dir(root, quiet=False):
@@ -333,6 +408,23 @@ def check_dir(root, quiet=False):
                 res("%s batch/decode/chunked" % v, ok,
                     "max |diff| batch-decode %.3g, batch-chunked %.3g, decode-chunked %.3g (max |logit| %.3g)"
                     % (d1, d2, d3, scale))
+        for _, name, _ in OTHER_SETTINGS:
+            x = get(name)
+            if b is None or x is None:
+                continue
+            bpos = b["logit_positions"].tolist()
+            xpos = x["logit_positions"].tolist()
+            ok = all(p in bpos for p in xpos) and x["tokens"].tolist() == b["tokens"].tolist()
+            detail = "positions %s not in the batch run" % xpos
+            if ok:
+                lx = x["logits"].array().astype(_np.float64)
+                lb = b["logits"].array()[[bpos.index(p) for p in xpos]].astype(_np.float64)
+                d = max_abs_diff(lx, lb)
+                detail = "flash_attn %d, type_k %d: max |diff| vs batch %.3g (rel. %.3g), top-1 equal at %d/%d rows " \
+                         "(information)" % (x["cfg.flash_attn"].tolist()[0], x["cfg.type_k"].tolist()[0], d,
+                                            d / float(_np.abs(lb).max()), int((lx.argmax(1) == lb.argmax(1)).sum()),
+                                            len(xpos))
+            res("%s %s" % (v, name), ok, detail)
         s2 = get("seq2")
         if b is not None and s2 is not None and b["logits"].dims[0] == len(b["tokens"].tolist()):
             lb = b["logits"].array()
@@ -350,8 +442,21 @@ def check_dir(root, quiet=False):
             h = mt["mtp_h_in"].array()
             dh = mt["draft_h_in"].array()
             ok = not h[0].any() and h.shape[1] == dh.shape[1]
-            res("%s mtp inputs" % v, ok, "h_in [%d, %d], row 0 zero: %s; %d draft steps, argmax %s"
-                % (h.shape[0], h.shape[1], not h[0].any(), dh.shape[0], mt["draft_argmax"].tolist()))
+            detail = "h_in [%d, %d], row 0 zero: %s; %d draft steps, argmax %s" % (
+                h.shape[0], h.shape[1], not h[0].any(), dh.shape[0], mt["draft_argmax"].tolist())
+            # the rows fed to the MTP head are the trunk's h_nextn of the token before (catch-up) and of the last
+            # prompt token (first draft step): compare them with the batch run's h_nextn at the probe positions
+            pr = get("batch_probe")
+            if pr is not None and "h_nextn" in pr:
+                hn = pr["h_nextn"].array()
+                n_cmp, d = 0, 0.0
+                for i, p in enumerate(pr["probe_positions"].tolist()):
+                    fed = h[p + 1] if p + 1 < h.shape[0] else dh[0]
+                    d = max(d, max_abs_diff(fed, hn[i]))
+                    n_cmp += 1
+                ok = ok and d == 0.0
+                detail += "; fed rows vs batch h_nextn at %d probe positions: max |diff| %.3g" % (n_cmp, d)
+            res("%s mtp inputs" % v, ok, detail)
         pr = get("batch_probe")
         if pr is not None:
             n_probe = len(pr["probe_positions"].tolist())
@@ -367,21 +472,8 @@ def check_dir(root, quiet=False):
                 top1 = int((lq.argmax(1) == lr.argmax(1)).sum())
                 res("%s vs q4tiny-wide" % v, ok, "NMSE %.3g, top-1 equal at %d/%d rows (information)" % (nmse, top1, lq.shape[0]))
         if b is not None:
-            sel = [r for r in b.values() if r.name.startswith("indexer_sel")]
-            for r in sel:
-                a = r.array()  # [T, n_kv], 0 = selected, -inf = not
-                T = a.shape[0]
-                n_sel = (a == 0).sum(axis=1)
-                visible = _np.arange(1, T + 1)
-                fewer = [p for p in range(T) if n_sel[p] < visible[p]]
-                beyond = [p for p in range(T) if (a[p, p + 1:] == 0).any()]
-                detail = "selected/visible at positions %s: %s" % (
-                    [T - 8, T - 4, T - 1], ", ".join("%d/%d" % (n_sel[p], visible[p]) for p in (T - 8, T - 4, T - 1)))
-                if fewer:
-                    detail += "; fewer than visible from position %d on (%d positions)" % (fewer[0], len(fewer))
-                else:
-                    detail += "; all visible cells selected everywhere"
-                res("%s %s" % (v, r.name), not beyond, detail)
+            for r in [r for r in b.values() if r.name.startswith("indexer_sel")]:
+                res("%s %s" % (v, r.name), *_check_selection(b, r))
     failures = [r for r in results if not r[1]]
     return results, failures
 
@@ -404,6 +496,12 @@ VARIANTS = [
 ]
 WIDE_QUANTS = ["Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K",
                "IQ4_NL", "IQ4_XS", "MXFP4_MOE", "F16", "BF16"]
+# the two other settings of the oracle (plan, section 5): the batch run of q4tiny-full with flash attention on, and
+# with an F16 K/V cache; the logits at the probe positions only, saved as <variant>/<name>.q4o
+OTHER_SETTINGS = [
+    ("q4tiny-full", "batch_fa", ["--fa"]),
+    ("q4tiny-full", "batch_kvf16", ["--kv-type", "f16"]),
+]
 
 
 def _run(cmd):
@@ -412,6 +510,36 @@ def _run(cmd):
         sys.stdout.write(p.stdout)
         sys.exit("q4oracle: failed: %s" % " ".join(cmd))
     return p.stdout
+
+
+def _models_used():
+    names = [v for v, _, _ in VARIANTS] + ["q4tiny-wide"] + ["q4tiny-wide-" + q for q in WIDE_QUANTS] + ["q4tiny-dense"]
+    return [n + ".gguf" for n in names]
+
+
+def _check_models(bench, manifest):
+    """the GGUFs the dumps are made from must be the ones tests/qwen4moe/tiny_manifest.json pins: [problems]"""
+    import hashlib
+    with open(manifest) as fp:
+        m = json.load(fp)
+    want = {e["file"]: e["sha256"] for e in m["variants"].values()}
+    want.update({e["file"]: e["sha256"] for e in m["quantized"]})
+    problems = []
+    for fn in _models_used():
+        path = os.path.join(bench, fn)
+        if not os.path.exists(path):
+            problems.append("%s is missing (python3 tools/qwen4/make_tiny_gguf.py --out %s --variant all --quantize)"
+                            % (path, bench))
+            continue
+        h = hashlib.sha256()
+        with open(path, "rb") as fp:
+            for chunk in iter(lambda: fp.read(1 << 20), b""):
+                h.update(chunk)
+        if fn not in want:
+            problems.append("%s is not in %s" % (fn, manifest))
+        elif h.hexdigest() != want[fn]:
+            problems.append("%s has sha256 %s, the manifest pins %s" % (fn, h.hexdigest(), want[fn]))
+    return problems
 
 
 def _generate_into(args, out, full_out):
@@ -424,6 +552,11 @@ def _generate_into(args, out, full_out):
         if full_out and inter != "none":
             log.append(_run(base + ["--model", model, "--out", os.path.join(full_out, v), "--runs", "batch",
                                     "--intermediates", "all"]))
+    for v, name, extra in OTHER_SETTINGS:
+        with tempfile.TemporaryDirectory() as tmp:
+            log.append(_run(base + ["--model", os.path.join(args.bench, v + ".gguf"), "--out", tmp, "--runs", "batch",
+                                    "--logit-rows", "probe"] + extra))
+            shutil.move(os.path.join(tmp, "batch.q4o"), os.path.join(out, v, name + ".q4o"))
     for q in [None] + WIDE_QUANTS:
         name = "q4tiny-wide" + ("" if q is None else "-" + q)
         log.append(_run(base + ["--model", os.path.join(args.bench, name + ".gguf"), "--out", os.path.join(out, name),
@@ -435,20 +568,32 @@ def _generate_into(args, out, full_out):
 
 
 def cmd_generate(args):
+    if args.manifest:
+        problems = _check_models(args.bench, args.manifest)
+        if problems:
+            for p in problems:
+                print("q4oracle: %s" % p)
+            return 1
+        print("models: %d GGUFs match the sha256 values of %s" % (len(_models_used()), args.manifest))
     log = _generate_into(args, args.out, args.full_out)
     if args.log:
         with open(args.log, "w") as fp:
             fp.write(log)
+    # the oracle's own comparisons (decode/chunked/seq2/state/mtp against the batch run) and the dense smoke run
+    for line in log.splitlines():
+        if "max |logit diff|" in line or line.startswith(("model:", "smoke:")) or "skipped" in line:
+            print(line)
     if args.twice:
         with tempfile.TemporaryDirectory() as tmp:
             _generate_into(args, tmp, None)
+            rels = _q4o_files(args.out) + ["tokenize.json"]
             bad = []
-            for rel in _q4o_files(args.out) + ["tokenize.json"]:
-                with open(os.path.join(args.out, rel), "rb") as x, open(os.path.join(tmp, rel), "rb") as y:
-                    if x.read() != y.read():
-                        bad.append(rel)
-            print("second run: %d files compared, %d differ%s" % (len(_q4o_files(args.out)) + 1, len(bad),
-                                                                   (": " + ", ".join(bad)) if bad else ""))
+            for rel in rels:
+                d = _diff_files(os.path.join(args.out, rel), os.path.join(tmp, rel))
+                if d is not None:
+                    bad.append("%s (max |diff| %.3g)" % (rel, d))
+            print("second run: %d files compared byte for byte, %d differ%s" % (
+                len(rels), len(bad), (": " + ", ".join(bad)) if bad else ""))
             if bad:
                 return 1
     results, failures = check_dir(args.out)
@@ -479,6 +624,8 @@ def main(argv=None):
     p.add_argument("--out", default=os.path.join(repo, "tests", "qwen4moe", "oracle"), help="committed dumps")
     p.add_argument("--full-out", default=os.path.join(repo, "bench", "qwen4moe", "oracle"),
                    help="full dumps (every eval-callback tensor), outside git; '' to skip")
+    p.add_argument("--manifest", default=os.path.join(repo, "tests", "qwen4moe", "tiny_manifest.json"),
+                   help="refuse GGUFs whose sha256 differs from this manifest; '' to skip the check")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--twice", action="store_true", help="run everything a second time and require identical bytes")
     p.add_argument("--log", help="write the oracle output here")

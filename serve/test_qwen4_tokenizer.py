@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import struct
 import sys
 import tempfile
@@ -265,6 +266,38 @@ class SpecialTokenTests(unittest.TestCase):
         self.assertEqual(tok._encode_segment(t2), tok.encode(t2, parse_special=False, plain=[(0, len(t2))]))
         e = self.edge     # the exact partition (overlapping specials) honours the spans as well
         self.assertEqual(e._encode_segment("<ovlap>"), e.encode("<ovlap>", parse_special=True, plain=[(0, 7)]))
+
+    def test_scan_offered_only_where_it_is_the_partition(self):
+        """Wherever a regex scan in the partition's order would split a text otherwise than llama.cpp's partition,
+        the overlap check withholds the scan: "bé" before "aab" (equal in bytes, not in characters), and random
+        sets of user-defined tokens over "a", "b", "é"."""
+        byte_tokens = [Q._B2U[b] for b in range(256)]
+
+        def vocab(specials):
+            types = [Q.TYPE_NORMAL] * 256 + [Q.TYPE_USER_DEFINED] * len(specials)
+            return Q.Qwen4Tokenizer(byte_tokens + specials, types)
+
+        tok = vocab(["bé", "aab"])
+        self.assertIsNone(tok._special_re)
+        self.assertEqual(tok.encode("aa") + [256], tok.encode("aabé"))      # "bé" splits first
+        rng = random.Random(5)
+        n_differ = 0
+        for _ in range(300):
+            specials = list({"".join(rng.choice("abé") for _ in range(rng.randint(2, 4)))
+                             for _ in range(rng.randint(2, 4))})
+            rng.shuffle(specials)
+            tok = vocab(specials)
+            scan = re.compile("|".join(re.escape(t) for t, _ in tok._specials_all))
+            differs = False
+            for _ in range(40):
+                text = "".join(rng.choice(specials + ["a", "b", "é"]) for _ in range(rng.randint(1, 6)))
+                exact = tok._encode_text(text, False, (), exact=True)
+                differs |= tok._encode_matching(text, scan) != exact
+                self.assertEqual(exact, tok.encode(text), text)
+            if differs:
+                n_differ += 1
+                self.assertIsNone(tok._special_re, specials)
+        self.assertGreater(n_differ, 0)
 
 
 class DecoderTests(unittest.TestCase):

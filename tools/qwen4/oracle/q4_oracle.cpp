@@ -74,25 +74,32 @@ constexpr int k_batch_cap      = 64;  // n_batch = n_ubatch of every context exc
 // tokens decoded after the state restore: <|im_end|> \n <|im_start|> user, at positions 40..43
 const std::vector<llama_token> k_state_tail = { 558, 198, 557, 84 };
 
-// positions kept in batch_probe.q4o (and in the batch logits of --logit-rows probe): the first token, the EOS, the
-// token after it (its PLE window is cut) and the last token
-const std::vector<int> k_default_probes = { 0, 16, 17, 39 };
+// positions kept in batch_probe.q4o (and in the batch logits of --logit-rows probe): the first token, the token after
+// the EOS (its PLE window is cut; in q4tiny-sparse QSA already drops pools there) and the last token (its own pool
+// competes with the others)
+const std::vector<int> k_default_probes = { 0, 17, 39 };
 
 // eval-callback base names (the name without its "-<layer>" suffix) of --intermediates compact
 //   kept for every position, in batch.q4o: MoE router, QSA selection, and PLE (its short convolution reads the
-//   positions before, so a per-op check needs all of them)
+//   positions before, so a per-op check needs all of them; ple_gated_value is left out, as it is W_value * ple_embd
+//   times ple_gate)
 const std::set<std::string> k_compact_rows = {
     "ffn_moe_probs", "ffn_moe_topk", "ffn_moe_weights_norm",
     "indexer_score", "indexer_top_k", "indexer_sel",
-    "ple_embd", "ple_gate", "ple_gated_value", "ple_conv_out",
+    "ple_embd", "ple_gate", "ple_conv_out",
 };
-//   kept for the probe positions only, in batch_probe.q4o: the activations of the per-op checks
+//   kept for the probe positions only, in batch_probe.q4o: the activations of the per-op checks. "kqv_out" is not
+//   listed: qwen4exp.cpp names the attention output "kqv_out" and then renames the same tensor "attn_pregate", and the
+//   head mixer's "hc_mixed" is renamed "result_norm" the same way
 const std::set<std::string> k_compact_probe = {
-    "model.input_embed",
-    "hc_norm", "hc_gate", "hc_mixed", "hc_inject", "hc_combine", "l_last",
-    "attn_output", "linear_attn_out",
-    "ffn_moe_out", "ffn_shexp_gated", "ffn_out",
-    "result_norm",
+    "model.input_embed", "hc_init",
+    "hc_norm", "hc_inject", "hc_gate", "hc_mixed",
+    "Qcur", "Kcur", "Vcur", "indexer_k_raw", "indexer_q", "attn_pregate", "attn_output",
+    "linear_attn_qkv_mixed", "z", "beta", "alpha", "conv_output_silu",
+    "q_conv_predelta", "k_conv_predelta", "v_conv_predelta", "final_output", "linear_attn_out",
+    "hc_combine",
+    "ffn_moe_out", "ffn_shexp", "shared_expert_gate_sigmoid", "ffn_out",
+    "l_last", "h_nextn", "result_norm", "result_output",
 };
 
 // tokenizer cases of --tokenize, each run with parse_special false and true
@@ -134,7 +141,11 @@ const char * const k_tok_texts[] = {
     "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n",
     "<|vision_start|><|image_pad|><|vision_end|>",
     "<think>\nhmm\n</think>\n\nanswer",
+    "<|im_start|>assistant\n<think>",
+    "<|im_start|>assistant\n<think>Check 2+2 first.</think>It is 4.<|im_end|>",
+    "<|im_start|>assistant\n<think></think>Done.<|im_end|>\n",
     "<tool_call>\n{\"name\": \"f\"}\n</tool_call>",
+    "<|im_start|>tool\n{\"ok\": true}<|im_end|>\n",
     " <|im_end|> ",
     "<|im_start|x <|im_end",
     "<|IM_START|>",
@@ -143,7 +154,12 @@ const char * const k_tok_texts[] = {
     "    leading spaces and trailing    ",
     "line1\nline2\r\nline3\n",
 };
-constexpr int k_tok_add_special_cases = 3;  // the first texts with non-empty content also run with add_special = true
+// texts also run with add_special = true: the vocab adds neither BOS nor EOS, so their ids must not change
+const char * const k_tok_add_special_texts[] = {
+    "",
+    "Hello world",
+    "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n",
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // errors and logging
@@ -200,7 +216,7 @@ void usage() {
         "  --runs LIST            comma list of batch,decode,chunked,seq2,mtp,state (default: all; mtp is skipped\n"
         "                         for a file without an MTP block)\n"
         "  --intermediates MODE   none (default) | compact | all: eval-callback tensors of the batch run\n"
-        "  --probe LIST           positions kept in batch_probe.q4o (default 0,16,17,39)\n"
+        "  --probe LIST           positions kept in batch_probe.q4o (default 0,17,39)\n"
         "  --logit-rows MODE      all (default) | probe: logits rows stored by the batch run\n"
         "  --threads N            default 2\n"
         "  --n-ctx N              default 256\n"
@@ -1256,15 +1272,8 @@ void run_tokenize(const settings & s) {
         add_case(t, false, false);
         add_case(t, false, true);
     }
-    int n_add = 0;
-    for (const char * t : k_tok_texts) {
-        if (n_add == k_tok_add_special_cases) {
-            break;
-        }
-        if (std::strlen(t) > 1) {
-            add_case(t, true, true);
-            n_add++;
-        }
+    for (const char * t : k_tok_add_special_texts) {
+        add_case(t, true, true);
     }
     add_case(k_prompt_text, false, true);
     j += "\n  ]\n}\n";
