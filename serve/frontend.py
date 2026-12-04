@@ -951,6 +951,7 @@ CALL_END = "</tool_call>"
 FUNC_START = "<function="                       # Qwen's form: <function=NAME><parameter=P>V</parameter>...</function>
 ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # GLM's form: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
+_TOOL_PROTOCOL_MARKUP = re.compile(r"</?(?:arg_key|arg_value|tool_call|function|parameter)\b", re.IGNORECASE)
 
 
 def _declared_type(schema, unions: bool = False):
@@ -1708,7 +1709,8 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
-                 inkling_note: bool = False, quoted_think_end: bool = False):
+                 inkling_note: bool = False, quoted_think_end: bool = False,
+                 reject_tool_protocol: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1718,6 +1720,8 @@ class OutputParser:
         self.token_only_end = token_only_end
         self.quoted_think_end = quoted_think_end
         self._think_tail = ""
+        self.late_close = False   # (#1286) armed by the server when it closed the thinking at its budget
+        self.reject_tool_protocol = reject_tool_protocol
         self.unions = unions   # GLM-5.3 (glm_dsa): a parameter whose schema allows a string stays one (_declared_type)
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
@@ -1804,6 +1808,7 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sunknown = None
         self.glm = False             # the call is in GLM's form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
 
@@ -1811,10 +1816,24 @@ class OutputParser:
         self.scall = ToolCall(name=name, arguments={})
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        parameters = (self.schemas.get(name) or {}).get("parameters") or {}
+        props = parameters.get("properties") or {}
         self.sdeclared = {k: _declared_type(v, self.unions) for k, v in props.items()}
+        self.scheck_unknown = (self.reject_tool_protocol and bool(props)
+                               and parameters.get("additionalProperties", False) is False
+                               and not parameters.get("patternProperties"))
         out.append(Event("tool_start", call=self.scall))
         args("{")
+
+    def _raw_prefix(self, value) -> str:
+        if self.sunknown is None:
+            return ""
+        name, prefix = self.sunknown
+        self.sunknown = None
+        if isinstance(value, str) and _TOOL_PROTOCOL_MARKUP.search(value):
+            raise ValueError("Generated tool call does not match the expected arguments: "
+                             f"undeclared field {name[:80]!r} contains serialized tool markup")
+        return prefix
 
     def _scan(self) -> list[Event]:
         """Advance the streaming view of the call body in self.buf (see stream_tools)."""
@@ -1858,7 +1877,12 @@ class OutputParser:
                 if not after[v0:].startswith(ARG_VAL):
                     return out
                 pname = stripped[len(ARG_KEY):k1].strip()
-                args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
+                prefix = ("" if self.sfirst else ",") + json.dumps(pname) + ":"
+                if self.scheck_unknown and pname not in self.sdeclared:
+                    # Wait for the value before sending an undeclared field to the client.
+                    self.sunknown = (pname, prefix)
+                else:
+                    args(prefix)
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
                 if self.sdeclared.get(pname) == "string":
@@ -1947,7 +1971,7 @@ class OutputParser:
                     v = json.loads(value)
                 except ValueError:
                     v = value
-                args(json.dumps(v, ensure_ascii=False))
+                args(self._raw_prefix(v) + json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(self.vend)
                 self.ss = "between"
             else:
@@ -1962,7 +1986,8 @@ class OutputParser:
         if self.ss == "str" or (self.ss == "jstr" and self.sval_started):
             tail += '"'
         elif self.ss in ("raw", "jstr"):
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            value = self.buf[self.sp:].strip("\n")
+            tail += self._raw_prefix(value) + json.dumps(value)
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
@@ -2052,11 +2077,34 @@ class OutputParser:
                         out.append(Event("content", self._track(text)))
                     self.buf, self.state = self.buf[m + len(THINK_AGAIN):], "reasoning"
                     continue
+                if self.late_close:
+                    # #1286: the thinking was closed at its budget mid-work; GLM goes on with the working in the
+                    # answer and closes it with a </think> of its own.  That tag (outside a code span, before any
+                    # call) ends the late thinking: it is dropped, and a "late_close" event tells the server that the
+                    # answer's text so far was thinking (a whole reply moves it there; a stream already sent it)
+                    k = self.buf.find(THINK_END)
+                    c = self.buf.find(CALL_START)
+                    if k >= 0 and (c < 0 or k < c):
+                        snap = (self.fence, self.line, self.ticks)
+                        self._track(self.buf[:k])
+                        in_code = self._in_code()
+                        self.fence, self.line, self.ticks = snap
+                        if not in_code:
+                            if self.buf[:k]:
+                                out.append(Event("content", self._track(self.buf[:k])))
+                            out.append(Event("late_close"))
+                            self.buf, self.late_close = self.buf[k + len(THINK_END):], False
+                            self.fence, self.line, self.ticks, self.lead = "", "", 0, True
+                            continue
+                        out.append(Event("content", self._track(self.buf[:k + len(THINK_END)])))
+                        self.buf = self.buf[k + len(THINK_END):]
+                        continue
                 i = self.buf.find(CALL_START)
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.late_close
+                                                   else (CALL_START,))
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
@@ -2085,6 +2133,7 @@ class OutputParser:
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_resume = 0
+                self.late_close = False   # (#1286: a call came first - a later </think> is not the thinking's)
             else:
                 # the body accumulates in buf until the call closes, so searching from 0 every
                 # delta is O(body) per token.  In call state buf only grows, and a failed search over

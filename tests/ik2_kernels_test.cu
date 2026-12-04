@@ -3042,12 +3042,13 @@ void test_xe_q8() {
 
 // Intel GPUs: a decoded token's attention with a key read once for the heads of its K / V group, against the portable
 // kernel over the same cache - the same bits of the output for 1 to 4 heads a thread, FP8 and FP16 caches, short
-// and long positions, a ring cache, a window, few and many chunks, groups of 4, 2 and 3 heads.
+// and long positions, a ring cache, a window, few and many chunks, groups of 4, 2, 3 and 1 heads; and the tiled
+// kernel (the default: 16 keys a sub-group step, its sums in another order) within float rounding of it.
 void test_xe_attn() {
     struct Heads {
         int H, Hkv;
     };
-    for (const Heads hd : {Heads{16, 4}, Heads{12, 6}, Heads{24, 8}}) {
+    for (const Heads hd : {Heads{16, 4}, Heads{12, 6}, Heads{24, 8}, Heads{8, 8}}) {
         const int H = hd.H, Hkv = hd.Hkv, d_rel = 24, extent = 96, cap = 4096, KD = Hkv * 128;
         auto q = fvec((size_t) H * 128, 1.0f), r = fvec((size_t) H * d_rel, 1.0f), sink = fvec(H, 1.0f),
              proj = fvec((size_t) extent * d_rel, 0.5f);
@@ -3073,7 +3074,7 @@ void test_xe_attn() {
             int* dpos = dev(std::vector<int>(1, c.pos));
             for (int fp8 = 0; fp8 < 2; ++fp8) {
                 std::vector<float> ref;
-                for (int heads : {0, 1, 2, 3, 4}) {
+                for (int heads : {0, 1, 2, 3, 4, -1}) {
                     k::xe_attn_set(heads);
                     CU(cudaMemset(dout, 0, (size_t) H * 128 * sizeof(float)));
                     if (fp8)
@@ -3089,7 +3090,19 @@ void test_xe_attn() {
                     }
                     bool finite = true;
                     for (float v : got) finite &= std::isfinite(v);
-                    char label[128];
+                    char label[160];
+                    if (heads < 0) {   // (the tiled kernel: max |difference| within 1e-5 of max |value|)
+                        double diff = 0.0, mag = 0.0;
+                        for (size_t i = 0; i < got.size(); ++i)
+                            diff = std::max(diff, (double) std::fabs(got[i] - ref[i])),
+                            mag = std::max(mag, (double) std::fabs(ref[i]));
+                        std::snprintf(label, sizeof label,
+                                      "xe attention %s H=%d/%d pos=%d P=%d ring=%d window=%d tiled: %.1e of max%s",
+                                      fp8 ? "FP8" : "F16", H, Hkv, c.pos, c.P, c.ring, c.window,
+                                      mag > 0 ? diff / mag : diff, finite ? "" : " (not finite)");
+                        expect_true(label, finite && diff <= 1e-5 * mag);
+                        continue;
+                    }
                     std::snprintf(label, sizeof label,
                                   "xe attention %s H=%d/%d pos=%d P=%d ring=%d window=%d heads=%d%s",
                                   fp8 ? "FP8" : "F16", H, Hkv, c.pos, c.P, c.ring, c.window, heads,

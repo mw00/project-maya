@@ -99,7 +99,14 @@ class Refusals(unittest.TestCase):
     def test_other_models(self):
         self.refused(args(model=maya.DS4), "deepseek")
         self.refused(args(model=maya.MM3), "minimax")
-        self.refused(args(model=maya.HY4), "hy4")
+
+    def test_hy4_goes_to_the_intel_check(self):
+        # (Hy4-Flash's Maya sizes: experimental on Intel - set_up_hy4 refuses Tencent's Q4_K_M there itself)
+        with patch.object(maya, "fail", side_effect=Stop), patch.object(maya, "step"), \
+                patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as chk:
+            self.assertEqual(maya.check_pc(args(model=maya.HY4), "hy4"), INTEL_PC)
+        self.assertEqual(chk.call_args.kwargs, {"glm": True})
+        self.assertIn(maya.Q.setup_id("hy4", "maya-xs"), maya.INTEL_MODELS_ONLY)
 
     def test_other_glm_quants(self):
         others = [q for q in maya.glm_downloads() if q != QUANT]
