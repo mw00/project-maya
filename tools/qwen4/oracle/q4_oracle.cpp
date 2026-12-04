@@ -15,6 +15,11 @@
 //   state    llama_state_seq_get_data after a one-ubatch prefill, restored into a fresh context, 4 more decodes
 // and, with --tokenize, the tokenizer cases as JSON. tests/qwen4moe/oracle/README.md documents every record.
 //
+// With --prompt-ids NAME=FILE (any qwen4exp file, e.g. the real model; tests/qwen4moe/real_oracle/README.md) it
+// runs given token ids instead of the fixed prompt: a greedy continuation (the prompt in one call, then one token per
+// call, argmax each time), then the prompt and the continuation teacher-forced in one ubatch with logits at every
+// position. Every logits row is written as raw f32 to DIR/NAME/, with a small NAME.q4o of the ids and settings.
+//
 // Settings (fixed unless an option changes them): CPU only, F32 K and V cache (the QSA indexer cache takes type_k),
 // flash attention off, 2 threads, n_ctx 256, no weight repacking (use_extra_bufts = false), and
 // LLAMA_ATTN_ROT_DISABLE=1 (it only matters for a quantised cache). Every run is deterministic for a given machine
@@ -28,6 +33,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -205,6 +211,9 @@ struct settings {
     bool               fa            = false;
     bool               repack        = false;
     bool               smoke         = false;
+    bool               free          = false;  // not a tiny fixture: no check of the fixed prompt ids
+    std::vector<std::string> prompt_ids;      // NAME=FILE of --prompt-ids, in order
+    int                greedy        = 32;    // tokens generated per --prompt-ids prompt
 };
 
 void usage() {
@@ -212,6 +221,14 @@ void usage() {
         "usage: q4_oracle --model FILE.gguf --out DIR [options]\n"
         "       q4_oracle --model FILE.gguf --tokenize OUT.json\n"
         "       q4_oracle --model FILE.gguf --smoke\n"
+        "       q4_oracle --model FILE.gguf --out DIR --prompt-ids NAME=FILE [--prompt-ids ...] [--greedy N]\n"
+        "free prompts (any qwen4exp file, e.g. part 1 of a split model; implies --free):\n"
+        "  --prompt-ids NAME=FILE token ids, separated by white space, commas or brackets (llama-tokenize --ids):\n"
+        "                         N greedy tokens, then prompt + continuation in one ubatch; writes DIR/NAME.q4o and\n"
+        "                         every logits row as raw f32 to DIR/NAME/: forced_PPPP.f32 for position PPPP of\n"
+        "                         the one-ubatch run, greedy_PPPP.f32 for the greedy run's row at position PPPP\n"
+        "  --greedy N             tokens generated per prompt (default 32); end tokens do not stop it\n"
+        "  --free                 skip the check of the fixed prompt ids (--tokenize on another vocabulary)\n"
         "options:\n"
         "  --runs LIST            comma list of batch,decode,chunked,seq2,mtp,state (default: all; mtp is skipped\n"
         "                         for a file without an MTP block)\n"
@@ -305,6 +322,13 @@ settings parse_args(int argc, char ** argv) {
             s.repack = true;
         } else if (a == "--smoke") {
             s.smoke = true;
+        } else if (a == "--free") {
+            s.free = true;
+        } else if (a == "--prompt-ids") {
+            s.prompt_ids.push_back(value(i));
+            s.free = true;
+        } else if (a == "--greedy") {
+            s.greedy = parse_int(value(i), "token count");
         } else if (a == "--verbose") {
             g_verbose = true;
         } else if (a == "--help" || a == "-h") {
@@ -331,6 +355,9 @@ settings parse_args(int argc, char ** argv) {
     }
     if (s.threads < 1) {
         fail("--threads must be at least 1");
+    }
+    if (!s.prompt_ids.empty() && (s.out.empty() || s.smoke || s.greedy < 1)) {
+        fail("--prompt-ids needs --out, no --smoke, and --greedy of at least 1");
     }
     for (int p : s.probes) {
         if (p < 0 || p >= (int) k_prompt.size()) {
@@ -1110,6 +1137,205 @@ void run_state(const settings & s, llama_model * m) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// free prompts (--prompt-ids): token ids from a file, a greedy continuation, then everything teacher-forced
+
+std::string json_str(const std::string & s);  // below, with the tokenizer cases
+
+struct free_prompt {
+    std::string              name;
+    std::vector<llama_token> ids;
+};
+
+free_prompt read_free_prompt(const std::string & arg) {
+    const size_t eq = arg.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 >= arg.size()) {
+        fail("--prompt-ids needs NAME=FILE, not '%s'", arg.c_str());
+    }
+    free_prompt p;
+    p.name = arg.substr(0, eq);
+    for (const char c : p.name) {
+        if (!std::isalnum((unsigned char) c) && c != '_' && c != '-') {
+            fail("prompt name '%s': letters, digits, '_' and '-' only", p.name.c_str());
+        }
+    }
+    const std::string path = arg.substr(eq + 1);
+    std::FILE * fp = std::fopen(path.c_str(), "rb");
+    if (fp == nullptr) {
+        fail("cannot read '%s'", path.c_str());
+    }
+    std::string text;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+        text.append(buf, n);
+    }
+    std::fclose(fp);
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char c = (unsigned char) text[i];
+        if (std::isdigit(c)) {
+            size_t j = i;
+            while (j < text.size() && std::isdigit((unsigned char) text[j])) {
+                ++j;
+            }
+            p.ids.push_back(parse_int(text.substr(i, j - i), "token id"));
+            i = j;
+        } else if (std::isspace(c) || c == ',' || c == '[' || c == ']') {
+            ++i;
+        } else {
+            fail("'%s': unexpected byte 0x%02x at offset %zu (token ids only)", path.c_str(), c, i);
+        }
+    }
+    if (p.ids.empty()) {
+        fail("'%s' holds no token ids", path.c_str());
+    }
+    return p;
+}
+
+void write_raw_f32(const std::filesystem::path & path, const float * v, size_t n) {
+    std::FILE * fp = std::fopen(path.string().c_str(), "wb");
+    if (fp == nullptr) {
+        fail("cannot write '%s'", path.string().c_str());
+    }
+    const bool ok = std::fwrite(v, sizeof(float), n, fp) == n;
+    if (std::fclose(fp) != 0 || !ok) {
+        fail("write error on '%s'", path.string().c_str());
+    }
+}
+
+std::filesystem::path row_file(const std::filesystem::path & dir, const char * kind, int pos) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "%s_%04d.f32", kind, pos);
+    return dir / name;
+}
+
+double seconds_since(const std::chrono::steady_clock::time_point & t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// P prompt tokens, N = s.greedy generated ones, T = P + N. Contexts have n_batch = n_ubatch = T, so the prompt (greedy
+// run) and all T tokens (forced run) are one ubatch each.
+void run_free(const settings & s, llama_model * m, const free_prompt & p) {
+    const llama_vocab * vocab = llama_model_get_vocab(m);
+    const int nv = n_vocab_of(m);
+    const int P  = (int) p.ids.size();
+    const int N  = s.greedy;
+    const int T  = P + N;
+    for (const llama_token t : p.ids) {
+        if (t < 0 || t >= nv) {
+            fail("%s: token id %d is outside the vocabulary of %d", p.name.c_str(), t, nv);
+        }
+    }
+    if ((uint32_t) T > s.n_ctx) {
+        fail("%s: %d prompt + %d generated tokens do not fit --n-ctx %u", p.name.c_str(), P, N, s.n_ctx);
+    }
+    const uint32_t cap = (uint32_t) T;
+    const std::filesystem::path dir = std::filesystem::path(s.out) / p.name;
+    std::filesystem::create_directories(dir);
+    std::printf("%s: %d prompt tokens, %d greedy tokens\n", p.name.c_str(), P, N);
+
+    // 1. greedy, as llama-simple does it: the prompt in one call with logits at its last token, then one token per
+    //    call; row k (position P-1+k) chooses continuation token k by argmax (the first index of the maximum)
+    std::vector<llama_token> cont;
+    std::vector<float> greedy_rows;
+    std::vector<int32_t> g_sizes, g_pos;
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_context * ctx = make_ctx(m, s, cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+        llama_batch_ext * b = llama_batch_ext_init(ctx);
+        std::vector<entry> es;
+        for (int i = 0; i < P; ++i) {
+            es.push_back({ p.ids[(size_t) i], i, 0, i == P - 1, nullptr });
+        }
+        int32_t last = process(ctx, b, es, 0).back();
+        g_sizes.push_back(P);
+        for (int k = 0; k < N; ++k) {
+            const int pos = P - 1 + k;
+            const size_t at = greedy_rows.size();
+            append_logits(ctx, last, nv, greedy_rows);
+            const float * l = greedy_rows.data() + at;
+            for (int v = 0; v < nv; ++v) {
+                if (!std::isfinite(l[v])) {
+                    fail("%s: greedy: non-finite logit at position %d", p.name.c_str(), pos);
+                }
+            }
+            write_raw_f32(row_file(dir, "greedy", pos), l, (size_t) nv);
+            const llama_token t = argmax(l, nv);
+            cont.push_back(t);
+            g_pos.push_back(pos);
+            if (k + 1 < N) {
+                last = process(ctx, b, { { t, P + k, 0, true, nullptr } }, 0)[0];
+                g_sizes.push_back(1);
+            }
+        }
+        llama_batch_ext_free(b);
+        llama_free(ctx);
+        std::string text;
+        for (const llama_token t : cont) {
+            text += piece(vocab, t);
+        }
+        std::printf("  greedy: %.1f s; continuation:", seconds_since(t0));
+        for (const llama_token t : cont) {
+            std::printf(" %d", t);
+        }
+        std::printf("\n  greedy text: %s\n", json_str(text).c_str());
+    }
+
+    // 2. forced: prompt + continuation in one call, logits at every position
+    std::vector<llama_token> all = p.ids;
+    all.insert(all.end(), cont.begin(), cont.end());
+    q4o::file f;
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_context * ctx = make_ctx(m, s, cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+        llama_batch_ext * b = llama_batch_ext_init(ctx);
+        std::vector<entry> es;
+        for (int i = 0; i < T; ++i) {
+            es.push_back({ all[(size_t) i], i, 0, true, nullptr });
+        }
+        const auto idx = process(ctx, b, es, 0);
+        double max_diff = 0.0;
+        int top1_same = 0;
+        for (int i = 0; i < T; ++i) {
+            const float * l = llama_get_logits_ith(ctx, idx[(size_t) i]);
+            if (l == nullptr) {
+                fail("%s: forced: no logits at position %d", p.name.c_str(), i);
+            }
+            for (int v = 0; v < nv; ++v) {
+                if (!std::isfinite(l[v])) {
+                    fail("%s: forced: non-finite logit at position %d", p.name.c_str(), i);
+                }
+            }
+            write_raw_f32(row_file(dir, "forced", i), l, (size_t) nv);
+            if (i >= P - 1 && i < T - 1) {
+                const int k = i - (P - 1);
+                const float * g = greedy_rows.data() + (size_t) k * nv;
+                for (int v = 0; v < nv; ++v) {
+                    max_diff = std::max(max_diff, (double) std::fabs((double) l[v] - (double) g[v]));
+                }
+                top1_same += argmax(l, nv) == cont[(size_t) k];
+            }
+        }
+        std::printf("  forced: %.1f s; argmax = greedy token at %d of %d positions; max |logit diff| forced vs greedy "
+                    "rows %.4g\n", seconds_since(t0), top1_same, N, max_diff);
+
+        f.add_i32("prompt_tokens", { u64(P) }, p.ids);
+        f.add_i32("continuation", { u64(N) }, cont);
+        f.add_i32("tokens", { u64(T) }, all);
+        f.add_i32("positions", { u64(T) }, iota_i32(T));
+        f.add_i32("process_sizes", { 1 }, std::vector<int32_t>{ T });
+        f.add_i32("logit_positions", { u64(T) }, iota_i32(T));
+        f.add_i32("greedy_process_sizes", { u64(g_sizes.size()) }, g_sizes);
+        f.add_i32("greedy_logit_positions", { u64(g_pos.size()) }, g_pos);
+        add_scalar(f, "n_vocab", nv);
+        add_cfg(f, s, ctx, cap, 1);
+        llama_batch_ext_free(b);
+        llama_free(ctx);
+    }
+    q4o::write((std::filesystem::path(s.out) / (p.name + ".q4o")).string(), f);
+    std::printf("  wrote %s.q4o and %d + %d rows of %d floats in %s\n", p.name.c_str(), T, N, nv, dir.string().c_str());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // tokenizer cases
 
 bool valid_utf8(const std::string & s) {
@@ -1201,7 +1427,9 @@ void run_tokenize(const settings & s) {
     if (m == nullptr) {
         fail("cannot load '%s'", s.model.c_str());
     }
-    check_fixed_tokens(m);
+    if (!s.free) {
+        check_fixed_tokens(m);
+    }
     const llama_vocab * vocab = llama_model_get_vocab(m);
     const int nv = llama_vocab_n_tokens(vocab);
 
@@ -1317,6 +1545,18 @@ int main(int argc, char ** argv) {
 #endif
     }
 
+    // ggml-cpu's tiled K-quant matmul (GGML_CPU_TILED_MM, on by default at c1ba741d: tiled/tiled.cpp:572-581) is
+    // taken per expert when 8 or more tokens of the ubatch are routed to it, so a row depends on the other tokens of
+    // its ubatch. Pin it (the goldens were made with it on) unless the caller set it, and print it with the settings.
+    if (std::getenv("GGML_CPU_TILED_MM") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("GGML_CPU_TILED_MM", "1");
+#else
+        setenv("GGML_CPU_TILED_MM", "1", 1);
+#endif
+    }
+    std::printf("GGML_CPU_TILED_MM=%s\n", std::getenv("GGML_CPU_TILED_MM"));
+
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
     std::printf("system: %s\n", llama_print_system_info());
@@ -1329,9 +1569,28 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (!s.prompt_ids.empty()) {
+        std::vector<free_prompt> prompts;
+        for (const auto & a : s.prompt_ids) {
+            prompts.push_back(read_free_prompt(a));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_model * m = load_model(s, false);
+        std::printf("model loaded in %.1f s (check_tensors on)\n", seconds_since(t0));
+        print_model(m);
+        for (const auto & p : prompts) {
+            run_free(s, m, p);
+        }
+        llama_model_free(m);
+        llama_backend_free();
+        return 0;
+    }
+
     llama_model * m = load_model(s, false);
     print_model(m);
-    check_fixed_tokens(m);
+    if (!s.free) {
+        check_fixed_tokens(m);
+    }
 
     if (s.smoke) {
         const std::vector<float> l = batch_logits(s, m, nullptr);
