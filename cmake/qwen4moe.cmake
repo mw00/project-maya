@@ -105,6 +105,47 @@ if(MAYA_QWEN4MOE)
     endif()
   endif()
 
+  # Windows HIP builds: Windows loads a program's DLLs from its own folder first, then from System32, where AMD's
+  # display driver installs a HIP runtime of its own. The runtime the engine was built with (amdhip64*.dll, and the
+  # amd_comgr*.dll and rocm_kpack*.dll it loads) goes beside maya-qwen4moe.exe (plan 2.5; the tests are built into the
+  # same folder), from the HIP SDK's bin folder, as maya.py does for maya.exe.
+  if(WIN32 AND MAYA_ENABLE_HIP AND NOT MAYA_ENABLE_CUDA AND TARGET q4_gpu AND TARGET maya-qwen4moe)
+    set(Q4_HIP_RUNTIME_DIR "" CACHE PATH "Windows HIP builds: the folder of amdhip64*.dll (empty: the HIP SDK's bin)")
+    set(_q4_hip_dirs ${Q4_HIP_RUNTIME_DIR} ${hip_BIN_INSTALL_DIR})
+    if(HIP_PATH)
+      list(APPEND _q4_hip_dirs "${HIP_PATH}/bin")
+    endif()
+    if(DEFINED ENV{HIP_PATH})  # the HIP SDK installer sets it; maya.py copies from there too
+      set(_q4_hip_env "$ENV{HIP_PATH}")
+      string(REPLACE "\\" "/" _q4_hip_env "${_q4_hip_env}")
+      list(APPEND _q4_hip_dirs "${_q4_hip_env}/bin")
+    endif()
+    if(CMAKE_HIP_COMPILER_ROCM_ROOT)
+      list(APPEND _q4_hip_dirs "${CMAKE_HIP_COMPILER_ROCM_ROOT}/bin")
+    endif()
+    set(_q4_hip_dlls "")
+    foreach(_q4_dir ${_q4_hip_dirs})
+      file(GLOB _q4_hip_rt "${_q4_dir}/amdhip64*.dll")
+      if(_q4_hip_rt)
+        file(GLOB _q4_hip_dlls "${_q4_dir}/amdhip64*.dll" "${_q4_dir}/amd_comgr*.dll" "${_q4_dir}/rocm_kpack*.dll")
+        break()
+      endif()
+    endforeach()
+    if(NOT _q4_hip_dlls)
+      string(REPLACE ";" ", " _q4_hip_shown "${_q4_hip_dirs}")
+      if(NOT _q4_hip_shown)
+        set(_q4_hip_shown "no folder (find_package(hip) set no hip_BIN_INSTALL_DIR)")
+      endif()
+      message(FATAL_ERROR "maya-qwen4moe: no HIP runtime (amdhip64*.dll) in ${_q4_hip_shown}. Without it beside the "
+              "exe, Windows loads the display driver's runtime instead of the one the engine is built with: set "
+              "Q4_HIP_RUNTIME_DIR to the folder that holds it.")
+    endif()
+    add_custom_command(TARGET maya-qwen4moe POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_q4_hip_dlls} "$<TARGET_FILE_DIR:maya-qwen4moe>"
+      COMMENT "maya-qwen4moe: the HIP runtime DLLs beside the exe"
+      VERBATIM)
+  endif()
+
   # tests: one executable per tests/qwen4moe/test_*.cpp, registered with CTest
   if(MAYA_BUILD_TESTS OR Q4_STANDALONE)
     file(GLOB _q4_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/test_*.cpp")
