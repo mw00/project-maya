@@ -153,7 +153,7 @@ each step is one or more commits on it.
 | --- | --- | --- |
 | 1.1 | `ref/llama.cpp-qwen4/`: 11 files and the PR diff | kept; 1.1b adds the rest of ground rule 3 |
 | Section 1 | `docs/qwen4moe/SPEC.md`: what `c1ba741d` computes, in our own words | kept: the engine is written against it |
-| 1.2 | `tools/qwen4/make_tiny_gguf.py`, `q4gguf.py`, `tiny_bpe.py`; `tests/qwen4moe/tiny_manifest.json` | kept until open question 2 is answered; 1.2 adds shapes, layouts and the converter-made fixtures |
+| 1.2 | `tools/qwen4/make_tiny_gguf.py`, `q4gguf.py`, `tiny_bpe.py`; `tests/qwen4moe/tiny_manifest.json` | kept (section 6, D2); 1.2 adds shapes, layouts and the converter-made fixtures |
 | 1.4 | `tools/check_qwen4moe_clean.py` | kept; its include and copy checks widen to section 4's clean set, and CI runs it (3B) |
 | 1.5 | `tools/qwen4/make_chat_goldens.py`; `tests/qwen4moe/chat/` | changed: the Python render becomes the cross-check; the goldens come from `llama-server` |
 | 2.1, 2.2 | `src/qwen4moe/q4_gguf.*`, `q4_model.*` | kept; 2.1b and 2.2b extend them |
@@ -172,8 +172,8 @@ each step is one or more commits on it.
       tree hash `45408fb2` and a script that rebuilds the full tree from `b12957` and the PR diff. The PR head may be
       force-pushed; this keeps the specification reproducible.
 - [ ] 1.2 Fixtures: tiny random-weight `qwen4exp` GGUFs with Qwen4 metadata, written as the PR's converter writes them.
-  - (a) The shape matrix. Today `tools/qwen4/make_tiny_gguf.py` writes it (its own GGUF writer, F32); whether it
-    stays is open question 2. Shapes:
+  - (a) The shape matrix. `tools/qwen4/make_tiny_gguf.py` writes it (its own GGUF writer, F32); it stays (section 6,
+    D2). Shapes:
     - MoE+PLE+MTP, MoE without PLE, MoE+MTP; HC 2 and 4; odd layer patterns, from `attention.recurrent_layers`, from
       `full_attention_interval` and from both;
     - ratio 4 and 8, with `top_k` a multiple of the ratio and small enough that QSA drops pools (8 or 16; one file
@@ -372,7 +372,11 @@ each step is one or more commits on it.
       test programs without running them, runs the guard's configure-time check, and for HIP checks that the runtime
       DLLs are copied beside the exe;
     - a CPU-only MSVC build that runs the unit tests.
-  - Both workflows run by hand (`workflow_dispatch`) and on milestone pushes, never on `[skip ci]` snapshots.
+  - Approved on 4 Dec with a policy that saves Actions minutes (section 6, D1). The Linux workflow runs on
+    milestone pushes (never on `[skip ci]` snapshots or docs-only pushes) and by hand. The Windows workflow runs by
+    hand only, about 3 times before the merge. Before the merge `workflow_dispatch` cannot start them (it needs the
+    file on the default branch), so each also starts from a label on the PR (`qwen4-gpu-build`, `qwen4-windows`) or a
+    commit marker (`[qwen4-gpu]`, `[qwen4-windows]`).
   - A backend that does not compile, on Linux or Windows, blocks the merge, even one no test PC can run.
 - [ ] 4.9 Vision-tower kernels on CUDA, HIP and SYCL, each with a parity test against 3.1b, and the offline checks
       `--encode-image FILE --dump-image OUT` (and `--images`), as maya-ds4, -hy4 and -mm3 have.
@@ -491,6 +495,9 @@ The machines, their rules and what no machine covers are in section 8. This step
     budget check and the expected time. The owner reads it first.
   - For each machine, the owner confirms that the overnight v1.1.94 release checks have finished and that the machine
     is free, then gives the go.
+  - Exception (section 6, D5): row a's kernel parity on the tiny GGUFs starts on jupiter as soon as the kernels
+    compile, ahead of the rest of this rule, once venus is shared with the session through Remote Control (ssh and
+    scp only) and jupiter is free (its lane locks held by nobody, no release run).
   - Runs keep clear of each machine's nightly run, which pulls and builds the machine's own checkout
     (`docs/RELEASE-CHECKS.md` shows 03:30; check `crontab -l` or the scheduled tasks).
   - Addresses come from the owner. Never guess one, and never write a full address into the repo. uranus's comes
@@ -518,8 +525,8 @@ The machines, their rules and what no machine covers are in section 8. This step
     for the eGPU; uranus's GPU lock.
   - On jupiter the harness polls `nvidia-smi` for section 8's 80 °C stop.
   - All machines: kill by PID only; no reboots.
-  - No toolchain installs and no system-setting changes (`.wslconfig`, page file, kernel parameters, boot) without
-    asking.
+  - No toolchain installs and no system-setting changes (page file, kernel parameters, boot) without asking.
+    `.wslconfig` on uranus is allowed (section 6, D4) and is restored afterwards.
   - On uranus, ssh lands in PowerShell, so the harness has PowerShell and `wsl -e` forms of each command.
   - The harness writes one result file per item: commit, machine, OS, driver and toolkit, and pass, fail or not run
     with the reason. A dropped connection resumes without redoing passed items.
@@ -565,14 +572,15 @@ The machines, their rules and what no machine covers are in section 8. This step
   Machine notes:
   - jupiter runs first. It holds the real-model oracle when the workspace could not hold it, and the oracles of rows
     h and j (9.1). Delete our folder at the end.
-  - sun: the real-model rows need two of the owner's permissions (open question 4): disk (our files stay under 10 GB,
-    and any useful quant of a 35B model is larger) and memory (the dashboard stopped by PID and restarted afterwards).
-    Without both, the real model on AMD ships untested. If the owner boots sun into Windows (HIP SDK), rows a to c and
+  - sun: the owner gave both permissions the real-model rows need (section 6, D4): disk (our files may go above
+    10 GB; check the free space first, about 26 GB on 3 Dec, enough for UD-IQ1_S at 21.3 GB, and delete them
+    afterwards) and memory (the dashboard stopped by PID and always restarted afterwards). If the owner boots sun into Windows (HIP SDK), rows a to c and
     i to j run there too, plus two checks: the runtime DLLs sit beside the exe, and the launch flush of 2.5 works.
   - uranus: Windows first, then WSL2, on the same commit. A warm-up start comes before the timed rows (the first start
     after a build compiles kernels for about 10 minutes). In WSL the model sits on WSL's own ext4 disk, not `/mnt/c`,
-    and the pinned budget stays small. If WSL's RAM is too small, ask the owner to change `.wslconfig`: Maya never
-    writes it, and the change needs `wsl --shutdown`, which stops everything running in WSL. Windows against WSL:
+    and the pinned budget stays small. If WSL's RAM is too small, `.wslconfig` may be changed (section 6, D4): Maya never
+    writes it otherwise, the change needs `wsl --shutdown`, which stops everything running in WSL, and it is restored
+    afterwards. Windows against WSL:
     compare the tiny-GGUF tokens and logits, and record any difference. Windows-only checks: a model path with
     non-ASCII characters; the commit and pinned caps in INFO; the stdio protocol in binary mode. The harness resumes
     when the machine drops offline.
@@ -636,7 +644,7 @@ Memory and placement
   - AMD + NVIDIA: day one, Linux only as for DeepSeek, untested unless sun's eGPU is attached (no other test PC holds
     both vendors). Wiring in 3B (`serve/mixed_gpus.py`, `mixed_builds`).
   - A helper GPU for the experts VRAM leaves over, and a networked part server (`--remote-part`, `--part-from`,
-    `--part-serve`). Each one not built is marked out of scope in 3C, with the owner's OK (open question 3).
+    `--part-serve`). Each one not built at the merge is listed as "not yet" in 3C and `docs/QWEN4.md` (section 6, D3).
 - [ ] NUMA placement · [ ] watchdog · [ ] fit planner `tools/qwen4moe_fit.py`
 - [ ] VRAM reserve `--reserve-gb`, set by hand; the AMD setup's own reserve counts as the default.
 - [ ] Late reserve, in our own code (not `src/core/vram_late.hpp`): measure the least free VRAM after the memory plan
@@ -1011,7 +1019,7 @@ these bars, so every run pins:
 - MTP: the head's logits are compared with a llama.cpp `LLAMA_CONTEXT_TYPE_MTP` context. "MTP on = off" stays, as the
   test of the verify step only: a wrong draft head still passes it.
 
-## 6. Decisions (answered 2026-12-03)
+## 6. Decisions (answered 2026-12-03 and 2026-12-04)
 
 1. **Clean-room scope:** the engine and its own files hold no legacy code. Maya's launcher and server files are
    edited only where the engine has to be wired in.
@@ -1022,32 +1030,37 @@ these bars, so every run pins:
 4. **"qwen4next"** is the legacy engine that runs Qwen3.8-Flash-Next today (the `maya` binary's qwen4exp path,
    `src/program/generate.cpp` + `src/core`). qwen4moe does not touch it, link it or copy from it.
 
-### Open questions for the owner
+### Answers of 4 Dec
 
-Raised by the audit of 4 Dec. Each has a default that holds until the owner answers.
+The audit of 4 Dec raised four questions and the real model's arrival five more. The owner's answer to all nine
+recommendations, on 4 Dec: "all as recommended".
 
-1. **Go for this revision.** It changes scope and order: the order of work and Step 9 (section 2), the vision tower
-   and video (3A), the parity inventory (3C), and two new CI workflows (4.8) that use Actions minutes on milestone
-   pushes and manual runs. Does the approval of 3 Dec cover it? Default: work continues on everything the 3 Dec scope
-   already asks for (day-one parity with every Maya engine, pictures and video included, on Windows and Linux); the two
-   new CI workflows of 4.8 wait for the go, because they use Actions minutes; Step 9 waits for section 8's rules anyway.
-2. **Fixture generator (1.2).** Keep `tools/qwen4/make_tiny_gguf.py` (its own GGUF writer) for the shape matrix, with
-   every file checked by running it in llama.cpp, or replace it with a C++ generator built against llama.cpp
-   (`llama_model_init_from_user` and `llama_model_save_to_file`, plus GGUF edits for the keys and layouts the saver
-   does not write)? The converter-made fixtures of 1.2 (c) are needed either way. Default: keep it.
-3. **What may follow the merge.** Ground rule 4 asks for day-one parity, and 3C will list every row. If some rows are
-   not built when everything else passes (for example the mixed-vendor helper GPU and the networked part server, the
-   check modes of 3A, drafting and vision on Intel, or the CPU lane's aarch64 and ppc64le fallback), may the PR merge
-   with them listed as missing in `docs/QWEN4.md`, or does every row block it? Default: every row blocks the merge.
-4. **Before Step 9** (the answers can wait until then):
-   - uranus's address: .55, as given, or .77, as the release scripts used?
-   - Is the RTX 3050 back in uranus? Is the V100 eGPU still attached to sun? Will sun be booted into Windows for the
-     HIP-on-Windows rows?
-   - sun, real model: may our files there go above 10 GB, and may the dashboard be stopped by PID (and restarted) for
-     those rows?
-   - uranus: if WSL's RAM is too small, may `.wslconfig` be changed (this needs `wsl --shutdown`)?
-
-   Default: each permission is no, so those rows are listed as untested; the hardware facts are checked at 9.0.
+1. **D1 This revision: go.** Its changes of scope and order stand. The two workflows of 4.8 are approved with a minutes
+   policy: the Linux GPU compile workflow runs on milestone pushes and by hand; the Windows workflow runs by hand
+   only, about 3 times before the merge.
+2. **D2 Fixture generator:** keep `tools/qwen4/make_tiny_gguf.py`. Every file it writes is checked by running it in
+   llama.cpp.
+3. **D3 What may follow the merge.** The PR may merge with only these rows open, each listed as "not yet" in
+   `docs/QWEN4.md`: the networked part server, the mixed-vendor helper GPU (AMD + NVIDIA), the aarch64 and ppc64le CPU
+   lanes, the check modes of 3A, and drafting and pictures on Intel. Every other row blocks the merge, in particular:
+   every one of the 23 real quants loads and answers; CUDA, HIP and SYCL each build and pass on Windows and Linux;
+   chat, tools and thinking; MTP drafting; pictures; the setup and the dashboard.
+4. **D4 Test PCs: the permissions are given.** On sun our files may go above 10 GB, and the dashboard may be stopped by
+   PID (it is always restarted). On uranus `.wslconfig` may be changed (restored afterwards). The facts stay open and
+   are checked at 9.0: uranus's address (.55 as given, or .77 as the release scripts used), whether the RTX 3050 is
+   back in uranus, whether the V100 eGPU is attached to sun, and whether sun will be booted into Windows.
+5. **D5 Early kernel tests: yes.** Row a (kernel parity on the tiny GGUFs) starts on jupiter as soon as the kernels
+   compile, ahead of the rest of 9.0, once venus is shared with the session through Remote Control (ssh and scp only)
+   and jupiter is free.
+6. **D6 The real vocabulary in the repo: yes,** if its vocabulary-only GGUF is at most 5 MB compressed (Apache-2.0),
+   so that CI tests the real tokenizer offline.
+7. **D7 The quant the setup suggests:** the largest quant whose main file fits the GPUs with room for the context.
+   The n-gram table stays in RAM: only 16 of its rows are read per token. Starting points until Step 9 measures them:
+   one V100 32 GB: UD-Q4_K_XL (main file 24.7 GB); two or three V100s, or a 192 GB unified-memory PC like sun:
+   UD-Q8_K_XL (40.5 GB); a 12 GB Arc B580 with 64 GB of RAM: UD-Q4_K_XL with part of the experts in RAM.
+8. **D8 MTP drafting:** the MTP block inside every main file is the default. The 2 GB Q8_0 MTP file is an option, and
+   becomes the default for some quants only if Step 9 shows that it drafts better.
+9. **D9 Pictures:** `mmproj-F16.gguf` by default (Volta has no BF16, and F32 doubles the size for no gain).
 
 ## 7. Risks
 
@@ -1109,7 +1122,8 @@ free.** Until then the GPU code is compile-checked here for every architecture: 
 - **sun:**
   - The owner's dashboard (port 8080) holds about 136 GB of the unified memory. Stop it only by PID and only when allowed, and
     always restart it.
-  - Keep under 10 GB of our own files; about 26 GB is free.
+  - Our files may go above 10 GB for the real-model rows (section 6, D4). Check the free space first (about 26 GB on
+    3 Dec) and delete them afterwards.
   - One task at a time. The hardware is expensive, so run nothing risky.
 - **uranus:**
   - Take the GPU lock on uranus before any GPU run.
