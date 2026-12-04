@@ -68,6 +68,9 @@ struct serve_options {
     std::string arch  = "qwen4exp";  // INFO arch: the GGUF's general.architecture
     std::string kv    = "f16";       // INFO kv: the --kv choice (f16 | q8)
     std::string spec  = "off";       // INFO spec: the drafting this start chose
+    // INFO path: where the weights are read from, as on the engines that have expert tiers - the CPU path reads
+    // every expert from the model file, mapped and read as it is used ("map")
+    std::string path  = "map";
     bool        mtp   = false;       // INFO mtp
     std::vector<std::string> info_extra;  // more key=value tokens for INFO
 

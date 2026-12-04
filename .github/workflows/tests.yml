@@ -112,7 +112,7 @@ jobs:
         env:
           MAYA_TEST_Q4_ENGINE: ${{ steps.build.outputs.engine }}
           MAYA_TEST_Q4_GGUF: ${{ github.workspace }}/bench/qwen4moe/q4tiny-full.gguf
-        run: python -m unittest serve.test_qwen4moe_contract -v
+        run: python -m unittest serve.test_qwen4moe_contract serve.test_qwen4moe_cli -v
       - name: Clean-room guard
         if: ${{ !cancelled() }}
         run: python tools/check_qwen4moe_clean.py

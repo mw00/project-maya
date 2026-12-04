@@ -211,6 +211,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `starts` | server.py:4383 (`_call_openings`, Inkling 2's tool calls only) | 1 | GEN's `starts=` is honoured | **day one**: 1 |
 | `kv_cap` | no reader yet (7.5) | float (MiB) | what one conversation's state holds at the full context | **day one** |
 | `watchdog_s` | no reader yet (1.6) | float (s) | the engine's own hang watchdog; 0: off | **day one**: 1800 |
+| `path` | no reader yet (ik2 sends it; no page reads either) | str | where the weights are read from: ik2's expert path `resident` / `offload` / `cache` | **day one**: `map` (the model file, mapped and read as it is used) |
 | `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded | later |
 | `cvec` | server.py:5731 | 0/1 | a control vector is loaded | later |
 | `think` | server.py:5289-5290 | 1 | Inkling 2's `think_*` segment keys | never |
