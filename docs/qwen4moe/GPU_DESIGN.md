@@ -1084,7 +1084,7 @@ host also uses the logits for the PLE prefetch of 4.10 before it samples.
 ```
 copy record → embed (token rows from the device table or the record; res = hc copies)        q4_ref.cpp:1736-1750
 for each layer il:
-  [PLE layer]  mm key, mm value, norm ×2, ple_gate, norm, ple_conv                          :899
+  [PLE layer]  mm key, mm value, norm ×2, ple_gate (+ norm_conv), ple_conv                  :899
   hc_mix(attn): norm, mm(di/down) [, mm(inj)], hc_up_mix                                     :748
   GDN:   mm qkvz, mm ba, gdn_conv, gdn_prep, gdn_scan (or gdn_wy), gdn_out, mm ssm_out        :985
   QSA:   mm q, mm k, mm v, attn_prep, mm idx_k, qsa_pool, mm idx_q, norm(+rope),
