@@ -52,10 +52,12 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   and MUST accept a repeated `--serve`.
 - A context change from the dashboard rewrites `--max-context N` (appended when absent; `--ctx` is rewritten only for
   an exe whose name starts with `maya-ling`, so a qwen4moe config holding `--ctx` gets `--max-context N` appended after
-  it: the later flag MUST win) and starts the engine again (server.py:1262-1272, 3512-3516). That
-  restart SIGKILLs the running engine without QUIT: the `stop()` the reload calls (server.py:3514) is the STOP one
-  at server.py:2106 (the QUIT one at server.py:1274 is shadowed by it), then `restart()` kills (server.py:1438-1445).
-  Files the engine writes (calibration, kept conversations) MUST be written under a temporary name and renamed.
+  it: the later flag MUST win) and starts the engine again (`Service.set_context` / `_restart_with`). The reload
+  first ends the running engine with `close()` (STOP, then QUIT, then up to MAYA_ENGINE_QUIT_S for it to end), so an
+  engine writes what it keeps (its conversations, 7.3) before the new start reads it; `restart()` then kills only an
+  engine that did not end. (Before, the reload called the request's `stop()` and `restart()` SIGKILLed the engine:
+  nothing written at QUIT survived it.) Files the engine writes (calibration, kept conversations) MUST be written
+  under a temporary name and renamed.
 - `cwd` is the config's `"cwd"` (Ling's: the Maya folder, maya.py:13224): relative paths in args are relative to it.
 - **GLM's flags.** The Models page writes a config's settings back into its args with its family's flags, and a
   family it has no branch for gets GLM's (serve/models.py:683 and the `else` at 980-1027; a `maya-qwen4moe` config
@@ -80,7 +82,14 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   (7.2): `MAYA_Q4_SNAPSHOTS` (how many are kept, 0..64, default 8), `MAYA_Q4_SNAPSHOT_MIB` (the MiB they may hold
   together, default what one sequence holds at the full context; 0 keeps none) and `MAYA_Q4_SNAPSHOT_EVERY` (one
   every N tokens of a long prompt too, default 4096; 0: only the one at its end), all three on the start line
-  `maya-qwen4moe: env ...` (9.4). A value that is not a number in range is a `WARNING - ` line and the default.
+  `maya-qwen4moe: env ...` (9.4); `MAYA_Q4_SNAPSHOT_WRITTEN` (one every N written tokens, default 1024; 0: none; they give up only each other
+  and the prompt's other points, never its root, `len - 1` or last-turn point);
+  the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
+  one, 0..64, default 4), `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM
+  they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
+  (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6).
+  `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A
+  value that is not a number in range is a `WARNING - ` line and the default.
 
 ### 1.3 stdout during the start, in order
 
@@ -153,6 +162,13 @@ step:
   are "a signal from outside", -6 is "a check failed" (with the line holding `Assertion`, `terminate called`,
   `what():` or `GGML_ASSERT`), "issue #29" is a hang the engine caught, "a GPU's state is unknown" a GPU fault; any
   other death is read as a lack of RAM. So: end on SIGTERM / SIGINT promptly, abort only on a real bug.
+- The watchdog (MAYA_Q4_WATCHDOG_S, default 1800 s, 0: off; INFO `watchdog_s`): a request that writes no line (PP
+  or T) for that long, not counting time a write to stdout is held up, is a hang. The engine writes
+  `maya-qwen4moe: the watchdog: request <n> made no progress for <s> s (a hang, issue #29) - the engine ends (exit 4)`
+  on stderr and ends with exit code 4 at once (nothing more on stdout, no conversation file written); the server's
+  death note reads the "issue #29" line (server.py:1433). Idle time between requests never counts. The default is
+  long because one prompt step of the CPU reference on a large model can take minutes; the server's stall watchdog
+  (5.3) catches shorter silences.
 - Later (GPU): after a GPU fault, `END ... after this request (<reason>) - the engine ends` on stdout, the request's
   DONE, exit code 3 (server.py:536, 1303-1311, 1355).
 
@@ -190,7 +206,9 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `pcie_frac`, `spec_min_p`, `pool_workers` | tools/calibrate.py:136-138 | float / int | the defaults a calibration must beat | later |
 | `logit_bias` | server.py:3242-3243, 3264-3266 (requests with `logit_bias` or `ignore_eos` are refused without it) | 1 | GEN's `logit_bias=` is applied | **day one**: 1 |
 | `logprobs` | server.py:3271-3275 (a request asking for logprobs is refused without it) | int | LP lines with up to n alternatives (4.5) | **day one**: `logprobs=20`, the server's most (TOP_LOGPROBS_MAX, server.py:707) |
-| `starts` | server.py:4298 | 1 | GEN's `starts=` is honoured | later / never |
+| `starts` | server.py:4383 (`_call_openings`, Inkling 2's tool calls only) | 1 | GEN's `starts=` is honoured | **day one**: 1 |
+| `kv_cap` | no reader yet (7.5) | float (MiB) | what one conversation's state holds at the full context | **day one** |
+| `watchdog_s` | no reader yet (1.6) | float (s) | the engine's own hang watchdog; 0: off | **day one**: 1800 |
 | `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded | later |
 | `cvec` | server.py:5731 | 0/1 | a control vector is loaded | later |
 | `think` | server.py:5289-5290 | 1 | Inkling 2's `think_*` segment keys | never |
@@ -260,7 +278,7 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `stop_ids` | `id,...`: more end ids for this request only (4.4) | - | never: an engine extension for tests and tools | ids of the vocabulary; else ERR |
 | `think_soft`, `think_stop`, `think_weak`, `think_dig` | section 6 | - | only with stop tables, built for the DeepSeek template (server.py:1605-1607, 5324-5332) | later (ignored) |
 | `think_open`, `think_hard`, `think_after` | Inkling 2's segment close (server.py:1600-1604) | - | never to qwen4moe | never (ignored) |
-| `starts` | `ids;ids;...`: the answer opens with one of these sequences (server.py:686-693, 4295-4306) | none | only with INFO `starts=1` | later (ignored) |
+| `starts` | `ids;ids;...`: the answer opens with one of these sequences (server.py:754-762 `openings_left`, 1719) | none | only with INFO `starts=1` | **day one**: while the answer still matches one, only the next tokens of those it matches can be written (the others' logits are -inf before the sampler, so LP lines show the masked row); free once one is written whole or none matches; an empty sequence, a non-id or an id outside the vocabulary refuses the request |
 | `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | only for the DeepSeek and Ling templates (server.py:5339-5350) | later (ignored) |
 | `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | later (ignored) |
 | `ablate` | 1: project the refusal direction out | off | server.py:1735-1740 | later (ignored) |
@@ -443,10 +461,11 @@ and its LP. `INFO logprobs=20` is the most n the engine takes; a `logprobs=` abo
 `tok_s`, `ms_tok`, `vram_hit`, `ram_fetch`, `disk`, `promo`, `cpu`, `ram`, `disk_mb`, `engram_ms` (server.py:4120-4126)
 and `/metrics` exports the PROM_STAT keys (server.py:4150-4173); its tier view needs `vram_used` or `ram_used`
 (serve/web/monitor.js:290-297). Untagged with several conversations (server.py:1345-1347). Day one: `STAT tok_s=<f>
-ms_tok=<f>` after every 8th token (serve/test_engine_contract.py:230-235 expects one when 8 or more tokens came), and
+ms_tok=<f> kv_used=<f> kv_cap=<f>` after every 8th token (serve/test_engine_contract.py:230-235 expects one when 8 or more tokens came), and
 neither `vram_used` nor `ram_used`: without them the Monitor's tier card stays hidden (serve/web/monitor.js:296); with
 them an unknown kind gets GLM's tier set and serve/web/server.js:110-118 counts every expert in neither tier as read
-from the SSD. `tok_s` is this request's decode rate so far, `ms_tok` its inverse in milliseconds. A STAT line MUST NOT
+from the SSD. `tok_s` is this request's decode rate so far, `ms_tok` its inverse in milliseconds; `kv_used` and `kv_cap` are
+7.5's. A STAT line MUST NOT
 come between a T and its LP.
 
 ### 4.7 DP (later, drafting)
@@ -643,47 +662,78 @@ DeepSeek template (server.py:5326-5332), so qwen4moe ignores it on day one (an u
 ### 7.2 qwen4moe: recurrent state
 
 The Gated DeltaNet layers keep a fixed-size state per layer that cannot be rewound; the attention layers' KV can be
-cut to any length. Reusing position p therefore needs a snapshot of every recurrent state at p. Day one:
+cut to any length. Reusing position p therefore needs a restore point at p: the uncuttable part of the state
+(docs/qwen4moe/STATE.md section 3: the GDN S and conv windows, the PLE conv window, the MTP pending row), fixed in
+size whatever p, on every backend; restoring it cuts the K/V, the indexer keys and the cells back to p
+(src/qwen4moe/q4_convo.h holds the rules):
 
-- keep the live state after each request: prompt + written tokens, the last written token not read (also after
+- the live state is kept after each request: prompt + written tokens, the last written token not read (also after
   STOP, PAUSE and an end id; a request stopped while its prompt is read keeps what it read);
-- while reading a prompt, snapshot the recurrent states at `len(prompt) - 1` (before the last prompt token);
-- for a new prompt, reuse the longest of those whose tokens are a prefix of it and shorter than it (one token at
-  least is read, for the logits). That gives pattern 1 `len - 1`, pattern 2 `len(follow) - 1`, and pattern 3 the
-  previous prompt's snapshot (`len(prompt) - 1`); a prompt that shares nothing reads from 0 with `reused = 0`;
-- a long prompt also gets one every `MAYA_Q4_SNAPSHOT_EVERY` tokens (4096; maya-ling keeps one every 16K,
-  server.py:1047-1050), the last few of them;
-- they are bounded twice: at most `MAYA_Q4_SNAPSHOTS` (8) and at most `MAYA_Q4_SNAPSHOT_MIB` MiB together, the least
-  recently used (taken or restored) given up first; a snapshot larger than the whole budget is not kept, and 0 keeps
-  none (a prompt is then reused from the live state only). The budget's default is what one sequence holds at the
-  full context (its recurrent state and its K/V at `--max-context`), because a CPU reference snapshot is a whole
-  sequence state (q4_ref keeps no other kind): together they hold at most about one more conversation. A GPU
-  backend's snapshot is the recurrent state alone (fixed in size, whatever the length), so the same budget holds
-  many. The start's log says both limits (`maya-qwen4moe: env ...`, 9.4). The budget is applied when a prompt's
-  read returns: during one read the backend holds that read's snapshots (at most `MAYA_Q4_SNAPSHOTS`) before the
-  oldest are given up.
-
-Later, in this order of payoff: the recurrent states of the last few decode positions (a ring of about 4: pattern 3
-then keeps the whole answer instead of reading it again), a snapshot where the prompt's last `<|im_start|>` is
-(pattern 4 with the reasoning dropped), restore points (7.4) and kept conversations (7.3).
+- points are planned before a prompt is read, in this order of priority: `len(prompt) - 1` (before the last prompt
+  token); the root (`shared=`, else where the prompt's second turn token `<|im_start|>` is: the end of the system
+  prompt and tools); where its last `<|im_start|>` is (a next turn that drops the reasoning leaves the previous
+  prompt there: pattern 4); `marks=` and `tail=` (7.4); one every `MAYA_Q4_SNAPSHOT_EVERY` tokens (4096; the
+  latest first); then one every `MAYA_Q4_SNAPSHOT_WRITTEN` written tokens (1024), so a restart inside the answer
+  (the soft close, the loop guard, a fair slice: pattern 3) re-reads at most that many. The turn token's id is
+  found by its text in `tokenizer.ggml.tokens`;
+- a new prompt goes on from the longest of: the live state when it is a prefix of the prompt and shorter than it;
+  a point whose tokens are a prefix of it, shorter than it (one token at least is read, for the logits); a kept
+  conversation (7.3) that goes further. That gives pattern 1 `len - 1`, pattern 2 `len(follow) - 1`, pattern 3 the
+  last written-token point (or the prompt's `len - 1`), pattern 4 the last turn point; a prompt that shares nothing
+  reads from 0 with `reused = 0`;
+- they are bounded twice: at most `MAYA_Q4_SNAPSHOTS` / `--prompt-cache` (8) and at most `MAYA_Q4_SNAPSHOT_MIB` MiB
+  together. The budget counts its peak: room is made BEFORE a point is taken (the backend says what a point at a
+  given length will hold), so neither limit is passed at any moment, not even while a prompt is read. The least
+  recently used (taken or restored) are given up first, a root point last; a point larger than the whole budget is
+  not taken, and 0 keeps none (a prompt is then reused from the live state only). The budget's default is what one
+  sequence holds at the full context (its recurrent state and its K/V at `--max-context`); since a point is the
+  recurrent state alone, that holds many. The start's log says both limits (`maya-qwen4moe: env ...`, 9.4).
 
 ### 7.3 PAUSE keep and kept conversations
 
 `PAUSE keep` comes on a request's first fair slice (server.py:5053-5056): "the engine first sets its prompt's state
-aside for the chat's next turn, whose history does not repeat the answer as written" (server.py:2088-2093). Day one:
-as PAUSE (the `len - 1` snapshot is the prompt's state). Later: that state survives the other requests that run
-between the slices, and a whole conversation is set aside when another takes its place and taken back when a prompt
-continues it, written to disk at QUIT / end of input (the DeepSeek design: docs/SETTINGS.md:2159-2189, reported in
-NOTE lines and `slots` log lines). Each kept state MUST be tied to the model file and the engine version, and
-written atomically (1.1).
+aside for the chat's next turn, whose history does not repeat the answer as written" (server.py:2088-2093). The
+engine pins the conversation: when another prompt takes its place, it is set aside (as bytes: the sequence's state
+and its restore points, STATE.md sections 2 and 3) and given up last, until a prompt continues it or takes it back
+(its next turn goes on from its `len - 1` or last-turn point; a prompt that only shares its root point is another
+conversation: the pinned one is set aside before the live sequence goes back to the root). This needs a backend that writes its state as bytes
+(`state_io`; the CPU reference does).
 
-### 7.4 Restore points (later; needs a server branch)
+With `MAYA_Q4_SLOT_KEEP=1` every conversation is kept that way (the DeepSeek design: docs/SETTINGS.md, "DeepSeek:
+conversations kept"): when a prompt continues a kept conversation further than the live one, the live one is set
+aside and the other taken back, reading only its new tokens; a live conversation that a prompt would cut by
+`MAYA_Q4_SLOT_MIN` tokens or more is set aside first (an agent's parent stays whole while a worker goes on from the
+shared system prompt's root point). At most `MAYA_Q4_SLOT_CAP` are kept, within `MAYA_Q4_SLOT_MIB`, the least
+recently used given up first. At QUIT and at the end of input the live and kept conversations (the most recently
+used first, within `MAYA_Q4_SLOT_FILE_MIB`) are written to `MAYA_Q4_SLOT_FILE` under a temporary name and renamed;
+the next start reads them back as kept ones, all that was written (before READY). The file (STATE.md section 4) is tied to the engine version, the model
+file (name, size and a fingerprint of its bytes), the architecture, the K/V type and the MTP flag; each conversation has its own CRC-32 and is
+checked again by the backend before it is used; a file or record that fails a check is skipped (a `slots:` log line,
+9.4) and the prompt reads from 0. The dashboard's context reload ends the engine with QUIT (1.1), so its kept
+conversations survive the reload (a larger context reads them all; a smaller one refuses those longer than it).
+Conversations with pictures are not kept (this engine reads none: GENI is refused).
 
-`marks=<p>,...`, `tail=<p>`, `shared=<p>` name positions of this prompt where a later prompt is likely to leave it:
+### 7.4 Restore points from the server (`marks=`, `tail=`, `shared=`)
+
+`marks=<p>,...`, `tail=<n>`, `shared=<p>` name positions of this prompt where a later prompt is likely to leave it:
 the start of the last user turn, `tail` tokens before the end (MAYA_DS4_RESTORE_TAIL, 512), the end of the system
-prompt and tools; none below 1,024 (server.py:992-1069, 1705-1719; docs/SETTINGS.md:2191-2260). The engine keeps a
-snapshot at each while it reads, up to MAYA_DS4_RESTORE_POINTS (4) a conversation. The server sends them only for the
-DeepSeek and Ling templates (server.py:5339-5350): a Qwen4 rule (its `<|im_start|>user` turns) is a server change.
+prompt and tools; none below 1,024 (server.py:992-1069, 1705-1719; docs/SETTINGS.md:2191-2260). qwen4moe takes a
+point at each while it reads (7.2's order of priority: after `len - 1`, the root and the last turn token; `shared=`
+replaces the second-turn-token root); a position outside `1..len(prompt) - 1` or below what is reused is ignored; a
+value that does not parse refuses the request (4.9). The server sends them only for the DeepSeek and Ling templates
+(server.py:5339-5350): a Qwen4 rule (its `<|im_start|>user` turns) is a server change; until then qwen4moe finds the
+root and the last turn from the turn token itself.
+
+### 7.5 The state's size (`kv_cap`, `kv_used`)
+
+- INFO `kv_cap=<MiB>` and every STAT's `kv_cap`: what one conversation's state holds at the full context (the
+  uncuttable part plus `context` inputs of K/V, indexer keys and cells: backend_memory's `state_per_seq +
+  context * kv_per_input`), in MiB with 3 decimals.
+- STAT `kv_used=<MiB>`: what the conversation state holds now: every backend sequence, every restore point and the
+  kept conversations set aside as bytes (7.3), in MiB with 3 decimals.
+- `kv_gb` / `kv_ctx` stay the server's, derived from the GPU log line (9.3); DONE keeps its ten fields. No server
+  reader of `kv_cap` / `kv_used` exists yet: they reach `/metrics`' engine object (INFO) and the STAT values as they
+  are, for the Monitor to show later.
 
 ## 8. Drafting
 
@@ -752,6 +802,9 @@ DeepSeek and Ling templates (server.py:5339-5350): a Qwen4 rule (its `<|im_start
 | `maya-qwen4moe: <flag> <value>: a GLM engine's flag (...), ignored` | start, one per GLM flag in the args (1.1) |
 | `maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=<k> MAYA_Q4_SNAPSHOT_MIB=<m>[ (the default: ...)] MAYA_Q4_SNAPSHOT_EVERY=<n> (...)` | start: the knobs (1.2, 7.2) |
 | `maya-qwen4moe: context <n>, kv <f16|q8> ... <x> GiB at the full context, recurrent state <y> MiB, restore points at most <k> and <m> MiB (...)` | start |
+| `maya-qwen4moe: env MAYA_Q4_SNAPSHOT_WRITTEN=<n> (...)[ --prompt-cache <k>]` | start (7.2) |
+| `maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=<0|1> ...` | start: the kept conversations' knobs and file (1.2, 7.3) |
+| `maya-qwen4moe: slots: set aside / took back / gave up / read <n> conversations from <file> / wrote <n> conversations (...) to <file> / ... is not read: <why>` | kept conversations (7.3) |
 | `maya-qwen4moe: end ids <id> <text>, ... (llama.cpp's end-of-generation set ...; Maya's server stops on <|im_end|> and <|endoftext|> only, ...)` | start: the end set (4.4); `end ids <ids> (--eos)` with `--eos` |
 | `drafting: <choice> - <why>` | start |
 | `maya-qwen4moe: session is up (serve, context <n>)` | right before READY |
@@ -759,6 +812,10 @@ DeepSeek and Ling templates (server.py:5339-5350): a Qwen4 rule (its `<|im_start
 | `maya-qwen4moe: WARNING - <text>` | something the user should act on |
 | `maya-qwen4moe: error: <text>` | a failure (also the last line of a start that fails; `<file> is Qwen3.8-Flash-Next, not Qwen4 (no Qwen4 signal: ...)` for a Qwen3.8 file, exit code 2) |
 | `maya-qwen4moe: the protocol output closed; ending` | stdout closed under the engine: exit code 1 (1.6) |
+| `maya-qwen4moe: env MAYA_Q4_WATCHDOG_S=<n> (...)` | start: the watchdog (1.6) |
+| `maya-qwen4moe: --repeatable: on (...)` | start, with `--repeatable` (10.1) |
+| `maya-qwen4moe: --ids: prompt <n> tokens in <ms> ms; <g> tokens written in <ms> ms (<why it ended>)[; <r> rows to <file>]` | a one-shot run (10.1) |
+| `maya-qwen4moe: the watchdog: request <n> made no progress for <s> s (a hang, issue #29) - the engine ends (exit 4)` | a hang: the last line, exit code 4 (1.6) |
 
 ## 10. Day one and later
 
@@ -799,6 +856,9 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--parallel <N>` | accepted; N > 1 runs one conversation on day one (a WARNING, no `multi=`) |
 | `--eos <id,...>` | replaces the end set (4.4; default: llama.cpp's set for the vocabulary) |
 | `--vram-reserve-mib <MiB>`, `--expert-cache auto|<N>`, `--kv-streaming on|off`, `--kv-resident <N>`, `--dflash <file>` | GLM's flags the Models page may write (1.1): taken with their value and ignored, one stderr line each |
+| `--prompt-cache <N>` | restore points kept per conversation, 0..64 (7.2) |
+| `--repeatable` | the same bits on every run, start and lane; the CPU backend's only path is canonical, so it changes nothing there (one stderr line) |
+| `--ids <id,...>` (also `--prompt-ids`), `--tokens <file>`, `-n <N>` (also `--n-predict`, default 16), `--dump-logits <file>` | not the protocol: a one-shot greedy run (src/qwen4moe/q4_modes.*) over these prompt ids (a file's: separated by commas or white space). stdout: one line `ids <id>,<id>,...`, the tokens written (it ends at an end id of 4.4, which is written, or after N); stderr: the timing. `--dump-logits`: every logit row a token is picked from (with `-n 0` the prompt's last row) as int32 `n_vocab`, int32 0, then float32 rows, little-endian. Exit code 0; 2 for a bad id, a file that cannot be opened, or these with `--serve` / `--info`; 1 for a run that fails (an id outside the vocabulary, past the context) |
 | anything else, a missing value, a missing `--model` | `maya-qwen4moe: error: <what>` as the last stderr line, exit code 2 |
 
 ### 10.2 Day one (Step 5, the CPU path)
@@ -841,8 +901,8 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 `--drafting auto` measured into `--cal-file` (8); the GPU path: VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
 `reserve_short`, `arena_mib`, END (9.3, 1.6); vision: MMI1 GENI with `INFO vision=qwen4moe` and the geometry keys
-(3.3); kept conversations, PAUSE keep across other requests and restore points (7.3, 7.4); `think_soft` (6.4);
-`starts=`, `cvec=`, `ablate=`; the tune keys `spec`, `spec_min_p`, `cpu_threads`. Server-side work these need is
+(3.3); kept conversations with pictures (7.3); `think_soft` (6.4);
+`cvec=`, `ablate=`; the tune keys `spec`, `spec_min_p`, `cpu_threads`. Server-side work these need is
 listed in this step's issues (web/monitor.js and settings.js entries, REPORT_LINES, models.py's trained context and
 CONTEXT_TESTED and a qwen4moe branch in its `apply()` instead of GLM's flags, the server's stop ids and `ignore_eos`
 bans for a Qwen4 vocabulary taking the engine's end set (4.4), the Qwen4 tokenizer's eos, the restore-point rule, a

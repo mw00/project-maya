@@ -113,6 +113,7 @@ if(MAYA_QWEN4MOE)
       target_include_directories(q4_${_n} PRIVATE "${_q4_root}/tests/qwen4moe")
       target_link_libraries(q4_${_n} PRIVATE ${_q4_backend_libs} q4_core)
       add_test(NAME q4_${_n} COMMAND q4_${_n} WORKING_DIRECTORY "${_q4_root}")
+      set_tests_properties(q4_${_n} PROPERTIES SKIP_RETURN_CODE 77)  # (a test whose models are absent)
     endforeach()
     # the llama.cpp oracle test reads the dumps and the tiny models by absolute path, whatever the working directory
     if(TARGET q4_test_oracle)

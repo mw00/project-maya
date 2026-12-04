@@ -21,7 +21,8 @@
 // writes `ERR <message>` and its DONE in one flush.
 //   Keys: temperature top_p top_k min_p seed penalty_repeat penalty_freq penalty_present penalty_last_n logit_bias
 //   (sampling: q4_sampler.h), think_budget think_end (6.2), logprobs (LP lines, 4.5), and stop_ids=<id,...>, an
-//   engine extension that adds end ids for one request (the server sends none). Any other key is ignored. A key above
+//   engine extension that adds end ids for one request (the server sends none), and marks=<p>,... tail=<n>
+//   shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
 //   whose value does not parse refuses the request (4.9), as do a real number that is not finite once it is a float
 //   (nan, inf, 1e39), penalty_repeat <= 0, a seed that is not all digits, an id outside the vocabulary, no ids,
 //   len(ids) + max_new + 8 > context, and GENI (this engine reads no pictures). Ranges follow llama.cpp: top_k <= 0
@@ -31,13 +32,16 @@
 //   N + 1 when the first N did not hold it, and WRAP writes E as the next token; E is then fed like any token and the
 //   answer goes on. Forced tokens skip the sampler (no bias, no penalty, no draw) but count as tokens.
 //
-// THE CONVERSATION CACHE (7). One backend sequence holds the last request's prompt and what it wrote (the last
-// written token not read). Restore points are taken at len(prompt) - 1 of every prompt and at every multiple of
-// snapshot_every inside a long one (at most snapshots_max kept, holding at most snapshot_bytes together, the least
-// recently used given up first; a point larger than snapshot_bytes alone is not kept). A new prompt
-// goes on from the longest of: the live sequence, when it is a prefix of the prompt and shorter than it; the restore
-// points whose inputs are a prefix of it, shorter than it. Anything else reads from 0. `reused` (DONE field 8, PP's
-// last value) says how many prompt tokens were not read. A failure (an error, non-finite logits) drops the state.
+// THE CONVERSATION CACHE (7), in q4_convo.h. One backend sequence holds the last request's prompt and what it wrote
+// (the last written token not read). Restore points (each the uncuttable part, fixed in size) are planned before a
+// prompt is read: len(prompt) - 1, the root (`shared=`, else the prompt's second turn token), its last turn token,
+// `marks=` and `tail=`, every snapshot_every inputs; then one every snapshot_written written tokens. At most
+// snapshots_max are kept, holding at most snapshot_bytes together, room made before a point is taken (the least
+// recently used given up first, a root one last). A new prompt goes on from the longest of: the live sequence, when
+// it is a prefix of the prompt and shorter than it; the restore points whose inputs are a prefix of it, shorter than
+// it; a conversation set aside (keep_max) that goes further, taken back. Anything else reads from 0. `reused` (DONE
+// field 8, PP's last value) says how many prompt tokens were not read. A failure (an error, non-finite logits) drops
+// the live state. PAUSE keep pins the conversation until its next turn; keep_file holds the kept ones across starts.
 //
 // The start lines (1.3-1.5): run() writes `maya-qwen4moe: session is up (serve, context N)` to the log, then the INFO
 // lines and READY to `out` (q4_main writes the lines before those).
@@ -47,6 +51,7 @@
 #include "q4_backend.h"
 
 #include <cstdint>
+#include <functional>
 #include <iosfwd>
 #include <memory>
 #include <string>
@@ -75,8 +80,23 @@ struct serve_options {
                                                  // UINT64_MAX: no limit, 0: none kept)
     int64_t              snapshot_every = 4096;  // a restore point every n inputs of a long prompt too (0: only at
                                                  // len(prompt) - 1)
+    int64_t              snapshot_written = 0;   // a restore point every n written tokens too (0: none)
+    int32_t              turn_id        = -1;    // the turn token (<|im_start|>): points at the prompt's root and
+                                                 // last turn (-1: none)
+    int                  keep_max       = 0;     // conversations set aside besides the live one (0: none; PAUSE
+                                                 // keep's still is, with backend::state_io)
+    uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
+    int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
+    std::string          keep_file;              // where they are written at the end and read at the start ("": none)
+    std::string          keep_key;               // the identity that file must carry (engine, model, settings)
+    uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
                                                  // logprobs= key is refused)
+    // The watchdog (PROTOCOL.md 1.6, INFO watchdog_s): a request that writes no line for this long (a PP or a T; the
+    // time a write to stdout blocks does not count) is a hang; the engine says so on stderr naming "issue #29" and
+    // ends with exit code 4. 0: off. on_hang (tests): called with that line instead, and the session goes on.
+    double                                   watchdog_s = 0.0;
+    std::function<void(const std::string &)> on_hang;
 };
 
 // --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------

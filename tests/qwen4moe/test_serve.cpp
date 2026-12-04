@@ -17,6 +17,7 @@
 #include "q4_backend.h"
 #include "q4_fake_backend.h"
 #include "q4_model.h"
+#include "q4_modes.h"
 #include "q4_ref.h"
 #include "q4_sampler.h"
 #include "q4_serve.h"
@@ -390,7 +391,9 @@ void check_answer(const reply & r, size_t n_ids, int64_t max_new, const std::set
     CHECKF(r.stat.size() == r.T.size() / 8, "%s: %zu STAT lines for %zu tokens", what, r.stat.size(), r.T.size());
     for (const std::string & l : r.stat) {
         const auto w = words(l);
-        CHECKF(w.size() == 3 && w[1].rfind("tok_s=", 0) == 0 && w[2].rfind("ms_tok=", 0) == 0, "%s", l.c_str());
+        CHECKF(w.size() == 5 && w[1].rfind("tok_s=", 0) == 0 && w[2].rfind("ms_tok=", 0) == 0 &&
+                   w[3].rfind("kv_used=", 0) == 0 && w[4].rfind("kv_cap=", 0) == 0,
+               "%s", l.c_str());
     }
 }
 
@@ -807,6 +810,7 @@ void test_long_prompt() {
     const std::vector<int64_t> want = {100, 192, 256, 320, 349, 350};
     CHECKF(reads == want, "PP reads %zu", reads.size());
     CHECK(e.be.restore_points_held() == 4);
+    CHECK(e.be.peak_rps == 4);
 
     // a prompt sharing 300 tokens: from the restore point at 256
     const ids_t q = cat(head(p, 300), prompt_of(9, 40));
@@ -857,6 +861,7 @@ void test_cache_limits() {
         CHECKF(r4.reused() == (max == 2 ? 0 : 9), "%d kept: reused %lld", max, (long long) r4.reused());
         CHECK(r4.T == r1.T);
         CHECK(e.be.restore_points_held() <= (size_t) max);
+        CHECKF(e.be.peak_rps <= (size_t) max, "%d kept: %zu at once", max, e.be.peak_rps);
     }
 }
 
@@ -886,7 +891,11 @@ void test_cache_bytes() {
         const std::string tag = "cap " + std::to_string(u.cap) + (u.sizes ? "" : " (sizes not said)");
         auto within = [&](const char * when) {
             CHECKF(e.be.memory().restore_points == e.be.restore_bytes_held(), "%s", tag.c_str());
+            // the budget counts its peak: room is made before a point is taken, never after (q4_convo)
+            CHECKF(e.be.peak_rps <= 8, "%s, %s: %zu points at once", tag.c_str(), when, e.be.peak_rps);
             if (u.sizes) {
+                CHECKF(e.be.peak_rp_bytes <= u.cap, "%s, %s: %llu bytes at once", tag.c_str(), when,
+                       (unsigned long long) e.be.peak_rp_bytes);
                 CHECKF(e.be.restore_bytes_held() <= u.cap, "%s, %s: %llu bytes held", tag.c_str(), when,
                        (unsigned long long) e.be.restore_bytes_held());
             } else {
@@ -1235,6 +1244,9 @@ void test_refusals() {
         {"GEN 0 5,5", 2, "max_new 0"},
         {"GEN -3 5,5", 2, "max_new < 0"},
         {"GEN 4 temperature=abc 5,5", 2, "temperature=abc"},
+        {"GEN 4 marks=1,x 5,5", 2, "marks=1,x"},
+        {"GEN 4 tail=-1 5,5", 2, "tail=-1"},
+        {"GEN 4 shared=abc 5,5", 2, "shared=abc"},
         {"GEN 4 temperature=nan 5,5", 2, "temperature=nan"},
         {"GEN 4 top_p=inf 5,5", 2, "top_p=inf"},
         {"GEN 4 top_k=1.5 5,5", 2, "top_k=1.5"},
@@ -1370,6 +1382,276 @@ void test_failures() {
 // the start's decisions (q4_main): the end set (4.4), Qwen4 or Qwen3.8 (docs/QWEN4MOE_PLAN.md 2.3)
 
 // A JSON reader for the goldens: objects, arrays, strings (every escape), numbers, true, false, null.
+std::string read_file(const std::string & path);
+
+// q4_modes: the one-shot greedy run (--ids / --tokens, -n, --dump-logits) on the fake backend
+void test_modes() {
+    ids_t       got;
+    std::string why = q4::parse_id_text(" 5,6\n7\t8 ,, 9\r\n", got);
+    CHECKF(why.empty() && got == ids_t({5, 6, 7, 8, 9}), "%s %s", why.c_str(), str(got).c_str());
+    for (const char * bad : {"", " , ", "5,x", "5,-1", "5,6a", "2147483648", "99999999999"}) {
+        CHECKF(!q4::parse_id_text(bad, got).empty(), "'%s' taken", bad);
+    }
+    CHECK(q4::parse_id_text("2147483647", got).empty() && got == ids_t({INT32_MAX}));
+    {
+        const float r[5] = {1.0f, std::nanf(""), 3.0f, 3.0f, -1.0f};
+        CHECK(q4::greedy_pick(r, 5) == 2);
+        const float n[2] = {-std::numeric_limits<float>::infinity(), std::nanf("")};
+        CHECK(q4::greedy_pick(n, 2) == -1);
+    }
+
+    fake_backend        be{fake_backend::options()};
+    const ids_t         p = prompt_of(61, 11);
+    q4::ids_run_options o;
+    o.ids       = p;
+    o.n_predict = 20;
+    o.chunk     = 4;
+    const std::filesystem::path dump =
+        std::filesystem::temp_directory_path() / ("q4_test_modes_" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()) +
+                                                ".bin");
+    o.dump_logits = dump.string();
+    const q4::ids_run_result r = q4::run_ids(be, o);
+    const ids_t              ref = q4test::fake_greedy(p, V, 20);
+    CHECKF(r.out == ref && !r.ended && r.rows == 20, "%s want %s", str(r.out).c_str(), str(ref).c_str());
+    CHECK(be.restore_points_held() == 0);
+    {
+        const std::string b = read_file(dump.string());
+        CHECKF(b.size() == 8 + 20 * 4 * (size_t) V, "%zu bytes", b.size());
+        if (b.size() == 8 + 20 * 4 * (size_t) V) {
+            uint32_t h[2];
+            std::memcpy(h, b.data(), 8);
+            CHECK(h[0] == V && h[1] == 0);
+            ids_t              seq = p;
+            std::vector<float> l(V);
+            bool               same = true;
+            for (size_t k = 0; k < 20; ++k) {
+                q4test::fake_logits(q4test::fake_state(seq.data(), seq.size()), V, l.data());
+                same = same && std::memcmp(l.data(), b.data() + 8 + k * 4 * V, 4 * V) == 0;
+                seq.push_back(ref[k]);
+            }
+            CHECK(same);
+        }
+    }
+    // an end id ends it (and is written); -n 0 reads the prompt only, one row
+    o.end_ids = {ref[5]};
+    const q4::ids_run_result e = q4::run_ids(be, o);
+    const size_t             at = (size_t) (std::find(ref.begin(), ref.end(), ref[5]) - ref.begin());
+    CHECK(e.ended && e.out == head(ref, at + 1) && e.rows == (int64_t) at + 1);
+    o.n_predict = 0;
+    const q4::ids_run_result z = q4::run_ids(be, o);
+    CHECK(z.out.empty() && z.rows == 1 && read_file(dump.string()).size() == 8 + 4 * (size_t) V);
+    std::filesystem::remove(dump);
+    // refused: an id outside the vocabulary, past the context, an empty prompt, a file that cannot be written
+    auto refused = [&](q4::ids_run_options x) {
+        try {
+            q4::run_ids(be, x);
+        } catch (const q4::error &) {
+            return true;
+        }
+        return false;
+    };
+    q4::ids_run_options x;
+    x.ids = {5, (int32_t) V};
+    CHECK(refused(x));
+    x.ids       = p;
+    x.n_predict = 4096;
+    CHECK(refused(x));
+    x.ids.clear();
+    x.n_predict = 4;
+    CHECK(refused(x));
+    x.ids         = p;
+    x.dump_logits = (std::filesystem::temp_directory_path() / "q4-no-such-dir" / "x.bin").string();
+    CHECK(refused(x));
+    // the sequence is freed every time (a later run still gets one)
+    x.dump_logits.clear();
+    CHECK(!refused(x));
+}
+
+// PROTOCOL.md 3.2 starts=: the answer opens with one of the sequences (the server's openings_left rule): the greedy
+// pick among the next tokens of those still matched; free once one is written whole or none matches
+ids_t starts_greedy(ids_t seq, size_t n, const std::vector<ids_t> & starts) {
+    ids_t              out;
+    std::vector<float> l(V);
+    bool               on = !starts.empty();
+    for (size_t k = 0; k < n; ++k) {
+        q4test::fake_logits(q4test::fake_state(seq.data(), seq.size()), V, l.data());
+        for (const auto & b : no_end()) {
+            l[(size_t) b.first] += b.second;
+        }
+        std::set<int32_t> allowed;
+        for (const ids_t & q : starts) {
+            if (!on) {
+                break;
+            }
+            if (q.size() >= out.size() && std::equal(out.begin(), out.end(), q.begin())) {
+                if (q.size() == out.size()) {
+                    on = false;
+                } else {
+                    allowed.insert(q[out.size()]);
+                }
+            }
+        }
+        on = on && !allowed.empty();
+        int32_t best = -1;
+        for (uint32_t i = 0; i < V; ++i) {
+            if ((!on || allowed.count((int32_t) i)) && (best < 0 || l[i] > l[(size_t) best])) {
+                best = (int32_t) i;
+            }
+        }
+        out.push_back(best);
+        seq.push_back(best);
+    }
+    return out;
+}
+
+void test_starts() {
+    engine e;
+    bool   seen = false;
+    for (const std::string & l : e.start) {
+        seen = seen || (" " + l + " ").find(" starts=1 ") != std::string::npos;
+    }
+    CHECK(seen);
+    const ids_t free_ref = q4test::fake_greedy(prompt_of(51, 9), V, 12, no_end());
+    struct one_case {
+        const char *       keys;
+        std::vector<ids_t> starts;
+    };
+    const ids_t   p = prompt_of(51, 9);
+    const int32_t g = free_ref[0];  // the free answer's first token
+    const int32_t x = g == 40 ? 41 : 40, y = g == 50 ? 51 : 50;
+    const std::vector<one_case> cases = {
+        {"", {}},
+        {"starts=40,41,42", {{40, 41, 42}}},
+        {"starts=40;50,51;60", {{40}, {50, 51}, {60}}},       // the greedy pick among 40, 50 and 60
+        {"starts=40,41;40,42,43;40", {{40, 41}, {40, 42, 43}, {40}}},  // 40 is written whole at once: free after it
+        {"starts=40,41,42;40,41,43,44", {{40, 41, 42}, {40, 41, 43, 44}}},
+    };
+    for (const one_case & c : cases) {
+        const std::string keys = std::string(NO_END) + (*c.keys ? std::string(" ") + c.keys : std::string());
+        reply             r    = e.ask(gen_line(12, p, keys));
+        check_answer(r, p.size(), 12, {END_A, END_B}, c.keys);
+        const ids_t want = starts_greedy(p, 12, c.starts);
+        CHECKF(r.T == want, "%s: %s, want %s", c.keys, str(r.T).c_str(), str(want).c_str());
+        bool opens = c.starts.empty();
+        for (const ids_t & q : c.starts) {
+            opens = opens || (r.T.size() >= q.size() && std::equal(q.begin(), q.end(), r.T.begin()));
+        }
+        CHECKF(opens, "%s: %s opens with none", c.keys, str(r.T).c_str());
+    }
+    CHECK(starts_greedy(p, 12, {}) == free_ref);
+    // the free answer's own first token: nothing changes; another: it opens with it
+    reply same = e.ask(gen_line(12, p, std::string(NO_END) + " starts=" + std::to_string(g)));
+    CHECK(same.ok && same.T == free_ref);
+    reply other = e.ask(gen_line(12, p, std::string(NO_END) + " starts=" + std::to_string(x) + "," + std::to_string(y)));
+    CHECK(other.ok && other.T.size() == 12 && other.T[0] == x && other.T[1] == y);
+    // with logprobs, the LP lines follow the masked row (the picked token's logprob is finite)
+    reply lp = e.ask(gen_line(4, p, std::string(NO_END) + " logprobs=2 starts=40,41"));
+    check_answer(lp, p.size(), 4, {END_A, END_B}, "starts + logprobs");
+    CHECK(lp.T.size() == 4 && lp.T[0] == 40 && lp.T[1] == 41 && lp.lp.size() == 4);
+    if (lp.lp.size() == 4) {
+        CHECKF(words(lp.lp[0]).size() >= 3 && words(lp.lp[0])[2] != "-9999", "%s", lp.lp[0].c_str());
+    }
+    // refused: not ids, an empty sequence, an id outside the vocabulary
+    for (const char * bad : {"starts=1,x", "starts=;5", "starts=5;", "starts=96", "starts=-1"}) {
+        reply r = e.ask(gen_line(4, p, std::string(NO_END) + " " + bad));
+        check_refused(r, (int64_t) p.size(), bad);
+    }
+}
+
+// PROTOCOL.md 1.6 and 7.5: INFO watchdog_s and kv_cap, STAT kv_used and kv_cap, the watchdog's line (issue #29)
+// once for a request that makes no progress, never between requests
+std::map<std::string, std::string> keys_of(const std::string & line) {
+    std::map<std::string, std::string> k;
+    const auto                         w = words(line);
+    for (size_t i = 1; i < w.size(); ++i) {
+        const size_t eq = w[i].find('=');
+        if (eq != std::string::npos) {
+            k[w[i].substr(0, eq)] = w[i].substr(eq + 1);
+        }
+    }
+    return k;
+}
+
+void test_watchdog() {
+    {
+        engine                             e;  // off by default
+        std::map<std::string, std::string> info;
+        for (const std::string & l : e.start) {
+            for (const auto & kv : keys_of(l)) {
+                info[kv.first] = kv.second;
+            }
+        }
+        CHECKF(info["watchdog_s"] == "0", "watchdog_s=%s", info["watchdog_s"].c_str());
+        CHECKF(info["kv_cap"] == "0.016", "kv_cap=%s", info["kv_cap"].c_str());  // (8 + 4096 * 4) bytes
+        const ids_t p = prompt_of(41, 12);
+        reply       r = e.ask(gen_line(16, p, NO_END));
+        check_answer(r, p.size(), 16, {END_A, END_B}, "watchdog off");
+        CHECK(r.stat.size() == 2);
+        for (const std::string & st : r.stat) {
+            auto k = keys_of(st);
+            CHECKF(k.count("tok_s") && k.count("ms_tok") && k.count("kv_used") && k["kv_cap"] == "0.016", "%s",
+                   st.c_str());
+            CHECKF(k.count("kv_used") && std::stod(k["kv_used"]) >= 0.0, "%s", st.c_str());
+        }
+    }
+    struct hangs {
+        std::mutex               m;
+        std::vector<std::string> lines;
+        size_t size() {
+            std::lock_guard<std::mutex> lk(m);
+            return lines.size();
+        }
+    };
+    auto   h = std::make_shared<hangs>();
+    engine e(fake_backend::options(), [h](q4::serve_options & o) {
+        o.watchdog_s = 0.25;
+        o.on_hang    = [h](const std::string & l) {
+            std::lock_guard<std::mutex> lk(h->m);
+            h->lines.push_back(l);
+        };
+    });
+    bool seen = false;
+    for (const std::string & l : e.start) {
+        seen = seen || keys_of(l)["watchdog_s"] == "0.25";
+    }
+    CHECK(seen);
+    const ids_t p = prompt_of(42, 10);
+    reply       r = e.ask(gen_line(12, p, NO_END));  // steps faster than the limit: no line
+    check_answer(r, p.size(), 12, {END_A, END_B}, "watchdog, quick");
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));  // idle between requests: no line
+    CHECKF(h->size() == 0, "%zu watchdog lines", h->size());
+    // steps slower than the limit but each writing a T line in time: no line
+    e.step_ms = 100;
+    hold_after(e, p.size(), 2);
+    e.g.release_forever();
+    r = e.ask(gen_line(6, p, NO_END));
+    check_answer(r, p.size(), 6, {END_A, END_B}, "watchdog, slow steps");
+    CHECKF(h->size() == 0, "%zu watchdog lines", h->size());
+    // a step held for 3 limits: one line, naming the request and issue #29; the request then ends as usual
+    e.step_ms = 0;
+    gate held;
+    held.close();
+    e.be.on_step = [&held, &p](int32_t, int64_t len, int64_t) {
+        if (len == (int64_t) p.size() + 3) {
+            held.pass();
+        }
+    };
+    e.send(gen_line(8, p, NO_END));
+    CHECK(held.wait_held());
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    held.release();
+    r = e.collect();
+    check_answer(r, p.size(), 8, {END_A, END_B}, "watchdog, held");
+    CHECKF(h->size() == 1, "%zu watchdog lines", h->size());
+    if (h->size() == 1) {
+        const std::string & l = h->lines[0];
+        CHECKF(l.find("issue #29") != std::string::npos && l.find("request 3 ") != std::string::npos &&
+                   l.rfind("maya-qwen4moe: ", 0) == 0,
+               "%s", l.c_str());
+    }
+    e.be.on_step = nullptr;
+}
+
 struct jv {
     enum kind_t { j_null, j_bool, j_num, j_str, j_arr, j_obj } kind = j_null;
     bool                     b   = false;
@@ -1937,8 +2219,8 @@ void test_cpu_backend() {
     const q4::append_result ar = be->append(q, in, ao);
     CHECK(ar.n_done == 10 && ar.snaps.size() == 2 && ar.snaps[0].pos == 4 && ar.snaps[1].pos == 9);
     CHECK(rows.size() == vocab);
-    // a point says what it holds (the whole sequence state: the later one holds more K/V), as memory() does
-    CHECK(ar.snaps.size() == 2 && ar.snaps[0].bytes > 0 && ar.snaps[1].bytes > ar.snaps[0].bytes &&
+    // a point says what it holds (the uncuttable part: the same size at any length), as memory() does
+    CHECK(ar.snaps.size() == 2 && ar.snaps[0].bytes > 0 && ar.snaps[1].bytes == ar.snaps[0].bytes &&
           be->memory().restore_points == ar.snaps[0].bytes + ar.snaps[1].bytes);
     be->seq_restore(q, ar.snaps[0].id);
     CHECK(be->seq_len(q) == 4);
@@ -2003,7 +2285,8 @@ int main() {
         {"stop", test_stop},            {"think", test_think},
         {"quit and eof", test_quit_and_eof}, {"refusals", test_refusals}, {"failures", test_failures},
         {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},
-        {"cpu backend", test_cpu_backend},
+        {"cpu backend", test_cpu_backend}, {"watchdog", test_watchdog},
+        {"starts", test_starts},       {"modes", test_modes},
     };
     for (const part & pt : parts) {
         const int  f0 = g_fail, c0 = g_checks;

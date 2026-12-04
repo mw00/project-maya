@@ -108,6 +108,9 @@ class fake_backend final : public q4::backend {
     int64_t              computed = 0;  // inputs run through the "model": prompt tokens read + decode steps
     std::vector<int64_t> steps;         // the size of every step, in order
     int64_t              restores = 0, clears = 0, taken = 0;
+    uint64_t             peak_rp_bytes = 0;  // the most bytes restore points held at once
+    size_t               peak_rps      = 0;  // the most restore points held at once
+    bool                 io            = true;  // state_io()
 
     explicit fake_backend(const options & o = options()) : o_(o) {
         info_.name          = "fake";
@@ -267,7 +270,73 @@ class fake_backend final : public q4::backend {
         const int32_t id = next_rp_++;
         rps_[id]         = rp{(int64_t) s.toks.size(), s.h};
         ++taken;
+        note_peak();
         return q4::restore_point{id, (int64_t) s.toks.size(), o_.rp_sizes ? rp_cost((int64_t) s.toks.size()) : 0};
+    }
+
+    uint64_t rp_bytes_at(int64_t pos) const override { return o_.rp_sizes ? rp_cost(pos) : 0; }
+
+    // --- state as bytes: "FKS" + count + tokens + h; a point "FKP" + pos + h ------------------------------------
+    bool state_io() const override { return io; }
+
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        const seq_state & s = get(seq);
+        put(out, 0x534b46u);
+        put(out, (uint64_t) s.toks.size());
+        for (int32_t t : s.toks) {
+            put(out, (uint32_t) t);
+        }
+        put(out, s.h);
+    }
+
+    void seq_read(int32_t seq, const uint8_t * d, size_t n) override {
+        seq_state & dst = get(seq);
+        size_t      at  = 0;
+        if (n < 12 || take<uint32_t>(d, n, at) != 0x534b46u) {
+            throw q4::error("fake: not a sequence's state");
+        }
+        const uint64_t k = take<uint64_t>(d, n, at);
+        if (k > (uint64_t) o_.n_ctx || n != 4 + 8 + 4 * k + 8) {
+            throw q4::error("fake: a sequence's state of a wrong length");
+        }
+        seq_state s;
+        for (uint64_t i = 0; i < k; ++i) {
+            s.toks.push_back((int32_t) take<uint32_t>(d, n, at));
+            if (s.toks.back() < 0 || (uint32_t) s.toks.back() >= o_.n_vocab) {
+                throw q4::error("fake: a token outside the vocabulary");
+            }
+        }
+        s.h = take<uint64_t>(d, n, at);
+        if (fake_state(s.toks.data(), s.toks.size()) != s.h) {
+            throw q4::error("fake: a damaged sequence state");
+        }
+        dst = s;
+    }
+
+    void rp_write(int32_t id, std::vector<uint8_t> & out) const override {
+        const auto it = rps_.find(id);
+        if (it == rps_.end()) {
+            throw q4::error("fake: no such restore point");
+        }
+        put(out, 0x504b46u);
+        put(out, (uint64_t) it->second.pos);
+        put(out, it->second.h);
+    }
+
+    q4::restore_point rp_read(const uint8_t * d, size_t n) override {
+        size_t at = 0;
+        if (n != 20 || take<uint32_t>(d, n, at) != 0x504b46u) {
+            throw q4::error("fake: not a restore point");
+        }
+        const int64_t  pos = (int64_t) take<uint64_t>(d, n, at);
+        const uint64_t h   = take<uint64_t>(d, n, at);
+        if (pos <= 0 || pos > o_.n_ctx) {
+            throw q4::error("fake: a restore point out of range");
+        }
+        const int32_t id = next_rp_++;
+        rps_[id]         = rp{pos, h};
+        note_peak();
+        return q4::restore_point{id, pos, o_.rp_sizes ? rp_cost(pos) : 0};
     }
 
     void rp_free(int32_t id) override { rps_.erase(id); }
@@ -291,6 +360,27 @@ class fake_backend final : public q4::backend {
     }
 
   private:
+    void note_peak() {
+        peak_rp_bytes = std::max(peak_rp_bytes, restore_bytes_held());
+        peak_rps      = std::max(peak_rps, rps_.size());
+    }
+    template <class T> static void put(std::vector<uint8_t> & o, T v) {
+        for (size_t i = 0; i < sizeof(T); ++i) {
+            o.push_back((uint8_t) ((uint64_t) v >> (8 * i)));
+        }
+    }
+    template <class T> static T take(const uint8_t * d, size_t n, size_t & at) {
+        if (n - at < sizeof(T) || at > n) {
+            throw q4::error("fake: cut short");
+        }
+        uint64_t v = 0;
+        for (size_t i = 0; i < sizeof(T); ++i) {
+            v |= (uint64_t) d[at + i] << (8 * i);
+        }
+        at += sizeof(T);
+        return (T) v;
+    }
+
     struct seq_state {
         std::vector<int32_t> toks;
         uint64_t             h = FAKE_H0;

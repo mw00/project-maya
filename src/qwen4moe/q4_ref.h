@@ -154,6 +154,19 @@ public:
     std::vector<uint8_t> seq_save(int32_t seq) const;
     void                 seq_load(int32_t seq, const void * data, size_t n_bytes);
 
+    // The part of that state that cannot be cut back to a shorter length, as bytes: every linear layer's convolution
+    // window and DeltaNet state, the PLE convolution window and the last hidden state (the MTP block's pending row),
+    // with the number of inputs they were saved at. Fixed in size, whatever the length.
+    std::vector<uint8_t> seq_save_fixed(int32_t seq) const;
+    // The number of inputs such bytes were saved at, after checking them whole. Throws q4::error on bytes that are
+    // damaged, cut short or another model's.
+    int64_t              fixed_n_tokens(const void * data, size_t n_bytes) const;
+    // Cuts seq back to that number of inputs (cells, K/V, raw indexer keys, the pooled keys of the blocks still
+    // complete; the MTP block's too) and puts the saved part back. seq must hold at least that many inputs, the first
+    // of them the ones the bytes were saved over (not checked: the caller's part). Throws, changing nothing, on bytes
+    // that are damaged or another model's, or when seq is shorter.
+    void                 seq_cut_load(int32_t seq, const void * data, size_t n_bytes);
+
     // --- forward -----------------------------------------------------------------------------------------------
     // Runs the spans in order (spans of one sequence in their order; sequences do not interact). Throws q4::error
     // on bad input, before any state changes when the error is found in the input checks.

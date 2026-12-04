@@ -12,6 +12,7 @@
 #include "q4_check.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
+#include "q4_modes.h"
 #include "q4_serve.h"
 
 #include <algorithm>
@@ -23,7 +24,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
@@ -206,6 +210,45 @@ std::string strf(const char * f, ...) {
     return buf;
 }
 
+// A fingerprint of a model file's bytes (FNV-1a, 64 bits): its first 16 MiB (the GGUF header, its metadata and the
+// first tensors) and 64 KiB at 16 places spread over the rest. A file replaced in place by another of the same name,
+// size and geometry (a fine-tune, another quantization) differs there. "0": it could not be read.
+std::string file_fingerprint(const std::string & path, uint64_t size) {
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (!f) {
+        return "0";
+    }
+    uint64_t             h = 1469598103934665603ull;
+    std::vector<char>    buf;
+    auto                 hash_at = [&](uint64_t at, uint64_t n) {
+        n = std::min<uint64_t>(n, size > at ? size - at : 0);
+        buf.resize((size_t) n);
+        f.clear();
+        f.seekg((std::streamoff) at);
+        f.read(buf.data(), (std::streamsize) n);
+        if (!f) {
+            return false;
+        }
+        for (char c : buf) {
+            h = (h ^ (uint8_t) c) * 1099511628211ull;
+        }
+        return true;
+    };
+    const uint64_t head = 16ull << 20, piece = 64ull << 10;
+    if (!hash_at(0, head)) {
+        return "0";
+    }
+    if (size > head) {
+        for (uint64_t k = 1; k <= 16; ++k) {
+            const uint64_t at = head + (size - head) / 17 * k;
+            if (!hash_at(at, piece)) {
+                return "0";
+            }
+        }
+    }
+    return strf("%016llx", (unsigned long long) h);
+}
+
 struct args {
     bool                 serve = false, info = false, help = false, version = false;
     std::string          model;
@@ -215,12 +258,21 @@ struct args {
     int                  cpu_threads = 0;  // 0: the physical cores
     int64_t              prefill_chunk = 512;
     int                  parallel      = 1;
+    int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
     std::string          cal_file;
     bool                 eos_given = false;
     std::vector<int32_t> eos;
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
+    // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
+    bool                 ids_mode   = false;
+    std::vector<int32_t> ids;
+    std::string          ids_text;   // --ids' value or --tokens' file, parsed after the loop
+    std::string          ids_flag;
+    int64_t              n_predict  = 16;
+    std::string          dump_logits;
+    bool                 repeatable = false;
 };
 
 const char * const USAGE =
@@ -229,6 +281,7 @@ const char * const USAGE =
     "usage: maya-qwen4moe --serve --model <file.gguf> [options]\n"
     "       maya-qwen4moe --info --model <file.gguf>\n"
     "       maya-qwen4moe --check-file FILE... (headers only: the llama.cpp c1ba741d format? --check-file --help)\n"
+    "       maya-qwen4moe --model <file.gguf> --ids <id>,<id>,... | --tokens <file> [-n N] [--dump-logits F]\n"
     "\n"
     "  --serve                  speak the protocol on stdin / stdout (docs/qwen4moe/PROTOCOL.md); may repeat\n"
     "  --model, --gguf, -m F    the model: a Qwen4 MoE GGUF (architecture qwen4exp)\n"
@@ -243,15 +296,28 @@ const char * const USAGE =
     "  --backend cpu|cuda|hip|sycl  the compute backend (default cpu)\n"
     "  --cal-file F             where measurements are kept (nothing is measured on the CPU backend)\n"
     "  --parallel N             conversations at once (this build: one)\n"
+    "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
     "  --gpus L, --reserve-gb G, --layer-split V, --profile F   GPU placement (unused on the CPU backend)\n"
     "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
+    "  --ids, --prompt-ids L    a one-shot greedy run over these prompt ids: stdout \"ids <id>,...\", the tokens\n"
+    "                           written (it ends at an end id, which is written); the timing on stderr\n"
+    "  --tokens F               the same with the ids read from a file (separated by commas or white space)\n"
+    "  -n, --n-predict N        tokens a one-shot run writes (default 16; 0: only read the prompt)\n"
+    "  --dump-logits F          with --ids / --tokens: every logit row a token is picked from, to F (int32 n_vocab,\n"
+    "                           int32 0, then the rows as float32, little-endian), to compare two builds bit for bit\n"
+    "  --repeatable             the same bits on every run, start and backend lane (the CPU backend always is)\n"
     "  --version, --help\n"
     "\n"
     "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_MIB (the MiB they hold\n"
     "together, default one sequence at the full context; 0: none kept), MAYA_Q4_SNAPSHOT_EVERY (also one every N\n"
-    "tokens of a long prompt, default 4096; 0: only at the prompt's end)\n";
+    "tokens of a long prompt, default 4096; 0: only at the prompt's end), MAYA_Q4_SNAPSHOT_WRITTEN (one every N\n"
+    "written tokens, default 1024; 0: none); kept conversations: MAYA_Q4_SLOT_KEEP (1: on, default 0),\n"
+    "MAYA_Q4_SLOT_CAP (kept besides the live one, default 4), MAYA_Q4_SLOT_MIN (the shortest kept, tokens, default\n"
+    "1024), MAYA_Q4_SLOT_MIB (their RAM, default 0: no limit), MAYA_Q4_SLOT_FILE (written at QUIT, read at the start;\n"
+    "default <model>.q4slots), MAYA_Q4_SLOT_FILE_MIB (its cap, default 16384); MAYA_Q4_WATCHDOG_S (a request that\n"
+    "writes no line for that long ends the engine, issue #29, exit code 4; default 1800, 0: off)\n";
 
 bool to_int(const std::string & s, int64_t lo, int64_t hi, int64_t & v) {
     if (s.empty()) {
@@ -341,6 +407,31 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--parallel needs a number from 1 up";
             }
             a.parallel = (int) n;
+        } else if (f == "--prompt-cache") {
+            if (!value(v) || !to_int(v, 0, 64, n)) {
+                return "--prompt-cache needs a number of restore points from 0 to 64";
+            }
+            a.prompt_cache = (int) n;
+        } else if (f == "--ids" || f == "--prompt-ids" || f == "--tokens") {
+            if (!value(a.ids_text) || a.ids_text.empty()) {
+                return f + (f == "--tokens" ? " needs a file of token ids" : " needs token ids: <id>,<id>,...");
+            }
+            if (a.ids_mode) {
+                return f + ": the prompt is given twice (--ids, --prompt-ids and --tokens are one prompt)";
+            }
+            a.ids_mode = true;
+            a.ids_flag = f;
+        } else if (f == "-n" || f == "--n-predict") {
+            if (!value(v) || !to_int(v, 0, INT32_MAX, n)) {
+                return f + " needs a number of tokens, 0 or more";
+            }
+            a.n_predict = n;
+        } else if (f == "--dump-logits") {
+            if (!value(a.dump_logits) || a.dump_logits.empty()) {
+                return "--dump-logits needs a file";
+            }
+        } else if (f == "--repeatable") {
+            a.repeatable = true;
         } else if (f == "--eos") {
             if (!value(v) || !to_ids(v, a.eos)) {
                 return "--eos needs token ids: <id>,<id>,...";
@@ -460,8 +551,31 @@ int run(int argc, char ** argv) {
     if (!bad.empty()) {
         return fail(bad, 2);
     }
-    if (!a.serve && !a.info) {
-        return fail("nothing to do: give --serve (the stdio protocol) or --info", 2);
+    if (!a.serve && !a.info && !a.ids_mode) {
+        return fail("nothing to do: give --serve (the stdio protocol), --info, or --ids / --tokens", 2);
+    }
+    if (a.ids_mode && (a.serve || a.info)) {
+        return fail(a.ids_flag + " is a one-shot run of its own: not with --serve or --info", 2);
+    }
+    if (!a.dump_logits.empty() && !a.ids_mode) {
+        return fail("--dump-logits goes with --ids or --tokens", 2);
+    }
+    if (a.ids_mode) {
+        std::string text = a.ids_text;
+        if (a.ids_flag == "--tokens") {
+            std::ifstream in(std::filesystem::u8path(a.ids_text), std::ios::binary);
+            if (!in.is_open()) {
+                return fail("--tokens: " + a.ids_text + " cannot be opened", 2);
+            }
+            text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (in.bad()) {
+                return fail("--tokens: " + a.ids_text + " cannot be read", 2);
+            }
+        }
+        const std::string why = q4::parse_id_text(text, a.ids);
+        if (!why.empty()) {
+            return fail(a.ids_flag + ": " + why, 2);
+        }
     }
     if (a.model.empty()) {
         return fail("--model <file.gguf> is needed", 2);
@@ -593,8 +707,18 @@ int run(int argc, char ** argv) {
     }
 
     // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)
-    const int     snaps     = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
+    const int     snaps_env = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
+    const int     snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
+    const int64_t written   = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
+    const bool    keep_on   = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
+    const int     keep_cap  = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4);
+    const int64_t keep_min  = env_i64("MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
+    const int64_t keep_mib  = env_i64("MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
+    const int64_t file_mib  = env_i64("MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
+    const char *  file_env  = std::getenv("MAYA_Q4_SLOT_FILE");
+    const std::string keep_file = file_env && *file_env ? std::string(file_env) : a.model + ".q4slots";
     const int     every     = (int) env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
+    const int64_t watchdog  = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     bool          mib_given = false;
     const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
     if (!a.gpu_only.empty()) {
@@ -627,6 +751,38 @@ int run(int argc, char ** argv) {
     const q4::backend_memory bm = be->memory();
     say(strf("maya-qwen4moe: backend %s: %s; ready in %.2f s", bi.name.c_str(), bi.description.c_str(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
+    if (a.repeatable) {
+        say("maya-qwen4moe: --repeatable: on (the CPU backend has one path only, the canonical one: the same bits on "
+            "every run and start)");
+    }
+    if (a.ids_mode) {
+        q4::ids_run_options io;
+        io.ids         = a.ids;
+        io.n_predict   = a.n_predict;
+        io.end_ids     = ends;
+        io.chunk       = a.prefill_chunk;
+        io.dump_logits = a.dump_logits;
+        try {
+            const q4::ids_run_result r = q4::run_ids(*be, io);
+            std::string              line = "ids ";
+            for (size_t i = 0; i < r.out.size(); ++i) {
+                line += (i ? "," : "") + std::to_string(r.out[i]);
+            }
+            std::cout << line << "\n";
+            std::cout.flush();
+            say(strf("maya-qwen4moe: %s: prompt %zu tokens in %.1f ms; %zu tokens written in %.1f ms (%s)%s",
+                     a.ids_flag.c_str(), a.ids.size(), r.prompt_ms, r.out.size(), r.decode_ms,
+                     r.ended ? "ended at an end id" : "-n reached",
+                     a.dump_logits.empty() ? "" : strf("; %lld rows to %s", (long long) r.rows,
+                                                       a.dump_logits.c_str()).c_str()));
+            if (!std::cout) {
+                return fail("stdout cannot be written", 1);
+            }
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
+    }
     // the restore points' budget: by default what one sequence at the full context holds (a CPU reference point is
     // a whole sequence state, so they hold at most about one more live sequence together)
     const uint64_t one_seq = bm.state_per_seq + (uint64_t) ctx * bm.kv_per_input;
@@ -637,9 +793,23 @@ int run(int argc, char ** argv) {
              mib_given ? "" : " (the default: one sequence at the full context)", every, snaps, (long long) mib,
              every));
     say(strf("maya-qwen4moe: context %lld, kv %s (the CPU reference keeps %s) %.2f GiB at the full context, recurrent "
-             "state %.2f MiB, restore points at most %d and %lld MiB (each a whole sequence state on the CPU backend)",
+             "state %.2f MiB, restore points at most %d and %lld MiB (each the recurrent state alone)",
              (long long) ctx, a.kv.c_str(), bi.kv_type.c_str(), (double) bm.kv_per_input * (double) ctx / (1u << 30),
              (double) bm.state_per_seq / (1u << 20), snaps, (long long) mib));
+    say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOT_WRITTEN=%lld (a restore point every %lld written tokens%s)%s",
+             (long long) written, (long long) written, written ? "" : ": none",
+             a.prompt_cache >= 0 ? strf(" --prompt-cache %d", a.prompt_cache).c_str() : ""));
+    if (keep_on) {
+        say(strf("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
+                 "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
+                 "written at QUIT to ", keep_cap, (long long) keep_min, (long long) keep_mib, (long long) file_mib,
+                 keep_cap, (long long) keep_min) + keep_file + ")");
+    } else {
+        say("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=0 (no kept conversations but a PAUSE keep's; 1 keeps them, also "
+            "across starts)");
+    }
+    say(strf("maya-qwen4moe: env MAYA_Q4_WATCHDOG_S=%lld (%s)", (long long) watchdog,
+             watchdog ? "a request that writes no line for that long ends the engine, issue #29" : "no watchdog"));
     if (a.eos_given) {
         say("maya-qwen4moe: end ids " + id_list(ends) + " (--eos)");
     } else {
@@ -664,6 +834,30 @@ int run(int argc, char ** argv) {
     so.snapshot_bytes = (uint64_t) mib << 20;
     so.snapshot_every = every;
     so.info_extra.push_back(std::string("spec_ref=") + q4::check::k_spec_ref);
+    so.snapshot_written = written;
+    so.watchdog_s       = (double) watchdog;
+    for (size_t i = 0; i < vf.tokens.size(); ++i) {
+        if (vf.tokens[i] == "<|im_start|>") {
+            so.turn_id = (int32_t) i;  // the turn token: restore points at the root and the last turn (7.2)
+            break;
+        }
+    }
+    if (keep_on) {
+        std::error_code ec;
+        const uintmax_t fsz = std::filesystem::file_size(std::filesystem::u8path(a.model), ec);
+        so.keep_max        = keep_cap;
+        so.keep_min        = keep_min;
+        so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
+        so.keep_file       = keep_file;
+        so.keep_file_bytes = (uint64_t) file_mib << 20;
+        // the identity a file must carry: the engine, the model file (name, size, a fingerprint of its bytes), the
+        // state's layout
+        so.keep_key = strf("maya-qwen4moe %s|%s|%llu|%s|%s|kv %s|mtp %d", q4::engine_version(),
+                           std::filesystem::u8path(a.model).filename().u8string().c_str(),
+                           (unsigned long long) (ec ? 0 : fsz),
+                           file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
+                           bi.kv_type.c_str(), bi.mtp ? 1 : 0);
+    }
 
     if (a.parallel > 1) {
         std::cout << "NOTE maya-qwen4moe runs one conversation at a time (--parallel " << a.parallel << " asked)\n";

@@ -5,6 +5,8 @@
 
 #include "q4_serve.h"
 
+#include "q4_convo.h"
+
 #include "q4_sampler.h"
 
 #include <algorithm>
@@ -254,6 +256,8 @@ struct gen_req {
     int32_t              think_also   = -1;  // think_end_also: another id that ends the reasoning (-1: none)
     std::vector<int32_t> stop_ids;
     int32_t              logprobs = -1;      // -1: no LP lines
+    convo_marks          marks;              // marks= tail= shared= (7.4)
+    std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
 
     void reset() {
         geni    = false;
@@ -268,6 +272,8 @@ struct gen_req {
         think_also   = -1;
         stop_ids.clear();
         logprobs = -1;
+        marks    = convo_marks();
+        starts.clear();
     }
 };
 
@@ -439,6 +445,42 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                     }
                 }
             }
+        } else if (k == "starts") {  // ids;ids;...: the answer opens with one of these sequences (3.2)
+            r.starts.clear();
+            const char * p = val.data();
+            const char * e = val.data() + val.size();
+            while (!val.empty()) {
+                const char * q = p;
+                while (q < e && *q != ';') {
+                    ++q;
+                }
+                std::vector<int32_t> one;
+                std::string          e2;
+                if (!to_ids(p, q, one, e2)) {
+                    return bad(e2.c_str());
+                }
+                for (int32_t id : one) {
+                    if (id < 0 || (uint32_t) id >= n_vocab) {
+                        return bad(strf("the id %d is outside the vocabulary (0..%u)", id, n_vocab - 1).c_str());
+                    }
+                }
+                r.starts.push_back(std::move(one));
+                if (q == e) {
+                    break;
+                }
+                p = q + 1;
+            }
+        } else if (k == "marks") {  // positions of this prompt where a later one is likely to leave it (7.4)
+            r.marks.marks.clear();
+            std::string e2;
+            if (!val.empty() && !to_ids(val.data(), val.data() + val.size(), r.marks.marks, e2)) {
+                return bad("positions <p>,<p>,... are needed");
+            }
+        } else if (k == "tail" || k == "shared") {
+            if (!wide() || v < 0) {
+                return bad("a whole number >= 0 is needed");
+            }
+            (k == "tail" ? r.marks.tail : r.marks.shared) = v;
         }
         // any other key: a later one or another engine's (3.2): ignored
     }
@@ -595,6 +637,12 @@ int64_t context_of(const backend & be, const serve_options & opt) {
     return opt.n_ctx > 0 ? opt.n_ctx : be.info().n_ctx;
 }
 
+// MiB one conversation holds at the full context (INFO and STAT kv_cap, PROTOCOL.md 7.5)
+double kv_cap_mib(const backend & be, const serve_options & opt) {
+    const backend_memory m = be.memory();
+    return ((double) m.state_per_seq + (double) context_of(be, opt) * (double) m.kv_per_input) / (1u << 20);
+}
+
 }  // namespace
 
 std::vector<std::string> serve_info_lines(const backend & be, const serve_options & opt) {
@@ -603,12 +651,15 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     out.push_back(strf("INFO engine=%s engine_kind=qwen4moe arch=%s context=%lld kv=%s cpu_threads=%d",
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads)));
-    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d logit_bias=1",
+    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d logit_bias=1 "
+                         "starts=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0);
     if (opt.logprobs_max > 0) {
         l += strf(" logprobs=%d", opt.logprobs_max);
     }
+    // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
+    l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
     if (!opt.end_ids.empty()) {
         std::vector<int32_t> e = opt.end_ids;
         std::sort(e.begin(), e.end());
@@ -957,27 +1008,31 @@ struct serve_session::impl {
     std::vector<uint8_t> end_mask;  // 1: the end set; 2: a request's stop_ids
     std::string          buf;
 
-    // the conversation cache (7.2)
-    struct snap {
-        int32_t  id    = -1;
-        int64_t  pos   = 0;
-        uint64_t used  = 0;
-        uint64_t bytes = 0;
-    };
-    int32_t              seq = -1;
-    std::vector<int32_t> live;  // the inputs the sequence holds
-    std::vector<snap>    snaps;
-    uint64_t             snap_bytes = 0;  // what they hold together
-    uint64_t             state_bytes = 0;  // a point's size when the backend does not say (state_per_seq)
-    uint64_t             tick = 0;
+    // the conversation cache (7): q4_convo
+    convo cv;
 
+    // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (0: none), writes under way
+    std::atomic<int64_t>    wd_last{0};
+    std::atomic<int64_t>    wd_req{0};
+    std::atomic<int>        wd_writing{0};
+    std::mutex              wd_m;
+    std::condition_variable wd_cv;
+    bool                    wd_stop = false;
+
+    static int64_t now_ns() {
+        return (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count();
+    }
     impl(backend & b, const serve_options & o, std::istream & i, std::ostream & w, std::ostream & l) :
         be(b),
         opt(o),
         in(i),
         out(w),
         log(l),
-        smp((int32_t) std::max<uint32_t>(1, b.info().n_vocab)) {
+        smp((int32_t) std::max<uint32_t>(1, b.info().n_vocab)),
+        cv(b, convo_options_of(o), [&l](const std::string & s) {
+            l << s << '\n';
+            l.flush();
+        }) {
         const backend_info & bi = be.info();
         n_vocab                 = bi.n_vocab;
         n_ctx                   = context_of(be, opt);
@@ -999,16 +1054,100 @@ struct serve_session::impl {
             end_mask[(size_t) id] = 1;
         }
         logits.reserve(n_vocab);
-        state_bytes = std::max<uint64_t>(1, be.memory().state_per_seq);
+    }
+
+    static convo_options convo_options_of(const serve_options & o) {
+        convo_options c;
+        c.points_max    = o.snapshots_max;
+        c.points_bytes  = o.snapshot_bytes;
+        c.every         = o.snapshot_every;
+        c.written_every = o.snapshot_written;
+        c.turn_id       = o.turn_id;
+        c.keep_max      = o.keep_max;
+        c.keep_bytes    = o.keep_bytes;
+        c.keep_min      = o.keep_min;
+        c.file          = o.keep_file;
+        c.key           = o.keep_key;
+        c.file_bytes    = o.keep_file_bytes;
+        return c;
     }
 
     // --- output ----------------------------------------------------------------------------------------------
     void emit(const std::string & s) {
+        ++wd_writing;  // a write the reader of stdout holds up is not a hang
         out.write(s.data(), (std::streamsize) s.size());
         out.flush();
+        wd_last.store(now_ns());
+        --wd_writing;
         if (!out) {
             out_broken = true;
         }
+    }
+
+    // The watchdog's thread: a request with no progress for opt.watchdog_s is a hang (issue #29).
+    void watchdog_main() {
+        const int64_t                limit = (int64_t) (opt.watchdog_s * 1e9);
+        const auto                   nap   = std::chrono::nanoseconds(std::max<int64_t>(1000000, std::min<int64_t>(
+                                                 limit / 8, INT64_C(1000000000))));
+        std::unique_lock<std::mutex> lk(wd_m);
+        while (!wd_stop) {
+            wd_cv.wait_for(lk, nap);
+            const int64_t r = wd_req.load();
+            if (wd_stop || r == 0 || wd_writing.load() > 0) {
+                continue;
+            }
+            const int64_t quiet = now_ns() - wd_last.load();
+            if (quiet < limit) {
+                continue;
+            }
+            const std::string line = strf("maya-qwen4moe: the watchdog: request %lld made no progress for %.1f s "
+                                          "(a hang, issue #29) - the engine ends (exit 4)", (long long) r,
+                                          (double) quiet / 1e9);
+            if (opt.on_hang) {
+                wd_req.store(0);  // once per request
+                opt.on_hang(line);
+                continue;
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+            std::fflush(nullptr);
+            std::_Exit(4);
+        }
+    }
+
+    // starts= (3.2): while the answer may still open with one of r.starts, only the next tokens of those it still
+    // matches can be written; free once one is written whole or none matches (the server's openings_left)
+    std::vector<int32_t> st_written;
+    bool                 st_on = false;
+    std::vector<std::pair<int32_t, float>> st_keep;
+
+    void starts_mask(const gen_req & r) {
+        const size_t n = st_written.size();
+        st_keep.clear();
+        for (const std::vector<int32_t> & q : r.starts) {
+            if (q.size() < n || !std::equal(st_written.begin(), st_written.end(), q.begin())) {
+                continue;
+            }
+            if (q.size() == n) {
+                st_on = false;
+                return;
+            }
+            st_keep.emplace_back(q[n], logits[(size_t) q[n]]);
+        }
+        if (st_keep.empty()) {
+            st_on = false;
+            return;
+        }
+        std::fill(logits.begin(), logits.end(), -std::numeric_limits<float>::infinity());
+        for (const auto & k : st_keep) {
+            logits[(size_t) k.first] = k.second;
+        }
+    }
+
+    // STAT's conversation-state keys (7.5): MiB held now (sequences, restore points, kept conversations), and kv_cap
+    std::string kv_stat() const {
+        const backend_memory m = be.memory();
+        return " kv_used=" + num((double) (m.sequences + m.restore_points + cv.kept_bytes()) / (1u << 20), 3) +
+               " kv_cap=" + num(kv_cap_mib(be, opt), 3);
     }
 
     void say(const std::string & s) {
@@ -1029,139 +1168,6 @@ struct serve_session::impl {
             return ch->pause_keep.load() ? halt::pause_keep : halt::pause;
         }
         return halt::none;
-    }
-
-    // --- the cache -------------------------------------------------------------------------------------------
-    void snap_free(size_t i) {
-        be.rp_free(snaps[i].id);
-        snap_bytes -= std::min(snap_bytes, snaps[i].bytes);
-        snaps.erase(snaps.begin() + (ptrdiff_t) i);
-    }
-
-    void snaps_free_above(int64_t p) {
-        for (size_t i = 0; i < snaps.size();) {
-            if (snaps[i].pos > p) {
-                snap_free(i);
-            } else {
-                ++i;
-            }
-        }
-    }
-
-    // Keeps a point the backend took, within snapshots_max points and snapshot_bytes bytes: the least recently used
-    // (taken or restored) are given up first; a point larger than the whole budget is given up at once.
-    void snap_add(const restore_point & rp) {
-        for (size_t i = 0; i < snaps.size(); ++i) {
-            if (snaps[i].pos == rp.pos) {  // (a newer copy of the same state)
-                snap_free(i);
-                break;
-            }
-        }
-        const uint64_t bytes = rp.bytes > 0 ? rp.bytes : state_bytes;
-        if (opt.snapshots_max <= 0 || bytes > opt.snapshot_bytes) {
-            be.rp_free(rp.id);
-            return;
-        }
-        snaps.push_back(snap{rp.id, rp.pos, ++tick, bytes});
-        snap_bytes += bytes;
-        while (!snaps.empty() && ((int64_t) snaps.size() > (int64_t) opt.snapshots_max ||
-                                  snap_bytes > opt.snapshot_bytes)) {
-            size_t lru = 0;
-            for (size_t i = 1; i < snaps.size(); ++i) {
-                if (snaps[i].used < snaps[lru].used) {
-                    lru = i;
-                }
-            }
-            snap_free(lru);
-        }
-    }
-
-    bool snap_at(int64_t p) const {
-        for (const snap & s : snaps) {
-            if (s.pos == p) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Where restore points are taken while ids[from..] is read: every snapshot_every inputs (the last
-    // snapshots_max - 1 of those) and len - 1.
-    void snap_plan(int64_t n, int64_t from, std::vector<int64_t> & at) const {
-        at.clear();
-        if (opt.snapshots_max <= 0 || opt.snapshot_bytes == 0) {
-            return;
-        }
-        const int64_t last = n - 1;
-        if (opt.snapshot_every > 0) {
-            for (int64_t p = (from / opt.snapshot_every + 1) * opt.snapshot_every; p < last; p += opt.snapshot_every) {
-                at.push_back(p);
-            }
-            const size_t keep = (size_t) std::max(0, opt.snapshots_max - 1);
-            if (at.size() > keep) {
-                at.erase(at.begin(), at.end() - (ptrdiff_t) keep);
-            }
-        }
-        if (last > from) {
-            at.push_back(last);
-        }
-    }
-
-    // Brings the sequence to the longest usable prefix of ids that is shorter than ids; returns its length.
-    int64_t cache_prepare(const std::vector<int32_t> & ids) {
-        if (seq < 0) {
-            seq = be.seq_new();
-            live.clear();
-        }
-        const int64_t n   = (int64_t) ids.size();
-        const int64_t m   = std::min<int64_t>((int64_t) live.size(), n);
-        int64_t       lcp = 0;
-        while (lcp < m && live[(size_t) lcp] == ids[(size_t) lcp]) {
-            ++lcp;
-        }
-        if (lcp == (int64_t) live.size() && lcp < n) {
-            return lcp;  // the live state goes on (pattern 2), or an empty sequence
-        }
-        snap * best = nullptr;
-        for (snap & s : snaps) {
-            if (s.pos <= lcp && s.pos < n && (best == nullptr || s.pos > best->pos)) {
-                best = &s;
-            }
-        }
-        if (best != nullptr) {
-            const int64_t p = best->pos;
-            be.seq_restore(seq, best->id);
-            best->used = ++tick;
-            live.resize((size_t) p);
-            snaps_free_above(p);
-            return p;
-        }
-        be.seq_clear(seq);
-        live.clear();
-        snaps_free_above(-1);
-        return 0;
-    }
-
-    // after a failure: nothing of the conversation is trusted
-    void cache_drop() {
-        live.clear();
-        try {
-            snaps_free_above(-1);
-        } catch (...) {
-            snaps.clear();
-            snap_bytes = 0;
-        }
-        if (seq >= 0) {
-            try {
-                be.seq_clear(seq);
-            } catch (...) {
-                try {
-                    be.seq_free(seq);
-                } catch (...) {
-                }
-                seq = -1;  // a new one on the next request
-            }
-        }
     }
 
     // --- requests --------------------------------------------------------------------------------------------
@@ -1206,6 +1212,14 @@ struct serve_session::impl {
 
     void gen(const std::string & line, int64_t idx) {
         const clk::time_point t0 = clk::now();
+        struct watch {  // the watchdog watches this request until its DONE is written (1.6)
+            impl & p;
+            watch(impl & q, int64_t i) : p(q) {
+                p.wd_last.store(now_ns());
+                p.wd_req.store(i);
+            }
+            ~watch() { p.wd_req.store(0); }
+        } watching(*this, idx);
         gen_req &             r  = req;
         std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, fields, r);
         // len(ids) + max_new + 8 > context, without the sum: max_new may be as large as int64 (n_ctx and the ids are
@@ -1247,18 +1261,15 @@ struct serve_session::impl {
         try {
             stopped_by = halted(idx);  // a STOP that came with its GEN: nothing is read
             if (stopped_by == halt::none) {
-                reused = cache_prepare(r.ids);
+                // where it goes on from, and the restore points to take while it is read (room made for them)
+                append_options ao;
+                reused            = cv.prepare(r.ids, r.marks, ao.snap_at);
+                const int32_t seq = cv.seq();
 
                 // the prompt (one PP line per step; the control lines looked at between steps)
-                append_options ao;
                 ao.logits     = logits_mode::last;
                 ao.logits_out = &logits;
                 ao.chunk      = opt.prefill_chunk;
-                snap_plan(n, reused, ao.snap_at);
-                if (reused > 0 && reused == n - 1 && opt.snapshots_max > 0 && opt.snapshot_bytes > 0 &&
-                    !snap_at(reused)) {
-                    snap_add(be.rp_take(seq));  // len - 1, when the live state ended right there
-                }
                 ao.progress = [&](int64_t done, int64_t) {
                     const double ms = ms_between(t0, clk::now());
                     emit(strf("PP %lld %lld %s %s %lld\n", (long long) (reused + done), (long long) n,
@@ -1272,11 +1283,7 @@ struct serve_session::impl {
                 pin.tokens = r.ids.data() + reused;
                 logits.clear();
                 const append_result ar = be.append(seq, pin, ao);
-                live.insert(live.end(), r.ids.begin() + (ptrdiff_t) reused,
-                            r.ids.begin() + (ptrdiff_t) (reused + ar.n_done));
-                for (const restore_point & rp : ar.snaps) {
-                    snap_add(rp);
-                }
+                cv.read(r.ids, reused, ar.n_done, ar.snaps);
                 read      = ar.n_done;
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
@@ -1287,7 +1294,7 @@ struct serve_session::impl {
                                          n_vocab));
                     }
                     if (!finite_row()) {
-                        cache_drop();
+                        cv.drop();
                         throw error(strf("non-finite logits (NaN or infinity) after the prompt's %lld tokens: the "
                                          "conversation's state was dropped", (long long) n));
                     }
@@ -1295,6 +1302,8 @@ struct serve_session::impl {
 
                     // the answer
                     bool think_open = r.think_end >= 0;
+                    st_written.clear();
+                    st_on = !r.starts.empty();
                     for (;;) {
                         int32_t tok    = -1;
                         bool    forced = false;
@@ -1303,6 +1312,9 @@ struct serve_session::impl {
                             tok    = r.think_end;  // the budget is spent, or WRAP: close the reasoning now (6.2)
                             forced = true;
                         } else {
+                            if (st_on) {
+                                starts_mask(r);
+                            }
                             tok = smp.sample(logits.data(), want_lp ? &lp : nullptr);
                             if (tok < 0) {
                                 throw error("every token is banned (logit_bias): nothing can be written");
@@ -1312,6 +1324,9 @@ struct serve_session::impl {
                             smp.logprobs(logits.data(), tok, lp);
                         }
                         smp.accept(tok);
+                        if (st_on) {
+                            st_written.push_back(tok);
+                        }
                         ++n_gen;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
                             think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
@@ -1323,9 +1338,9 @@ struct serve_session::impl {
                         }
                         if (opt.stat_every > 0 && n_gen % opt.stat_every == 0) {
                             const double ms = ms_between(t_dec, clk::now());
-                            buf += strf("STAT tok_s=%s ms_tok=%s\n",
+                            buf += strf("STAT tok_s=%s ms_tok=%s",
                                         num(ms > 0.0 ? (double) n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                                        num(ms / (double) n_gen, 3).c_str());
+                                        num(ms / (double) n_gen, 3).c_str()) + kv_stat() + "\n";
                         }
                         emit(buf);
                         if (end_mask[(size_t) tok]) {
@@ -1347,10 +1362,10 @@ struct serve_session::impl {
                         ad.logits     = logits_mode::last;
                         ad.logits_out = &logits;
                         be.append(seq, one, ad);
-                        live.push_back(tok);
+                        cv.written(tok);
                         if (logits.size() != n_vocab || !finite_row()) {
-                            const int64_t at = (int64_t) live.size();
-                            cache_drop();
+                            const int64_t at = (int64_t) cv.live().size();
+                            cv.drop();
                             throw error(strf("non-finite logits (NaN or infinity) at position %lld: the "
                                              "conversation's state was dropped", (long long) at));
                         }
@@ -1368,8 +1383,11 @@ struct serve_session::impl {
             } else {
                 decode_ms = ms_between(t_dec, clk::now());
             }
-            cache_drop();
+            cv.drop();
             finish = "cancel";
+        }
+        if (err.empty() && stopped_by == halt::pause_keep) {
+            cv.keep();  // PAUSE keep: this conversation's state stays for its next turn (7.3)
         }
 
         for (int32_t id : r.stop_ids) {
@@ -1425,6 +1443,7 @@ serve_session::~serve_session() = default;
 int serve_session::run() {
     impl & P = *p_;
     P.say(strf("maya-qwen4moe: session is up (serve, context %lld)", (long long) P.n_ctx));
+    P.cv.load();  // the conversations kept at the last QUIT (7.3): before READY, so the start time covers it
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
@@ -1436,8 +1455,30 @@ int serve_session::run() {
     }
 
     P.in.tie(nullptr);  // the reader must not flush `out` behind the worker's back
+    std::thread wd;
+    if (P.opt.watchdog_s > 0.0) {
+        wd = std::thread([&P] { P.watchdog_main(); });
+    }
     std::thread rd(reader_main, P.ch, &P.in);
-    const int rc = P.work();
+    auto wd_end = [&] {
+        if (wd.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(P.wd_m);
+                P.wd_stop = true;
+            }
+            P.wd_cv.notify_all();
+            wd.join();
+        }
+    };
+    int rc = 0;
+    try {
+        rc = P.work();
+    } catch (...) {
+        wd_end();
+        throw;
+    }
+    wd_end();
+    P.cv.save();  // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
     if (P.ch->reader_done.load() || !P.out_broken) {
         rd.join();
     } else {

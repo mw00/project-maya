@@ -3603,7 +3603,14 @@ class Service:
 
     def _restart_with(self, n: int):
         if hasattr(self.engine, "set_context"):
-            self.engine.stop()
+            # QUIT, not a kill: an engine writes what it keeps (its conversations) before the restart (PROTOCOL 1.1)
+            proc = getattr(self.engine, "proc", None)
+            if proc is not None and proc.poll() is not None:
+                pass                                     # (it has ended already: a failed start, nothing to QUIT)
+            elif hasattr(self.engine, "close"):
+                self.engine.close()
+            else:
+                self.engine.stop()
             self.engine.set_context(n)
             self.engine.restart()
         else:                                            # the mock engine: nothing to start

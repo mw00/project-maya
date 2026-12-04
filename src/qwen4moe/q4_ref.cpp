@@ -318,7 +318,7 @@ struct reader {
     size_t          n;
     size_t          off = 0;
     void bytes(void * dst, size_t k) {
-        if (off + k > n) {
+        if (k > n - off) {
             throw error("sequence state: truncated data");
         }
         if (k != 0) {  // an empty vector's data() may be null: memcpy(nullptr, ..., 0) is undefined
@@ -340,6 +340,9 @@ struct reader {
         const uint64_t k = u64();
         if (k != expect) {
             throw error("sequence state: a buffer has an unexpected size");
+        }
+        if (k > (n - off) / sizeof(float)) {  // before the allocation: a cut or damaged record must not ask for it
+            throw error("sequence state: truncated data");
         }
         v.resize((size_t) k);
         bytes(v.data(), (size_t) k * sizeof(float));
@@ -432,6 +435,7 @@ struct ref_engine::impl {
     void mtp_ubatch(seq_state & st, const ubatch & ub, const float * h_in, float * logits, float * h_out);
 
     void truncate_mem(block_mem & mem, int64_t n_keep) const;
+    uint64_t fixed_read(const void * data, size_t n_bytes, seq_state * st) const;
 };
 
 ref_engine::impl::impl(const model & mdl, const ref_options & o)
@@ -2256,6 +2260,122 @@ void ref_engine::seq_load(int32_t seq, const void * data, size_t n_bytes) {
         throw error("sequence state: trailing bytes");
     }
     *P.seqs[(size_t) seq] = std::move(st);
+}
+
+// --- the uncuttable part alone (a restore point) ---------------------------------------------------------------
+// Layout, little-endian: u32 magic "Q4RF", u32 version, the twelve u64 of the geometry and the u32 MTP flag as in the
+// whole state above, u64 n (the inputs it was saved at), u32 linear layers, per layer {u64 count, floats conv; u64
+// count, floats S}, {u64 count, floats} the PLE convolution window, {u64 count, floats} the last hidden state.
+
+namespace {
+constexpr uint32_t k_fixed_magic   = 0x46523451u;  // "Q4RF"
+constexpr uint32_t k_fixed_version = 1;
+}  // namespace
+
+std::vector<uint8_t> ref_engine::seq_save_fixed(int32_t seq) const {
+    const impl &      P  = *p_;
+    const seq_state & st = P.get(seq);
+
+    std::vector<uint8_t> out;
+    size_t               n_f = st.ple_conv.size() + st.last_h.size();
+    for (const gdn_state & g : st.gdn) {
+        n_f += g.conv.size() + g.ssm.size();
+    }
+    out.reserve(128 + 16 * st.gdn.size() + n_f * sizeof(float));
+    writer w{out};
+    w.u32(k_fixed_magic);
+    w.u32(k_fixed_version);
+    for (uint64_t g : {(uint64_t) P.n_embd, (uint64_t) P.hc, (uint64_t) P.n_layer, (uint64_t) P.n_attn_slots,
+                       (uint64_t) P.n_gdn_slots, (uint64_t) P.idx_dim, (uint64_t) P.kpool, (uint64_t) P.cd,
+                       (uint64_t) P.d_conv, (uint64_t) P.Hv, (uint64_t) P.S, (uint64_t) P.ple_hist}) {
+        w.u64(g);
+    }
+    w.u32(P.mtp_ok ? 1u : 0u);
+    w.u64((uint64_t) st.trunk.cells.size());
+    w.u32((uint32_t) st.gdn.size());
+    for (const gdn_state & g : st.gdn) {
+        w.vec(g.conv);
+        w.vec(g.ssm);
+    }
+    w.vec(st.ple_conv);
+    w.vec(st.last_h);
+    return out;
+}
+
+namespace {
+
+// reads the header of a "Q4RF" record up to n; the reader is left at the layer count
+template <class Impl> uint64_t fixed_header(const Impl & P, reader & r) {
+    if (r.u32() != k_fixed_magic) {
+        throw error("restore point: not a restore point of this engine");
+    }
+    if (r.u32() != k_fixed_version) {
+        throw error("restore point: unsupported version");
+    }
+    const uint64_t geo[] = {(uint64_t) P.n_embd, (uint64_t) P.hc,  (uint64_t) P.n_layer, (uint64_t) P.n_attn_slots,
+                            (uint64_t) P.n_gdn_slots, (uint64_t) P.idx_dim, (uint64_t) P.kpool, (uint64_t) P.cd,
+                            (uint64_t) P.d_conv, (uint64_t) P.Hv, (uint64_t) P.S, (uint64_t) P.ple_hist};
+    for (uint64_t g : geo) {
+        if (r.u64() != g) {
+            throw error("restore point: saved for a model of another geometry");
+        }
+    }
+    if (r.u32() != (P.mtp_ok ? 1u : 0u)) {
+        throw error("restore point: saved with the MTP block " + std::string(P.mtp_ok ? "off" : "on"));
+    }
+    return r.u64();
+}
+
+}  // namespace
+
+int64_t ref_engine::fixed_n_tokens(const void * data, size_t n_bytes) const {
+    return (int64_t) p_->fixed_read(data, n_bytes, nullptr);
+}
+
+// Reads and checks a "Q4RF" record whole; with st, moves its part into st (after the last check).
+uint64_t ref_engine::impl::fixed_read(const void * data, size_t n_bytes, seq_state * st) const {
+    if (data == nullptr) {
+        throw error("restore point: no data");
+    }
+    reader         r{(const uint8_t *) data, n_bytes};
+    const uint64_t n = fixed_header(*this, r);
+    if (n > (uint64_t) std::numeric_limits<int32_t>::max()) {
+        throw error("restore point: an impossible length");
+    }
+    if (st != nullptr && n > (uint64_t) st->trunk.cells.size()) {
+        throw error("restore point: saved at " + std::to_string(n) + " inputs, the sequence holds " +
+                    std::to_string(st->trunk.cells.size()));
+    }
+    std::vector<gdn_state> gdn((size_t) n_gdn_slots);
+    vecf                   ple, last;
+    if (r.u32() != (uint32_t) n_gdn_slots) {
+        throw error("restore point: unexpected number of linear-attention layers");
+    }
+    for (gdn_state & g : gdn) {
+        r.vec(g.conv, (uint64_t) (cd * (d_conv - 1)));
+        r.vec(g.ssm, (uint64_t) (Hv * S * S));
+    }
+    r.vec(ple, (uint64_t) (hc_dim * ple_hist));
+    r.vec(last, (uint64_t) hc_dim);
+    if (r.off != r.n) {
+        throw error("restore point: trailing bytes");
+    }
+    if (st != nullptr) {
+        st->gdn.swap(gdn);
+        st->ple_conv.swap(ple);
+        st->last_h.swap(last);
+    }
+    return n;
+}
+
+void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
+    impl &         P  = *p_;
+    seq_state &    st = P.get(seq);
+    const uint64_t n  = P.fixed_read(data, n_bytes, &st);
+    P.truncate_mem(st.trunk, (int64_t) n);
+    if (P.mtp_ok) {
+        P.truncate_mem(st.mtp, (int64_t) n);  // one cell per target input
+    }
 }
 
 void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) {

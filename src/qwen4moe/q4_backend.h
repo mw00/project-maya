@@ -20,8 +20,14 @@
 // as the target still holds the same first `pos` inputs as the sequence the point was taken from. The backend checks
 // what it can (the target holds at least `pos` inputs; a backend may check more), the caller guarantees the rest: the
 // engine keeps the token history of what it put in each sequence and frees a point once the inputs it was taken over
-// are cut away. A point costs the uncuttable part only (fixed in size, whatever the length) on the GPU backends; the
-// CPU reference keeps its whole sequence state in one (see make_cpu_backend).
+// are cut away. A point costs the uncuttable part only (fixed in size, whatever the length), on every backend.
+// An append that throws has freed the points it took on the way.
+//
+// STATE AS BYTES (optional: state_io()). seq_write / seq_read turn a whole sequence state into bytes and back,
+// rp_write / rp_read a restore point: what kept conversations on disk are made of (q4_convo). The layout is
+// docs/qwen4moe/STATE.md's, the same for every backend that stores the same K/V type, so a file written on one
+// start loads on the next. A read checks everything it can before it changes anything, and throws on bytes that are
+// damaged, cut short or another model's: it never trusts a length it has not checked against the bytes it has.
 //
 // THREADS. One thread at a time drives a backend (the engine's worker); no call is safe against another call. A
 // backend may use its own threads inside a call, and calls its progress callback on the calling thread.
@@ -171,6 +177,45 @@ class backend {
         out.clear();
         return 0;
     }
+
+    // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------
+    // True when the four calls below work.
+    virtual bool state_io() const { return false; }
+    // Appends seq's whole state (both parts) to out.
+    virtual void seq_write(int32_t seq, std::vector<uint8_t> & out) const {
+        (void) seq;
+        (void) out;
+        throw error("this backend does not write a sequence's state to bytes");
+    }
+    // seq (an existing sequence) becomes the state the bytes hold. Throws, leaving seq as it was, on bytes that are
+    // damaged, cut short, another model's or another K/V type's, or that hold more than n_ctx inputs.
+    virtual void seq_read(int32_t seq, const uint8_t * data, size_t n) {
+        (void) seq;
+        (void) data;
+        (void) n;
+        throw error("this backend does not read a sequence's state from bytes");
+    }
+    // Appends a restore point to out.
+    virtual void rp_write(int32_t rp, std::vector<uint8_t> & out) const {
+        (void) rp;
+        (void) out;
+        throw error("this backend does not write a restore point to bytes");
+    }
+    // A new restore point from bytes (rp_free it as any other). Throws on bytes that are damaged or another model's.
+    // It belongs to the sequence it was written from: the caller restores it only onto a sequence that holds that
+    // sequence's first `pos` inputs (one loaded with seq_read from the same file).
+    virtual restore_point rp_read(const uint8_t * data, size_t n) {
+        (void) data;
+        (void) n;
+        throw error("this backend does not read a restore point from bytes");
+    }
+
+    // What a restore point taken at length `pos` will hold, for a caller that makes room before it asks for one
+    // (append_options::snap_at takes the points inside the call). Default: the uncuttable part.
+    virtual uint64_t rp_bytes_at(int64_t pos) const {
+        (void) pos;
+        return memory().state_per_seq;
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------
@@ -184,8 +229,8 @@ struct cpu_backend_options {
 };
 
 // The FP32 CPU reference (q4_ref) as a backend: the correctness baseline, slow on a big model. Its restore points
-// hold the whole sequence state (q4_ref's seq_save: K/V included), so one costs as much as the sequence at that
-// length; keep few. The model must outlive the backend. Throws q4::error when the model cannot run on it.
+// hold the uncuttable part (q4_ref's seq_save_fixed); seq_restore cuts the K/V back and puts that part in. It writes
+// its state to bytes (state_io). The model must outlive the backend. Throws q4::error when the model cannot run on it.
 std::unique_ptr<backend> make_cpu_backend(const model & m, const cpu_backend_options & opt);
 
 }  // namespace q4

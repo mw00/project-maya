@@ -1,14 +1,17 @@
 // Project Maya - qwen4moe
 //
 // The FP32 CPU reference engine (q4_ref) behind the backend interface (q4_backend.h). This file adapts calls; the
-// arithmetic is q4_ref's. Restore points are q4_ref's seq_save bytes: the whole sequence state at that length (the
-// reference has no call that cuts a sequence back, so a point keeps the K/V too, and costs what the sequence did).
+// arithmetic is q4_ref's. A restore point is q4_ref's seq_save_fixed bytes: the uncuttable part of the state (the
+// DeltaNet states and convolution windows, the PLE window, the last hidden state), fixed in size. seq_restore cuts the
+// sequence back (seq_cut_load: cells, K/V, indexer keys, the MTP block's too) and puts that part in. The state as
+// bytes (docs/qwen4moe/STATE.md) is q4_ref's seq_save for a sequence and those same bytes for a restore point.
 
 #include "q4_backend.h"
 #include "q4_model.h"
 #include "q4_ref.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
@@ -61,22 +64,36 @@ class cpu_backend final : public backend {
         info_.description   = strf("CPU, the FP32 reference (q4_ref), %d threads, micro-batches of %u%s",
                                    info_.n_threads, opt.n_ubatch, info_.mtp ? ", MTP block on" : "");
 
-        // sizes, for the start lines (the reference keeps everything in FP32)
-        uint64_t state = 0, kv = 0;
+        // sizes, for the start lines and the budgets (the reference keeps everything in FP32). One input adds its
+        // cell and, per attention layer, K and V, the raw indexer key and 1 / kpool of a pooled key; with the MTP
+        // block on, that block's cell and caches too.
+        uint64_t state = 0, n_recr = 0;
+        auto attn = [&](uint32_t il) {
+            per_input_ += 4 * 2ull * hp.n_embd_kv(il);
+            if (hp.is_qsa(il)) {
+                per_input_ += 4ull * hp.indexer_head_size;
+                per_pool_ += 4ull * hp.indexer_head_size;
+            }
+        };
+        per_input_ = 16;
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             if (hp.is_recr[il]) {
                 state += hp.gdn_conv_state_floats() + hp.gdn_ssm_state_floats();
+                ++n_recr;
             } else {
-                kv += 2ull * hp.n_embd_kv(il);
-                if (hp.is_qsa(il)) {
-                    kv += hp.indexer_head_size;  // the raw indexer key (its pooled keys add 1 / kpool of that)
-                }
+                attn(il);
             }
         }
+        if (info_.mtp) {
+            per_input_ += 16;
+            attn(hp.n_layer);
+        }
+        kpool_ = std::max<uint32_t>(1, hp.kpool);
         state += hp.ple_state_floats() + hp.hc_dim();  // the PLE history and the last hidden state
         mem_.weights       = m.file().data_bytes();
         mem_.state_per_seq = 4 * state;
-        mem_.kv_per_input  = 4 * kv + 16;  // + the cell (token, position)
+        mem_.kv_per_input  = per_input_ + (per_pool_ + kpool_ - 1) / kpool_;
+        rp_bytes_          = 136 + 16 * n_recr + 4 * state;  // q4_ref's "Q4RF" record: its header and counts
     }
 
     const backend_info & info() const override { return info_; }
@@ -85,7 +102,8 @@ class cpu_backend final : public backend {
         backend_memory r = mem_;
         r.sequences      = 0;
         for (int32_t s : live_) {
-            r.sequences += mem_.state_per_seq + (uint64_t) ref_.seq_n_tokens(s) * mem_.kv_per_input;
+            const uint64_t n = (uint64_t) ref_.seq_n_tokens(s);
+            r.sequences += mem_.state_per_seq + n * per_input_ + (n / kpool_) * per_pool_;
         }
         r.restore_points = 0;
         for (const auto & kv : rps_) {
@@ -170,6 +188,19 @@ class cpu_backend final : public backend {
         size_t        si   = 0;
         int64_t       done = 0;
         rows_.clear();
+        // a call that fails part way keeps none of the points it took (nobody would hold their ids)
+        struct snap_guard {
+            cpu_backend &   be;
+            append_result & r;
+            bool            armed = true;
+            ~snap_guard() {
+                if (armed) {
+                    for (const restore_point & p : r.snaps) {
+                        be.rps_.erase(p.id);
+                    }
+                }
+            }
+        } guard{*this, r};
         while (done < in.n) {
             int64_t end = std::min(in.n, done + step);
             if (si < opt.snap_at.size()) {
@@ -214,6 +245,7 @@ class cpu_backend final : public backend {
         if (done == in.n && opt.logits_out && opt.logits != logits_mode::none) {
             opt.logits_out->swap(rows_);
         }
+        guard.armed = false;
         return r;
     }
 
@@ -226,7 +258,12 @@ class cpu_backend final : public backend {
         const int32_t id = next_rp_++;
         rp_data &     d  = rps_[id];
         d.pos            = len;
-        d.bytes          = ref_.seq_save(seq);
+        try {
+            d.bytes = ref_.seq_save_fixed(seq);
+        } catch (...) {
+            rps_.erase(id);
+            throw;
+        }
         return restore_point{id, len, (uint64_t) d.bytes.size()};
     }
 
@@ -243,7 +280,63 @@ class cpu_backend final : public backend {
             throw error(strf("restore point %d is at %lld, the sequence holds %lld inputs", rp,
                              (long long) it->second.pos, (long long) len));
         }
-        ref_.seq_load(seq, it->second.bytes.data(), it->second.bytes.size());
+        ref_.seq_cut_load(seq, it->second.bytes.data(), it->second.bytes.size());
+    }
+
+    uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
+
+    // --- state as bytes ---------------------------------------------------------------------------------------
+    bool state_io() const override { return true; }
+
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        need(seq);
+        const std::vector<uint8_t> b = ref_.seq_save(seq);
+        out.insert(out.end(), b.begin(), b.end());
+    }
+
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        need(seq);
+        // into a spare sequence first: the length is known only once the bytes are read, and seq must stay as it
+        // was when they are refused
+        const int32_t tmp = ref_.seq_new();
+        try {
+            ref_.seq_load(tmp, data, n);
+            const int64_t len = ref_.seq_n_tokens(tmp);
+            if (len > opt_.n_ctx) {
+                throw error(strf("sequence state: it holds %lld inputs; the context holds %lld", (long long) len,
+                                 (long long) opt_.n_ctx));
+            }
+            // the next token takes the position after the last: keep room for a whole context of them
+            if ((int64_t) ref_.seq_pos_max(tmp) > (int64_t) INT32_MAX - opt_.n_ctx - 1) {
+                throw error("sequence state: a position past the range");
+            }
+            ref_.seq_copy(tmp, seq);
+        } catch (...) {
+            ref_.seq_free(tmp);
+            throw;
+        }
+        ref_.seq_free(tmp);
+    }
+
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error(strf("no restore point %d", rp));
+        }
+        out.insert(out.end(), it->second.bytes.begin(), it->second.bytes.end());
+    }
+
+    restore_point rp_read(const uint8_t * data, size_t n) override {
+        const int64_t pos = ref_.fixed_n_tokens(data, n);  // (walks the bytes whole: every size is checked now)
+        if (pos <= 0 || pos > opt_.n_ctx) {
+            throw error(strf("restore point: at %lld inputs; the context holds %lld", (long long) pos,
+                             (long long) opt_.n_ctx));
+        }
+        const int32_t id = next_rp_++;
+        rp_data &     d  = rps_[id];
+        d.pos            = pos;
+        d.bytes.assign(data, data + n);
+        return restore_point{id, pos, (uint64_t) n};
     }
 
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
@@ -278,6 +371,10 @@ class cpu_backend final : public backend {
     std::map<int32_t, rp_data> rps_;
     int32_t                    next_rp_ = 0;
     std::vector<float>         rows_;
+    uint64_t                   per_input_ = 0;  // bytes an input adds, without the pooled keys
+    uint64_t                   per_pool_  = 0;  // bytes a completed k-pool block adds
+    uint32_t                   kpool_     = 1;
+    uint64_t                   rp_bytes_  = 0;  // what a restore point holds
 };
 
 }  // namespace
