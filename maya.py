@@ -8057,7 +8057,10 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     except RuntimeError as e:                    # (another run that found it quiet in the same second took one first)
         fail(f"this machine is not quiet enough for a speed number: {e}", "run --bench again")
     try:
-        tok = ST.Tokenizer.from_dir(tp)
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
+        tok = load_qwen4_tokenizer(tp)           # Qwen4 (tokenizer.json pre "qwen4"): serve/qwen4_tokenizer.py
+        if tok is None:
+            tok = ST.Tokenizer.from_dir(tp)
         ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else 32768
         fmt = bench_chat(config_family(cfg), tp)   # (each family's own chat format, thinking off - #416, #549)
         chats = [tok.encode(fmt(q), parse_special=True) for q in BENCH_TOPICS]

@@ -10,11 +10,14 @@ piece (special tokens rendered and not) and a digest of llama_detokenize (remove
 ids of every text and on random id sequences.  Also: round trips, the incremental decoder, plain spans, the regex
 scan against the exact partition, the BPE against a plain reference, the piece cache, the clean-up passes, the
 loaders (GGUF; Hugging Face directory with tokenizer-compat/, read as gguf-py's SpecialVocab reads it; pack
-directory) and load_tokenizer's routing."""
+directory) and load_tokenizer's routing.  Opt-in (MAYA_QWEN4_GGUF: the first part of a Qwen4-35B-A3B GGUF): the
+real vocabulary against llama.cpp's answers for it in tests/qwen4moe/real_oracle/tokenize.json."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import random
 import re
 import struct
@@ -24,8 +27,6 @@ import time
 import unicodedata
 import unittest
 from pathlib import Path
-
-import regex
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -207,7 +208,7 @@ class GoldenTests(unittest.TestCase):
             self.assertEqual(lv["eog"], tok.eog_ids, name)
             self.assertEqual((lv["add_bos"], lv["add_eos"]), (tok.add_bos, tok.add_eos), name)
             for kind, want in lv["ids"].items():
-                got, want = tok.ids.get(kind), (None if want < 0 else want)
+                got, want = tok.special_by_kind.get(kind), (None if want < 0 else want)
                 if kind == "eot" and got != want:
                     # several end-of-turn texts in one vocabulary (edge: <|im_end|> and <|end|>): llama.cpp takes the
                     # first its hash map yields, this module the first in llama.cpp's list; both end generation
@@ -269,14 +270,14 @@ class GoldenTests(unittest.TestCase):
         for name in ("qwen4", "qwen35", "qwen4-clean"):
             tok = self.toks[name]
             self.assertIsNotNone(tok._special_re)
-            self.assertIsNotNone(tok._always_re)
+            self.assertIsNotNone(tok._finder[False])
             for text in self.g["texts"]:
                 for ps in (True, False):
                     self.assertEqual(tok._encode_text(text, ps, (), exact=True),
                                      tok._encode_text(text, ps, (), exact=False), text)
         for name in ("edge", "edge35", "edge-first"):     # <ov / vlap> overlap: no scan, the partition runs
             self.assertIsNone(self.toks[name]._special_re)
-            self.assertIsNone(self.toks[name]._always_re)
+            self.assertIsNone(self.toks[name]._finder[False])
 
     def test_prompt_memo_loop(self):
         """serve/server.py PromptMemo: special tokens by `_special_re` left to right, the text between by
@@ -319,7 +320,7 @@ class SpecialTokenTests(unittest.TestCase):
         self.assertEqual((tok.bos_id, tok.eos_id, tok.eot_id, tok.pad_id, tok.add_bos, tok.add_eos),
                          (556, 558, 558, 556, False, False))
         self.assertEqual({"bos": 556, "eos": 558, "eot": 558, "pad": 556, "fim_pre": 572, "fim_suf": 574,
-                          "fim_mid": 573, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577}, tok.ids)
+                          "fim_mid": 573, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577}, tok.special_by_kind)
         self.assertEqual((False, False, None), (tok.clean_spaces, tok.add_space_prefix, tok.prepend_scheme))
         self.assertEqual(tok.token_types[570], Q.TYPE_USER_DEFINED)
         self.assertEqual(len(tok.token_types), len(tok))
@@ -354,7 +355,7 @@ class SpecialTokenTests(unittest.TestCase):
         e = self.edge
         self.assertEqual(e.vocab["<|im_end|>"], e.eot_id)
         self.assertIn(e.vocab["<|end|>"], e.eog_ids)
-        self.assertEqual(e.vocab["<|fim_prefix|>"], e.ids["fim_pre"])
+        self.assertEqual(e.vocab["<|fim_prefix|>"], e.special_by_kind["fim_pre"])
         v = self.g["vocabularies"]["edge"]
         named = build(v, meta={"tokenizer.ggml.eot_token_id": v["tokens"].index("<|end|>")})
         self.assertEqual(named.vocab["<|end|>"], named.eot_id)
@@ -412,12 +413,12 @@ class SpecialTokenTests(unittest.TestCase):
                              for _ in range(rng.randint(2, 4))})
             rng.shuffle(specials)
             tok = vocab(specials)
-            scan = re.compile("|".join(re.escape(t) for t, _ in tok._specials_all))
+            scan = re.compile("|".join(re.escape(t) for t, _ in tok._partition[True]))
             differs = False
             for _ in range(40):
                 text = "".join(rng.choice(specials + ["a", "b", "é"]) for _ in range(rng.randint(1, 6)))
                 exact = tok._encode_text(text, False, (), exact=True)
-                differs |= tok._encode_matching(text, scan) != exact
+                differs |= tok._encode_scan(text, scan) != exact
                 self.assertEqual(exact, tok.encode(text), text)
             if differs:
                 n_differ += 1
@@ -548,7 +549,7 @@ class BpeTests(unittest.TestCase):
         alphabet = sorted({c for m in tok.merges for c in m if c != " "})
         for _ in range(3000):
             word = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 16)))
-            self.assertEqual(reference_bpe(tok, word), tok._bpe(word), word)
+            self.assertEqual(reference_bpe(tok, word), tok._bpe_session(word), word)
 
     def test_synthetic_merges(self):
         """Random merge lists - duplicates, results outside the vocabulary, lines without a space, ranks that
@@ -868,6 +869,66 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(sw.encode(" x. 's", True), back.encode(" x. 's", True))
 
 
+# llama.cpp's whitespace (unicode_set_whitespace, c1ba741d)
+LLAMA_WHITESPACE = frozenset([0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028,
+                              0x2029, 0x202F, 0x205F, 0x3000])
+
+
+def llama_split(text: str) -> list[str]:
+    """unicode_regex_split_custom_qwen35 (llama.cpp c1ba741d, src/unicode.cpp) transcribed step by step, the flags
+    from the module's table: the pieces of one raw run.  Only ASCII capitals lower to the contraction letters in
+    llama.cpp's lowercase map (unicode_tolower)."""
+    cps = [ord(c) for c in text]
+    n = len(cps)
+
+    def flags(i):       # (letter, mark, number, whitespace); nothing past the end
+        if i >= n:
+            return False, False, False, False
+        cls = Q.class_of(cps[i])
+        return cls == 1, cls == 2, cls == 3, cps[i] in LLAMA_WHITESPACE
+
+    def lower(i):
+        return chr(cps[i] + 32 if 0x41 <= cps[i] <= 0x5A else cps[i])
+
+    pieces, last, pos = [], 0, 0
+    while pos < n:
+        c = cps[pos]
+        letter, mark, number, _ = flags(pos)
+        if c == 0x27 and pos + 1 < n and lower(pos + 1) in "stmd":
+            end = pos + 2
+        elif c == 0x27 and pos + 2 < n and lower(pos + 1) + lower(pos + 2) in ("re", "ve", "ll"):
+            end = pos + 3
+        elif c not in (0x0A, 0x0D) and not number and (letter or mark or any(flags(pos + 1)[:2])):
+            end = pos + 1
+            while any(flags(end)[:2]):
+                end += 1
+        elif number:
+            end = pos + 1
+        elif not any(flags(pos + 1) if c == 0x20 else flags(pos)):
+            end = pos + (c == 0x20)
+            while end < n and not any(flags(end)):
+                end += 1
+            while end < n and cps[end] in (0x0A, 0x0D):
+                end += 1
+        else:
+            spaces, after_newline = 0, 0
+            while flags(pos + spaces)[3]:
+                if cps[pos + spaces] in (0x0A, 0x0D):
+                    after_newline = pos + spaces + 1
+                spaces += 1
+            if after_newline:
+                end = after_newline
+            elif spaces > 1 and pos + spaces < n:
+                end = pos + spaces - 1
+            else:
+                end = pos + max(spaces, 1)
+        if end > last:
+            pieces.append(text[last:end])
+            last = end
+        pos = end
+    return pieces
+
+
 class UnicodeTests(unittest.TestCase):
 
     def test_split_covers_text(self):
@@ -876,7 +937,51 @@ class UnicodeTests(unittest.TestCase):
             text = "".join(chr(rng.choice([rng.randrange(0x20, 0x80), rng.randrange(0x80, 0x3000),
                                            rng.randrange(0x3000, 0x30000), 0x0A, 0x0D, 0x09]))
                            for _ in range(rng.randint(1, 30)))
-            self.assertEqual(text, "".join(Q._SPLIT_RE.findall(text)))
+            self.assertEqual(text, "".join(Q._split(text)))
+
+    def test_split_is_llama_cpp_split(self):
+        """The re split against llama.cpp's own loop, transcribed: the goldens' texts and random text over the whole
+        code space (above U+FFFF, unassigned, surrogates, the whitespace and contraction corners)."""
+        texts = list(load_goldens()["texts"])
+        rng = random.Random(15)
+        corners = [0x09, 0x0A, 0x0D, 0x20, 0x20, 0x27, 0x27, 0x85, 0xA0, 0x3000, 0x2028, 0x200A, 0x1680, 0x73, 0x53,
+                   0x74, 0x6C, 0x4C, 0x72, 0x65, 0x76, 0x6D, 0x64, 0x31, 0x0300, 0x0660, 0xD800, 0xFFFD, 0x1F600]
+        for _ in range(3000):
+            texts.append("".join(chr(rng.choice([rng.randrange(0x20, 0x80), rng.randrange(0x80, 0x800),
+                                                 rng.randrange(0x800, 0x10000), rng.randrange(0x10000, 0x110000),
+                                                 rng.randrange(0x10000, 0x20000), rng.choice(corners)]))
+                                 for _ in range(rng.randint(1, 32))))
+        for text in texts:
+            self.assertEqual(llama_split(text), Q._split(text), ascii(text))
+
+    def test_classes_are_the_table(self):
+        """Each re class holds exactly the table's code points of its classes below U+10000 (every one tried)."""
+        runs = Q.lmn_runs()
+        every = "".join(map(chr, range(0x10000)))
+        for classes in ((1,), (2,), (3,), (1, 2), (1, 3), (1, 2, 3)):
+            want = {chr(cp) for a, b, cls in runs if cls in classes for cp in range(a, min(b, 0x10000))}
+            self.assertEqual(want, set(re.findall("[" + Q._bmp_ranges(classes) + "]", every)), classes)
+
+    def test_stand_ins_above_the_bmp(self):
+        """A character above U+FFFF meets the split as a stand-in of its own class: every run there, both ends."""
+        rng = random.Random(4)
+        for a, b, cls in Q.lmn_runs():
+            if b <= 0x10000:
+                continue
+            a = max(a, 0x10000)
+            for cp in {a, b - 1, rng.randrange(a, b)}:
+                stand_in = Q._ABOVE_BMP.sub(Q._stand_ins, chr(cp))
+                self.assertEqual((1, cls), (len(stand_in), Q.class_of(ord(stand_in))), hex(cp))
+        text = "a\U00010400\U0001d7ce \U0001f600x\U000e0100"   # letter, number, emoji, variation selector (a mark)
+        self.assertEqual(["a\U00010400", "\U0001d7ce", " \U0001f600", "x\U000e0100"], Q._split(text))
+
+    def test_standard_library_only(self):
+        """The module imports nothing outside the standard library (its classes come from its own table)."""
+        tree = ast.parse((ROOT / "serve" / "qwen4_tokenizer.py").read_text(encoding="utf-8"))
+        names = {a.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for a in node.names}
+        names |= {node.module.split(".")[0] for node in ast.walk(tree)
+                  if isinstance(node, ast.ImportFrom) and node.module and not node.level}
+        self.assertEqual(set(), names - set(sys.stdlib_module_names))
 
     @unittest.skipUnless(unicodedata.unidata_version == "15.1.0", "needs Python's Unicode 15.1 tables (3.13)")
     def test_table_is_unicode_15_1(self):
@@ -885,18 +990,43 @@ class UnicodeTests(unittest.TestCase):
             for cp in (a, b - 1, (a + b) // 2):
                 self.assertEqual(cls, cls_of.get(unicodedata.category(chr(cp))[0], 0), hex(cp))
 
-    def test_class_fix(self):
-        chars, fix = Q.class_fix()
-        runs = Q.lmn_runs()
-        starts = [a for a, _, _ in runs]
-        pat = {1: r"\p{L}", 2: r"\p{M}", 3: r"\p{N}"}
-        import bisect
-        for cp, stand_in in list(fix.items())[:: max(1, len(fix) // 500)]:
-            cls = runs[bisect.bisect_right(starts, cp) - 1][2]
-            self.assertTrue(cls == 0 or not regex.match(pat[cls], chr(cp)), hex(cp))
-            for c, p in pat.items():
-                self.assertEqual(c == cls, bool(regex.match(p, stand_in)), (hex(cp), c))
-        self.assertEqual(len(chars), len(fix))
+
+REAL_GOLDENS = ROOT / "tests" / "qwen4moe" / "real_oracle" / "tokenize.json"
+REAL_GGUF = os.environ.get("MAYA_QWEN4_GGUF", "")
+
+
+@unittest.skipUnless(REAL_GGUF, "set MAYA_QWEN4_GGUF to the first part of a Qwen4-35B-A3B GGUF (its header suffices)")
+class RealVocabularyTests(unittest.TestCase):
+    """The real 248,320-token vocabulary against llama.cpp's own answers for it (tests/qwen4moe/real_oracle/
+    tokenize.json, written by q4_oracle --tokenize at c1ba741d): every case's ids, pieces and both detokenizations,
+    the special ids, the end-of-generation set and every non-normal token's attribute."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(REAL_GOLDENS, encoding="utf-8") as f:
+            cls.g = json.load(f)
+        cls.tok = Q.Qwen4Tokenizer.from_gguf(REAL_GGUF)
+
+    def test_vocabulary_facts(self):
+        g, tok = self.g, self.tok
+        self.assertEqual(g["n_vocab"], tok.n_vocab)
+        self.assertEqual((g["bos"], g["eos"], g["eot"], g["pad"]), (tok.bos_id, tok.eos_id, tok.eot_id, tok.pad_id))
+        self.assertEqual((g["add_bos"], g["add_eos"]), (tok.add_bos, tok.add_eos))
+        self.assertEqual(g["eog_ids"], tok.eog_ids)
+        want = {s["id"]: s["attr"] for s in g["special_tokens"]}
+        got = {i: a for i, a in enumerate(tok._attrs) if a != Q.ATTR_NORMAL}
+        self.assertEqual(want, got)
+
+    def test_cases(self):
+        tok, bad = self.tok, []
+        for c in self.g["cases"]:
+            ids = tok.encode(c["text"], parse_special=c["parse_special"], add_special=c["add_special"])
+            got = (ids, [tok.token_bytes(i).hex() for i in ids], tok.detokenize(c["ids"], False, True).hex(),
+                   tok.detokenize(c["ids"], False, False).hex())
+            if got != (c["ids"], c["pieces_hex"], c["detok_hex"], c["detok_no_special_hex"]):
+                bad.append((c["text"][:60], c["add_special"], c["parse_special"]))
+        self.assertEqual([], bad)
+        self.assertGreaterEqual(len(self.g["cases"]), 100)
 
 
 if __name__ == "__main__":

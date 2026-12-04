@@ -51,10 +51,15 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import q4gguf as G  # noqa: E402
 
-DEFAULT_LLAMA = Path(os.environ.get("LLAMA_CPP_DIR", "/home/user/ggml-org/llama.cpp"))
+DEFAULT_LLAMA = Path(os.environ.get("LLAMA_CPP_DIR") or Path.home() / "ggml-org" / "llama.cpp")
 DEFAULT_GGUF = ROOT / "bench" / "qwen4moe" / "q4tiny-full.gguf"
 DEFAULT_OUT = ROOT / "tests" / "qwen4moe" / "tokenizer" / "goldens.json"
 SEED = 20261204
+# 24 code points a later Unicode (16, 17) gives a letter, mark or number class that llama.cpp's Unicode 15.1 tables do
+# not: a sample taken once with a Unicode 17 classifier, kept fixed so that the texts stay the same
+NEWER_UNICODE = tuple(map(chr, (0x0558, 0x134DF, 0x13873, 0x13C07, 0x13F9B, 0x1432F, 0x18F87, 0x323DE, 0x32772,
+                                0x32B06, 0x32E9A, 0x3322E, 0x3D148, 0x3D4DC, 0x3D870, 0x3DC04, 0x3DF98, 0x3E32C,
+                                0x3E6C0, 0x3EA54, 0x3EDE8, 0x3F17C, 0x3F510, 0x3F8A4)))
 
 # GPT-2 byte-level map (to name tokens by the bytes they stand for)
 _KEEP = set(range(0x21, 0x7F)) | set(range(0xA1, 0xAD)) | set(range(0xAE, 0x100))
@@ -487,15 +492,7 @@ def main() -> int:
     edge, edge_notes = edge_vocab(base)
     specials = [t for t, ty in zip(base["tokens"], base["token_type"]) if ty in (3, 4)]
     extra = ["hello", "world", "Hello", "Worlds", "中文", "the", "zzz", "qqq"]
-    fix_chars = []
-    try:
-        sys.path.insert(0, str(ROOT / "serve"))
-        import qwen4_tokenizer as QT
-        chars, _ = QT.class_fix()
-        fix_chars = sorted(chars)[:: max(1, len(chars) // 24)][:24]
-    except ImportError:
-        pass
-    strings = texts(specials, extra, fix_chars)
+    strings = texts(specials, extra, list(NEWER_UNICODE))
     sha = hashlib.sha256(a.gguf.read_bytes()).hexdigest()
     seqs = {"qwen4": detok_sequences(base, 240, SEED + 1), "edge": detok_sequences(edge, 240, SEED + 2)}
     golden = {

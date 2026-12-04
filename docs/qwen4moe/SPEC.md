@@ -792,14 +792,15 @@ pre-tokenizer with `ignore_merges` on and `clean_spaces` off (vocab.cpp:2585-258
    2. A code point that is not CR, LF or a number, when it is a letter or mark or is followed by a letter or mark:
       it and the whole following run of letters and marks.
    3. A number: that one code point.
-   4. An optional space followed by a run of code points that are not whitespace, letters, marks or numbers and
-      have a category (unassigned code points stop the run; the first one must have a category), then any
-      following CR and LF code points.
+   4. An optional space followed by a run of code points that are not whitespace, letters, marks or numbers, then
+      any following CR and LF code points. Every code point inside the fragment has a category (an unassigned one
+      is UNDEFINED, unicode-data.cpp), so unassigned code points start and join the run; the `as_uint()` test only
+      stops it at the fragment's end.
    5. A whitespace run that contains CR or LF: up to and including its last CR or LF.
    6. A whitespace run of two or more code points followed by more text in the fragment: the run without its last
       code point.
    7. Any other whitespace run: the whole run.
-   8. Otherwise: one code point.
+   8. Otherwise: one code point (unreachable inside a fragment, by 4).
 3. Each piece is mapped to the GPT-2 byte alphabet (each UTF-8 byte to one code point, unicode.cpp:1581).
 4. `ignore_merges`: a piece that is itself a vocabulary entry becomes that one token (vocab.cpp:739-742).
 5. Otherwise BPE: start from the piece's code points; repeatedly merge the adjacent pair whose concatenation has

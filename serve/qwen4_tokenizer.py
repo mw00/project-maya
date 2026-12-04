@@ -15,9 +15,9 @@ encode(text):
   2. The pre-tokenizer on each raw run: llama.cpp's qwen35 split (src/unicode.cpp), i.e. the regex
          (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}
          | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-     with llama.cpp's own character classes: its Unicode 15.1 letter / mark / number tables (a code point the
-     installed `regex` module classifies differently is mapped to one it classifies as llama.cpp does, for the
-     split only) and its 25 whitespace code points.
+     with llama.cpp's own character classes, written out for the standard library's `re`: \p{L} / \p{M} / \p{N}
+     are the ranges of its Unicode 15.1 letter / mark / number tables (embedded here; a character above U+FFFF is
+     matched through a stand-in of its class) and \s its 25 whitespace code points.
   3. The GPT-2 byte-level map: each UTF-8 byte of a piece becomes one character.
   4. "qwen4" only (ignore_merges): a piece that is a token of the vocabulary is that token, whole.
   5. BPE: merge the adjacent pair of lowest merge rank, the leftmost of equals, until no pair has a rank.  A result
@@ -51,7 +51,6 @@ pack's tokenizer/ directory (from_pack_dir; write_pack_dir writes one).  load_to
 of a "qwen4" source and None for any other, so a caller keeps its existing loader for the other families."""
 from __future__ import annotations
 
-import array
 import base64
 import bisect
 import codecs
@@ -61,12 +60,8 @@ import mmap
 import os
 import re
 import struct
-import sys
-import threading
 import zlib
 from pathlib import Path
-
-import regex
 
 __all__ = ["Qwen4Tokenizer", "IncrementalDecoder", "load_tokenizer", "read_gguf_metadata", "write_pack_dir",
            "tokenizer_pre", "PRE_TYPES"]
@@ -143,15 +138,6 @@ del _b
 
 # llama.cpp's whitespace (unicode_set_whitespace): the 25 White_Space code points
 _WS = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
-# the qwen35 split (unicode_regex_split_custom_qwen35), alternative by alternative
-_SPLIT_RE = regex.compile(
-    r"'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL])"
-    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
-    r"|\p{N}"
-    r"| ?[^" + _WS + r"\p{L}\p{M}\p{N}]+[\r\n]*"
-    r"|[" + _WS + r"]*[\r\n]+"
-    r"|[" + _WS + r"]+(?![^" + _WS + r"])"
-    r"|[" + _WS + r"]+")
 
 # llama.cpp's letter / mark / number classes (src/unicode-data.cpp at c1ba741d, Unicode 15.1): zlib + base85 of
 # varints, one per run of code points: (run length << 2) | class, class 0 = none of them, 1 = L, 2 = M, 3 = N
@@ -197,34 +183,73 @@ def lmn_runs() -> list[tuple[int, int, int]]:
     return runs
 
 
-_FIX = None
-_FIX_LOCK = threading.Lock()
+# The split's classes, for the standard library's re.  re tests a character against the part of a class below U+10000
+# in one step, but against each range above it in turn, for every character the class does not hold; so the classes
+# keep the BMP ranges only, and a character above U+FFFF meets the split as a BMP stand-in of its class (_split).
+_RUNS = lmn_runs()
+_RUN_STARTS = [a for a, _, _ in _RUNS]
+_STAND_INS = ("\uffff", "\u4e00", "\u0300", "\u0660")    # by class: none (a noncharacter), letter, mark, number
 
 
-def class_fix() -> tuple[frozenset, dict]:
-    """The code points the installed `regex` module puts in another letter / mark / number class than llama.cpp's
-    Unicode 15.1 tables (the characters Unicode 16 and 17 added, with a recent `regex`): (their characters, a
-    str.translate map to a stand-in of llama.cpp's class).  Computed once per process (~50 ms)."""
-    global _FIX
-    if _FIX is None:
-        with _FIX_LOCK:
-            if _FIX is None:
-                stand_in = {0: "\uffff", 1: "\u4e00", 2: "\u0300", 3: "\u0660"}   # none, letter, mark, number
-                other = {0: r"[\p{L}\p{M}\p{N}]", 1: r"[^\p{L}]", 2: r"[^\p{M}]", 3: r"[^\p{N}]"}
-                parts: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
-                if array.array("I").itemsize == 4:   # every code point, surrogates too (the fast way)
-                    every = array.array("I", range(0x110000)).tobytes().decode(
-                        "utf-32-le" if sys.byteorder == "little" else "utf-32-be", "surrogatepass")
-                else:
-                    every = "".join(map(chr, range(0x110000)))
-                for a, b, cls in lmn_runs():
-                    parts[cls].append(every[a:b])
-                fix = {}
-                for cls, chunks in parts.items():
-                    for ch in regex.findall(other[cls], "".join(chunks)):
-                        fix[ord(ch)] = stand_in[cls]
-                _FIX = (frozenset(map(chr, fix)), fix)
-    return _FIX
+def class_of(cp: int) -> int:
+    """llama.cpp's class of a code point: 0 none, 1 letter, 2 mark, 3 number."""
+    return _RUNS[bisect.bisect_right(_RUN_STARTS, cp) - 1][2]
+
+
+if [class_of(ord(c)) for c in _STAND_INS] != [0, 1, 2, 3]:
+    raise AssertionError("a stand-in is not of its class")
+
+
+def _bmp_ranges(classes) -> str:
+    """The body of an re character class: the code points below U+10000 whose class is one of `classes`, as
+    \\uXXXX ranges."""
+    spans: list[list[int]] = []
+    for a, b, cls in _RUNS:
+        if a >= 0x10000:
+            break
+        if cls in classes:
+            if spans and spans[-1][1] == a:
+                spans[-1][1] = min(b, 0x10000)
+            else:
+                spans.append([a, min(b, 0x10000)])
+    return "".join(f"\\u{a:04x}" if b - a == 1 else f"\\u{a:04x}-\\u{b - 1:04x}" for a, b in spans)
+
+
+def _split_re():
+    """unicode_regex_split_custom_qwen35, alternative by alternative (\\p{L} etc.: llama.cpp's classes, BMP part)."""
+    letter_number, letter_mark, number, any_class = (_bmp_ranges(c) for c in ((1, 3), (1, 2), (3,), (1, 2, 3)))
+    return re.compile(
+        r"'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL])"
+        r"|[^\r\n" + letter_number + "]?[" + letter_mark + "]+"
+        r"|[" + number + "]"
+        r"| ?[^" + _WS + any_class + r"]+[\r\n]*"
+        r"|[" + _WS + r"]*[\r\n]+"
+        r"|[" + _WS + r"]+(?![^" + _WS + r"])"
+        r"|[" + _WS + r"]+")
+
+
+_SPLIT_RE = _split_re()
+_ABOVE_BMP = re.compile("[\U00010000-\U0010ffff]+")
+
+
+def _stand_ins(m) -> str:
+    """A run of characters above U+FFFF, each as the stand-in of its class (looked up each time: no per-code-point
+    cache, so the process's memory does not grow with the code points its texts hold)."""
+    return "".join([_STAND_INS[class_of(ord(c))] for c in m.group()])
+
+
+def _split(text: str) -> list[str]:
+    """The qwen35 split's pieces of raw text, in order (joined, they are the text)."""
+    if text.isascii():
+        return _SPLIT_RE.findall(text)
+    view = _ABOVE_BMP.sub(_stand_ins, text)       # (the same object back when nothing is above U+FFFF)
+    if view is text:
+        return _SPLIT_RE.findall(text)
+    pieces, at = [], 0
+    for p in _SPLIT_RE.findall(view):             # (the view's pieces have the text's lengths and places)
+        pieces.append(text[at:at + len(p)])
+        at += len(p)
+    return pieces
 
 
 def _llama_cpts(raw: bytes) -> list[int]:
@@ -368,6 +393,14 @@ def _overlapping(texts: list[str]) -> bool:
     return False
 
 
+def _scan_finder(specials):
+    """The regex of Qwen4Tokenizer._encode_scan for `specials` ((text, id), longest first): their texts, escaped, as
+    one alternation tried in that order.  None where that scan would not split as the partition does (a text
+    overlapping another one: _overlapping) or there is nothing to find."""
+    texts = [t for t, _ in specials]
+    return None if not texts or _overlapping(texts) else re.compile("|".join(map(re.escape, texts)))
+
+
 def _merged_spans(plain) -> list[tuple[int, int]]:
     spans = []
     for a, b in sorted((int(a), int(b)) for a, b in plain):
@@ -380,6 +413,12 @@ def _merged_spans(plain) -> list[tuple[int, int]]:
     return spans
 
 
+def _in_spans(spans, starts, i: int) -> bool:
+    """Whether position i lies inside one of the merged `spans` (`starts`: their first positions)."""
+    k = bisect.bisect_right(starts, i) - 1
+    return k >= 0 and i < spans[k][1]
+
+
 class Qwen4Tokenizer:
     """A byte-level BPE vocabulary with the "qwen4" or "qwen35" pre-tokenizer, loaded as llama.cpp loads it.
 
@@ -390,8 +429,8 @@ class Qwen4Tokenizer:
     What the server reads: encode(text, parse_special, plain), decode, token_bytes, special_tokens {text: id},
     special_ids {GGUF key: id, as the source names them}, token_types (after llama.cpp's load-time overrides),
     _special_re / _encode_segment (PromptMemo; _special_re is None where that loop would not give encode's ids),
-    aliases.  Also: eog_ids (the end-of-generation set), bos_id, eos_id, eot_id, pad_id, ids (every special id
-    llama.cpp resolves, by kind), add_bos, add_eos, clean_spaces, chat_template."""
+    aliases.  Also: eog_ids (the end-of-generation set), bos_id, eos_id, eot_id, pad_id, special_by_kind (every
+    special id llama.cpp resolves: bos, eos, eot, fim_pre, ...), add_bos, add_eos, clean_spaces, chat_template."""
 
     CACHE_MAX = 1 << 17   # remembered pieces (pre-tokenizer output -> ids)
 
@@ -494,7 +533,7 @@ class Qwen4Tokenizer:
             eog.discard(eog_text["</s>"])
             attrs[eog_text["</s>"]] = ATTR_NORMAL
         self.eog_ids = sorted(eog)
-        self.ids = {k: v for k, v in ids.items() if v is not None}
+        self.special_by_kind = {k: v for k, v in ids.items() if v is not None}
         self.bos_id, self.eos_id, self.eot_id = ids.get("bos"), ids.get("eos"), ids.get("eot")
         self.pad_id = ids.get("pad")
         self._attrs = attrs
@@ -502,46 +541,40 @@ class Qwen4Tokenizer:
                             TYPE_UNKNOWN if a & ATTR_UNKNOWN else TYPE_UNUSED if a & ATTR_UNUSED else
                             TYPE_NORMAL if a & ATTR_NORMAL else TYPE_UNDEFINED for a in attrs]
 
-        # the special tokens split out of the text (cache_special_tokens): longest in bytes first
+        # the special tokens split out of the text (cache_special_tokens), longest in bytes first, by parse_special:
+        # True all of them, False only those split out even then (the ones not hidden as special: user-defined)
         part = [i for i in range(n) if attrs[i] & _ATTR_PARTITION]
         part.sort(key=lambda i: (-len(self.tokens[i].encode("utf-8", "surrogateescape")), i))
-        self._specials_all = [(self.tokens[i], i) for i in part]
-        self._specials_always = [(t, i) for t, i in self._specials_all if not attrs[i] & _ATTR_SPECIAL]
-        self.special_tokens = {t: i for t, i in self._specials_all}
-        self._special_re = self._scan_re(self._specials_all)
-        self._always_re = self._scan_re(self._specials_always)
-        if self.remove_first_space:   # PromptMemo's loop would not put U+2581 before the first run
-            self._special_re = None
+        self._partition = {True: [(self.tokens[i], i) for i in part],
+                           False: [(self.tokens[i], i) for i in part if not attrs[i] & _ATTR_SPECIAL]}
+        self.special_tokens = dict(self._partition[True])
+        # the one-regex scan that stands in for the partition where it splits the same (_scan_finder); none with the
+        # prepend scheme "first": only the partition knows the first fragment (nor would PromptMemo's loop add U+2581)
+        self._finder = {k: None if self.remove_first_space else _scan_finder(v) for k, v in self._partition.items()}
+        self._special_re = self._finder[True]
 
         self._cache: dict[str, tuple] = {}
         self._pieces: list[bytes | None] = [None] * n
-
-    @staticmethod
-    def _scan_re(specials):
-        texts = [t for t, _ in specials]
-        if not texts or _overlapping(texts):
-            return None
-        return re.compile("|".join(map(re.escape, texts)))
 
     def __len__(self) -> int:
         return self.n_vocab
 
     def __repr__(self) -> str:
         return (f"Qwen4Tokenizer(pre={self.pre!r}, n_vocab={self.n_vocab}, n_merges={len(self.merges)}, "
-                f"specials={len(self._specials_all)}{', ' + self.source if self.source else ''})")
+                f"specials={len(self.special_tokens)}{', ' + self.source if self.source else ''})")
 
     # -- loading ---------------------------------------------------------------------------------------------------
     @classmethod
-    def from_gguf(cls, path) -> "Qwen4Tokenizer":
+    def from_gguf(cls, gguf_file) -> "Qwen4Tokenizer":
         """The vocabulary of a GGUF file (only its key/value section is read)."""
-        md = read_gguf_metadata(path, ("tokenizer.",))
+        md = read_gguf_metadata(gguf_file, ("tokenizer.",))
         missing = [k for k in ("tokenizer.ggml.model", "tokenizer.ggml.tokens", "tokenizer.ggml.merges")
                    if k not in md]
         if missing:     # (llama.cpp refuses a BPE vocabulary without merges too)
-            raise ValueError(f"{path}: no tokenizer in this GGUF (missing {', '.join(missing)})")
+            raise ValueError(f"{gguf_file}: no tokenizer in this GGUF (missing {', '.join(missing)})")
         return cls(md["tokenizer.ggml.tokens"], md.get("tokenizer.ggml.token_type"),
                    md.get("tokenizer.ggml.merges") or (), md.get("tokenizer.ggml.pre", "default"), md,
-                   source=os.fspath(path))
+                   source=os.fspath(gguf_file))
 
     @classmethod
     def from_hf_dir(cls, path, pre: str | None = None) -> "Qwen4Tokenizer":
@@ -602,29 +635,31 @@ class Qwen4Tokenizer:
         return cls(tokens, types, meta.pop("merges"), pre, meta, template, source=os.fspath(root))
 
     @classmethod
-    def from_pack_dir(cls, path) -> "Qwen4Tokenizer":
+    def from_pack_dir(cls, folder) -> "Qwen4Tokenizer":
         """A Maya pack's tokenizer/ directory: vocab.json {text: id}, merges.txt, token_type.json and tokenizer.json
         (the pack's facts: pre, special_ids by GGUF key, add_bos_token, add_eos_token, clean_spaces, ...);
         chat_template.jinja if there.  write_pack_dir writes one."""
-        t = Path(path)
-        vocab = _read_json(t / "vocab.json")
-        tokens = [None] * len(vocab)
-        for s, i in vocab.items():
-            if not isinstance(i, int) or not 0 <= i < len(tokens) or tokens[i] is not None:
-                raise ValueError(f"{t / 'vocab.json'}: ids are not 0..{len(tokens) - 1}")
-            tokens[i] = s
-        meta = _read_json(t / "tokenizer.json") if (t / "tokenizer.json").is_file() else {}
-        types = _read_json(t / "token_type.json") if (t / "token_type.json").is_file() else None
-        merges = (t / "merges.txt").read_text(encoding="utf-8").split("\n") if (t / "merges.txt").is_file() else []
-        kv = {k: v for k, v in (meta.get("special_ids") or {}).items() if k.startswith("tokenizer.")}
-        kv["tokenizer.ggml.add_bos_token"] = bool(meta.get("add_bos_token", False))
-        kv["tokenizer.ggml.add_eos_token"] = bool(meta.get("add_eos_token", False))
-        for key, name in _PACK_KEYS:
-            if meta.get(name) is not None:
-                kv[key] = meta[name]
-        tpl = t / "chat_template.jinja"
-        return cls(tokens, types, [m for m in merges if m], meta.get("pre", "qwen35"), kv,
-                   tpl.read_text(encoding="utf-8") if tpl.is_file() else None, source=os.fspath(t))
+        where = Path(folder)
+
+        def optional(name, read, absent):           # a file the pack may leave out
+            return read(where / name) if (where / name).is_file() else absent
+
+        def text(p):
+            return p.read_text(encoding="utf-8")
+
+        text_to_id = _read_json(where / "vocab.json")
+        numbers = list(text_to_id.values())
+        if any(type(i) is not int for i in numbers) or sorted(numbers) != list(range(len(numbers))):
+            raise ValueError(f"{where / 'vocab.json'}: ids are not 0..{len(numbers) - 1}")
+        facts = optional("tokenizer.json", _read_json, {})
+        keys = {k: v for k, v in (facts.get("special_ids") or {}).items() if k.startswith("tokenizer.")}
+        keys.update({"tokenizer.ggml.add_bos_token": bool(facts.get("add_bos_token", False)),
+                     "tokenizer.ggml.add_eos_token": bool(facts.get("add_eos_token", False))})
+        keys.update((key, facts[name]) for key, name in _PACK_KEYS if facts.get(name) is not None)
+        merges = [m for m in optional("merges.txt", text, "").split("\n") if m]
+        return cls(sorted(text_to_id, key=text_to_id.__getitem__), optional("token_type.json", _read_json, None),
+                   merges, facts.get("pre", "qwen35"), keys, optional("chat_template.jinja", text, None),
+                   source=os.fspath(where))
 
     # -- encoding --------------------------------------------------------------------------------------------------
     def encode(self, text: str, parse_special: bool = False, plain=(), add_special: bool = False) -> list[int]:
@@ -645,37 +680,29 @@ class Qwen4Tokenizer:
         return out
 
     def _encode_text(self, text, parse_special, plain, exact):
-        specials = self._specials_all if parse_special else self._specials_always
+        specials = self._partition[bool(parse_special)]
         if self.remove_first_space:     # (no Qwen vocabulary: the exact partition, which knows the first fragment)
             return self._encode_partition(text, specials, plain, "\u2581")
         if not specials:
             return self._encode_segment(text)
-        pat = self._special_re if parse_special else self._always_re
-        if pat is not None and not exact:
-            return self._encode_matching(text, pat, plain)
+        finder = self._finder[bool(parse_special)]
+        if finder is not None and not exact:
+            return self._encode_scan(text, finder, plain)
         return self._encode_partition(text, specials, plain)
 
-    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
-        """The special tokens the regex finds left to right (one skipped where a `plain` span holds its start: the
-        scan goes on after it), the text between them encoded alone - the loop PromptMemo repeats."""
-        out, pos, ids = [], 0, self.special_tokens
-        it = iter(sorted(plain))
-        upcoming = next(it, None)
-        plain_end = 0
-        for m in pat.finditer(text):
-            start = m.start()
-            while upcoming is not None and upcoming[0] <= start:
-                plain_end = max(plain_end, upcoming[1])
-                upcoming = next(it, None)
-            if start < plain_end:
-                continue
-            if start > pos:
-                out += self._encode_segment(text[pos:start])
-            out.append(ids[m.group(0)])
-            pos = m.end()
-        if pos < len(text):
-            out += self._encode_segment(text[pos:])
-        return out
+    def _encode_scan(self, text: str, finder, plain=()) -> list[int]:
+        """The partition by one regex over the special texts (_scan_finder, offered where it splits as the
+        partition does): the specials `finder` meets from left to right, except one that starts inside a `plain`
+        span, which stays text while the search resumes after it (PromptMemo reads a prompt the same way)."""
+        spans = _merged_spans(plain)
+        starts = [a for a, _ in spans]
+        frags, done = [], 0
+        for m in finder.finditer(text):
+            if not _in_spans(spans, starts, m.start()):
+                frags += ((done, m.start()), self.special_tokens[m.group()])
+                done = m.end()
+        frags.append((done, len(text)))
+        return self._encode_frags(text, frags)
 
     def _encode_partition(self, text: str, specials, plain=(), lead: str = "") -> list[int]:
         """tokenizer_st_partition: each special token, longest first, splits every raw run at all its
@@ -695,8 +722,7 @@ class Qwen4Tokenizer:
                 a, b = f
                 i = text.find(s, a, b)
                 while i >= 0:
-                    k = bisect.bisect_right(starts, i) - 1
-                    if k < 0 or i >= spans[k][1]:
+                    if not _in_spans(spans, starts, i):
                         if i > a:
                             new.append((a, i))
                         new.append(tid)
@@ -705,33 +731,31 @@ class Qwen4Tokenizer:
                 if a < b:
                     new.append((a, b))
             frags = new
+        return self._encode_frags(text, frags, lead)
+
+    def _encode_frags(self, text: str, frags, lead: str = "") -> list[int]:
+        """A partition's fragments -> ids: an int is a special token's id, (a, b) the raw text text[a:b] (empty ones
+        add nothing; `lead`: see _encode_partition)."""
         out = []
         for f in frags:
             if type(f) is int:
                 out.append(f)
-            elif lead and f[0] == 0 and not text.startswith(lead):
-                out += self._encode_segment(lead + text[:f[1]])
-            else:
-                out += self._encode_segment(text[f[0]:f[1]])
+            elif f[0] < f[1]:
+                raw = text[f[0]:f[1]]
+                if lead and f[0] == 0 and not raw.startswith(lead):
+                    raw = lead + raw
+                out += self._encode_segment(raw)
         return out
 
-    def _encode_segment(self, text: str) -> list[int]:
+    def _encode_segment(self, fragment: str) -> list[int]:
         """Raw text (no special tokens) -> ids: the qwen35 split, then each piece through the byte map and the BPE
         (remembered: a piece always encodes the same)."""
-        if not text:
+        if not fragment:
             return []
-        if text.isascii():
-            pieces = _SPLIT_RE.findall(text)
-        else:
-            chars, fix = class_fix()
-            if chars.isdisjoint(text):
-                pieces = _SPLIT_RE.findall(text)
-            else:
-                pieces = [text[m.start():m.end()] for m in _SPLIT_RE.finditer(text.translate(fix))]
         cache = self._cache
         get = cache.get
         out = []
-        for p in pieces:
+        for p in _split(fragment):
             ids = get(p)
             if ids is None:
                 ids = self._encode_piece(p)
@@ -747,13 +771,13 @@ class Qwen4Tokenizer:
             tid = self.vocab.get(word)
             if tid is not None:
                 return (tid,)
-        return tuple(self._bpe(word))
+        return tuple(self._bpe_session(word))
 
-    def _bpe(self, word: str) -> list[int]:
+    def _bpe_session(self, chars: str) -> list[int]:
         """llm_tokenizer_bpe_session: the pair of lowest (rank, left position) merges first; a pair whose
         symbols changed since it was queued is skipped (their sizes no longer add up)."""
-        ranks, n = self._ranks, len(word)
-        syms = list(word)
+        ranks, n = self._ranks, len(chars)
+        syms = list(chars)
         if n > 1:
             heap = []
             for i in range(n - 1):
@@ -1139,23 +1163,25 @@ def write_pack_dir(tok: Qwen4Tokenizer, out_dir) -> Path:
     token_type.json (the source's types), tokenizer.json (pre "qwen4" / "qwen35", the special ids by GGUF key,
     the add / clean-up switches, and for information ignore_merges and the end-of-generation ids),
     chat_template.jinja."""
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    ascii_only = any("\ud800" <= c <= "\udfff" for t in tok.tokens for c in t)
-    (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tok.tokens)}, ensure_ascii=ascii_only),
-                                    encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join(tok.merges), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(tok.file_token_types), encoding="utf-8")
-    meta = {"model": "gpt2", "pre": tok.pre, "vocab_size": tok.n_vocab, "n_merges": len(tok.merges),
-            "special_ids": dict(tok.special_ids), "add_bos_token": tok.add_bos, "add_eos_token": tok.add_eos,
-            "clean_spaces": tok.clean_spaces, "add_space_prefix": tok.add_space_prefix,
-            "ignore_merges": tok.ignore_merges, "eog_ids": tok.eog_ids}
+    facts = {"model": "gpt2", "pre": tok.pre, "vocab_size": tok.n_vocab, "n_merges": len(tok.merges),
+             "special_ids": dict(tok.special_ids), "add_bos_token": tok.add_bos, "add_eos_token": tok.add_eos,
+             "clean_spaces": tok.clean_spaces, "add_space_prefix": tok.add_space_prefix,
+             "ignore_merges": tok.ignore_merges, "eog_ids": tok.eog_ids}
     if tok.prepend_scheme is not None:
-        meta["metaspace_prepend_scheme"] = tok.prepend_scheme
-    (out / "tokenizer.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        facts["metaspace_prepend_scheme"] = tok.prepend_scheme
+    # a token text with a lone surrogate (bytes that are not UTF-8) only survives as JSON's \udcxx escape
+    escape = any("\ud800" <= c <= "\udfff" for t in tok.tokens for c in t)
+    files = {"vocab.json": json.dumps(dict(zip(tok.tokens, range(tok.n_vocab))), ensure_ascii=escape),
+             "merges.txt": "\n".join(tok.merges),
+             "token_type.json": json.dumps(tok.file_token_types),
+             "tokenizer.json": json.dumps(facts, ensure_ascii=False, indent=1)}
     if tok.chat_template:
-        (out / "chat_template.jinja").write_text(tok.chat_template, encoding="utf-8")
-    return out
+        files["chat_template.jinja"] = tok.chat_template
+    folder = Path(out_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, body in files.items():        # (newline "\n": the same bytes on every OS)
+        (folder / name).write_text(body, encoding="utf-8", newline="\n")
+    return folder
 
 
 def _source(path):

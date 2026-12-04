@@ -186,7 +186,13 @@ def main() -> int:
     env = {**env, **extra}
 
     tdir = Path(cfg["tokenizer"])
-    tok = ST.Tokenizer.from_dir(tdir)
+    try:                                # Qwen4 (tokenizer.json pre "qwen4"): the build's serve/qwen4_tokenizer.py
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
+    except ImportError:                 # (a build from before it)
+        load_qwen4_tokenizer = None
+    tok = load_qwen4_tokenizer(tdir) if load_qwen4_tokenizer else None
+    if tok is None:
+        tok = ST.Tokenizer.from_dir(tdir)
     fmt = chat_format(family, tree, tdir)
     text = (HERE / "prompt2k.txt").read_text(encoding="utf-8")
     asks = [("short", QUESTION), ("2K", text + SUMMARY), ("code", CODE)]

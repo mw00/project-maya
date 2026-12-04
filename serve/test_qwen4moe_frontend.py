@@ -784,6 +784,27 @@ class ParserFeeds(unittest.TestCase):
         self.assertEqual(state_of(events), {"reasoning_content": "Still thinking about it", "content": "It is noon.",
                                             "tool_calls": []})
 
+    def test_call_arguments_stream_at_the_tags(self):
+        """A streamed call's arguments where the output stops right after a tag: the server writes a parameter's
+        key ('{"arg1":', ',"arg2":') as soon as it reads <parameter=...>, before the value starts, and the closing
+        "}" at </function>."""
+        # A known, accepted difference from llama.cpp's parser (the goldens hold no cut at these points): llama.cpp
+        # waits for the newline after each tag.  Its partial message at the same cuts (libllama-common at c1ba741d,
+        # common_chat_session fed each cut, as the parse goldens were confirmed): "{" at <parameter=arg1>,
+        # '{"arg1":1' at <parameter=arg2>, '{"arg1":1,"arg2":2' at </function>, the brace at the newline after it.
+        # A client gets the same arguments either way, a tag's newline sooner; the finished call is the same.
+        case = next(c for c in PARSE["cases"] if c["id"] == "partial-complete-call-unfinished-stream")
+        name = "special_function_with_opt"
+        at = {"<parameter=arg1>": {"name": name, "arguments_text": '{"arg1":'},
+              "<parameter=arg2>": {"name": name, "arguments_text": '{"arg1":1,"arg2":'},
+              "</function>": {"name": name, "arguments": {"arg1": 1, "arg2": 2}}}
+        out = case["output"]
+        for tag, want in at.items():
+            cut = {**case, "output": out[:out.index(tag) + len(tag)]}
+            for step in (0, 1, 3):
+                with self.subTest(tag, step=step):
+                    self.assertEqual(self.parse(cut, step, final=False)["tool_calls"], [want])
+
     def test_value_types(self):
         rules = qwen4moe_chat.ParseRules([{"name": "f", "parameters": {
             "type": "object", "$defs": {"n": {"type": "integer"}}, "properties": {
