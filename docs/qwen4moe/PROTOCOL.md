@@ -256,6 +256,7 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `logprobs` | an LP line after each T with n alternatives (4.5) | no LP lines | 0..20 with a request's `logprobs: true` (`top_logprobs`, server.py:711-735, 1722-1726) | 0..INFO `logprobs` (20); else ERR |
 | `think_budget` | section 6 | no budget | with `think_end`, both or neither, only `think_budget > 0` and `think_end >= 0` (server.py:1597-1599) | a whole number `>= 0` of any length (past int64: never reached); below 0: ERR |
 | `think_end` | the id that closes the reasoning (`</think>`), section 6 | - | as above | an id of the vocabulary; else ERR |
+| `think_end_also` | another id that ends the reasoning (`<tool_call>`), section 6.2 | - | with `think_budget`, Qwen4 only | an id of the vocabulary; else ERR |
 | `stop_ids` | `id,...`: more end ids for this request only (4.4) | - | never: an engine extension for tests and tools | ids of the vocabulary; else ERR |
 | `think_soft`, `think_stop`, `think_weak`, `think_dig` | section 6 | - | only with stop tables, built for the DeepSeek template (server.py:1605-1607, 5324-5332) | later (ignored) |
 | `think_open`, `think_hard`, `think_after` | Inkling 2's segment close (server.py:1600-1604) | - | never to qwen4moe | never (ignored) |
@@ -590,6 +591,9 @@ none once `think_end` was written (server.py:4742-4759).
   penalty applies to it), feeds it as the next input, and decodes the answer on in the same request (server.py:
   5283-5284; the server logs "thinking reached its budget" when token N + 1 is E, server.py:5447-5453). Once E is
   written (forced or by the model) the budget is over for the request: nothing more is forced.
+- `think_end_also=A` (with the two keys; the server sends A = `<tool_call>` for Qwen4): A written in the reasoning
+  ends it as E does - the budget is over and nothing is forced (llama.cpp c1ba741d ends Qwen4's reasoning at
+  `</think>` or `<tool_call>`). An id outside the vocabulary: ERR. Without `think_budget`/`think_end` it is ignored.
 - E counts as a written token: a T line, one of `generated`, one of `max_new`.
 - `WRAP` forces E at the next token in the same way (5.1).
 - Without the keys nothing is forced, and WRAP changes nothing.

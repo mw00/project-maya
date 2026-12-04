@@ -172,6 +172,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
 from serve import glm_dsa_product, glm_dsa_tune  # noqa: E402  (GLM-5.3, glm-dsa: the pack test, its release gate, its knobs)
+from serve import qwen4moe_chat  # noqa: E402  (Qwen4: its end set, its engine's thinking close, its restore points)
 from serve.glm_dsa_template import reads_images  # noqa: E402
 import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3-Flash · Maya-S")
@@ -1671,6 +1672,9 @@ class StrataEngine:
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
         think = f" think_budget={tb} think_end={te}" if isinstance(tb, int) and isinstance(te, int) and tb > 0 and \
             te >= 0 else ""
+        also = sampling.get("_think_end_also")   # (Qwen4: <tool_call> ends the reasoning too, PROTOCOL.md 6.2)
+        if think and isinstance(also, int) and not isinstance(also, bool) and also >= 0:
+            think += f" think_end_also={also}"
         ink = sampling.get("_think_ink")      # (Inkling 2: its segment's close, ik2's GEN think_*)
         if isinstance(ink, dict):
             think = (f" think_open={ink['open']} think_end={ink['end']} think_soft={ink['soft']} think_hard={ink['hard']}"
@@ -3303,6 +3307,13 @@ class Service:
         # <|observation|>), and its tokenizer names them by their GGUF keys - all of stop_ids then
         sid = getattr(tokenizer, "special_ids", None) or {}
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
+        # Qwen4: the engine's own end set (INFO eos) is eos_ids and joins the stop ids; its turns: the restore points
+        self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) else None
+        if self.q4_turns is not None:
+            self.stop_ids, self.eos_ids = qwen4moe_chat.stop_sets(tokenizer, getattr(engine, "info", None),
+                                                                  self.stop_ids)
+        # (Qwen4: <tool_call> ends the reasoning too, and the thinking budget with it)
+        self.q4_call_id = qwen4moe_chat.call_open_id(tokenizer) if self.q4_turns is not None else None
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
 
@@ -4832,9 +4843,10 @@ class Service:
         if not (isinstance(tb, int) and tb > 0):
             return sampling
         smp = dict(sampling)
-        if (sampling or {}).get("_think_end") in produced:
+        if (sampling or {}).get("_think_end") in produced or (sampling or {}).get("_think_end_also", -1) in produced:
             smp.pop("_think_budget", None)
             smp.pop("_think_end", None)
+            smp.pop("_think_end_also", None)
             smp.pop("_think_soft", None)
             smp.pop("_think_stops", None)
         else:
@@ -5088,9 +5100,15 @@ class Service:
         sent = 0                                        # produced[:sent] went to the caller (the guard holds the rest)
         # the thinking budget closed at a sentence's or line's end (THINK_GRACE, #613): past `soft` tokens of
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
-        # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
+        # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none).
+        # Not for a Qwen4 engine that closes it there itself (GEN think_soft: qwen4moe_chat.engine_closes_thinking)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
-        soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
+        soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) and \
+            not qwen4moe_chat.engine_closes_thinking(self.template, sampling, getattr(self.engine, "info", None)) \
+            else None
+        # Qwen4: a <tool_call> in the reasoning ends it too (GEN think_end_also: the engine's budget ends there), and
+        # the server's own close is not made inside the call
+        end_also = (sampling or {}).get("_think_end_also")
         tail_text = ""
         while True:
             last0 = getattr(self.engine, "last", None)
@@ -5113,8 +5131,8 @@ class Service:
                         continue
                     produced.append(t)
                     if soft_text is not None:
-                        if t == think_end:
-                            soft_text = None            # (closed: by the model, or the engine's budget)
+                        if t == think_end or (t == end_also and end_also is not None):
+                            soft_text = None            # (closed: by the model, the engine's budget, or a call)
                         else:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
                             if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
@@ -5417,9 +5435,12 @@ class Service:
                                                "after": [[self.think_close_ids[1], *q] for q in after], "stops": stops}}
                 elif budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
+                    if getattr(self, "q4_call_id", None) is not None:
+                        sampling["_think_end_also"] = self.q4_call_id
                     if soft is not None:
                         sampling["_think_soft"] = soft
-                        if getattr(self.template, "deepseek", False):
+                        if getattr(self.template, "deepseek", False) or \
+                                qwen4moe_chat.engine_soft_closes(self.template, getattr(self.engine, "info", None)):
                             stops = getattr(self, "_think_stops", None)
                             if stops is None:
                                 stops = self._think_stops = think_stop_tables(self.tok)
@@ -5441,6 +5462,10 @@ class Service:
                         sampling = {**(sampling or {}), "_restore": pts}
                 elif on and getattr(self.template, "ling", False) and self.ling_human_seq:
                     pts = ling_restore_points(ids, self.ling_human_seq, tail)
+                    if pts:
+                        sampling = {**(sampling or {}), "_restore": pts}
+                elif on and getattr(self, "q4_turns", None) is not None:   # (Qwen4: at its turn boundaries)
+                    pts = self.q4_turns.restore_points(ids, tail, RESTORE_LEAST)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
 

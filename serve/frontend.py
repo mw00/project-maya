@@ -147,7 +147,8 @@ class ChatTemplate:
         if self.qwen4:
             # Qwen4: the prompt is its template's own - the effort turn with the tools, compact thinking, tool turns -
             # given the options it takes, the server's levels in its words (serve/qwen4moe_chat.py)
-            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+            return self.template.render(messages=messages, tools=qwen4moe_chat.template_tools(tools),
+                                        add_generation_prompt=add_generation_prompt,
                                         **qwen4moe_chat.template_kwargs(kwargs))
         if self.deepseek:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,

@@ -251,6 +251,7 @@ struct gen_req {
     uint64_t             seed         = 0;
     int64_t              think_budget = -1;  // -1: none
     int32_t              think_end    = -1;  // -1: none
+    int32_t              think_also   = -1;  // think_end_also: another id that ends the reasoning (-1: none)
     std::vector<int32_t> stop_ids;
     int32_t              logprobs = -1;      // -1: no LP lines
 
@@ -264,6 +265,7 @@ struct gen_req {
         seed         = 0;
         think_budget = -1;
         think_end    = -1;
+        think_also   = -1;
         stop_ids.clear();
         logprobs = -1;
     }
@@ -379,6 +381,11 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad(strf("a token id of the vocabulary (0..%u) is needed", n_vocab - 1).c_str());
             }
             r.think_end = (int32_t) v;
+        } else if (k == "think_end_also") {
+            if (!whole() || v < 0 || v >= (int64_t) n_vocab) {
+                return bad(strf("a token id of the vocabulary (0..%u) is needed", n_vocab - 1).c_str());
+            }
+            r.think_also = (int32_t) v;
         } else if (k == "logprobs") {
             if (logprobs_max <= 0) {
                 return bad("this engine writes no LP lines (no INFO logprobs)");
@@ -1306,8 +1313,8 @@ struct serve_session::impl {
                         }
                         smp.accept(tok);
                         ++n_gen;
-                        if (tok == r.think_end) {
-                            think_open = false;
+                        if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
+                            think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
                         }
                         buf.clear();
                         buf += strf("T %d\n", tok);

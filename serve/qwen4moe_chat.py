@@ -7,7 +7,11 @@
     the server's effort words become Qwen4's efforts (off, low, high, xhigh), and what is not the server's word reaches
     the template as given, so the template's own refusals are the request's 400;
   * the rules the output parser reads Qwen4's answers by (ParseRules): compact thinking (<think>...</think>, no
-    separators; a <tool_call> also ends it), Qwen3-Coder XML tool calls, parameter values typed by the tools' schemas.
+    separators; a <tool_call> also ends it), Qwen3-Coder XML tool calls, parameter values typed by the tools' schemas;
+  * where an answer ends (stop_sets): the engine's end set, INFO eos (docs/qwen4moe/PROTOCOL.md 4.4), so the finish
+    reasons, ignore_eos and the stops inside the reasoning agree with the engine;
+  * the thinking budget closed by the engine at a sentence's or line's end (engine_closes_thinking);
+  * the restore points of a prompt at its turn boundaries (Turns: GEN marks, tail, shared; PROTOCOL.md 7.4).
 
 serve/frontend.py and serve/server.py call into this module.  It imports only the standard library and jinja2.
 """
@@ -154,6 +158,16 @@ def check_tools(tools) -> None:
     for tool in tools or []:
         if not isinstance(tool, dict):
             raise TemplateError(f"Unexpected tool spec {tool}. Expected a function schema dict.")
+
+
+def template_tools(tools):
+    """The tools as the template takes them: a flat function tool that still says "type": "function" (the Responses
+    API's, serve/responses.py flat_tools) loses that key - the template wraps a flat tool whole, and the prompt would
+    say {"type": "function", "function": {"type": "function", ...}}, a tools block other than Chat Completions' one."""
+    if not tools:
+        return tools
+    return [{k: v for k, v in t.items() if k != "type"}
+            if isinstance(t, dict) and t.get("type") == "function" and "function" not in t else t for t in tools]
 
 
 def _blank(value) -> bool:
@@ -378,3 +392,174 @@ class ParseRules:
         if rest.startswith("\n"):
             rest = rest[1:]
         return rest[:len(rest) - held(rest, (VALUE_END,))]
+
+
+# ------------------------------------------------------------------------------------------------ where answers end
+# llama.cpp's end-of-generation set for Qwen4's vocabulary (c1ba741d: eos / eot / eom, the end texts, the FIM pad, repo
+# and file-separator tokens; docs/qwen4moe/PROTOCOL.md 4.4): the engine ends an answer at these unless its --eos says
+END_TEXTS = ("<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>")
+
+
+def info_ids(value, n_vocab=None) -> list[int] | None:
+    """An INFO value that lists token ids -> the ids, ascending.  The server reads `eos=558` as a number and
+    `eos=556,558` as text.  None for a value that is no such list: absent, empty, a word, an id outside the vocabulary
+    (`n_vocab`: its size, when known)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        ids = [value]
+    elif isinstance(value, str):
+        try:
+            ids = [int(part) for part in value.split(",")]
+        except ValueError:
+            return None
+    else:
+        return None
+    if any(i < 0 or (isinstance(n_vocab, int) and i >= n_vocab) for i in ids):
+        return None
+    return sorted(set(ids))
+
+
+def end_ids(tok, info=None) -> set[int]:
+    """The ids the Qwen4 engine ends an answer at by itself: its INFO eos (its --eos, else llama.cpp's end set for the
+    GGUF's vocabulary).  An engine that does not say (the tests' scripted one): that set as the server's tokenizer
+    computes it (eog_ids), else the eos a stand-in tokenizer names, else the END_TEXTS that are one token of it."""
+    ids = info_ids((info or {}).get("eos"), getattr(tok, "n_vocab", None))
+    if ids is not None:
+        return set(ids)
+    eog = getattr(tok, "eog_ids", None)
+    if eog:
+        return {int(i) for i in eog}
+    named = (getattr(tok, "special_ids", None) or {}).get("eos")
+    if isinstance(named, int) and not isinstance(named, bool):
+        return {named}
+    out = set()
+    for text in END_TEXTS:
+        one = tok.encode(text, parse_special=True)
+        if len(one) == 1:
+            out.add(one[0])
+    return out
+
+
+def stop_sets(tok, info, stop_ids) -> tuple[set[int], set[int]]:
+    """(stop_ids, eos_ids) of a Qwen4 model, `stop_ids` the server's own (<|im_end|>, <|endoftext|>).  The engine's
+    ends are eos_ids, and stop ids too: an answer the engine ends at the FIM pad, repo or file-separator token ends
+    with finish "stop", not "length", and ignore_eos bans every one.  With a narrower --eos the server's own ids the
+    engine does not end at stay stop ids: skipped inside the reasoning, the answer's end after it (STOP)."""
+    ends = end_ids(tok, info)
+    return set(stop_ids) | ends, ends
+
+
+# ------------------------------------------------------------------------------------------------ the thinking budget
+def engine_soft_closes(template, info) -> bool:
+    """A Qwen4 engine that closes the thinking itself at a sentence's or line's end past GEN think_soft: one that says
+    so, INFO think_soft=1.  maya-qwen4moe does not yet (PROTOCOL.md 6.4: think_soft is a "later" key it ignores), so
+    the server sends it no stop tables and closes at the sentence's end itself."""
+    return bool(getattr(template, "qwen4", False)) and (info or {}).get("think_soft") in (1, "1")
+
+
+def engine_closes_thinking(template, sampling, info=None) -> bool:
+    """A Qwen4 request whose thinking the engine closes itself at a sentence's or line's end past the soft budget
+    (GEN think_soft with the stop tables, the server's `_think_stops`; the forced end is a bare </think>), from an
+    engine that says it does (engine_soft_closes).  The server's own close is not used then: it stops the engine and
+    calls it again from inside the answer, which a recurrent state goes on from cheaply only at a checkpoint."""
+    stops = (sampling or {}).get("_think_stops")
+    return engine_soft_closes(template, info) and isinstance(stops, str) and bool(stops)
+
+
+def call_open_id(tok):
+    """The id of <tool_call> when it is one token of the vocabulary, else None.  llama.cpp c1ba741d ends Qwen4's
+    reasoning at </think> or <tool_call> (its thinking_end_tags) and the thinking budget stops counting there."""
+    try:
+        ids = tok.encode(CALL_OPEN, parse_special=True)
+    except Exception:  # noqa: BLE001  (a stand-in tokenizer without it)
+        return None
+    return ids[0] if len(ids) == 1 else None
+
+
+# ------------------------------------------------------------------------------------------------ restore points
+ROLES = ("system", "user", "assistant", "tool")
+INPUT_ROLES = ("system", "user", "tool")             # the turns of input: what the client sent, not the model
+
+
+class Turns:
+    """The turns of a Qwen4 prompt in token space, and the restore points the engine keeps for it (GEN marks, tail,
+    shared: docs/qwen4moe/PROTOCOL.md 7.4).  The template opens every turn with <|im_start|> and its role's word
+    (`<|im_start|>user\\n`, `<|im_start|>tool\\n`, ...) and ends it with `<|im_end|>\\n`, and text inside a message
+    never encodes to <|im_start|> (the server's render_ids): each <|im_start|> of a prompt starts a turn, and its
+    position (a count of tokens) is the end of the turn before.  `tok`: the model's tokenizer."""
+
+    def __init__(self, tok):
+        def one(text):
+            ids = tok.encode(text, parse_special=True)
+            return ids[0] if len(ids) == 1 else None
+        self.opener = one("<|im_start|>")
+        # a role's word is a piece of its own (a newline follows it); the longest first, so that a role whose ids
+        # start another's is not taken for it
+        self.roles = sorted(((role, list(tok.encode(role))) for role in ROLES), key=lambda r: -len(r[1]))
+        self.picture = (one("<|vision_start|>"), one("<|vision_end|>"))
+
+    def turns(self, ids) -> list[tuple[int, str | None]]:
+        """[(the position of a turn's <|im_start|>, its role or None), ...] in order; the generation prompt's assistant
+        turn is the last."""
+        out, at = [], 0
+        if self.opener is None:
+            return out
+        while True:
+            try:
+                at = ids.index(self.opener, at)
+            except ValueError:
+                return out
+            role = next((r for r, seq in self.roles if seq and list(ids[at + 1:at + 1 + len(seq)]) == seq), None)
+            out.append((at, role))
+            at += 1
+
+    def restore_points(self, ids, tail: int = 512, least: int = 1024) -> dict:
+        """{"marks": [pos], "tail": pos, "shared": pos} for a prompt of the template (any may be missing; {}: none).
+
+        - "shared": the end of the system turns (the effort line, the tools, a system prompt), the first other turn's
+          start: another conversation with the same start goes back there;
+        - "marks": the start of the last user turn: the prompt with that message edited goes back there, and the next
+          turn's prompt holds this one up to there whether the template keeps the earlier turns' reasoning
+          (preserve_thinking) or not (the same prompt asked again: the engine's own point at its end, 7.2);
+        - "tail": `tail` tokens before the end, when the last turn of input (user, tool or system) is longer than that
+          - a new question after the same long document; a tail that would cut a picture goes to the picture's start
+          (the engine reads a picture whole).
+        Positions under `least` are left out: so short a start is read again in about the time a point costs."""
+        turns = self.turns(ids)
+        if not turns:
+            return {}
+        first = next((at for at, role in turns if role != "system"), None)
+        users = [at for at, role in turns if role == "user"]
+        inputs = [at for at, role in turns if role in INPUT_ROLES]
+        last_user, last_input = (users[-1] if users else None), (inputs[-1] if inputs else 0)
+        out = {}
+        if first is not None and first >= least:
+            out["shared"] = first
+        if last_user is not None and last_user >= least and last_user != first:
+            out["marks"] = [last_user]
+        at = len(ids) - tail
+        if tail > 0 and at >= least and at > last_input:
+            at = self.outside_pictures(ids, at, last_input)
+            if at >= least and at > last_input:
+                out["tail"] = at
+        return out
+
+    def outside_pictures(self, ids, pos: int, lo: int = 0) -> int:
+        """`pos`, or the start of the picture it would cut: the <|vision_start|> of the outermost span open there (a
+        video's frames are spans inside its own).  `lo`: a position before it that is outside every picture."""
+        start, end = self.picture
+        if start is None or end is None or pos <= lo:
+            return pos
+        part = ids[lo:pos]
+        depth = part.count(start) - part.count(end)
+        if depth <= 0:
+            return pos
+        for i in range(pos - 1, lo - 1, -1):
+            if ids[i] == end:
+                depth += 1
+            elif ids[i] == start:
+                depth -= 1
+                if depth == 0:
+                    return i
+        return lo
