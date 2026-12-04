@@ -18,7 +18,16 @@
 #                  top_k 8 so QSA selects blocks on short prompts, 16 experts / 4 used
 #   q4tiny-wide    MoE + PLE (layer 1) + MTP, every matrix row a multiple of 256 so llama-quantize
 #                  can produce every type; 45-bit PLE multipliers, no ple.image_token_id
-#   q4tiny-dense   expert_count 0: dense FFN; llama.cpp loads it, a Qwen4 MoE engine must refuse it
+#   q4tiny-dense   dense FFN without the expert_count / expert_used_count keys (as the converter writes
+#                  a dense model); llama.cpp loads it, a Qwen4 MoE engine must refuse it
+#   q4tiny-conv    what a default converter run (--outtype auto) writes for a BF16 checkpoint, with the key
+#                  set of the real Qwen4-35B-A3B files: BF16, F32 by the converter's rules, no
+#                  feed_forward_length, bos or normalizer.nfc key, general.sampling.*; HC 4, PLE on layer 1,
+#                  rows a multiple of 256, QSA top_k 8, ple.eos_token_id <|endoftext|> (the padding id, not
+#                  the tokenizer EOS <|im_end|>, as in the real files); llama-quantize copies keep the BF16
+#                  indexer projections
+#   q4tiny-fp8     an FP8 n-gram table kept by the converter: per_layer_token_embd F8_E4M3 + its F32 scale,
+#                  MOSTLY_F8_E4M3, no merged tensors (an FP8 checkpoint's quantization_config disables them)
 #
 # File layouts (written with --variant all, into <out>/layouts/; docs/QWEN4MOE_PLAN.md 1.2(b) and 2.1b),
 # q4tiny-full in other files, as convert_hf_to_gguf.py and llama-gguf-split write them, with the same tensor bytes:
@@ -45,8 +54,9 @@
 
     make_tiny_gguf.py [--out DIR] [--variant NAME|all] [--quantize] [--manifest FILE] [--check FILE]
 
---quantize also runs llama-quantize on q4tiny-wide for every type in QUANT_TYPES
-(binary from --llama-quantize, $LLAMA_QUANTIZE or PATH); failures are reported (exit 3).
+--quantize also runs llama-quantize on q4tiny-wide for every type in QUANT_TYPES and on q4tiny-conv for
+every type in CONV_QUANT_TYPES (binary from --llama-quantize, $LLAMA_QUANTIZE or PATH); failures are
+reported (exit 3).
 --manifest writes the file names, sha256 and key hparams as JSON (tests/qwen4moe/tiny_manifest.json;
 the quantized entries of an existing manifest are kept when --quantize is not given);
 --check compares the files just written with such a manifest (exit 4 on any difference).
@@ -80,6 +90,25 @@ QUANT_SOURCE = "q4tiny-wide"
 LAYOUT_DIR = "layouts"
 LAYOUT_SOURCE = "q4tiny-full"
 LAYOUT_SPLIT_MAX_TENSORS = 104  # llama-gguf-split --split-max-tensors: 207 tensors in two parts
+# copies of the converter-typed BF16 file, as the real quantized downloads are made: llama-quantize keeps its F32
+# tensors and never quantizes the indexer projections (BF16 in every copy); ple_conv1d rows are too short (F16)
+CONV_QUANT_TYPES = ("Q8_0", "Q4_K_M", "Q6_K", "IQ4_XS", "Q4_K_M-mix")
+CONV_QUANT_SOURCE = "q4tiny-conv"
+# "<type>-mix": llama-quantize <type> with --tensor-type overrides (first match wins) that give every tensor class
+# the type the real UD-Q4_K_M download has for most of its layers: the MTP block (blk.4 here) Q5_K, ple_key/value
+# BF16, the PLE table IQ4_NL, attention, shared experts, HC and SSM projections Q8_0, ffn_down_exps Q5_K
+CONV_QUANT_RECIPES = {
+    "Q4_K_M-mix": ("Q4_K_M", (r"blk\.4\.=q5_k", r"ple_(key|value)=bf16", r"per_layer_token_embd=iq4_nl",
+                              r"attn_(q|k|v|output)\.=q8_0", r"_shexp=q8_0", r"hc_=q8_0",
+                              r"ssm_(beta_alpha|out)=q8_0", r"ffn_down_exps=q5_k", r"token_embd=q5_k",
+                              r"^output\.weight=q8_0")),
+}
+QUANT_JOBS = ((QUANT_SOURCE, QUANT_TYPES), (CONV_QUANT_SOURCE, CONV_QUANT_TYPES))
+
+# general.file_type (llama_ftype)
+FILE_TYPE = {"f32": 0, "converter-bf16": 32}
+FTYPE_MOSTLY_F8_E4M3 = 42
+FP8_PLE_SCALE = 0.015  # per_layer_token_embd.scale of q4tiny-fp8 (an FP8 checkpoint's amax / 448)
 
 # merged tensors the converter can write (the first three by default, gate_up_exps with
 # --fuse-gate-up-exps)
@@ -145,7 +174,87 @@ VARIANTS: dict[str, dict] = {
         hc=2, hc_lr=8, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
         idx_heads=1, idx_dim=32, top_k=131072, ratio=4,
         ple=None, tied=False, merges=CONVERTER_DEFAULT_MERGES,
+        expert_keys=False,  # base.py writes expert_count / expert_used_count only when config.json has them
     ),
+    # the options below default to the files above: types "f32", expert_keys True, sampling and card None,
+    # tokenizer_keys "tiny" (with bos_token_id and normalizer.nfc); n_ff None leaves feed_forward_length out
+    "q4tiny-conv": dict(
+        n_layer=4, n_mtp=1, full_layers=(3,), pattern="both", interval=4,
+        n_ctx=4096, n_embd=256, n_head=8, n_head_kv=1, head_dim=64, rotary=0.25, sections=(3, 3, 2),
+        rope_theta=10000000.0, rms_eps=1e-6,
+        n_expert=8, n_expert_used=2, ff_exp=256, ff_exp_array=False, ff_shexp=256, n_ff=None,
+        conv=4, state=64, groups=2, dt_rank=4,
+        hc=4, hc_lr=256, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
+        idx_heads=4, idx_dim=64, top_k=8, ratio=4,
+        ple=dict(layer=1, ngram=3, heads_per_ngram=1, kernel=4,
+                 multipliers=(23703573157769, 20109073645365, 8052911324071),  # the real file's
+                 vocab_sizes=(2039, 2053), rows=4096, image_token=True,       # table rows padded to 512
+                 eos="pad"),  # the real files' PLE EOS: <|endoftext|>, so <|im_end|> does not cut the window
+        tied=False, merges=CONVERTER_DEFAULT_MERGES,
+        types="converter-bf16", sampling=(20, 0.95, 1.0), card=("apache-2.0", ("text-generation",)),
+        tokenizer_keys="real",
+    ),
+    "q4tiny-fp8": dict(
+        n_layer=4, n_mtp=1, full_layers=(3,), pattern="both", interval=4,
+        n_ctx=4096, n_embd=64, n_head=4, n_head_kv=1, head_dim=32, rotary=0.5, sections=(3, 3, 2),
+        rope_theta=10000000.0, rms_eps=1e-6,
+        n_expert=8, n_expert_used=2, ff_exp=32, ff_exp_array=False, ff_shexp=32, n_ff=None,
+        conv=4, state=16, groups=2, dt_rank=4,
+        hc=4, hc_lr=16, hc_extra_keys=False, hc_norm_2d=False, shexp_gate_1d=False,
+        idx_heads=4, idx_dim=32, top_k=8, ratio=4,
+        ple=dict(layer=1, ngram=3, heads_per_ngram=1, kernel=4,
+                 multipliers=(23703573157769, 20109073645365, 8052911324071),
+                 vocab_sizes=(509, 521), rows=1536, image_token=True, fp8=True),
+        tied=False, merges=(),
+        types="converter-bf16", sampling=(20, 0.95, 1.0), card=("apache-2.0", ("text-generation",)),
+        tokenizer_keys="real",
+    ),
+}
+
+# how each file relates to converter output (conversion/*.py at c1ba741d) and to the real Qwen4-35B-A3B GGUFs
+# (unsloth/Qwen4-35B-A3B-GGUF headers); written to the manifest
+_COMMON_TINY = ["every tensor F32 (real: BF16 with the converter's F32 rules, see q4tiny-conv)",
+                "feed_forward_length written (real: no key; config.json has no intermediate_size)",
+                "tokenizer.ggml.bos_token_id and tokenizer.ggml.normalizer.nfc written (real: neither)",
+                "no general.sampling.* keys (real: top_k 20, top_p 0.95, temp 1.0)"]
+_PLE_EOS = ("ple.eos_token_id 558 = tokenizer EOS <|im_end|> (real: <|endoftext|>, the padding id, not the "
+            "tokenizer EOS); the oracle's fixed prompt has 558 at position 16 and requires it")
+PROVENANCE: dict[str, dict] = {
+    "q4tiny-full": dict(
+        converter_output="yes: --outtype f32 --fuse-gate-up-exps, config.json with intermediate_size",
+        departures_from_real=_COMMON_TINY + ["ffn_gate_up_exps fused (real: ffn_gate_exps + ffn_up_exps)", _PLE_EOS]),
+    "q4tiny-split": dict(
+        converter_output="no: deliberate loader-tolerance cases, not representative of a converted file",
+        departures_from_real=_COMMON_TINY + [
+            "expert_feed_forward_length ARRAY[INT32] per layer (converter and real: UINT32)",
+            "hyper_connection.sinkhorn_iterations and hyper_connection.epsilon (never written; the loader ignores them)",
+            "HC gammas 2-D [n_embd, hc] (real: 1-D [hc * n_embd])",
+            "ffn_gate_inp_shexp 1-D [n_embd] (real: 2-D [n_embd, 1])",
+            "no merged tensors and a tied output (real: qkv_gate, beta_alpha, down_inject merged; output.weight)",
+            "full_attention_interval 4 disagrees with attention.recurrent_layers (real: they agree)"]),
+    "q4tiny-sparse": dict(
+        converter_output="no: attention.recurrent_layers left out (the converter always writes it for Qwen4), "
+                         "to test the full_attention_interval fallback; q4tiny-conv is the converter-shaped file "
+                         "whose QSA drops pools",
+        departures_from_real=_COMMON_TINY + ["no attention.recurrent_layers (real: written)"]),
+    "q4tiny-wide": dict(
+        converter_output="yes: --outtype f32; the source of the llama-quantize copies q4tiny-wide-*",
+        departures_from_real=_COMMON_TINY + [
+            "its llama-quantize copies quantize from F32, so their indexer projections are F32 (real downloads: "
+            "BF16, as in q4tiny-conv-*)", "no ple.image_token_id (real: written)", _PLE_EOS]),
+    "q4tiny-dense": dict(
+        converter_output="yes: a dense Qwen4ForCausalLM conversion has no expert keys",
+        departures_from_real=["dense FFN: not a Qwen4 MoE model (no real file is dense)"] + _COMMON_TINY),
+    "q4tiny-conv": dict(
+        converter_output="yes: the default --outtype auto conversion of a BF16 checkpoint (MOSTLY_BF16), "
+                         "with the real files' key set and types",
+        departures_from_real=["no general.quantized_by / general.repo_url (keys of the uploader)",
+                              "tiny sizes: 4 + 1 blocks, n_embd 256, 8 experts (2 used), 2 PLE heads"]),
+    "q4tiny-fp8": dict(
+        converter_output="yes: --outtype auto keeps an FP8 n-gram table as F8_E4M3 + per_layer_token_embd.scale "
+                         "(MOSTLY_F8_E4M3); quantization_config turns off the shared-input merges",
+        departures_from_real=["only the n-gram table is FP8 (an FP8 checkpoint's linear layers would be "
+                              "F8_E4M3 with scales too); the real BF16 files have no FP8 tensor", _PLE_EOS]),
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -191,6 +300,31 @@ def uniform(seed: int, shape: tuple[int, ...], lo: float, hi: float) -> np.ndarr
     n = int(np.prod(shape, dtype=np.int64))
     u = uniform24(seed, n).astype(np.float64) / U24
     return (lo + (hi - lo) * u).astype(np.float32).reshape(shape)
+
+
+# the 127 non-negative finite FP8 E4M3 (e4m3fn: bias 7, no infinity, 0x7F NaN) values of codes 0x00..0x7E, increasing
+_E4M3_CODES = np.arange(127)
+E4M3_VALUES = np.where(_E4M3_CODES >> 3 == 0, (_E4M3_CODES & 7) * 2.0 ** -9,
+                       (1 + (_E4M3_CODES & 7) / 8) * 2.0 ** ((_E4M3_CODES >> 3) - 7))
+
+
+def f32_to_e4m3(x: np.ndarray) -> np.ndarray:
+    """FP8 E4M3 codes of float32 values, rounded to nearest, ties to the even code; |x| above 448 is refused."""
+    a = np.abs(np.asarray(x, dtype=np.float32).astype(np.float64))
+    if not np.isfinite(a).all() or a.max(initial=0.0) > E4M3_VALUES[-1]:
+        raise ValueError("value outside the finite E4M3 range")
+    hi = np.minimum(np.searchsorted(E4M3_VALUES, a, side="left"), len(E4M3_VALUES) - 1)
+    lo = np.maximum(hi - 1, 0)
+    d_lo, d_hi = a - E4M3_VALUES[lo], E4M3_VALUES[hi] - a
+    code = np.where((d_hi < d_lo) | ((d_hi == d_lo) & (hi % 2 == 0)), hi, lo)
+    return (code | np.where(np.asarray(x) < 0, 0x80, 0)).astype(np.uint8)
+
+
+def e4m3_to_f32(codes: np.ndarray) -> np.ndarray:
+    """float32 values of finite FP8 E4M3 codes."""
+    c = np.asarray(codes, dtype=np.uint8)
+    v = E4M3_VALUES[np.minimum(c & 0x7F, 126)]
+    return np.where(c & 0x80, -v, v).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -264,6 +398,8 @@ class Spec:
         ple = c["ple"]
         if ple is not None:
             add("per_layer_token_embd.weight", (self.ple_head_dim, ple["rows"]), "table")
+            if ple.get("fp8"):  # qwen4exp.py _place_ple_shard: the scale follows the table
+                add("per_layer_token_embd.scale", (1,), "scale")
 
         def hc_module(p: str, mod: str) -> None:
             add(p + f"hc_{mod}_norm.weight", hc_norm, "norm")
@@ -361,7 +497,40 @@ class Spec:
             return bell(seed, shape, 0.5)
         if kind == "ssm_a":    # -exp(A_log) of the checkpoint: negative decay rates
             return uniform(seed, shape, -2.0, -0.25)
+        if kind == "scale":    # the per-tensor scale of an FP8 table
+            return np.full(shape, FP8_PLE_SCALE, dtype=np.float32)
         raise ValueError(kind)
+
+    def tensor_type(self, name: str, ne: tuple[int, ...]) -> str:
+        """ggml type of a tensor in this file. types "f32": all F32. types "converter-bf16": what conversion/base.py
+        writes for a BF16 checkpoint with --outtype auto (MOSTLY_BF16): F32 for 1-D tensors, names ending in
+        _norm.weight or not in .weight, ffn_gate_inp, ffn_gate_inp_shexp and ssm_conv1d (_tensor_requires_f32),
+        BF16 for the rest; an FP8 n-gram table keeps its F8_E4M3 bytes."""
+        if self.cfg.get("types", "f32") == "f32":
+            return "F32"
+        ple = self.cfg["ple"]
+        if name == "per_layer_token_embd.weight" and ple is not None and ple.get("fp8"):
+            return "F8_E4M3"
+        base = name.split(".", 2)[2] if name.startswith("blk.") else name
+        if (len(ne) <= 1 or name.endswith("_norm.weight") or not name.endswith(".weight")
+                or base in ("ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight", "ssm_conv1d.weight")):
+            return "F32"
+        return "BF16"
+
+    def tensor_payload(self, name: str, ne: tuple[int, ...], kind: str, gain: float) -> tuple[np.ndarray, str]:
+        """(data, ggml type) of a tensor as written: float32 data for F32 and BF16 (the writer rounds to nearest
+        even); for an FP8 table the E4M3 codes of its values divided by the scale"""
+        data = self.tensor_data(name, ne, kind, gain)
+        ttype = self.tensor_type(name, ne)
+        if ttype == "F8_E4M3":
+            return f32_to_e4m3(data / np.float32(FP8_PLE_SCALE)), ttype
+        return data, ttype
+
+    def file_type(self, tensors) -> int:
+        """general.file_type as the converter sets it: MOSTLY_F8_E4M3 once an FP8 tensor is kept"""
+        if any(self.tensor_type(n, ne) == "F8_E4M3" for n, ne, _, _ in tensors):
+            return FTYPE_MOSTLY_F8_E4M3
+        return FILE_TYPE[self.cfg.get("types", "f32")]
 
     def size_label(self, tensors: list[tuple[str, tuple[int, ...], str, float]]) -> str:
         """general.size_label as gguf-py computes it from the tensor shapes."""
@@ -403,23 +572,34 @@ class Spec:
 
         put("general.architecture", ARCH, G.STRING)
         put("general.type", "model", G.STRING)
+        if c.get("sampling") is not None:  # Metadata.set_gguf_meta_model, from generation_config.json
+            top_k, top_p, temp = c["sampling"]
+            put("general.sampling.top_k", top_k, G.INT32)
+            put("general.sampling.top_p", top_p, G.FLOAT32)
+            put("general.sampling.temp", temp, G.FLOAT32)
         put("general.name", self.name, G.STRING)
         put("general.size_label", self.size_label(tensors), G.STRING)
+        if c.get("card") is not None:      # from the model card
+            license_, tags = c["card"]
+            put("general.license", license_, G.STRING)
+            put("general.tags", list(tags), G.ARRAY, G.STRING)
         # TextModel.set_gguf_parameters
         put(a + "block_count", self.n_all, G.UINT32)
         put(a + "context_length", c["n_ctx"], G.UINT32)
         put(a + "embedding_length", self.n_embd, G.UINT32)
-        put(a + "feed_forward_length", c["n_ff"], G.UINT32)
+        if c["n_ff"] is not None:          # config.json intermediate_size (a Qwen4 MoE config has none)
+            put(a + "feed_forward_length", c["n_ff"], G.UINT32)
         put(a + "attention.head_count", c["n_head"], G.UINT32)
         put(a + "attention.head_count_kv", c["n_head_kv"], G.UINT32)
         put(a + "rope.dimension_sections", list(c["sections"]) + [0] * (4 - len(c["sections"])), G.ARRAY, G.INT32)
         put(a + "rope.freq_base", c["rope_theta"], G.FLOAT32)
         put(a + "attention.layer_norm_rms_epsilon", c["rms_eps"], G.FLOAT32)
-        put(a + "expert_count", c["n_expert"], G.UINT32)
-        put(a + "expert_used_count", c["n_expert_used"], G.UINT32)
+        if c.get("expert_keys", True):
+            put(a + "expert_count", c["n_expert"], G.UINT32)
+            put(a + "expert_used_count", c["n_expert_used"], G.UINT32)
         put(a + "attention.key_length", c["head_dim"], G.UINT32)
         put(a + "attention.value_length", c["head_dim"], G.UINT32)
-        put("general.file_type", 0, G.UINT32)  # ALL_F32
+        put("general.file_type", self.file_type(tensors), G.UINT32)
         # Qwen2MoeModel
         if c["n_expert"] > 0:
             if c["ff_exp_array"]:
@@ -457,7 +637,7 @@ class Spec:
             put(a + "ple.ngram_size", ple["ngram"], G.UINT32)
             put(a + "ple.heads_per_ngram", ple["heads_per_ngram"], G.UINT32)
             put(a + "ple.conv_kernel", ple["kernel"], G.UINT32)
-            put(a + "ple.eos_token_id", vocab.eos_id, G.UINT32)
+            put(a + "ple.eos_token_id", vocab.pad_id if ple.get("eos") == "pad" else vocab.eos_id, G.UINT32)
             if ple["image_token"]:
                 put(a + "ple.image_token_id", vocab.image_id, G.UINT32)
             put(a + "embedding_length_per_layer_input", self.ple_head_dim, G.UINT32)
@@ -465,7 +645,8 @@ class Spec:
             put(a + "ple.head_offsets", list(self.ple_offsets), G.ARRAY, G.UINT64)
             put(a + "ple.head_vocab_sizes", list(ple["vocab_sizes"]), G.ARRAY, G.UINT64)
         put("general.quantization_version", 2, G.UINT32)
-        kv.extend(vocab.gguf_kvs())
+        real_tok = c.get("tokenizer_keys", "tiny") == "real"
+        kv.extend(vocab.gguf_kvs(bos=not real_tok, nfc=not real_tok))
         return kv
 
     def summary(self) -> dict:
@@ -490,6 +671,10 @@ class Spec:
                                 else "full_attention_interval only"),
             full_attention_interval=c["interval"],
             tied_output=c["tied"], merged_tensors=sorted(c["merges"]),
+            expert_count_keys=c.get("expert_keys", True),
+            sampling=None if c.get("sampling") is None else dict(zip(("top_k", "top_p", "temp"), c["sampling"])),
+            tokenizer_keys=("no bos_token_id, no normalizer.nfc (as the real files)"
+                            if c.get("tokenizer_keys", "tiny") == "real" else "with bos_token_id and normalizer.nfc"),
         )
         ple = c["ple"]
         if ple is None:
@@ -499,7 +684,11 @@ class Spec:
                             n_heads=self.ple_heads, head_dim=self.ple_head_dim, conv_kernel=ple["kernel"],
                             layer_multipliers=[str(m) for m in ple["multipliers"]],
                             head_offsets=self.ple_offsets, head_vocab_sizes=list(ple["vocab_sizes"]),
-                            table_rows=ple["rows"], image_token_id_written=ple["image_token"])
+                            table_rows=ple["rows"], image_token_id_written=ple["image_token"],
+                            eos_token=("<|endoftext|> (padding id)" if ple.get("eos") == "pad"
+                                       else "<|im_end|> (tokenizer EOS)"))
+            if ple.get("fp8"):
+                d["ple"]["table_scale"] = FP8_PLE_SCALE
         return d
 
 
@@ -521,18 +710,24 @@ def write_variant(name: str, out_dir: str, vocab: "tiny_bpe.TinyVocab") -> dict:
     for key, value, vtype, subtype in spec.kvs(vocab, tensors):
         w.add(key, value, vtype, subtype)
     n_params = 0
+    counts: dict[str, int] = {}
     for tname, ne, kind, gain in tensors:
-        data = spec.tensor_data(tname, ne, kind, gain)
-        w.add_tensor(tname, data, G.GGML_F32, ne=ne)
+        data, ttype = spec.tensor_payload(tname, ne, kind, gain)
+        w.add_tensor(tname, data, ttype, ne=ne)
         n_params += data.size
+        counts[ttype] = counts.get(ttype, 0) + 1
     path = os.path.join(out_dir, name + ".gguf")
     size = w.write(path)
-    entry = dict(file=os.path.basename(path), type="F32", sha256=sha256_file(path), size=size,
-                 n_tensors=len(tensors), n_kv=len(w.kv), n_params=n_params,
-                 size_label=next(val for key, _, val, _ in w.kv if key == "general.size_label"))
+    ftype = spec.file_type(tensors)
+    entry = dict(file=os.path.basename(path),
+                 type={0: "F32", 32: "BF16", FTYPE_MOSTLY_F8_E4M3: "F8_E4M3"}[ftype], sha256=sha256_file(path),
+                 size=size, n_tensors=len(tensors), n_kv=len(w.kv), n_params=n_params,
+                 size_label=next(val for key, _, val, _ in w.kv if key == "general.size_label"),
+                 file_type=ftype, tensor_types=dict(sorted(counts.items())))
+    entry.update(PROVENANCE[name])
     entry.update(spec.summary())
     entry["llama_cpp_loads"] = True
-    entry["maya_expect"] = "refuse (dense FFN, expert_count 0)" if VARIANTS[name]["n_expert"] == 0 else "load"
+    entry["maya_expect"] = "refuse (dense FFN, no expert_count key)" if VARIANTS[name]["n_expert"] == 0 else "load"
     return entry
 
 
@@ -725,14 +920,25 @@ def find_quantize(explicit: str | None) -> str | None:
 
 
 def quantize_all(out_dir: str, binary: str, threads: int) -> list[dict]:
-    src = os.path.join(out_dir, QUANT_SOURCE + ".gguf")
     results = []
-    for qtype in QUANT_TYPES:
-        dst = os.path.join(out_dir, f"{QUANT_SOURCE}-{qtype}.gguf")
-        proc = subprocess.run([binary, src, dst, qtype, str(threads)], stdout=subprocess.PIPE,
+    for source, qtypes in QUANT_JOBS:
+        results.extend(quantize_source(out_dir, binary, threads, source, qtypes))
+    return results
+
+
+def quantize_source(out_dir: str, binary: str, threads: int, source: str, qtypes) -> list[dict]:
+    src = os.path.join(out_dir, source + ".gguf")
+    results = []
+    for qtype in qtypes:
+        dst = os.path.join(out_dir, f"{source}-{qtype}.gguf")
+        base, patterns = CONV_QUANT_RECIPES.get(qtype, (qtype, ()))
+        overrides = [arg for p in patterns for arg in ("--tensor-type", p)]
+        proc = subprocess.run([binary] + overrides + [src, dst, base, str(threads)], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace")
-        entry = dict(file=os.path.basename(dst), source=QUANT_SOURCE + ".gguf", quantize_type=qtype,
+        entry = dict(file=os.path.basename(dst), source=source + ".gguf", quantize_type=qtype,
                      ok=proc.returncode == 0 and os.path.isfile(dst))
+        if patterns:
+            entry["tensor_type_overrides"] = list(patterns)
         if entry["ok"]:
             entry["sha256"] = sha256_file(dst)
             entry["size"] = os.path.getsize(dst)
@@ -748,7 +954,7 @@ def quantize_all(out_dir: str, binary: str, threads: int) -> list[dict]:
             if os.path.isfile(dst):
                 os.remove(dst)
         results.append(entry)
-        print(f"  quantize {qtype:10s} {'ok' if entry['ok'] else 'FAILED: ' + entry['error']}")
+        print(f"  quantize {source} {qtype:10s} {'ok' if entry['ok'] else 'FAILED: ' + entry['error']}")
     return results
 
 
@@ -756,7 +962,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="write tiny random-weight Qwen4 MoE (qwen4exp) GGUF files")
     ap.add_argument("--out", default=DEFAULT_OUT, help=f"output directory (default {DEFAULT_OUT})")
     ap.add_argument("--variant", default="all", help="variant name or 'all': " + ", ".join(VARIANTS))
-    ap.add_argument("--quantize", action="store_true", help=f"also quantize {QUANT_SOURCE} with llama-quantize")
+    ap.add_argument("--quantize", action="store_true",
+                    help=f"also quantize {QUANT_SOURCE} and {CONV_QUANT_SOURCE} with llama-quantize")
     ap.add_argument("--llama-quantize", metavar="PATH", help="llama-quantize binary (default $LLAMA_QUANTIZE, PATH)")
     ap.add_argument("--threads", type=int, default=2, help="llama-quantize threads (default 2)")
     ap.add_argument("--manifest", metavar="FILE", help="write a JSON manifest of the generated files")
@@ -768,8 +975,9 @@ def main(argv: list[str]) -> int:
     for n in names:
         if n not in VARIANTS:
             ap.error(f"unknown variant {n!r}")
-    if args.quantize and QUANT_SOURCE not in names:
-        names.append(QUANT_SOURCE)
+    for source, _ in QUANT_JOBS if args.quantize else ():
+        if source not in names:
+            names.append(source)
     os.makedirs(args.out, exist_ok=True)
 
     vocab = tiny_bpe.build_vocab()

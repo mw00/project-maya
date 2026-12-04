@@ -3,7 +3,8 @@
 // in the mtp part); every other part checks properties of the reference engine itself.
 //
 // Tests for the FP32 CPU reference forward pass (src/qwen4moe/q4_ref.cpp), on the tiny models in bench/qwen4moe
-// (tools/qwen4/make_tiny_gguf.py). Each part skips, with a note, when its files are absent.
+// (tools/qwen4/make_tiny_gguf.py). Each part skips, with a note, when its files are absent. The comparison with
+// llama.cpp's own dumps (tests/qwen4moe/oracle) is tests/qwen4moe/test_oracle.cpp.
 //   batch      a prompt in one call, token by token, in uneven chunks, in micro-batches of 8 and of 3, on 1, 2 and 3
 //              threads: the same logits, bit for bit (every output element is computed in one fixed order)
 //   positions  explicit positions equal the implicit ones; the prompt moved by 101 positions agrees to rounding

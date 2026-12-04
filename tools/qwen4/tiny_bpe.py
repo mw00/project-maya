@@ -659,9 +659,13 @@ class TinyVocab:
         return data.decode("utf-8", errors="replace")
 
     # -- GGUF -----------------------------------------------------------------------------------
-    def gguf_kvs(self) -> list[tuple[str, object, int, int | None]]:
-        """Tokenizer key/values in converter order: (key, value, value type, element type)."""
-        return [
+    def gguf_kvs(self, bos: bool = True, nfc: bool = True) -> list[tuple[str, object, int, int | None]]:
+        """Tokenizer key/values in converter order: (key, value, value type, element type).
+
+        bos=False, nfc=False give the key set of the real Qwen4-35B-A3B files: no bos_token_id (config.json has
+        none; llama.cpp then takes id 11, unused as add_bos_token is false) and no normalizer.nfc (tokenizer.json
+        without an NFC normalizer)."""
+        kvs = [
             ("tokenizer.ggml.model", "gpt2", G.STRING, None),
             ("tokenizer.ggml.pre", "qwen4", G.STRING, None),
             ("tokenizer.ggml.tokens", list(self.tokens), G.ARRAY, G.STRING),
@@ -676,6 +680,10 @@ class TinyVocab:
             ("tokenizer.ggml.normalizer.nfc", True, G.BOOL, None),
             ("tokenizer.ggml.clean_spaces", False, G.BOOL, None),
         ]
+        drop = set() if bos else {"tokenizer.ggml.bos_token_id"}
+        if not nfc:
+            drop.add("tokenizer.ggml.normalizer.nfc")
+        return [kv for kv in kvs if kv[0] not in drop]
 
     def add_to_writer(self, w: "G.GGUFWriter") -> None:
         for key, value, vtype, subtype in self.gguf_kvs():

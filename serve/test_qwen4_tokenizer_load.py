@@ -233,25 +233,27 @@ def fuzz(rng: random.Random, n: int):
     frags = ["hello", "日本語", "🚀", "  spaced  ", "\n\n", "x = 1\n", "Qwenfour", "a" * 1500, "<|im_end|>",
              "<|im_start|>", "<think>", "</think>", "<tool_call>", "<|im_end", "think>", "<|endoftext|>"]
 
-    def text():
-        return "".join(rng.choice(frags) for _ in range(rng.randint(1, 6)))
-    convo = [{"role": "system", "content": text()}, {"role": "user", "content": text()}]
-    seen = []
+    def msg(role):
+        return {"role": role, "content": "".join(rng.choices(frags, k=rng.randint(1, 6)))}
+
+    def step(history, past):
+        """One change of the conversation: the choice and its fallbacks by one uniform draw."""
+        u = rng.random()
+        if u >= 0.45 and u < 0.65 and len(history) > 2:  # edit one message after the system prompt
+            k = rng.randrange(1, len(history))
+            return [*history[:k], msg(history[k]["role"]), *history[k + 1:]]
+        if u >= 0.65 and u < 0.8 and len(history) > 3:  # cut, ending on a user turn
+            kept = history[:rng.randrange(2, len(history))]
+            return kept if kept[-1]["role"] == "user" else [*kept, msg("user")]
+        if u >= 0.8 and past:  # re-send an earlier state
+            return copy.deepcopy(rng.choice(past))
+        return [*history, msg("assistant"), msg("user")]  # a new exchange
+
+    history, past = [msg("system"), msg("user")], []
     for _ in range(n):
-        r = rng.random()
-        if r < 0.45:
-            convo = convo + [{"role": "assistant", "content": text()}, {"role": "user", "content": text()}]
-        elif r < 0.65 and len(convo) > 2:
-            i = rng.randrange(1, len(convo))
-            convo = convo[:i] + [{**convo[i], "content": text()}] + convo[i + 1:]
-        elif r < 0.8 and len(convo) > 3:
-            convo = convo[:rng.randrange(2, len(convo))]
-            if convo[-1]["role"] != "user":
-                convo = convo + [{"role": "user", "content": text()}]
-        elif seen:
-            convo = copy.deepcopy(rng.choice(seen))
-        seen.append(copy.deepcopy(convo))
-        yield copy.deepcopy(convo)
+        history = step(history, past)
+        past.append(copy.deepcopy(history))
+        yield copy.deepcopy(history)
 
 
 class PromptMemoGivesEncodeIds(unittest.TestCase):

@@ -93,5 +93,10 @@ if(MAYA_QWEN4MOE)
       target_link_libraries(q4_${_n} PRIVATE ${_q4_backend_libs} q4_core)
       add_test(NAME q4_${_n} COMMAND q4_${_n} WORKING_DIRECTORY "${_q4_root}")
     endforeach()
+    # the llama.cpp oracle test reads the dumps and the tiny models by absolute path, whatever the working directory
+    if(TARGET q4_test_oracle)
+      target_compile_definitions(q4_test_oracle PRIVATE Q4_ORACLE_DIR="${_q4_root}/tests/qwen4moe/oracle"
+                                                        Q4_MODEL_DIR="${_q4_root}/bench/qwen4moe")
+    endif()
   endif()
 endif()

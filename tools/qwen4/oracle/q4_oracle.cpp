@@ -62,7 +62,7 @@ const std::vector<llama_token> k_prompt = {
     557, 84, 326, 198, 319, 336, 466, 300, 81, 390, 77, 287, 391, 554, 82, 13, 558, 198, 557, 289,
     395, 443, 198, 40, 339, 68, 220, 565, 568, 566, 368, 220, 17, 15, 17, 21, 11, 416, 74, 0,
 };
-constexpr int k_prompt_eos_pos   = 16;  // the PLE EOS token (558, <|im_end|>)
+constexpr int k_prompt_eos_pos   = 16;  // the PLE EOS token (558, <|im_end|>), except in q4tiny-conv (see below)
 constexpr int k_prompt_image_pos = 28;  // the image token (568, <|image_pad|>), fed as a plain token id
 
 // the second sequence of the seq2 run
@@ -674,9 +674,18 @@ void check_fixed_tokens(const llama_model * m) {
     if (k_prompt[k_prompt_eos_pos] != 558 || k_prompt[k_prompt_image_pos] != 568) {
         fail("internal: the prompt lost its EOS or image token");
     }
+    // the PLE EOS is either the tokenizer EOS 558 (the window is cut after position 16) or, as in the real files,
+    // the padding id <|endoftext|> (q4tiny-conv: the fixed prompt then has no PLE EOS and 558 cuts nothing)
     char buf[64];
     if (llama_model_meta_val_str(m, "qwen4exp.ple.eos_token_id", buf, sizeof(buf)) > 0 && std::atoi(buf) != 558) {
-        fail("the file's PLE EOS id is %s, the fixed prompt assumes 558", buf);
+        char pad[64];
+        if (llama_model_meta_val_str(m, "tokenizer.ggml.padding_token_id", pad, sizeof(pad)) <= 0 ||
+            std::atoi(pad) != std::atoi(buf)) {
+            fail("the file's PLE EOS id is %s: the fixed prompt assumes 558 or the padding id", buf);
+        }
+        if (std::find(k_prompt.begin(), k_prompt.end(), (llama_token) std::atoi(buf)) != k_prompt.end()) {
+            fail("internal: the prompt holds the padding id %s", buf);
+        }
     }
 }
 

@@ -16,13 +16,17 @@ section "Checks".
 | directory | files (bytes) | total |
 | --- | --- | ---: |
 | `q4tiny-full/` | batch 294839, batch_probe 272256, decode 103389, chunked 103321, seq2 77581, mtp 155026, state 21120, batch_fa 8425, batch_kvf16 8425 | 1044382 |
-| `q4tiny-sparse/` | batch 230437, batch_probe 391026, decode 103389, chunked 103321, seq2 77581, mtp 199058, state 21120 | 1125932 |
+| `q4tiny-sparse/` | batch 230437, batch_probe 391026, decode 103389, chunked 103321, seq2 77581, mtp 199058, state 21120, batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0 135569 each | 1668208 |
 | `q4tiny-split/` | batch 103293, decode 103389, chunked 103321, seq2 77581, state 21120 (no MTP block, so no mtp) | 408704 |
 | `q4tiny-wide/` and the 15 `q4tiny-wide-<TYPE>/` | batch 8425 each (logits at the 3 probe positions) | 134800 |
+| `q4tiny-conv/` | batch 368732, batch_probe 539201, decode 103389, chunked 103321, seq2 77581, mtp 287122, state 21120, batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0 273864 each | 2595922 |
+| the 5 `q4tiny-conv-<CTYPE>/` | batch 8425 each (logits at the 3 probe positions) | 42125 |
+| `q4tiny-fp8/` | batch 215132, batch_probe 146369, decode 103389, chunked 103321, seq2 77581, mtp 155026, state 21120 | 821938 |
 | `tokenize.json` | tokenizer cases of q4tiny-full.gguf | 57209 |
 
-37 dumps of 2,713,818 bytes plus tokenize.json: 2,771,027 bytes. `<TYPE>` is one of BF16, F16, IQ4_NL, IQ4_XS,
-MXFP4_MOE, Q2_K, Q3_K_M, Q4_0, Q4_1, Q4_K_M, Q5_0, Q5_1, Q5_K_M, Q6_K, Q8_0.
+64 dumps of 6,716,079 bytes plus tokenize.json: 6,773,288 bytes. `<TYPE>` is one of BF16, F16, IQ4_NL, IQ4_XS,
+MXFP4_MOE, Q2_K, Q3_K_M, Q4_0, Q4_1, Q4_K_M, Q5_0, Q5_1, Q5_K_M, Q6_K, Q8_0; `<CTYPE>` one of Q8_0, Q4_K_M, Q6_K,
+IQ4_XS, Q4_K_M-mix.
 
 ## File format (Q4O1)
 
@@ -44,7 +48,14 @@ hyper-connection residual: hc streams of n_embd), L = layer index.
 
 The GGUFs live in `bench/qwen4moe/` (git-ignored) and are made by
 `python3 tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --quantize`. `generate` refuses to run
-when a file's sha256 differs from the manifest. These dumps were made from:
+when a file's sha256 differs from the manifest. full, split, sparse, wide and dense hold F32 tensors only. conv and
+fp8 hold what `conversion/` writes with its default `--outtype auto` for a BF16 checkpoint (MOSTLY_BF16): F32 for
+1-D tensors, `*_norm.weight`, `ffn_gate_inp`, `ffn_gate_inp_shexp`, `ssm_conv1d` and names not ending in `.weight`,
+BF16 for the rest; fp8 keeps an F8_E4M3 n-gram table with its F32 `per_layer_token_embd.scale`, as the converter
+preserves an FP8 checkpoint's table (file type MOSTLY_F8_E4M3, 42). The 15 `q4tiny-wide-<TYPE>` files are
+llama-quantize copies of q4tiny-wide, the 5 `q4tiny-conv-<CTYPE>` files copies of q4tiny-conv (`Q4_K_M-mix` is
+Q4_K_M with the `--tensor-type` overrides of `CONV_QUANT_RECIPES` in make_tiny_gguf.py, which follow the per-class
+types of the published UD-Q4_K_M file). These dumps were made from:
 
 | file | sha256 |
 | --- | --- |
@@ -52,7 +63,9 @@ when a file's sha256 differs from the manifest. These dumps were made from:
 | q4tiny-split.gguf | b9d4b2da91048edc40f40f67f74fb0d0849be28f958d80da079cd214bd39f6fd |
 | q4tiny-sparse.gguf | f0d91c9a006a19f3fa093be9135c2a06e7b957eb609ca9383e6190cc8ff0ef97 |
 | q4tiny-wide.gguf | 88756342cabc99ff00941e24614b97d174d0f2c4aee7ac520e203385283d99a7 |
-| q4tiny-dense.gguf | f819d3cd1107461c31dc006e9b197f09193cef796f6a6f006f13c26385b106be |
+| q4tiny-dense.gguf | 93eed1713a3abf50f990fd37ed36ab3a382dcf62c902f793714d5a1e7ddebb43 |
+| q4tiny-conv.gguf | 67ac1c9c23db731f112418ed1374b616ea53a9855c79ab716e307d4fe0df26c0 |
+| q4tiny-fp8.gguf | dadb411ff1d98b9dc7f050b86240947b81eafc4b0e5fd9fea08b3da575fdb22b |
 | q4tiny-wide-BF16.gguf | ea9f134f7bed46e43e10363756e40f5d4899b96c96f90c8f8c9359eee3d4cbab |
 | q4tiny-wide-F16.gguf | 54392f845dd62325fe96d1704aedc1fae55efaef00c7ec2ecbae2b2cb6aedb78 |
 | q4tiny-wide-IQ4_NL.gguf | b0c8a820660d1d6b59cb4fd443d2f41c560a2153a21ff311718212b74ac06fd2 |
@@ -68,6 +81,11 @@ when a file's sha256 differs from the manifest. These dumps were made from:
 | q4tiny-wide-Q5_K_M.gguf | 489dc6be7abe84a4149fc6a6bf7b8373d30fa3c133a440e03a590d35556569d1 |
 | q4tiny-wide-Q6_K.gguf | 71becae8c00c80fb2be7cf0f7f5bbc02ed2bfea8b3dfe74b8a3f0297b03ff896 |
 | q4tiny-wide-Q8_0.gguf | cf9446eedee0a1e2af990e7ab94abec0185077343924158f95bbdba477fb194b |
+| q4tiny-conv-IQ4_XS.gguf | 41aef7ffc4b916bcc608c9cf34d0aed4d403a9b5698ee360397f361b03922f62 |
+| q4tiny-conv-Q4_K_M.gguf | f3dd4f186454d5d9112c0348548122fa4d1d5b465ed850c8d60acaed20a87a45 |
+| q4tiny-conv-Q4_K_M-mix.gguf | 54237c4304ef29032d2c1936535e183d1ebba96bf2dee51ed9f7b8596efa75ac |
+| q4tiny-conv-Q6_K.gguf | a4dc9eab34c8488645c6c6e96bd0cdf94b69e041c622f6944afc6df47261715a |
+| q4tiny-conv-Q8_0.gguf | ad42e5e4961b9549b484783a6727b59b5db6ee89a2cd05fe174d49f2fc6b500a |
 
 Geometry (from the manifest; every trunk layer not listed as full attention is a gated delta-net layer, and the
 MTP block is one more full-attention layer):
@@ -79,9 +97,18 @@ MTP block is one more full-attention layer):
 | sparse | 6 + 1 | 128, 4, 512 | 4/2 x 32 | 16 (4) | 2, 5 | 4, 8 (2 pools) | none |
 | wide | 4 + 1 | 256, 2, 512 | 4/2 x 64 | 4 (2) | 3 | 4, 131072 | layer 1, no image id |
 | dense | 4 + 0 | 64, 2, 128 | 2/1 x 32 | none (dense FFN) | 3 | 4, 131072 | none |
+| conv | 4 + 1 | 256, 4, 1024 | 8/1 x 64 | 8 (2) | 3 | 4, 8 (2 pools) | layer 1, image id written, BF16 table |
+| fp8 | 4 + 1 | 64, 4, 256 | 4/1 x 32 | 8 (2) | 3 | 4, 8 (2 pools) | layer 1, image id written, F8_E4M3 table and scale |
+
+conv and fp8 also carry the header layout of the published files: sampling keys after `general.type`, license and
+tags after `general.size_label`, no `feed_forward_length`, no `tokenizer.ggml.bos_token_id` and no
+`tokenizer.ggml.normalizer.nfc`; fp8 has no merged tensors, as an FP8 checkpoint is converted (manifest
+`converter_output` and `departures_from_real` list what each file shares with the real headers and where it
+departs).
 
 q4tiny-dense is only loaded once, by the smoke run (llama.cpp accepts it; Maya must refuse it, manifest
-`maya_expect`). It has no dump.
+`maya_expect`). It has no dump. It has no `expert_count` / `expert_used_count` keys, as the converter writes a
+dense model.
 
 ## Fixed inputs
 
@@ -122,10 +149,12 @@ pos   id  piece                pos   id  piece
  19  289  "as"                  39    0  "!"
 ```
 
-- Position 16 holds 558 `<|im_end|>`, the PLE EOS (`qwen4exp.ple.eos_token_id`; the oracle refuses a file with
-  another one), and it is the only EOS. The PLE n-gram windows of the tokens after it (17, and 18 for 3-grams) stop
+- Position 16 holds 558 `<|im_end|>`, the PLE EOS (`qwen4exp.ple.eos_token_id`) of every tiny file except
+  q4tiny-conv, and it is the only EOS. The PLE n-gram windows of the tokens after it (17, and 18 for 3-grams) stop
   at it: predecessors at or before an EOS read as EOS, as do those before the sequence start. Its own window is not
-  cut.
+  cut. q4tiny-conv has the real files' PLE EOS, the padding id 556 `<|endoftext|>`, which the prompt does not
+  hold: there 558 cuts no window, so an engine that cuts at the tokenizer EOS fails it. The oracle accepts only
+  558 or the file's padding id.
 - Position 28 holds 568 `<|image_pad|>`, the image token, once. It is fed as a plain token id, not as an image
   embedding, so PLE hashes it as id 568 like any other token; llama.cpp substitutes `ple.image_token_id` (or the
   EOS when the file has none) only for embedding batches.
@@ -147,16 +176,16 @@ pos   id  piece                pos   id  piece
 | `n_ctx` | 256 cells; QSA pools: 64 of 4 cells (32 of 8 in split) |
 | `n_batch` = `n_ubatch` | 64; the chunked run 5 |
 | sequences | `n_seq_max` 1 (seq2: 2), `kv_unified` false, `n_rs_seq` 0, `n_outputs_max` 0 (= n_batch), `n_outputs_max_per_seq` 0 |
-| K and V cache | F32 (`type_k` = `type_v` = 0). The QSA indexer cache is a second llama_kv_cache built with the same `type_k`/`type_v`, so it is F32 too; it has no setting of its own. Recurrent states (delta-net, PLE convolution) are always F32. |
-| flash attention | off. With it on, llama.cpp casts F32 K and V to F16 before the kernel (see batch_fa) |
+| K and V cache | F32 (`type_k` = `type_v` = 0). The QSA indexer cache is a second llama_kv_cache built with the same `type_k`/`type_v`, so it is F32 too; it has no setting of its own. Recurrent states (delta-net, PLE convolution) are always F32. Other cache types: section "Other settings". |
+| flash attention | off. With it on, llama.cpp casts F32 K and V to F16 before the kernel (see "Other settings") |
 | weights | `use_extra_bufts` false (no repacking), `check_tensors` true, `load_mtp` only for the mtp run |
 | `LLAMA_ATTN_ROT_DISABLE` | 1 (set by the oracle; it only matters for a quantised cache) |
 | fused ops | as llama.cpp resolves them on the CPU: dsv4_hc_pre, dsv4_hc_post, the top-k mask, RMS_NORM+MUL |
 | sampling | none; where a token has to be chosen (MTP draft chain) it is the argmax |
 
 Every dump except batch_probe.q4o ends with i32 scalars `cfg.n_ctx`, `cfg.n_batch`, `cfg.n_ubatch`,
-`cfg.n_seq_max`, `cfg.threads`, `cfg.type_k`, `cfg.type_v` (ggml type ids: 0 F32, 1 F16), `cfg.flash_attn` and
-`cfg.repack` (0 or 1).
+`cfg.n_seq_max`, `cfg.threads`, `cfg.type_k`, `cfg.type_v` (ggml type ids: 0 F32, 1 F16, 8 Q8_0, 30 BF16),
+`cfg.flash_attn` and `cfg.repack` (0 or 1).
 
 ## Runs and records
 
@@ -166,15 +195,15 @@ number of tokens of each `llama_process` call in order. `logits[i]` belongs to `
 ### batch.q4o
 
 The prompt in one call: `tokens [T]`, `positions [T]`, `process_sizes [1]` = {40}, `logit_positions [R]`,
-`logits [R, V]`. R = 40 for full, split and sparse. q4tiny-wide and its 15 quantised copies keep the final logits
-only: no intermediates, and only the rows at the probe positions (R = 3: 0, 17, 39), which keeps the 16 files at
-8,425 bytes each. In full and sparse the file also holds the intermediates kept at every position (section
-"Intermediates").
+`logits [R, V]`. R = 40 for full, split, sparse, conv and fp8. q4tiny-wide and its 15 quantised copies, and the 5
+quantised copies of q4tiny-conv, keep the final logits only: no intermediates, and only the rows at the probe
+positions (R = 3: 0, 17, 39), which keeps those 21 files at 8,425 bytes each. In full, sparse, conv and fp8 the file
+also holds the intermediates kept at every position (section "Intermediates").
 
-### batch_probe.q4o (full, sparse)
+### batch_probe.q4o (full, sparse, conv, fp8)
 
 `tokens [T]`, `probe_positions [3]` = {0, 17, 39}, then the per-op activations of the batch run at those rows
-(203 records in full, 153 in sparse; section "Intermediates").
+(203 records in full, 153 in sparse, 105 in conv and in fp8; section "Intermediates").
 
 ### decode.q4o
 
@@ -198,10 +227,11 @@ equal batch rows 0..15 bit for bit.
 The prompt in one call (logits only at 39), then `llama_state_seq_get_data` of sequence 0. The tail is decoded one
 token per call twice: in the same context (`logits_continue [4, V]`) and in a fresh context after
 `llama_state_seq_set_data` (`logits [4, V]`). Also `prompt_tokens [T]`, `tokens [4]`, `positions [4]` = 40..43 and
-the i64 scalar `state_bytes`, the size of llama.cpp's blob (full 106,668, sparse 140,948, split 62,100); the blob
+the i64 scalar `state_bytes`, the size of llama.cpp's blob (full 106,668, sparse 140,948, split 62,100, conv 294,976,
+fp8 48,704); the blob
 itself is llama.cpp's format and is not stored.
 
-### mtp.q4o (full, sparse)
+### mtp.q4o (full, sparse, conv, fp8)
 
 The model is loaded with its MTP block. A target context (default type, `llama_set_embeddings_nextn(true)`,
 unmasked: an `h_nextn` row for every token) and a draft context of type `LLAMA_CONTEXT_TYPE_MTP`
@@ -218,18 +248,44 @@ unmasked: an `h_nextn` row for every token) and a draft context of type `LLAMA_C
    `h_nextn` of step s-1. Records `draft_tokens [3]`, `draft_positions [3]`, `draft_h_in [3, E]` (the rows fed),
    `draft_logits [3, V]`, `draft_argmax [3]`.
 
-Chains: full 405 -> 237 -> 126 -> 525, sparse 410 -> 82 -> 424 -> 548 (the first token is the target's argmax).
+Chains: full 405 -> 237 -> 126 -> 525, sparse 410 -> 82 -> 424 -> 548, conv 221 -> 61 -> 82 -> 255, fp8 296 -> 524 ->
+460 -> 443 (the first token is the target's argmax).
 
-### batch_fa.q4o, batch_kvf16.q4o (full)
+### Other settings: batch_fa, batch_kvf16, batch_kvbf16, batch_kvq8_0
 
-The batch run with flash attention on, and with an F16 K/V cache; logits at the probe positions. They show how far
-those settings move llama.cpp (max |diff| 1.44e-4 from batch.q4o for both, 4.2e-6 between them, same top-1); they
-are information, not a target for Maya's F32 path.
+The batch run with flash attention on (`batch_fa`), and with an F16, BF16 or Q8_0 K/V cache (`batch_kvf16`,
+`batch_kvbf16`, `batch_kvq8_0`; llama.cpp needs flash attention for a quantised V cache, so `batch_kvq8_0` runs
+with it on). The indexer cache follows `type_k`/`type_v`. Logits at the probe positions; full has `batch_fa` and
+`batch_kvf16` only, sparse and conv (the files whose QSA drops pools) have all four and also the QSA records of
+every position (`--intermediates compact`). They show how far each setting moves llama.cpp; they are information,
+not a target for Maya's F32 path, and they size the tolerance a comparison under that setting needs.
+
+| file, setting | logits vs batch: max \|diff\| (rel.) | QSA `indexer_score` vs batch: max \|diff\| (rel.), per QSA layer | kept cells differ |
+| --- | --- | --- | --- |
+| full, fa | 1.44e-4 (4.38e-5) | - (no pool dropped) | - |
+| full, kvf16 | 1.44e-4 (4.38e-5) | - | - |
+| sparse, fa | 1.75e-4 (4.13e-5) | 0; 3.3e-4 (5.1e-5) | 0/40 |
+| sparse, kvf16 | 1.75e-4 (4.13e-5) | 1.48e-3 (2.3e-4); 1.42e-3 (2.2e-4) | 0/40 |
+| sparse, kvbf16 | 1.49e-3 (3.51e-4) | 1.12e-2 (1.7e-3); 1.36e-2 (2.1e-3) | 0/40 |
+| sparse, kvq8_0 | 4.95e-3 (1.17e-3) | 4.36e-2 (6.6e-3); 3.49e-2 (5.4e-3) | 0/40 |
+| conv, fa | 2.8e-3 (7.5e-4) | 0 | 0/40 |
+| conv, kvf16 | 2.8e-3 (7.5e-4) | 1.51e-3 (2.5e-4) | 0/40 |
+| conv, kvbf16 | 6.31e-3 (1.69e-3) | 1.05e-2 (1.74e-3) | 0/40 |
+| conv, kvq8_0 | 6.37e-3 (1.7e-3) | 2.52e-2 (4.19e-3) | 0/40 |
+
+Relative values are against the largest |logit| or |score|. The smallest gap between the last kept and the first
+dropped pool score over all positions is 1.75e-3 in sparse layer 2 and 7.84e-4 in layer 5, smaller than the largest
+score shift of kvbf16 and kvq8_0 in both layers and of kvf16 in layer 5, and still no selection changed; in conv
+layer 3 it is 3.58e-2 (fp8 has an exact tie, section "QSA selection"). So under these settings a Maya comparison has to
+accept a different selection where the gap is within twice the score shift (the near-tie rule of `q4oracle.py
+check`, which fails a setting only for a change at a larger gap) and compare the logits with the tolerance of its
+row. conv moves more than full and sparse under every setting; its own batch and one-token paths already differ by
+5.9e-3 (BF16 weights, section "Determinism and portability").
 
 ## Intermediates
 
 The batch run is repeated in a second context with identical settings and llama.cpp's eval callback (`cb_eval`)
-on; the oracle stops if the callback changes the logits (it does not: 0 in all four runs). Names are the graph
+on; the oracle stops if the callback changes the logits (it does not: 0 in every run). Names are the graph
 names of `src/models/qwen4exp.cpp` and `src/llama-graph.cpp` (listed with line numbers in docs/qwen4moe/SPEC.md,
 appendix B) with llama.cpp's `-<layer>` suffix; model-level tensors (`model.input_embed`, `hc_init`, `ple_embd`,
 `h_nextn`, the head mixer's `hc_norm` and `hc_gate`, `result_norm`, `result_output`) have none. A name evaluated
@@ -262,7 +318,7 @@ Kept at every position, in batch.q4o:
 | `indexer_score-L` | [T, 64] | pool scores; -inf for pools the token cannot see |
 | `indexer_top_k-L` (i32) | [T, min(top_k/ratio, 64)] | chosen pools, unordered; entries past the visible pools name invisible ones and select nothing |
 | `indexer_sel-L` | [T, 256] | per cache cell (cell c holds position c here): 0 selected, -inf not |
-| `ple_embd` | [T, heads*head_dim] | PLE table rows (full only) |
+| `ple_embd` | [T, heads*head_dim] | PLE table rows (full, conv, fp8; in fp8 the F8_E4M3 values times the scale) |
 | `ple_gate-L` | [T, hc, 1] | PLE gate |
 | `ple_conv_out-L` | [T, hc, n_embd] | PLE causal convolution after SiLU |
 
@@ -277,7 +333,8 @@ Not recorded: outputs of RMS_NORM itself (asking for one splits the RMS_NORM+MUL
 rounds differently; the MUL result carries the name, e.g. `hc_norm`), `ple_gated_value` (W_value * ple_embd times
 `ple_gate`; left out for size), views of the caches, ggml's automatic names, and any name outside the two lists in
 `q4_oracle.cpp` (`k_compact_rows`, `k_compact_probe`). `generate` also writes every named tensor at every position
-for full and sparse (`--intermediates all`, about 15 MB) to `bench/qwen4moe/oracle/`, outside git.
+for full, sparse, conv and fp8 (`--intermediates all`; about 15 MB for full and sparse, 12.6 MB for conv, 3.2 MB
+for fp8) to `bench/qwen4moe/oracle/`, outside git.
 
 ### QSA selection
 
@@ -287,7 +344,15 @@ With ratio r (cells per pool), a token at position p sees c = (p+1) div r comple
 cells. When p+1 is a multiple of r the token's own pool is complete and competes: at p = 39 in q4tiny-sparse it
 loses in both QSA layers, and the token does not see its own cell (layer 2 keeps cells 4..7 and 12..15, layer 5
 cells 4..7 and 20..23). In q4tiny-sparse (r 4, n_top 2) the selection is smaller than the visible range at 29 of 40
-positions, from position 11 on; q4tiny-full keeps every visible cell.
+positions, from position 11 on; q4tiny-full keeps every visible cell. conv and fp8 (r 4, n_top 2, one QSA layer,
+3) select 8/12, 10/18 and 8/40 cells at positions 11, 17 and 39, like sparse.
+
+The indexer sums the rectified head scores (ReLU of each head's q.k, times 1/sqrt(head_dim)), so a pool score is
+exactly 0 whenever no head scores above 0: 9 and 13 visible pool scores in sparse layers 2 and 5, 16 in conv and 10
+in fp8. One of them falls on the cut: fp8 position 11 (scores 0, 0, 0.238) keeps pool 0 over pool 1 (conv had one at
+position 13 while its PLE EOS was 558). An exact tie at the cut goes to the lower pool index, which is
+what ggml's top-k over llama.cpp's index layout gives with this standard library; the checks accept either pool
+there.
 
 ## tokenize.json
 
@@ -307,26 +372,31 @@ From `python3 tools/qwen4/q4oracle.py generate --twice` (which ends with `check`
 
 | check | result |
 | --- | --- |
-| models | 20 GGUFs match the manifest sha256 values |
-| determinism | everything generated twice: 38 files (37 dumps, tokenize.json) identical byte for byte |
+| models | 27 GGUFs match the manifest sha256 values |
+| determinism | everything generated twice: 65 files (64 dumps, tokenize.json) identical byte for byte |
 | no NaN | none |
-| no Inf outside the QSA masks | none; 48,120 -inf entries, all in `indexer_sel` / `indexer_score` |
+| no Inf outside the QSA masks | none; 219,900 -inf entries, all in `indexer_sel` / `indexer_score` |
 | batch vs decode vs chunked, full | max \|diff\| batch-decode 4.11e-6, batch-chunked 0, decode-chunked 4.11e-6 (max \|logit\| 3.88) |
 | batch vs decode vs chunked, sparse | 3.58e-6, 0, 3.58e-6 (max \|logit\| 4.24) |
 | batch vs decode vs chunked, split | 6.3e-5, 0, 6.3e-5 (max \|logit\| 4.54; 1.4e-5 relative) |
-| seq2, sequence 0 vs batch | 16 rows, max \|diff\| 0 (full, sparse, split) |
-| state, restored vs continued | max \|diff\| 0 over 4 steps (full, sparse, split) |
-| eval callback on vs off | max \|logit diff\| 0 (full and sparse, compact and all) |
-| mtp, target with the MTP block loaded vs batch | max \|logit diff\| 0 (full, sparse) |
-| mtp inputs | row 0 zero; rows fed vs batch_probe `h_nextn` at the 3 probe positions: max \|diff\| 0 (full, sparse) |
+| batch vs decode vs chunked, conv | 7.39e-3, 0, 7.39e-3 (max \|logit\| 4.03; BF16 weights, tolerance 1e-2 x max \|logit\|, section "Determinism and portability") |
+| batch vs decode vs chunked, fp8 | 4.77e-7, 0, 4.77e-7 (max \|logit\| 4.41; same BF16 tolerance) |
+| seq2, sequence 0 vs batch | 16 rows, max \|diff\| 0 (full, sparse, split, conv, fp8) |
+| state, restored vs continued | max \|diff\| 0 over 4 steps (full, sparse, split, conv, fp8) |
+| eval callback on vs off | max \|logit diff\| 0 (full, sparse, conv and fp8, compact and all; the 8 compact runs of the other settings) |
+| mtp, target with the MTP block loaded vs batch | max \|logit diff\| 0 (full, sparse, conv, fp8) |
+| mtp inputs | row 0 zero; rows fed vs batch_probe `h_nextn` at the 3 probe positions: max \|diff\| 0 (full, sparse, conv, fp8) |
 | QSA selection, full layers 3 and 7 | every visible cell selected: 12/12, 18/18, 40/40 at positions 11, 17, 39 |
-| QSA selection, sparse layers 2 and 5 | exact counts, tail, whole pools and score order at every position; 8/12, 10/18, 8/40 at 11, 17, 39 |
-| batch_fa, batch_kvf16 vs batch | max \|diff\| 1.44e-4 (4.38e-5 relative), top-1 equal 3/3 (information) |
+| QSA selection, sparse layers 2 and 5, conv and fp8 layer 3 | exact counts, tail, whole pools and score order at every position; 8/12, 10/18, 8/40 at 11, 17, 39 |
+| QSA selection, the other settings of sparse and conv vs batch | same kept cells at 40/40 positions in every setting and layer; score shifts in section "Other settings" |
+| other settings, logits vs batch | full 1.44e-4 (fa, kvf16); sparse 1.75e-4 to 4.95e-3; conv 3.08e-3 to 7.14e-3; top-1 equal 3/3 everywhere (information) |
 | dense file | loads in llama.cpp: 4 layers + 0 MTP, n_embd_out 128; 40 tokens in one ubatch, finite logits |
 
 q4tiny-wide quantised files against q4tiny-wide (information, 3 rows): NMSE BF16 7.1e-5, F16 2.19e-7, Q8_0 3.09e-4,
 Q6_K 2.31e-3, MXFP4_MOE 1.47e-3, Q5_K_M 7.08e-3, Q5_1 8.08e-3, Q5_0 1.31e-2, Q4_K_M 2.72e-2, Q4_1 2.73e-2,
-Q4_0 3.13e-2, IQ4_XS 6.77e-2, IQ4_NL 8.05e-2, Q3_K_M 0.14, Q2_K 0.303.
+Q4_0 3.13e-2, IQ4_XS 6.77e-2, IQ4_NL 8.05e-2, Q3_K_M 0.14, Q2_K 0.303. q4tiny-conv quantised files against
+q4tiny-conv: Q8_0 1.93e-4, Q6_K 1.1e-3, Q4_K_M-mix 5.88e-3, Q4_K_M 1.45e-2, IQ4_XS 1.79e-2. `check` reports 86
+checks.
 
 Done once, not repeated by `generate`:
 
@@ -338,6 +408,10 @@ Done once, not repeated by `generate`:
   same ids; the detok fields agree with `pieces_hex`.
 - Q4O1: files written by Python read back by q4o.h byte for byte and the other way round; truncated files, trailing
   bytes, duplicate names and size mismatches are rejected by both.
+- conv, fp8, the 5 conv quantised files and dense in llama.cpp's own tools: `llama-simple -n 4` loads and generates
+  with each (fp8 stops after one token at an end-of-generation id); `llama-eval-callback` (`-c 256 -ctk f32 -ctv f32
+  -fa off -t 2`) on conv and fp8 prints no NaN, and its printed values agree with the dumps. `--intermediates all`
+  on conv and fp8: no NaN, every -inf in `indexer_sel` / `indexer_score`.
 
 ## Regenerating
 
@@ -351,8 +425,9 @@ python3 tools/qwen4/q4oracle.py check
 `build.sh` clones llama.cpp at c1ba741d into LLAMA_DIR when it is missing or empty; an existing checkout must be at
 that commit (`Q4O_ALLOW_OTHER_COMMIT=1` overrides) and is never modified. It builds libllama (CPU, shared, GGML_NATIVE) in LLAMA_DIR/build-cpu unless a
 build is there, then the oracle in `build/qwen4-oracle/`, both with 2 jobs. `generate` checks the GGUF hashes, runs
-the oracle once per file (full, split, sparse: every run; full and sparse with `--intermediates compact`; batch_fa,
-batch_kvf16; the 16 wide files with `--runs batch --logit-rows probe`; `--tokenize`; the dense `--smoke`), writes
+the oracle once per file (full, split, sparse, conv, fp8: every run; all but split with `--intermediates compact`;
+the other settings of full, sparse and conv; the 16 wide files and the 5 conv quantised files with `--runs batch
+--logit-rows probe`; `--tokenize`; the dense `--smoke`), writes
 the full dumps to `bench/qwen4moe/oracle/` (`--full-out ''` skips them), with `--twice` runs everything again into a
 temporary directory and requires identical bytes, and ends with the checks. The whole run takes a few seconds.
 
@@ -365,3 +440,16 @@ compiler may move the last bits; regenerate only with a note here. Within llama.
 different call patterns differ by up to 6.3e-5 (split, decode vs batch; positions 0..15 are identical, the larger
 differences come from the one-token matrix-vector path), so a Maya comparison tighter than that has to follow the
 recorded `process_sizes`.
+
+BF16 weights (conv, fp8, and the BF16 tensors that quantised files keep): ggml rounds the input of every BF16 matrix
+product to BF16 (the vec_dot type of BF16), so llama.cpp computes these files with BF16 activations. Two
+consequences. Its own call patterns differ more: conv's one-token path (decode.q4o from position 16 on) moves the
+logits by up to 5.9e-3 (1.4e-3 of max |logit|) against batch.q4o, where an F32 copy of the same file moves them by
+1.3e-6; `check` therefore allows 1e-2 x max |logit| for conv and fp8 (`BATCH_DECODE_TOL` in q4oracle.py). And an
+engine that keeps FP32 activations differs from these dumps by that rounding: Maya's FP32 reference engine
+(`src/qwen4moe/q4_ref.h`), measured once on batch.q4o, gives max |logit diff| 1.4e-2 on conv (3.4e-3 of max
+|logit|) and 0.113 on fp8 (2.6e-2), the same argmax at 40/40 positions and the same QSA cells at every position in
+both, including fp8's exact tie; the PLE rows (`ple_embd`) of fp8 are identical. With every tensor F32 except
+fp8's F8_E4M3 table the difference falls to 4.0e-6 (conv as F32: 1.6e-6; full: 5.4e-6), so the table and its scale
+decode exactly and the rest is the BF16 rounding. A comparison of an FP32 path with conv or fp8 needs a tolerance
+of that size, or BF16 rounding of the matrix inputs.

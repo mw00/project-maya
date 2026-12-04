@@ -3,33 +3,65 @@
 """Clean-room guard for maya-qwen4moe, the Qwen4 MoE engine.
 
 qwen4moe is written from scratch (docs/QWEN4MOE_PLAN.md, sections 0 and 4): it includes, links, imports and copies
-nothing from Maya's legacy code. CI runs this guard on every qwen4moe change. It scans the engine-side files
+nothing from Maya's legacy code. CI runs this guard on every qwen4moe change.
 
-    src/qwen4moe/**   cmake/qwen4moe.cmake   serve/qwen4*.py   serve/web/qwen4*   tools/qwen4/**   tests/qwen4moe/**
+The clean set (plan section 4) is every file the PR adds, except docs/, data/, ref/ and generated goldens:
 
-(serve/qwen4*.py covers serve/qwen4_*.py and the plan's serve/qwen4moe_vision.py) and fails on any of:
+    src/qwen4moe/**   tests/qwen4moe/**   tools/qwen4/**   cmake/qwen4moe.cmake   serve/qwen4*.py   serve/web/qwen4*
+    serve/test_qwen4*.py   tools/qwen4moe_*.py   tools/*_qwen4moe.py   tools/test_*qwen4*.py   .github/workflows/*qwen4*
 
-  R1 includes   an #include (or __has_include) of maya/..., of a file that resolves into include/maya or anywhere
-                else in the repository outside the engine tree, or of another engine's compat header (*compat*,
-                *_runtime*). The repository's other headers are looked up under src/, include/, tests/ and
-                third_party/; compat headers everywhere. Allowed: ALLOWED_THIRD_PARTY_HEADERS (ggml's quant-block
-                layouts) and the CUDA toolkit names in TOOLKIT_INCLUDES, which compat shims in the repository
-                imitate but which resolve to the toolkit as long as R2 keeps the shims off the include path.
-                A symlink in the engine tree that points outside it counts as an include.
-  R2 linking    the engine's CMake links only its own targets (ENGINE_TARGET_PREFIXES) and LINK_ALLOWLIST; it does
-                not compile, include or add a file or directory from outside the engine tree, put one on an
-                include or library path, or force-include a header (-include, /FI, --pre-include, -imacros,
-                target_precompile_headers). Once the top-level CMakeLists.txt includes cmake/qwen4moe.cmake, the
-                directory-wide settings that the engine's targets inherit from it (and from the CMake files it
-                includes) are checked as well.
-  R3 imports    the engine's Python imports only the standard library, numpy, jinja2 and the engine's own modules.
-  R4 copies     a run of WINDOW (8) or more consecutive non-trivial lines, compared without whitespace and comments,
-                is identical to a run in the legacy code (LEGACY_CORPUS).
-  R5 reference  the same check against the vendored llama.cpp reference (REF_CORPUS, the PR's diff included): the
-                engine implements the specification, it does not paste it. A file can waive R5 (only R5) with a
-                comment "q4-guard: allow-ref <reason>".
-  R6 words      the legacy project's name, in any letter case, in an engine file's content or path. The guard holds
-                the word only in an encoded form and masks it in everything it prints.
+(CLEAN_PATTERNS), every other path that names the engine ("qwen4moe" in any letter case: this guard, for one) and,
+with --base REF, every file added since the merge base of REF and HEAD. Everything else outside third_party/ and
+ref/ is the legacy tree. The guard lists the repository with git (tracked files, and untracked ones that are not
+ignored), or walks the directory when it is not the top of a git checkout. It fails on any of:
+
+  R1 includes   an #include, #include_next, #import, #embed or __has_include of maya/..., of a file that resolves
+                into include/maya or anywhere else in the repository outside the clean set, or of another engine's
+                compat header (*compat*, *_runtime*). Directives are read as the preprocessor reads them: trigraphs
+                replaced, lines spliced at a backslash-newline, the digraph %: taken for #. The repository's other
+                headers are looked up under src/, include/, tests/ and third_party/; compat headers everywhere.
+                Allowed: ALLOWED_THIRD_PARTY_HEADERS (ggml's quant-block layouts) and the CUDA toolkit names in
+                TOOLKIT_INCLUDES, which compat shims in the repository imitate but which resolve to the toolkit as
+                long as R2 keeps the shims off the include path. A text file of the clean set is C (for R1 and R4)
+                unless its extension names another language or data (DATA_EXTS); NAME.EXT.in counts as NAME.EXT, and a
+                file that a C file includes, configure_file() reads or CMake compiles is C whatever its name. A
+                symlink in the clean set that points outside it counts as an include.
+  R2 CMake      the clean set's CMake links only the engine's own targets (ENGINE_TARGET_PREFIXES) and
+                LINK_ALLOWLIST. It does not compile, include, copy (configure_file, file(COPY|INSTALL|COPY_FILE|
+                READ|STRINGS|GENERATE|...)), run (add_custom_command, add_custom_target, execute_process) or add a
+                file or directory from outside the clean set, put one on an include or library path, name another
+                target in a generator expression ($<TARGET_OBJECTS:..>, $<TARGET_FILE:..>, $<TARGET_PROPERTY:tgt,..>,
+                $<LINK_LIBRARY:..>, ...), call a CMake function or macro defined outside the clean set, or
+                force-include a header (-include, /FI, --pre-include, -imacros, target_precompile_headers).
+                cmake_language(CALL|EVAL|DEFER) is checked as the code it runs. It names no maya_ or _maya_ variable,
+                option, target or function, in any letter case (plan 4(a)); ENGINE_MAYA_SWITCHES, the top-level
+                switches the engine follows and its own options, are the exceptions. A library found by
+                find_library() is a link outside the allowlist, with one exception: the CMake files directly in
+                a llama.cpp dump tool's directory (DUMP_TOOLS: the oracle and the vision dump tool, standalone
+                builds that are not part of Maya's) link llama.cpp's own libraries (that tool's list), looked up
+                with NO_DEFAULT_PATH under paths outside the repository. Once the
+                top-level CMakeLists.txt includes cmake/qwen4moe.cmake, the directory-wide settings that the
+                engine's targets inherit from it (and from the CMake files it includes) are checked as well.
+  R3 imports    the clean set's Python imports only the standard library, PYTHON_THIRD_PARTY (each with its reason)
+                and the clean set's own modules, and loads no code by file path (importlib's spec_from_file_location
+                and file loaders, imp, runpy, zipimport, exec/compile/eval of text) except clean-set files named by
+                literal paths. A dynamic import or load that the guard cannot resolve fails. sys.path changes need no
+                check: every import is checked by its name. The integration tests (the clean set's test_*.py outside
+                the engine tree, such as serve/test_qwen4moe_frontend.py) test how Maya's shared files (serve/
+                server.py, serve/frontend.py, maya.py, ...) wire the engine in, so they may import them; the guard
+                lists those imports (--verbose) instead of failing on them.
+  R4 copies     a run of WINDOW (8) or more consecutive non-trivial lines of a clean-set file is identical to a run
+                of legacy code, compared without whitespace and comments; or, for C-family and Python code, matches
+                one token for token with every identifier consistently renamed (preprocessor lines left out, and a
+                window needs WINDOW/2 distinct line shapes, so that tables and field lists do not count).
+  R5 reference  the exact check of R4 against the vendored llama.cpp reference (REF_CORPUS, the PR's diff included):
+                the engine implements the specification, it does not paste it. A file can waive this (only this)
+                with a comment "q4-guard: allow-ref <reason>". A clean-set file that is a byte-identical copy of a
+                reference file must be listed in VENDORED_COPIES with its source, and a listed copy must stay
+                identical to it.
+  R6 words      the two names the project's wording rules ban (the legacy project's name and one more), in any
+                letter case, in the content or path of a clean-set file or of the engine's documents
+                (DOC_PATTERNS). The guard holds them only rot13-encoded and masks them in everything it prints.
 
 R4 and R5 compare source code only (C, C++, CUDA, HIP, SYCL, Metal, Python, CMake, shell, batch, PowerShell,
 JavaScript, CSS, HTML); data and documents (JSON, Jinja, Markdown, text, binaries) are left out. A line is trivial
@@ -38,8 +70,11 @@ semicolons, an #include/#pragma/#endif/#else, a Python import, or a lone else/re
 finally/do/then/fi/done/esac/endif()/endforeach()/endfunction()/endmacro()/endwhile()/default:/public:/private:/
 protected:. Findings name file:line on both sides but never print the matched code.
 
+With --base REF the guard also prints the lines added to and removed from each legacy file since the merge base
+(plan section 4: the PR description lists every legacy-file change with its reason).
+
 Usage:
-  python3 tools/check_qwen4moe_clean.py [--root PATH] [--json] [--verbose] [--assume-wired]
+  python3 tools/check_qwen4moe_clean.py [--root PATH] [--base REF] [--json] [--verbose] [--assume-wired] [--no-git]
   python3 tools/check_qwen4moe_clean.py --self-test
 
 Exit status: 0 when clean, 1 on a violation (or a failed self-test), 2 on a usage or internal error.
@@ -52,6 +87,7 @@ import ast
 import bisect
 import codecs
 import fnmatch
+import hashlib
 import json
 import os
 import posixpath
@@ -69,22 +105,40 @@ from dataclasses import dataclass
 # ------------------------------------------------------------------------------------------------------------------
 
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GUARD_REL = "tools/check_qwen4moe_clean.py"  # this file: engine tooling, not legacy code
 
-SCAN_PATTERNS = (
+# the clean set: the engine tree, the rest of the plan's list (section 4), and any other path naming the engine
+ENGINE_DIRS = ("src/qwen4moe", "tests/qwen4moe", "tools/qwen4")
+CLEAN_PATTERNS = (
     "src/qwen4moe/**",
+    "tests/qwen4moe/**",
+    "tools/qwen4/**",
     "cmake/qwen4moe.cmake",
     "serve/qwen4*.py",
     "serve/web/qwen4*",
-    "tools/qwen4/**",
-    "tests/qwen4moe/**",
+    "serve/test_qwen4*.py",
+    "tools/qwen4moe_*.py",
+    "tools/*_qwen4moe.py",
+    "tools/test_*qwen4*.py",
+    ".github/workflows/*qwen4*",
 )
-ENGINE_DIRS = ("src/qwen4moe", "tests/qwen4moe", "tools/qwen4")
+CLEAN_NAME = "qwen4moe"
+CLEAN_EXCLUDED = ("docs", "data", "ref", "third_party")  # never in the clean set
+CORPUS_EXCLUDED = ("third_party", "ref")                 # never legacy code
+DOC_PATTERNS = ("docs/qwen4moe/**", "docs/QWEN4MOE_*")   # the engine's documents: R6 only
+GENERATED_DIRS = ("bench/qwen4moe",)  # git-ignored output of make_tiny_gguf.py and q4oracle.py (directory walk only)
 
-LEGACY_CORPUS = ("src/**", "include/**", "serve/*.py", "tools/*.py", "tools/*/**", "cmake/**")
 REF_CORPUS = ("ref/llama.cpp-qwen4/**",)
 WINDOW = 8
 REF_WAIVER = "q4-guard: allow-ref"
+
+# byte-identical copies of reference files that the clean set keeps on purpose: copy -> (source, why)
+VENDORED_COPIES = {
+    "tools/qwen4/chat_template.jinja": (
+        "ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja",
+        "the PR's chat template, verbatim (llama.cpp c1ba741d, MIT: ref/llama.cpp-qwen4/LICENSE); the server and the "
+        "chat goldens render it unchanged"),
+}
+VENDORED_MIN_BYTES = 256  # smaller files are not compared with the reference
 
 HEADER_DIRS = ("src", "include", "tests", "third_party")
 ALLOWED_THIRD_PARTY_HEADERS = ("third_party/ggml/ggml-common.h",)
@@ -104,15 +158,39 @@ LINK_ALLOWLIST = (
 )
 ALLOWED_LINK_VARIABLES = ("CMAKE_DL_LIBS", "CMAKE_THREAD_LIBS_INIT", "OpenMP_CXX_LIBRARIES", "OpenMP_C_LIBRARIES")
 ENGINE_TARGET_PREFIXES = ("q4_", "maya-qwen4moe")
-PYTHON_THIRD_PARTY = ("numpy", "jinja2")
+# plan 4(a) bans maya_ and _maya_ names in the engine's CMake; these are the top-level build switches the engine
+# follows (MAYA_ENABLE_*, MAYA_BUILD_TESTS) and its own options
+ENGINE_MAYA_SWITCHES = ("MAYA_ENABLE_CUDA", "MAYA_ENABLE_HIP", "MAYA_ENABLE_SYCL", "MAYA_BUILD_TESTS",
+                        "MAYA_QWEN4MOE", "MAYA_QWEN4MOE_ONLY")
+# the llama.cpp dump tools: standalone programs linked against llama.cpp c1ba741d, each exempt only for the CMake
+# files directly in its own directory, with the libraries it may link: the oracle (tests/qwen4moe/oracle/README.md)
+# and the vision dump tool (llama.cpp's libmtmd, its image encoder, as well)
+ORACLE_LIBRARIES = ("llama", "ggml", "ggml-base", "ggml-cpu")
+DUMP_TOOLS = {
+    "tools/qwen4/oracle": ORACLE_LIBRARIES,
+    "tools/qwen4/vision": ORACLE_LIBRARIES + ("mtmd",),
+}
 
-# R6: the legacy project's name, rot13-encoded so that it is never spelled in the repository
-_FORBIDDEN_ROT13 = ("fgengn",)
+
+def dump_tool_libraries(rel):
+    """The libraries the dump tool whose directory holds the CMake file rel may link, or None (not a dump tool)."""
+    return DUMP_TOOLS.get(rel.rsplit("/", 1)[0] if "/" in rel else "")
+
+PYTHON_THIRD_PARTY = {
+    "numpy": "arrays for the tools and tests",
+    "jinja2": "the chat template, rendered as the server renders it",
+    "regex": "the pre-tokenizer patterns use Unicode property classes (\\p{L}, \\p{N}) that re lacks; a PyPI "
+             "package that Maya already installs (setup.py), not Maya code",
+}
+
+# R6: two names, rot13-encoded so that they are never spelled in the repository
+_FORBIDDEN_ROT13 = ("fgengn", "pynhqr")
 
 RULES = ("R1", "R2", "R3", "R4", "R5", "R6")
 
 _SKIP_DIRS = frozenset(("__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"))
 _SKIP_ROOT_DIRS = frozenset(("models", "packs", "pack", "mtp", "logs"))  # created on users' machines (.gitignore)
+_SKIP_PATHS = frozenset(("third_party/llama.cpp",) + GENERATED_DIRS)
 _SKIP_SUFFIXES = (".pyc", ".pyo")
 
 _HEADER_EXTS = frozenset((".h", ".hh", ".hpp", ".hxx", ".h++", ".cuh", ".inc", ".inl", ".ipp", ".tpp"))
@@ -126,6 +204,11 @@ for _e, _s in ((".py", "py"), (".pyi", "py"), (".sh", "hash"), (".bash", "hash")
                (".html", "html"), (".htm", "html")):
     _STYLE_BY_EXT[_e] = _s
 _DIFF_EXTS = (".diff", ".patch")
+# extensions of data and documents: such a clean-set file is not code unless C code reaches it (R1)
+DATA_EXTS = frozenset((".md", ".txt", ".rst", ".json", ".jsonl", ".jinja", ".j2", ".yml", ".yaml", ".toml", ".ini",
+                       ".cfg", ".csv", ".tsv", ".ids", ".log", ".svg", ".xml", ".sha256", ".q4o", ".bin", ".gguf")
+                      + _DIFF_EXTS)
+_TEMPLATE_SUFFIXES = (".in", ".tmpl", ".template")
 
 
 def forbidden_words():
@@ -136,7 +219,7 @@ _MASK_RE = re.compile("|".join(re.escape(w) for w in forbidden_words()), re.I)
 
 
 def mask(text):
-    """Everything the guard prints goes through here: the forbidden word never reaches a log."""
+    """Everything the guard prints goes through here: the forbidden words never reach a log."""
     return _MASK_RE.sub("<masked>", text)
 
 
@@ -162,11 +245,17 @@ def _match(pattern, rel):
     return True
 
 
-def is_engine_path(rel):
-    for d in ENGINE_DIRS:
-        if rel == d or rel.startswith(d + "/"):
-            return True
-    return any(_match(p, rel) for p in SCAN_PATTERNS)
+def in_engine_tree(rel):
+    return any(rel == d or rel.startswith(d + "/") for d in ENGINE_DIRS)
+
+
+def is_clean_path(rel):
+    """True for a path of the clean set (by name; --base additions are Repo.is_clean's)."""
+    if rel.split("/", 1)[0] in CLEAN_EXCLUDED:
+        return False
+    if in_engine_tree(rel) or any(_match(p, rel) for p in CLEAN_PATTERNS):
+        return True
+    return CLEAN_NAME in rel.lower()
 
 
 def code_style(rel):
@@ -175,42 +264,98 @@ def code_style(rel):
     return _STYLE_BY_EXT.get(_ext(rel))
 
 
+def clean_style(rel, text):
+    """How a clean-set file is compared: its language, or None for data, documents and binaries (R1, R4)."""
+    if text is None:
+        return None
+    style = code_style(rel)
+    if style:
+        return style
+    low = _base(rel).lower()
+    for suf in _TEMPLATE_SUFFIXES:
+        if low.endswith(suf) and len(low) > len(suf):
+            inner = rel[:-len(suf)]
+            return code_style(inner) or (None if _ext(inner) in DATA_EXTS else "c")
+    return None if _ext(rel) in DATA_EXTS else "c"
+
+
 # ------------------------------------------------------------------------------------------------------------------
 # Repository index and report
 # ------------------------------------------------------------------------------------------------------------------
 
+def _git(root, *args, text=True, timeout=120):
+    try:
+        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=text, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r if r.returncode == 0 else None
+
+
+def _git_listing(root):
+    """The repository's files from git (tracked, and untracked ones that are not ignored), or None when root is
+    not the top of a git checkout or git cannot be run."""
+    r = _git(root, "rev-parse", "--show-toplevel", timeout=60)
+    if r is None or not r.stdout.strip():
+        return None
+    top = os.path.normcase(os.path.realpath(r.stdout.strip()))
+    if top != os.path.normcase(os.path.realpath(root)):
+        return None
+    r = _git(root, "-c", "core.quotepath=off", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+             text=False)
+    if r is None:
+        return None
+    return sorted({p.decode("utf-8", "surrogateescape").replace("\\", "/") for p in r.stdout.split(b"\0") if p})
+
+
+def _walk_listing(root, links):
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+        keep = []
+        for d in dirnames:
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            if d in _SKIP_DIRS or rel in _SKIP_PATHS:
+                continue
+            if not rel_dir and ((d.startswith(".") and d != ".github") or d.startswith("build") or
+                                d in _SKIP_ROOT_DIRS):
+                continue
+            if os.path.islink(os.path.join(dirpath, d)):
+                links.append(rel)
+                continue
+            keep.append(d)
+        dirnames[:] = sorted(keep)
+        files.extend(f"{rel_dir}/{f}" if rel_dir else f for f in sorted(filenames))
+    return files
+
+
 class Repo:
-    def __init__(self, root):
+    def __init__(self, root, use_git=True):
         self.root = os.path.abspath(root)
         self.files, self.links = [], []
-        for dirpath, dirnames, filenames in os.walk(self.root):
-            rel_dir = os.path.relpath(dirpath, self.root)
-            rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
-            keep = []
-            for d in dirnames:
-                rel = f"{rel_dir}/{d}" if rel_dir else d
-                if d in _SKIP_DIRS or rel == "third_party/llama.cpp":
-                    continue
-                if not rel_dir and (d.startswith((".", "build")) or d in _SKIP_ROOT_DIRS):
-                    continue
-                if os.path.islink(os.path.join(dirpath, d)):
+        listed = _git_listing(self.root) if use_git else None
+        self.listing = "git" if listed is not None else "directory walk"
+        if listed is None:
+            listed = _walk_listing(self.root, self.links)
+        for rel in listed:
+            if rel.endswith(_SKIP_SUFFIXES) or any(p in _SKIP_DIRS for p in rel.split("/")[:-1]):
+                continue
+            full = self.path(rel)
+            if os.path.islink(full):
+                if rel not in self.links:
                     self.links.append(rel)
+                if not os.path.isfile(full):
                     continue
-                keep.append(d)
-            dirnames[:] = sorted(keep)
-            for f in sorted(filenames):
-                if f.endswith(_SKIP_SUFFIXES):
-                    continue
-                rel = f"{rel_dir}/{f}" if rel_dir else f
-                full = os.path.join(dirpath, f)
-                if os.path.islink(full):
-                    self.links.append(rel)
-                    if not os.path.isfile(full):
-                        continue
-                self.files.append(rel)
+            elif not os.path.isfile(full):
+                continue  # deleted in the working tree, or a submodule
+            self.files.append(rel)
         self.file_set = frozenset(self.files)
         self.top = frozenset(r.split("/", 1)[0] for r in self.files)
+        self.extra_clean = frozenset()
         self._text = {}
+
+    def is_clean(self, rel):
+        return is_clean_path(rel) or rel in self.extra_clean
 
     def path(self, rel):
         return os.path.join(self.root, *rel.split("/"))
@@ -286,13 +431,14 @@ class Report:
 # ------------------------------------------------------------------------------------------------------------------
 
 _CHUNK = 16 << 20
+_WORD_WHY = "a name the project's wording rules ban, in any letter case"
 
 
-def check_words(repo, scan, rep):
+def check_words(repo, files, rep):
     words = [w.encode("ascii") for w in forbidden_words()]
-    for rel in scan:
+    for rel in files:
         if any(w.decode() in rel.lower() for w in words):
-            rep.add("R6", rel, 0, "the path contains a forbidden word (the legacy project's name, in any letter case)")
+            rep.add("R6", rel, 0, f"the path contains a forbidden word ({_WORD_WHY})")
         try:
             size = os.path.getsize(repo.path(rel))
         except OSError:
@@ -324,7 +470,7 @@ def check_words(repo, scan, rep):
                     tail = chunk[-keep:] if keep else b""
         for line, col in sorted(set(hits)):
             where = f"column {col}" if line else f"byte offset {col}"
-            rep.add("R6", rel, line, f"contains a forbidden word at {where} (the legacy project's name, in any letter case)")
+            rep.add("R6", rel, line, f"contains a forbidden word at {where} ({_WORD_WHY})")
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -338,6 +484,8 @@ _HASH_TOKENS = re.compile(r'#\[(=*)\[.*?\]\1\]|#[^\n]*|"(?:\\.|[^"\\])*"', re.S)
 _PS1_TOKENS = re.compile(r'<#.*?#>|#[^\n]*|"(?:`.|[^"`])*"|\'[^\'\n]*\'', re.S)
 _BAT_COMMENT = re.compile(r'^[ \t]*@?(?:rem(?:[ \t].*)?|::.*)$', re.I | re.M)
 _HTML_COMMENT = re.compile(r'<!--.*?-->', re.S)
+_TRIGRAPH_RE = re.compile(r"\?\?([=/'()!<>\-])")
+_TRIGRAPHS = {"=": "#", "/": "\\", "'": "^", "(": "[", ")": "]", "!": "|", "<": "{", ">": "}", "-": "~"}
 
 
 def _keep_strings(m):
@@ -362,6 +510,30 @@ def strip_comments(text, style):
     return text
 
 
+def c_logical(text):
+    """Translation phases 1 and 2 of C: trigraphs replaced and lines spliced at a backslash-newline. Returns the
+    logical lines joined by newlines and, for each of them, the number of its first physical line."""
+    if "??" in text:
+        text = _TRIGRAPH_RE.sub(lambda m: _TRIGRAPHS[m.group(1)], text)
+    out, nos, cur, start = [], [], [], 0
+    for no, line in enumerate(text.split("\n"), 1):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not cur:
+            start = no
+        if line.endswith("\\"):
+            cur.append(line[:-1])
+            continue
+        cur.append(line)
+        out.append("".join(cur))
+        nos.append(start)
+        cur = []
+    if cur:
+        out.append("".join(cur))
+        nos.append(start)
+    return "\n".join(out), nos
+
+
 _TRIVIAL_CHARS = str.maketrans("", "", "{}[]();,:")
 _TRIVIAL_WORDS = frozenset(("", "else", "return", "break", "continue", "pass", "try", "finally", "do", "then", "fi",
                             "done", "esac", "endif", "endforeach", "endfunction", "endmacro", "endwhile", "default",
@@ -371,9 +543,13 @@ _PY_IMPORT_LINE = re.compile(r'(?:import|from\s+\S+\s+import)\s')
 
 
 def normalised_lines(text, style):
-    """[(line number, line without whitespace)] for the non-trivial lines of a source file."""
+    """[(line number, line without whitespace, stripped line)] for the non-trivial lines of a source file. C-family
+    code is read after its line splices, numbered by the first physical line."""
+    nos = None
+    if style == "c":
+        text, nos = c_logical(text)
     out = []
-    for no, line in enumerate(strip_comments(text, style).split("\n"), 1):
+    for k, line in enumerate(strip_comments(text, style).split("\n")):
         s = line.strip()
         if not s:
             continue
@@ -382,7 +558,7 @@ def normalised_lines(text, style):
             continue
         if style == "py" and _PY_IMPORT_LINE.match(s):
             continue
-        out.append((no, norm))
+        out.append((nos[k] if nos else k + 1, norm, s))
     return out
 
 
@@ -397,8 +573,12 @@ def diff_documents(text):
         if style:
             for side in (state["new"], state["old"]):
                 if side:
-                    nl = normalised_lines("\n".join(body for _, body in side), style)
-                    docs.append([(side[k - 1][0], norm) for k, norm in nl])
+                    if style == "c":  # keep the diff's line numbers: no splicing across diff lines
+                        body = [(no, b[:-1] if b.endswith("\\") else b) for no, b in side]
+                    else:
+                        body = side
+                    nl = _plain_normalised("\n".join(b for _, b in body), style)
+                    docs.append([(body[k - 1][0], norm, s) for k, norm, s in nl])
         state["new"], state["old"] = [], []
 
     in_hunk = False
@@ -429,44 +609,73 @@ def diff_documents(text):
     return docs
 
 
+def _plain_normalised(text, style):
+    """normalised_lines without line splicing, numbered from 1 by physical line."""
+    out = []
+    for no, line in enumerate(strip_comments(text, style).split("\n"), 1):
+        s = line.strip()
+        if not s:
+            continue
+        norm = "".join(s.split())
+        if norm.startswith(_TRIVIAL_DIRECTIVES) or norm.translate(_TRIVIAL_CHARS) in _TRIVIAL_WORDS:
+            continue
+        if style == "py" and _PY_IMPORT_LINE.match(s):
+            continue
+        out.append((no, norm, s))
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------------------
 # R1: includes
 # ------------------------------------------------------------------------------------------------------------------
 
-_INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*(?:include|include_next|import)[ \t]*(?:([<"])([^>"\n]*)[>"]|([A-Za-z_]\w*))',
-                         re.M)
-_HAS_INCLUDE_RE = re.compile(r'__has_include(?:_next)?[ \t]*\([ \t]*([<"])([^>"\n]*)[>"]')
+_INCLUDE_RE = re.compile(r'^[ \t]*(?:#|%:)[ \t]*(include_next|include|import|embed)\b[ \t]*'
+                         r'(?:([<"])([^>"\n]*)[>"]|([A-Za-z_]\w*))', re.M)
+_HAS_INCLUDE_RE = re.compile(r'__has_(include_next|include|embed)[ \t]*\([ \t]*([<"])([^>"\n]*)[>"]')
 
 
 class IncludeIndex:
     def __init__(self, repo, scan):
         self.repo = repo
-        self.compat = sorted(r for r in repo.files if not is_engine_path(r) and _ext(r) in _HEADER_EXTS and
+        self.compat = sorted(r for r in repo.files if not repo.is_clean(r) and _ext(r) in _HEADER_EXTS and
                              (fnmatch.fnmatchcase(r.lower(), "*compat*") or
                               fnmatch.fnmatchcase(_base(r).lower(), "*_runtime*")))
         self.compat_set = frozenset(self.compat)
         named = {r for r in repo.files if r.split("/", 1)[0] in HEADER_DIRS and _ext(r) in _C_EXTS and
-                 not is_engine_path(r)} | self.compat_set
+                 not repo.is_clean(r)} | self.compat_set
         self.by_suffix = {}
         for r in sorted(named):
             parts = r.split("/")
             for k in range(len(parts)):
                 self.by_suffix.setdefault("/".join(parts[k:]), []).append(r)
-        self.engine_dirs = sorted({posixpath.dirname(r) for r in scan if r.startswith(tuple(d + "/" for d in ENGINE_DIRS))}
-                                  | set(ENGINE_DIRS))
+        self.engine_dirs = sorted({posixpath.dirname(r) for r in scan if in_engine_tree(r)} | set(ENGINE_DIRS))
 
     def kind(self, rel):
-        """None for the engine's own files and the allowed third-party headers, else what the file is."""
-        if is_engine_path(rel) or rel in ALLOWED_THIRD_PARTY_HEADERS:
+        """None for the clean set's own files and the allowed third-party headers, else what the file is."""
+        if self.repo.is_clean(rel) or rel in ALLOWED_THIRD_PARTY_HEADERS:
             return None
         if rel.startswith("include/maya/"):
             return "a Maya header (include/maya)"
         if rel in self.compat_set:
             return "a compat header of another engine"
-        return "a file outside the engine tree"
+        return "a file outside the clean set"
+
+    def _candidates(self, rel, name, quoted):
+        bases = ([posixpath.dirname(rel)] if quoted else []) + self.engine_dirs
+        for i, b in enumerate(bases):
+            cand = posixpath.normpath(posixpath.join(b, name) if b else name)
+            yield i, cand
+
+    def resolve(self, rel, spec, quoted):
+        """The repository file '#include spec' in rel names, if it is one."""
+        name = spec.strip().replace("\\", "/")
+        for _i, cand in self._candidates(rel, name, quoted):
+            if cand in self.repo.file_set:
+                return cand
+        return None
 
     def problem(self, rel, spec, quoted):
-        """None if '#include spec' in engine file rel is fine, else the reason."""
+        """None if '#include spec' in clean-set file rel is fine, else the reason."""
         name = spec.strip().replace("\\", "/")
         if not name:
             return "an empty #include"
@@ -474,9 +683,7 @@ class IncludeIndex:
             return "a Maya header (maya/... resolves into include/maya); the engine includes only its own headers"
         if name.startswith("/") or re.match(r"^[A-Za-z]:/", name):
             return "an absolute include path"
-        bases = ([posixpath.dirname(rel)] if quoted else []) + self.engine_dirs
-        for i, b in enumerate(bases):
-            cand = posixpath.normpath(posixpath.join(b, name) if b else name)
+        for i, cand in self._candidates(rel, name, quoted):
             if cand == ".." or cand.startswith("../"):
                 if quoted and i == 0:
                     return "a path that leaves the repository"
@@ -500,43 +707,56 @@ def _line_index(text):
     return [m.start() for m in re.finditer("\n", text)]
 
 
-def check_includes(repo, scan, texts, rep):
+def check_includes(repo, scan, texts, styles, rep):
+    """R1 over the clean set's C files. A clean-set file that one of them includes is C from then on (styles is
+    updated, for R4 too)."""
     idx = IncludeIndex(repo, scan)
     rep.info["compat_headers"] = idx.compat
-    for rel in scan:
-        text = texts.get(rel)
-        if text is None or _ext(rel) not in _C_EXTS:
+    todo = [rel for rel in scan if styles.get(rel) == "c"]
+    done = set()
+    while todo:
+        rel = todo.pop()
+        if rel in done or texts.get(rel) is None:
             continue
-        code = strip_comments(text, "c")
+        done.add(rel)
+        logical, nos = c_logical(texts[rel])
+        code = strip_comments(logical, "c")
         nl = _line_index(code)
+
+        def at(pos):
+            return nos[bisect.bisect_left(nl, pos)]
+
         for m in _INCLUDE_RE.finditer(code):
-            line = bisect.bisect_left(nl, m.start()) + 1
-            if m.group(3):
-                rep.add("R1", rel, line, f"#include {m.group(3)}: a computed include the guard cannot check; "
+            line, directive = at(m.start()), m.group(1)
+            if m.group(4):
+                rep.add("R1", rel, line, f"#{directive} {m.group(4)}: a computed include the guard cannot check; "
                                          "include a literal path")
                 continue
-            spec, quoted = m.group(2), m.group(1) == '"'
+            spec, quoted = m.group(3), m.group(2) == '"'
             why = idx.problem(rel, spec, quoted)
             shown = f'"{spec}"' if quoted else f"<{spec}>"
             if why:
-                rep.add("R1", rel, line, f"includes {shown}: {why}")
-            else:
-                _note_third_party(repo, idx, rel, line, spec, quoted, rep)
+                rep.add("R1", rel, line, f"#{directive} {shown}: {why}")
+                continue
+            _note_third_party(repo, idx, rel, line, spec, quoted, rep)
+            target = idx.resolve(rel, spec, quoted)
+            if target and repo.is_clean(target) and styles.get(target) != "c" and texts.get(target) is not None:
+                styles[target] = "c"
+                todo.append(target)
         for m in _HAS_INCLUDE_RE.finditer(code):
-            line = bisect.bisect_left(nl, m.start()) + 1
-            quoted = m.group(1) == '"'
-            why = idx.problem(rel, m.group(2), quoted)
+            quoted = m.group(2) == '"'
+            why = idx.problem(rel, m.group(3), quoted)
             if why:
-                shown = f'"{m.group(2)}"' if quoted else f"<{m.group(2)}>"
-                rep.add("R1", rel, line, f"__has_include({shown}): {why}")
+                shown = f'"{m.group(3)}"' if quoted else f"<{m.group(3)}>"
+                rep.add("R1", rel, at(m.start()), f"__has_{m.group(1)}({shown}): {why}")
     for rel in repo.links:
-        if not is_engine_path(rel):
+        if not repo.is_clean(rel):
             continue
         target = repo.rel_of(os.path.realpath(repo.path(rel)))
         if target is None:
             rep.add("R1", rel, 0, "a symlink that points outside the repository")
-        elif not is_engine_path(target):
-            rep.add("R1", rel, 0, f"a symlink to {target}, outside the engine tree")
+        elif not repo.is_clean(target):
+            rep.add("R1", rel, 0, f"a symlink to {target}, outside the clean set")
 
 
 def _note_third_party(repo, idx, rel, line, spec, quoted, rep):
@@ -644,11 +864,18 @@ def parse_cmake(text):
 
 REPO_MARK = "/@repo"    # the repository root in evaluated paths
 BUILD_MARK = "/@build"  # the build tree (generated files)
-_VAR_REF = re.compile(r"\$\{([^${}]*)\}")
+_VAR_REF = re.compile(r"\$(?:CACHE)?\{([^${}]*)\}")
 _UNRES = re.compile("\x01([^\x02]*)\x02")
 _MAX_ALT = 32
 _STANDARD_VAR = re.compile(r"^(?:CMAKE_|CUDAToolkit_|CUDA_|HIP_|hip_|ROCM|ROCm|SYCL|IntelSYCL|OpenMP_|Threads_|"
                            r"Python3?_)")
+# a library, file, path or program that find_*() looks up: kind, names, search paths, NO_DEFAULT_PATH
+_FIND_RE = re.compile("\x03([a-z]+)\x1f([^\x1f]*)\x1f([^\x1f]*)\x1f([01])\x04")
+_FIND_KEYWORDS = frozenset((
+    "NAMES", "NAMES_PER_DIR", "HINTS", "PATHS", "PATH_SUFFIXES", "DOC", "NO_CACHE", "REQUIRED", "OPTIONAL",
+    "NO_DEFAULT_PATH", "NO_PACKAGE_ROOT_PATH", "NO_CMAKE_PATH", "NO_CMAKE_ENVIRONMENT_PATH",
+    "NO_SYSTEM_ENVIRONMENT_PATH", "NO_CMAKE_SYSTEM_PATH", "NO_CMAKE_INSTALL_PREFIX", "CMAKE_FIND_ROOT_PATH_BOTH",
+    "ONLY_CMAKE_FIND_ROOT_PATH", "NO_CMAKE_FIND_ROOT_PATH", "VALIDATOR", "REGISTRY_VIEW", "ENV"))
 
 
 def _abs_dir(rel):
@@ -668,10 +895,11 @@ class CMakeEval:
     """Variables as bags of possible list items: every set()/list(APPEND) adds alternatives (if/else branches are
     all taken), so a check over the alternatives covers every configuration."""
 
-    def __init__(self, list_dir, source_dirs):
+    def __init__(self, list_dir, source_dirs, oracle=False):
         self.vars = {}
         self.list_dir = list_dir
         self.source_dirs = list(source_dirs)
+        self.oracle = oracle  # a dump tool's standalone CMake (DUMP_TOOLS): the libraries it may link, else False
 
     def lookup(self, name):
         if name in self.vars:
@@ -731,7 +959,7 @@ class CMakeEval:
                     bag.append(it)
 
     def update(self, cmd):
-        """Track set(), list(), get_filename_component(), file(GLOB) and foreach() variables."""
+        """Track set(), list(), get_filename_component(), file(GLOB), foreach() and find_*() variables."""
         a, name = cmd.args, cmd.name
         if name == "set" and a:
             items = []
@@ -749,6 +977,8 @@ class CMakeEval:
         elif name == "get_filename_component" and len(a) >= 3:
             mode, res = a[2][0].upper(), []
             for v in self.values(a[1]):
+                if _FIND_RE.search(v):
+                    continue
                 if mode in ("ABSOLUTE", "REALPATH"):
                     res.extend(self.absolute(v))
                 elif mode in ("DIRECTORY", "PATH"):
@@ -773,6 +1003,30 @@ class CMakeEval:
                 items.extend(self.vars.get(arg[0], []) if lists else self.values(arg))
             self.vars[a[0][0]] = []  # a loop variable holds its own list only, as in CMake
             self._add([a[0][0]], items)
+        elif name in ("find_library", "find_file", "find_path", "find_program") and len(a) >= 2:
+            self._add(self.values(a[0]), [self.find_marker(name[5:], a[1:])])
+
+    def find_marker(self, kind, rest):
+        """What find_<kind>(VAR ...) stores: a marker with the names, the search paths and NO_DEFAULT_PATH."""
+        names, paths, nodefault = [], [], False
+        mode = "NAMES" if rest and not (rest[0][1] == "u" and rest[0][0] == "NAMES") else None
+        short = mode == "NAMES"  # find_<kind>(VAR name [path ...])
+        for arg in rest:
+            if arg[1] == "u" and arg[0] in _FIND_KEYWORDS:
+                nodefault = nodefault or arg[0] == "NO_DEFAULT_PATH"
+                mode, short = arg[0], False
+                continue
+            vals = [v for v in self.values(arg) if "\x03" not in v]
+            if mode == "NAMES":
+                names.extend(vals)
+                if short:
+                    mode, short = "PATHS", False
+            elif mode in ("HINTS", "PATHS"):
+                paths.extend(vals)
+        clean = [x.replace("\x1e", "").replace("\x1f", "") for x in names], \
+            [x.replace("\x1e", "").replace("\x1f", "") for x in paths]
+        return "\x03" + "\x1f".join((kind, "\x1e".join(clean[0]), "\x1e".join(clean[1]),
+                                     "1" if nodefault else "0")) + "\x04"
 
     def glob_patterns(self, a):
         out, skip = [], False
@@ -790,34 +1044,59 @@ class CMakeEval:
         return out
 
 
+def _found(m):
+    """(kind, names, paths, no_default_path) of a find_*() marker match."""
+    return (m.group(1), [n for n in m.group(2).split("\x1e") if n], [p for p in m.group(3).split("\x1e") if p],
+            m.group(4) == "1")
+
+
 # ------------------------------------------------------------------------------------------------------------------
-# R2: linking
+# Generator expressions
 # ------------------------------------------------------------------------------------------------------------------
 
-_LINK_KEYWORDS = frozenset(("PUBLIC", "PRIVATE", "INTERFACE", "LINK_PUBLIC", "LINK_PRIVATE",
-                            "LINK_INTERFACE_LIBRARIES", "debug", "optimized", "general"))
-_SCOPE_KEYWORDS = frozenset(("PUBLIC", "PRIVATE", "INTERFACE", "SYSTEM", "AFTER", "BEFORE"))
-_TARGET_KEYWORDS = frozenset(("STATIC", "SHARED", "MODULE", "OBJECT", "INTERFACE", "UNKNOWN", "GLOBAL",
-                              "EXCLUDE_FROM_ALL", "WIN32", "MACOSX_BUNDLE"))
-_SOURCE_KEYWORDS = frozenset(("PUBLIC", "PRIVATE", "INTERFACE", "FILE_SET", "TYPE", "BASE_DIRS", "FILES", "HEADERS",
-                              "CXX_MODULES"))
-_LIB_FILE = re.compile(r"\.(?:a|lib|dll|dylib|so(?:\.\d+)*)$", re.I)
-_FORCE_SPLIT = re.compile(r"[\s,=;\"']+")
-_PLAIN_LIBS = frozenset(x for x in LINK_ALLOWLIST if not x.startswith(("-", "/")) and "::" not in x)
-_LANG_FLAGS = re.compile(r"^CMAKE_(?:C|CXX|CUDA|HIP|OBJC|OBJCXX)_FLAGS(?:_[A-Z]+)?(?:_INIT)?$")
+_GENEX_START = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)(:?)")
+_TARGET_GENEX_SKIP = frozenset(("TARGET_EXISTS", "TARGET_POLICY"))
 
 
-def force_include_token(text):
-    """The force-include flag in text, if any: -include/-includeFILE/-include-pch, --include(=), --pre-include,
-    -imacros, and MSVC's /FI and -FI (but not the linker's /FIXED and /FILEALIGN)."""
-    for t in _FORCE_SPLIT.split(text):
-        if not t:
+def _genex_split(text, sep):
+    """Split at sep outside nested generator expressions."""
+    out, depth, cur, i = [], 0, [], 0
+    while i < len(text):
+        if text.startswith("$<", i):
+            depth += 1
+            cur.append("$<")
+            i += 2
             continue
-        if t.startswith(("-include", "-imacros")) or t in ("--include", "--pre-include", "--imacros"):
-            return t
-        if t.startswith(("/FI", "-FI")) and not t.upper().startswith(("/FIXED", "-FIXED", "/FILEALIGN", "-FILEALIGN")):
-            return t
-    return None
+        c = text[i]
+        if c == ">" and depth:
+            depth -= 1
+        if c == sep and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def genex_calls(text):
+    """[(name, argument)] of every generator expression in text, nested ones included."""
+    out = []
+    for m in _GENEX_START.finditer(text):
+        if not m.group(2):
+            continue
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            if text.startswith("$<", i):
+                depth += 1
+                i += 2
+                continue
+            if text[i] == ">":
+                depth -= 1
+            i += 1
+        out.append((m.group(1), text[m.end():i - 1] if depth == 0 else text[m.end():]))
+    return out
 
 
 def _genex_values(item):
@@ -837,16 +1116,142 @@ def _genex_values(item):
     return [v for v in re.split(r"[;,]", item) if v] if not item.startswith("$<") else [item]
 
 
+def genex_targets(text):
+    """[(genex name, target name)] for the generator expressions in text that name a target, and
+    [(genex name, link item)] for $<LINK_LIBRARY:..> and $<LINK_GROUP:..>."""
+    targets, items = [], []
+    for name, arg in genex_calls(text):
+        if name in _TARGET_GENEX_SKIP:
+            continue
+        if name in ("LINK_LIBRARY", "LINK_GROUP"):
+            for it in _genex_split(arg, ",")[1:]:
+                items.extend((name, v) for v in (_genex_values(it) if it.startswith("$<") else [it]) if v)
+            continue
+        if not name.startswith("TARGET_"):
+            continue
+        if name in ("TARGET_PROPERTY", "TARGET_GENEX_EVAL"):
+            parts = _genex_split(arg, ",")
+            if len(parts) < 2:
+                continue  # $<TARGET_PROPERTY:prop>: the target being built
+            arg = parts[0]
+        for t in (_genex_values(arg) if arg.startswith("$<") else [arg]):
+            if t and "$<" not in t:
+                targets.append((name, t))
+    return targets, items
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# R2: CMake
+# ------------------------------------------------------------------------------------------------------------------
+
+_LINK_KEYWORDS = frozenset(("PUBLIC", "PRIVATE", "INTERFACE", "LINK_PUBLIC", "LINK_PRIVATE",
+                            "LINK_INTERFACE_LIBRARIES", "debug", "optimized", "general"))
+_SCOPE_KEYWORDS = frozenset(("PUBLIC", "PRIVATE", "INTERFACE", "SYSTEM", "AFTER", "BEFORE"))
+_TARGET_KEYWORDS = frozenset(("STATIC", "SHARED", "MODULE", "OBJECT", "INTERFACE", "UNKNOWN", "GLOBAL",
+                              "EXCLUDE_FROM_ALL", "WIN32", "MACOSX_BUNDLE"))
+_SOURCE_KEYWORDS = frozenset(("PUBLIC", "PRIVATE", "INTERFACE", "FILE_SET", "TYPE", "BASE_DIRS", "FILES", "HEADERS",
+                              "CXX_MODULES"))
+_CUSTOM_KEYWORDS = frozenset((
+    "OUTPUT", "COMMAND", "ARGS", "MAIN_DEPENDENCY", "DEPENDS", "BYPRODUCTS", "IMPLICIT_DEPENDS", "WORKING_DIRECTORY",
+    "COMMENT", "DEPFILE", "JOB_POOL", "JOB_SERVER_AWARE", "VERBATIM", "APPEND", "USES_TERMINAL",
+    "COMMAND_EXPAND_LISTS", "DEPENDS_EXPLICIT_ONLY", "CODEGEN", "TARGET", "PRE_BUILD", "PRE_LINK", "POST_BUILD",
+    "ALL", "SOURCES", "TIMEOUT", "RESULT_VARIABLE", "RESULTS_VARIABLE", "OUTPUT_VARIABLE", "ERROR_VARIABLE",
+    "INPUT_FILE", "OUTPUT_FILE", "ERROR_FILE", "OUTPUT_QUIET", "ERROR_QUIET", "COMMAND_ECHO", "ENCODING",
+    "ECHO_OUTPUT_VARIABLE", "ECHO_ERROR_VARIABLE", "COMMAND_ERROR_IS_FATAL", "OUTPUT_STRIP_TRAILING_WHITESPACE",
+    "ERROR_STRIP_TRAILING_WHITESPACE", "STDOUT", "STDERR", "NONE", "ANY", "LAST", "UTF8", "UTF-8", "AUTO"))
+_FILE_COPY_KEYWORDS = frozenset((
+    "DESTINATION", "FILES_MATCHING", "PATTERN", "REGEX", "EXCLUDE", "PERMISSIONS", "FILE_PERMISSIONS",
+    "DIRECTORY_PERMISSIONS", "NO_SOURCE_PERMISSIONS", "USE_SOURCE_PERMISSIONS", "FOLLOW_SYMLINK_CHAIN", "TYPE",
+    "RENAME", "OPTIONAL", "MESSAGE_NEVER", "MESSAGE_LAZY", "MESSAGE_ALWAYS", "FILE", "DIRECTORY", "PROGRAM"))
+_LIB_FILE = re.compile(r"\.(?:a|lib|dll|dylib|so(?:\.\d+)*)$", re.I)
+_FORCE_SPLIT = re.compile(r"[\s,=;\"']+")
+_PLAIN_LIBS = frozenset(x for x in LINK_ALLOWLIST if not x.startswith(("-", "/")) and "::" not in x)
+_LANG_FLAGS = re.compile(r"^CMAKE_(?:C|CXX|CUDA|HIP|OBJC|OBJCXX)_FLAGS(?:_[A-Z]+)?(?:_INIT)?$")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def force_include_token(text):
+    """The force-include flag in text, if any: -include/-includeFILE/-include-pch, --include(=), --pre-include,
+    -imacros, and MSVC's /FI and -FI (but not the linker's /FIXED and /FILEALIGN)."""
+    for t in _FORCE_SPLIT.split(text):
+        if not t:
+            continue
+        if t.startswith(("-include", "-imacros")) or t in ("--include", "--pre-include", "--imacros"):
+            return t
+        if t.startswith(("/FI", "-FI")) and not t.upper().startswith(("/FIXED", "-FIXED", "/FILEALIGN", "-FILEALIGN")):
+            return t
+    return None
+
+
+def maya_names(text):
+    """The maya_ / _maya_ names (any letter case) in text, except the allowed top-level switches."""
+    out = []
+    for w in _IDENT.findall(text):
+        low = w.lower()
+        if (low.startswith("maya_") or "_maya_" in low) and w not in ENGINE_MAYA_SWITCHES and w not in out:
+            out.append(w)
+    return out
+
+
 class LinkChecker:
     def __init__(self, repo, legacy_targets):
         self.repo = repo
         self.legacy = legacy_targets
 
+    def target(self, name):
+        """None for the engine's own targets and the allowlist, else what the target is."""
+        where = self.legacy.get(name)
+        if name.startswith(ENGINE_TARGET_PREFIXES):
+            return f"a target defined outside the engine at {where}" if where else None
+        if name in LINK_ALLOWLIST:
+            return None
+        if name == "maya_hip_runtime":
+            return "a Maya library that force-includes include/maya/hip_compat"
+        if name.lower().startswith(("maya_", "maya-")):
+            return "a Maya library" + (f" (defined at {where})" if where else "")
+        if where:
+            return f"a target defined outside the engine at {where}"
+        return "not one of the engine's targets or the allowlist"
+
+    def found(self, m, ev):
+        """None if linking what a find_*() call found is allowed, else the reason."""
+        kind, names, paths, nodefault = _found(m)
+        shown = ", ".join(names) or "(no name)"
+        outside = paths and all(self.outside(p, ev) for p in paths)
+        if ev.oracle and kind == "library" and nodefault and names and outside and \
+                all(n in ev.oracle or n in _PLAIN_LIBS for n in names):
+            return None
+        if not ev.oracle and names and all(n in _PLAIN_LIBS for n in names) and (outside or not paths):
+            return None
+        if ev.oracle:
+            return (f"links {shown}, found by find_{kind}(): this dump tool links only llama.cpp's libraries "
+                    f"({', '.join(ev.oracle)}), looked up with NO_DEFAULT_PATH under paths outside the "
+                    "repository")
+        return f"links {shown}, found by find_{kind}(): the engine links only its own targets and the allowlist"
+
+    def outside(self, p, ev):
+        """True when the search path p cannot reach into the repository."""
+        if _UNRES.search(p) or _FIND_RE.search(p):
+            return False
+        for q in ev.absolute(p):
+            if q == BUILD_MARK or q.startswith(BUILD_MARK + "/"):
+                continue
+            if repo_rel(q) is not None:
+                return False
+        return True
+
     def item(self, item, ev):
         """None if linking item is allowed, else the reason."""
         if not item or item in _LINK_KEYWORDS:
             return None
+        m = _FIND_RE.search(item)
+        if m:
+            return self.found(m, ev)
         if item.startswith("$<"):
+            for name, it in genex_targets(item)[1]:
+                why = self.item(it, ev)
+                if why:
+                    return why
             for v in _genex_values(item) or []:
                 why = self.item(v, ev)
                 if why:
@@ -879,19 +1284,17 @@ class LinkChecker:
             name = _LIB_FILE.sub("", item.replace("\\", "/").rsplit("/", 1)[-1])
             name = name[3:] if name.startswith("lib") and len(name) > 3 else name
             return None if name in _PLAIN_LIBS else f"links the library file {item}, which is not in the allowlist"
-        where = self.legacy.get(item)
-        if item.startswith(ENGINE_TARGET_PREFIXES):
-            return f"links {item}, a target defined outside the engine at {where}" if where else None
-        if item == "maya_hip_runtime":
-            return "links maya_hip_runtime, a Maya library that force-includes include/maya/hip_compat"
-        if item.lower().startswith(("maya_", "maya-")):
-            return f"links {item}, a Maya library" + (f" (defined at {where})" if where else "")
-        if where:
-            return f"links {item}, a target defined outside the engine at {where}"
-        return f"links {item}, which is not in the allowlist"
+        what = self.target(item)
+        if what is None:
+            return None
+        if what.startswith("not one of"):
+            return f"links {item}, which is not in the allowlist"
+        return f"links {item}, {what}"
 
     def flag(self, token, ev):
         """A link option: only -l, -L, -Wl, and library files are checked."""
+        if _FIND_RE.search(token):
+            return self.item(token, ev)
         if token.startswith(("-l", "-L", "-Wl,")) or (not token.startswith("-") and
                                                        ("/" in token[1:] or _LIB_FILE.search(token))):
             return self.item(token, ev)
@@ -902,25 +1305,42 @@ class LinkChecker:
 
 
 _PATH_WORDS = {
-    "source": "compiles {} from outside the engine tree",
+    "source": "compiles {} from outside the clean set",
     "include_dir": "puts {} on the include path",
     "link_dir": "puts {} on the library path",
     "library": "links the library file {} from the repository",
-    "cmake": "includes the CMake file {} from outside the engine tree",
-    "subdir": "adds the directory {} from outside the engine tree",
+    "cmake": "includes the CMake file {} from outside the clean set",
+    "subdir": "adds the directory {} from outside the clean set",
+    "copy": "copies {} from outside the clean set into the build",
+    "read": "reads {} from outside the clean set",
+    "run": "runs or uses {} from outside the clean set",
 }
 
 
-def cmake_path_problem(repo, value, kind, ev):
-    """None, or the reason a path reaches into the repository outside the engine tree."""
+def cmake_path_problem(repo, value, kind, ev, strict=True):
+    """None, or the reason a path reaches into the repository outside the clean set. With strict off, a path the
+    guard cannot resolve passes (the arguments of a custom command are not all paths)."""
     if value.startswith("$<"):
         for v in _genex_values(value):
-            why = cmake_path_problem(repo, v, kind, ev)
+            why = cmake_path_problem(repo, v, kind, ev, strict)
             if why:
                 return why
         return None
+    m = _FIND_RE.search(value)
+    if m:
+        fkind, names, paths, _nodefault = _found(m)
+        for n in names:
+            if n == "maya" or n.startswith("maya/"):
+                return _PATH_WORDS[kind].format(f"what find_{fkind}({n}) finds (include/maya)")
+        for p in paths:
+            why = cmake_path_problem(repo, p, kind, ev, strict=False)
+            if why:
+                return f"{why} (a find_{fkind}() search path)"
+        return None
     odd = [u for u in _UNRES.findall(value) if not _STANDARD_VAR.match(u)]
     if odd:
+        if not strict:
+            return None
         return f"uses ${{{odd[0]}}} in a path, which the guard cannot resolve; define it in the engine's CMake"
     if _UNRES.search(value):
         return None  # a toolkit or CMake location: outside the repository
@@ -931,10 +1351,10 @@ def cmake_path_problem(repo, value, kind, ev):
         if rel is None:
             continue
         if rel == "":
-            if kind in ("include_dir", "link_dir", "subdir"):
+            if kind in ("include_dir", "link_dir", "subdir", "copy"):
                 return _PATH_WORDS[kind].format("the repository root")
             continue
-        if is_engine_path(rel) or rel in ALLOWED_THIRD_PARTY_HEADERS:
+        if repo.is_clean(rel) or rel in ALLOWED_THIRD_PARTY_HEADERS:
             continue
         if kind == "include_dir" and rel in ALLOWED_THIRD_PARTY_DIRS:
             continue
@@ -944,9 +1364,11 @@ def cmake_path_problem(repo, value, kind, ev):
     return None
 
 
-def legacy_cmake_targets(repo):
-    """{target name: "file:line"} for every add_library/add_executable/add_custom_target outside the engine."""
-    targets, files = {}, [r for r in repo.files if _is_cmake_file(r) and not is_engine_path(r)]
+def legacy_cmake_definitions(repo):
+    """({target: "file:line"} for every add_library/add_executable/add_custom_target outside the clean set,
+    {function or macro name (lower case): "file:line"}, number of CMake files read)."""
+    targets, functions = {}, {}
+    files = [r for r in repo.files if _is_cmake_file(r) and not repo.is_clean(r)]
     for rel in files:
         text = repo.text(rel)
         if text is None:
@@ -958,36 +1380,88 @@ def legacy_cmake_targets(repo):
                 for v in ev.values(cmd.args[0]):
                     if v and "\x01" not in v and "$" not in v:
                         targets.setdefault(v, f"{rel}:{cmd.line}")
-    return targets, len(files)
+            elif cmd.name in ("function", "macro") and cmd.args:
+                functions.setdefault(cmd.args[0][0].lower(), f"{rel}:{cmd.line}")
+    return targets, functions, len(files)
 
 
 def _repo_cmake_named(repo, names):
-    return [r for r in repo.files if _base(r) in names and not is_engine_path(r)]
+    return [r for r in repo.files if _base(r) in names and not repo.is_clean(r)]
 
 
-def check_engine_cmake(repo, scan, texts, rep, links):
+class _EngineCMake:
+    """What check_engine_cmake needs while it reads the clean set's CMake files."""
+
+    def __init__(self, repo, links, legacy_functions, own_functions):
+        self.repo = repo
+        self.links = links
+        self.legacy_functions = legacy_functions
+        self.own_functions = own_functions
+        self.inputs = set()  # clean-set files that CMake compiles or configure_file() reads
+
+    def note_input(self, ev, v):
+        if _FIND_RE.search(v) or "\x01" in v:
+            return
+        vals = _genex_values(v) if v.startswith("$<") else [v]
+        for x in vals:
+            for p in ev.absolute(x):
+                rel = repo_rel(p)
+                if rel and rel in self.repo.file_set and self.repo.is_clean(rel):
+                    self.inputs.add(rel)
+
+
+def check_engine_cmake(repo, scan, texts, rep, links, legacy_functions):
+    """R2 over the clean set's CMake files. Returns the clean-set files that CMake compiles or configure_file()
+    reads (they are C for R1 and R4)."""
     cm = [r for r in scan if _is_cmake_file(r)]
     lists_dirs = [_abs_dir(r) for r in cm if _base(r) == "CMakeLists.txt"]
+    own = set()
+    parsed = {}
     for rel in cm:
         text = texts.get(rel)
         if text is None:
             continue
+        parsed[rel] = parse_cmake(text)
+        own.update(c.args[0][0].lower() for c in parsed[rel] if c.name in ("function", "macro") and c.args)
+    ctx = _EngineCMake(repo, links, legacy_functions, own)
+    for rel, cmds in parsed.items():
+        oracle = dump_tool_libraries(rel) or False
         sdirs = [_abs_dir(rel)] if _base(rel) == "CMakeLists.txt" else [REPO_MARK] + lists_dirs
-        ev = CMakeEval(_abs_dir(rel), sdirs)
-        for cmd in parse_cmake(text):
+        ev = CMakeEval(_abs_dir(rel), sdirs, oracle=oracle)
+        for cmd in cmds:
             ev.update(cmd)
-            for why in _engine_command_problems(repo, ev, cmd, links):
+            for why in _engine_command_problems(ctx, ev, cmd):
                 rep.add("R2", rel, cmd.line, why)
+    return ctx.inputs
 
 
-def _engine_command_problems(repo, ev, cmd, links):
+def _engine_command_problems(ctx, ev, cmd, depth=0):
+    repo, links = ctx.repo, ctx.links
     n, a = cmd.name, cmd.args
     out = []
-    if n != "message":
-        for text, _kind in a:
-            tok = force_include_token(text)
-            if tok:
-                out.append(f"force-includes a header ({tok}); the engine includes its headers explicitly")
+    if n == "message":
+        return out
+    for w in maya_names(n + " " + " ".join(t for t, _k in a)):
+        out.append(f"names {w}: the engine's CMake names no maya_ or _maya_ variable, option, target or function "
+                   f"(plan 4(a)); the top-level switches it may read are {', '.join(ENGINE_MAYA_SWITCHES)}")
+    if n in ctx.legacy_functions and n not in ctx.own_functions:
+        out.append(f"calls {n}(), a CMake function or macro defined outside the clean set at "
+                   f"{ctx.legacy_functions[n]}")
+    for text, _kind in a:
+        tok = force_include_token(text)
+        if tok:
+            out.append(f"force-includes a header ({tok}); the engine includes its headers explicitly")
+    if n not in ("target_link_libraries", "link_libraries"):
+        for v in ev.flat(a):
+            targets, items = genex_targets(v)
+            for g, t in targets:
+                what = links.target(t)
+                if what:
+                    out.append(f"uses $<{g}:{t}...>: {t} is {what}")
+            for g, it in items:
+                why = links.item(it, ev)
+                if why:
+                    out.append(f"$<{g}:...> {why}")
     if n == "target_precompile_headers":
         out.append("target_precompile_headers() force-includes headers; the engine includes them explicitly")
     if n in ("target_link_libraries", "link_libraries"):
@@ -1016,13 +1490,20 @@ def _engine_command_problems(repo, ev, cmd, links):
             for v in ev.flat(rest):
                 if v not in _TARGET_KEYWORDS:
                     out.append(cmake_path_problem(repo, v, "source", ev))
+                    ctx.note_input(ev, v)
     elif n == "target_sources" and a:
         for v in ev.flat(a[1:]):
             if v not in _SOURCE_KEYWORDS:
                 out.append(cmake_path_problem(repo, v, "source", ev))
-    elif n == "file" and len(a) >= 3 and a[0][0].upper() in ("GLOB", "GLOB_RECURSE"):
-        for p in ev.glob_patterns(a):
-            out.append(cmake_path_problem(repo, p, "source", ev))
+                ctx.note_input(ev, v)
+    elif n == "configure_file" and a:
+        for v in ev.values(a[0]):
+            out.append(cmake_path_problem(repo, v, "copy", ev))
+            ctx.note_input(ev, v)
+    elif n == "file" and a:
+        out.extend(_file_command_problems(ctx, ev, a))
+    elif n in ("add_custom_command", "add_custom_target", "execute_process"):
+        out.extend(_custom_command_problems(ctx, ev, cmd))
     elif n == "include" and a:
         for v in ev.values(a[0]):
             if "/" in v or v.lower().endswith(".cmake"):
@@ -1030,7 +1511,7 @@ def _engine_command_problems(repo, ev, cmd, links):
             else:
                 hits = _repo_cmake_named(repo, {v + ".cmake"})
                 if hits:
-                    out.append(f"include({v}) loads {hits[0]}, a CMake module from outside the engine tree")
+                    out.append(f"include({v}) loads {hits[0]}, a CMake module from outside the clean set")
     elif n == "add_subdirectory" and a:
         for v in ev.values(a[0]):
             out.append(cmake_path_problem(repo, v, "subdir", ev))
@@ -1038,10 +1519,92 @@ def _engine_command_problems(repo, ev, cmd, links):
         pkg = a[0][0]
         hits = _repo_cmake_named(repo, {f"Find{pkg}.cmake", f"{pkg}Config.cmake", f"{pkg.lower()}-config.cmake"})
         if hits:
-            out.append(f"find_package({pkg}) loads {hits[0]}, a CMake file from outside the engine tree")
+            out.append(f"find_package({pkg}) loads {hits[0]}, a CMake file from outside the clean set")
+        words = [x[0] for x in a if x[1] == "u"]
+        for key in ("PATHS", "HINTS"):
+            if key in words:
+                k = words.index(key)
+                for v in ev.flat([x for x in a[k + 1:] if not (x[1] == "u" and x[0] in _FIND_KEYWORDS)]):
+                    why = cmake_path_problem(repo, v, "cmake", ev, strict=False)
+                    if why:
+                        out.append(f"find_package({pkg}) searches {why.split(' ', 3)[-1]}")
     elif n in ("set_target_properties", "set_property"):
         out.extend(_property_problems(repo, ev, cmd, links))
+    elif n == "cmake_language" and a and depth < 4:
+        out.extend(_cmake_language_problems(ctx, ev, cmd, depth))
     return [w for w in out if w]
+
+
+def _file_command_problems(ctx, ev, a):
+    repo, sub, out = ctx.repo, a[0][0].upper(), []
+    vals = [(x, ev.values(x)) for x in a[1:]]
+    if sub in ("COPY", "INSTALL"):
+        for x, vs in vals:
+            if x[1] == "u" and x[0] == "DESTINATION":
+                break
+            for v in vs:
+                if not (x[1] == "u" and v in _FILE_COPY_KEYWORDS):
+                    out.append(cmake_path_problem(repo, v, "copy", ev))
+    elif sub in ("COPY_FILE", "CREATE_LINK", "RENAME") and vals:
+        out.extend(cmake_path_problem(repo, v, "copy", ev) for v in vals[0][1])
+    elif sub in ("READ", "STRINGS") and vals:
+        out.extend(cmake_path_problem(repo, v, "read", ev) for v in vals[0][1])
+    elif sub in ("GENERATE", "ARCHIVE_EXTRACT"):
+        key = "INPUT"
+        for k, (x, vs) in enumerate(vals):
+            if x[1] == "u" and x[0] == key and k + 1 < len(vals):
+                for v in vals[k + 1][1]:
+                    out.append(cmake_path_problem(repo, v, "copy", ev))
+                    ctx.note_input(ev, v)
+    elif sub in ("GLOB", "GLOB_RECURSE"):
+        for p in ev.glob_patterns(a):
+            out.append(cmake_path_problem(repo, p, "source", ev))
+    return out
+
+
+def _custom_command_problems(ctx, ev, cmd):
+    """add_custom_command / add_custom_target / execute_process: no argument may resolve into the repository outside
+    the clean set, and no command may run a legacy target."""
+    repo, links, out = ctx.repo, ctx.links, []
+    after_command = False
+    skip_next = False
+    for x in cmd.args:
+        word = x[0] if x[1] == "u" else None
+        if skip_next:
+            skip_next = False
+            continue
+        if word in _CUSTOM_KEYWORDS:
+            after_command = word == "COMMAND"
+            skip_next = word == "COMMENT"
+            continue
+        for v in ev.values(x):
+            if after_command and cmd.name != "execute_process" and v in links.legacy and \
+                    not v.startswith(ENGINE_TARGET_PREFIXES):
+                out.append(f"runs {v}, a target defined outside the engine at {links.legacy[v]}")
+            after_command = False
+            for t in v.split() if x[1] == "q" else [v]:
+                out.append(cmake_path_problem(repo, t, "run", ev, strict=False))
+    return out
+
+
+def _cmake_language_problems(ctx, ev, cmd, depth):
+    a = cmd.args
+    words = [x[0] if x[1] == "u" else None for x in a]
+    out = []
+    if words[0] in ("CALL", "DEFER") and "CALL" in words:
+        k = words.index("CALL")
+        if k + 1 < len(a):
+            for name in ev.values(a[k + 1]):
+                sub = CMakeCommand(name.lower(), a[k + 2:], cmd.line)
+                ev.update(sub)
+                out.extend(_engine_command_problems(ctx, ev, sub, depth + 1))
+    elif words[0] == "EVAL" and len(a) >= 2 and words[1] == "CODE":
+        code = " ".join(v for x in a[2:] for v in ev.values(x))
+        for sub in parse_cmake(code):
+            sub.line = cmd.line
+            ev.update(sub)
+            out.extend(_engine_command_problems(ctx, ev, sub, depth + 1))
+    return out
 
 
 def _property_problems(repo, ev, cmd, links):
@@ -1141,7 +1704,7 @@ def _walk_cmake(repo, rel, ev, seen, st, links, depth):
         if n == "include" and a:
             for v in ev.values(a[0]):
                 for t in _include_targets(repo, ev, v):
-                    if is_engine_path(t):
+                    if repo.is_clean(t):
                         st.hook = st.hook or f"{rel}:{cmd.line}"
                     else:
                         _walk_cmake(repo, t, ev, seen, st, links, depth + 1)
@@ -1149,7 +1712,7 @@ def _walk_cmake(repo, rel, ev, seen, st, links, depth):
             for v in ev.values(a[0]):
                 for p in ev.absolute(v):
                     r = repo_rel(p)
-                    if r and is_engine_path(r):
+                    if r and repo.is_clean(r):
                         st.hook = st.hook or f"{rel}:{cmd.line}"
         elif n == "include_directories":
             for v in ev.flat(a):
@@ -1180,7 +1743,7 @@ def _walk_cmake(repo, rel, ev, seen, st, links, depth):
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# R3: Python imports
+# R3: Python imports and loads
 # ------------------------------------------------------------------------------------------------------------------
 
 def stdlib_module_names():
@@ -1196,7 +1759,7 @@ def stdlib_module_names():
 
 
 def engine_python_modules(scan):
-    """Dotted names under which the engine's Python files can be imported, and the engine's packages."""
+    """Dotted names under which the clean set's Python files can be imported, and its packages."""
     mods, pkgs = set(), set()
     for rel in scan:
         if not rel.endswith(".py"):
@@ -1215,10 +1778,127 @@ def engine_python_modules(scan):
     return mods, pkgs
 
 
+# calls that load code from a file: callee name -> (index of the path argument, its keyword), for the modules that
+# hold them (LOADER_MODULES); runpy.run_module takes a module name instead
+_LOADERS = {
+    "spec_from_file_location": (1, "location"),
+    "SourceFileLoader": (1, "path"),
+    "SourcelessFileLoader": (1, "path"),
+    "ExtensionFileLoader": (1, "path"),
+    "FileFinder": (0, "path"),
+    "load_source": (1, "pathname"),
+    "load_compiled": (1, "pathname"),
+    "load_dynamic": (1, "pathname"),
+    "load_package": (1, "path"),
+    "load_module": (2, "pathname"),
+    "run_path": (0, "path_name"),
+    "zipimporter": (0, "path"),
+    "get_importer": (0, "path_item"),
+}
+LOADER_MODULES = ("importlib", "importlib.util", "importlib.machinery", "imp", "runpy", "zipimport", "pkgutil")
+_CODE_BUILTINS = ("exec", "compile", "eval", "execfile")
+_PATHLIKE_CALLS = ("Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath")
+
+
+def _path_text(node):
+    """The literal parts of a path expression; "\\0" stands for what the guard cannot know."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return node.value.decode("utf-8", "replace") if isinstance(node.value, bytes) else node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "\0"
+                       for v in node.values)
+    if isinstance(node, ast.BinOp):
+        left, right = _path_text(node.left), _path_text(node.right)
+        if isinstance(node.op, ast.Div):
+            return left + "/" + right
+        if isinstance(node.op, ast.Add):
+            return left + right
+        return "\0"
+    if isinstance(node, ast.Call):
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
+        args = [_path_text(x) for x in node.args]
+        if name in ("join", "joinpath"):
+            base = [_path_text(f.value)] if name == "joinpath" and isinstance(f, ast.Attribute) else []
+            return "/".join(base + args) if base + args else "\0"
+        if name in _PATHLIKE_CALLS:
+            return "/".join(args) if args else "\0"
+        if name in ("resolve", "absolute", "expanduser", "abspath", "realpath", "normpath", "fspath", "str",
+                    "as_posix", "with_name", "with_suffix"):
+            if name in ("with_name", "with_suffix"):
+                return "\0"
+            if args:
+                return args[0]
+            return _path_text(f.value) if isinstance(f, ast.Attribute) else "\0"
+        return "\0"
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        return _path_text(node.value) + "/.."
+    return "\0"
+
+
+def _literal_tail(node):
+    """The literal end of a path expression (after its last unknown part), with leading ./ and ../ removed."""
+    text = _path_text(node).replace("\\", "/")
+    text = text.rsplit("\0", 1)[-1]
+    if "{" in text:
+        text = text.rsplit("}", 1)[-1]
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    while parts and parts[0] == "..":
+        parts.pop(0)
+    return "/".join(parts)
+
+
+class _ImportScope:
+    """The names a module binds to the loader modules and functions: alias -> dotted name."""
+
+    def __init__(self, tree):
+        self.alias = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for al in node.names:
+                    if al.name in LOADER_MODULES or al.name.split(".")[0] in ("importlib", "imp", "runpy",
+                                                                             "zipimport", "pkgutil"):
+                        self.alias[al.asname or al.name.split(".")[0]] = al.name if al.asname else \
+                            al.name.split(".")[0]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                if node.module in LOADER_MODULES or node.module.split(".")[0] == "importlib":
+                    for al in node.names:
+                        self.alias[al.asname or al.name] = f"{node.module}.{al.name}"
+
+    def dotted(self, node):
+        if isinstance(node, ast.Name):
+            return self.alias.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            base = self.dotted(node.value)
+            return f"{base}.{node.attr}" if base else None
+        return None
+
+
+def _loader_call(scope, node):
+    """(callee name, path argument node or None) when node calls a loader of LOADER_MODULES, else None."""
+    full = scope.dotted(node.func)
+    if not full or "." not in full:
+        return None
+    mod, name = full.rsplit(".", 1)
+    if name not in _LOADERS and name != "run_module":
+        return None
+    if mod not in LOADER_MODULES and not mod.startswith("importlib."):
+        return None
+    if name == "load_module" and mod != "imp":
+        return None
+    if name == "run_module":
+        idx, kw = 0, "mod_name"
+    else:
+        idx, kw = _LOADERS[name]
+    arg = node.args[idx] if len(node.args) > idx else next((k.value for k in node.keywords if k.arg == kw), None)
+    return name, arg
+
+
 def check_imports(repo, scan, texts, rep):
     std = stdlib_module_names()
     mods, pkgs = engine_python_modules(scan)
-    legacy_bare = {_base(r)[:-3] for r in repo.files if r.endswith(".py") and not is_engine_path(r)}
+    legacy_bare = {_base(r)[:-3] for r in repo.files if r.endswith(".py") and not repo.is_clean(r)}
+    integration = {}
 
     def allowed(name):
         if not name:
@@ -1233,7 +1913,25 @@ def check_imports(repo, scan, texts, rep):
         hint = " (gguf-py is for cross-checks outside the repository)" if name.split(".")[0] == "gguf" else ""
         if name in mods and "." not in name and name in legacy_bare:
             return f"imports {name}, a name that is also a legacy module; import it by its package path"
-        return f"imports {name}: not the standard library, numpy, jinja2 or one of the engine's modules{hint}"
+        return (f"imports {name}: not the standard library, {', '.join(PYTHON_THIRD_PARTY)} or one of the clean "
+                f"set's modules{hint}")
+
+    def loaded(rel, tail):
+        """None if loading the file the literal path tail names is fine, else the reason."""
+        if not tail or tail.endswith("/"):
+            return "loads code from a path the guard cannot resolve; import modules by name"
+        own = posixpath.normpath(posixpath.join(posixpath.dirname(rel), tail))
+        if own in repo.file_set:
+            cands = [own]
+        else:
+            cands = [f for f in repo.files if f == tail or f.endswith("/" + tail)]
+        if not cands:
+            return (f"loads code from {tail}, which is not a file of the repository: the guard cannot check what it "
+                    "loads")
+        bad = [c for c in cands if not repo.is_clean(c)]
+        if bad:
+            return f"loads {bad[0]} by file path: legacy code (load only clean-set files)"
+        return None
 
     for rel in scan:
         if not rel.endswith(".py") or texts.get(rel) is None:
@@ -1243,17 +1941,20 @@ def check_imports(repo, scan, texts, rep):
         except SyntaxError as e:
             rep.add("R3", rel, e.lineno or 0, f"cannot be parsed ({e.msg}), so its imports cannot be checked")
             continue
+        is_test = _base(rel).startswith("test_") and not in_engine_tree(rel)
+        found = []
         package = rel[:-3].split("/")[:-1]
+        scope = _ImportScope(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for al in node.names:
                     if not allowed(al.name):
-                        rep.add("R3", rel, node.lineno, reason(al.name))
+                        found.append((node.lineno, reason(al.name)))
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     base_parts = package[:len(package) - node.level + 1] if node.level <= len(package) else None
                     if base_parts is None:
-                        rep.add("R3", rel, node.lineno, "a relative import that leaves the repository")
+                        found.append((node.lineno, "a relative import that leaves the repository"))
                         continue
                     base = ".".join(base_parts + ([node.module] if node.module else []))
                 else:
@@ -1264,28 +1965,86 @@ def check_imports(repo, scan, texts, rep):
                 bad = [nm for nm in names if nm == "*" or not allowed(f"{base}.{nm}")]
                 if bad:
                     shown = base + "." + bad[0] if bad[0] != "*" else base + ".*"
-                    rep.add("R3", rel, node.lineno, reason(shown) if bad[0] != "*" else
-                            f"imports * from {base}: not one of the engine's modules")
+                    found.append((node.lineno, reason(shown) if bad[0] != "*" else
+                                  f"imports * from {base}: not one of the clean set's modules"))
             elif isinstance(node, ast.Call):
                 f = node.func
+                if isinstance(f, ast.Name) and f.id in _CODE_BUILTINS:
+                    arg = node.args[0] if node.args else None
+                    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, (str, bytes))):
+                        found.append((node.lineno, f"{f.id}() of text the guard cannot see: it may run code read "
+                                                   "from a file; import modules by name"))
+                    continue
+                call = _loader_call(scope, node)
+                if call:
+                    name, arg = call
+                    if name == "run_module":
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            if not allowed(arg.value):
+                                found.append((node.lineno, "runs " + reason(arg.value)[8:]))
+                        else:
+                            found.append((node.lineno, "runpy.run_module() of a name the guard cannot see"))
+                        continue
+                    why = loaded(rel, _literal_tail(arg) if arg is not None else "")
+                    if why:
+                        found.append((node.lineno, f"{name}(): {why}"))
+                    continue
                 dyn = (isinstance(f, ast.Name) and f.id in ("__import__", "import_module")) or \
                       (isinstance(f, ast.Attribute) and f.attr == "import_module" and
-                       isinstance(f.value, ast.Name) and f.value.id == "importlib")
+                       scope.dotted(f.value) in ("importlib",))
                 if not dyn:
                     continue
                 arg = node.args[0] if node.args else None
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    if not arg.value.startswith(".") and not allowed(arg.value):
-                        rep.add("R3", rel, node.lineno, reason(arg.value))
+                    name = arg.value
+                    if name.startswith("."):
+                        pkg = node.args[1] if len(node.args) > 1 else \
+                            next((k.value for k in node.keywords if k.arg == "package"), None)
+                        if not (isinstance(pkg, ast.Constant) and isinstance(pkg.value, str)):
+                            found.append((node.lineno, "a relative dynamic import the guard cannot resolve"))
+                            continue
+                        dots = len(name) - len(name.lstrip("."))
+                        base_parts = pkg.value.split(".")
+                        base_parts = base_parts[:len(base_parts) - dots + 1] if dots <= len(base_parts) else []
+                        name = ".".join(base_parts + ([name.lstrip(".")] if name.lstrip(".") else []))
+                    if not allowed(name):
+                        found.append((node.lineno, reason(name)))
                 else:
-                    rep.add("R3", rel, node.lineno, "a dynamic import the guard cannot check; import by name")
+                    found.append((node.lineno, "a dynamic import the guard cannot check; import by name"))
+        if is_test:
+            if found:
+                integration[rel] = [f"{rel}:{ln}: {msg}" for ln, msg in found]
+            continue
+        for line, msg in found:
+            rep.add("R3", rel, line, msg)
+    rep.info["integration_imports"] = integration
+    if integration:
+        n = sum(len(v) for v in integration.values())
+        rep.note(f"{n} import(s) of legacy or other modules in {len(integration)} integration test(s), allowed: they "
+                 "test how Maya's shared files wire the engine in (--verbose lists them)")
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# R4 and R5: copy check
+# R4 and R5: copy checks
 # ------------------------------------------------------------------------------------------------------------------
 
 _WAIVER_RE = re.compile(re.escape(REF_WAIVER) + r"\b[ \t]*([^\n]*)")
+_TOKEN_RE = re.compile(r'[A-Za-z_]\w*|\d[\w.]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\S')
+_WORD_RE = re.compile(r"\w+")
+_C_KEYWORDS = frozenset("""
+    alignas alignof asm auto bool break case catch char char8_t char16_t char32_t class const constexpr consteval
+    constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum
+    explicit export extern false float for friend goto if inline int long mutable namespace new noexcept nullptr
+    operator private protected public register reinterpret_cast requires restrict return short signed sizeof static
+    static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union
+    unsigned using virtual void volatile wchar_t while __global__ __device__ __host__ __shared__ __constant__
+    __restrict__ __forceinline__ __launch_bounds__ size_t ssize_t ptrdiff_t int8_t int16_t int32_t int64_t uint8_t
+    uint16_t uint32_t uint64_t std""".split())
+_PY_KEYWORDS = frozenset("""
+    False None True and as assert async await break class continue def del elif else except finally for from global
+    if import in is lambda nonlocal not or pass raise return try while with yield self cls print len range int float
+    str bytes bool list dict set tuple""".split())
+_TOKEN_STYLES = {"c": _C_KEYWORDS, "py": _PY_KEYWORDS}
 
 
 def ref_waiver(text):
@@ -1301,76 +2060,178 @@ def ref_waiver(text):
 
 
 def corpus_documents(repo, rel):
+    """(style, [documents of (line, norm, stripped line)]) of a corpus file, or None when it is not compared."""
     if _ext(rel) in _DIFF_EXTS:
         text = repo.text(rel)
-        return None if text is None else diff_documents(text)
+        return None if text is None else (None, diff_documents(text))
     style = code_style(rel)
     if not style:
         return None
     text = repo.text(rel)
-    return None if text is None else [normalised_lines(text, style)]
+    return None if text is None else (style, [normalised_lines(text, style)])
 
 
-def check_copies(repo, scan, texts, rep):
+class _Shapes:
+    """Token shapes of code lines for the renamed-copy check: identifiers become one placeholder; keywords,
+    numbers, strings and punctuation stay. A window matches when its shapes are equal and one consistent renaming of
+    the identifiers maps one side onto the other."""
+
+    def __init__(self, style):
+        self.keywords = _TOKEN_STYLES[style]
+        self.cache = {}
+
+    def of(self, s):
+        hit = self.cache.get(s)
+        if hit is None:
+            shape, ids = [], []
+            for t in _TOKEN_RE.findall(s):
+                if (t[0].isalpha() or t[0] == "_") and t not in self.keywords:
+                    shape.append("\x00")
+                    ids.append(t)
+                else:
+                    shape.append(t)
+            hit = self.cache[s] = ("\x01".join(shape), tuple(ids))
+            if len(self.cache) > 200000:
+                self.cache.clear()
+        return hit
+
+
+def _proxy(s):
+    return "".join(_WORD_RE.sub("a", s).split())
+
+
+def _token_lines(lines, style):
+    """The lines the renamed-copy check reads: preprocessor lines left out."""
+    if style == "c":
+        return [x for x in lines if not x[2].startswith(("#", "%:"))]
+    return lines
+
+
+def _canon(win):
+    seen, out = {}, []
+    for shape, ids in win:
+        out.append((shape, tuple(seen.setdefault(i, len(seen)) for i in ids)))
+    return tuple(out)
+
+
+def check_copies(repo, scan, texts, styles, rep):
     engine = {}
     for rel in scan:
-        style = code_style(rel)
+        style = styles.get(rel)
         if style and texts.get(rel) is not None:
             engine[rel] = normalised_lines(texts[rel], style)
     windows, line_set = {}, set()
     for rel, lines in engine.items():
-        norms = [nrm for _, nrm in lines]
+        norms = [nrm for _, nrm, _ in lines]
         line_set.update(norms)
         for i in range(len(norms) - WINDOW + 1):
             windows.setdefault(tuple(norms[i:i + WINDOW]), []).append((rel, i))
+    # the renamed-copy index: per style, windows of token shapes with enough distinct line shapes
+    shapers = {st: _Shapes(st) for st in _TOKEN_STYLES}
+    tok_engine, shape_windows, proxies = {}, {st: {} for st in _TOKEN_STYLES}, {st: set() for st in _TOKEN_STYLES}
+    need = (WINDOW + 1) // 2
+    for rel, lines in engine.items():
+        st = styles.get(rel)
+        if st not in _TOKEN_STYLES:
+            continue
+        tl = _token_lines(lines, st)
+        shp = [shapers[st].of(s) for _, _, s in tl]
+        tok_engine[rel] = (tl, shp)
+        proxies[st].update(_proxy(s) for _, _, s in tl)
+        for i in range(len(shp) - WINDOW + 1):
+            key = tuple(x[0] for x in shp[i:i + WINDOW])
+            if len(set(key)) >= need:
+                shape_windows[st].setdefault(key, []).append((rel, i))
     rep.stats["engine_code_files"] = len(engine)
     rep.stats["engine_windows"] = len(windows)
-    for rule, patterns, what in (("R4", LEGACY_CORPUS, "legacy code"), ("R5", REF_CORPUS, "the llama.cpp reference")):
-        corpus = [r for r in repo.files if any(_match(p, r) for p in patterns) and not is_engine_path(r)
-                  and r != GUARD_REL]
+    renamed = {}
+    for rule, what in (("R4", "legacy code"), ("R5", "the llama.cpp reference")):
+        if rule == "R4":
+            corpus = [r for r in repo.files if not repo.is_clean(r) and r.split("/", 1)[0] not in CORPUS_EXCLUDED]
+        else:
+            corpus = [r for r in repo.files if any(_match(p, r) for p in REF_CORPUS) and not repo.is_clean(r)]
         hits, nfiles, nlines = {}, 0, 0
         for crel in corpus:
-            docs = corpus_documents(repo, crel)
-            if docs is None:
+            got = corpus_documents(repo, crel)
+            if got is None:
                 continue
+            cstyle, docs = got
             nfiles += 1
             for doc in docs:
                 nlines += len(doc)
-                if not windows:
-                    continue
-                norms, run = [nrm for _, nrm in doc], 0
-                for k, nrm in enumerate(norms):
-                    if nrm not in line_set:
-                        run = 0
-                        continue
-                    run += 1
-                    if run >= WINDOW:
-                        for h in windows.get(tuple(norms[k - WINDOW + 1:k + 1]), ()):
-                            hits.setdefault(h, (crel, doc[k - WINDOW + 1][0]))
+                if windows:
+                    norms, run = [nrm for _, nrm, _ in doc], 0
+                    for k, nrm in enumerate(norms):
+                        if nrm not in line_set:
+                            run = 0
+                            continue
+                        run += 1
+                        if run >= WINDOW:
+                            for h in windows.get(tuple(norms[k - WINDOW + 1:k + 1]), ()):
+                                hits.setdefault(h, (crel, doc[k - WINDOW + 1][0]))
+                if rule == "R4" and cstyle in _TOKEN_STYLES and shape_windows[cstyle]:
+                    _renamed_hits(_token_lines(doc, cstyle), shapers[cstyle], proxies[cstyle],
+                                  shape_windows[cstyle], tok_engine, crel, renamed)
         rep.stats[f"{rule}_corpus_files"] = nfiles
         rep.stats[f"{rule}_corpus_lines"] = nlines
-        _report_runs(rule, what, hits, engine, texts, rep)
+        covered = _report_runs(rule, what, hits, engine, texts, rep)
+        if rule == "R4":
+            _report_renamed(renamed, tok_engine, covered, rep)
+
+
+def _renamed_hits(doc, shaper, proxy_set, shape_windows, tok_engine, crel, out):
+    run = 0
+    shapes = {}
+    for k, (no, _nrm, s) in enumerate(doc):
+        if _proxy(s) not in proxy_set:
+            run = 0
+            continue
+        run += 1
+        if run < WINDOW:
+            continue
+        win = []
+        for j in range(k - WINDOW + 1, k + 1):
+            if j not in shapes:
+                shapes[j] = shaper.of(doc[j][2])
+            win.append(shapes[j])
+        cands = shape_windows.get(tuple(x[0] for x in win))
+        if not cands:
+            continue
+        canon = _canon(win)
+        for rel, i in cands:
+            if (rel, i) in out:
+                continue
+            ewin = tok_engine[rel][1][i:i + WINDOW]
+            if _canon(ewin) == canon:
+                out[(rel, i)] = (crel, doc[k - WINDOW + 1][0])
+
+
+def _runs(items):
+    """Consecutive window indices merged: [(first, last, source of the first)]."""
+    items.sort()
+    runs, start, prev, first = [], None, None, None
+    for i, src in items:
+        if start is not None and i == prev + 1:
+            prev = i
+            continue
+        if start is not None:
+            runs.append((start, prev, first))
+        start, prev, first = i, i, src
+    runs.append((start, prev, first))
+    return runs
 
 
 def _report_runs(rule, what, hits, engine, texts, rep):
-    by_file = {}
+    """Report exact runs; returns {file: [(first line, last line)]} of what was reported."""
+    by_file, covered = {}, {}
     for (rel, i), src in hits.items():
         by_file.setdefault(rel, []).append((i, src))
     for rel, items in sorted(by_file.items()):
-        items.sort()
         lines = engine[rel]
         reason = ref_waiver(texts.get(rel)) if rule == "R5" else None
-        runs, start, prev, first = [], None, None, None
-        for i, src in items:
-            if start is not None and i == prev + 1:
-                prev = i
-                continue
-            if start is not None:
-                runs.append((start, prev, first))
-            start, prev, first = i, i, src
-        runs.append((start, prev, first))
-        for a, b, (crel, cline) in runs:
+        for a, b, (crel, cline) in _runs(items):
             l0, l1 = lines[a][0], lines[b + WINDOW - 1][0]
+            covered.setdefault(rel, []).append((l0, l1))
             msg = (f"lines {l0}-{l1}: {b - a + WINDOW} consecutive non-trivial lines (compared without whitespace "
                    f"and comments) are identical to {what} at {crel}:{cline}")
             if reason:
@@ -1378,34 +2239,147 @@ def _report_runs(rule, what, hits, engine, texts, rep):
             else:
                 rep.add(rule, rel, l0, msg + (" (the file's allow-ref waiver gives no reason)"
                                               if reason == "" else ""))
+    return covered
+
+
+def _report_renamed(renamed, tok_engine, covered, rep):
+    by_file = {}
+    for (rel, i), src in renamed.items():
+        tl = tok_engine[rel][0]
+        l0, l1 = tl[i][0], tl[i + WINDOW - 1][0]
+        if any(a <= l1 and l0 <= b for a, b in covered.get(rel, ())):
+            continue  # overlaps an exact copy, reported already
+        by_file.setdefault(rel, []).append((i, src))
+    for rel, items in sorted(by_file.items()):
+        tl = tok_engine[rel][0]
+        for a, b, (crel, cline) in _runs(items):
+            l0, l1 = tl[a][0], tl[b + WINDOW - 1][0]
+            rep.add("R4", rel, l0, f"lines {l0}-{l1}: {b - a + WINDOW} consecutive non-trivial lines match legacy "
+                                   f"code at {crel}:{cline} token for token, with the identifiers consistently "
+                                   "renamed (a renamed copy)")
+
+
+def check_vendored(repo, scan, rep):
+    """R5: byte-identical copies of reference files are listed in VENDORED_COPIES and stay identical."""
+    ref = [r for r in repo.files if any(_match(p, r) for p in REF_CORPUS)]
+    by_hash = {}
+    for r in ref:
+        try:
+            by_hash.setdefault(hashlib.sha256(repo.data(r)).hexdigest(), []).append(r)
+        except OSError:
+            continue
+    for rel in scan:
+        try:
+            if os.path.getsize(repo.path(rel)) < VENDORED_MIN_BYTES:
+                continue
+            digest = hashlib.sha256(repo.data(rel)).hexdigest()
+        except OSError:
+            continue
+        same = by_hash.get(digest)
+        listed = VENDORED_COPIES.get(rel)
+        if same and not (listed and listed[0] in same):
+            rep.add("R5", rel, 0, f"a byte-identical copy of the reference file {same[0]}: load the reference file, "
+                                  "or list the copy in VENDORED_COPIES with its source and license")
+    for rel, (src, _why) in sorted(VENDORED_COPIES.items()):
+        if rel not in repo.file_set:
+            continue
+        if src not in repo.file_set:
+            rep.add("R5", rel, 0, f"listed in VENDORED_COPIES as a copy of {src}, which is missing")
+        elif repo.data(rel) != repo.data(src):
+            rep.add("R5", rel, 0, f"listed in VENDORED_COPIES as a verbatim copy of {src}, but it differs from it: "
+                                  "a vendored copy stays byte-identical")
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# --base: the files the PR adds, and its changes to legacy files
+# ------------------------------------------------------------------------------------------------------------------
+
+class BaseError(Exception):
+    pass
+
+
+def base_changes(root, ref):
+    """(files added since the merge base of ref and HEAD, {legacy file: (added, removed)})."""
+    mb = _git(root, "merge-base", ref, "HEAD", timeout=60)
+    if mb is None or not mb.stdout.strip():
+        raise BaseError(f"--base {ref}: no merge base with HEAD (is it a git ref of this checkout, with history?)")
+    base = mb.stdout.strip()
+    added = _git(root, "-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=A", "-z", base, "HEAD",
+                 text=False)
+    stat = _git(root, "-c", "core.quotepath=off", "diff", "--numstat", "-z", base, "HEAD", text=False)
+    if added is None or stat is None:
+        raise BaseError(f"--base {ref}: git diff failed")
+    files = sorted(p.decode("utf-8", "surrogateescape") for p in added.stdout.split(b"\0") if p)
+    numstat, parts, k = {}, stat.stdout.split(b"\0"), 0
+    while k < len(parts):
+        rec = parts[k].decode("utf-8", "surrogateescape")
+        k += 1
+        if not rec:
+            continue
+        fields = rec.split("\t")
+        if len(fields) < 3:
+            continue
+        path = fields[2]
+        if not path and k + 1 < len(parts):  # a rename: old and new path follow
+            path = parts[k + 1].decode("utf-8", "surrogateescape")
+            k += 2
+        numstat[path] = (fields[0], fields[1])
+    return base, files, numstat
 
 
 # ------------------------------------------------------------------------------------------------------------------
 # Driver and output
 # ------------------------------------------------------------------------------------------------------------------
 
-def run_guard(root, assume_wired=False):
+def run_guard(root, assume_wired=False, base=None, use_git=True):
     t0 = time.monotonic()
-    repo = Repo(root)
+    repo = Repo(root, use_git=use_git)
     rep = Report(repo.root)
-    scan = [r for r in repo.files if is_engine_path(r)]
-    for pat in SCAN_PATTERNS:
+    rep.info["listing"] = repo.listing
+    if base:
+        if repo.listing != "git":
+            raise BaseError("--base needs a git checkout")
+        merge_base, added, numstat = base_changes(repo.root, base)
+        extra = [f for f in added if f in repo.file_set and f.split("/", 1)[0] not in CLEAN_EXCLUDED and
+                 not is_clean_path(f)]
+        repo.extra_clean = frozenset(extra)
+        rep.info["base"] = {"ref": base, "merge_base": merge_base, "added": len(added), "added_outside_patterns": extra}
+        legacy = {p: v for p, v in numstat.items() if not repo.is_clean(p) and p.split("/", 1)[0] not in
+                  CLEAN_EXCLUDED}
+        rep.info["legacy_changes"] = legacy
+        for f in extra:
+            rep.note(f"--base: {f} is added by the PR but outside CLEAN_PATTERNS; it is scanned as clean")
+    scan = [r for r in repo.files if repo.is_clean(r)]
+    for pat in CLEAN_PATTERNS:
         rep.scanned[pat] = sum(1 for r in scan if _match(pat, r))
         if not rep.scanned[pat]:
             rep.note(f"{pat}: nothing to scan")
+    rep.scanned["other paths naming the engine"] = sum(1 for r in scan if is_clean_path(r) and
+                                                       not in_engine_tree(r) and
+                                                       not any(_match(p, r) for p in CLEAN_PATTERNS))
+    if base:
+        rep.scanned["--base additions"] = len(repo.extra_clean)
+    docs = [r for r in repo.files if any(_match(p, r) for p in DOC_PATTERNS)]
+    rep.scanned["documents (R6)"] = len(docs)
     texts = {r: repo.text(r) for r in scan}
-    check_words(repo, scan, rep)
-    check_includes(repo, scan, texts, rep)
-    legacy, ncm = legacy_cmake_targets(repo)
+    styles = {r: clean_style(r, texts[r]) for r in scan}
+    check_words(repo, scan + docs, rep)
+    legacy, functions, ncm = legacy_cmake_definitions(repo)
     rep.stats["legacy_cmake_files"], rep.stats["legacy_targets"] = ncm, len(legacy)
     links = LinkChecker(repo, legacy)
-    check_engine_cmake(repo, scan, texts, rep, links)
+    for rel in check_engine_cmake(repo, scan, texts, rep, links, functions):
+        if styles.get(rel) is None and texts.get(rel) is not None:
+            styles[rel] = "c"
     check_inherited(repo, rep, links, assume_wired)
+    check_includes(repo, scan, texts, styles, rep)
     check_imports(repo, scan, texts, rep)
-    check_copies(repo, scan, texts, rep)
+    check_copies(repo, scan, texts, styles, rep)
+    check_vendored(repo, scan, rep)
     rep.violations.sort(key=lambda f: (f.rule, f.path, f.line, f.message))
     rep.waived.sort(key=lambda f: (f.rule, f.path, f.line, f.message))
     rep.stats["scanned_files"] = len(scan)
+    rep.stats["code_files_by_style"] = {s: sum(1 for v in styles.values() if v == s)
+                                        for s in sorted({v for v in styles.values() if v})}
     rep.elapsed = time.monotonic() - t0
     return rep
 
@@ -1415,11 +2389,14 @@ def allowlists():
         "link": list(LINK_ALLOWLIST),
         "link_variables": list(ALLOWED_LINK_VARIABLES),
         "engine_target_prefixes": list(ENGINE_TARGET_PREFIXES),
+        "engine_maya_switches": list(ENGINE_MAYA_SWITCHES),
+        "oracle": [f"{d}: {', '.join(libs)} via find_library(... NO_DEFAULT_PATH)" for d, libs in DUMP_TOOLS.items()],
         "third_party_headers": list(ALLOWED_THIRD_PARTY_HEADERS),
         "third_party_include_dirs": list(ALLOWED_THIRD_PARTY_DIRS),
         "toolkit_includes": list(TOOLKIT_INCLUDES),
-        "python": ["the standard library (sys.stdlib_module_names)"] + list(PYTHON_THIRD_PARTY) +
-                  ["the engine's own modules (serve/qwen4*.py, tools/qwen4/**, tests/qwen4moe/**)"],
+        "python": ["the standard library (sys.stdlib_module_names)"] +
+                  [f"{k} ({v})" for k, v in PYTHON_THIRD_PARTY.items()] + ["the clean set's own modules"],
+        "vendored_copies": [f"{k} = {v[0]} ({v[1]})" for k, v in VENDORED_COPIES.items()],
     }
 
 
@@ -1427,6 +2404,7 @@ def report_dict(rep):
     return {
         "ok": rep.ok,
         "root": rep.root,
+        "listing": rep.info.get("listing"),
         "elapsed_s": round(rep.elapsed, 3),
         "scanned": rep.scanned,
         "counts": rep.counts(),
@@ -1436,12 +2414,15 @@ def report_dict(rep):
         "stats": rep.stats,
         "compat_headers": rep.info.get("compat_headers", []),
         "engine_hook": rep.info.get("engine_hook"),
+        "integration_imports": rep.info.get("integration_imports", {}),
+        "base": rep.info.get("base"),
+        "legacy_changes": {k: {"added": v[0], "removed": v[1]} for k, v in rep.info.get("legacy_changes", {}).items()},
         "allowlists": allowlists(),
     }
 
 
 def report_text(rep, verbose=False):
-    out = [f"qwen4moe clean-room guard: {rep.root}"]
+    out = [f"qwen4moe clean-room guard: {rep.root} (files from {rep.info.get('listing')})"]
     out.append("scanned: " + ", ".join(f"{p} {n if n else 'nothing to scan'}" for p, n in rep.scanned.items()))
     s = rep.stats
     out.append(f"compared with: legacy code {s.get('R4_corpus_files', 0)} files / {s.get('R4_corpus_lines', 0)} "
@@ -1453,11 +2434,21 @@ def report_text(rep, verbose=False):
         out.append(f"{f.location()}: {f.rule} (waived): {f.message}")
     for n in rep.notes:
         out.append(f"note: {n}")
+    base = rep.info.get("base")
+    if base:
+        changes = rep.info.get("legacy_changes", {})
+        out.append(f"--base {base['ref']} (merge base {base['merge_base'][:12]}): {base['added']} files added; "
+                   f"{len(changes)} legacy files changed")
+        for p, (plus, minus) in sorted(changes.items()):
+            out.append(f"  legacy file {p}: +{plus} -{minus}")
     if verbose:
         for k, v in allowlists().items():
             out.append(f"allowlist {k}: {', '.join(v)}")
         out.append(f"compat headers ({len(rep.info.get('compat_headers', []))}): "
                    + ", ".join(rep.info.get("compat_headers", [])))
+        for rel, items in sorted(rep.info.get("integration_imports", {}).items()):
+            for it in items:
+                out.append(f"integration test import (allowed): {it}")
         out.append("stats: " + ", ".join(f"{k}={v}" for k, v in sorted(s.items())))
     counts = ", ".join(f"{r}: {c}" for r, c in rep.counts().items() if c)
     waived = f"; waived: {len(rep.waived)}" if rep.waived else ""
@@ -1471,13 +2462,17 @@ def main(argv=None):
                                  description="Clean-room guard for the qwen4moe engine (docs/QWEN4MOE_PLAN.md, "
                                              "section 4). Exit status 0 clean, 1 violations, 2 error.")
     ap.add_argument("--root", default=DEFAULT_ROOT, help="repository root (default: the one this script is in)")
+    ap.add_argument("--base", metavar="REF", help="also scan the files added since the merge base of REF and HEAD "
+                                                  "(e.g. origin/main) and print the changes to legacy files")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
-    ap.add_argument("--verbose", "-v", action="store_true", help="also print the allowlists, compat headers, stats")
+    ap.add_argument("--verbose", "-v", action="store_true", help="also print the allowlists, compat headers, the "
+                                                                 "integration tests' imports and stats")
     ap.add_argument("--assume-wired", action="store_true",
                     help="check what the engine would inherit from the top-level CMakeLists.txt even before it "
                          "includes cmake/qwen4moe.cmake")
+    ap.add_argument("--no-git", action="store_true", help="walk the directory instead of asking git for the files")
     ap.add_argument("--self-test", action="store_true",
-                    help="build temporary trees with one violation per rule and a clean one, and check the verdicts")
+                    help="build temporary trees with violations of every rule and a clean one, and check the verdicts")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
@@ -1486,7 +2481,10 @@ def main(argv=None):
         print(mask(f"error: --root {root} is not a directory"), file=sys.stderr)
         return 2
     try:
-        rep = run_guard(root, assume_wired=args.assume_wired)
+        rep = run_guard(root, assume_wired=args.assume_wired, base=args.base, use_git=not args.no_git)
+    except BaseError as e:
+        print(mask(f"error: {e}"), file=sys.stderr)
+        return 2
     except Exception:  # an internal error must not pass as a clean run
         print(mask("error: the guard failed\n" + traceback.format_exc()), file=sys.stderr)
         return 2
@@ -1495,7 +2493,7 @@ def main(argv=None):
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# Self-test: temporary trees, one violation per rule, and a clean tree
+# Self-test: temporary trees, violations of every rule, and a clean tree
 # ------------------------------------------------------------------------------------------------------------------
 
 _FX_LEGACY_CPP = """\
@@ -1533,6 +2531,79 @@ def legacy_pack(rows, scale):
     return header + bytes(out)
 """
 
+_FX_LEGACY_SERVER = """\
+def serve():
+    return 0
+
+
+def legacy_route(path, query):
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return ("index", {})
+    head = parts[0].lower()
+    args = dict(query)
+    args["depth"] = len(parts)
+    if head == "v1":
+        head = parts[1] if len(parts) > 1 else "models"
+    args["route"] = head
+    args["tail"] = "/".join(parts[1:])
+    return (head, args)
+"""
+
+# legacy code outside src/, include/, serve/ and tools/: a test, a benchmark and a root script (plan 4(c))
+_FX_LEGACY_CU = """\
+// legacy row kernel test (self-test fixture)
+__global__ void legacy_rows(const float * x, float * y, int n, int stride) {
+    int row = blockIdx.x;
+    int lane = threadIdx.x;
+    float acc = 0.0f;
+    for (int i = lane; i < n; i += 32) {
+        acc += x[row * stride + i] * 0.5f;
+    }
+    acc += __shfl_xor_sync(0xffffffff, acc, 16);
+    acc += __shfl_xor_sync(0xffffffff, acc, 8);
+    acc += __shfl_xor_sync(0xffffffff, acc, 4);
+    if (lane == 0) {
+        y[row] = acc * 2.0f - 1.0f;
+    }
+}
+"""
+
+_FX_LEGACY_BENCH = """\
+// legacy micro benchmark (self-test fixture)
+static double legacy_bench(int reps, int n) {
+    double best = 1e30;
+    for (int r = 0; r < reps; ++r) {
+        double t0 = now_seconds();
+        run_rows(n);
+        double t1 = now_seconds();
+        double dt = t1 - t0;
+        if (dt < best) {
+            best = dt;
+        }
+    }
+    double gbps = (double) n * 4.0 / best / 1e9;
+    report("rows", gbps);
+    return gbps;
+}
+"""
+
+_FX_LEGACY_SH = """\
+#!/usr/bin/env bash
+# legacy launcher (self-test fixture)
+set -euo pipefail
+MODEL=${1:-models/legacy.gguf}
+PORT=${PORT:-8080}
+THREADS=$(nproc)
+if [ ! -f "$MODEL" ]; then
+    echo "missing $MODEL" >&2
+    exit 1
+fi
+export OMP_NUM_THREADS=$THREADS
+./build/legacy --model "$MODEL" --port "$PORT" --threads "$THREADS"
+echo "stopped"
+"""
+
 _FX_REF_CPP = """\
 ggml_tensor * build_gate(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w) {
     ggml_tensor * g = ggml_mul_mat(ctx, w, x);
@@ -1568,6 +2639,9 @@ diff --git a/conversion/qwen4exp.py b/conversion/qwen4exp.py
 +    return out
 """
 
+_FX_TEMPLATE = "".join(f"{{%- if messages[{i}] is defined %}}{{{{ messages[{i}].content }}}}{{%- endif %}}\n"
+                       for i in range(8))
+
 _FX_ENGINE_CMAKE = """\
 # Project Maya - qwen4moe (self-test fixture)
 get_filename_component(_q4_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
@@ -1594,8 +2668,10 @@ if(MAYA_ENABLE_SYCL)
   target_link_options(q4_sycl PUBLIC -fsycl)
   list(APPEND _q4_backend_libs q4_sycl)
 endif()
+configure_file("${_q4_src}/q4_cfg.h.in" "${CMAKE_CURRENT_BINARY_DIR}/q4_cfg.h" @ONLY)
 add_executable(maya-qwen4moe "${_q4_src}/q4_main.cpp")
 target_link_libraries(maya-qwen4moe PRIVATE ${_q4_backend_libs} q4_core)
+target_sources(maya-qwen4moe PRIVATE $<TARGET_OBJECTS:q4_core>)
 if(MSVC)
   target_compile_options(maya-qwen4moe PRIVATE /utf-8 /W4 /permissive-)
   target_link_options(maya-qwen4moe PRIVATE /FIXED:NO)
@@ -1608,7 +2684,8 @@ foreach(_t ${_q4_tests})
   target_link_libraries(q4_${_n} PRIVATE ${_q4_backend_libs} q4_core)
   add_test(NAME q4_${_n} COMMAND q4_${_n} WORKING_DIRECTORY "${_q4_root}")
 endforeach()
-message(STATUS "qwen4moe: built without -include flags")
+add_custom_command(OUTPUT q4_tables.cpp COMMAND ${CMAKE_COMMAND} -E copy "${_q4_src}/q4_tables.inc" q4_tables.cpp)
+message(STATUS "qwen4moe: built without -include flags or maya_ names")
 """
 
 _FX_ENGINE_CMAKE_BAD = """\
@@ -1622,6 +2699,43 @@ target_include_directories(q4_core PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_sources(q4_core PRIVATE ${_q4_root}/src/core/legacy_attn.cpp)
 include(hip_backend)
 add_library(q4_alias ALIAS maya_kernels)
+target_sources(q4_core PRIVATE $<TARGET_OBJECTS:legacy_util>)
+add_executable(q4_objs $<TARGET_OBJECTS:legacy_util>)
+target_include_directories(q4_core PRIVATE $<TARGET_PROPERTY:legacy_util,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(q4_core PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,legacy_util>)
+set(_maya_kernel_dir "${_q4_root}/src/qwen4moe")
+configure_file("${_q4_root}/src/core/legacy_attn.cpp" "${CMAKE_CURRENT_BINARY_DIR}/q4_attn.cpp" COPYONLY)
+file(COPY "${_q4_root}/src/core" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/q4_src")
+add_custom_command(OUTPUT q4_gen.cpp COMMAND ${CMAKE_COMMAND} -E copy "${_q4_root}/src/core/legacy_attn.cpp" q4_gen.cpp)
+add_custom_target(q4_run COMMAND legacy_util)
+cmake_language(CALL target_link_libraries q4_core PRIVATE legacy_util)
+legacy_add_kernel(q4_core)
+find_library(Q4_HIPBLAS NAMES hipblaslt)
+target_link_libraries(q4_core PRIVATE ${Q4_HIPBLAS})
+"""
+
+_FX_ORACLE_CMAKE = """\
+# Project Maya - qwen4moe (self-test fixture: the llama.cpp oracle's standalone build)
+cmake_minimum_required(VERSION 3.16)
+project(q4_oracle LANGUAGES C CXX)
+set(LLAMA_SRC "" CACHE PATH "llama.cpp checkout")
+set(LLAMA_BUILD "" CACHE PATH "its CPU build")
+set(Q4O_LIB_DIRS "${LLAMA_BUILD}/bin" "${LLAMA_BUILD}/src" "${LLAMA_BUILD}/ggml/src")
+find_library(Q4O_LLAMA NAMES llama PATHS ${Q4O_LIB_DIRS} NO_DEFAULT_PATH)
+find_library(Q4O_GGML NAMES ggml PATHS ${Q4O_LIB_DIRS} NO_DEFAULT_PATH)
+find_library(Q4O_GGML_BASE NAMES ggml-base PATHS ${Q4O_LIB_DIRS} NO_DEFAULT_PATH)
+add_executable(q4_oracle q4_oracle.cpp)
+target_include_directories(q4_oracle PRIVATE "${LLAMA_SRC}/include" "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/qwen4moe")
+target_link_libraries(q4_oracle PRIVATE ${Q4O_LLAMA} ${Q4O_GGML} ${Q4O_GGML_BASE} Threads::Threads ${CMAKE_DL_LIBS})
+"""
+
+_FX_ORACLE_CMAKE_BAD = """\
+find_library(Q4O_UTIL NAMES legacy_util PATHS ${Q4O_LIB_DIRS} NO_DEFAULT_PATH)
+find_library(Q4O_ANY NAMES ggml-cpu PATHS ${Q4O_LIB_DIRS})
+find_library(Q4O_MINE NAMES llama PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../../../build" NO_DEFAULT_PATH)
+target_link_libraries(q4_oracle PRIVATE ${Q4O_UTIL})
+target_link_libraries(q4_oracle PRIVATE ${Q4O_ANY})
+target_link_libraries(q4_oracle PRIVATE ${Q4O_MINE})
 """
 
 _FX_ROOT_CMAKE = """\
@@ -1649,6 +2763,7 @@ _FX_CLEAN_CPP = """\
 #include "../../third_party/ggml/ggml-common.h"
 #include "ggml-common.h"
 #include "ggml.h"
+#include "q4_tables.inc"
 #include <cuda_runtime.h>
 #include <hip/hip_runtime.h>
 #include <nvtx3/nvToolsExt.h>
@@ -1683,6 +2798,14 @@ _FX_BAD_INCLUDES = """\
 #if __has_include(<maya/core/graph.hpp>)
 #endif
 // #include "maya/core/commented_out.hpp"
+%:include "maya/core/digraph.hpp"
+#inc\\
+lude "../../src/core/legacy_attn.cpp"
+??=include <core/graph.hpp>
+#embed "../../src/core/legacy_attn.cpp"
+#if __has_embed("../../include/maya/core/graph.hpp")
+#endif
+#import "maya/core/graph.hpp"
 """
 
 _FX_COPIED_CPP = """\
@@ -1706,27 +2829,91 @@ static float legacy_score(const float *q,   const float *k, int n) {  // pasted
 }
 """
 
+_FX_RENAMED_CPP = """\
+// Project Maya - qwen4moe (self-test fixture: the legacy function with every identifier renamed)
+static float q4_attn_dot(const float * qa, const float * kb, int len) {
+    float sum = 0.0f;
+    for (int j = 0; j < len; ++j) {
+        sum += qa[j] * kb[j];
+    }
+    float f = 1.0f / std::sqrt((float) len);
+    sum *= f;
+    if (sum > 30.0f) {
+        sum = 30.0f;
+    } else {
+        sum = sum * 0.5f + 0.25f;
+    }
+    int slot = (int) (sum * 4.0f);
+    slot = slot < 0 ? 0 : slot;
+    return sum + (float) slot * 0.001f;
+}
+"""
 
-def _fixture(word, dirty):
+_FX_BAD_LOADS = """\
+# Project Maya - qwen4moe (self-test fixture: legacy code loaded by file path)
+import importlib.util
+import runpy
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("srv", HERE.parent.parent / "serve" / "server.py")
+runpy.run_path(str(HERE / ".." / "legacy_tool.py"))
+SourceFileLoader("srv2", "serve/server.py").load_module()
+exec(open("serve/server.py").read())
+runpy.run_module("serve.server")
+where = Path.home()
+spec2 = importlib.util.spec_from_file_location("x", where)
+"""
+
+_FX_INTEGRATION_TEST = """\
+# Project Maya - qwen4moe (self-test fixture: an integration test of Maya's shared server)
+import unittest
+
+from serve import server
+
+
+class ServeTest(unittest.TestCase):
+    def test_serve(self):
+        self.assertEqual(server.serve(), 0)
+"""
+
+
+def _section(text, first, last):
+    """The lines of text from the one holding first to the one holding last."""
+    lines = text.split("\n")
+    a = next(k for k, ln in enumerate(lines) if first in ln)
+    b = next(k for k, ln in enumerate(lines) if last in ln and k >= a)
+    return "\n".join(lines[a:b + 1]) + "\n"
+
+
+def _fixture(words, dirty):
     """{path: content} of a small repository; dirty adds one or more violations of every rule."""
-    w, cap = word.lower(), word.capitalize()
+    w, cap = words[0].lower(), words[0].capitalize()
     f = {
         "CMakeLists.txt": _FX_ROOT_CMAKE.replace("@BAD@\n", (_FX_ROOT_CMAKE_BAD + "\n") if dirty else ""),
         "cmake/hip_backend.cmake": "add_library(maya_hip_runtime INTERFACE)\n"
                                    "target_compile_options(maya_hip_runtime INTERFACE -include "
-                                   "${CMAKE_SOURCE_DIR}/include/maya/hip_compat/cuda_runtime.h)\n",
+                                   "${CMAKE_SOURCE_DIR}/include/maya/hip_compat/cuda_runtime.h)\n"
+                                   "function(legacy_add_kernel tgt)\n"
+                                   "  target_link_libraries(${tgt} PRIVATE maya_kernels)\n"
+                                   "endfunction()\n",
         "cmake/qwen4moe.cmake": _FX_ENGINE_CMAKE + (_FX_ENGINE_CMAKE_BAD if dirty else ""),
         "include/maya/core/graph.hpp": "#pragma once\nnamespace maya { struct graph; }\n",
         "include/maya/hip_compat/cuda_runtime.h": "#pragma once\n",
         "include/maya/sycl_compat/glm/nvtx3/nvToolsExt.h": "#pragma once\n",
         "src/core/legacy_attn.cpp": _FX_LEGACY_CPP,
         "src/ds4/ds4_peer_cuda_compat.cuh": "#pragma once\n",
+        "tests/legacy_rows_test.cu": _FX_LEGACY_CU,
+        "bench/micro/rows.cu": _FX_LEGACY_BENCH,
+        "run_legacy.sh": _FX_LEGACY_SH,
         "third_party/ggml/ggml-common.h": "#pragma once\ntypedef struct { unsigned short d; } block_fx;\n",
         "ref/upstream-llama.cpp/ggml.h": "#pragma once\n",
         "ref/llama.cpp-qwen4/src/models/qwen4exp.cpp": _FX_REF_CPP,
         "ref/llama.cpp-qwen4/pr-fixture.diff": _FX_REF_DIFF,
+        "ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja": _FX_TEMPLATE,
         "serve/__init__.py": "",
-        "serve/server.py": "def serve():\n    return 0\n",
+        "serve/server.py": _FX_LEGACY_SERVER,
         "tools/legacy_tool.py": "def legacy():\n    return 1\n",
         "tools/gguf_reader.py": "def read():\n    return None\n",
         f"tools/{w}/pack.py": _FX_LEGACY_PY,
@@ -1734,37 +2921,68 @@ def _fixture(word, dirty):
         "src/qwen4moe/q4_ok.h": "#pragma once\nint q4_ok();\n",
         "src/qwen4moe/gpu/q4_gpu.h": "#pragma once\n",
         "src/qwen4moe/q4_ok.cpp": _FX_CLEAN_CPP,
+        "src/qwen4moe/q4_tables.inc": "// Project Maya - qwen4moe\nstatic const int q4_table[2] = { 1, 2 };\n",
+        "src/qwen4moe/q4_cfg.h.in": "// Project Maya - qwen4moe\n#pragma once\n#define Q4_VERSION \"@Q4_VERSION@\"\n",
         "src/qwen4moe/q4_main.cpp": "int main() { return 0; }\n",
         "src/qwen4moe/ref_waived.cpp": "// q4-guard: allow-ref the gate formula, kept line for line on purpose\n"
                                        + _FX_REF_CPP,
         "tests/qwen4moe/CMakeLists.txt": "cmake_minimum_required(VERSION 3.21)\nproject(q4_fixture CXX)\n"
                                          "include(\"${CMAKE_CURRENT_LIST_DIR}/../../cmake/qwen4moe.cmake\")\n",
+        "tests/qwen4moe/q4o.h": "// Project Maya - qwen4moe\n#pragma once\n",
         "tests/qwen4moe/test_ok.cpp": "#include \"q4_ok.h\"\nint main() { return q4_ok(); }\n",
         "tests/qwen4moe/test_tool.py": "import subprocess\nimport unittest\nimport q4gguf\n",
-        "tools/qwen4/q4gguf.py": "import struct\nimport numpy as np\n",
+        "tools/qwen4/q4gguf.py": "import struct\nimport numpy as np\nimport regex\n",
         "tools/qwen4/make_tiny.py": "from __future__ import annotations\nimport argparse\nimport importlib\n"
                                     "import q4gguf\nfrom . import q4gguf as g2\nfrom tools.qwen4 import q4gguf as g3\n"
                                     "from serve import qwen4_other\nmod = importlib.import_module(\"json\")\n",
+        "tools/qwen4/loader_ok.py": "# Project Maya - qwen4moe (self-test fixture: a clean-set module loaded by path)\n"
+                                    "import importlib.util\nfrom pathlib import Path\n\n"
+                                    "HERE = Path(__file__).resolve().parent\n"
+                                    "spec = importlib.util.spec_from_file_location(\"q4gguf\", HERE / \"q4gguf.py\")\n",
+        "tools/qwen4/chat_template.jinja": _FX_TEMPLATE,
+        "tools/qwen4/oracle/CMakeLists.txt": _FX_ORACLE_CMAKE + (_FX_ORACLE_CMAKE_BAD if dirty else ""),
+        "tools/qwen4/oracle/q4_oracle.cpp": "// Project Maya - qwen4moe\n#include \"llama.h\"\n#include \"q4o.h\"\n"
+                                            "int main() { return 0; }\n",
         "serve/qwen4_tokenizer.py": "import json\nimport re\nimport numpy as np\nfrom jinja2 import Environment\n"
                                     "from . import qwen4_other\nimport qwen4_other as other2\n",
         "serve/qwen4_other.py": "import os\n",
+        "serve/test_qwen4moe_e.py": _FX_INTEGRATION_TEST,
+        "docs/QWEN4MOE_NOTES.md": "# notes\n",
     }
     if dirty:
         f.update({
             "src/qwen4moe/bad_includes.cpp": _FX_BAD_INCLUDES,
+            "src/qwen4moe/q4_f_body": "// Project Maya - qwen4moe (no extension)\n#include \"maya/core/graph.hpp\"\n",
+            "src/qwen4moe/q4_g.cpp.in": "// Project Maya - qwen4moe\n#include \"../../src/core/legacy_attn.cpp\"\n",
+            "src/qwen4moe/q4_inc.cpp": "// Project Maya - qwen4moe\n#include \"q4_rows.txt\"\n",
+            "src/qwen4moe/q4_rows.txt": "#include <core/graph.hpp>\n",
             "src/qwen4moe/copied.cpp": _FX_COPIED_CPP,
+            "src/qwen4moe/renamed.cpp": _FX_RENAMED_CPP,
+            "src/qwen4moe/rows_copy.cu": "// Project Maya - qwen4moe\n"
+                                         + _section(_FX_LEGACY_CU, "int row", "y[row]") + "}\n",
+            "src/qwen4moe/bench_copy.cpp": "// Project Maya - qwen4moe\n"
+                                           + _section(_FX_LEGACY_BENCH, "static double", "return gbps") + "}\n",
+            "tools/qwen4/run_copy.sh": "# Project Maya - qwen4moe\n" + _section(_FX_LEGACY_SH, "set -euo", "stopped"),
             "src/qwen4moe/ref_copy.cpp": "// Project Maya - qwen4moe (self-test fixture)\n" + _FX_REF_CPP,
             "tools/qwen4/bad_imports.py": "import gguf\nfrom serve import server\nimport gguf_reader\n"
                                           "from .. import legacy_tool\nimport importlib\n"
                                           "importlib.import_module(\"torch\")\n",
+            "tools/qwen4/bad_loads.py": _FX_BAD_LOADS,
+            "tools/qwen4moe_detect.py": "# Project Maya - qwen4moe\nfrom serve import server\n",
+            "serve/test_qwen4moe_e.py": _FX_INTEGRATION_TEST + "\n\n"
+                                        + _section(_FX_LEGACY_SERVER, "def legacy_route", "return (head, args)"),
             "tools/qwen4/pack_copy.py": "# Project Maya - qwen4moe (self-test fixture)\n"
                                         + _FX_LEGACY_PY.replace("rows, scale):", "rows, scale):  # pasted")
                                         .replace("    header = bytes([check, len(out) & 0xFF])\n", "")
                                         .replace("header + bytes(out)", "bytes(out)"),
             "tools/qwen4/diff_copy.py": "".join(ln[1:] + "\n" for ln in _FX_REF_DIFF.splitlines()
                                                 if ln.startswith("+") and not ln.startswith("+++")),
+            "tools/qwen4/chat_template.jinja": _FX_TEMPLATE + "{{ '' }}\n",
+            "tools/qwen4/other_template.jinja": _FX_TEMPLATE,
             "tests/qwen4moe/notes.txt": f"first line\nsee the {cap} notes\n",
+            "tests/qwen4moe/notes2.txt": f"{words[1].upper()} wrote this\n",
             f"tests/qwen4moe/{w}_names.txt": "nothing\n",
+            "docs/QWEN4MOE_NOTES.md": f"# notes\n\nas {words[1]} said\n",
         })
     return f
 
@@ -1777,34 +2995,92 @@ def _write_tree(root, files):
             fh.write(content)
 
 
-def _line_of(files, rel, marker):
+def _line_of(files, rel, marker, nth=1):
+    seen = 0
     for no, line in enumerate(files[rel].split("\n"), 1):
         if marker in line:
-            return no
+            seen += 1
+            if seen == nth:
+                return no
     raise KeyError(f"{rel}: {marker}")
+
+
+def _expected_dirty(files, words):
+    """[(rule, path, line, what)] that the dirty tree must report, and nothing else."""
+    w = words[0].lower()
+    expect = []
+    bi = "src/qwen4moe/bad_includes.cpp"
+    for marker, nth in (('"maya/core/graph.hpp"', 1), ("hip_compat/cuda_runtime.h", 1), ("ds4_peer_cuda_compat", 1),
+                        ("<core/graph.hpp>", 1), ("legacy_attn.cpp", 1), ("Q4_HEADER", 1), ("outside.h", 1),
+                        ("__has_include", 1), ("%:include", 1), ("#inc\\", 1), ("??=include", 1), ("#embed", 1),
+                        ("__has_embed", 1), ("#import", 1)):
+        expect.append(("R1", bi, _line_of(files, bi, marker, nth), marker))
+    expect.append(("R1", "src/qwen4moe/q4_f_body", 2, "an include in a file without an extension"))
+    expect.append(("R1", "src/qwen4moe/q4_g.cpp.in", 2, "an include in a .cpp.in template"))
+    expect.append(("R1", "src/qwen4moe/q4_rows.txt", 1, "an include in a .txt file that C code includes"))
+    cm = "cmake/qwen4moe.cmake"
+    for marker in ("maya_kernels)", "maya_hip_runtime", "PRIVATE legacy_util)", "hipblaslt)", "-include compat.h",
+                   "/FIcompat.h", "${CMAKE_SOURCE_DIR}/include", "src/core/legacy_attn.cpp)", "include(hip_backend)",
+                   "ALIAS maya_kernels", "target_sources(q4_core PRIVATE $<TARGET_OBJECTS",
+                   "add_executable(q4_objs $<TARGET_OBJECTS", "$<TARGET_PROPERTY:legacy_util", "$<LINK_LIBRARY",
+                   "set(_maya_kernel_dir", "configure_file(\"${_q4_root}/src/core", "file(COPY",
+                   "q4_gen.cpp COMMAND", "COMMAND legacy_util", "cmake_language(CALL", "legacy_add_kernel(",
+                   "${Q4_HIPBLAS}"):
+        expect.append(("R2", cm, _line_of(files, cm, marker), marker))
+    oc = "tools/qwen4/oracle/CMakeLists.txt"
+    for marker in ("${Q4O_UTIL})", "${Q4O_ANY})", "${Q4O_MINE})"):
+        expect.append(("R2", oc, _line_of(files, oc, marker), "oracle " + marker))
+    for marker in ("add_compile_options(-include", "include_directories(include)"):
+        expect.append(("R2", "CMakeLists.txt", _line_of(files, "CMakeLists.txt", marker), "inherited " + marker))
+    bp = "tools/qwen4/bad_imports.py"
+    for marker in ("import gguf", "serve import server", "gguf_reader", "legacy_tool", "\"torch\""):
+        expect.append(("R3", bp, _line_of(files, bp, marker), marker))
+    bl = "tools/qwen4/bad_loads.py"
+    for marker in ("\"srv\"", "run_path", "SourceFileLoader(\"srv2\"", "exec(", "run_module", "\"x\", where"):
+        expect.append(("R3", bl, _line_of(files, bl, marker), marker))
+    expect.append(("R3", "tools/qwen4moe_detect.py", 2, "a clean-set tool outside the engine tree imports serve"))
+    for path, marker, what in (("src/qwen4moe/copied.cpp", "legacy_score", "pasted C++"),
+                               ("src/qwen4moe/renamed.cpp", "q4_attn_dot", "renamed C++"),
+                               ("src/qwen4moe/rows_copy.cu", "int row", "from a legacy test under tests/"),
+                               ("src/qwen4moe/bench_copy.cpp", "static double", "from a benchmark under bench/"),
+                               ("tools/qwen4/run_copy.sh", "set -euo", "from a root script"),
+                               ("serve/test_qwen4moe_e.py", "def legacy_route", "into an integration test"),
+                               ("tools/qwen4/pack_copy.py", "def legacy_pack", "pasted Python")):
+        expect.append(("R4", path, _line_of(files, path, marker), what))
+    expect.append(("R5", "src/qwen4moe/ref_copy.cpp", _line_of(files, "src/qwen4moe/ref_copy.cpp", "build_gate"),
+                   "pasted reference"))
+    expect.append(("R5", "tools/qwen4/diff_copy.py", 1, "pasted from the PR diff"))
+    expect.append(("R5", "tools/qwen4/chat_template.jinja", 0, "a listed vendored copy that differs"))
+    expect.append(("R5", "tools/qwen4/other_template.jinja", 0, "an unlisted verbatim copy"))
+    expect.append(("R6", "tests/qwen4moe/notes.txt", 2, "the first word in content"))
+    expect.append(("R6", "tests/qwen4moe/notes2.txt", 1, "the second word in content"))
+    expect.append(("R6", f"tests/qwen4moe/{w}_names.txt", 0, "a word in a path"))
+    expect.append(("R6", "docs/QWEN4MOE_NOTES.md", 3, "a word in an engine document"))
+    return expect
 
 
 def self_test():
     results = []
+    t0 = time.monotonic()
 
     def check(name, ok, detail=""):
         results.append((name, bool(ok), detail))
 
     words = forbidden_words()
-    word = words[0]
     with open(os.path.abspath(__file__), "rb") as fh:
         own = fh.read().lower()
-    check("the guard's own source spells no forbidden word", words and all(w.encode() not in own for w in words))
+    check("the guard's own source spells no forbidden word",
+          len(words) == 2 and all(w.encode() not in own for w in words))
 
     tmp = tempfile.mkdtemp(prefix="q4guard-")
     try:
         # 1. a clean tree passes, with its R5 waiver honoured
-        clean_files = _fixture(word, dirty=False)
+        clean_files = _fixture(words, dirty=False)
         clean = os.path.join(tmp, "clean")
         _write_tree(clean, clean_files)
         rep = run_guard(clean)
         check("clean tree: no violations", rep.ok, "; ".join(f"{f.location()} {f.rule} {f.message}"
-                                                             for f in rep.violations)[:2000])
+                                                             for f in rep.violations)[:3000])
         check("clean tree: the allow-ref waiver turns R5 into a waived finding",
               [f.path for f in rep.waived] == ["src/qwen4moe/ref_waived.cpp"], str([f.path for f in rep.waived]))
         check("clean tree: the inherited-settings check ran (fixture CMakeLists.txt includes the engine)",
@@ -1812,9 +3088,15 @@ def self_test():
                                                                               "qwen4moe.cmake")))
         check("clean tree: the allowed ggml header is noted",
               any("third_party/ggml/ggml-common.h" in n for n in rep.notes))
+        check("clean tree: the integration test's import of serve.server is listed, not a violation",
+              list(rep.info.get("integration_imports", {})) == ["serve/test_qwen4moe_e.py"],
+              str(rep.info.get("integration_imports")))
+        check("clean tree: the plan's clean set is scanned (serve/test_qwen4*.py, tools/qwen4/oracle, documents)",
+              rep.scanned.get("serve/test_qwen4*.py") == 1 and rep.scanned.get("documents (R6)") == 1 and
+              rep.scanned.get("tools/qwen4/**", 0) >= 6, str(rep.scanned))
 
-        # 2. a dirty tree: every rule fires where expected
-        dirty_files = _fixture(word, dirty=True)
+        # 2. a dirty tree: every rule fires where expected, and nowhere else
+        dirty_files = _fixture(words, dirty=True)
         dirty = os.path.join(tmp, "dirty")
         _write_tree(dirty, dirty_files)
         symlink = True
@@ -1825,51 +3107,30 @@ def self_test():
             symlink = False
         rep = run_guard(dirty)
         found = {(f.rule, f.path, f.line) for f in rep.violations}
-        w = word.lower()
-        expect = []
-        bi = "src/qwen4moe/bad_includes.cpp"
-        for marker in ('"maya/core/graph.hpp"', "hip_compat/cuda_runtime.h", "ds4_peer_cuda_compat.cuh",
-                       "<core/graph.hpp>", "legacy_attn.cpp", "Q4_HEADER", "outside.h", "__has_include"):
-            expect.append(("R1", bi, _line_of(dirty_files, bi, marker), marker))
+        expect = _expected_dirty(dirty_files, words)
         if symlink:
-            expect.append(("R1", "src/qwen4moe/linked.hpp", 0, "symlink"))
-        cm = "cmake/qwen4moe.cmake"
-        for marker in ("maya_kernels)", "maya_hip_runtime", "legacy_util", "hipblaslt", "-include compat.h",
-                       "/FIcompat.h", "${CMAKE_SOURCE_DIR}/include", "target_sources", "include(hip_backend)",
-                       "ALIAS maya_kernels"):
-            expect.append(("R2", cm, _line_of(dirty_files, cm, marker), marker))
-        for marker in ("add_compile_options(-include", "include_directories(include)"):
-            expect.append(("R2", "CMakeLists.txt", _line_of(dirty_files, "CMakeLists.txt", marker),
-                           "inherited " + marker))
-        bp = "tools/qwen4/bad_imports.py"
-        for marker in ("import gguf\n", "serve import server", "gguf_reader", "legacy_tool", "\"torch\""):
-            expect.append(("R3", bp, _line_of(dirty_files, bp, marker.strip()), marker.strip()))
-        expect.append(("R4", "src/qwen4moe/copied.cpp",
-                       _line_of(dirty_files, "src/qwen4moe/copied.cpp", "legacy_score"), "pasted C++"))
-        expect.append(("R4", "tools/qwen4/pack_copy.py",
-                       _line_of(dirty_files, "tools/qwen4/pack_copy.py", "def legacy_pack"), "pasted Python"))
-        expect.append(("R5", "src/qwen4moe/ref_copy.cpp",
-                       _line_of(dirty_files, "src/qwen4moe/ref_copy.cpp", "build_gate"), "pasted reference"))
-        expect.append(("R5", "tools/qwen4/diff_copy.py", 1, "pasted from the PR diff"))
-        expect.append(("R6", "tests/qwen4moe/notes.txt", 2, "word in content"))
-        expect.append(("R6", f"tests/qwen4moe/{w}_names.txt", 0, "word in a path"))
+            expect.append(("R1", "src/qwen4moe/linked.hpp", 0, "a symlink to a Maya header"))
         for rule, path, line, what in expect:
-            check(f"dirty tree: {rule} fires at {mask(path)}:{line} ({mask(what)})", (rule, path, line) in found)
+            check(f"dirty tree: {rule} fires at {path}:{line} ({what})", (rule, path, line) in found)
         check("dirty tree: every rule fires", {f.rule for f in rep.violations} == set(RULES),
               str(sorted({f.rule for f in rep.violations})))
         expected_keys = {(r, p, ln) for r, p, ln, _ in expect}
         extra = [f for f in rep.violations if (f.rule, f.path, f.line) not in expected_keys]
         check("dirty tree: no unexpected findings", not extra,
-              mask("; ".join(f"{f.location()} {f.rule} {f.message}" for f in extra))[:2000])
+              "; ".join(f"{f.location()} {f.rule} {f.message}" for f in extra)[:3000])
+        bi = "src/qwen4moe/bad_includes.cpp"
         check("dirty tree: the commented-out include is ignored",
               ("R1", bi, _line_of(dirty_files, bi, "commented_out")) not in found)
+        renamed = [f for f in rep.violations if f.path == "src/qwen4moe/renamed.cpp"]
+        check("dirty tree: the renamed copy is reported as one", len(renamed) == 1 and
+              "consistently renamed" in renamed[0].message, "; ".join(f.message for f in renamed))
         r4_masked = [f for f in rep.violations if f.path == "tools/qwen4/pack_copy.py"]
         check("dirty tree: R4 names the legacy file, masked",
               r4_masked and "<masked>/pack.py" in mask(r4_masked[0].message))
         text = report_text(rep, verbose=True)
         blob = mask(json.dumps(report_dict(rep)))
-        check("output never spells the forbidden word", all(x not in text.lower() and x not in blob.lower()
-                                                             for x in words))
+        check("output never spells a forbidden word", all(x not in text.lower() and x not in blob.lower()
+                                                          for x in words))
 
         # 3. the command line: exit status and JSON
         cli = [sys.executable, os.path.abspath(__file__)]
@@ -1884,13 +3145,15 @@ def self_test():
               and sum(doc.get("counts", {}).values()) == len(rep.violations), f"exit {r.returncode}")
         r = subprocess.run(cli + ["--root", os.path.join(tmp, "missing")], capture_output=True, text=True)
         check("command line: a missing --root exits 2", r.returncode == 2)
+        r = subprocess.run(cli + ["--root", clean, "--base", "main"], capture_output=True, text=True)
+        check("command line: --base outside a git checkout exits 2", r.returncode == 2, r.stderr[-300:])
 
         # 4. a tree without any engine file: nothing to scan, and it passes
         empty = os.path.join(tmp, "empty")
         _write_tree(empty, {"CMakeLists.txt": "project(x)\n", "src/core/a.cpp": "int a;\n"})
         rep = run_guard(empty)
-        check("tree without engine files: passes with 'nothing to scan' for every path",
-              rep.ok and sum(1 for n in rep.notes if n.endswith("nothing to scan")) == len(SCAN_PATTERNS))
+        check("tree without engine files: passes with 'nothing to scan' for every pattern",
+              rep.ok and sum(1 for n in rep.notes if n.endswith("nothing to scan")) == len(CLEAN_PATTERNS))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1899,7 +3162,7 @@ def self_test():
         print(mask(f"self-test {'ok  ' if ok else 'FAIL'} {name.ljust(width)}" + ("" if ok or not detail
                                                                                 else f"  [{detail}]")))
     failed = sum(1 for _, ok, _ in results if not ok)
-    print(f"self-test: {len(results) - failed}/{len(results)} checks passed")
+    print(f"self-test: {len(results) - failed}/{len(results)} checks passed ({time.monotonic() - t0:.2f} s)")
     return 1 if failed else 0
 
 

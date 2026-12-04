@@ -972,7 +972,9 @@ class TinyModels(unittest.TestCase):
                     self.assertEqual((d.kind, d.family, d.n_expert), (D.QWEN4MOE, "qwen4moe", v["n_expert"]), d.line())
                 else:
                     self.assertTrue(v["maya_expect"].startswith("refuse"), v["maya_expect"])
-                    self.assertEqual((d.kind, d.n_expert), (D.DENSE, v["n_expert"]), d.line())
+                    # a file written without the expert_count key reads as None, not 0
+                    n_exp = v["n_expert"] if v.get("expert_count_keys", True) else None
+                    self.assertEqual((d.kind, d.n_expert), (D.DENSE, n_exp), d.line())
                 self.assertEqual(d.signals, [D.SIG_PRE, *THINK, D.SIG_TOOL, D.SIG_TRUNK])
                 self.assertEqual((d.n_layer, d.block_count, d.nextn), (v["n_layer"], v["block_count"], v["n_mtp"]))
                 self.assertEqual(d.has_mtp, v["n_mtp"] > 0)

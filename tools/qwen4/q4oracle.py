@@ -297,6 +297,11 @@ def cmd_same(args):
 # records that hold a mask: -inf marks a cell or pool that is not selected
 MASK_PREFIXES = ("indexer_sel", "indexer_score")
 
+# batch, decode and chunked logits agree to 1e-4 of the largest logit. With BF16 weights ggml rounds every matmul input
+# to BF16, so the last-bit differences of the one-token path (decode.q4o from position 16; 1.3e-6 with the same file
+# in F32) flip roundings: q4tiny-conv decode differs from batch by 7.4e-3 at max |logit| 4.03
+BATCH_DECODE_TOL = {"q4tiny-conv": 1e-2, "q4tiny-fp8": 1e-2}
+
 
 def _check_selection(batch, sel_rec):
     """QSA selection of one layer of a one-sequence batch run (cell c holds position c): (ok, detail).
@@ -352,6 +357,37 @@ def _check_selection(batch, sel_rec):
     return not bad, detail
 
 
+def _compare_selection(ref, other, sel_name):
+    """QSA selection of one layer in another setting (flash attention, K/V type) against the F32 batch run: the pool
+    scores move by rounding, so the kept cells may differ only where the batch run's cut is a near tie, a gap between
+    the last kept and the first dropped pool of at most twice the largest score difference: (ok, detail)"""
+    layer = sel_name[len("indexer_sel"):]
+    sr = ref["indexer_score" + layer].array().astype(_np.float64)
+    so = other["indexer_score" + layer].array().astype(_np.float64)
+    keep_r, keep_o = ref[sel_name].array() == 0, other[sel_name].array() == 0
+    n_top = ref["indexer_top_k" + layer].dims[1]
+    vis = _np.isfinite(sr)
+    if sr.shape != so.shape or keep_r.shape != keep_o.shape or (vis != _np.isfinite(so)).any():
+        return False, "the visible pools differ from the batch run"
+    if not vis.any():
+        return True, "no visible pool"
+    scale = float(_np.abs(sr[vis]).max())
+    d = float(_np.abs(sr[vis] - so[vis]).max())
+    gap = {}
+    for p in range(sr.shape[0]):
+        s = _np.sort(sr[p][vis[p]])[::-1]
+        if len(s) > n_top:
+            gap[p] = float(s[n_top - 1] - s[n_top])
+    differ = [p for p in range(keep_r.shape[0]) if (keep_r[p] != keep_o[p]).any()]
+    unexplained = [p for p in differ if gap.get(p, math.inf) > 2.0 * d]
+    detail = "max |score diff| %.3g (rel. %.3g); kept cells differ at %d/%d positions%s; smallest cut gap %s" % (
+        d, d / scale, len(differ), keep_r.shape[0], (" %s" % differ[:6]) if differ else "",
+        ("%.3g (rel. %.3g)" % (min(gap.values()), min(gap.values()) / scale)) if gap else "none (no pool dropped)")
+    if unexplained:
+        detail += "; not a near tie at positions %s" % unexplained[:6]
+    return not unexplained, detail
+
+
 def check_dir(root, quiet=False):
     """the consistency checks of the README; returns (results, failures) with results a list of (name, ok, detail)."""
     _np_required()
@@ -404,11 +440,13 @@ def check_dir(root, quiet=False):
             if same_rows:
                 d1, d2, d3 = max_abs_diff(lb, ld), max_abs_diff(lb, lc), max_abs_diff(ld, lc)
                 scale = float(_np.abs(lb).max())
-                ok = max(d1, d2, d3) <= 1e-4 * max(1.0, scale)
+                tol = BATCH_DECODE_TOL.get(v, 1e-4)
+                ok = max(d1, d2, d3) <= tol * max(1.0, scale)
                 res("%s batch/decode/chunked" % v, ok,
-                    "max |diff| batch-decode %.3g, batch-chunked %.3g, decode-chunked %.3g (max |logit| %.3g)"
-                    % (d1, d2, d3, scale))
-        for _, name, _ in OTHER_SETTINGS:
+                    "max |diff| batch-decode %.3g, batch-chunked %.3g, decode-chunked %.3g (max |logit| %.3g)%s"
+                    % (d1, d2, d3, scale, "; BF16 weights: tolerance %g x max |logit|" % tol if v in BATCH_DECODE_TOL
+                       else ""))
+        for name in dict.fromkeys(n for _, n, _ in OTHER_SETTINGS):
             x = get(name)
             if b is None or x is None:
                 continue
@@ -425,6 +463,11 @@ def check_dir(root, quiet=False):
                                             d / float(_np.abs(lb).max()), int((lx.argmax(1) == lb.argmax(1)).sum()),
                                             len(xpos))
             res("%s %s" % (v, name), ok, detail)
+            # the settings run with --intermediates compact also hold the QSA records of every position
+            for r in [r for r in x.values() if r.name.startswith("indexer_sel")] if ok else []:
+                res("%s %s %s" % (v, name, r.name), *_check_selection(x, r))
+                if r.name in b:
+                    res("%s %s %s vs batch" % (v, name, r.name), *_compare_selection(b, x, r.name))
         s2 = get("seq2")
         if b is not None and s2 is not None and b["logits"].dims[0] == len(b["tokens"].tolist()):
             lb = b["logits"].array()
@@ -465,12 +508,17 @@ def check_dir(root, quiet=False):
                 len(pr) - 2, pr["probe_positions"].tolist(), ("; wrong rows: " + ", ".join(bad[:5])) if bad else ""))
         if b is not None and "logit_positions" in b:
             ok = b["logits"].dims[0] == len(b["logit_positions"].tolist())
-            ref = loaded.get(os.path.join("q4tiny-wide", "batch.q4o"))
-            if ok and ref is not None and v.startswith("q4tiny-wide-"):
-                lq, lr = b["logits"].array().astype(_np.float64), ref["logits"].array().astype(_np.float64)
-                nmse = float(((lq - lr) ** 2).sum() / (lr ** 2).sum())
-                top1 = int((lq.argmax(1) == lr.argmax(1)).sum())
-                res("%s vs q4tiny-wide" % v, ok, "NMSE %.3g, top-1 equal at %d/%d rows (information)" % (nmse, top1, lq.shape[0]))
+            src = next((s for s in QUANT_SOURCES if v.startswith(s + "-")), None)
+            ref = loaded.get(os.path.join(src, "batch.q4o")) if src else None
+            if ok and ref is not None:
+                # the quantised copies store the probe rows; the batch run of their source may store every row
+                rpos, qpos = ref["logit_positions"].tolist(), b["logit_positions"].tolist()
+                ok = all(p in rpos for p in qpos)
+                lq = b["logits"].array().astype(_np.float64)
+                lr = ref["logits"].array()[[rpos.index(p) for p in qpos if p in rpos]].astype(_np.float64)
+                nmse = float(((lq - lr) ** 2).sum() / (lr ** 2).sum()) if ok else math.inf
+                top1 = int((lq.argmax(1) == lr.argmax(1)).sum()) if ok else 0
+                res("%s vs %s" % (v, src), ok, "NMSE %.3g, top-1 equal at %d/%d rows (information)" % (nmse, top1, lq.shape[0]))
         if b is not None:
             for r in [r for r in b.values() if r.name.startswith("indexer_sel")]:
                 res("%s %s" % (v, r.name), *_check_selection(b, r))
@@ -493,15 +541,25 @@ VARIANTS = [
     ("q4tiny-full", FULL_RUNS, "compact"),
     ("q4tiny-split", FULL_RUNS, "none"),
     ("q4tiny-sparse", FULL_RUNS, "compact"),
+    ("q4tiny-conv", FULL_RUNS, "compact"),   # BF16 with the converter's F32 rules, QSA top_k 8
+    ("q4tiny-fp8", FULL_RUNS, "compact"),    # F8_E4M3 PLE table and its scale
 ]
 WIDE_QUANTS = ["Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K",
                "IQ4_NL", "IQ4_XS", "MXFP4_MOE", "F16", "BF16"]
-# the two other settings of the oracle (plan, section 5): the batch run of q4tiny-full with flash attention on, and
-# with an F16 K/V cache; the logits at the probe positions only, saved as <variant>/<name>.q4o
+# llama-quantize copies of the BF16 file q4tiny-conv (tools/qwen4/make_tiny_gguf.py CONV_QUANT_TYPES)
+CONV_QUANTS = ["Q8_0", "Q4_K_M", "Q6_K", "IQ4_XS", "Q4_K_M-mix"]
+QUANT_SOURCES = {"q4tiny-wide": WIDE_QUANTS, "q4tiny-conv": CONV_QUANTS}
+# the other settings of the oracle (plan, section 5): the batch run with flash attention on, and with other K/V cache
+# types (a quantised V cache needs flash attention in llama.cpp); the logits at the probe positions only, saved as
+# <variant>/<name>.q4o. For the two files whose QSA drops pools, also the QSA records of every position
+# (--intermediates compact: indexer_score, indexer_top_k, indexer_sel, ...), for the near-tie tolerance per setting
 OTHER_SETTINGS = [
     ("q4tiny-full", "batch_fa", ["--fa"]),
     ("q4tiny-full", "batch_kvf16", ["--kv-type", "f16"]),
-]
+] + [(v, name, extra + ["--intermediates", "compact"])
+     for v in ("q4tiny-sparse", "q4tiny-conv")
+     for name, extra in (("batch_fa", ["--fa"]), ("batch_kvf16", ["--kv-type", "f16"]),
+                         ("batch_kvbf16", ["--kv-type", "bf16"]), ("batch_kvq8_0", ["--kv-type", "q8_0", "--fa"]))]
 
 
 def _run(cmd):
@@ -514,6 +572,7 @@ def _run(cmd):
 
 def _models_used():
     names = [v for v, _, _ in VARIANTS] + ["q4tiny-wide"] + ["q4tiny-wide-" + q for q in WIDE_QUANTS] + ["q4tiny-dense"]
+    names += ["q4tiny-conv-" + q for q in CONV_QUANTS]
     return [n + ".gguf" for n in names]
 
 
@@ -559,6 +618,10 @@ def _generate_into(args, out, full_out):
             shutil.move(os.path.join(tmp, "batch.q4o"), os.path.join(out, v, name + ".q4o"))
     for q in [None] + WIDE_QUANTS:
         name = "q4tiny-wide" + ("" if q is None else "-" + q)
+        log.append(_run(base + ["--model", os.path.join(args.bench, name + ".gguf"), "--out", os.path.join(out, name),
+                                "--runs", "batch", "--logit-rows", "probe"]))
+    for q in CONV_QUANTS:  # q4tiny-conv itself is in VARIANTS
+        name = "q4tiny-conv-" + q
         log.append(_run(base + ["--model", os.path.join(args.bench, name + ".gguf"), "--out", os.path.join(out, name),
                                 "--runs", "batch", "--logit-rows", "probe"]))
     log.append(_run(base + ["--model", os.path.join(args.bench, "q4tiny-full.gguf"),

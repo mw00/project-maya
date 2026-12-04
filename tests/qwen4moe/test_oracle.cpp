@@ -15,11 +15,16 @@
 //   mtp          the MTP block against a LLAMA_CONTEXT_TYPE_MTP context: the trunk's hidden rows, the catch-up logits
 //                of every prompt token and the three draft steps fed the oracle's hidden rows, and the draft of
 //                ref_engine::mtp_draft
-//   batch_fa     flash attention on, and batch_kvf16 an F16 K/V cache: llama.cpp stores K and V as F16 in both, the
-//                reference keeps them in F32 (it has no F16 cache), so each has a bar of its own
+//   batch_fa     flash attention on, and batch_kvf16 / batch_kvbf16 / batch_kvq8_0 an F16 / BF16 / Q8_0 K/V cache:
+//                llama.cpp stores K and V in that type (F16 with flash attention), the reference keeps them in F32
+//                (it has no such cache), so each has a bar of its own
 //   q4tiny-wide  and its 15 quantized copies: the logits at the probe positions. ggml rounds the activations of a
 //                BF16 or quantized weight to its vec_dot_type (BF16, Q8_0, Q8_1, Q8_K); the reference runs with the
 //                same rounding (ref_options.act_round), and every weight type has a bar of its own
+//   q4tiny-conv  (converter-typed BF16), its 5 llama-quantize copies and q4tiny-fp8 (the F8_E4M3 n-gram table): a
+//                weight class each (weight_class), whose logits, intermediates and MTP groups have their own bars
+// A logits line names the row holding the largest share of the squared error (one row holding most of it is a
+// flipped choice). In the mtp catch-up a row where the reference's MTP router is at a near-tie is shown, not judged.
 // Bars (tests/qwen4moe/oracle/bars.json, each with the measured value that justified it), per group of comparisons:
 // rel = max |ref - oracle| / max |oracle|, NMSE = sum (ref - oracle)^2 / sum oracle^2 over the compared values.
 // Logits of F32 or F16 weights with an F32 cache must also meet rel <= 1e-4 (plan 3.2). The top-1 token must agree
@@ -422,6 +427,8 @@ struct settings {
     double                             plan_rel    = 1e-4;  // plan 3.2: F32/F16 weights with an F32 cache
     std::map<std::string, double>      qsa_tie_rel;          // per K/V cache type ("f32", "f16")
     double                             moe_tie_rel = 0.0;
+    double                             mtp_tie_gap = 0.0;  // the MTP router's near-tie where ggml rounds activations
+    std::map<std::string, double>      moe_tie_rel_by;       // per weight class + settings ("F32+kv_q8_0+fa")
     std::map<std::string, bar>         bars;
     std::map<std::string, std::string> models;  // GGUF file -> the sha256 the dumps were made from
 };
@@ -453,12 +460,18 @@ void load_settings() {
     g_set.top1_margin = num_of(root.get("top1_margin"), -1.0);
     g_set.plan_rel    = num_of(root.get("plan_rel_f32"), -1.0);
     g_set.moe_tie_rel = num_of(root.get("moe_tie_rel"), -1.0);
-    if (g_set.top1_margin < 0 || g_set.plan_rel < 0 || g_set.moe_tie_rel < 0) {
-        fail("%s: top1_margin, plan_rel_f32 and moe_tie_rel are needed", k_bars_path.c_str());
+    g_set.mtp_tie_gap = num_of(root.get("mtp_tie_gap"), -1.0);
+    if (g_set.top1_margin < 0 || g_set.plan_rel < 0 || g_set.moe_tie_rel < 0 || g_set.mtp_tie_gap < 0) {
+        fail("%s: top1_margin, plan_rel_f32, moe_tie_rel and mtp_tie_gap are needed", k_bars_path.c_str());
     }
     if (const jv * q = root.get("qsa_tie_rel"); q != nullptr && q->kind == jv::j_obj) {
         for (size_t i = 0; i < q->keys.size(); ++i) {
             g_set.qsa_tie_rel[q->keys[i]] = num_of(&q->items[i], -1.0);
+        }
+    }
+    if (const jv * q = root.get("moe_tie_rel_by"); q != nullptr && q->kind == jv::j_obj) {
+        for (size_t i = 0; i < q->keys.size(); ++i) {
+            g_set.moe_tie_rel_by[q->keys[i]] = num_of(&q->items[i], -1.0);
         }
     }
     if (const jv * ms = root.get("models"); ms != nullptr && ms->kind == jv::j_obj) {
@@ -575,8 +588,9 @@ bool judge(const std::string & variant, const std::string & run, const std::stri
             fail("%s %s %s: no bar for group %s in %s", variant.c_str(), run.c_str(), tensor.c_str(), group.c_str(),
                  k_bars_path.c_str());
         } else {
-            fail("%s %s %s: rel %.3g (bar %.3g), nmse %.3g (bar %.3g) [%s]", variant.c_str(), run.c_str(),
-                 tensor.c_str(), s.rel(), b->rel, s.nmse(), b->nmse, group.c_str());
+            fail("%s %s %s: rel %.3g (bar %.3g), nmse %.3g (bar %.3g) [%s]%s%s", variant.c_str(), run.c_str(),
+                 tensor.c_str(), s.rel(), b->rel, s.nmse(), b->nmse, group.c_str(), extra.empty() ? "" : " ",
+                 extra.c_str());
         }
     }
     return ok;
@@ -615,10 +629,21 @@ void compare_logits(const std::string & variant, const std::string & run, const 
     const stats s       = measure(ref, ora);
     int         checked = 0, agree = 0;
     std::string bad;
+    double      worst_se = 0.0;  // the row with the largest squared error: one row holding most of it is a flip
+    int64_t     worst_p  = -1;
     if (!s.bad && V > 0) {
         const int64_t rows = (int64_t) ora.size() / V;
         for (int64_t r = 0; r < rows; ++r) {
             const float * o = ora.data() + r * V;
+            double        row_se = 0.0;
+            for (int64_t i = 0; i < V; ++i) {
+                const double e = (double) ref[(size_t) (r * V + i)] - (double) o[i];
+                row_se += e * e;
+            }
+            if (row_se > worst_se) {
+                worst_se = row_se;
+                worst_p  = r < (int64_t) row_pos.size() ? row_pos[(size_t) r] : r;
+            }
             const double  m = top_margin(o, V);
             if (m <= g_set.top1_margin) {
                 continue;
@@ -633,7 +658,11 @@ void compare_logits(const std::string & variant, const std::string & run, const 
             }
         }
     }
-    judge(variant, run, tensor, group, s, fmt("top-1 %d/%d above %.2g", agree, checked, g_set.top1_margin));
+    std::string extra = fmt("top-1 %d/%d above %.2g", agree, checked, g_set.top1_margin);
+    if (worst_p >= 0 && s.se > 0.0 && (int64_t) ora.size() > V) {
+        extra += fmt(", worst row %lld (%.0f%% of the squared error)", (long long) worst_p, 100.0 * worst_se / s.se);
+    }
+    judge(variant, run, tensor, group, s, extra);
     if (agree != checked) {
         fail("%s %s %s: top-1 differs where the oracle's margin is above %.3g:%s", variant.c_str(), run.c_str(),
              tensor.c_str(), g_set.top1_margin, bad.c_str());
@@ -730,14 +759,36 @@ q4::ref_options opts(int32_t n_ubatch, bool mtp = false) {
     return o;
 }
 
+// the weight class of a variant, which names its groups: F32 (full, sparse, split, wide, dense), the quantization of
+// a q4tiny-wide copy, "conv" (the converter-typed BF16 file), "conv-<TYPE>" (its llama-quantize copies), "fp8" (BF16
+// with the F8_E4M3 n-gram table)
+std::string weight_class(const std::string & variant) {
+    if (variant.rfind("q4tiny-wide-", 0) == 0) {
+        return variant.substr(12);
+    }
+    if (variant == "q4tiny-conv" || variant == "q4tiny-fp8" || variant.rfind("q4tiny-conv-", 0) == 0) {
+        return variant.substr(7);
+    }
+    return "F32";
+}
+
 std::string kv_name(int32_t t) {
-    return t == 0 ? "f32" : (t == 1 ? "f16" : "type" + std::to_string(t));
+    switch (t) {
+        case 0: return "f32";
+        case 1: return "f16";
+        case 8: return "q8_0";
+        case 30: return "bf16";
+        default: return "type" + std::to_string(t);
+    }
 }
 
 // the group of a logits comparison: weight type, then the K/V cache type and flash attention when they are not
 // the oracle's defaults (F32 cache, flash attention off)
-std::string logits_group(const variant_ctx & c, dump & d) {
-    std::string   g  = "logits/" + c.wtype;
+std::string setting_suffix(dump & d) {
+    if (!d.has("cfg.type_k")) {
+        return std::string();  // batch_probe: the batch run's settings
+    }
+    std::string   g;
     const int32_t tk = d.cfg("type_k"), tv = d.cfg("type_v");
     if (tk != 0 || tv != 0) {
         g += "+kv_" + kv_name(tk) + (tv != tk ? "_" + kv_name(tv) : "");
@@ -746,6 +797,17 @@ std::string logits_group(const variant_ctx & c, dump & d) {
         g += "+fa";
     }
     return g;
+}
+
+std::string logits_group(const variant_ctx & c, dump & d) {
+    return "logits/" + c.wtype + setting_suffix(d);
+}
+
+// a group of the intermediates: act/<name> for F32 files at the oracle's default settings (the bars measured on
+// them), act/<class>/<name> for the other weight classes, then the settings as for the logits (the intermediates
+// of batch_fa, batch_kv*)
+std::string act_group(const variant_ctx & c, dump & d, const std::string & base) {
+    return (c.wtype == "F32" ? "act/" + base : "act/" + c.wtype + "/" + base) + setting_suffix(d);
 }
 
 // the oracle's settings the comparisons rely on
@@ -1062,6 +1124,9 @@ void compare_topk(const variant_ctx & c, dump & d, const ref_dumps & rd, const s
     const q4o::record & rec = d.at(name);
     const int           il  = layer_of(name);
     const std::string   pn  = "ffn_moe_probs-" + std::to_string(il);
+    // the near-tie of the weight class and settings (moe_tie_rel_by), else that of F32 weights and an F32 cache
+    const auto          mt      = g_set.moe_tie_rel_by.find(c.wtype + setting_suffix(d));
+    const double        moe_tol = mt != g_set.moe_tie_rel_by.end() ? mt->second : g_set.moe_tie_rel;
     const veci          ora = rec.i32();
     const int64_t       k   = row_len_of(rec);
     std::string         why;
@@ -1101,12 +1166,12 @@ void compare_topk(const variant_ctx & c, dump & d, const ref_dumps & rd, const s
         bool         tie = true;
         for (int32_t e : sa) {
             if (!std::binary_search(sb.begin(), sb.end(), e)) {
-                tie = tie && e >= 0 && e < ne && std::fabs(pr[(size_t) e] - kth) <= g_set.moe_tie_rel * std::fabs(kth);
+                tie = tie && e >= 0 && e < ne && std::fabs(pr[(size_t) e] - kth) <= moe_tol * std::fabs(kth);
             }
         }
         for (int32_t e : sb) {
             if (!std::binary_search(sa.begin(), sa.end(), e)) {
-                tie = tie && e >= 0 && e < ne && std::fabs(pr[(size_t) e] - kth) <= g_set.moe_tie_rel * std::fabs(kth);
+                tie = tie && e >= 0 && e < ne && std::fabs(pr[(size_t) e] - kth) <= moe_tol * std::fabs(kth);
             }
         }
         if (tie) {
@@ -1158,7 +1223,8 @@ void compare_weights(const variant_ctx & c, dump & d, const ref_dumps & rd, cons
             }
         }
     }
-    judge(c.variant, d.run, name, "act/ffn_moe_weights_norm", measure(a, b), fmt("%zu matched", a.size()));
+    judge(c.variant, d.run, name, act_group(c, d, "ffn_moe_weights_norm"), measure(a, b),
+          fmt("%zu matched", a.size()));
 }
 
 // QSA: scores (-inf where a pool is not visible), the picked pools and the cell selection
@@ -1248,7 +1314,7 @@ void compare_qsa(const variant_ctx & c, dump & d, const ref_dumps & rd, int il, 
             }
         }
     }
-    judge(c.variant, d.run, sn, "act/indexer_score", s,
+    judge(c.variant, d.run, sn, act_group(c, d, "indexer_score"), s,
           fmt("visibility %s", n_mask_bad ? "DIFFERS" : "same"));
     if (n_mask_bad > 0) {
         fail("%s %s %s: %d score(s) are visible on one side only", c.variant.c_str(), d.run.c_str(), sn.c_str(),
@@ -1286,7 +1352,7 @@ void compare_tensor(const variant_ctx & c, dump & d, const ref_dumps & rd, const
              (long long) rt->ne[2], (long long) rt->ne[3]);
         return;
     }
-    judge(c.variant, d.run, name, "act/" + parse_name(name).base, measure(ref, rec.f32()));
+    judge(c.variant, d.run, name, act_group(c, d, parse_name(name).base), measure(ref, rec.f32()));
 }
 
 bool is_run_record(const std::string & n) {
@@ -1695,18 +1761,60 @@ void run_mtp(const variant_ctx & c, dump & d) {
             fail("%s: mtp_h_in row 0 is not zero", d.path.c_str());
         }
         const vecf ref(h_rows.begin(), h_rows.end() - E), ora(h_in.begin() + E, h_in.end());
-        judge(c.variant, d.run, "mtp_h_in (trunk h_nextn)", "hidden/F32", measure(ref, ora),
+        judge(c.variant, d.run, "mtp_h_in (trunk h_nextn)", "hidden/" + c.wtype, measure(ref, ora),
               fmt("rows 1..%lld", (long long) (T - 1)));
     }
 
-    // 2. the catch-up, one token per step with the oracle's hidden row
+    // 2. the catch-up, one token per step with the oracle's hidden row. mtp.q4o has no router record, so a row where
+    //    the MTP block's own router (as the reference computes it) is at a near-tie is shown, not judged: the gap
+    //    between the last chosen and the first unchosen probability within moe_tie_rel x the k-th probability for
+    //    F32 and F16 weights, within mtp_tie_gap where ggml rounds the activations (bars.json, tie_rules)
     const int32_t sm = em.seq_new();
-    vecf          lg((size_t) c.V), ho((size_t) E), catchup;
+    vecf          lg((size_t) c.V), ho((size_t) E), catchup, catchup_ora;
+    veci          catchup_pos;
+    vecf          probs;
+    int64_t       n_used = 0;
+    em.set_dump([&](const q4::ref_tensor & t) {
+        if (t.name == nullptr || t.data == nullptr) {
+            return;
+        }
+        if (std::strncmp(t.name, "ffn_moe_probs-", 14) == 0) {
+            probs.assign(t.data, t.data + t.ne[0] * t.ne[1]);
+        } else if (std::strncmp(t.name, "ffn_moe_topk-", 13) == 0) {
+            n_used = t.ne[0];
+        }
+    });
+    const bool rounded = c.wtype != "F32" && c.wtype != "F16";
     for (int64_t k = 0; k < T; ++k) {
+        probs.clear();
         em.mtp_step(sm, toks[(size_t) k], pos[(size_t) k], h_in.data() + k * E, lg.data(), ho.data());
+        double gap = k_inf, kth = 0.0;
+        if (n_used > 0 && (int64_t) probs.size() > n_used) {
+            vecf p = probs;
+            std::sort(p.begin(), p.end(), std::greater<float>());
+            kth = p[(size_t) n_used - 1];
+            gap = kth - (double) p[(size_t) n_used];
+        }
+        const double tie = rounded ? g_set.mtp_tie_gap : g_set.moe_tie_rel * std::fabs(kth);
+        const float * o   = mtp_logits.data() + k * c.V;
+        if (gap <= tie && (int64_t) mtp_logits.size() >= (k + 1) * c.V) {
+            const stats st1 = measure(lg, vecf(o, o + c.V));
+            std::printf("  %-21s %-11s %-30s position %d: the MTP router is at a near-tie (gap %.3g, near-tie %.3g): "
+                        "rel %.3g nmse %.3g, not judged\n", c.variant.c_str(), d.run.c_str(), "mtp_logits",
+                        pos[(size_t) k], gap, tie, st1.rel(), st1.nmse());
+            continue;
+        }
         catchup.insert(catchup.end(), lg.begin(), lg.end());
+        if ((int64_t) mtp_logits.size() >= (k + 1) * c.V) {
+            catchup_ora.insert(catchup_ora.end(), o, o + c.V);
+        }
+        catchup_pos.push_back(pos[(size_t) k]);
     }
-    compare_logits(c.variant, d.run, "mtp_logits", "mtp/F32", catchup, mtp_logits, c.V, pos);
+    em.set_dump(nullptr);
+    if (mtp_logits.size() != (size_t) (T * c.V)) {
+        catchup_ora = mtp_logits;  // a size mismatch: the comparison fails on it
+    }
+    compare_logits(c.variant, d.run, "mtp_logits", "mtp/" + c.wtype, catchup, catchup_ora, c.V, catchup_pos);
 
     // 3. the draft steps, each with the oracle's token and hidden row; the block's own hidden row against the
     //    oracle's next input
@@ -1717,10 +1825,10 @@ void run_mtp(const variant_ctx & c, dump & d) {
         if (s + 1 < n_steps) {
             const vecf ora(dh.begin() + (s + 1) * E, dh.begin() + (s + 2) * E);
             judge(c.variant, d.run, fmt("draft_h_in[%lld] (step %lld out)", (long long) (s + 1), (long long) s),
-                  "hidden/F32", measure(ho, ora));
+                  "hidden/" + c.wtype, measure(ho, ora));
         }
     }
-    compare_logits(c.variant, d.run, "draft_logits", "mtp/F32", steps, dl, c.V, dp);
+    compare_logits(c.variant, d.run, "draft_logits", "mtp/" + c.wtype, steps, dl, c.V, dp);
     for (int64_t s = 0; s < n_steps; ++s) {
         if (s + 1 < n_steps && da[(size_t) s] != dt[(size_t) (s + 1)]) {
             fail("%s: draft_argmax[%lld] is not the next draft token", d.path.c_str(), (long long) s);
@@ -1748,7 +1856,7 @@ void run_mtp(const variant_ctx & c, dump & d) {
                     c.variant.c_str(), d.run.c_str(), "mtp_draft", (long long) (n_same - 1),
                     dr.tokens[(size_t) (n_same - 1)], dt[(size_t) n_same], (long long) (n_same - 1));
     }
-    compare_logits(c.variant, d.run, "mtp_draft logits", "mtp/F32", api,
+    compare_logits(c.variant, d.run, "mtp_draft logits", "mtp/" + c.wtype, api,
                    vecf(dl.begin(), dl.begin() + n_same * c.V), c.V, dp);
     em.set_qsa_select(nullptr);
     qf.report(c, d, true);
@@ -1796,7 +1904,7 @@ void compare_variant(const std::string & variant, std::map<std::string, dump *> 
     c.variant = variant;
     c.m       = m.get();
     c.V       = m->hp().n_vocab;
-    c.wtype   = variant.rfind("q4tiny-wide-", 0) == 0 ? variant.substr(12) : "F32";
+    c.wtype   = weight_class(variant);
     if (const auto bi = runs.find("batch"); bi != runs.end()) {
         try {
             c.qsa = load_qsa(c, *bi->second);
@@ -1819,7 +1927,18 @@ void compare_variant(const std::string & variant, std::map<std::string, dump *> 
             if (d.run == "batch") {
                 auto pi = runs.find("batch_probe");
                 run_batch(c, d, pi != runs.end() ? pi->second : nullptr);
-            } else if (d.run == "decode" || d.run == "chunked" || d.run == "batch_fa" || d.run == "batch_kvf16") {
+            } else if (d.run == "batch_fa" || d.run == "batch_kvf16" || d.run == "batch_kvbf16" ||
+                       d.run == "batch_kvq8_0") {
+                bool inter = false;  // sparse and conv: with the QSA and MoE records of every position
+                for (const q4o::record & rec : d.f.records) {
+                    inter = inter || !is_run_record(rec.name);
+                }
+                if (inter) {
+                    run_batch(c, d, nullptr);
+                } else {
+                    run_calls(c, d);
+                }
+            } else if (d.run == "decode" || d.run == "chunked") {
                 run_calls(c, d);
             } else if (d.run == "seq2") {
                 run_seq2(c, d);
