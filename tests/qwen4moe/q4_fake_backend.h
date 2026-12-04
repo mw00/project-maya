@@ -84,14 +84,17 @@ inline std::vector<int32_t> fake_greedy(std::vector<int32_t> seq, uint32_t n_voc
     return out;
 }
 
+// (outside the class: a default argument of the class's own constructor needs its initializers complete)
+struct fake_options {
+    uint32_t n_vocab   = 96;
+    int64_t  n_ctx     = 4096;
+    int32_t  n_seq_max = 2;
+    int64_t  step_max  = 0;  // the largest step it takes (0: the caller's chunk)
+};
+
 class fake_backend final : public q4::backend {
   public:
-    struct options {
-        uint32_t n_vocab   = 96;
-        int64_t  n_ctx     = 4096;
-        int32_t  n_seq_max = 2;
-        int64_t  step_max  = 0;  // the largest step it takes (0: the caller's chunk)
-    };
+    using options = fake_options;
 
     // Hooks, called on the engine's worker thread.
     // Before every step: the sequence, its length, the step's size. May block (to hold the engine mid-request while
@@ -327,6 +330,13 @@ class pipe_in : public std::streambuf {
                             [&] { return (pending_.empty() && waiting_) || closed_; });
     }
 
+    // Waits until the reader has taken every character written so far (it may still be working on the last line:
+    // a reader that ends at that line, as at QUIT, never blocks for more).
+    bool wait_taken(double timeout_s = 10.0) {
+        std::unique_lock<std::mutex> lk(m_);
+        return cv_.wait_for(lk, std::chrono::duration<double>(timeout_s), [&] { return pending_.empty(); });
+    }
+
   protected:
     int_type underflow() override {
         std::unique_lock<std::mutex> lk(m_);
@@ -341,6 +351,7 @@ class pipe_in : public std::streambuf {
         }
         cur_.swap(pending_);
         pending_.clear();
+        cv_.notify_all();
         setg(&cur_[0], &cur_[0], &cur_[0] + cur_.size());
         return traits_type::to_int_type(cur_[0]);
     }

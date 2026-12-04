@@ -5,22 +5,32 @@
 # Each src/qwen4moe/gpu/*.cu is compiled to an object file (nothing is linked, no GPU runtime is needed), and each
 # src/qwen4moe/gpu/*.h is compiled on its own (a one-line file that includes it), for:
 #   CUDA   sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120      every nvcc found compiles the ones it supports: CUDA 12.0
-#                                                           sm_70..sm_90, CUDA 13 sm_75..sm_120 (the oldest and the
+#          (sm_60 sm_61 sm_100 on request)                  sm_60..sm_90, CUDA 13 sm_75..sm_120 (the oldest and the
 #                                                           newest toolkit, so the overlap is compiled twice)
 #   HIP    gfx906 gfx90a (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201 when
 #          the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
-# with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off) and warnings
-# as errors: nvcc -Werror all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror; clang -Wall -Wextra
-# -Werror. A lint pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API in
-# kernel files: everything goes through q4_gpu.h).
+#   SYCL   when icpx is found (tools/qwen4/sycl_toolchain.sh): every src/qwen4moe/sycl/*.cpp and *.h, and the headers
+#          of src/qwen4moe/gpu, at sub-groups 16 and 32, for spir64 and, when ocloc is there, ahead of time for the
+#          Arc B580 and A770 (intel_gpu_bmg_g21, intel_gpu_acm_g10; linked into a shared object, since DPC++ compiles
+#          the device code at the link)
+# with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off, icpx
+# -fno-fast-math -ffp-contract=off with correctly rounded divide and sqrt) and warnings as errors: nvcc -Werror
+# all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror; clang and icpx -Wall -Wextra -Werror. A lint
+# pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API, built-in index, barrier
+# or __shared__ in kernel files: everything goes through q4_gpu.h).
 #
 #   tools/qwen4/gpu_compile_check.sh [options] [FILE...]       FILE: .cu or .h files (default: all of --src)
-#     --toolchains PREFIX   use the compilers installed by tools/qwen4/gpu_toolchains.sh PREFIX
-#                           (default: the Q4_* variables of a sourced PREFIX/env.sh, else nvcc on PATH and
-#                           /opt/rocm or hipcc on PATH)
+#     --toolchains PREFIX   use the compilers installed by tools/qwen4/gpu_toolchains.sh PREFIX, and the SYCL ones
+#                           of tools/qwen4/sycl_toolchain.sh when PREFIX/sycl_env.sh exists (default: the Q4_*
+#                           variables of a sourced env.sh, else nvcc on PATH and /opt/rocm or hipcc on PATH)
+#     --sycl PREFIX         use the SYCL toolchain of tools/qwen4/sycl_toolchain.sh PREFIX (default: a sourced
+#                           sycl_env.sh, else icpx on PATH)
 #     --src DIR             kernel directory (default: src/qwen4moe/gpu of this checkout)
-#     --only LIST           toolchains to use, comma list of: cuda12 cuda13 nvcc hip gfx12 (default: all found)
-#     --cuda-arch LIST      CUDA architectures (default: 70,75,80,86,89,90,120)
+#     --sycl-src DIR        SYCL directory (default: the sycl directory beside --src)
+#     --only LIST           toolchains to use, comma list of: cuda12 cuda13 nvcc hip gfx12 sycl16 sycl32 (default:
+#                           all found)
+#     --cuda-arch LIST      CUDA architectures (default: 70,75,80,86,89,90,120; 60, 61 and 100 on request)
+#     --sycl-targets LIST   SYCL targets (default: spir64, plus intel_gpu_bmg_g21,intel_gpu_acm_g10 with ocloc)
 #     --hip-arch LIST       AMD architectures (default: gfx906,gfx90a,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,
 #                           gfx1151,gfx1200,gfx1201)
 #     -j N                  parallel compiles (default 2)
@@ -43,6 +53,9 @@ usage() {
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SRC="$ROOT/src/qwen4moe/gpu"
 TC_PREFIX=""
+SYCL_PREFIX=""
+SYCL_SRC=""
+SYCL_TARGETS=""
 ONLY=""
 CUDA_ARCHS="70,75,80,86,89,90,120"
 HIP_ARCHS="gfx906,gfx90a,gfx1030,gfx1100,gfx1101,gfx1102,gfx1150,gfx1151,gfx1200,gfx1201"
@@ -59,6 +72,9 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --toolchains) TC_PREFIX=${2:?}; shift 2 ;;
         --src) SRC=${2:?}; shift 2 ;;
+        --sycl) SYCL_PREFIX=${2:?}; shift 2 ;;
+        --sycl-src) SYCL_SRC=${2:?}; shift 2 ;;
+        --sycl-targets) SYCL_TARGETS=${2:?}; shift 2 ;;
         --only) ONLY=${2:?}; shift 2 ;;
         --cuda-arch) CUDA_ARCHS=${2:?}; shift 2 ;;
         --hip-arch) HIP_ARCHS=${2:?}; shift 2 ;;
@@ -91,14 +107,30 @@ if [ -n "$TC_PREFIX" ]; then
     [ -f "$TC_PREFIX/env.sh" ] || die "$TC_PREFIX/env.sh not found (run tools/qwen4/gpu_toolchains.sh $TC_PREFIX)"
     # shellcheck disable=SC1091
     source "$TC_PREFIX/env.sh"
+    if [ -z "$SYCL_PREFIX" ] && [ -f "$TC_PREFIX/sycl_env.sh" ]; then SYCL_PREFIX=$TC_PREFIX; fi
 fi
+if [ -n "$SYCL_PREFIX" ]; then
+    [ -f "$SYCL_PREFIX/sycl_env.sh" ] || die "$SYCL_PREFIX/sycl_env.sh not found (run tools/qwen4/sycl_toolchain.sh $SYCL_PREFIX)"
+    # shellcheck disable=SC1091
+    source "$SYCL_PREFIX/sycl_env.sh"
+fi
+[ -n "$SYCL_SRC" ] || SYCL_SRC="$SRC/../sycl"
 
+SYCL_FILES=()
 if [ ${#FILES[@]} -eq 0 ]; then
     shopt -s nullglob
     FILES=("$SRC"/*.cu "$SRC"/*.h)
+    if [ -d "$SYCL_SRC" ]; then SYCL_FILES=("$SYCL_SRC"/*.cpp "$SYCL_SRC"/*.h); fi
     shopt -u nullglob
+else
+    sel=()
+    for f in "${FILES[@]}"; do
+        case "$f" in *.cpp | */sycl/*.h) SYCL_FILES+=("$f") ;; *) sel+=("$f") ;; esac
+    done
+    FILES=("${sel[@]+"${sel[@]}"}")
 fi
-[ ${#FILES[@]} -gt 0 ] || die "nothing to compile in $SRC"
+if [ -d "$SYCL_SRC" ]; then SYCL_SRC=$(cd "$SYCL_SRC" && pwd); fi
+[ $((${#FILES[@]} + ${#SYCL_FILES[@]})) -gt 0 ] || die "nothing to compile in $SRC"
 
 if [ -n "$KEEP" ]; then
     mkdir -p "$KEEP"
@@ -112,7 +144,7 @@ mkdir -p "$WORK/obj" "$WORK/log" "$WORK/job" "$WORK/tu"
 want_tc() { [ -z "$ONLY" ] && return 0; case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 # ------------------------------------------------------------------------------------------------------------------
-# toolchains: name|kind|compiler|extra flags (kind: cuda or hip)
+# toolchains: name|kind|compiler|extra flags|architectures (kind: cuda, hip or sycl)
 
 TCS=()
 tc_note=()
@@ -183,6 +215,29 @@ if [ -n "${Q4_GFX12_CLANG:-}" ] && [ -n "${Q4_GFX12_BITCODE:-}" ] && want_tc gfx
     fi
 fi
 
+# SYCL: icpx (sycl_toolchain.sh's, else one on PATH), at sub-groups 16 and 32
+SYCL_CC=""
+if [ -n "${Q4_SYCL_HOME:-}" ] && [ -x "$Q4_SYCL_HOME/bin/icpx" ]; then
+    SYCL_CC="$Q4_SYCL_HOME/bin/icpx"
+elif command -v icpx >/dev/null 2>&1; then
+    SYCL_CC=$(command -v icpx)
+fi
+if [ -n "$SYCL_CC" ] && [ ${#SYCL_FILES[@]} -gt 0 ] && { want_tc sycl16 || want_tc sycl32; }; then
+    if [ -z "$SYCL_TARGETS" ]; then
+        SYCL_TARGETS=spir64
+        if [ -n "${Q4_OCLOC:-}" ] || command -v ocloc >/dev/null 2>&1; then
+            SYCL_TARGETS="spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10"
+        fi
+    fi
+    if "$SYCL_CC" --version >/dev/null 2>&1; then
+        for sg in 16 32; do
+            if want_tc "sycl$sg"; then TCS+=("sycl$sg|sycl|$SYCL_CC|$sg|${SYCL_TARGETS//,/ }"); fi
+        done
+    else
+        tc_note+=("sycl: $SYCL_CC does not run")
+    fi
+fi
+
 [ ${#TCS[@]} -gt 0 ] || die "no GPU compiler found (tools/qwen4/gpu_toolchains.sh PREFIX, then --toolchains PREFIX)"
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -190,15 +245,23 @@ fi
 
 lint_fail=0
 if [ "$LINT" = 1 ]; then
-    for f in "${FILES[@]}"; do
+    for f in "${FILES[@]+"${FILES[@]}"}"; do
         b=$(basename "$f")
         case "$b" in q4_gpu.h | q4_gpu_emu.h) continue ;; esac
-        # strip // comments, then look for vendor names and constructs
+        # strip // comments, then look for vendor names and constructs, built-in indices, barriers and __shared__
         hits=$(sed 's@//.*$@@' "$f" | grep -nE \
-            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\bextern[[:space:]]+__shared__' ||
+            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b' ||
             true)
         if [ -n "$hits" ]; then
-            printf '[gpu_compile_check] lint: %s uses a vendor API (use q4_gpu.h: Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP, Q4_UNROLL, Q4_DYNAMIC_SMEM):\n%s\n' \
+            printf '[gpu_compile_check] lint: %s breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points):\n%s\n' \
+                "$f" "$hits" | sed '2,$s/^/    /'
+            lint_fail=1
+        fi
+    done
+    for f in "${SYCL_FILES[@]+"${SYCL_FILES[@]}"}"; do
+        hits=$(sed 's@//.*$@@' "$f" | grep -nE '\bdpct\b|sycl_compat|#[[:space:]]*include[[:space:]]*[<"]maya/|#[[:space:]]*pragma[[:space:]]+unroll' || true)
+        if [ -n "$hits" ]; then
+            printf '[gpu_compile_check] lint: %s uses a legacy or migration layer (use q4_sycl.h and q4_gpu.h):\n%s\n' \
                 "$f" "$hits" | sed '2,$s/^/    /'
             lint_fail=1
         fi
@@ -210,16 +273,17 @@ fi
 # per architecture so that the report names the architectures that fail
 
 inc_flags=(-I "$SRC" -I "$SRC/..")
+if [ -d "$SYCL_SRC" ]; then inc_flags+=(-I "$SYCL_SRC"); fi
 for d in "${EXTRA_INC[@]+"${EXTRA_INC[@]}"}"; do inc_flags+=(-I "$d"); done
 
-tu_for() {  # tu_for FILE: the translation unit to compile (a header gets a one-line .cu that includes it)
-    local f=$1 b
+tu_for() {  # tu_for FILE EXT: the translation unit to compile (a header gets a one-line .EXT that includes it)
+    local f=$1 ext=$2 b
     b=$(basename "$f")
     case "$b" in
-        *.cu) (cd "$(dirname "$f")" && printf '%s/%s' "$(pwd)" "$b") ;;
+        *.cu | *.cpp) (cd "$(dirname "$f")" && printf '%s/%s' "$(pwd)" "$b") ;;
         *.h | *.cuh)
-            printf '// header check\n#include "%s"\n' "$b" >"$WORK/tu/${b%.*}.hdr.cu"
-            printf '%s' "$WORK/tu/${b%.*}.hdr.cu"
+            printf '// header check\n#include "%s/%s"\n' "$(cd "$(dirname "$f")" && pwd)" "$b" >"$WORK/tu/${b%.*}.hdr.$ext"
+            printf '%s' "$WORK/tu/${b%.*}.hdr.$ext"
             ;;
     esac
 }
@@ -229,7 +293,18 @@ cmd_for() {  # cmd_for TOOLCHAIN-ENTRY TU OUT ARCH...: prints the compile comman
     shift 3
     local name kind cc extra archs
     IFS='|' read -r name kind cc extra archs <<<"$entry"
-    if [ "$kind" = cuda ]; then
+    if [ "$kind" = sycl ]; then
+        local tl
+        tl=$(printf '%s,' "$@")
+        tl=${tl%,}
+        printf '%s\n' "$cc" -fsycl -std=c++17 "-O$OPT" -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \
+            "-DQ4_SYCL_SG=$extra" "-fsycl-targets=$tl"
+        if [ "$tl" = spir64 ]; then
+            printf '%s\n' -c "$tu" -o "$out"
+        else  # ahead of time: DPC++ compiles the device code at the link
+            printf '%s\n' -fPIC -shared -foffload-fp32-prec-div -foffload-fp32-prec-sqrt "$tu" -o "${out%.o}.so"
+        fi
+    elif [ "$kind" = cuda ]; then
         printf '%s\n' "$cc" -std=c++17 "-O$OPT" --fmad=false -c "$tu" -o "$out" -Werror all-warnings \
             -Xptxas --warning-as-error -Xcompiler -Wall,-Wextra,-Werror
         [ -n "$extra" ] && printf '%s\n' -ccbin "$extra"
@@ -250,13 +325,14 @@ cmd_for() {  # cmd_for TOOLCHAIN-ENTRY TU OUT ARCH...: prints the compile comman
 }
 
 n_jobs=0
-for f in "${FILES[@]}"; do
-    [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
-    case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
-    tu=$(tu_for "$f")
-    [ -n "$tu" ] || continue
+add_jobs() {  # add_jobs FILE KIND...: one job for each toolchain of these kinds
+    local f=$1 tu entry name kind cc extra archs id a
+    shift
     for entry in "${TCS[@]}"; do
         IFS='|' read -r name kind cc extra archs <<<"$entry"
+        case " $* " in *" $kind "*) ;; *) continue ;; esac
+        if [ "$kind" = sycl ]; then tu=$(tu_for "$f" cpp); else tu=$(tu_for "$f" cu); fi
+        [ -n "$tu" ] || continue
         id="$(basename "$f" | tr '.' '_')__$name"
         # shellcheck disable=SC2086
         cmd_for "$entry" "$tu" "$WORK/obj/$id.o" $archs >"$WORK/job/$id.args"
@@ -266,6 +342,18 @@ for f in "${FILES[@]}"; do
         done
         n_jobs=$((n_jobs + 1))
     done
+}
+for f in "${FILES[@]+"${FILES[@]}"}"; do
+    [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
+    case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
+    case "$f" in
+        *.h) add_jobs "$f" cuda hip sycl ;;  # headers compile under SYCL too (q4_gpu.h's SYCL half)
+        *) add_jobs "$f" cuda hip ;;          # kernel files reach SYCL through the sycl/*.cpp that include them
+    esac
+done
+for f in "${SYCL_FILES[@]+"${SYCL_FILES[@]}"}"; do
+    [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
+    add_jobs "$f" sycl
 done
 
 run_job() {  # run_job WORK ID: the compile, then per architecture if it failed
@@ -285,10 +373,11 @@ run_job() {  # run_job WORK ID: the compile, then per architecture if it failed
 }
 export -f run_job
 
-say "kernels: $SRC (${#FILES[@]} files), $n_jobs compiles, -j$JOBS"
+say "kernels: $SRC (${#FILES[@]} files), SYCL: $SYCL_SRC (${#SYCL_FILES[@]} files), $n_jobs compiles, -j$JOBS"
 for entry in "${TCS[@]}"; do
     IFS='|' read -r name kind cc extra archs <<<"$entry"
-    ver=$("$cc" --version 2>/dev/null | grep -m1 -oE '(release [0-9.]+|clang version [0-9.]+)' || true)
+    ver=$("$cc" --version 2>/dev/null | grep -m1 -oE '(release [0-9.]+|clang version [0-9.]+|Compiler [0-9.]+)' || true)
+    if [ "$kind" = sycl ]; then ver="$ver, sub-group $extra"; fi
     say "  $name: $ver: $archs"
 done
 for n in "${tc_note[@]+"${tc_note[@]}"}"; do say "  ($n)"; done

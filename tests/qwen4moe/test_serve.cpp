@@ -196,6 +196,7 @@ struct engine {
     std::thread         th;
     std::atomic<int>    rc{-1};
     std::atomic<bool>   finished{false};
+    std::atomic<int>    step_ms{0};  // hold_after's hook sleeps this long at every step after the held one
     std::vector<std::string> start;  // stdout up to READY
     std::string         ready;
 
@@ -744,6 +745,14 @@ void test_cache() {
     CHECK(c.T == ids_t(ref.begin() + 16, ref.begin() + 24));
     CHECK(e.be.computed - c0 == 1 + 7);
 
+    // that prompt again (a regenerated answer): from the restore point taken where the live state ended
+    c0       = e.be.computed;
+    reply c2 = e.ask(gen_line(8, f, NO_END));
+    check_answer(c2, f.size(), 8, {END_A, END_B}, "regenerated");
+    CHECKF(c2.reused() == (int64_t) f.size() - 1, "reused %lld of %zu", (long long) c2.reused(), f.size());
+    CHECK(c2.T == c.T);
+    CHECK(e.be.computed - c0 == 1 + 7);
+
     // the prompt + a rewritten tail: at least len(prompt) - 1
     ids_t tail = head(ref, 4);
     tail.push_back(ref[4] == 60 ? 61 : 60);
@@ -820,15 +829,45 @@ void test_long_prompt() {
     CHECK(r3.reused() == (int64_t) s.size() + 3);
 }
 
+// at most snapshots_max restore points: the least recently used is given up
+void test_cache_limits() {
+    for (int max : {2, 8}) {
+        engine e(fake_backend::options(), [max](q4::serve_options & o) {
+            o.snapshots_max  = max;
+            o.snapshot_every = 0;
+        });
+        const ids_t p1 = prompt_of(30, 10);
+        reply       r1 = e.ask(gen_line(4, p1, NO_END));
+        const ids_t p2 = cat(cat(p1, r1.T), prompt_of(31, 6));
+        reply       r2 = e.ask(gen_line(4, p2, NO_END));
+        CHECK(r2.reused() == 13);
+        const ids_t p3 = cat(cat(p2, r2.T), prompt_of(32, 6));
+        reply       r3 = e.ask(gen_line(4, p3, NO_END));
+        CHECK(r3.reused() == 23);
+        CHECKF(e.be.restore_points_held() == (size_t) std::min(max, 3), "%d kept: %zu held", max,
+               e.be.restore_points_held());
+        // the first prompt again: its point (at 9) was the least recently used one
+        reply r4 = e.ask(gen_line(4, p1, NO_END));
+        CHECKF(r4.reused() == (max == 2 ? 0 : 9), "%d kept: reused %lld", max, (long long) r4.reused());
+        CHECK(r4.T == r1.T);
+        CHECK(e.be.restore_points_held() <= (size_t) max);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // control lines (D9, D10)
 
 // Holds the engine at the decode step that follows its k-th token (1-based) of a prompt of n tokens.
+// (Every later step then sleeps e.step_ms.)
 void hold_after(engine & e, size_t n, size_t k) {
     e.g.close();
     e.be.on_step = [&e, n, k](int32_t, int64_t len, int64_t) {
         if (len == (int64_t) (n + k - 1)) {
             e.g.pass();
+        }
+        const int ms = e.step_ms.load();
+        if (ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         }
     };
 }
@@ -910,6 +949,30 @@ void test_stop() {
         CHECK(n.finish() == "length" && n.T == q4test::fake_greedy(p, V, 8, no_end()));
     }
 
+    // a GEN queued behind the request in flight, with a STOP in the same write: the STOP is the queued request's (the
+    // GEN read last), which then reads nothing; the request in flight runs to its length
+    {
+        engine      e;
+        const ids_t p = prompt_of(27, 10);
+        const ids_t q = prompt_of(28, 12);
+        hold_after(e, p.size(), 2);
+        e.send(gen_line(6, p, NO_END));
+        CHECK(e.g.wait_held());
+        e.pin.write(gen_line(6, q, NO_END) + "\nSTOP\n");
+        CHECK(e.pin.wait_drained());
+        e.g.release();
+        reply a = e.collect();
+        check_answer(a, p.size(), 6, {END_A, END_B}, "in flight");
+        CHECK(a.finish() == "length" && a.T == q4test::fake_greedy(p, V, 6, no_end()));
+        reply b = e.collect();
+        CHECK(b.ok && b.done.size() == 10 && b.finish() == "cancel" && b.T.empty() && b.pp.empty() && b.err.empty());
+        CHECK(b.prompt() == 12 && b.reused() == 0 && b.hits() == 0 && b.lookups() == 0);
+        e.be.on_step = nullptr;
+        reply n = e.ask(gen_line(6, q, NO_END));
+        CHECK(n.finish() == "length" && n.T == q4test::fake_greedy(q, V, 6, no_end()));
+        CHECK(e.serve_lines() == 3);
+    }
+
     // strays while idle: no reply at all, and the next request runs as without them
     {
         engine      e;
@@ -944,6 +1007,16 @@ void test_think() {
         // without think_end the budget forces nothing
         reply w = e.ask(gen_line(6, p, "logit_bias=1:-100,2:-100,3:-100 think_budget=2"));
         CHECK(w.T == q4test::fake_greedy(p, V, 6, ban));
+    }
+
+    // the forced think_end is fed to the sampler like a sampled token: a presence penalty keeps it from coming again
+    {
+        engine      e;
+        const ids_t p = prompt_of(33, 10);
+        reply       r = e.ask(gen_line(8, p, "logit_bias=1:-100,2:-100,3:20 penalty_present=100 penalty_last_n=-1 "
+                                             "think_budget=0 think_end=3"));
+        check_answer(r, p.size(), 8, {END_A, END_B}, "forced, then penalised");
+        CHECK(r.T.size() == 8 && r.T[0] == THINK && std::count(r.T.begin(), r.T.end(), THINK) == 1);
     }
 
     // the model closes the reasoning itself before the budget: nothing more is forced
@@ -1000,6 +1073,16 @@ void test_think() {
     }
 }
 
+// The reader ends at QUIT and at the end of input, so the test cannot see the line applied as it sees a STOP (the
+// reader never blocks for more): it gives the reader 200 ms once it has taken the line, then lets the engine go on
+// (slowly: 2 ms a step), and asks for an early cancel rather than for the exact next step.
+void after_ending(engine & e) {
+    CHECK(e.pin.wait_taken());
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    e.step_ms = 2;
+    e.g.release();
+}
+
 void test_quit_and_eof() {
     // QUIT during a request: its DONE ... cancel, nothing after it, run() returns 0
     {
@@ -1009,11 +1092,11 @@ void test_quit_and_eof() {
         e.send(gen_line(1000, p, NO_END));
         CHECK(e.g.wait_held());
         e.send("QUIT");
-        CHECK(e.pin.wait_drained());
-        e.g.release();
+        after_ending(e);
         reply r = e.collect();
         check_answer(r, p.size(), 1000, {END_A, END_B}, "QUIT");
-        CHECK(r.finish() == "cancel" && r.T.size() == 3);
+        CHECKF(r.finish() == "cancel" && r.T.size() >= 3 && r.T.size() < 100, "QUIT: %s after %zu tokens",
+               r.finish().c_str(), r.T.size());
         CHECK(e.wait_end());
         CHECK(e.rc == 0);
         CHECK(e.quiet(0.1).empty());
@@ -1026,11 +1109,22 @@ void test_quit_and_eof() {
         e.send(gen_line(1000, p, NO_END));
         CHECK(e.g.wait_held());
         e.pin.close();
-        e.g.release();
+        after_ending(e);
         reply r = e.collect();
-        CHECK(r.ok && r.finish() == "cancel" && r.T.size() == 2);
+        CHECKF(r.ok && r.finish() == "cancel" && r.T.size() >= 2 && r.T.size() < 100, "EOF: %s after %zu tokens",
+               r.finish().c_str(), r.T.size());
         CHECK(e.wait_end());
         CHECK(e.rc == 0);
+        CHECK(e.quiet(0.1).empty());
+    }
+    // QUIT and the GEN after it in one write: the GEN is never read
+    {
+        engine      e;
+        const ids_t p = prompt_of(26, 10);
+        e.pin.write("QUIT\n" + gen_line(4, p, NO_END) + "\n");
+        CHECK(e.wait_end());
+        CHECK(e.rc == 0);
+        CHECK(e.quiet(0.1).empty());
     }
     // QUIT while idle: no reply, exit code 0
     {
@@ -1230,6 +1324,9 @@ void test_cpu_backend() {
             reply r;
             while (pout.next(ln, 60.0)) {
                 const auto w = words(ln.text);
+                if (w.empty()) {
+                    continue;
+                }
                 if (w[0] == "T") {
                     r.T.push_back((int32_t) std::stol(w[1]));
                 } else if (w[0] == "PP") {
@@ -1322,10 +1419,9 @@ void test_cpu_backend() {
         threw = true;
     }
     CHECK(threw && be->seq_len(q) == 10);
-    in.n      = 60;
-    in.tokens = std::vector<int32_t>(60, 5).data();
-    threw     = false;
+    threw = false;
     const ids_t many(60, 5);
+    in.n      = 60;
     in.tokens = many.data();
     try {
         be->append(q, in, q4::append_options());
@@ -1354,7 +1450,8 @@ int main() {
     const part parts[] = {
         {"start", test_start},          {"greedy", test_greedy},       {"end ids", test_end_ids},
         {"sampling", test_sampling},    {"logprobs", test_logprobs},   {"cache", test_cache},
-        {"long prompt", test_long_prompt}, {"stop", test_stop},        {"think", test_think},
+        {"cache limits", test_cache_limits}, {"long prompt", test_long_prompt}, {"stop", test_stop},
+        {"think", test_think},
         {"quit and eof", test_quit_and_eof}, {"refusals", test_refusals}, {"failures", test_failures},
         {"cpu backend", test_cpu_backend},
     };
