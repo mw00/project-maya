@@ -31,7 +31,22 @@ struct LayerW {
     const uint8_t* base = nullptr;
     size_t stride = 0, off_up = 0, off_down = 0;
     int ty_gu = 0, ty_d = 0, fmt = 0;
+    // (an EXL3 pack's layer, x3 set: each role's - 0 gate, 1 up, 2 down - FP16 suh, FP16 svh and trellis at these
+    //  offsets from an expert's start, its K2; ik2_exact_x3.h's arithmetic)
+    bool x3 = false;
+    size_t x3_suh[3] = {0, 0, 0}, x3_svh[3] = {0, 0, 0}, x3_tr[3] = {0, 0, 0};
+    int x3_k2[3] = {0, 0, 0};
 };
+/// An EXL3 matrix (k inputs, n outputs, K2, ik2_exact_x3.h's layout): xr [k] = its input rotation of x [k]; then
+/// y [128] = outputs n0 .. n0 + 127 in the header's sums (the fastest form here - the same bits as every other)
+void x3_rot_in(const float* x, const uint16_t* suh, int k, float* xr);
+void x3_block(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y);
+/// whether this CPU's form takes K2 (else x3_block is the scalar reference)
+bool x3_fast(int K2);
+/// One EXL3 expert (an x3 layer's layout, its bytes at `expert`): h [F] = swiglu(gate . x, up . x), y [C] = down . h -
+/// the lane's rows for one expert, on the calling thread (checks)
+void x3_expert(const LayerW& L, const uint8_t* expert, const float* x, int C, int F, float gcap, float ucap, float* h,
+               float* y);
 
 /// The NUMA placement of the experts the lane reads (Linux, 2+ nodes with CPUs): each span's pages on its node -
 /// first touched from a thread bound to that node (MPOL_BIND where the node's free and file pages hold its share,

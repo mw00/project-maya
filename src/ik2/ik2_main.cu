@@ -2076,7 +2076,8 @@ __global__ void exl3_plan_kernel(const int* top, int n, const uint8_t* const* ta
 }
 // a window's groups (group_route's: blob / n / row [g][kGroupMax], groups past the last n = 0) as win_experts takes
 // them: gptr [G], gstart [G + 1], gent (the entries t K + k), *ng = G - one warp, S <= 64: lane l the groups l and
-// l + 32, their starts a warp scan of the counts (one thread walking them took ~12 us a visit)
+// l + 32, their starts a warp scan of the counts (one thread walking them took ~12 us a visit).  A group whose blob is
+// null or k::kHeldElsewhere (the split: another GPU's, its rows taken from there) is left out, the others kept in order.
 // (top / tab / plan given: exl3_plan_kernel's plan[i] = tab[top[i]] for the S entries too - one launch for both)
 __global__ void exl3_groups_kernel(const uint8_t* const* blob, const int* n, const int* row, int S, int gmax,
                                    unsigned long long* gptr, int* gstart, int* gent, int* ng, const int* top = nullptr,
@@ -2090,7 +2091,11 @@ __global__ void exl3_groups_kernel(const uint8_t* const* blob, const int* n, con
     // G: the first group without entries (or S)
     const unsigned e0 = __ballot_sync(0xffffffffu, g0 < S && m0 <= 0), e1 = __ballot_sync(0xffffffffu, g1 < S && m1 <= 0);
     const int G = e0 ? __ffs(e0) - 1 : e1 ? 32 + __ffs(e1) - 1 : S;
-    const int c0 = g0 < G ? m0 : 0, c1 = g1 < G ? m1 : 0;
+    const bool v0 = g0 < G && (uintptr_t) blob[g0] > k::kHeldElsewhere, v1 = g1 < G && (uintptr_t) blob[g1] > k::kHeldElsewhere;
+    const unsigned b0 = __ballot_sync(0xffffffffu, v0), b1 = __ballot_sync(0xffffffffu, v1);
+    const unsigned below = (1u << lane) - 1u;
+    const int i0 = __popc(b0 & below), i1 = __popc(b0) + __popc(b1 & below);   // (the kept groups' places)
+    const int c0 = v0 ? m0 : 0, c1 = v1 ? m1 : 0;
     int s0 = c0, s1 = c1;   // inclusive scans
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -2099,16 +2104,19 @@ __global__ void exl3_groups_kernel(const uint8_t* const* blob, const int* n, con
     }
     const int tot0 = __shfl_sync(0xffffffffu, s0, 31);
     const int at0 = s0 - c0, at1 = tot0 + s1 - c1;
-    if (g0 < G) {
-        gptr[g0] = (unsigned long long) blob[g0], gstart[g0] = at0;
+    if (v0) {
+        gptr[i0] = (unsigned long long) blob[g0], gstart[i0] = at0;
         for (int j = 0; j < c0; ++j) gent[at0 + j] = row[g0 * gmax + j];
     }
-    if (g1 < G) {
-        gptr[g1] = (unsigned long long) blob[g1], gstart[g1] = at1;
+    if (v1) {
+        gptr[i1] = (unsigned long long) blob[g1], gstart[i1] = at1;
         for (int j = 0; j < c1; ++j) gent[at1 + j] = row[g1 * gmax + j];
     }
     const int total = tot0 + __shfl_sync(0xffffffffu, s1, 31);
-    if (lane == 0) gstart[G] = total, *ng = G;
+    if (lane == 0) {
+        const int kept = __popc(b0) + __popc(b1);
+        gstart[kept] = total, *ng = kept;
+    }
 }
 // FP16 rows [nblk * 32 values] as planar Q8_0 (q [..] int8, d [nblk] FP16 scales): llama.cpp's quantize_row_q8_0 per
 // 32 values (an EXL3 head's decode for the drafter, read as a GGUF's Q8_0 head is) - one warp a block
@@ -3026,7 +3034,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     }
 
     std::vector<char> p1skip;
-    const bool p1 = g_off && !g_ep && !g_tp && Ly.ty[0] != kEXL3 && pf1_pick(l, c, W.cnt, EC, T, p1skip);
+    const bool p1 = g_off && !g_ep && !g_tp && pf1_pick(l, c, W.cnt, EC, T, p1skip);
     if (p1) pf1_run(M, l, T, xq16, W, p1skip, gidx, sg, su, wtr);
     const bool px = !p1 && g_off && !g_ep && !g_tp && Ly.ty[0] != kEXL3 && pfx_plan(M, l, T, W.cnt, EC, W);
     if (px) pfx_begin(M, l, T, xq16, gidx, sg, su);
@@ -3690,6 +3698,30 @@ bool graph_exec(FastGraph& G) {
 int g_fgraph_slot = 0;   // (--parallel: the conversation bound to the visits (g_slot_cur above), the one g_fgraph holds)
 bool g_fgraph_abl = false, g_bgraph_abl = false;   // (--ablate: the projection the graphs were recorded with)
 
+#ifdef IK2_EXL3
+// an EXL3 layer's experts as the exact kernels read them
+k::OffX3 off_x3(const Layer& Ly) {
+    k::OffX3 o{};
+    for (int r = 0; r < 3; ++r)
+        o.suh[r] = Ly.x3.suh[r], o.svh[r] = Ly.x3.svh[r], o.tr[r] = Ly.x3.trellis[r], o.k2[r] = Ly.x3.k2[r];
+    return o;
+}
+#endif
+// the exact kernels of a layer's experts (ik2_exact.h's - an EXL3 pack's: ik2_exact_x3.h's), slots of cls 0
+void off_gu_x(const Layer& Ly, const Config& c, const uint8_t* const* blob, const int* cls, int K, const float* x,
+              const float* sg, const float* su, float* h, cudaStream_t s) {
+#ifdef IK2_EXL3
+    if (Ly.ty[0] == kEXL3) return k::off_gate_up_x3(blob, cls, K, off_x3(Ly), x, c.C, c.F, sg, su, c.gate_cap, c.up_cap, h, s);
+#endif
+    k::off_gate_up_x(blob, cls, K, Ly.ty[0], Ly.eb[0], x, c.C, c.F, sg, su, c.gate_cap, c.up_cap, h, s);
+}
+void off_dn_x(const Layer& Ly, const Config& c, const uint8_t* const* blob, const int* cls, int K, const float* h,
+              float* y, cudaStream_t s) {
+#ifdef IK2_EXL3
+    if (Ly.ty[0] == kEXL3) return k::off_down_x3(blob, cls, K, off_x3(Ly), h, c.C, c.F, y, s);
+#endif
+    k::off_down_x(blob, cls, K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], h, c.C, c.F, y, s);
+}
 // ---- two GPUs (--gpus 2, the split): GPU 0 runs the offload path (the dense weights, the K / V cache, every prompt,
 // its tier of the experts, the misses fetched from host memory); GPU 1 holds the next experts by the profile's picks a
 // byte and runs a token's picks of them.  A token's MoE: x and the router's logits go over, GPU 1 routes them with its
@@ -3745,6 +3777,9 @@ struct TwoGpu {
     // (lane parity on the split, IK2_LANE set: its picks in ik2_exact.h's sums too - the exact kernels' h and classes)
     float* hx = nullptr;
     int* cls = nullptr;
+    // (an EXL3 pack: a window's h [S][F] and its groups as win_experts takes them - exl3_groups_kernel's)
+    float* x3h = nullptr;
+    unsigned long long* x3grp = nullptr;
     // (the look-ahead, g_ahead: its stream for the next visit's likely misses, the predicted picks GPU 0 sends - two,
     //  a visit's parity each - its copies' list, events after its own fetch and after the look-ahead's copies)
     cudaStream_t as = nullptr;
@@ -4189,8 +4224,12 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     }
     peer_fetch(M, l, T, T.blob, rtop);
     if (g_lane) {   // (lane parity on the split: every row in ik2_exact.h's sums, wherever its expert runs)
-        k::off_gate_up_x(T.blob, T.cls, c.K, Ly.ty[0], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap, T.hx, T.s);
-        k::off_down_x(T.blob, T.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.hx, C, c.F, T.y32, T.s);
+        off_gu_x(Ly, c, T.blob, T.cls, c.K, T.xq, T.sg, T.su, T.hx, T.s);
+        off_dn_x(Ly, c, T.blob, T.cls, c.K, T.hx, T.y32, T.s);
+#ifdef IK2_EXL3
+    } else if (Ly.ty[0] == kEXL3) {   // (an EXL3 pack: GPU 0's token kernels - the picks it does not hold skipped)
+        exl3_experts(Ly, c, T.blob, T.xq, T.y32, T.s);
+#endif
     } else if (exp_tc) {
         k::experts_gate_up_swiglu_mma(T.blob, c.K, Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su, c.gate_cap,
                                       c.up_cap, T.h16, T.s);
@@ -4262,8 +4301,12 @@ void two_send_mail(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
                    exp_tc ? (uint16_t*) T.gu32 : nullptr);
     peer_fetch(M, l, T, T.blob, rtop);
     if (g_lane) {
-        k::off_gate_up_x(T.blob, T.cls, c.K, Ly.ty[0], Ly.eb[0], xq, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap, T.hx, T.s);
-        k::off_down_x(T.blob, T.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.hx, C, c.F, T.y32, T.s);
+        off_gu_x(Ly, c, T.blob, T.cls, c.K, xq, T.sg, T.su, T.hx, T.s);
+        off_dn_x(Ly, c, T.blob, T.cls, c.K, T.hx, T.y32, T.s);
+#ifdef IK2_EXL3
+    } else if (Ly.ty[0] == kEXL3) {
+        exl3_experts(Ly, c, T.blob, xq, T.y32, T.s);
+#endif
     } else if (exp_tc) {
         k::experts_gate_up_swiglu_mma(T.blob, c.K, Ly.eb[0], (const uint16_t*) T.gu32, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap,
                                       T.h16, T.s);
@@ -4455,6 +4498,12 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
         const int cnt_e = W.cnt[e], st_e = W.start[e];
         const uint8_t* sl = P.tab[l][e];
         MAYA_LAUNCH(cnt_e, 256, P.s, gather_f16_16_kernel)(P.x16, P.gidx + st_e, cnt_e, C, P.ex16);
+#ifdef IK2_EXL3
+        if (Ly.ty[0] == kEXL3) {   // (an EXL3 pack: gate's and up's rows decoded to FP16, as GPU 0's prompt path past 64 rows)
+            ik2::exl3::reconstruct_rows(exl3_mat(Ly, sl, 0, C, F), P.w16, false, P.s);
+            ik2::exl3::reconstruct_rows(exl3_mat(Ly, sl, 1, C, F), P.w16 + (size_t) F * C, false, P.s);
+        } else
+#endif
         if (Ly.ty[0] == Ly.ty[1]) {
             k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, P.w16, P.s);
         } else {
@@ -4463,6 +4512,10 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
         }
         gemm(P.w16, 2 * F, C, P.ex16, cnt_e, P.gu32);
         k::swiglu_cap_f32(P.gu32, cnt_e, F, P.sg + st_e, P.su + st_e, c.gate_cap, c.up_cap, P.h16, P.s);
+#ifdef IK2_EXL3
+        if (Ly.ty[2] == kEXL3) ik2::exl3::reconstruct_rows(exl3_mat(Ly, sl, 2, F, C), P.w16, false, P.s);
+        else
+#endif
         k::decode_f16(Ly.ty[2], sl + Ly.eb[0] + Ly.eb[1], (size_t) C * F, P.w16, P.s);
         gemm(P.w16, C, F, P.h16, cnt_e, P.y32);
         MAYA_LAUNCH(cnt_e, 256, P.s, scatter_add_rows_kernel)(P.y32, P.gidx + st_e, P.wtr + st_e, C, P.tmp, C);
@@ -5280,9 +5333,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
                                  g_offs.ls, g_offs.cls, g_s, g_two.on);
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
-                k::off_gate_up_x(W.blob, g_offs.cls, c.K, Ly.ty[0], Ly.eb[0], W.xq, C, c.F, W.sg, W.su, c.gate_cap,
-                                 c.up_cap, g_offs.hx, g_s);
-                k::off_down_x(W.blob, g_offs.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, c.F, W.y32, g_s);
+                off_gu_x(Ly, c, W.blob, g_offs.cls, c.K, W.xq, W.sg, W.su, g_offs.hx, g_s);
+                off_dn_x(Ly, c, W.blob, g_offs.cls, c.K, g_offs.hx, W.y32, g_s);
                 k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
                 if (g_two.on)   // (lane parity on the split: the other GPUs' rows, their exact sums)
                     for (int p = 0; p < g_n_peer; ++p) {
@@ -5804,6 +5856,13 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
         T.hx = dalloc<float>((size_t) K * c.F), T.cls = dalloc<int>(K);
         CU(cudaMemset(T.cls, 0, (size_t) K * sizeof(int)));
     }
+#ifdef IK2_EXL3
+    if (c.exl3) {   // (an EXL3 pack: the window's h and groups; the kernels' scratch for its stream, before any graph)
+        T.x3h = dalloc<float>((size_t) S * c.F);
+        T.x3grp = dalloc<unsigned long long>(64 + (65 + 64 + 2) / 2 + 1);
+        if (!ik2::exl3::prepare(T.s)) die("EXL3 kernels: GPU " + std::to_string(T.dev) + "'s scratch could not be allocated");
+    }
+#endif
     CU(cudaSetDevice(0));
     T.y_in = dalloc<float>((size_t) S * C);
     CU(cudaEventCreateWithFlags(&T.ev_x, cudaEventDisableTiming));
@@ -5862,7 +5921,8 @@ bool part_setup(const Model& M, const std::vector<char>& tier, const std::vector
     const Config& c = M.c;
     const char* pe = getenv("IK2_PART");
     const int nf = 1 + g_n_peer, E = c.E;
-    if ((pe && std::atoi(pe) == 0) || g_lane || nf < 2 || nf > 1 + kMaxPeers || c.F % nf || c.C % nf || c.K > k::kOffMaxK)
+    if ((pe && std::atoi(pe) == 0) || g_lane || nf < 2 || nf > 1 + kMaxPeers || c.F % nf || c.C % nf || c.K > k::kOffMaxK ||
+        c.exl3)   // (an EXL3 pack: its experts' kernels take whole matrices - the misses fetched whole)
         return false;
     for (int p = 0; p < g_n_peer; ++p)   // (the parts' hand-offs: plain peer copies)
         if (g_peer[p].mail || g_peer[p].stage.empty() || !g_peer[p].link.all_peer) return false;
@@ -6758,6 +6818,9 @@ inline void wl_token(Model& M) {
 // (whether the exact lane has every layer's expert formats - lane_init's own test, also asked before the tier's plan)
 bool lane_fmt_ok(const Config& c, int t) {
     const bool iq = t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ1_S || t == k::kIQ1_M;
+#ifdef IK2_EXL3   // (an EXL3 pack's mul1 experts: ik2_exact_x3.h's sums, outputs in transform blocks of 128)
+    if (t == kEXL3) return c.exl3_cb == 2 && c.C % 128 == 0 && c.F % 128 == 0;
+#endif
     return t == k::kNVFP4 || t == k::kQ8_0 || (iq && c.C % 256 == 0 && c.F % 256 == 0);
 }
 bool lane_formats(const Model& M) {
@@ -6766,6 +6829,11 @@ bool lane_formats(const Model& M) {
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
         if (!lane_fmt_ok(c, Ly.ty[0]) || Ly.ty[1] != Ly.ty[0] || !lane_fmt_ok(c, Ly.ty[2])) return false;
+#ifdef IK2_EXL3
+        if (Ly.ty[0] == kEXL3)
+            for (int r = 0; r < 3; ++r)
+                if (Ly.x3.cb != 2 || Ly.x3.k2[r] < 2 || Ly.x3.k2[r] > 16) return false;
+#endif
     }
     return true;
 }
@@ -6779,7 +6847,7 @@ std::vector<int> lane_classes(const Model& M) {
     const int top = (int) (std::max_element(n_down.begin(), n_down.end()) - n_down.begin());
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
-        cls[l] = Ly.ty[0] == k::kNVFP4 ? 0 : Ly.ty[0] == k::kQ8_0 ? 1 : Ly.ty[2] == top ? 0 : 1;
+        cls[l] = Ly.ty[0] == k::kNVFP4 || Ly.ty[0] == kEXL3 ? 0 : Ly.ty[0] == k::kQ8_0 ? 1 : Ly.ty[2] == top ? 0 : 1;
     }
     return cls;
 }
@@ -7288,6 +7356,66 @@ void lane_tune_token(bool decode) {
     else lane_tune_size(T.pick);
 }
 
+#ifdef IK2_EXL3
+// IK2_X3_CHECK=1: a few EXL3 experts in host memory through the GPU's exact kernels and the CPU lane's form, every
+// output bit compared (h and y) - the lane-parity mode's promise, on this PC's own forms
+void x3_lane_check(const Model& M) {
+    const Config& c = M.c;
+    const int C = c.C, F = c.F, n = 4;
+    std::vector<float> x(C);
+    for (int i = 0; i < C; ++i) x[i] = std::sin(0.37f * i + 0.1f) * 0.8f + 0.05f * std::cos(1.3f * i);
+    float *xd = dalloc<float>(C), *hd = dalloc<float>((size_t) n * F), *yd = dalloc<float>((size_t) n * C);
+    float* sgd = dalloc<float>(n);
+    int* clsd = dalloc<int>(n);
+    const uint8_t** tb = dalloc<const uint8_t*>(n);
+    const std::vector<float> ones(n, 1.0f);
+    CU(cudaMemcpy(xd, x.data(), (size_t) C * 4, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(sgd, ones.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+    CU(cudaMemset(clsd, 0, (size_t) n * 4));
+    size_t bad = 0, all = 0;
+    double maxd = 0;
+    for (int l : {0, c.n_layer / 2, c.n_layer - 1}) {
+        const Layer& Ly = M.L[l];
+        std::vector<int> ex;
+        for (int e = 0; e < c.E && (int) ex.size() < n; e += 37 % c.E)
+            if (Ly.nopin.empty() || !Ly.nopin[(size_t) e]) ex.push_back(e);
+        for (int e = 0; e < c.E && (int) ex.size() < n; ++e)
+            if ((Ly.nopin.empty() || !Ly.nopin[(size_t) e]) && std::find(ex.begin(), ex.end(), e) == ex.end()) ex.push_back(e);
+        const int m = (int) ex.size();
+        if (!m) continue;
+        uint8_t* dev = dalloc<uint8_t>((size_t) m * Ly.slot_bytes);
+        std::vector<const uint8_t*> slots(m);
+        for (int i = 0; i < m; ++i) {
+            CU(cudaMemcpy(dev + (size_t) i * Ly.slot_bytes, Ly.host[0] + (size_t) ex[i] * Ly.slot_bytes, Ly.slot_bytes,
+                          cudaMemcpyHostToDevice));
+            slots[i] = dev + (size_t) i * Ly.slot_bytes;
+        }
+        CU(cudaMemcpy(tb, slots.data(), (size_t) m * sizeof(void*), cudaMemcpyHostToDevice));
+        off_gu_x(Ly, c, tb, clsd, m, xd, sgd, sgd, hd, g_s);
+        off_dn_x(Ly, c, tb, clsd, m, hd, yd, g_s);
+        std::vector<float> hg((size_t) m * F), yg((size_t) m * C), hc((size_t) m * F), yc((size_t) m * C);
+        CU(cudaStreamSynchronize(g_s));
+        CU(cudaMemcpy(hg.data(), hd, hg.size() * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(yg.data(), yd, yg.size() * 4, cudaMemcpyDeviceToHost));
+        ik2::lane::LayerW lw{};
+        lw.x3 = true;
+        for (int r = 0; r < 3; ++r)
+            lw.x3_suh[r] = Ly.x3.suh[r], lw.x3_svh[r] = Ly.x3.svh[r], lw.x3_tr[r] = Ly.x3.trellis[r], lw.x3_k2[r] = Ly.x3.k2[r];
+        for (int i = 0; i < m; ++i)
+            ik2::lane::x3_expert(lw, Ly.host[0] + (size_t) ex[i] * Ly.slot_bytes, x.data(), C, F, c.gate_cap, c.up_cap,
+                                 hc.data() + (size_t) i * F, yc.data() + (size_t) i * C);
+        for (size_t i = 0; i < hg.size(); ++i) bad += std::memcmp(&hg[i], &hc[i], 4) != 0, maxd = std::max(maxd, (double) std::fabs(hg[i] - hc[i]));
+        for (size_t i = 0; i < yg.size(); ++i) bad += std::memcmp(&yg[i], &yc[i], 4) != 0, maxd = std::max(maxd, (double) std::fabs(yg[i] - yc[i]));
+        all += hg.size() + yg.size();
+        std::printf("IK2_X3_CHECK layer %d: %d experts, h[0..2] %.6f %.6f %.6f, y[0..2] %.6f %.6f %.6f (CPU %.6f %.6f %.6f)\n",
+                    l, m, hg[0], hg[1], hg[2], yg[0], yg[1], yg[2], yc[0], yc[1], yc[2]);
+        CU(cudaFree(dev));
+    }
+    std::printf("IK2_X3_CHECK: %zu of %zu values differ between the GPU's exact kernels and the CPU lane (%s rows%s), max |d| %.3g\n",
+                bad, all, ik2::lane::rows_form(), ik2::lane::x3_fast(M.L[0].x3.k2[0]) ? "" : ", the scalar EXL3 form", maxd);
+    for (void* q : {(void*) xd, (void*) hd, (void*) yd, (void*) sgd, (void*) clsd, (void*) tb}) CU(cudaFree(q));
+}
+#endif
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
@@ -7298,6 +7426,14 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
         lw[l] = {Ly.host[0], Ly.slot_bytes, Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2], g_offs.fmt[l]};
+#ifdef IK2_EXL3
+        if (Ly.ty[0] == kEXL3) {   // (ik2_exact_x3.h's sums on the lane)
+            lw[l].x3 = true;
+            for (int r = 0; r < 3; ++r)
+                lw[l].x3_suh[r] = Ly.x3.suh[r], lw[l].x3_svh[r] = Ly.x3.svh[r], lw[l].x3_tr[r] = Ly.x3.trellis[r],
+                lw[l].x3_k2[r] = Ly.x3.k2[r];
+        }
+#endif
     }
     g_offs.cost = dalloc<k::LaneCost>(1);
     g_offs.ls = dalloc<k::LaneState>(1);
@@ -7317,6 +7453,9 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     CU(cudaHostGetDevicePointer((void**) &g_offs.job_d, g_offs.job_h, 0));
     CU(cudaHostGetDevicePointer((void**) &g_offs.done_d, g_offs.done_h, 0));
     g_offs.lane = std::make_unique<ik2::lane::Server>(threads, C, F, c.gate_cap, c.up_cap, lw, g_offs.job_h, g_offs.done_h);
+#ifdef IK2_EXL3
+    if (const char* xc = getenv("IK2_X3_CHECK"); xc && std::atoi(xc) && M.L[0].ty[0] == kEXL3) x3_lane_check(M);
+#endif
     std::vector<float> xr(C);
     for (int i = 0; i < C; ++i) xr[i] = std::sin(0.37f * i) * 0.8f;
     // (the timings' experts: the i-th of a layer's in host memory - the tier's are not there when only the rest is
@@ -7421,9 +7560,8 @@ bool lane_init(Model& M, const std::string& want, int threads) {
             CU(cudaEventElapsedTime(&ms, e0, e1));
             best_f = std::min(best_f, ms * 1e3f / fh.n);
             CU(cudaEventRecord(e0, g_s));
-            k::off_gate_up_x(tb, g_offs.cls, fh.n, Ly.ty[0], Ly.eb[0], xd, C, F, sgd, sgd, c.gate_cap, c.up_cap,
-                             g_offs.hx, g_s);
-            k::off_down_x(tb, g_offs.cls, fh.n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, F, yd, g_s);
+            off_gu_x(Ly, c, tb, g_offs.cls, fh.n, xd, sgd, sgd, g_offs.hx, g_s);
+            off_dn_x(Ly, c, tb, g_offs.cls, fh.n, g_offs.hx, yd, g_s);
             CU(cudaEventRecord(e1, g_s));
             CU(cudaEventSynchronize(e1));
             CU(cudaEventElapsedTime(&ms, e0, e1));
@@ -7697,6 +7835,24 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
 // sits: drafting on two GPUs gives plain decoding's answers there.
 static_assert(kTwoWin == kBlockMax, "the two-GPU window's buffers");
 static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int T, int S, bool tc) {
+#ifdef IK2_EXL3
+    if (Ly.ty[0] == kEXL3) {   // (an EXL3 pack: GPU 0's window kernels over the groups this GPU holds)
+        unsigned long long* gptr = G.x3grp;
+        int* gstart = (int*) (G.x3grp + 64);
+        int* gent = gstart + 65;
+        int* ng = gent + 64;
+        exl3_groups_kernel<<<1, 32, 0, G.s>>>(G.wblob, G.wn, G.wrow, S, k::kGroupMax, gptr, gstart, gent, ng);
+        ik2::exl3::WinArgs a;
+        a.grp_ptr = gptr, a.grp_start = gstart, a.grp_ent = gent, a.n_groups = ng;
+        a.x = G.wx, a.x_stride = c.C;
+        a.h = G.x3h, a.part = G.y32;
+        a.lay = Ly.x3;
+        a.T = T, a.k = c.K, a.ept = c.K, a.n_embd = c.C, a.n_ff = c.F;
+        a.gcap = c.gate_cap, a.ucap = c.up_cap;
+        if (!ik2::exl3::win_experts(a, G.s)) die("EXL3 experts: a window the kernels do not take (GPU " + std::to_string(G.dev) + ")");
+        return;
+    }
+#endif
     if (!tc && win_by_picks(Ly)) {   // (the one-token kernels a pick at a time: the same rows)
         win_experts(Ly, c, (int) (&G - g_peer) + 1, 0, G.wblob, G.wn, G.wtok, G.wrow, S, Ly.eb[0], c.F, G.wx, G.sg, G.su,
                     G.h16, Ly.eb[0] + Ly.eb[1], G.h16, c.C, G.y32, G.s, true, true);
@@ -11249,7 +11405,12 @@ bool hot_pin_copy(Model& M, int key, const uint8_t* slot) {
         std::vector<ik2::lane::Span> sp;
         const int R[3] = {c.F, c.F, c.C};
         size_t ro = 0;
-        for (int r = 0; r < 3; ro += Ly.eb[r], ++r) {
+        if (Ly.ty[0] == kEXL3)   // (an EXL3 expert: its bytes in parts, as at the load)
+            for (int q = 0; q < g_hot.numa; ++q) {
+                const size_t a0 = sb * q / g_hot.numa / 4096 * 4096, a1 = q + 1 == g_hot.numa ? sb : sb * (q + 1) / g_hot.numa / 4096 * 4096;
+                sp.push_back({hp + a0, a1 - a0, q});
+            }
+        for (int r = 0; r < 3 && Ly.ty[0] != kEXL3; ro += Ly.eb[r], ++r) {
             if (Ly.eb[r] == 0 || Ly.eb[r] % (size_t) R[r]) continue;
             const size_t rb = Ly.eb[r] / (size_t) R[r];
             for (int q = 0; q < g_hot.numa; ++q) {
@@ -12042,9 +12203,12 @@ int main(int argc, char** argv) {
 #ifdef IK2_EXL3
     if (c.exl3) {   // (an EXL3 pack: what its experts' path covers so far - one GPU, no CPU lane, the exact window)
         auto on = [](const char* e) { return getenv(e) && std::atoi(getenv(e)); };
-        if (n_gpu != 1 || dual() || g_two.want) die("EXL3 experts: one GPU so far (--gpus 1, no IK2_EP / IK2_TP)");
-        if (g_cpu || on("IK2_LANE")) die("EXL3 experts: no CPU lane (IK2_CPU / IK2_LANE) - the lane reads GGUF blocks");
-        if (on("IK2_PART") || on("IK2_DRAFT_GPU")) die("EXL3 experts: IK2_PART / IK2_DRAFT_GPU are not supported yet");
+        if (dual()) die("EXL3 experts: no IK2_EP / IK2_TP so far (--gpus N: the split runs them)");
+        if (g_cpu) {   // (the cache path's lane takes NVFP4 layers only, as with a GGUF's other types: none here)
+            std::printf("NOTE IK2_CPU: the cache path's CPU lane computes NVFP4 experts, an EXL3 pack has none - not "
+                        "started (the offload path's lane, IK2_LANE, has EXL3 rows)\n");
+            g_cpu.reset();
+        }
         if (!g_block_exact) die("EXL3 experts: the exact window only (no IK2_BLOCK_EXACT=0)");
         if (!ik2::exl3::prepare(g_s)) die("EXL3 kernels: the stream's scratch could not be allocated");
         std::printf("EXL3 experts: codebook %d, gate/up %s bits, down %s bits by layer\n", c.exl3_cb,
@@ -13461,10 +13625,13 @@ int main(int argc, char** argv) {
         const char* dg_env = getenv("IK2_DRAFT_GPU");
         const int dg = dg_env && *dg_env ? std::atoi(dg_env) : -1;
         if (dg > 0 && g_drem.dev < 0) {
-            if (!g_two.want || dg != g_two.dev || draft_head || !M.out_w.q8 || dual())   // (GPU 1: pf1_peer's link)
+            // (an EXL3 head: its planar Q8_0 decode, g_x3_hq8, goes over the same way - GPU 0's copy then freed)
+            const int8_t* hq8 = M.out_w.q8 ? M.out_w.q8 : g_x3_hq8;
+            const uint16_t* hq8d = M.out_w.q8 ? M.out_w.q8d : g_x3_hq8d;
+            if (!g_two.want || dg != g_two.dev || draft_head || !hq8 || dual())   // (GPU 1: pf1_peer's link)
                 std::printf("NOTE maya-ik2: IK2_DRAFT_GPU=%d is for the two-GPU split with the head as Q8: the drafter stays on GPU 0 "
                             "(gpus %d, split %d on GPU %d, head f16 %d, head q8 %d, ep/tp %d)\n", dg, n_gpu, (int) g_two.want, g_two.dev,
-                            draft_head != nullptr, M.out_w.q8 != nullptr, (int) dual());
+                            draft_head != nullptr, hq8 != nullptr, (int) dual());
             else {
                 DraftRemote& R = g_drem;
                 R.dev = dg, R.C = c.C, R.ld = g_taps_ld, R.ntap = g_final_tap + 1;
@@ -13483,8 +13650,13 @@ int main(int argc, char** argv) {
                 const size_t qb = (size_t) c.n_rows * c.C, db = (size_t) c.n_rows * (c.C / 32) * sizeof(uint16_t);
                 R.q8 = dalloc<int8_t>(qb);
                 R.q8d = dalloc<uint16_t>(db / sizeof(uint16_t));
-                CU(cudaMemcpyPeer(R.q8, dg, M.out_w.q8, 0, qb));
-                CU(cudaMemcpyPeer(R.q8d, dg, M.out_w.q8d, 0, db));
+                CU(cudaMemcpyPeer(R.q8, dg, hq8, 0, qb));
+                CU(cudaMemcpyPeer(R.q8d, dg, hq8d, 0, db));
+            }
+            if (g_drem.dev >= 0 && !M.out_w.q8 && g_x3_hq8) {   // (only the drafter read it: GPU 0's room back)
+                CU(cudaFree(g_x3_hq8));
+                CU(cudaFree(g_x3_hq8d));
+                g_x3_hq8 = nullptr, g_x3_hq8d = nullptr;
             }
         }
         for (int kv8 = kv_want == "fp8" || (off_dr && g_draft_kv8 == 1) ? 1 : 0;
@@ -14093,6 +14265,17 @@ int main(int argc, char** argv) {
                 for (int l = 0; l < c.n_layer; ++l) {
                     const Layer& Ly = M.L[l];
                     uint8_t* blk = (uint8_t*) pin.blocks[l].ptr;
+                    if (Ly.ty[0] == kEXL3) {   // (an EXL3 expert: its pieces read every tile row - its bytes in np
+                                               //  parts, half of each piece's reads on its worker's node on two)
+                        runs_of(l, [&](int e0, int n) {
+                            for (int e = e0; e < e0 + n; ++e)
+                                for (int q = 0; q < np; ++q) {
+                                    const size_t a = Ly.slot_bytes * q / np / 4096 * 4096, b = q + 1 == np ? Ly.slot_bytes : Ly.slot_bytes * (q + 1) / np / 4096 * 4096;
+                                    sp.push_back({blk + (size_t) e * Ly.slot_bytes + a, b - a, q});
+                                }
+                        });
+                        continue;
+                    }
                     const int R[3] = {c.F, c.F, c.C};
                     size_t ro = 0;
                     for (int r = 0; r < 3; ro += Ly.eb[r], ++r) {

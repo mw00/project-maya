@@ -101,7 +101,8 @@ struct ExpertLayout {
     int fmt = 0;   // 2: a GGUF's MXFP4 expert (maya-ds4's own kernels): trellis[r] = matrix r's offset, [out][in / 32]
     int gg_type[3] = {0, 0, 0};   // fmt 2: each role's ggml type (0: MXFP4; maya-ds4's expert_type)
 };
-/// The routed experts of one token (the engine's device plan: plan_ptr[i] = the blob in VRAM, 0 = not on the device;
+/// The routed experts of one token (the engine's device plan: plan_ptr[i] = the blob in VRAM, 0 = not on the device,
+/// 1 = another GPU's (maya-ik2's split: k::kHeldElsewhere) - both skipped, their down rows zeros;
 /// plan_w[i] its weight).  gate/up over x (n_embd F32) -> softcapped swiglu -> h (F32 [k][n_ff], scratch the caller
 /// owns), then down over h, the weighted sum in plan order, + cpu_part when *cpu_flag, + sh_out when given -> out.
 /// A mixed-precision quant's layer (the experts of one layer at different K, gate / up / down of one expert

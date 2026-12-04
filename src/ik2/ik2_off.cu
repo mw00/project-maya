@@ -2,6 +2,7 @@
 #include "ik2_off.cuh"
 
 #include "ik2_exact.h"
+#include "ik2_exact_x3.h"
 
 namespace ik2::k {
 namespace {
@@ -691,6 +692,99 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     if ((threadIdx.x & 3) == 0 && r < C) y[(size_t) slot * C + r] = d;
 }
 
+// ---- EXL3 experts in the exact lane's arithmetic (ik2_exact_x3.h).  A block: 128 outputs of NR matrices of one slot
+// (gate and up: NR 2, the thread group g = threadIdx.x / 128 its matrix, then the SwiGLU; down: NR 1), a thread an
+// output - its four chains over the tile rows in the header's order, the tiles of kX3Rows tile rows staged in shared
+// memory a step - and each matrix's two transforms by its group's warps (128 values a warp, 4 a lane).
+constexpr int kX3Rows = 4;   // tile rows staged at a time
+// the 128-point transform of the 128 values a warp holds (value 4 lane + j in v[j]), each stage's pairs made as
+// fwht128's: h = 1, 2 in the lane's registers, 4 .. 64 with lane ^ (h / 4)
+__device__ __forceinline__ void x3_fwht_warp(float (&v)[4], int lane) {
+    float a = v[0], b = v[1], c = v[2], d = v[3];
+    const float s0 = x::add(a, b), d0 = x::sub(a, b), s1 = x::add(c, d), d1 = x::sub(c, d);
+    v[0] = x::add(s0, s1), v[1] = x::add(d0, d1), v[2] = x::sub(s0, s1), v[3] = x::sub(d0, d1);
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const bool hi = (lane & m) != 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
+            v[j] = hi ? x::sub(o, v[j]) : x::add(v[j], o);
+        }
+    }
+}
+template <int NR>
+__global__ void __launch_bounds__(128 * NR) off_x3_kernel(const uint8_t* const* blob, const int* cls, OffX3 lay, int r0,
+                                                         const float* __restrict__ xin, size_t x_stride, int k, int n,
+                                                         const float* __restrict__ sg, const float* __restrict__ su,
+                                                         float gcap, float ucap, float* __restrict__ out) {
+    const int slot = blockIdx.y;
+    const uint8_t* base = blob[slot];
+    if (cls[slot] || (uintptr_t) base <= 1u) return;
+    const int g = threadIdx.x >> 7, t = threadIdx.x & 127, lane = threadIdx.x & 31, wg = t >> 5;
+    const int role = r0 + g, K2 = lay.k2[role], nw = 4 * K2;
+    MAYA_SHARED_DYN(float, sm);
+    float* xr = sm + (size_t) g * k;                                   // [NR][k] the rotated input
+    float* zs = sm + (size_t) NR * k + g * 128;                        // [NR][128] the sums
+    uint32_t* tw = (uint32_t*) (sm + (size_t) NR * (k + 128)) + (size_t) g * kX3Rows * 8 * 64;   // [NR][rows][8][nw]
+    const float* xv = xin + (size_t) slot * x_stride;
+    const uint16_t* suh = (const uint16_t*) (base + lay.suh[role]);
+    for (int b = wg; b < k / 128; b += 4) {   // the input rotation, a block of 128 a warp
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = x::mul(xv[b * 128 + 4 * lane + j], x::h2f(suh[b * 128 + 4 * lane + j]));
+        x3_fwht_warp(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) xr[b * 128 + 4 * lane + j] = x::mul(v[j], x3x::kRScale);
+    }
+    const int c = t & 15, tc = t >> 4;
+    int E[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) E[r] = x3x::ring_end(K2, x3x::tile_pos(r, c));
+    const uint32_t* tr = (const uint32_t*) (base + lay.tr[role]) + (size_t) blockIdx.x * 8 * nw;
+    const int kts = k / 16;
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int kt0 = 0; kt0 < kts; kt0 += kX3Rows) {
+        const int nr = min(kX3Rows, kts - kt0);
+        __syncthreads();   // (the step before read its tiles; the rotation's xr written)
+        for (int rr = 0; rr < nr; ++rr)
+            for (int i = t; i < 8 * nw; i += 128) tw[(rr * 8) * 64 + i] = tr[(size_t) (kt0 + rr) * (n / 16) * nw + i];
+        __syncthreads();
+        for (int rr = 0; rr < nr; ++rr) {
+            const int kt = kt0 + rr;
+            const uint32_t* w = tw + (rr * 8) * 64 + tc * nw;
+            const float* xk = xr + 16 * kt;
+            float acc = a[kt & 3];
+#pragma unroll
+            for (int r = 0; r < 16; ++r) acc = x::fma(x3x::wt(x3x::window(w, K2, E[r])), xk[r], acc);
+            a[kt & 3] = acc;
+        }
+    }
+    zs[t] = x::add(x::add(a[0], a[1]), x::add(a[2], a[3]));
+    __syncthreads();
+    const int n0 = blockIdx.x * 128;
+    if (wg == 0) {   // (the output transform: its group's first warp)
+        const uint16_t* svh = (const uint16_t*) (base + lay.svh[role]);
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = zs[4 * lane + j];
+        x3_fwht_warp(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float y = x::mul(x::mul(v[j], x3x::kRScale), x::h2f(svh[n0 + 4 * lane + j]));
+            if constexpr (NR == 1) out[(size_t) slot * n + n0 + 4 * lane + j] = y;
+            else zs[4 * lane + j] = y;
+        }
+    }
+    if constexpr (NR == 2) {   // (gate's and up's outputs: the SwiGLU, as the GGUF experts' exact kernel)
+        __syncthreads();
+        if (g == 0) {
+            const float* zu = zs + 128;
+            out[(size_t) slot * n + n0 + t] = x::swiglu(x::mul(zs[t], sg[slot]), x::mul(zu[t], su[slot]), gcap, ucap);
+        }
+    }
+}
+
 // nanoseconds, for the lane's 20 s guard
 __device__ __forceinline__ unsigned long long globaltimer() {
 #ifdef MAYA_USE_HIP   // (AMD: no PTX timer - the constant 100 MHz wall clock of RDNA 3 / 4, 10 ns a tick)
@@ -845,6 +939,18 @@ void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_
         MAYA_LAUNCH_DYN(g, 256, (size_t) F * 4, s, off_down_x_kernel<true>)(blob, cls, ty, off_down, h, C, F, y);
     else
         MAYA_LAUNCH_DYN(g, 256, (size_t) F * 4, s, off_down_x_kernel<false>)(blob, cls, ty, off_down, h, C, F, y);
+}
+
+void off_gate_up_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* x, int C, int F,
+                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
+    const size_t sm = ((size_t) 2 * (C + 128) + (size_t) 2 * kX3Rows * 8 * 64) * 4;
+    MAYA_LAUNCH_DYN(dim3(F / 128, K), 256, sm, s, off_x3_kernel<2>)(blob, cls, lay, 0, x, 0, C, F, sg, su, gcap, ucap, h);
+}
+void off_down_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* h, int C, int F,
+                 float* y, cudaStream_t s) {
+    const size_t sm = ((size_t) (F + 128) + (size_t) kX3Rows * 8 * 64) * 4;
+    MAYA_LAUNCH_DYN(dim3(C / 128, K), 128, sm, s, off_x3_kernel<1>)(blob, cls, lay, 2, h, (size_t) F, F, C, nullptr,
+                                                                    nullptr, 0.0f, 0.0f, y);
 }
 
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s) {

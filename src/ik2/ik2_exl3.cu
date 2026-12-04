@@ -952,7 +952,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
     const int ei = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
 #endif
     const unsigned long long ptr = a.plan_ptr[ei];
-    if (ptr == 0ull) return;
+    if (ptr <= 1ull) return;
     if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
     const uint8_t* blob = blob_at(ptr);
     const int warp = threadIdx.x >> 5;
@@ -990,9 +990,9 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
     if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
 #if defined(EXL3_SEP_DEV)
     const int sp = blockIdx.z;
-    if (a.dS > 1 && ptr == 0ull) return;        // (moe_down_red_kernel writes its zeros)
+    if (a.dS > 1 && ptr <= 1ull) return;        // (moe_down_red_kernel writes its zeros)
 #endif
-    if (ptr != 0ull) {
+    if (ptr > 1ull) {
         const uint8_t* blob = blob_at(ptr);
         Xin x;
         x.f = a.h + (size_t) ei * a.n_ff;
@@ -1149,7 +1149,7 @@ __global__ void __launch_bounds__(kCols) win_combine_kernel(const KWin a) {
     float p[8];
     for (int i = 0; i < a.k; ++i) {
         const int e = t * a.ept + i;
-        p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        p[i] = a.plan_ptr[e] > 1ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
     }
     a.out[(size_t) t * a.out_stride + r] =
         combine(a.plan_w + t * a.ept, p, a.k,
@@ -1163,7 +1163,7 @@ __global__ void __launch_bounds__(kCols) win_combine_kernel(const KWin a) {
 // grid (n_ff / 128, k): moe_gate_up_kernel's clamped swiglu
 __global__ void __launch_bounds__(kCols) moe_swiglu_kernel(const KMoe a) {
     const int ei = blockIdx.y;
-    if (a.plan_ptr[ei] == 0ull) return;
+    if (a.plan_ptr[ei] <= 1ull) return;
     if (a.skip != nullptr && *a.skip) return;
     const size_t row = (size_t) ei * a.n_ff + blockIdx.x * kCols + threadIdx.x;
     a.h[row] = swiglu(a.h[row], a.u[row], a.gcap, a.ucap);
@@ -1219,7 +1219,7 @@ __global__ void __launch_bounds__(kCols) moe_gu_red_kernel(const KMoe a) {
     __shared__ float red[2][kCols];
     const int ei = blockIdx.y, g = blockIdx.x, warp = threadIdx.x >> 5;
     const unsigned long long ptr = a.plan_ptr[ei];
-    if (ptr == 0ull) return;
+    if (ptr <= 1ull) return;
     if (a.skip != nullptr && *a.skip) return;
     for (int r = 0; r < 2; ++r)
         red[r][threadIdx.x] =
@@ -1237,7 +1237,7 @@ __global__ void __launch_bounds__(kCols) moe_down_red_kernel(const KMoe a) {
     if (a.skip != nullptr && *a.skip) return;
     const unsigned long long ptr = a.plan_ptr[ei];
     float* part = a.part + (size_t) ei * a.n_embd + g * kCols;
-    if (ptr == 0ull) {
+    if (ptr <= 1ull) {
         part[threadIdx.x] = 0.0f;
         return;
     }
@@ -1337,7 +1337,7 @@ __global__ void EXL3_BOUNDS(2) moe_gate_up_mix_kernel(const KMoe a, const KMix m
     __shared__ int last;
     const int ei = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
     const unsigned long long ptr = a.plan_ptr[ei];
-    if (ptr == 0ull) return;
+    if (ptr <= 1ull) return;
     if (a.skip != nullptr && *a.skip) return;
     const int c = mix_cls(mx, ptr), k2 = mx.k2[c][r];
     const uint8_t* blob = blob_at(ptr);
@@ -1364,7 +1364,7 @@ __global__ void EXL3_BOUNDS(2) moe_down_mix_kernel(const KMoe a, const KMix mx) 
     const int warp = threadIdx.x >> 5;
     float* part = a.part + (size_t) ei * a.n_embd + g * kCols;
     if (a.skip != nullptr && *a.skip) return;
-    if (ptr != 0ull) {
+    if (ptr > 1ull) {
         const int c = mix_cls(mx, ptr), k2 = mx.k2[c][2];
         const uint8_t* blob = blob_at(ptr);
         Xin x;
