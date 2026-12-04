@@ -127,6 +127,41 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertIn("incompatible merged matrix blk.0.attn_qkv_gate.weight" if malformed == "shape"
                               else "truncated payload blk.2.ssm_out.weight", result.stderr)
 
+    def test_partial_overlay_retains_legacy_canonical_projections(self):
+        executable = os.environ.get("MAYA_NATIVE_DENSE_LEGACY_TEST")
+        if not executable:
+            self.skipTest("set MAYA_NATIVE_DENSE_LEGACY_TEST to the host-only native_dense_legacy_test executable")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            first, second, expected = bf16_split_fixture(root, mixed=True)
+            self.assertEqual(iq_pack.index_standalone(first, root, iq_pack.Model(first), True, block_count=4), 0)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            with (root / "dense.bin").open("ab") as packed:
+                # Canonical Q8_0 S8 planes: bytes 129 decode to code +1, with one F32 scale per 32 weights.
+                for name in ("blk.3.attn_output.weight", "blk.0.ffn_down_shexp.weight"):
+                    cols, output_rows = map(int, rows[name][7:9])
+                    codes = bytes([129]) * (cols * output_rows)
+                    scales = struct.pack("<f", 0.125) * (cols * output_rows // 32)
+                    size = len(codes) + len(scales)
+                    rows[name] = [name, "0", "0", str(packed.tell()), str(size), "0", str(size),
+                                  str(cols), str(output_rows), "8", "-128", "32", "0", "0",
+                                  str(len(codes)), str(len(scales)), "0", "0", "0"]
+                    packed.write(codes + scales)
+            iq_pack.write_index(root, rows.values(), first, len(expected), 0)
+            for case, error in (
+                ("scalar", None),
+                ("strict", "blk.0.ffn_down_shexp.weight: expected native projection or resident packed BF16, "),
+                ("shape-only", "blk.0.ffn_down_shexp.weight: expected native projection or resident packed BF16 or valid scalar"),
+                ("bad-plane", "blk.0.ffn_down_shexp.weight: expected native projection or resident packed BF16 or valid scalar"),
+                ("partial-override", "blk.0.ffn_down_shexp.weight: invalid native projection override"),
+                ("qsa-s2", "blk.3.attn_output.weight: expected native projection or resident packed BF16 or valid scalar"),
+            ):
+                with self.subTest(case=case):
+                    result = subprocess.run([executable, root, first, second, case], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, int(error is not None), result.stderr)
+                    if error:
+                        self.assertIn(error, result.stderr)
+
     def test_native_mixed_and_bf16_residency_and_projection_parity(self):
         executable = os.environ.get("MAYA_NATIVE_DENSE_TEST")
         if not executable:

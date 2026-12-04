@@ -21,7 +21,7 @@ using maya::core::WeightKind;
 using maya::core::WeightRef;
 using maya::core::detail::VerifyRouterPath;
 
-constexpr int hidden = 2048, experts = 256, top_k = 8, max_tokens = 8;
+constexpr int hidden = 2048, experts = 256, top_k = 8, max_tokens = 8, shared_tokens = 4;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -107,6 +107,15 @@ std::vector<float> activations(int stride) {
         for (int i = 0; i < hidden; ++i)
             x[(t + 1) * stride + i] = ((i * 19 + t * 71) % 277 - 120) / 273.0f;
     return x;
+}
+
+std::vector<float> shared_projection_activations() {
+    const auto host_x = activations(hidden);
+    const auto first = host_x.begin() + hidden;
+    std::vector<float> active(first, first + shared_tokens * hidden);
+    require(std::all_of(active.begin(), active.end(), [](float v) { return std::abs(v) < 1.0f; }),
+            "shared projection activations include a guard row");
+    return active;
 }
 
 template <typename Project>
@@ -221,14 +230,13 @@ void shared_output(const WeightRef& router, const WeightRef& gate, cudaStream_t 
 }
 
 void shared_projection_formats(const uint16_t* gate_inp, cudaStream_t stream, bool mixed) {
-    constexpr int tokens = 4, ff = 32, q8_0 = 8;
+    constexpr int tokens = shared_tokens, ff = 32, q8_0 = 8;
     Buffer<float> x(tokens * hidden), scalar(tokens * hidden), batch(tokens * hidden);
     Buffer<float> gate(tokens * ff), up(tokens * ff), raw_gate(tokens);
     Buffer<uint8_t> xq(native_q8_1_bytes(hidden, tokens)), blocks(native_mmvq_weight_bytes(q8_0, hidden, ff));
     Buffer<uint16_t> bf16(hidden * ff);
     Buffer<float> scratch(shared_expert_scratch_bytes(ff) / sizeof(float));
-    const auto host_x = activations(hidden);
-    x.upload(std::vector<float>(host_x.begin(), host_x.begin() + x.size));
+    x.upload(shared_projection_activations());
     bf16.upload(std::vector<uint16_t>(bf16.size, bf16_from_f32(1.0f / 128)));
     if (mixed) {
         std::vector<uint8_t> packed(blocks.size, 1);
@@ -268,6 +276,7 @@ int main(int argc, char** argv) {
     try {
         gate_metadata();
         if (argc == 2 && std::strcmp(argv[1], "--weights-only") == 0) {
+            shared_projection_activations();
             std::puts("BF16 shared gate metadata OK");
             return 0;
         }

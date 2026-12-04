@@ -5431,10 +5431,21 @@ int main(int argc, char** argv) {
                          "served natively)\n",
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), skip.size());
 
+    // These diagnostics exit before prefill and verification. A plain --prefill on a one-token CLI
+    // prompt and --spec on a one-output CLI request also leave the scalar projection path in use.
+    const bool scalar_diagnostic = o.gpu_stages || o.graph_only || o.gpu_only_full;
+    const bool batched_projections = !scalar_diagnostic &&
+        (o.serve || (o.prefill_chunk > 0 && o.tokens.size() > 1) || (o.spec >= 2 && o.max_new > 1));
+    const auto projection_path = native_pack || !o.native_preset.empty() || batched_projections
+        ? maya::core::ProjectionPath::NativeOrBatched : maya::core::ProjectionPath::Scalar;
+    auto load_dense_overlay = [&](maya::core::NativeDense& dense, maya::core::WeightTable& table) {
+        return dense.load(o.native_dense_gguf, table, err, o.native_ple_key) &&
+               maya::core::check_projection_backing(table, g, projection_path, err);
+    };
+
     maya::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key) ||
-            !maya::core::check_native_projections(wt, g, err)) {
+        if (!load_dense_overlay(native_dense, wt)) {
             std::fprintf(stderr, "maya generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -5690,9 +5701,7 @@ int main(int argc, char** argv) {
                          err.empty() ? "the weight arena does not fit" : err.c_str());
             return 1;
         }
-        if (!o.native_dense_gguf.empty() &&
-            (!st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key) ||
-             !maya::core::check_native_projections(st.wt, g, err))) {
+        if (!o.native_dense_gguf.empty() && !load_dense_overlay(st.dense, st.wt)) {
             std::fprintf(stderr, "maya generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return 1;

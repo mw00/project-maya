@@ -80,7 +80,7 @@ void check_projection(const WeightRef& w, const char* name, cudaStream_t stream)
 
 void check_coverage(const fs::path& pack, WeightTable& table, const ModelGeometry& geometry) {
     std::string err;
-    if (!check_native_projections(table, geometry, err)) throw std::runtime_error(err);
+    if (!check_projection_backing(table, geometry, ProjectionPath::NativeOrBatched, err)) throw std::runtime_error(err);
     cudaStream_t stream = nullptr;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (const char* name : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
@@ -99,7 +99,8 @@ void check_coverage(const fs::path& pack, WeightTable& table, const ModelGeometr
     auto& w = const_cast<WeightRef&>(*table.find(name));
     const auto saved = w;
     auto rejected = [&] {
-        if (check_native_projections(table, geometry, err) || err.find(name) == std::string::npos)
+        if (check_projection_backing(table, geometry, ProjectionPath::NativeOrBatched, err) ||
+            err.find(name) == std::string::npos)
             throw std::runtime_error("invalid projection did not fail coverage with its tensor name");
         w = saved;
     };
@@ -132,7 +133,8 @@ int main(int argc, char** argv) {
             if (dense.load(shards, table, err, true) || err != "native dense: already loaded")
                 throw std::runtime_error("empty native overlay must also be loaded once");
             const auto geometry = ModelGeometry::from_gguf(maya::GgufFile(shards.front()));
-            if (check_native_projections(table, geometry, err) || err.find("blk.0.ffn_gate_shexp.weight") == std::string::npos)
+            if (check_projection_backing(table, geometry, ProjectionPath::NativeOrBatched, err) ||
+                err.find("blk.0.ffn_gate_shexp.weight") == std::string::npos)
                 throw std::runtime_error("an empty overlay must not excuse missing projections");
             return 0;
         }
