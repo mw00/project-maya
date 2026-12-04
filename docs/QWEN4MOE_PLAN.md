@@ -113,8 +113,8 @@ Step 3 implements these; 3.1's per-op dumps check them.
 - A pooled key is computed once, when its pool completes: rope(rmsnorm(mean of the raw keys) · `index_k_norm`) at the
   first member's (t, y, x, t). For text that is (p, p, p, p).
 - q_h = rope(rmsnorm(`index_q_proj(x)`_h) · `index_q_norm`) at the token's (t, y, x, z); text uses (p, p, p, 0).
-  Both are rotated with the model's IMROPE `n_rot` (partial rotary), not with the indexer head size. This matters
-  whenever the rope sections leave some rotary pairs to the 4th slot.
+  Both are rotated with the model's IMROPE `n_rot` (partial rotary), not with the indexer head size. For text the 4th
+  slot differs (key p, query 0); this matters only when the rope sections give the 4th slot some rotary pairs.
 - score = sum over heads of max(q_h · k, 0) / sqrt(idx_dim). There are no learned head weights.
 - A token of rank r sees (r+1) div ratio complete pools plus a tail of (r+1) mod ratio cells counted back from itself.
   It keeps the top min(visible, top_k / ratio) pools plus the tail. There is no causal mask: the pick mask replaces it.
@@ -140,27 +140,31 @@ tests (4.6, 4.9 and the GPU rows of section 5) are written in their steps and ru
 - M0, in the workspace and CI, before any test PC: 1 → 2 (with 2.4) → 3 → 5 on the CPU path → the server pieces (3A)
   → the minimum of 7 (detection, launch, config) → 4, compile-checked → the rest of 6 and 7.
 - When the model arrives (at any point in M0): 8.0 checks the file and 8.1 pins it. 8.2a runs in the workspace if the
-  file fits its disk (59 GB free today) and the workspace can download it; otherwise it moves to Step 9.
+  file fits its free disk (checked with `df` at 8.2a) and the workspace can download it; otherwise it moves to Step 9.
 - M1 is Step 9. It starts only after M0 is complete and the owner confirms the PCs are free.
 - So the model runs on the CPU path as soon as it arrives, if it fits. Every GPU run waits for Step 9.
 
 One PR (**Qwen4 Support**, #7, branch `qwen4moe`; #6, the first PR, was closed when the work moved to this branch);
 each step is one or more commits on it.
 
-### Work in the tree on 4 Dec
+### Work in the tree at 650a5d8 (4 Dec)
 
 | Item | In the tree | After this revision |
 | --- | --- | --- |
 | 1.1 | `ref/llama.cpp-qwen4/`: 11 files and the PR diff | kept; 1.1b adds the rest of ground rule 3 |
+| Section 1 | `docs/qwen4moe/SPEC.md`: what `c1ba741d` computes, in our own words | kept: the engine is written against it |
 | 1.2 | `tools/qwen4/make_tiny_gguf.py`, `q4gguf.py`, `tiny_bpe.py`; `tests/qwen4moe/tiny_manifest.json` | kept until open question 2 is answered; 1.2 adds shapes, layouts and the converter-made fixtures |
+| 1.4 | `tools/check_qwen4moe_clean.py` | kept; its include and copy checks widen to section 4's clean set, and CI runs it (3B) |
 | 1.5 | `tools/qwen4/make_chat_goldens.py`; `tests/qwen4moe/chat/` | changed: the Python render becomes the cross-check; the goldens come from `llama-server` |
 | 2.1, 2.2 | `src/qwen4moe/q4_gguf.*`, `q4_model.*` | kept; 2.1b and 2.2b extend them |
 | 2.4 | `src/qwen4moe/q4_quant.*`; `tests/qwen4moe/test_quant.cpp` with `quant_goldens.bin` (from ggml, `tools/qwen4/make_quant_goldens.cpp`) | kept: this is 2.4 |
 | Step 3 | `src/qwen4moe/q4_ref.*`, `q4_threads.*` | kept |
-| 4.0 | `src/qwen4moe/gpu/q4_gpu.h`, `q4_gpu_emu.h` (CUDA, HIP, CPU emulation) | kept; 4.0 adds SYCL |
+| 4.0 | `src/qwen4moe/gpu/q4_gpu.h`, `q4_gpu_emu.h` (CUDA, HIP, CPU emulation); `src/qwen4moe/sycl/q4_sycl.h` (SYCL) | kept |
 | 4.5 | `src/qwen4moe/q4_sampler.*` | kept |
-| 4.8 | `tools/qwen4/gpu_toolchains.sh`, `sycl_toolchain.sh`, `gpu_compile_check.sh` | kept: the workspace's compile gate |
+| 4.8 | `tools/qwen4/gpu_toolchains.sh`, `sycl_toolchain.sh` (with `SYCL_TOOLCHAIN.md`, `sycl_probe.cpp`), `gpu_compile_check.sh` | kept: the workspace's compile gate |
 | 5.1 | `docs/qwen4moe/PROTOCOL.md`; `serve/test_qwen4moe_contract.py` | kept; both follow 5.1 to 5.1d (for example the end set of 5.1c) |
+| Step 5 | `src/qwen4moe/q4_main.cpp`, `q4_serve.*` (the engine process); `q4_backend.h`, `q4_backend_cpu.cpp` (the backend interface, on the CPU reference); `tests/qwen4moe/test_serve.cpp` | kept; they follow 5.1 to 5.1d as well |
+| 3B | `cmake/qwen4moe.cmake`, built today through `tests/qwen4moe/CMakeLists.txt` | kept; 3B and section 4 add the top-level `include()` line, `MAYA_QWEN4MOE_ONLY=ON` and the configure-time check |
 
 ### Step 1: Specification and oracles (no GPU)
 - [x] 1.1 Vendor the PR's reference files under `ref/llama.cpp-qwen4/` (MIT, with the commit pinned).
@@ -270,10 +274,12 @@ each step is one or more commits on it.
      usually `mtp-*.gguf`, like unsloth's) and a PLE table (one tensor, `per_layer_token_embd.weight`).
   2. Trunk layers n_layer = `block_count − nextn_predict_layers` (0 when absent). The raw `block_count` is never
      compared: a Qwen3.8 file with its MTP block, such as CYBER-FROST's shipped GGUF, says 49.
-  3. Qwen4 if any of these holds: `tokenizer.ggml.pre == "qwen4"` (only a hint: the converter writes it only when
-     tokenizer.json has `ignore_merges`); the embedded chat template renders a thinking-off generation prompt ending
-     in `<think></think>` (the PR's own probe) or contains the `<|im_start|>tool` turn; n_layer ≠ 48. Otherwise
-     Qwen3.8, which stays on its engine.
+  3. Qwen4 if any of these three signals holds; otherwise Qwen3.8, which stays on its engine:
+     - `tokenizer.ggml.pre == "qwen4"`. This is only a hint: the converter writes it only when tokenizer.json has
+       `ignore_merges`.
+     - The embedded chat template renders a thinking-off generation prompt ending in `<think></think>` (the PR's own
+       probe), or it contains the `<|im_start|>tool` turn.
+     - n_layer ≠ 48.
   4. Dense (`expert_count` absent or 0, or no `blk.0.ffn_gate_inp.weight`): refused with one line (decision 3). A
      dense file usually has no `expert_count` key at all.
   - The log says which signal decided. `choose_family` routes a `--model-dir` or GGUF holding a Qwen4 file to
@@ -306,11 +312,14 @@ each step is one or more commits on it.
       maths. Weights are decoded row by row (2.4). Unit tests compare each formula with the dumped llama.cpp tensors:
       `hc_norm`, `hc_gate`, `hc_mixed`, `hc_inject`, `hc_combine`, `ple_embd`, `ple_gate`, `ple_conv_out`.
 - [ ] 3.1b The vision tower on the CPU. Preprocessing: bicubic smart_resize, rounding half to even, spatial merge 2,
-      8 to 4096 picture tokens. Tower: temporal merge, 2x2 spatial merge, learned position embeddings resized
+      8 to 4096 picture tokens by default; the mmproj's min/max-pixels keys (`clip.vision.image_min_pixels`,
+      `image_max_pixels`), when present, set the range. (mtmd's `--image-min-tokens` / `--image-max-tokens` override
+      both; 1.3b runs without them.) Tower: temporal merge, 2x2 spatial merge, learned position embeddings resized
       bilinearly with align-corners, LayerNorm, vision M-RoPE (four d_head/4 sections at base 10000), GELU FFN,
       merger. It matches 1.3b: nx and ny exactly, the embeddings within the manifest's bar.
-- [ ] 3.2 Matches the Step 1 oracles within the bars of section 5 (F32 weights with an F32 cache: logits rel. err
-      ≤ 1e-4 and equal selection sets; top-1 identical wherever the oracle's top-1/top-2 margin is above 1e-3).
+- [ ] 3.2 Matches the Step 1 oracles within the bars of section 5. F32 or F16 weights with an F32 cache: logits rel.
+      err ≤ 1e-4; QSA selection as in section 5 (near-ties flagged, forced selection); top-1 identical wherever the
+      oracle's top-1/top-2 margin is above 1e-3.
 - [ ] 3.3 It is also the lane-parity reference for repeatable greedy (`-ffp-contract=off`).
 - [ ] 3.4 The state record of 3A on the CPU reference, each test within its bar: reject k = 0..N drafts at every
       draft length and compare the next logits with a fresh run of the accepted tokens; a rollback across a pool
@@ -318,9 +327,10 @@ each step is one or more commits on it.
       teacher-forced logits on the same token stream (no greedy-token equality).
 
 ### Step 4: GPU kernels (CUDA, HIP and SYCL, all three from day one)
-- [ ] 4.0 The portability layer, before any kernel: `src/qwen4moe/gpu/q4_gpu.h` (started; it covers CUDA, HIP and the
-      CPU emulation `Q4_GPU_EMU` today, not yet SYCL). Maya needed a 2,278-line `sycl_compat`, a source rewriter and
-      a 454-line `hip_compat` to run CUDA-shaped code; all are off-limits, so no kernel is written CUDA-first.
+- [ ] 4.0 The portability layer, before any kernel: `src/qwen4moe/gpu/q4_gpu.h` (started; it covers CUDA, HIP, the CPU
+      emulation `Q4_GPU_EMU` and, through `src/qwen4moe/sycl/q4_sycl.h`, SYCL). Maya needed a 2,278-line
+      `sycl_compat`, a source rewriter and a 454-line `hip_compat` to run CUDA-shaped code; all are off-limits, so no
+      kernel is written CUDA-first.
   - Each kernel body is written once. It compiles as `.cu` for CUDA and HIP, as plain C++ for the CPU emulation, and
     is included from a `.cpp` for SYCL.
   - Group-local memory is passed in as an argument: no `__shared__` arrays and no `<<<>>>` in kernel bodies.
@@ -333,7 +343,8 @@ each step is one or more commits on it.
 - [ ] 4.1 Quantised GEMV/GEMM for the GGUF types we ship (Q4_K, Q5_K, Q6_K, Q8_0, IQ2–IQ4, BF16, F16), with our own
       block decoders, tested against 2.4. F8_E4M3 (with its `.scale`/`.input_scale` tensors), NVFP4 and MXFP4 are
       added, or each is refused with a clear error naming the type. The FP8 PLE table is supported, with its scalar
-      F32 scale applied after the gather.
+      F32 scale applied after the gather. Every other type 2.4 decodes (Q2_K, Q3_K and IQ1_S/M among them, which
+      llama-quantize's low-bit mixes use) is either supported or refused at load with a clear error naming it.
 - [ ] 4.2 GDN: conv+preprocess, delta step for decode, a chunked scan for prefill, gated norm (sigmoid)
 - [ ] 4.3 QSA: indexer projection, k-pool, block scores, top-k, sparse attention for decode (split-K) and prefill
       (tensor cores, with the sm_70 path of 4.0), with the KV formats of 3A
@@ -474,7 +485,8 @@ The machines, their rules and what no machine covers are in section 8. This step
       clean-room guard; the compile gates of 4.8 (Linux: CUDA sm_70 on 12.x and sm_75 to sm_120 on 13.x, HIP
       gfx1151/gfx1100/gfx1201/gfx942, SYCL; Windows: CUDA, HIP and SYCL).
     - The tiny-GGUF and vision-tower goldens are committed. The real model's goldens were made in the workspace if
-      the file fits there; otherwise 9.1's oracle step is scripted.
+      the file fits there. 9.1's llama.cpp build on jupiter is scripted when they were not, and for rows h and j on
+      the real model.
   - `tools/qwen4/hw_validate.py --dry-run <machine>` (new, in the clean set) prints every command, the disk and RAM
     budget check and the expected time. The owner reads it first.
   - For each machine, the owner confirms that the overnight v1.1.94 release checks have finished and that the machine
@@ -505,6 +517,7 @@ The machines, their rules and what no machine covers are in section 8. This step
     `~/maya-ci/locks/gpuN` (passed to the bench with `MAYA_GPU_LOCKS`); sun's `radeon` lock, plus `~/hy4/locks/v100`
     for the eGPU; uranus's GPU lock.
   - On jupiter the harness polls `nvidia-smi` for section 8's 80 °C stop.
+  - All machines: kill by PID only; no reboots.
   - No toolchain installs and no system-setting changes (`.wslconfig`, page file, kernel parameters, boot) without
     asking.
   - On uranus, ssh lands in PowerShell, so the harness has PowerShell and `wsl -e` forms of each command.
@@ -512,8 +525,10 @@ The machines, their rules and what no machine covers are in section 8. This step
     with the reason. A dropped connection resumes without redoing passed items.
 - [ ] 9.1 What each machine builds
   - jupiter: maya-qwen4moe and its tests (CUDA 12.x, arch 70), plus the CPU-only build. llama.cpp `b12957` + the
-    vendored PR diff (tree `45408fb2` checked), CPU-only, in our folder, only if the real model's goldens could not be
-    made in the workspace; this build also serves rows h and j.
+    vendored PR diff (tree `45408fb2` checked), CPU-only, in our folder:
+    - when the real model's goldens could not be made in the workspace;
+    - whenever rows h or j run on the real model. The workspace cannot make their oracles (logits at long positions,
+      `llama-mtmd-cli` on the real mmproj). Without this build, those rows are recorded as not run on the real model.
   - sun: maya-qwen4moe and its tests (HIP gfx1151, ROCm 7.14). The CUDA sm_70 build for the mixed mode, in a build
     tree of its own (CUDA and HIP cannot share one), only if the owner confirms the V100 eGPU is attached.
   - uranus: maya-qwen4moe and its tests, SYCL: with icx on Windows and with icpx in WSL2. Then
@@ -529,18 +544,27 @@ The machines, their rules and what no machine covers are in section 8. This step
 | b. Engine contract (`serve/test_qwen4moe_contract.py`, all lines and commands) | tiny, real | tiny with `--gpus 0,1 --layer-split auto --parallel 2` | tiny, real | tiny (real if allowed) | tiny, real | tiny, real |
 | c. Tiny GGUFs against the llama.cpp goldens: every fixture; chunked = one-shot; MTP on vs off; restore = fresh | yes | yes | yes | yes | yes | yes |
 | d. Real model against llama.cpp `c1ba741d` (8.2: teacher-forced logits, then 64 greedy tokens) | yes | yes | yes | if the disk rule allows | if it fits | if it fits |
-| e. Multi-GPU modes, each against the 1-GPU logits | - | layer split (auto and explicit), `--gpus`, `--ep`, `--tp 2`, `--parallel` 2 and 4; P2P on a pair that allows it, host-staged on a pair that does not (check `cudaDeviceCanAccessPeer`) | the same with 3 GPUs, plus `--tp 3` | mixed AMD+NVIDIA, only with the eGPU | - | - |
+| e. Multi-GPU modes, each against the 1-GPU logits (note e) | - | the modes of note e | the same with 3 GPUs, plus `--tp 3` | mixed AMD+NVIDIA, only with the eGPU | - | - |
 | f. Drafting: MTP (on real if it has the head, else tiny); lookup; speculative sampling (`--sampler-test`); `--drafting auto` into the cal-file; `--mtp-check`; rollback across a pool boundary | yes | yes | yes | yes | yes | yes |
 | g. KV formats against our f16-KV run: f16, q8, q4, fp8, k8v4, `--kv auto` | all | f16, q8 | f16, q8 | all | all | all |
 | h. Long context, KV streaming off and on; teacher-forced logits at a few long positions against the llama.cpp CPU build, time-boxed | up to the trained maximum | - | up to the trained maximum | what the dashboard leaves free | what 12 GB with KV streaming allows | the same |
 | i. Restore points: restore = fresh; a mid-pool restore; PAUSE/resume; kept conversations written at QUIT and read back after a restart | yes | - | yes, with `--parallel` | yes | yes (NTFS paths) | yes |
 | j. Pictures: tiny mmproj end to end; on the real mmproj, one non-square picture and one clip of 2+ frames against `llama-mtmd-cli`; VRAM lending (VLEND/VRECLAIM); audio answered with 400 | yes | - | real | tiny (real if allowed) | yes | yes |
-| k. Bench and data: `./maya.sh --bench` (the standard: quiet machine, lock, warm-up, 3 answers of 256 tokens, 2K/8K prompts); fit planner against measured use; `--calibrate` and `--speed-calibration`; `maya_golden.py --capture` per layout | 1x V100 | 2x V100 | 3x V100; plus the profile run on the standard corpus, giving `data/expert-profile-qwen4moe.bin`, then the bench again with it | if real is allowed | yes | yes, with the model on WSL's ext4 disk (from `/mnt/c`: correctness only, no speed number) |
+| k. Bench and data (note k) | 1x V100 | 2x V100 | 3x V100, plus the profile run | if real is allowed | yes | yes, from WSL's ext4 disk |
 | l. Faults: the END / exit 3 path, through an injected fault only, never a provoked GPU fault | yes | - | - | no | yes | - |
 
+  Notes on rows e and k:
+  - e. The modes: layer split (auto and explicit), `--gpus`, `--ep`, `--tp 2`, `--parallel` 2 and 4. P2P on a pair
+    that allows it, host-staged on a pair that does not (check `cudaDeviceCanAccessPeer`).
+  - k. `./maya.sh --bench` as the standard has it: a quiet machine, the lock, a warm-up, 3 answers of 256 tokens, 2K
+    and 8K prompts. Also the fit planner against measured use, `--calibrate` and `--speed-calibration`, and
+    `maya_golden.py --capture` per layout. On 3 V100s, the profile run on the standard corpus gives
+    `data/expert-profile-qwen4moe.bin`, and the bench runs again with it. In WSL2 the model sits on WSL's own ext4
+    disk; a run from `/mnt/c` gives correctness only, no speed number.
+
   Machine notes:
-  - jupiter runs first. It holds the real-model oracle when the workspace could not hold it. Delete our folder at the
-    end.
+  - jupiter runs first. It holds the real-model oracle when the workspace could not hold it, and the oracles of rows
+    h and j (9.1). Delete our folder at the end.
   - sun: the real-model rows need two of the owner's permissions (open question 4): disk (our files stay under 10 GB,
     and any useful quant of a 35B model is larger) and memory (the dashboard stopped by PID and restarted afterwards).
     Without both, the real model on AMD ships untested. If the owner boots sun into Windows (HIP SDK), rows a to c and
@@ -644,8 +668,8 @@ Speed
       rate.
 - DFlash/DFlash2-, DSpark- and DFly2-style drafters: out of scope on day one, because each needs drafter weights
   trained for the model and none exists for Qwen4 yet. llama.cpp's qwen4exp at `c1ba741d` already taps what its DFlash
-  drafters read (each target layer's input as the mean of the HC streams, `t_layer_inp`). The engine keeps that tap
-  and a drafter interface, so a drafter can be added when one is published.
+  drafters read (each target layer's input as the mean of the HC streams, `t_layer_inp`).
+- [ ] Keep the `t_layer_inp` tap and a drafter interface, so a drafter can be added when one is published.
 - [ ] `--parallel` (several requests at once)
 - [ ] Calibration: `tools/calibrate_qwen4moe.py` (new, in the clean set) measures the PCIe/CPU split, CPU threads,
       the draft floor and drafting on/off through the per-request tuning keys, without a restart. `child_env` passes
@@ -739,10 +763,13 @@ Server side (shared, but needs a Qwen4 branch). Qwen4 behaviour lives in new mod
       (spaces not cleaned), with the `tokenizer-compat/` fallback. It offers what the server reads from a tokenizer:
       `encode(text, parse_special, plain)`, `token_bytes`, `special_ids`, `special_tokens`, `_special_re` and
       `_encode_segment` (`PromptMemo`, serve/server.py:2843-2901), `token_types` and aliases.
-- [ ] One chooser, `load_tokenizer(dir)`, in that module: tokenizer.json pre `qwen4` → the new class; anything else →
-      the existing tokenizer module, as today. It is used wherever a qwen4moe config's tokenizer is loaded:
-      serve/server.py:8452 (every start), maya.py:8057 (`--bench`), tools/ci/t1.py:189 and the qwen4moe tests. Other
-      families' helpers stay as they are (the hy4/ik2 draft ids, Qwen3.8's draft calibration).
+- [ ] One loader, `load_tokenizer(dir)`, in that module. It returns the new tokenizer when tokenizer.json's pre is
+      `qwen4`, and None otherwise. It never imports the legacy tokenizer module, so no clean-set file imports legacy
+      code or names that module.
+  - Each place that loads a qwen4moe config's tokenizer calls it first and keeps its existing call as the else branch:
+    serve/server.py:8452 (every start), maya.py:8057 (`--bench`) and tools/ci/t1.py:189. These files already import
+    the legacy module; no new import of it is added anywhere. The qwen4moe tests call `load_tokenizer` alone.
+  - Other families' helpers stay as they are (the hy4/ik2 draft ids, Qwen3.8's draft calibration).
 - [ ] `set_up_qwen4moe` always writes `tokenizer/tokenizer.json` with pre `qwen4` beside `vocab.json`. A missed load
       site then fails loudly (the existing module refuses an unknown pre) instead of tokenizing silently as qwen35.
 - [ ] Template branch:
@@ -968,9 +995,10 @@ these bars, so every run pins:
 **Bars** (the test manifest holds every number):
 - Logits are compared by NMSE, with a fixed bar per weight type and KV type. F32 or F16 weights with an F32 cache must
   also meet 3.2's rel. err ≤ 1e-4 against the plain FP32 reference.
-- BF16 and quantised weights: llama.cpp's CPU backend rounds activations to each weight's dot-product type (BF16 →
-  BF16, Q8_0 → Q8_0, K and IQ types → Q8_K). The reference either has a mode that does the same, or the type has its
-  own bar, written down before the run.
+- BF16 and quantised weights: llama.cpp's CPU backend rounds activations to each weight's dot-product type, its
+  `vec_dot_type` in `ggml-cpu.c` (BF16 → BF16; Q8_0, IQ4_NL, MXFP4 and NVFP4 → Q8_0; Q2_K to Q6_K, IQ1_S/M, IQ2_*,
+  IQ3_* and IQ4_XS → Q8_K; F16 and F8_E4M3 keep F32 activations). The reference either has a mode that does the
+  same, or the type has its own bar, written down before the run.
 - Each bar is justified once by a measured run and recorded. None is taken from llama.cpp against itself: its CPU
   results barely depend on the thread count.
 - Every comparison is teacher-forced: the oracle's tokens are fed in. Random weights give tiny margins, so top-1 must
@@ -1000,8 +1028,9 @@ Raised by the audit of 4 Dec. Each has a default that holds until the owner answ
 
 1. **Go for this revision.** It changes scope and order: the order of work and Step 9 (section 2), the vision tower
    and video (3A), the parity inventory (3C), and two new CI workflows (4.8) that use Actions minutes on milestone
-   pushes and manual runs. Does the approval of 3 Dec cover it? Default: work continues on what the 3 Dec plan already
-   had; the new items wait for the go.
+   pushes and manual runs. Does the approval of 3 Dec cover it? Default: work continues on everything the 3 Dec scope
+   already asks for (day-one parity with every Maya engine, pictures and video included, on Windows and Linux); the two
+   new CI workflows of 4.8 wait for the go, because they use Actions minutes; Step 9 waits for section 8's rules anyway.
 2. **Fixture generator (1.2).** Keep `tools/qwen4/make_tiny_gguf.py` (its own GGUF writer) for the shape matrix, with
    every file checked by running it in llama.cpp, or replace it with a C++ generator built against llama.cpp
    (`llama_model_init_from_user` and `llama_model_save_to_file`, plus GGUF edits for the keys and layouts the saver
@@ -1034,8 +1063,9 @@ Raised by the audit of 4 Dec. Each has a default that holds until the owner answ
   Step 8.0 checks it against the `c1ba741d` format; a change of specification is the owner's decision.
 - **The specification can move.** `c1ba741d` exists only on the PR branch, which may be force-pushed or changed before
   it merges. 1.1b keeps the files and a script that rebuilds the tree from `b12957` and the diff.
-- **The workspace is small:** 4 vCPUs, 15 GB of RAM and about 59 GB of free disk. A quantised 35B file may fit for a
-  slow CPU check (8.2a); an FP32 copy (about 140 GB) never does, so the CPU reference decodes row by row (2.4).
+- **The workspace is small:** 4 vCPUs, 15 GB of RAM and a small disk (free space checked with `df` at 8.2a). A
+  quantised 35B file may fit for a slow CPU check (8.2a); an FP32 copy (about 140 GB) never does, so the CPU reference
+  decodes row by row (2.4).
 - **Hardware coverage.** The test machines cover NVIDIA Volta on Linux, one AMD APU on Linux and one Intel Arc card on Windows and
   WSL2 (section 8). Everything else is compile-checked only and is marked untested until someone runs it.
 
@@ -1058,7 +1088,7 @@ free.** Until then the GPU code is compile-checked here for every architecture: 
 `RELEASE-CHECKS.md`, the release notes and the setup's notice say so:
 - NVIDIA newer than Volta (sm_75, sm_80, sm_86, sm_89 with hardware FP8 KV, sm_90, sm_100/120), the CUDA 13 builds,
   Pascal (experimental), and NVIDIA on Windows. Uranus gains an RTX 3050 (sm_86, Windows) once the owner puts it
-  back. Also NVLink, more than 3 GPUs, unified-memory NVIDIA (DGX Spark) and the aarch64 CPU lane.
+  back. Also NVLink, more than 3 GPUs, unified-memory NVIDIA (DGX Spark) and the aarch64 and ppc64le CPU lanes.
 - AMD discrete cards (gfx1030, gfx1100 to gfx1102, gfx1200/1201: RDNA2/3/4, with PCIe expert streaming and hipBLASLt;
   gfx9 wave64), gfx1103 and AMD multi-GPU. AMD on Windows too, unless the owner boots sun into Windows again: sun ran
   Windows 11 with the HIP SDK until mid-November, and Step 9 then runs those rows there.
