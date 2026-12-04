@@ -292,7 +292,8 @@ void dec_q3_K(const uint8_t * b, float * y) {
     const uint8_t * hm = b;
     const uint8_t * s  = b + 96;
     const float     d  = f16_at(b + 108);
-    // scale i: 4 low bits from byte (i & 7) (low nibble for i < 8, high nibble after), 2 high bits from byte 8 + (i & 3)
+    // scale i: 4 low bits from byte (i & 7) (low nibble for i < 8, high nibble after),
+    // 2 high bits from byte 8 + (i & 3)
     int scale[16];
     for (int i = 0; i < 16; ++i) {
         const int lo = (i < 8) ? (s[i] & 0xF) : (s[i - 8] >> 4);
@@ -571,7 +572,8 @@ void dec_iq1_m(const uint8_t * b, float * y) {
     for (int i = 0; i < 4; ++i) {
         sc[i] = le16(b + 48 + 2 * i);
     }
-    const uint16_t dbits = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
+    const uint16_t dbits =
+        (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
     const float    d     = fp16_to_fp32(dbits);
     for (int ib = 0; ib < 8; ++ib) {
         const int   sh    = 6 * (ib & 1);
@@ -919,23 +921,29 @@ format make_format(uint32_t type) {
 static_assert(sizeof(block_q2_K) == 84 && offsetof(block_q2_K, qs) == 16, "q2_K layout");
 static_assert(sizeof(block_q3_K) == 110 && offsetof(block_q3_K, qs) == 32 && offsetof(block_q3_K, scales) == 96 &&
                   offsetof(block_q3_K, d) == 108, "q3_K layout");
-static_assert(sizeof(block_q4_K) == 144 && offsetof(block_q4_K, scales) == 4 && offsetof(block_q4_K, qs) == 16, "q4_K layout");
-static_assert(sizeof(block_q5_K) == 176 && offsetof(block_q5_K, qh) == 16 && offsetof(block_q5_K, qs) == 48, "q5_K layout");
+static_assert(sizeof(block_q4_K) == 144 && offsetof(block_q4_K, scales) == 4 && offsetof(block_q4_K, qs) == 16,
+              "q4_K layout");
+static_assert(sizeof(block_q5_K) == 176 && offsetof(block_q5_K, qh) == 16 && offsetof(block_q5_K, qs) == 48,
+              "q5_K layout");
 static_assert(sizeof(block_q6_K) == 210 && offsetof(block_q6_K, qh) == 128 && offsetof(block_q6_K, scales) == 192 &&
                   offsetof(block_q6_K, d) == 208, "q6_K layout");
-static_assert(sizeof(block_tq1_0) == 54 && offsetof(block_tq1_0, qh) == 48 && offsetof(block_tq1_0, d) == 52, "tq1_0 layout");
+static_assert(sizeof(block_tq1_0) == 54 && offsetof(block_tq1_0, qh) == 48 && offsetof(block_tq1_0, d) == 52,
+              "tq1_0 layout");
 static_assert(sizeof(block_tq2_0) == 66 && offsetof(block_tq2_0, d) == 64, "tq2_0 layout");
 static_assert(sizeof(block_iq2_xs) == 74 && offsetof(block_iq2_xs, scales) == 66, "iq2_xs layout");
-static_assert(sizeof(block_iq2_s) == 82 && offsetof(block_iq2_s, qh) == 66 && offsetof(block_iq2_s, scales) == 74, "iq2_s layout");
+static_assert(sizeof(block_iq2_s) == 82 && offsetof(block_iq2_s, qh) == 66 && offsetof(block_iq2_s, scales) == 74,
+              "iq2_s layout");
 static_assert(sizeof(block_iq3_xxs) == 98, "iq3_xxs layout");
 static_assert(sizeof(block_iq3_s) == 110 && offsetof(block_iq3_s, qh) == 66 && offsetof(block_iq3_s, signs) == 74 &&
                   offsetof(block_iq3_s, scales) == 106, "iq3_s layout");
 static_assert(sizeof(block_iq1_s) == 50 && offsetof(block_iq1_s, qh) == 34, "iq1_s layout");
-static_assert(sizeof(block_iq1_m) == 56 && offsetof(block_iq1_m, qh) == 32 && offsetof(block_iq1_m, scales) == 48, "iq1_m layout");
-static_assert(sizeof(block_iq4_xs) == 136 && offsetof(block_iq4_xs, scales_h) == 2 && offsetof(block_iq4_xs, scales_l) == 4 &&
-                  offsetof(block_iq4_xs, qs) == 8, "iq4_xs layout");
+static_assert(sizeof(block_iq1_m) == 56 && offsetof(block_iq1_m, qh) == 32 && offsetof(block_iq1_m, scales) == 48,
+              "iq1_m layout");
+static_assert(sizeof(block_iq4_xs) == 136 && offsetof(block_iq4_xs, scales_h) == 2 &&
+                  offsetof(block_iq4_xs, scales_l) == 4 && offsetof(block_iq4_xs, qs) == 8, "iq4_xs layout");
 static_assert(sizeof(block_q5_0) == 22 && offsetof(block_q5_0, qs) == 6, "q5_0 layout");
-static_assert(sizeof(block_q5_1) == 24 && offsetof(block_q5_1, qh) == 4 && offsetof(block_q5_1, qs) == 8, "q5_1 layout");
+static_assert(sizeof(block_q5_1) == 24 && offsetof(block_q5_1, qh) == 4 && offsetof(block_q5_1, qs) == 8,
+              "q5_1 layout");
 static_assert(sizeof(block_nvfp4) == 36 && offsetof(block_nvfp4, qs) == 4, "nvfp4 layout");
 
 const format & format_of(uint32_t type) {
@@ -967,8 +975,8 @@ const format & checked(const char * fn, uint32_t type, int64_t n, bool encode) {
     }
     if (n < 0 || n % f.block != 0) {
         char buf[160];
-        std::snprintf(buf, sizeof(buf), "%s: %" PRId64 " values are not a whole number of %s blocks (%" PRId64 " each)", fn, n,
-                      what_type(type).c_str(), f.block);
+        std::snprintf(buf, sizeof(buf), "%s: %" PRId64 " values are not a whole number of %s blocks (%" PRId64 " each)",
+                      fn, n, what_type(type).c_str(), f.block);
         throw error(buf);
     }
     return f;
