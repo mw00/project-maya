@@ -4998,8 +4998,8 @@ def qwen4_about() -> str:
     where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
              "experts that do not fit in VRAM kept in RAM") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
-    got = (f"unsloth's {len(Q4S.QUANT_NAMES)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
-           if names else f"a GGUF of it you already have (--model-dir; unsloth's {len(Q4S.QUANT_NAMES)} quants to "
+    got = (f"unsloth's {len(Q4S.OFFERED)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
+           if names else f"a GGUF of it you already have (--model-dir; unsloth's {len(Q4S.OFFERED)} quants to "
            "download come with Maya's download list)")
     return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
             f"maya-qwen4moe: {got}; {where}; its reasoning efforts, tool calls, up to a 1M context; Apache-2.0.")
@@ -13649,7 +13649,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
         key = Q4S.key_of(given)
         if key is None:
             fail(f"--qwen4moe-quant {given}: not one of unsloth's {QWEN4_SHOWN} quants",
-                 "one of: " + ", ".join(Q4S.QUANT_NAMES))
+                 "one of: " + ", ".join(Q4S.OFFERED))
         return key
     names = Q4S.listed(man)
     if not Q4S.published(man) or not names:
@@ -13987,7 +13987,7 @@ def model_option(a) -> str | None:
         k = Q4S.key_of(a.qwen4moe_quant)
         if k is None:
             return (f"--qwen4moe-quant {a.qwen4moe_quant}: not one of unsloth's {QWEN4_SHOWN} quants - one of "
-                    + ", ".join(Q4S.QUANT_NAMES))
+                    + ", ".join(Q4S.OFFERED))
         a.qwen4moe_quant = k
     if not a.model:
         return None
@@ -14117,8 +14117,8 @@ def main() -> int:
                          f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB with its vision tower; the same as --model "
                          "qwen-ud-iq2_xs)")
     ap.add_argument("--qwen4moe-quant", metavar="QUANT",
-                    help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.QUANT_NAMES)} GGUF quants, by its name "
-                         f"({Q4S.QUANT_NAMES[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.QUANT_NAMES[-1]}; the same as --model "
+                    help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.OFFERED)} GGUF quants, by its name "
+                         f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
                          f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}); not given: the largest whose main file fits this PC's "
                          "GPUs with room for the context is suggested")
     ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",

@@ -1,6 +1,7 @@
 # Project Maya - qwen4moe
 """tools/test_qwen4moe_quants.py - Qwen4-35B-A3B's names (tools/maya_quants.py) and its CI check's chat
-(tools/ci/t1.py): each of unsloth's 23 GGUFs by unsloth's name, never a Maya tier, its routed experts' bits (recomputed
+(tools/ci/t1.py): each of unsloth's 23 GGUFs by unsloth's name (the 22 the setup offers, and BF16 which it does not:
+known, named, loadable), never a Maya tier, its routed experts' bits (recomputed
 here from ggml's block sizes and checked against the files' headers), its setup id, full name, name on screen and config name, every name it is known by, a config's family,
 quant, tier, sampling and thinking budget - and Qwen3.8 (CYBER-FROST, family "qwen") exactly as before.  No GPU, no
 network, no model file.
@@ -36,6 +37,9 @@ BPW = {"IQ1_S": 1.5625, "IQ1_M": 1.75, "IQ2_XXS": 2.0625, "IQ2_XS": 2.3125, "IQ2
 NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL", "UD-IQ3_XXS",
          "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M", "UD-Q4_K_XL", "UD-Q5_K_S",
          "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL", "BF16")
+# the ones Maya offers: the same less the owner's decision of 4 Dec 2026 (BF16 is not offered; the biggest is
+# UD-Q8_K_XL), written out here so tools/qwen4moe_setup.py's NOT_OFFERED showing something else shows
+OFFERED = tuple(n for n in NAMES if n != "BF16")
 CARD = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high")
 
 
@@ -83,7 +87,7 @@ class Bits(unittest.TestCase):
 
     def test_none_is_a_maya_quant(self):
         """unsloth's files keep unsloth's names: no Maya tier, not in QUANTS (Maya's own), named as OTHERS are."""
-        self.assertEqual(Q.QWEN4_QUANTS, tuple((Q.QWEN4, n.lower(), n, f"qwen4-{n.lower()}") for n in NAMES))
+        self.assertEqual(Q.QWEN4_QUANTS, tuple((Q.QWEN4, n.lower(), n, f"qwen4-{n.lower()}") for n in OFFERED))
         self.assertFalse([row for row in Q.QUANTS if row[0] == Q.QWEN4])
         for name in NAMES:
             key = name.lower()
@@ -95,6 +99,10 @@ class Bits(unittest.TestCase):
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_setup_has_the_same_quants(self):
         self.assertEqual(tuple(Q.QWEN4_NAMES.values()), S.QUANT_NAMES)
+        self.assertEqual(S.OFFERED, OFFERED)                       # (the 22 it offers: BF16 is not one)
+        self.assertEqual(S.OFFERED, tuple(n for n in S.QUANT_NAMES if n not in S.NOT_OFFERED))
+        self.assertEqual(list(S.NOT_OFFERED), ["BF16"])            # (the one place; its reason is there)
+        self.assertTrue(S.NOT_OFFERED["BF16"].strip())
         self.assertEqual(Q.QWEN4_REPO, S.REPO)
         self.assertEqual(S.FAMILY, Q.QWEN4)
         self.assertEqual(S.MODEL, Q.MODEL[Q.QWEN4])
@@ -137,12 +145,33 @@ class Names(unittest.TestCase):
                      "Qwen4-35B-A3B-Maya-L-UD-Q4_K_XL"):   # (no Maya tier in any of its names)
             self.assertIsNone(Q.resolve(text), text)
 
+    def test_bf16_is_not_offered_but_still_named_and_loadable(self):
+        """The owner's decision of 4 Dec 2026: BF16 is not offered - not in the offer (QWEN4_QUANTS: the catalog's and
+        the setup's rows) and no setup id - but Maya still knows it by every name it has, names it on screen and in a
+        config, and reads its bits: a BF16 GGUF of a user's own still loads, it is just not offered."""
+        self.assertEqual([k for _f, k, _t, _i in Q.QWEN4_QUANTS], [n.lower() for n in OFFERED])
+        self.assertIn("BF16", Q.QWEN4_NAMES.values())
+        self.assertIn("BF16", Q.QWEN4_EXPERT_TYPES)
+        self.assertIsNone(Q.setup_id(Q.QWEN4, "bf16"))                   # (not a row to download)
+        self.assertEqual(Q.OTHERS[(Q.QWEN4, "bf16")], "BF16")
+        self.assertEqual(Q.resolve("qwen4-bf16"), (Q.QWEN4, "bf16"))
+        self.assertEqual(Q.resolve("unsloth/Qwen4-35B-A3B-GGUF:BF16"), (Q.QWEN4, "bf16"))
+        self.assertEqual(Q.full_name(Q.QWEN4, "bf16"), "Qwen4-35B-A3B-BF16")
+        self.assertEqual(Q.shown(Q.QWEN4, "bf16"), "Qwen4-35B-A3B · BF16")
+        self.assertEqual(Q.config_stem(Q.QWEN4, "bf16"), "maya-qwen4-bf16")
+        self.assertAlmostEqual(Q.qwen4_bits("BF16"), 16.0)
+        self.assertEqual(Q.tier_of(config(quant="BF16", key="bf16")), "BF16")   # (its config still read)
+
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
-    def test_the_manifest_in_the_tree_lists_all_23_quants(self):
+    def test_the_manifest_in_the_tree_pins_all_23_quants_and_the_setup_offers_22(self):
         man = S.load_manifest()                        # (Q.QWEN4_MANIFEST: what the setup and the catalog read)
         self.assertTrue(S.published(man))
         self.assertEqual(man["revision"], "85a51187d937d87d799be9a10fa30732ee31432c")
-        self.assertEqual(S.listed(man), list(S.QUANT_NAMES))
+        self.assertEqual(S.listed(man), list(S.OFFERED))                     # (BF16: pinned, not offered)
+        self.assertNotIn("BF16", S.listed(man))
+        self.assertEqual(len(S.listed(man)), 22)
+        self.assertEqual([n for n in S.QUANT_NAMES if S.quant_parts(S.pinned(man), n)],
+                         [*OFFERED[:OFFERED.index("UD-Q8_K_XL") + 1], "BF16"])   # (the manifest pins BF16: by name)
         pins = S.pinned(man)
         parts = [p for n in S.QUANT_NAMES for p in S.quant_parts(pins, n)]
         tables = [S.table_path(pins, t) for t in S.TABLES]
@@ -163,12 +192,20 @@ class Names(unittest.TestCase):
     def test_the_setup_takes_the_same_names(self):
         self.assertEqual(S.MANIFEST, Q.QWEN4_MANIFEST)          # (the manifest's one name)
         self.assertEqual(Q.QWEN4_MANIFEST, ROOT / "tools" / "qwen4" / "download.json")
-        for name in S.QUANT_NAMES:
+        for name in S.OFFERED:
             key = name.lower()
             self.assertEqual(S.setup_id(key), Q.setup_id(Q.QWEN4, key))
             self.assertEqual(S.config_stem(key), Q.config_stem(Q.QWEN4, key))
             self.assertEqual(S.shown(key), Q.shown(Q.QWEN4, key))
             self.assertEqual(S.resolve(S.setup_id(key)), Q.resolve(Q.setup_id(Q.QWEN4, key)))
+            self.assertEqual(S.key_of(name), key)
+        for name in S.NOT_OFFERED:                     # (known and named, but no setup id: never offered)
+            key = name.lower()
+            self.assertIsNone(Q.setup_id(Q.QWEN4, key))
+            self.assertEqual(S.setup_id(key), f"qwen4-{key}")
+            self.assertEqual(S.config_stem(key), Q.config_stem(Q.QWEN4, key))
+            self.assertEqual(S.shown(key), Q.shown(Q.QWEN4, key))
+            self.assertEqual(S.resolve(f"qwen4-{key}"), Q.resolve(f"qwen4-{key}"))
             self.assertEqual(S.key_of(name), key)
         self.assertEqual(S.config_stem(None), Q.config_stem(Q.QWEN4, None))
         for text in S.MODEL_IDS:

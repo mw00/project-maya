@@ -2,8 +2,9 @@
 """tools/test_setup_qwen4moe.py - Qwen4-35B-A3B in the setup (maya.py's "qwen4moe" family, tools/qwen4moe_setup.py),
 on a fake install: no network, no GPU, no engine build.
 
-  - every one of unsloth's 23 quants resolves to its files (its folder of the repo, part 1 first, its engram table in
-    its last part) through every name Maya takes for it, and to its config name;
+  - every one of the 22 quants the setup offers (of unsloth's 23) resolves to its files (its folder of the repo, part 1
+    first, its engram table in its last part) through every name Maya takes for it, and to its config name - and BF16,
+    which is not offered (NOT_OFFERED), is still known by name and still loads when it is the user's own file;
   - the quant a PC is suggested (plan D7), the disk space a download needs, what is downloaded where;
   - the options: another engram table (--ple), the Q8_0 MTP file (--mtp), the vision file (--mmproj), each written only
     where the built engine takes its flag; Intel: text only, no drafting;
@@ -167,9 +168,9 @@ class Names(TempDir):
     def test_every_quant_resolves_to_its_files(self):
         man = real_manifest()
         self.assertTrue(Q4S.published(man))
-        self.assertEqual(Q4S.listed(man), list(Q4S.QUANT_NAMES))
-        self.assertEqual(len(Q4S.QUANT_NAMES), 23)
-        for name in Q4S.QUANT_NAMES:
+        self.assertEqual(Q4S.listed(man), list(Q4S.OFFERED))
+        self.assertEqual(len(Q4S.OFFERED), 22)
+        for name in Q4S.OFFERED:
             key = name.lower()
             with self.subTest(quant=name):
                 a = args(model=f"qwen4-{key}")
@@ -210,6 +211,29 @@ class Names(TempDir):
         self.assertIn("qwen4 = Qwen4-35B-A3B", maya.model_option(args(model="no-such-model")))
         self.assertEqual(Q4S.config_stem(None), "maya-qwen4")   # (a GGUF of the user's own)
         self.assertEqual(Q4S.shown("ud-q4_k_xl", 36.2), "Qwen4-35B-A3B · UD-Q4_K_XL (36 GB)")
+
+    def test_bf16_is_not_offered_but_is_still_known_and_loads(self):
+        """The owner's decision of 4 Dec 2026: BF16 is not offered - pin one place (Q4S.NOT_OFFERED, with the reason),
+        out of listed() (the picker's rows, the download's offers), ids() and the setup's help - but a BF16 GGUF of a
+        user's own is still the repo's BF16 quant: its folder is found, its plan is the same, its config the same."""
+        man = real_manifest()
+        self.assertEqual(list(Q4S.NOT_OFFERED), ["BF16"])
+        self.assertIn("4 Dec 2026", Q4S.NOT_OFFERED["BF16"])              # (the reason, beside the name)
+        self.assertIn("BF16", Q4S.QUANT_NAMES)                            # (known: a name still parses)
+        self.assertNotIn("BF16", Q4S.OFFERED)
+        self.assertNotIn("BF16", Q4S.listed(man))
+        self.assertNotIn("qwen4-bf16", Q4S.ids())
+        self.assertEqual(Q4S.key_of("BF16"), "bf16")                      # (--qwen4moe-quant BF16: still taken)
+        self.assertEqual(Q4S.name_of("bf16"), "BF16")
+        p = Q4S.plan(man, "bf16", self.root, engine_flags=ALL_FLAGS)      # (its files, when a user asks by name)
+        self.assertEqual([w.hub for w in p["wants"] if w.role == "part"], part_names("BF16"))
+        own = self.root / "mine"                                          # (a BF16 folder of the user's own)
+        own.mkdir()
+        (own / Path(part_names("BF16")[0]).name).write_bytes(b"x")
+        self.assertEqual(Q4S.find_quant(man, own), "BF16")                # (found: not "an unknown GGUF")
+        self.assertEqual(maya.model_option(args(model="qwen4-bf16")),
+                         None)                                        # (its --model id still resolves)
+        self.assertEqual(Q4S.config_stem("bf16"), "maya-qwen4-bf16")
 
     def test_the_family_everywhere(self):
         self.assertNotIn("qwen4moe", maya.FAMILIES)             # (as Ling-3.2-air: its picker row once published)
@@ -252,7 +276,7 @@ class Names(TempDir):
             self.assertEqual(names[:at] + names[at + 1:], before)     # (every other row where it was)
             about = rows[at][2]
             self.assertIn("on the CPU for now", about)
-            self.assertIn("UD-IQ1_S 21 GB to BF16 113 GB" if man else "--model-dir", about)
+            self.assertIn("UD-IQ1_S 21 GB to UD-Q8_K_XL 62 GB" if man else "--model-dir", about)
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d), \
                 mock.patch.object(maya.S, "gpus", return_value=[]), mock.patch.object(Q4S, "load_manifest", return_value={}):
             self.assertEqual(maya.choose_family(args(yes=True), prev), "qwen4moe")   # (set up before: the default)
@@ -284,7 +308,7 @@ class Suggestion(unittest.TestCase):
         with mock.patch.object(maya, "choose", pick):
             key = maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768)
         self.assertEqual(key, "ud-q4_k_xl")
-        self.assertEqual(len(rows), 23)
+        self.assertEqual(len(rows), 22)
         self.assertEqual([r[0] for r in rows if r[1] == "suggested"], ["Qwen4-35B-A3B · UD-Q4_K_XL"])
         prev = {"installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q2_k_xl"}, "exe": "maya-qwen4moe"}
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d):   # (the one set up before: the default)

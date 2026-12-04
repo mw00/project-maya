@@ -408,14 +408,29 @@ class Catalog(unittest.TestCase):
             self.assertEqual(model_pull._qwen4_downloads(), {})
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
-    def test_all_23_quants_of_the_manifest_in_the_tree(self):
+    def test_the_22_offered_quants_of_the_manifest_in_the_tree(self):
         got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json, unsloth's repo at its commit)
-        self.assertEqual(list(got), [n.lower() for n in S.QUANT_NAMES])
+        self.assertEqual(list(got), [n.lower() for n in S.OFFERED])
         c = self.cat(rows=got)
-        self.assertEqual(len(c), 23)
+        self.assertEqual(len(c), 22)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
-        self.assertEqual(c["qwen4-bf16"]["name"], "Qwen4-35B-A3B · BF16")
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 23)
+        self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
+        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22)
+
+    @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
+    def test_bf16_is_not_offered_but_its_files_still_load(self):
+        """The owner's decision of 4 Dec 2026: BF16 has no row on the Models page (not offered, not downloaded by the
+        setup's list) - yet a BF16 GGUF of the user's own is still read as Qwen4-35B-A3B: known by its names, shown
+        with its name, its config found, and the model listed once it is installed."""
+        c = self.cat(rows=model_pull._qwen4_downloads())   # (the rows the real manifest lists, not the fixture's)
+        self.assertNotIn("qwen4-bf16", c)
+        self.assertEqual(len(c), len(S.OFFERED))           # (so BF16's absence is the offer's, and nothing is missing)
+        self.assertNotIn("bf16", model_pull._qwen4_downloads())
+        self.assertNotIn("BF16", S.listed(S.load_manifest()))
+        self.assertEqual(Q.resolve("qwen4-bf16"), (Q.QWEN4, "bf16"))
+        self.assertEqual(Q.shown(Q.QWEN4, "bf16"), "Qwen4-35B-A3B · BF16")
+        self.assertEqual(M.family({"installer": {"family": "qwen4moe", "qwen4moe_quant": "bf16"}}), Q.QWEN4)
+        self.assertEqual(Q.config_stem(Q.QWEN4, "bf16"), "maya-qwen4-bf16")
 
 
 if __name__ == "__main__":

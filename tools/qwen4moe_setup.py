@@ -5,8 +5,9 @@ maya.py runs the steps (the PC, the choices, the build, the download, the config
 holds what is Qwen4's own, without importing maya.py, so that it is tested on a fake install (tools/
 test_setup_qwen4moe.py):
 
-  - the 23 GGUF quants of unsloth's repo and the names Maya takes for them: the setup id "qwen4-ud-q4_k_xl", the
-    quant's name "UD-Q4_K_XL" (--qwen4moe-quant), "Qwen4-35B-A3B-UD-Q4_K_XL"; tools/maya_quants.py's ids,
+  - the 22 GGUF quants of unsloth's repo the setup offers (NOT_OFFERED: BF16 is known but not offered) and the names
+    Maya takes for them: the setup id "qwen4-ud-q4_k_xl", the quant's name "UD-Q4_K_XL" (--qwen4moe-quant),
+    "Qwen4-35B-A3B-UD-Q4_K_XL"; tools/maya_quants.py's ids,
     names on screen and config names ("Qwen4-35B-A3B · UD-Q4_K_XL", maya-qwen4-ud-q4_k_xl.json) are the
     ones used - this module's own only where that module does not know the family;
   - the files, from the download manifest (MANIFEST, plan 8.1) with their sizes and sha256: a quant's numbered parts
@@ -86,6 +87,15 @@ QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "U
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
                "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
                "BF16")
+# The quants of the repo the setup does not offer, and why.  The owner's decision of 4 Dec 2026: BF16 (113 GB to
+# download, three parts) is not offered - the biggest quant Maya offers is UD-Q8_K_XL, and Q8_0 stays.  They stay in
+# QUANT_NAMES: a name still parses (key_of, name_of, --qwen4moe-quant BF16 by hand), and a BF16 GGUF of a user's own
+# still loads (--model qwen4 --model-dir <folder>).  OFFERED is what the setup's picker and download, the launcher's
+# list and the Models page's catalog offer - tools/maya_quants.py reads this dict for its QWEN4_QUANTS.
+NOT_OFFERED = {"BF16": "the owner's decision of 4 Dec 2026: the biggest quant offered is UD-Q8_K_XL - BF16 costs "
+                       "113 GB to download and keeps nothing the Q8 files lose.  Not listed anywhere (no picker row, "
+                       "no download offer); its files are still fetched when it is asked for by name"}
+OFFERED = tuple(n for n in QUANT_NAMES if n not in NOT_OFFERED)
 # the engram table each quant carries in its last part (the repo's engram/README.md)
 TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
@@ -95,7 +105,7 @@ MTP_CHOICES = ("builtin", "q8")           # the block inside the main file (plan
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
 DEFAULT_QUANT = "UD-Q4_K_XL"
-SUGGESTED_TOP = "UD-Q8_K_XL"              # (the largest the setup suggests; BF16 is chosen by name only)
+SUGGESTED_TOP = "UD-Q8_K_XL"              # (the largest the setup suggests, and offers: not BF16, NOT_OFFERED)
 # the room beside the main file in the GPUs' memory at the default context (plan D7's starting points: one V100 32 GB
 # takes UD-Q4_K_XL, 24.7 GB, not UD-Q5_K_S, 25.9 GB), and what each further 32K tokens of context adds - until the
 # fit planner (tools/qwen4moe_fit.py) and Step 9's measurements replace them
@@ -205,8 +215,8 @@ def shown(key=None, gb: float | None = None) -> str:
 
 
 def ids() -> list:
-    """Every quant's setup id, the smallest first."""
-    return [setup_id(n.lower()) for n in QUANT_NAMES]
+    """Every offered quant's setup id, the smallest first (NOT_OFFERED: none of those)."""
+    return [setup_id(n.lower()) for n in OFFERED]
 
 
 def defaults(inst: dict) -> tuple:
@@ -293,9 +303,9 @@ def quant_parts(pins: dict, name: str) -> list:
 
 
 def listed(man: dict) -> list:
-    """The quants whose files the manifest pins, the smallest first."""
+    """The quants the setup offers whose files the manifest pins, the smallest first (NOT_OFFERED: none of those)."""
     pins = pinned(man)
-    return [n for n in QUANT_NAMES if quant_parts(pins, n)]
+    return [n for n in OFFERED if quant_parts(pins, n)]
 
 
 def bundled_table(man: dict, name: str) -> str | None:
@@ -390,9 +400,10 @@ def local_path(model_dir: Path, hub: str) -> Path:
 
 
 def find_quant(man: dict, model_dir: Path) -> str | None:
-    """The pinned quant whose first part is in the folder (the repo's layout or straight in it), or None."""
+    """The pinned quant whose first part is in the folder (the repo's layout or straight in it), or None - the ones
+    the setup does not offer too (NOT_OFFERED: a user's own BF16 folder is still the repo's BF16 quant)."""
     pins = pinned(man)
-    for n in reversed(listed(man)):
+    for n in reversed(QUANT_NAMES):
         parts = quant_parts(pins, n)
         if parts and local_path(model_dir, parts[0]).is_file():
             return n

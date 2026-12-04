@@ -16,7 +16,9 @@ The files already published keep their names (their manifests list them).
 """
 from __future__ import annotations
 
+import importlib.util
 import re
+import sys
 from pathlib import Path
 
 FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe")
@@ -235,6 +237,30 @@ GGML_BLOCKS = {"IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ2_XXS": (256, 66), "IQ
                "BF16": (1, 2), "F16": (1, 2)}
 
 
+# The Qwen4 engine's setup module imports nothing of Maya's (clean room): this table is handed to it here, and its
+# list of the quants Maya does not offer (NOT_OFFERED) is read for QWEN4_QUANTS below.  It is loaded by its own path,
+# beside this file, so the owner's decision is read however this module was imported (as "maya_quants" with tools/
+# on the path, or as "tools.maya_quants" with only the tree's root on it), and it is registered under its own name,
+# so maya.py's plain "import qwen4moe_setup" gets this one module and sees the use_names below.  It sits beside this
+# file: one that cannot be loaded is a broken tree, and is said - never a reason to offer quants the owner withheld.
+def _setup_module():
+    mod = sys.modules.get("qwen4moe_setup")
+    if mod is not None:                          # (already imported by name: maya.py's way)
+        return mod
+    path = Path(__file__).with_name("qwen4moe_setup.py")
+    spec = importlib.util.spec_from_file_location("qwen4moe_setup", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"tools/qwen4moe_setup.py cannot be loaded: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sys.modules["qwen4moe_setup"] = mod
+    return mod
+
+
+_qwen4moe_setup = _setup_module()
+_qwen4moe_setup.use_names(sys.modules[__name__])
+
+
 # Qwen4-35B-A3B (maya-qwen4moe): unsloth's 23 GGUFs (QWEN4_REPO at QWEN4_REVISION, Apache-2.0), read in place - none is
 # Maya's own, so none takes a Maya tier: each is one of the other files (OTHERS) by unsloth's name.  Its key is
 # unsloth's name in lower case, its setup id qwen4-<key>, its config maya-qwen4-<key>.json, its full name the model's
@@ -298,9 +324,13 @@ def qwen4_key(name: str) -> str | None:
     return None
 
 
-# unsloth's Qwen4 quants, the smallest first: (family, the setup's key - its --qwen4moe-quant value -, unsloth's name,
-# its setup id), as QUANTS lists Maya's own; not in QUANTS: none of them has a Maya tier (OTHERS names them)
-QWEN4_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items())
+# unsloth's Qwen4 quants the setup offers, the smallest first: (family, the setup's key - its --qwen4moe-quant value -,
+# unsloth's name, its setup id), as QUANTS lists Maya's own; not in QUANTS: none of them has a Maya tier (OTHERS names
+# them).  The quants the setup does not offer (tools/qwen4moe_setup.py NOT_OFFERED, which carries the reason: BF16,
+# the owner's decision of 4 Dec 2026) are left out; they stay in QWEN4_EXPERT_TYPES and QWEN4_NAMES, so a BF16 GGUF
+# of a user's own still resolves, is named, is shown and loads - it is just not offered by the setup or the Models page
+QWEN4_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
+                     if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {}))
 
 
 # Maya's own quants: (family, the setup's key for it, its tier, its setup id).  The key is what the setup and the
@@ -346,7 +376,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
           ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
           ("ik2", "iq1_s-mix"): "IQ1_S-mix",            # (its smaller GGUF, the same repo: 129.7 GB)
-          **{(f, k): n for f, k, n, _ in QWEN4_QUANTS}}   # (unsloth's 23 GGUFs of Qwen4-35B-A3B by their own names)
+          **{(QWEN4, n.lower()): n for n in QWEN4_EXPERT_TYPES}}   # (unsloth's 23 GGUFs: offered or a user's own)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
@@ -569,11 +599,3 @@ def glm53_quant(key) -> str | None:
     return key[len("GLM-5.3-"):] if key.lower().startswith("glm-5.3-") and len(key) > len("GLM-5.3-") else key
 
 
-# The Qwen4 engine's setup module imports nothing of Maya's (clean room): this table is handed to it here.
-try:
-    import qwen4moe_setup as _qwen4moe_setup
-except ImportError:                     # (tools/ not on the path: the setup module then uses its own names)
-    _qwen4moe_setup = None
-if _qwen4moe_setup is not None:
-    import sys as _sys
-    _qwen4moe_setup.use_names(_sys.modules[__name__])

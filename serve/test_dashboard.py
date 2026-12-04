@@ -1121,8 +1121,9 @@ console.log(JSON.stringify(out));""")
         self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
 
     # Qwen4-35B-A3B (maya-qwen4moe) by every name it has: the API's id, Qwen's and unsloth's names, Maya's names for
-    # them (tools/maya_quants.py QWEN4_QUANTS: the setup ids, full names, shown names and config stems) - and Qwen3.8's
-    # (CYBER-FROST, the `maya` engine's Qwen path), which keep their "qwen" family
+    # them (tools/maya_quants.py QWEN4_NAMES: the full names, shown names and config stems; the setup ids of the ones
+    # offered, QWEN4_QUANTS) - and Qwen3.8's (CYBER-FROST, the `maya` engine's Qwen path), which keep their "qwen"
+    # family
     @staticmethod
     def qwen4_names():
         sys.path.insert(0, str(ROOT / "tools"))
@@ -1131,10 +1132,11 @@ console.log(JSON.stringify(out));""")
         api_id = re.search(r'^MODEL_NAME = "([^"]+)"', setup, re.M).group(1)
         q4 = [api_id, api_id.upper(), Q.MODEL[Q.QWEN4], Q.SHOWN[Q.QWEN4], Q.QWEN4, *Q.QWEN4_IDS, "Qwen/Qwen4-35B-A3B",
               Q.QWEN4_REPO, f"hf.co/{Q.QWEN4_REPO}", Q.config_stem(Q.QWEN4, None)]
-        for fam, key, _tier, ident in Q.QWEN4_QUANTS:
-            name = Q.QWEN4_NAMES[key]
-            q4 += [ident, Q.full_name(fam, key), Q.shown(fam, key), Q.config_stem(fam, key), f"{Q.MODEL[fam]}-{name}",
-                   f"{Q.QWEN4_REPO}:{name}", f"hf.co/{Q.QWEN4_REPO}:{name}", f"qwen4moe-{key}"]
+        for key, name in Q.QWEN4_NAMES.items():         # (all of them: BF16 has no setup id, its names still are)
+            fam, ident = Q.QWEN4, Q.setup_id(Q.QWEN4, key)
+            q4 += ([ident] if ident else []) + [Q.full_name(fam, key), Q.shown(fam, key), Q.config_stem(fam, key),
+                                                f"{Q.MODEL[fam]}-{name}", f"{Q.QWEN4_REPO}:{name}",
+                                                f"hf.co/{Q.QWEN4_REPO}:{name}", f"qwen4moe-{key}"]
         maya = (ROOT / "maya.py").read_text(encoding="utf-8")
         q38 = [re.search(rf'^{v} = "([^"]+)"', maya, re.M).group(1) for v in ("QWEN_MODEL_NAME", "QWEN_UD_MODEL_NAME")]
         q38 += [x.upper() for x in q38] + [Q.MODEL["qwen"], Q.SHOWN["qwen"], "Qwen3.8-Flash-Next", "qwen4exp",
@@ -1212,7 +1214,7 @@ out.ask = [await ask(cpu, 131072), await ask(gpu, 131072)];
 console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).replace("Q4NAMES", json.dumps(q4))
                         .replace("Q38NAMES", json.dumps(q38)))
         self.assertEqual([x for x, f in got["q4"] if f != "qwen4"], [])            # (every Qwen4 name: its own family)
-        self.assertGreaterEqual(len(got["q4"]), 8 * 23)
+        self.assertGreaterEqual(len(got["q4"]), 8 * 22)
         self.assertEqual([x for x, f in got["q38"] if f != "qwen"], [])            # (Qwen3.8 / CYBER-FROST: as before)
         self.assertEqual(got["others"], ["glm", "glm", "deepseek", "minimax", "hy4", "ik2", "ling", "glm"])
         self.assertEqual((got["q38Key"], got["q38Levels"], got["q38Dflt"]),
@@ -1391,7 +1393,10 @@ console.log(JSON.stringify(out));""", fields=True)
         # (its downloads: the catalog's family - maya_quants' - and its ids, qwen4-<key>, Qwen4's own to the page)
         self.assertIn(f'const qwen4moeRow = (c) => c.family === "{Q.QWEN4}";', js)
         self.assertEqual({ident.split("-", 1)[0] for _f, _k, _t, ident in Q.QWEN4_QUANTS}, {"qwen4"})
-        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_EXPERT_TYPES))
+        # (the rows offered: all but the ones the setup does not offer - BF16, the owner's decision of 4 Dec 2026)
+        self.assertEqual([k for _f, k, _t, _i in Q.QWEN4_QUANTS],
+                         [k for k in Q.QWEN4_NAMES if k != "bf16"])
+        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_EXPERT_TYPES) - 1)
 
     def test_about_has_the_support_line_always_and_the_update_card_none(self):
         # owner 2026-11-05: one line on About (always, also while an update shows), its link on "supporting me" in bold
