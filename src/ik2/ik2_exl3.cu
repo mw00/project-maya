@@ -1612,7 +1612,9 @@ __global__ void rows_f16_kernel(const float* __restrict__ x, int ldx, const int*
 #if !defined(MAYA_USE_HIP)
 namespace tc {
 
-constexpr int BM = 32, MT = BM / 16, AP = 136;   // rows a block, its m-tiles, the A rows' pitch (halves)
+// rows a block (BM: 32, or 64 / 128 for the prompts' larger sets - each decoded tile then serves more m-tiles; every
+// row's sums are the same whichever BM: its own row of A, the same k order), the A rows' pitch (halves)
+constexpr int BM = 32, MT = BM / 16, AP = 136;
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1633,11 +1635,12 @@ __device__ __forceinline__ void tile_frags(const uint32_t* st, int lane, uint32_
 
 // A[r][j] = FP16(H(x_r * suh)[j]), j < 128, for the block's rows (zero past nrows).  x_r: F32 row idx[r] of xf (ldx)
 // when xf is given, else FP16 row r of xh (ldx).  Every warp, BM / 8 rows each.
+template <int BMt = BM>
 __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* __restrict__ idx,
                                        const __half* __restrict__ xh, int ldx, int r0, int nrows, int k0,
                                        const uint16_t* __restrict__ suh, __half* A) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    for (int rr = warp; rr < BM; rr += kWarps) {
+    for (int rr = warp; rr < BMt; rr += kWarps) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const int r = r0 + rr;
         if (rr < nrows) {
@@ -1671,10 +1674,11 @@ __device__ __forceinline__ void a_frags(const __half* A, int mt, int s, int lane
 }
 
 // acc (this warp's 16 columns of the block's BM rows) -> T[BM][128] F32
-__device__ __forceinline__ void store_acc(const float (&acc)[MT][2][4], float* T) {
+template <int MTt>
+__device__ __forceinline__ void store_acc(const float (&acc)[MTt][2][4], float* T) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
+    for (int mt = 0; mt < MTt; ++mt)
 #pragma unroll
         for (int ns = 0; ns < 2; ++ns) {
             const int c = warp * 16 + ns * 8 + 2 * t, r = mt * 16 + g;
@@ -1685,9 +1689,31 @@ __device__ __forceinline__ void store_acc(const float (&acc)[MT][2][4], float* T
         }
 }
 
+// m-tiles mt0, mt0 + 1 of acc (32 rows) -> T[32][128] F32 (the epilogue a 32-row chunk at a time)
+template <int MTt>
+__device__ __forceinline__ void store_acc32(const float (&acc)[MTt][2][4], float* T, int mt0) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < MTt; ++mt) {
+        if (mt != mt0 && mt != mt0 + 1) continue;
+#pragma unroll
+        for (int ns = 0; ns < 2; ++ns) {
+            const int c = warp * 16 + ns * 8 + 2 * t, r = (mt - mt0) * 16 + g;
+            T[r * 128 + c] = acc[mt][ns][0];
+            T[r * 128 + c + 1] = acc[mt][ns][1];
+            T[(r + 8) * 128 + c] = acc[mt][ns][2];
+            T[(r + 8) * 128 + c + 1] = acc[mt][ns][3];
+        }
+    }
+}
+// a block's dynamic shared memory: A (BM rows x AP halves a matrix), then the epilogue's 32-row F32 tiles in its place
+constexpr size_t smem_gemm(int bm) { return (size_t) bm * AP * 2 > 32u * 128 * 4 ? (size_t) bm * AP * 2 : 32u * 128 * 4; }
+constexpr size_t smem_gu(int bm) { return (size_t) 2 * bm * AP * 2 > 2u * 32 * 128 * 4 ? (size_t) 2 * bm * AP * 2 : 2u * 32 * 128 * 4; }
+
 struct GArgs {
-    const uint8_t* wbase;     // expert e's blob at wbase + e * stride (dense: 0, the offsets are pointers)
+    const uint8_t* wbase;     // expert e's blob at wbase + e * stride (dense: 0, the offsets are pointers) ...
     size_t stride;
+    const unsigned long long* eptr;   // ... or at eptr[e] (device) where given
     size_t tr[3], suh[3], svh[3];
     int ld[3];                // tiles per 16-row slice of each matrix
     const int* bounds;        // device: expert e's rows [bounds[e], bounds[e + 1]) (null: one matrix, rows [0, m))
@@ -1706,19 +1732,19 @@ struct GArgs {
 };
 
 // one matrix: y = beta y + H(H(x * suh) W') * svh.  grid (row blocks, n / 128, experts)
-template <int K2, int cb>
+template <int K2, int cb, int BMt = BM>
 __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
-    constexpr int W = 4 * K2;
-    __shared__ __align__(16) unsigned char sm[BM * 128 * 4];   // A (BM x AP halves), then the F32 tile
+    constexpr int W = 4 * K2, MT = BMt / 16;
+    extern __shared__ __align__(16) unsigned char sm[];   // A (BM x AP halves), then the F32 tile: BM * 128 * 4 bytes
     __shared__ uint32_t stage[kWarps][64];
     __half* A = reinterpret_cast<__half*>(sm);
     float* T = reinterpret_cast<float*>(sm);
     const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
     const int e0 = a.bounds != nullptr ? a.bounds[e] - a.row0 : 0;
     const int ne = a.bounds != nullptr ? a.bounds[e + 1] - a.bounds[e] : a.m;
-    const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
+    const int r0 = e0 + rb * BMt, nrows = min(BMt, ne - rb * BMt);
     if (nrows <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const uint32_t* tr = (const uint32_t*) (blob + a.tr[0]);
     const uint16_t* suh = (const uint16_t*) (blob + a.suh[0]);
     const uint16_t* svh = (const uint16_t*) (blob + a.svh[0]);
@@ -1726,7 +1752,7 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     float acc[MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
-        load_a(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
+        load_a<BMt>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
         __syncthreads();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
@@ -1746,42 +1772,44 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
             }
         }
     }
-    __syncthreads();
-    store_acc(acc, T);
-    __syncthreads();
-    for (int rr = warp; rr < nrows; rr += kWarps) {
-        float v[4];
+    for (int c0 = 0; c0 < BMt && c0 < nrows; c0 += 32) {   // (the epilogue, 32 rows at a time: T in A's place)
+        __syncthreads();
+        store_acc32(acc, T, c0 / 16);
+        __syncthreads();
+        for (int rr = warp; rr < min(32, nrows - c0); rr += kWarps) {
+            float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = T[rr * 128 + lane * 4 + i];
-        had128(v, lane);
-        float* yr = a.y + (size_t) (r0 + rr) * a.ldy + g * 128 + lane * 4;
+            for (int i = 0; i < 4; ++i) v[i] = T[rr * 128 + lane * 4 + i];
+            had128(v, lane);
+            float* yr = a.y + (size_t) (r0 + c0 + rr) * a.ldy + g * 128 + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float o = v[i] * h2f(svh[g * 128 + lane * 4 + i]);
-            yr[i] = a.beta != 0.0f ? a.beta * yr[i] + o : o;
+            for (int i = 0; i < 4; ++i) {
+                const float o = v[i] * h2f(svh[g * 128 + lane * 4 + i]);
+                yr[i] = a.beta != 0.0f ? a.beta * yr[i] + o : o;
+            }
         }
     }
 }
 
 // gate and up (matrices 0 and 1) over the same rows, the clamped swiglu, FP16 h.  grid (row blocks, n / 128, experts)
-template <int K2, int cb>
+template <int K2, int cb, int BMt = BM>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
-    constexpr int W = 4 * K2;
-    __shared__ __align__(16) unsigned char sm[2 * BM * 128 * 4];   // A_g, A_u, then the two F32 tiles
+    constexpr int W = 4 * K2, MT = BMt / 16;
+    extern __shared__ __align__(16) unsigned char sm[];   // A_g, A_u, then the two F32 tiles: 2 * BM * 128 * 4 bytes
     __shared__ uint32_t stage[kWarps][64];
-    __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BM * AP};
-    float* T[2] = {reinterpret_cast<float*>(sm), reinterpret_cast<float*>(sm) + BM * 128};
+    __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BMt * AP};
+    float* T[2] = {reinterpret_cast<float*>(sm), reinterpret_cast<float*>(sm) + 32 * 128};   // (32-row chunks)
     const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
     const int e0 = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
-    const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
+    const int r0 = e0 + rb * BMt, nrows = min(BMt, ne - rb * BMt);
     if (nrows <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float acc[2][MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
         for (int m = 0; m < 2; ++m)
-            load_a(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, (const uint16_t*) (blob + a.suh[m]), A[m]);
+            load_a<BMt>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, (const uint16_t*) (blob + a.suh[m]), A[m]);
         __syncthreads();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
@@ -1804,26 +1832,28 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
             }
         }
     }
-    __syncthreads();
-    store_acc(acc[0], T[0]);
-    store_acc(acc[1], T[1]);
-    __syncthreads();
-    const uint16_t* svg = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[0]) + g * 128;
-    const uint16_t* svu = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[1]) + g * 128;
-    for (int rr = warp; rr < nrows; rr += kWarps) {
-        float vg[4], vu[4];
+    const uint16_t* svg = (const uint16_t*) (blob + a.svh[0]) + g * 128;
+    const uint16_t* svu = (const uint16_t*) (blob + a.svh[1]) + g * 128;
+    for (int c0 = 0; c0 < BMt && c0 < nrows; c0 += 32) {   // (the epilogue, 32 rows at a time: T in A's place)
+        __syncthreads();
+        store_acc32(acc[0], T[0], c0 / 16);
+        store_acc32(acc[1], T[1], c0 / 16);
+        __syncthreads();
+        for (int rr = warp; rr < min(32, nrows - c0); rr += kWarps) {
+            float vg[4], vu[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            vg[i] = T[0][rr * 128 + lane * 4 + i];
-            vu[i] = T[1][rr * 128 + lane * 4 + i];
-        }
-        had128(vg, lane);
-        had128(vu, lane);
-        __half* hr = a.h + (size_t) (r0 + rr) * a.ldh + g * 128 + lane * 4;
+            for (int i = 0; i < 4; ++i) {
+                vg[i] = T[0][rr * 128 + lane * 4 + i];
+                vu[i] = T[1][rr * 128 + lane * 4 + i];
+            }
+            had128(vg, lane);
+            had128(vu, lane);
+            __half* hr = a.h + (size_t) (r0 + c0 + rr) * a.ldh + g * 128 + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float gv = vg[i] * h2f(svg[lane * 4 + i]), uv = vu[i] * h2f(svu[lane * 4 + i]);
-            hr[i] = __float2half_rn(swiglu(gv, uv, a.gcap, a.ucap));
+            for (int i = 0; i < 4; ++i) {
+                const float gv = vg[i] * h2f(svg[lane * 4 + i]), uv = vu[i] * h2f(svu[lane * 4 + i]);
+                hr[i] = __float2half_rn(swiglu(gv, uv, a.gcap, a.ucap));
+            }
         }
     }
 }
@@ -2794,12 +2824,42 @@ template <int K2, int cb> struct RunRows {
     }
 };
 #if !defined(MAYA_USE_HIP)
+// (a kernel taking more than 48 KiB of dynamic shared memory: asked for once a device)
+template <class Fn>
+void smem_room(Fn* k, size_t bytes, std::atomic<uint64_t>& done) {
+    if (bytes <= 48 * 1024) return;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint64_t bit = 1ull << (dev & 63);
+    if (done.load(std::memory_order_relaxed) & bit) return;
+    cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+    done.fetch_or(bit, std::memory_order_relaxed);
+}
+// the rows a block: rows (the most an expert has, or the matrix's) at most 32 -> 32, else 64 (gemm: 128 past 64)
+inline int tc_bm(int rows, bool gate_up) { return rows <= 32 ? 32 : (rows <= 64 || gate_up) ? 64 : 128; }
 template <int K2, int cb> struct RunGemm {
-    static void run(const tc::GArgs& a, dim3 grid, cudaStream_t s) { tc::gemm_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a); }
+    static void run(const tc::GArgs& a, dim3 grid, int bm, cudaStream_t s) {
+        static std::atomic<uint64_t> d64{0}, d128{0};
+        if (bm == 128) {
+            smem_room(tc::gemm_kernel<K2, cb, 128>, tc::smem_gemm(128), d128);
+            tc::gemm_kernel<K2, cb, 128><<<grid, kThreads, tc::smem_gemm(128), s>>>(a);
+        } else if (bm == 64) {
+            smem_room(tc::gemm_kernel<K2, cb, 64>, tc::smem_gemm(64), d64);
+            tc::gemm_kernel<K2, cb, 64><<<grid, kThreads, tc::smem_gemm(64), s>>>(a);
+        } else {
+            tc::gemm_kernel<K2, cb, 32><<<grid, kThreads, tc::smem_gemm(32), s>>>(a);
+        }
+    }
 };
 template <int K2, int cb> struct RunGateUp {
-    static void run(const tc::GArgs& a, dim3 grid, cudaStream_t s) {
-        tc::gate_up_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
+    static void run(const tc::GArgs& a, dim3 grid, int bm, cudaStream_t s) {
+        static std::atomic<uint64_t> d64{0};
+        if (bm == 64) {
+            smem_room(tc::gate_up_kernel<K2, cb, 64>, tc::smem_gu(64), d64);
+            tc::gate_up_kernel<K2, cb, 64><<<grid, kThreads, tc::smem_gu(64), s>>>(a);
+        } else {
+            tc::gate_up_kernel<K2, cb, 32><<<grid, kThreads, tc::smem_gu(32), s>>>(a);
+        }
     }
 };
 #endif
@@ -3536,8 +3596,10 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
     a.h = (__half*) h16;
     a.ldh = ldh;
     a.gcap = sa.gcap, a.ucap = sa.ucap;
-    const dim3 grid((unsigned) ((sa.max_rows + tc::BM - 1) / tc::BM), (unsigned) (sa.n_ff / kCols), (unsigned) sa.n_exp);
-    if (!dispatch<RunGateUp>(sa.lay.k2[0], sa.lay.cb, a, grid, s))
+    a.eptr = sa.eptr;
+    const int bm = tc_bm(sa.max_rows, true);
+    const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) (sa.n_ff / kCols), (unsigned) sa.n_exp);
+    if (!dispatch<RunGateUp>(sa.lay.k2[0], sa.lay.cb, a, grid, bm, s))
         std::fprintf(stderr, "exl3 set_gate_up: K %g cb %d\n", sa.lay.k2[0] / 2.0, sa.lay.cb);
     launch_check("set_gate_up");
 #else
@@ -3611,8 +3673,10 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     a.ldx = ldh;
     a.y = y;
     a.ldy = ldy;
-    const dim3 grid((unsigned) ((sa.max_rows + tc::BM - 1) / tc::BM), (unsigned) (sa.n_embd / kCols), (unsigned) sa.n_exp);
-    if (!dispatch<RunGemm>(sa.lay.k2[2], sa.lay.cb, a, grid, s))
+    a.eptr = sa.eptr;
+    const int bm = tc_bm(sa.max_rows, false);
+    const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) (sa.n_embd / kCols), (unsigned) sa.n_exp);
+    if (!dispatch<RunGemm>(sa.lay.k2[2], sa.lay.cb, a, grid, bm, s))
         std::fprintf(stderr, "exl3 set_down: K %g cb %d\n", sa.lay.k2[2] / 2.0, sa.lay.cb);
     launch_check("set_down");
 #else
@@ -3653,8 +3717,9 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
     a.y = y;
     a.ldy = ldy;
     a.beta = beta;
-    const dim3 grid((unsigned) ((rows + tc::BM - 1) / tc::BM), (unsigned) (m.n / kCols), 1);
-    if (!supported(m) || !dispatch<RunGemm>(m.k2, m.cb, a, grid, s)) {
+    const int bm = tc_bm(rows, false);
+    const dim3 grid((unsigned) ((rows + bm - 1) / bm), (unsigned) (m.n / kCols), 1);
+    if (!supported(m) || !dispatch<RunGemm>(m.k2, m.cb, a, grid, bm, s)) {
         std::fprintf(stderr, "exl3 gemm_rows: unsupported matrix\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;

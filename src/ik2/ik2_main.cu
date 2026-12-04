@@ -1771,6 +1771,8 @@ struct Work {
     float* x3part = nullptr;            // (... win_experts' h, [S][F])
     unsigned long long* x3grp = nullptr;   // (... its groups: blobs [64], starts [65], entries [64], count - exl3_groups)
     int* x3bnd = nullptr;                  // (... a prompt's experts' row starts [E + 1], for the set kernels)
+    unsigned long long* x3eptr = nullptr;  // (... a visit's experts' slots [E], the grouped set kernels')
+    unsigned long long* x3eptr_h[2] = {nullptr, nullptr};
     int* x3bnd_h[2] = {nullptr, nullptr};  // (pinned, by layer parity)
     int *gidx, *inv;
     const uint8_t** blob;
@@ -3136,6 +3138,41 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             k::decode_f16(Ly.ty[2], X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1], (size_t) C * F, X.w16, g_s);
             gemm16(X.w16, C, F, h16, n, y, C);
         };
+#ifdef IK2_EXL3
+        // (an EXL3 pack, every pick's expert in VRAM, one GPU: all of a visit's experts in one gate / up and one down
+        //  launch of the set kernels - each expert's rows a group, its trellis decoded as the tiles go, 64 or 128 rows a
+        //  block - into rows in lg (the attention's scratch, free until the next visit), then each token's picks summed
+        //  in expert order (moe_rows_combine: run_exp's order).  IK2_EXL3_GROUP=0: an expert at a time, as before.)
+        static const bool x3_group = !(getenv("IK2_EXL3_GROUP") && !std::atoi(getenv("IK2_EXL3_GROUP")));
+        if (x3_group && x3_set && d < 0 && !g_off && n_miss == 0 && X.x3eptr &&
+            (size_t) S * (F + 2 * C) * 2 + 256 <= X.lg_cap * 4) {
+            if (X.pf_layers[l % Work::kPfRing] == l) {   // (the prefetches these experts are in, waited for)
+                int b = -1;
+                for (int e = 0; e < c.E; ++e)
+                    if (W.cnt[e]) b = std::max(b, X.pf_bs[l % Work::kPfRing][e]);
+                if (b >= 0) CU(cudaStreamWaitEvent(g_s, X.pf_evs[l % Work::kPfRing][b], 0));
+            }
+            int max_rows = 0;
+            for (int e = 0; e < c.E; ++e) {
+                X.x3eptr_h[ps][e] = (unsigned long long) X.slot_ptrs[e];
+                max_rows = std::max(max_rows, W.cnt[e]);
+            }
+            CU(cudaMemcpyAsync(X.x3eptr, X.x3eptr_h[ps], (size_t) c.E * 8, cudaMemcpyHostToDevice, g_s));
+            uint16_t* h16r = (uint16_t*) X.lg;                                         // [S][F]
+            float* y32r = (float*) (((uintptr_t) (h16r + (size_t) S * F) + 255) & ~(uintptr_t) 255);   // [S][C]
+            ik2::exl3::SetArgs sa;
+            sa.eptr = X.x3eptr, sa.lay = Ly.x3, sa.n_exp = c.E, sa.bounds = X.x3bnd, sa.row0 = 0, sa.max_rows = max_rows;
+            sa.n_embd = C, sa.n_ff = F, sa.gcap = c.gate_cap, sa.ucap = c.up_cap;
+            ik2::exl3::set_gate_up(sa, x32, C, X.gidx, h16r, F, g_s);
+            g_pf.lap(g_pf.ex[2]);
+            ik2::exl3::set_down(sa, h16r, F, y32r, C, g_s);
+            g_pf.lap(g_pf.ex[4]);
+            k::moe_rows_combine(y32r, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
+            g_pf.lap(g_pf.ex[5]);
+            X.pf_layers[l % Work::kPfRing] = -1;
+            return;
+        }
+#endif
         // IK2_BATCH_PREFILL=1 (one GPU, every pick's expert in VRAM, a chunk of 64 tokens or more, the scratch big
         // enough): the chunk's picks gathered once, grouped by expert; each expert's gate / up and down over its rows;
         // one SwiGLU over all of them; then each token's picks summed in expert order (moe_rows_combine: the order
@@ -13387,6 +13424,8 @@ int main(int argc, char** argv) {
         W.x3grp = dalloc<unsigned long long>(64 + (65 + 64 + 2) / 2 + 1);
         W.x3bnd = dalloc<int>((size_t) c.E + 1);
         for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3bnd_h[p], (size_t) (c.E + 1) * 4, cudaHostAllocPortable));
+        W.x3eptr = dalloc<unsigned long long>((size_t) c.E);
+        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3eptr_h[p], (size_t) c.E * 8, cudaHostAllocPortable));
     }
     if (g_tp) W.tp_h = dalloc<uint16_t>(std::max<size_t>(64, S_buf) * c.F);   // (one expert's tokens; the token path's <= 64 rows)
     W.wtr = dalloc<float>(S_buf);
