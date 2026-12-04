@@ -1242,8 +1242,8 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
         k::rms(d->res, l.in_norm, T, C, d->eps, d->h, d->s);
         const int dyn_r = 2 * 2 * (C / 16);
         if (d->is_dflash2 && l.attn_conv_proj.bf) {
-            k::to_bf16(d->h, TC, (uint16_t*) d->x16, d->s);
-            gemm_bf(d, l.attn_conv_proj.bf, dyn_r, C, (const uint16_t*) d->x16, T, d->ds2_conv_dyn, dyn_r);
+            k::to_bf16(d->h, TC, d->hb, d->s);
+            gemm_bf(d, l.attn_conv_proj.bf, dyn_r, C, d->hb, T, d->ds2_conv_dyn, dyn_r);
             ds2_conv_kernel<<<dim3((C + 255) / 256, T), 256, 0, d->s>>>(
                 d->h, d->ds2_conv_dyn, dyn_r, l.attn_conv_base, 0, 2, 16, C, nullptr, d->ds2_cv);
             cu(cudaMemcpyAsync(d->h, d->ds2_cv, TC * sizeof(float), cudaMemcpyDeviceToDevice, d->s), "ds2_cv");
@@ -1257,8 +1257,8 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
         }
         k::rms(d->res, l.post_norm, T, C, d->eps, d->h, d->s);
         if (d->is_dflash2 && l.ffn_conv_proj.bf) {
-            k::to_bf16(d->h, TC, (uint16_t*) d->x16, d->s);
-            gemm_bf(d, l.ffn_conv_proj.bf, dyn_r, C, (const uint16_t*) d->x16, T, d->ds2_conv_dyn, dyn_r);
+            k::to_bf16(d->h, TC, d->hb, d->s);
+            gemm_bf(d, l.ffn_conv_proj.bf, dyn_r, C, d->hb, T, d->ds2_conv_dyn, dyn_r);
             ds2_conv_kernel<<<dim3((C + 255) / 256, T), 256, 0, d->s>>>(
                 d->h, d->ds2_conv_dyn, dyn_r, l.ffn_conv_base, 0, 2, 16, C, nullptr, d->ds2_cv);
             cu(cudaMemcpyAsync(d->h, d->ds2_cv, TC * sizeof(float), cudaMemcpyDeviceToDevice, d->s), "ds2_cv");
