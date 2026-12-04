@@ -10,19 +10,32 @@ It first asks which model to set up:
 
 - **GLM-5.3 (744B)** - Maya's own Maya-XS GGUF (`--model glm-5.3-maya-xs`) or unsloth's UD-IQ2_M GGUF (`--model GLM-5.3-UD-IQ2_M`), on the same engine; [its page](GLM53.md);
 - **GLM-5.3-Flash** - Project Maya's GGUF quants (or turboderp's EXL3 quants), from one GPU up; the steps below;
-- **Qwen4-35B-A3B** — `./maya.sh --setup --model qwen4-35b-a3b`. The [pinned unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c)
-  has two shards (52.21 GB total). Shard 1 supplies the native weights and embedded MTP drafter; shard 2 holds the
-  memory-mapped per-layer embedding table. The optional `mmproj-F16.gguf` (0.90 GB) supplies 2,048-wide image
-  embeddings; `--no-vision` skips it. Setup checks the sizes and SHA-256 hashes in
-  [`tools/qwen/download_qwen4.json`](../tools/qwen/download_qwen4.json). For an existing download, pass
-  `--model-dir DIR` with the shards directly in `DIR` or in `DIR/UD-Q6_K_XL/`; the projector can be in `DIR/vision/`
-  or at the snapshot root. Setup writes `DIR/pack/` and `maya-qwen4-35b-a3b.json` (`-hip.json` on AMD).
+- **Qwen4-35B-A3B** — choose UD-Q4_K_XL, UD-Q6_K_XL (the default), or UD-Q8_K_XL from the
+  [pinned unsloth GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c).
+  For example, `./maya.sh --setup --model qwen4-35b-a3b-ud-q4_k_xl` sets up Q4.
+
+  | Quant | `--model` and API model ID | Two GGUF shards |
+  | --- | --- | ---: |
+  | UD-Q4_K_XL | `qwen4-35b-a3b-ud-q4_k_xl` | 36.24 GB |
+  | UD-Q6_K_XL | `qwen4-35b-a3b` | 52.21 GB |
+  | UD-Q8_K_XL | `qwen4-35b-a3b-ud-q8_k_xl` | 62.29 GB |
+
+  Each preset has its own model folder (`Qwen4-35B-A3B-<quant>`), `maya-<model-id>.json` config (`-hip.json` on
+  AMD), and `run-maya-<model-id>` script (`.sh` or `.bat`, with the same `-hip` suffix on AMD).
+  Shard 1 supplies the native weights and embedded MTP drafter; shard 2 holds the memory-mapped per-layer embedding
+  table. The optional `mmproj-F16.gguf` (0.90 GB) supplies 2,048-wide image embeddings; `--no-vision` skips it.
+  Setup verifies sizes and SHA-256 hashes from [`tools/qwen/download_qwen4.json`](../tools/qwen/download_qwen4.json).
+  For existing files, pass `--model-dir DIR` with the shards directly in `DIR` or in `DIR/UD-Q*_K_XL/` for the
+  selected quant, and put the projector at `DIR/mmproj-F16.gguf` or `DIR/vision/mmproj-F16.gguf`.
+  The pack normally goes in `DIR/pack/`; Q4 and Q8 use `DIR/pack-<lowercase-quant>/` in a custom folder not named
+  for that preset, so their packs can coexist with Q6 in the same snapshot.
   Auto-prefill and layer split both need `--expert-profile`: setup generates a neutral, round-robin
-  `DIR/pack/expert-profile.bin` using shard 1's **40 decoder layers × 256 experts**, excluding the MTP layer.
+  `expert-profile.bin` in the pack using shard 1's **40 decoder layers × 256 experts**, excluding the MTP layer.
   To calibrate it for a workload, use the engine's `--dump-routing TRACE` and
-  `python tools/make_profile.py --no-base --n-layer 40 --n-expert 256 TRACE --out DIR/pack/expert-profile.bin`.
+  `python tools/make_profile.py --no-base --n-layer 40 --n-expert 256 TRACE --out PACK/expert-profile.bin`
+  (replace `PACK` with the pack folder shown by setup).
   A later setup keeps the calibrated ranking.
-  The API model ID is `qwen4-35b-a3b`; `reasoning_effort` is `off`, `low`, `high` (default), or `xhigh`.
+  `reasoning_effort` is `off`, `low`, `high` (default), or `xhigh`.
   Maya uses [Qwen's segmented chat encoder](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/encoding_qwen4.py)
   for chat, history and tools, so tags quoted in messages and arguments stay ordinary text.
   The model and encoder are [Apache 2.0](../tools/qwen/LICENSE.qwen4).

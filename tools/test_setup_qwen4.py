@@ -1,13 +1,15 @@
+import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import maya
 import make_profile
-from serve import model_pull
+from serve import model_pull, models
 
 
 KEY = "ud-q6_k_xl"
@@ -15,6 +17,18 @@ MODEL = "qwen4-35b-a3b"
 DIR = "Qwen4-35B-A3B-UD-Q6_K_XL"
 REV = "85a51187d937d87d799be9a10fa30732ee31432c"
 SHARDS = [f"{DIR}-{i:05d}-of-00002.gguf" for i in (1, 2)]
+PROJECTOR = "mmproj-F16.gguf"
+PROJECTOR_SHA = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+VARIANTS = {
+    "UD-Q4_K_XL": (
+        (24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+        (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+    ),
+    "UD-Q8_K_XL": (
+        (40530169952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+        (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+    ),
+}
 
 
 class Qwen4Setup(unittest.TestCase):
@@ -22,16 +36,22 @@ class Qwen4Setup(unittest.TestCase):
         a = SimpleNamespace(model=None, gguf_dir=None, draft=None, model_dir=None, yes=False)
         def pick(title, intro, rows, default, yes):
             labels = [r[0] for r in rows]
+            if title == "Which Qwen4-35B-A3B?":
+                self.assertIn("UD-Q6_K_XL", labels[default])
+                self.assertTrue(any("UD-Q8_K_XL" in label for label in labels))
+                return next(i for i, label in enumerate(labels) if "UD-Q4_K_XL" in label)
             i = labels.index("Qwen-3.8-Flash-Next") + 1
             self.assertEqual(labels[i], maya.Q.QWEN4)
             return i
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
-            self.assertEqual((maya.choose_family(a, {}), a.qwen_quant), ("qwen", KEY))
+            self.assertEqual(maya.choose_family(a, {}), "qwen")
+            self.assertEqual(maya.choose_qwen_quant(a, {}), "ud-q4_k_xl")
 
     def test_cli_and_catalog(self):
         a = SimpleNamespace(model=MODEL)
         self.assertIsNone(maya.model_option(a))
         self.assertEqual((maya.choose_family(a, {}), a.qwen_quant), ("qwen", KEY))
+        self.assertEqual(maya.Q.resolve(f"{MODEL}-{KEY}"), ("qwen", KEY))
         catalog = model_pull.catalog(Path("."), {}, {}, [86])
         row = next(row for row in catalog if row["id"] == MODEL)
         self.assertEqual(row["name"], "Qwen4-35B-A3B · unsloth UD-Q6_K_XL")
@@ -45,8 +65,165 @@ class Qwen4Setup(unittest.TestCase):
         self.assertIn("Apache", model["about"])
         self.assertTrue(maya.file_url(model, SHARDS[0]).endswith(f"{REV}/UD-Q6_K_XL/{SHARDS[0]}"))
         proj = maya.qwen_vision_model(KEY)
-        self.assertTrue(maya.file_url(proj, "mmproj-F16.gguf").endswith(f"{REV}/mmproj-F16.gguf"))
-        self.assertEqual(proj["files"]["mmproj-F16.gguf"], 899283200)
+        self.assertTrue(maya.file_url(proj, PROJECTOR).endswith(f"{REV}/{PROJECTOR}"))
+        self.assertEqual(proj["files"][PROJECTOR], 899283200)
+
+    def test_variants_pin_both_shards_and_the_common_root_projector(self):
+        for folder, pins in VARIANTS.items():
+            with self.subTest(folder=folder):
+                quant = folder.lower()
+                manifest = maya.qwen_entry(quant)
+                files = [f"Qwen4-35B-A3B-{folder}-{i:05d}-of-00002.gguf" for i in (1, 2)]
+                self.assertEqual((manifest["repo"], manifest["revision"], manifest["folder"]),
+                                 ("unsloth/Qwen4-35B-A3B-GGUF", REV, folder))
+                self.assertEqual(list(manifest["files"]), files)
+                self.assertEqual((manifest["mtp"], manifest["ngram"]), tuple(files))
+                for name, (size, sha) in zip(files, pins):
+                    self.assertEqual((manifest["files"][name], manifest["sha256"][name]), (size, sha))
+                    self.assertTrue(maya.file_url(manifest, name).endswith(f"{REV}/{folder}/{name}"))
+                projector = maya.qwen_vision_model(quant)
+                self.assertTrue(maya.file_url(projector, PROJECTOR).endswith(f"{REV}/{PROJECTOR}"))
+                self.assertEqual((projector["files"][PROJECTOR], projector["sha256"][PROJECTOR]), (899283200, PROJECTOR_SHA))
+
+    def test_variants_have_stable_cli_and_catalog_ids(self):
+        catalog = model_pull.catalog(Path("."), {}, {}, [86])
+        for folder in VARIANTS:
+            with self.subTest(folder=folder):
+                key = folder.lower()
+                model_id = f"{MODEL}-{key}"
+                for a in (SimpleNamespace(model=model_id), SimpleNamespace(model=model_id, qwen_quant=key),
+                          SimpleNamespace(model=None, qwen_quant=key)):
+                    self.assertIsNone(maya.model_option(a))
+                    self.assertEqual(maya.choose_family(a, {}), "qwen")
+                    self.assertEqual(maya.choose_qwen_quant(a, {}), key)
+                row = next(row for row in catalog if row["id"] == model_id)
+                self.assertEqual(row["name"], f"Qwen4-35B-A3B · unsloth {folder}")
+                self.assertIn(model_id, model_pull.setup_command(model_id, {}))
+                self.assertIsNone(maya.Q.resolve(f"qwen3.8-flash-next-{key}"))
+
+    def test_import_routes_the_shared_projector_and_q6_q8_shard_to_the_found_variant(self):
+        catalog = maya.import_catalog(Path("models"))
+        for folder in ("UD-Q4_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
+            with self.subTest(folder=folder):
+                directory = f"Qwen4-35B-A3B-{folder}"
+                paths = [f"{directory}/{directory}-{i:05d}-of-00002.gguf" for i in (1, 2)]
+                paths.append(f"{directory}/vision/{PROJECTOR}")
+                found = []
+                for rel in paths:
+                    source = next(e for e in catalog if e["rel"] == rel)
+                    hits = [e for e in catalog if source["sha"][0] in e["sha"]]
+                    path = Path(rel)
+                    found.append((path, path, source["size"], hits))
+                placed, shared = maya.MI.choose(found)
+                self.assertFalse(shared)
+                self.assertEqual([e["rel"] for _, _, _, hits in placed for e in hits], paths)
+
+    def test_conflicting_model_and_quant_are_rejected_by_cli(self):
+        for model, explicit in ((f"{MODEL}-ud-q4_k_xl", "ud-q8_k_xl"),
+                                (f"{MODEL}-ud-q8_k_xl", "q5_k_m"),
+                                (MODEL, "ud-q4_k_xl"),
+                                ("cyber-frost", "ud-q4_k_xl")):
+            argv = ["maya.py", "--setup", "--model", model, "--qwen-quant", explicit]
+            with self.subTest(model=model, explicit=explicit), patch.object(sys, "argv", argv), \
+                    patch.object(maya, "stop_signals"), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as exc:
+                    maya.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(f"but --qwen-quant says {explicit}", stderr.getvalue())
+
+    def test_variants_generate_isolated_runtime_configs(self):
+        for folder in VARIANTS:
+            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                quant = folder.lower()
+                model_id = f"{MODEL}-{quant}"
+                expected_label = f"Qwen4-35B-A3B · unsloth {folder}"
+                models_dir = root / "models"
+                a = SimpleNamespace(model=model_id, model_dir=None, models_dir=str(models_dir), context=None,
+                                    yes=True, no_vision=False, repack=False, port=None, env=[], host=None,
+                                    api_key=None, no_speed_calibration=True)
+                self.assertIsNone(maya.model_option(a))
+                model_dir = models_dir / f"Qwen4-35B-A3B-{folder}"
+                self.assertEqual(maya.qwen_dir(a, models_dir, {}, a.qwen_quant), model_dir)
+                shared_root = root / "shared"
+                shared_root.mkdir()
+                a.model_dir = str(shared_root)
+                snapshot = shared_root / folder
+                snapshot.mkdir()
+                shard1, shard2 = [snapshot / f"Qwen4-35B-A3B-{folder}-{i:05d}-of-00002.gguf" for i in (1, 2)]
+                projector = shared_root / PROJECTOR
+                for f in (shard1, shard2, projector):
+                    f.touch()
+                q6_cfg = root / f"maya-{MODEL}.json"
+                q6_cfg.write_text(json.dumps({"installer": {"family": "qwen", "qwen_quant": KEY},
+                                              "args": ["--max-context", "1048576"], "port": 9999}))
+                run_suffix = ".bat" if maya.WIN else ".sh"
+                q6_run = root / f"run-maya-{MODEL}{run_suffix}"
+                q6_run.write_text("Q6 run script")
+                q6_index = shared_root / "pack" / "index.txt"
+                q6_index.parent.mkdir()
+                q6_index.write_text("Q6 index")
+                q6_before = {f: f.read_bytes() for f in (q6_cfg, q6_run, q6_index)}
+
+                def pack_tool(argv, *, env):
+                    src, out = Path(argv[argv.index("--gguf") + 1]), Path(argv[argv.index("--out") + 1])
+                    self.assertEqual(src, shard1)
+                    out.mkdir(parents=True, exist_ok=True)
+                    if Path(argv[1]).name == "iq_pack.py":
+                        self.assertIn("--compat-bf16", argv)
+                        pack_files = maya.PACK_FILES
+                    else:
+                        self.assertEqual(Path(argv[1]).name, "mtp_from_gguf.py")
+                        pack_files = ("dense.txt", "dense.bin", "experts.bin", "geometry.gguf")
+                    for f in pack_files:
+                        p = out / f
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text("fixture")
+
+                geometry = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1, "qwen4exp.expert_count": 256}
+                pc = {"gpus": [{"index": 2, "vram_gb": 24}], "backend": "cuda"}
+                before = json.loads(q6_cfg.read_text())
+                with patch.object(maya, "ROOT", root), patch.object(maya, "check_pc", return_value=pc), \
+                        patch.object(maya, "mem_gb", return_value=(32, 32)), \
+                        patch.object(maya, "choose", side_effect=lambda title, intro, rows, default, yes: default), \
+                        patch.object(maya, "tools_step", return_value=root), patch.object(maya, "build_step", return_value={}), \
+                        patch.object(maya, "file_incomplete", side_effect=lambda m, p: not p.is_file()), \
+                        patch.object(maya, "sha256_checked", return_value=True) as verify, \
+                        patch.object(maya, "offer_download", side_effect=AssertionError("unexpected download")), \
+                        patch.object(maya, "vision_encoder_ready", return_value=True), \
+                        patch.object(maya, "run", side_effect=pack_tool), \
+                        patch("gguf_reader.GGUFFile", return_value=SimpleNamespace(metadata=geometry)):
+                    p = maya.set_up_qwen(a, before)
+
+                self.assertEqual(verify.call_args_list,
+                                 [call(shard, sha) for shard, (_, sha) in zip((shard1, shard2), VARIANTS[folder])]
+                                 + [call(projector, PROJECTOR_SHA)])
+                cfg = json.loads(p.read_text())
+                self.assertEqual(p.name, f"maya-{model_id}.json")
+                self.assertTrue(p.with_name(f"run-{p.stem}{run_suffix}").is_file())
+                self.assertEqual({f: f.read_bytes() for f in q6_before}, q6_before)
+                self.assertEqual((cfg["model_name"], cfg["reasoning_effort"], cfg["gpu"]), (model_id, "high", [2]))
+                self.assertEqual(cfg["installer"]["quant"], model_dir.name)
+                self.assertEqual(maya.Q.config_key(cfg), quant)
+                self.assertEqual(maya.Q.model_key(cfg), "Qwen4-35B-A3B")
+                self.assertEqual(maya.Q.config_label(cfg), expected_label)
+                args = cfg["args"]
+                pack = Path(maya.flag_value(args, "--pack"))
+                self.assertNotEqual(pack, q6_index.parent)
+                self.assertEqual(maya.flag_value(args, "--native"), str(shard1))
+                self.assertEqual(maya.flag_value(args, "--ple-gguf"), str(shard2))
+                self.assertEqual(maya.flag_value(args, "--ple-io"), "mmap")
+                self.assertEqual(maya.flag_value(args, "--mtp"), str(pack / "mtp"))
+                self.assertEqual(maya.flag_value(args, "--expert-profile"), str(pack / "expert-profile.bin"))
+                self.assertEqual(maya.flag_value(args, "--max-context"), str(maya.qwen_recommended_context(24, quant=KEY)))
+                self.assertEqual(maya.flag_value(args, "--prefill"), "auto")
+                self.assertEqual(maya.flag_value(args, "--expert-cache"), "auto")
+                self.assertNotIn("env", cfg)
+                self.assertIn("--vision", args)
+                self.assertEqual(cfg["vision"], {"exe": str(maya.VEXE), "mmproj": str(projector), "gpu": True})
+                description = models.describe(p, None)
+                self.assertEqual((description["shown"], description["quant"]), ("Qwen4-35B-A3B", f"unsloth {folder}"))
+                self.assertEqual(description["contexts"], maya.Q.QWEN4_CONTEXTS)
 
     def test_config_uses_its_own_defaults(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -89,7 +266,7 @@ class Qwen4Setup(unittest.TestCase):
             shards.mkdir()
             for name in SHARDS:
                 (shards / name).touch()
-            (root / "mmproj-F16.gguf").touch()
+            (root / PROJECTOR).touch()
             with patch.object(maya, "file_incomplete", side_effect=lambda m, p: not p.is_file()), \
                     patch.object(maya, "sha256_checked", return_value=True), \
                     patch.object(maya, "vision_encoder_ready", return_value=True), \
@@ -97,5 +274,5 @@ class Qwen4Setup(unittest.TestCase):
                 files = maya.qwen_model_step(a, root, KEY)
                 self.assertEqual(files, [shards / name for name in SHARDS])
                 vision = maya.qwen_vision_step(a, {}, {}, root, root, files[0], quant=KEY)
-                self.assertEqual(vision["mmproj"], str(root / "mmproj-F16.gguf"))
+                self.assertEqual(vision["mmproj"], str(root / PROJECTOR))
                 self.assertNotIn("model", vision)

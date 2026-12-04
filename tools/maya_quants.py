@@ -41,6 +41,8 @@ SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMa
 SEP = " · "
 QWEN4_NATIVE = "Qwen4-35B-A3B"
 QWEN4_QUANT = "ud-q6_k_xl"
+QWEN4_MODEL_IDS = {key: QWEN4_NATIVE.lower() if key == QWEN4_QUANT else f"{QWEN4_NATIVE.lower()}-{key}"
+                  for key in ("ud-q4_k_xl", QWEN4_QUANT, "ud-q8_k_xl")}
 QWEN4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]
 QWEN4_ATTN_LAYERS = 10
 QWEN4_OFF_SAMPLING = {"temperature": 0.7, "top_p": 0.80, "presence_penalty": 1.5}
@@ -142,7 +144,8 @@ def model_key(cfg: dict) -> str:
     (family_of), and "glm53" for GLM-5.3 (744B), which shares the "glm" family (engine, server, setup) with
     GLM-5.3-Flash but not its defaults."""
     fam = family_of(cfg)
-    if fam == "qwen" and (config_key(cfg) == QWEN4_QUANT or str(cfg.get("model_name", "")).lower() == QWEN4_NATIVE.lower()):
+    if fam == "qwen" and (config_key(cfg) in QWEN4_MODEL_IDS
+                          or str(cfg.get("model_name", "")).lower() in QWEN4_MODEL_IDS.values()):
         return QWEN4_NATIVE
     if fam == "ik2" and is_ik2_mini(cfg):
         return IK2_MINI
@@ -380,7 +383,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
-          ("qwen", QWEN4_QUANT): "unsloth UD-Q6_K_XL",
+          **{("qwen", key): f"unsloth {key.upper()}" for key in QWEN4_MODEL_IDS},
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
@@ -389,7 +392,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           **{(QWEN4, n.lower()): n for n in QWEN4_EXPERT_TYPES}}   # (unsloth's 23 GGUFs: offered or a user's own)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
-             ("qwen", QWEN4_QUANT): QWEN4_NATIVE,
+             **{("qwen", key): QWEN4_NATIVE for key in QWEN4_MODEL_IDS},
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
@@ -466,8 +469,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     always had (GLM's maya-<download>.json, DeepSeek's maya-ds4.json, MiniMax's EXL3 maya-mm3.json - installs and
     their run scripts point at them; a second DeepSeek quant beside the first: maya.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
     if family == "qwen":
-        if key == QWEN4_QUANT:
-            return f"maya-{QWEN4_NATIVE.lower()}"
+        if key in QWEN4_MODEL_IDS:
+            return f"maya-{QWEN4_MODEL_IDS[key]}"
         return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
         return "maya-hy4-flash"
@@ -498,8 +501,11 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
         return "qwen", "ud-iq2_xs"
-    if low in (QWEN4_NATIVE.lower(), f"{QWEN4_NATIVE.lower()}-{QWEN4_QUANT}"):
+    if low == QWEN4_NATIVE.lower():
         return "qwen", QWEN4_QUANT
+    for key in QWEN4_MODEL_IDS:
+        if low == f"{QWEN4_NATIVE.lower()}-{key}":
+            return "qwen", key
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
     if low == "hy4":                                   # (the model by its short name: its files then asked)

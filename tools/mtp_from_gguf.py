@@ -110,6 +110,8 @@ def main() -> int:
 
     def tensor(name, shape):
         data, kind, actual = tensors[name + ".weight"]
+        if name == "ffn_gate_inp_shexp" and actual == (1, h):
+            return data[0], kind
         if actual != shape:
             raise ValueError(f"{prefix}{name}.weight: shape {actual}, expected {shape} (row-major)")
         return data, kind

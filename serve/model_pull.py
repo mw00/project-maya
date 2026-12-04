@@ -36,7 +36,7 @@ GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
 #  the setup id: maya_quants.QWEN_UD_IDS[0])
 QWEN_OTHER = (("qwen-ud-iq2_xs", "qwen", "ud-iq2_xs", "unsloth"),
-              (Q.QWEN4_NATIVE.lower(), "qwen", Q.QWEN4_QUANT, "unsloth"))
+              *((ident, "qwen", key, "unsloth") for key, ident in Q.QWEN4_MODEL_IDS.items()))
 # (Inkling-2-Mini on maya-ik2: Maya's Maya-L among Maya's (IK2_MAYA), unsloth's UD-Q4_K_XL - the setup's file before
 #  v1.1.82 - here; the setup ids: maya_quants.IK2_FILE_IDS)
 IK2_MAYA = ("inkling-2-mini-maya-l", "ik2", Q.IK2_QUANT, "Maya")

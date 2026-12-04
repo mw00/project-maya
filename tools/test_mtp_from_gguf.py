@@ -13,6 +13,21 @@ import mtp_from_gguf
 
 class DraftPackTests(unittest.TestCase):
     def test_builds_mtp_from_its_own_geometry_and_fused_tensors(self):
+        self.check_mtp_pack()
+
+    def test_builds_mtp_with_a_singleton_shared_gate_row(self):
+        self.check_mtp_pack(shared_gate_shape=(1, 64))
+
+    def test_rejects_malformed_shared_gate_shapes(self):
+        for shape in ((64, 1), (2, 64), (1, 1, 64), (1, 63)):
+            with self.subTest(shape=shape), self.assertRaisesRegex(ValueError, r"blk\.40\.ffn_gate_inp_shexp\.weight: shape"):
+                self.check_mtp_pack(shared_gate_shape=shape)
+
+    def test_still_rejects_a_singleton_row_for_other_vectors(self):
+        with self.assertRaisesRegex(ValueError, r"blk\.40\.attn_q_norm\.weight: shape"):
+            self.check_mtp_pack(q_norm_shape=(1, 32))
+
+    def check_mtp_pack(self, shared_gate_shape=(64,), q_norm_shape=(32,)):
         rng = np.random.default_rng(42)
         h, ff, ne, hc, lr = 64, 32, 4, 2, 32
         meta = {"block_count": 41, "nextn_predict_layers": 1, "embedding_length": h,
@@ -28,12 +43,12 @@ class DraftPackTests(unittest.TestCase):
             add(f"ffn_{role}_exps", Q.Q8_0, ne, *shape)
             add(f"ffn_{role}_shexp", Q.Q8_0, *shape)
         add("ffn_gate_inp", Q.F32, ne, h)
-        add("ffn_gate_inp_shexp", Q.F32, h)
+        add("ffn_gate_inp_shexp", Q.F32, *shared_gate_shape)
         for suffix, rows, cols in [("attn_q", 128, h), ("attn_k", 32, h), ("attn_v", 32, h),
                                    ("attn_output", h, 64), ("nextn.eh_proj", h, 2*h)]:
             add(suffix, Q.Q8_0, rows, cols)
-        for name in ("attn_q_norm", "attn_k_norm"):
-            add(name, Q.F32, 32)
+        add("attn_q_norm", Q.F32, *q_norm_shape)
+        add("attn_k_norm", Q.F32, 32)
         for stem in ("hc_attn", "hc_ffn"):
             add(stem + "_down_inject", Q.Q8_0, lr + hc, hc*h)
             add(stem + "_up", Q.BF16, hc*h, lr)
@@ -64,6 +79,10 @@ class DraftPackTests(unittest.TestCase):
                 self.assertEqual(len(blob[off:off+size]), size)
                 self.assertEqual(size, int(rows) * int(cols) * {"bf16": 2, "q8_0": 34/32, "f32": 4}[kind])
                 dense[name] = blob[off:off+size]
+                if name == "mlp.shared_expert_gate.weight":
+                    self.assertEqual((kind, int(rows), int(cols)), ("bf16", 1, h))
+            self.assertEqual(dense["mlp.shared_expert_gate.weight"],
+                             quants.quantize(tensors["ffn_gate_inp_shexp"][0], Q.BF16).tobytes())
             merged = quants.dequantize(quants.quantize(*tensors["hc_attn_down_inject"]), Q.Q8_0)
             self.assertEqual(dense["attn_hyper_connection.block_inject_weight.weight"],
                              quants.quantize(merged[lr:], Q.BF16).tobytes())
