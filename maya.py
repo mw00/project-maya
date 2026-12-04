@@ -12438,31 +12438,36 @@ def qwen_model_step(a, d: Path, quant: str = "q5_k_m", models: Path | None = Non
 
 def qwen4_pack_path(d: Path, files: list, quant: str) -> Path:
     """Keep the original pack path when it belongs to these shards; use a separate path in shared directories."""
-    def recorded_files(pack: Path) -> set[str]:
-        stamped = {r["name"] for r in read_json(pack / PACK_SOURCES).get("files") or []}
-        source = read_json(pack / "compat-bf16.json").get("source")
-        if source:
-            shard = Path(source).name
-            if stamped and shard not in stamped:
-                fail(f"{pack}: the pack source records disagree ({shard} vs {', '.join(sorted(stamped))})",
-                     "use a separate --model-dir for this quant")
-            return stamped | {shard}
-        return stamped
-
     names = {f.name for f in files}
+
+    def destination_issue(pack: Path, allow_empty: bool) -> str | None:
+        stamp = read_json(pack / PACK_SOURCES)
+        entries = stamp.get("files") if isinstance(stamp, dict) else None
+        entries = entries if isinstance(entries, list) else []
+        stamped = {r["name"] for r in entries if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]}
+        report = read_json(pack / "compat-bf16.json")
+        source = report.get("source") if isinstance(report, dict) else None
+        shard = Path(source).name if isinstance(source, str) and source else None
+        if shard and stamped and shard not in stamped:
+            fail(f"{pack}: the pack source records disagree ({shard} vs {', '.join(sorted(stamped))})",
+                 "use a separate --model-dir for this quant")
+        recorded = stamped | {shard} if shard else stamped
+        if foreign := recorded - names:
+            return f"the pack belongs to other model files ({', '.join(sorted(foreign))})"
+        if shard or (stamped and len(stamped) == len(entries)):
+            return None
+        if allow_empty and (not pack.exists() or (pack.is_dir() and not any(pack.iterdir()))):
+            return None
+        return "the existing pack has no usable source record"
+
     pack = d / "pack"
-    recorded = recorded_files(pack)
-    if recorded and recorded <= names:
-        return pack
     default_pack = quant == Q.QWEN4_QUANT or d.name == qwen_dir_name(quant)
-    if not recorded and default_pack and (not pack.exists() or (pack.is_dir() and not any(pack.iterdir()))):
+    if destination_issue(pack, allow_empty=default_pack) is None:
         return pack
 
     pack = d / f"pack-{quant}"
-    foreign = recorded_files(pack) - names
-    if foreign:
-        fail(f"{pack}: the pack belongs to other model files ({', '.join(sorted(foreign))})",
-             "use a separate --model-dir for this quant")
+    if why := destination_issue(pack, allow_empty=True):
+        fail(f"{pack}: {why}", "use a separate --model-dir for this quant")
     return pack
 
 
@@ -12710,21 +12715,35 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
         warn(f"{QWEN4_MANIFEST if qwen4 else QWEN_MANIFEST} names no vision tower: the model reads text only")
         return None
     vd = d / "vision"
+    checked = {}
     if qwen4:
         candidates = [vd, d]
         if d.name == quant.upper():
             vd = d.parent / "vision"
             candidates.extend((vd, d.parent))
+        # If no candidate verifies, keep the existing resume or checksum error at the first occupied location.
         vd = next((p for p in candidates if all((p / n).is_file() for n in m["files"])), vd)
+        for candidate in candidates:
+            projectors = [candidate / name for name in m["files"]]
+            if any(file_incomplete(m, f) for f in projectors):
+                continue
+            matches = {f: sha256_checked(f, m["sha256"][f.name]) for f in projectors}
+            if all(matches.values()):
+                vd, checked = candidate, matches
+                break
+            if candidate == vd:
+                checked = matches
     files = [vd / n for n in m["files"]]
-    for f in files:
-        if models is not None and file_incomplete(m, f):
-            link_published(f, m["files"][f.name], m["sha256"][f.name], qwen_places(models, f"vision/{f.name}"))
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m):
-        warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
-        return None
+    if not checked:
+        for f in files:
+            if models is not None and file_incomplete(m, f):
+                link_published(f, m["files"][f.name], m["sha256"][f.name], qwen_places(models, f"vision/{f.name}"))
+        if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the vision tower", vd, files, m):
+            warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
+            return None
     for f in files:                                    # (offer_download checked the ones it fetched; these too)
-        if not sha256_checked(f, m["sha256"][f.name]):
+        valid = checked[f] if checked else sha256_checked(f, m["sha256"][f.name])
+        if not valid:
             if qwen4:
                 fail(f"{f}: the sha256 does not match the published one", "replace it with the pinned Qwen4 projector")
             f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again

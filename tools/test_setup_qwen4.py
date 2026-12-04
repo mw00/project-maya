@@ -302,6 +302,29 @@ class Qwen4Setup(unittest.TestCase):
             run.assert_not_called()
             self.assertEqual(source.read_text(), old)
 
+    def test_qwen4_repack_refuses_populated_fallback_without_usable_provenance(self):
+        quant = "ud-q8_k_xl"
+        shards = list(maya.qwen_entry(quant)["files"])
+        for record in (None, "{", json.dumps({"files": [{"name": shards[0]}, {}]})):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                fallback = root / f"pack-{quant}"
+                fallback.mkdir()
+                (fallback / "index.txt").write_text("existing index")
+                if record is not None:
+                    (fallback / maya.PACK_SOURCES).write_text(record)
+                before = {p: p.read_bytes() for p in fallback.iterdir()}
+                files = [root / name for name in shards]
+                for f in files:
+                    f.touch()
+                with patch.object(maya, "run", side_effect=fake_pack_tool) as run, \
+                        patch.object(maya, "fail", wraps=maya.fail) as fail:
+                    with self.assertRaises(SystemExit):
+                        maya.qwen_pack_step(SimpleNamespace(repack=True), root, files, root, quant=quant)
+                self.assertIn(f"{fallback}: the existing pack has no usable source record", fail.call_args.args[0])
+                run.assert_not_called()
+                self.assertEqual({p: p.read_bytes() for p in fallback.iterdir()}, before)
+
     def test_qwen4_repack_refuses_disagreeing_pack_source_records(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -391,3 +414,50 @@ class Qwen4Setup(unittest.TestCase):
                     vision = maya.qwen_vision_step(a, {}, {}, root, shards, shard1, quant=quant)
                 self.assertEqual(vision["mmproj"], str(projector))
                 verify.assert_called_once_with(projector, PROJECTOR_SHA)
+
+    def test_explicit_quant_folder_uses_valid_parent_projector_over_invalid_local(self):
+        quant = "ud-q8_k_xl"
+        valid = b"good projector"
+        for invalid in (valid[:4], b"bad! projector"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                shards = root / "UD-Q8_K_XL"
+                (shards / "vision").mkdir(parents=True)
+                local = shards / "vision" / PROJECTOR
+                local.write_bytes(invalid)
+                parent = root / PROJECTOR
+                parent.write_bytes(valid)
+                shard1 = shards / next(iter(maya.qwen_entry(quant)["files"]))
+                manifest = {**maya.qwen_vision_model(quant), "files": {PROJECTOR: len(valid)}}
+                a = SimpleNamespace(no_vision=False)
+                with patch.object(maya, "qwen_vision_model", return_value=manifest), \
+                        patch.object(maya, "sha256_checked", side_effect=lambda path, sha: path == parent) as verify, \
+                        patch.object(maya, "vision_encoder_ready", return_value=True), \
+                        patch.object(maya, "offer_download", side_effect=AssertionError("unexpected download")):
+                    vision = maya.qwen_vision_step(a, {}, {}, root, shards, shard1, quant=quant)
+                self.assertEqual(vision["mmproj"], str(parent))
+                checks = [call(parent, PROJECTOR_SHA)]
+                if len(invalid) == len(valid):
+                    checks.insert(0, call(local, PROJECTOR_SHA))
+                self.assertEqual(verify.call_args_list, checks)
+                self.assertEqual(local.read_bytes(), invalid)
+
+    def test_wrong_projector_without_a_valid_alternative_is_left_in_place(self):
+        quant = "ud-q8_k_xl"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            projector = root / PROJECTOR
+            projector.write_bytes(b"bad projector")
+            shard1 = root / next(iter(maya.qwen_entry(quant)["files"]))
+            manifest = {**maya.qwen_vision_model(quant), "files": {PROJECTOR: projector.stat().st_size}}
+            a = SimpleNamespace(no_vision=False)
+            with patch.object(maya, "qwen_vision_model", return_value=manifest), \
+                    patch.object(maya, "sha256_checked", return_value=False) as verify, \
+                    patch.object(maya, "vision_encoder_ready", side_effect=AssertionError("unexpected build")), \
+                    patch.object(maya, "offer_download", side_effect=AssertionError("unexpected download")), \
+                    patch.object(maya, "fail", wraps=maya.fail) as fail:
+                with self.assertRaises(SystemExit):
+                    maya.qwen_vision_step(a, {}, {}, root, root, shard1, quant=quant)
+            self.assertIn(f"{projector}: the sha256 does not match", fail.call_args.args[0])
+            verify.assert_called_once_with(projector, PROJECTOR_SHA)
+            self.assertEqual(projector.read_bytes(), b"bad projector")
