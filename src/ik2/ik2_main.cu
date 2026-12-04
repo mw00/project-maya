@@ -11641,7 +11641,10 @@ int main(int argc, char** argv) {
         const size_t reserve = getenv("IK2_RESERVE_MB") ? (size_t) std::atoll(getenv("IK2_RESERVE_MB")) << 20
                                                         : (size_t) 3 << 29;
 #else
-        const size_t reserve = (size_t) 3 << 29;   // (the work buffers and a quarter of a GiB of room: 1.5 GiB)
+        // (2026-12-04 two-R9700: GPU 0 sat at 34.18/34.2 GiB - a later cudaMalloc OOMed at 453; IK2_RESERVE_MB
+        //  opens the same knob as on the SYCL path, so the tier keeps room for the vision encoder and the pools.)
+        const size_t reserve = getenv("IK2_RESERVE_MB") ? (size_t) std::atoll(getenv("IK2_RESERVE_MB")) << 20
+                                                        : (size_t) 3 << 29;   // (the work buffers and a quarter of a GiB of room: 1.5 GiB)
 #endif
         // (an APU: the host copy of the cache path is the same RAM again, so where every expert fits they all stay
         //  whatever their size - --cache-gb given: its cap as everywhere)
