@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from jinja2.exceptions import TemplateError
 from jinja2.ext import Extension
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,6 +146,14 @@ def request_messages(messages: list, media) -> list[dict]:
             msg["tool_call_id"] = m["tool_call_id"]
         out.append(msg)
     return out
+
+
+def check_tools(tools) -> None:
+    """A tool spec that is not a mapping is refused with the template's own message, before the server reads the
+    tools' names (its Chat Completions handler does, before the template sees them)."""
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            raise TemplateError(f"Unexpected tool spec {tool}. Expected a function schema dict.")
 
 
 def _blank(value) -> bool:

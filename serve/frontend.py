@@ -823,6 +823,8 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
                 function["namespace"] = choice["namespace"]
             kwargs["_force_tool"] = _tool_name_for_encoding(function) if function.get("name") else ""
         return _json_format_note(req, messages), tools, kwargs
+    if qwen4:
+        qwen4moe_chat.check_tools(req.get("tools"))
     messages = qwen4moe_chat.request_messages(req.get("messages", []), _media_item) if qwen4 else []
     for m in [] if qwen4 else req.get("messages", []):
         role = m.get("role")
@@ -2080,6 +2082,21 @@ class OutputParser:
                         out.append(Event("reasoning", self.buf))
                         self.buf = ""
                     return out
+                if self.q4 is not None:
+                    if self._q4_fresh:
+                        stripped = self.buf.lstrip(qwen4moe_chat.SPACE)
+                        if not stripped:
+                            self.buf = ""
+                            return out
+                        self.buf, self._q4_fresh = stripped, False
+                    text, self.buf, how = self.q4.reasoning(self.buf)
+                    if text:
+                        out.append(self._reasoning(text))
+                    if how is None:
+                        return out
+                    self.state, self.lead = "content", how == "think"   # (at a <tool_call>: the call comes next)
+                    self.fence, self.line, self.ticks = "", "", 0
+                    continue
                 i = self.buf.find(THINK_END)
                 if i < 0:
                     keep = self._hold(self.buf, (THINK_END,))
@@ -2106,11 +2123,16 @@ class OutputParser:
                 self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
                 if self.lead and self.dsml is None:              # legacy GLM/Qwen newline policy
-                    stripped = self.buf.lstrip("\n")
+                    stripped = self.buf.lstrip("\n" if self.q4 is None else qwen4moe_chat.SPACE)
                     if not stripped:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
+                if self.q4 is not None and not self.q4.calls:   # (Qwen4 without tools: a call's text is text too)
+                    if self.buf:
+                        out.append(Event("content", self._track(self.buf)))
+                        self.buf = ""
+                    return out
                 m = self.buf.find(THINK_AGAIN)
                 if m >= 0 and CALL_START not in self.buf[:m]:
                     # MiniMax thinks again after an answer part: what follows is reasoning until its next </think>
@@ -2124,8 +2146,10 @@ class OutputParser:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
                     j = len(self.buf) - self._hold(self.buf, (CALL_START,))
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while j > 0 and self.buf[j - 1] == "\n" and self.q4 is None:
                         j -= 1
+                    if self.q4 is not None:      # (Qwen4: at most two newlines are the separator)
+                        j = self.q4.content_safe(self.buf)
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
@@ -2147,11 +2171,19 @@ class OutputParser:
                         prefix = prefix[:-2]
                     if prefix:
                         out.append(Event("content", self._track(prefix)))
+                elif self.q4 is not None:
+                    prefix = self.q4.before_call(self.buf[:i])
+                    if prefix:
+                        out.append(Event("content", self._track(prefix)))
                 elif i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_resume = 0
+            elif self.q4 is not None:
+                out += self._q4_call()
+                if self.state == "call" or self.finished:
+                    return out
             else:
                 # the body accumulates in buf until the call closes, so searching from 0 every
                 # delta is O(body) per token.  In call state buf only grows, and a failed search over
@@ -2207,6 +2239,45 @@ class OutputParser:
                     self.buf, self.finished = "", True
                     return out
 
+    def _q4_call(self) -> list[Event]:
+        """Qwen4, inside a call: its body streamed as far as it has arrived, and the call ended at the </tool_call> after
+        its </function> (one inside a value is the value's text).  A body not in Qwen's form is the answer's text up
+        to its </tool_call>, as the model wrote it."""
+        out = self._scan()
+        if self.ss in ("str", "raw"):
+            return out
+        i = self.buf.find(CALL_END, 0 if self.ss == "bad" else self.sp)
+        if i < 0:
+            return out
+        body, self.buf = self.buf[:i], self.buf[i + len(CALL_END):]
+        if self.scall is None:
+            self.malformed.append(body)
+            out.append(Event("content", self._track(CALL_START + body + CALL_END)))
+            self._reset_scan()
+            self.state, self.lead = "content", True
+            return out
+        complete = self.ss == "done" and not body[self.sp:].strip()
+        if complete or not self.strict_tools:
+            rest, self.buf = self.buf, body          # (_close_scan reads the body's unscanned rest)
+            out += self._close_scan()
+            self.buf = rest
+        self._q4_arguments()
+        out.append(Event("tool_call", call=self.scall, complete=complete or not self.strict_tools))
+        self._reset_scan()
+        self.state, self.lead = "content", True
+        if self.single_tool and complete:
+            self.buf, self.finished = "", True
+        return out
+
+    def _q4_arguments(self) -> None:
+        """Qwen4: a call's arguments are the JSON it streamed (the client's view of the call)."""
+        try:
+            args = json.loads("".join(self.sparts))
+        except ValueError:
+            return
+        if isinstance(args, dict):
+            self.scall.arguments = args
+
     def finish(self) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
         if self.finished:
@@ -2220,6 +2291,8 @@ class OutputParser:
             out += self._scan()                 # the output ended inside a call that was already announced
             if not self.strict_tools:
                 out += self._close_scan()
+            if self.q4 is not None:
+                self._q4_arguments()
             out.append(Event("tool_call", call=self.scall, complete=not self.strict_tools))
             self.buf = ""
             self._reset_scan()

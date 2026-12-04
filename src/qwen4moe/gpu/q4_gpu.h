@@ -345,7 +345,7 @@ Q4_DEV float q4_warp_max(const q4_item & it, float v) {
 // The canonical sum (docs/qwen4moe/GPU_DESIGN.md 5.3): a butterfly over aligned groups of 16 lanes (xor 8, 4, 2, 1).
 // Each step adds the same two partial sums on both lanes (IEEE addition is commutative), so all 16 lanes end with the
 // same bits, and a sub-group of 16, 32 or 64 lanes gives the same result: wave32, wave64, Intel sub-groups and the CPU
-// lane (q4_canon_sum16 in the design) agree bit for bit. Every float sum that reaches a result uses this or
+// lane (q4c_sum16 of q4_canon.h) agree bit for bit. Every float sum that reaches a result uses this or
 // q4_block_sum16.
 Q4_DEV float q4_sum16(const q4_item & it, float v) {
     Q4_UNROLL
@@ -721,7 +721,7 @@ inline q4g_device_info q4g_query_device(int dev) {
 
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
 // RDNA build with -mwavefrontsize64, or a fat binary without this architecture) must stop the backend. Defined in the
-// one .cu file that launches it (q4_gpu_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
+// one .cu file that launches it (q4g_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
 // out[0] = Q4_WARP, out[1] = the device's warpSize.
 #    if defined(Q4_GPU_PROBE_IMPL)
 __global__ void q4g_probe_kernel(int * out) {

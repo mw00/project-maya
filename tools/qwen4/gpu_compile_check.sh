@@ -16,8 +16,8 @@
 # with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off, icpx
 # -fno-fast-math -ffp-contract=off with correctly rounded divide and sqrt) and warnings as errors: nvcc -Werror
 # all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror; clang and icpx -Wall -Wextra -Werror. A lint
-# pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API, built-in index, barrier
-# or __shared__ in kernel files: everything goes through q4_gpu.h).
+# pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API, built-in index, barrier,
+# __shared__ or double in kernel files: everything goes through q4_gpu.h).
 #
 #   tools/qwen4/gpu_compile_check.sh [options] [FILE...]       FILE: .cu or .h files (default: all of --src)
 #     --toolchains PREFIX   use the compilers installed by tools/qwen4/gpu_toolchains.sh PREFIX, and the SYCL ones
@@ -248,12 +248,13 @@ if [ "$LINT" = 1 ]; then
     for f in "${FILES[@]+"${FILES[@]}"}"; do
         b=$(basename "$f")
         case "$b" in q4_gpu.h | q4_gpu_emu.h) continue ;; esac
-        # strip // comments, then look for vendor names and constructs, built-in indices, barriers and __shared__
+        # strip // comments, then look for vendor names and constructs, built-in indices, barriers, __shared__ and
+        # double (Intel Arc has no FP64; host arithmetic belongs in src/qwen4moe/q4_dev_*.cpp)
         hits=$(sed 's@//.*$@@' "$f" | grep -nE \
-            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b' ||
+            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b|\bdouble\b' ||
             true)
         if [ -n "$hits" ]; then
-            printf '[gpu_compile_check] lint: %s breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points):\n%s\n' \
+            printf '[gpu_compile_check] lint: %s breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points; float, not double):\n%s\n' \
                 "$f" "$hits" | sed '2,$s/^/    /'
             lint_fail=1
         fi

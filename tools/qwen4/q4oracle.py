@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+# Project Maya - qwen4moe
+#
+# q4oracle.py: reader and writer of the Q4O1 dump format, plus the checks and the regeneration of the llama.cpp
+# oracle dumps of the qwen4moe tests (tests/qwen4moe/oracle/, written by tools/qwen4/oracle/q4_oracle.cpp).
+#
+# Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
+#
+# Q4O1 (the same bytes as tests/qwen4moe/q4o.h), every integer little endian, no padding:
+#   char[4] "Q4O1", u32 record count, then per record:
+#   u32 name length, name (UTF-8, unique in the file), u32 dtype (0 f32, 1 i32, 2 i64), u32 ndim (0..8),
+#   u64 dims[ndim] (C order, the last one contiguous; ndim 0 is a scalar), then prod(dims) elements.
+#
+# Library use (numpy is optional for read/write, needed for the checks):
+#   import q4oracle
+#   f = q4oracle.read("tests/qwen4moe/oracle/q4tiny-full/batch.q4o")   # dict name -> Record, file order
+#   logits = f["logits"].array()                                        # numpy array shaped like dims
+#   q4oracle.write("x.q4o", {"x": numpy_array, "n": q4oracle.Record("n", "i32", [], [7])})
+#
+# Command line:
+#   q4oracle.py info FILE.q4o [--values N]          list the records (and the first values)
+#   q4oracle.py compare A.q4o B.q4o [--tol X]       per-record max abs diff of records with the same name
+#   q4oracle.py same DIR_A DIR_B                    every .q4o under both trees has identical bytes
+#   q4oracle.py check [DIR]                         the consistency checks of the README over the dumps
+#   q4oracle.py generate --oracle BIN [...]         regenerate the dumps (see the README)
+
+import argparse
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+MAGIC = b"Q4O1"
+DTYPES = {0: ("f32", "<f4", 4, "f"), 1: ("i32", "<i4", 4, "i"), 2: ("i64", "<i8", 8, "q")}
+DTYPE_IDS = {v[0]: k for k, v in DTYPES.items()}
+MAX_NDIM = 8
+MAX_NAME = 4096
+
+try:
+    import numpy as _np
+except ImportError:  # the reader and writer work without numpy
+    _np = None
+
+
+class Q4OError(ValueError):
+    pass
+
+
+class Record:
+    """One named array: dtype is 'f32', 'i32' or 'i64'; dims is a list of ints; raw holds the little-endian bytes."""
+
+    def __init__(self, name, dtype, dims, values=None, raw=None):
+        if dtype not in DTYPE_IDS:
+            raise Q4OError("unknown dtype %r" % (dtype,))
+        self.name = name
+        self.dtype = dtype
+        self.dims = [int(d) for d in dims]
+        n = self.numel()
+        size = DTYPES[DTYPE_IDS[dtype]][2]
+        if raw is None:
+            vals = list(values) if values is not None else []
+            if len(vals) != n:
+                raise Q4OError("record %r: %d values for dims %s" % (name, len(vals), self.dims))
+            raw = struct.pack("<%d%s" % (n, DTYPES[DTYPE_IDS[dtype]][3]), *vals)
+        if len(raw) != n * size:
+            raise Q4OError("record %r: %d bytes for dims %s" % (name, len(raw), self.dims))
+        self.raw = bytes(raw)
+
+    def numel(self):
+        n = 1
+        for d in self.dims:
+            n *= d
+        return n
+
+    def array(self):
+        """numpy array of shape dims (needs numpy)."""
+        if _np is None:
+            raise RuntimeError("numpy is not available")
+        a = _np.frombuffer(self.raw, dtype=DTYPES[DTYPE_IDS[self.dtype]][1])
+        return a.reshape(self.dims) if self.dims else a.reshape(())
+
+    def tolist(self):
+        """flat list of Python numbers (no numpy needed)."""
+        code = DTYPES[DTYPE_IDS[self.dtype]][3]
+        return list(struct.unpack("<%d%s" % (self.numel(), code), self.raw))
+
+    def __repr__(self):
+        return "Record(%r, %s, %s)" % (self.name, self.dtype, self.dims)
+
+
+def _as_record(name, value):
+    if isinstance(value, Record):
+        if value.name != name:
+            value = Record(name, value.dtype, value.dims, raw=value.raw)
+        return value
+    if _np is not None and isinstance(value, _np.ndarray):
+        # floats are stored as f32, integers as i32 unless they are 8 bytes wide
+        if value.dtype.kind == "f":
+            kind = "f32"
+        elif value.dtype.kind in "iu":
+            kind = "i64" if value.dtype.itemsize == 8 else "i32"
+        else:
+            raise Q4OError("record %r: unsupported numpy dtype %s" % (name, value.dtype))
+        a = _np.ascontiguousarray(value, dtype=DTYPES[DTYPE_IDS[kind]][1])
+        return Record(name, kind, list(a.shape), raw=a.tobytes())
+    raise Q4OError("record %r: pass a Record or a numpy array" % (name,))
+
+
+def dumps(records):
+    """bytes of a Q4O1 file; records is a dict (name -> Record or numpy array) or a list of Records."""
+    items = list(records.items()) if isinstance(records, dict) else [(r.name, r) for r in records]
+    seen = set()
+    out = [MAGIC, struct.pack("<I", len(items))]
+    for name, value in items:
+        r = _as_record(name, value)
+        nb = r.name.encode("utf-8")
+        if not nb or len(nb) > MAX_NAME:
+            raise Q4OError("bad record name %r" % (r.name,))
+        if r.name in seen:
+            raise Q4OError("duplicate record name %r" % (r.name,))
+        if len(r.dims) > MAX_NDIM:
+            raise Q4OError("record %r has %d dims (max %d)" % (r.name, len(r.dims), MAX_NDIM))
+        seen.add(r.name)
+        out.append(struct.pack("<I", len(nb)))
+        out.append(nb)
+        out.append(struct.pack("<II", DTYPE_IDS[r.dtype], len(r.dims)))
+        out.append(struct.pack("<%dQ" % len(r.dims), *r.dims))
+        out.append(r.raw)
+    return b"".join(out)
+
+
+def loads(buf):
+    """dict name -> Record, in file order; raises Q4OError on a malformed buffer."""
+    buf = memoryview(bytes(buf))
+    pos = 0
+
+    def need(k, what):
+        if len(buf) - pos < k:
+            raise Q4OError("truncated file while reading %s" % what)
+
+    need(8, "the header")
+    if bytes(buf[0:4]) != MAGIC:
+        raise Q4OError("bad magic (not a Q4O1 file)")
+    (count,) = struct.unpack_from("<I", buf, 4)
+    pos = 8
+    if count * 12 > len(buf) - pos:
+        raise Q4OError("record count %d does not fit the file" % count)
+    out = {}
+    for i in range(count):
+        need(4, "a name length")
+        (nlen,) = struct.unpack_from("<I", buf, pos)
+        pos += 4
+        if nlen == 0 or nlen > MAX_NAME:
+            raise Q4OError("record %d: bad name length %d" % (i, nlen))
+        need(nlen, "a name")
+        name = bytes(buf[pos:pos + nlen]).decode("utf-8")
+        pos += nlen
+        need(8, "dtype and ndim")
+        dt, ndim = struct.unpack_from("<II", buf, pos)
+        pos += 8
+        if dt not in DTYPES:
+            raise Q4OError("record %r: bad dtype %d" % (name, dt))
+        if ndim > MAX_NDIM:
+            raise Q4OError("record %r: bad ndim %d" % (name, ndim))
+        need(8 * ndim, "dims")
+        dims = list(struct.unpack_from("<%dQ" % ndim, buf, pos))
+        pos += 8 * ndim
+        n = 1
+        for d in dims:
+            n *= d
+        size = n * DTYPES[dt][2]
+        need(size, "the data of %r" % name)
+        if name in out:
+            raise Q4OError("duplicate record name %r" % name)
+        out[name] = Record(name, DTYPES[dt][0], dims, raw=buf[pos:pos + size])
+        pos += size
+    if pos != len(buf):
+        raise Q4OError("%d trailing bytes" % (len(buf) - pos))
+    return out
+
+
+def read(path):
+    with open(path, "rb") as fp:
+        data = fp.read()
+    try:
+        return loads(data)
+    except Q4OError as e:
+        raise Q4OError("%s (%s)" % (e, path))
+
+
+def write(path, records):
+    data = dumps(records)
+    with open(path, "wb") as fp:
+        fp.write(data)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# command line
+
+def _np_required():
+    if _np is None:
+        sys.exit("q4oracle: this command needs numpy")
+
+
+def cmd_info(args):
+    f = read(args.file)
+    total = os.path.getsize(args.file)
+    print("%s: %d records, %d bytes" % (args.file, len(f), total))
+    for r in f.values():
+        line = "  %-40s %-4s %-18s" % (r.name, r.dtype, "[" + ", ".join(str(d) for d in r.dims) + "]")
+        if args.values:
+            vals = r.tolist()[: args.values]
+            line += " " + " ".join(("%.6g" % v) if r.dtype == "f32" else str(v) for v in vals)
+        print(line)
+
+
+def max_abs_diff(a, b):
+    a = a.astype(_np.float64)
+    b = b.astype(_np.float64)
+    both_inf = _np.isinf(a) & _np.isinf(b) & (_np.sign(a) == _np.sign(b))
+    d = _np.abs(a - b)
+    d[both_inf] = 0.0
+    return float(d.max()) if d.size else 0.0
+
+
+def cmd_compare(args):
+    _np_required()
+    fa, fb = read(args.a), read(args.b)
+    worst = 0.0
+    for name, ra in fa.items():
+        if name not in fb:
+            print("  %-40s only in %s" % (name, args.a))
+            continue
+        rb = fb[name]
+        if ra.dims != rb.dims or ra.dtype != rb.dtype:
+            print("  %-40s shape/type differ: %s %s vs %s %s" % (name, ra.dtype, ra.dims, rb.dtype, rb.dims))
+            worst = math.inf
+            continue
+        d = max_abs_diff(ra.array(), rb.array())
+        worst = max(worst, d)
+        print("  %-40s max |diff| %.3g" % (name, d))
+    for name in fb:
+        if name not in fa:
+            print("  %-40s only in %s" % (name, args.b))
+    print("worst %.3g" % worst)
+    return 0 if worst <= args.tol else 1
+
+
+def _q4o_files(root):
+    out = []
+    for d, _, files in os.walk(root):
+        for fn in files:
+            if fn.endswith(".q4o"):
+                out.append(os.path.relpath(os.path.join(d, fn), root))
+    return sorted(out)
+
+
+def cmd_same(args):
+    fa, fb = _q4o_files(args.a), _q4o_files(args.b)
+    if fa != fb:
+        print("different file lists: %s vs %s" % (sorted(set(fa) ^ set(fb)), ""))
+        return 1
+    bad = 0
+    for rel in fa:
+        with open(os.path.join(args.a, rel), "rb") as x, open(os.path.join(args.b, rel), "rb") as y:
+            if x.read() != y.read():
+                print("  differs: %s" % rel)
+                bad += 1
+    print("%d files, %d differ" % (len(fa), bad))
+    return 1 if bad else 0
+
+
+# records that hold a mask: -inf marks a cell or pool that is not selected
+MASK_PREFIXES = ("indexer_sel", "indexer_score")
+
+
+def check_dir(root, quiet=False):
+    """the consistency checks of the README; returns (results, failures) with results a list of (name, ok, detail)."""
+    _np_required()
+    results = []
+
+    def res(name, ok, detail):
+        results.append((name, bool(ok), detail))
+        if not quiet:
+            print("%s %-44s %s" % ("ok  " if ok else "FAIL", name, detail))
+
+    files = _q4o_files(root)
+    total = 0
+    loaded = {}
+    for rel in files:
+        total += os.path.getsize(os.path.join(root, rel))
+        loaded[rel] = read(os.path.join(root, rel))
+    res("files", len(files) > 0, "%d dumps, %d bytes in total" % (len(files), total))
+
+    # NaN anywhere, or an infinity outside the mask records
+    nan = []
+    inf = []
+    n_mask_inf = 0
+    for rel, f in loaded.items():
+        for r in f.values():
+            if r.dtype != "f32":
+                continue
+            a = r.array()
+            if _np.isnan(a).any():
+                nan.append("%s:%s" % (rel, r.name))
+            n_inf = int(_np.isinf(a).sum())
+            if n_inf:
+                if r.name.startswith(MASK_PREFIXES) and not _np.isposinf(a).any():
+                    n_mask_inf += n_inf
+                else:
+                    inf.append("%s:%s" % (rel, r.name))
+    res("no NaN", not nan, "none" if not nan else ", ".join(nan[:5]))
+    res("no Inf outside QSA masks", not inf,
+        ("none; %d -inf entries, all in indexer_sel/indexer_score (= not selected)" % n_mask_inf) if not inf
+        else ", ".join(inf[:5]))
+
+    variants = sorted({rel.split(os.sep)[0] for rel in files if os.sep in rel})
+    for v in variants:
+        def get(run):
+            return loaded.get(os.path.join(v, run + ".q4o"))
+
+        b, dec, ch = get("batch"), get("decode"), get("chunked")
+        if b is not None and dec is not None and ch is not None:
+            lb, ld, lc = b["logits"].array(), dec["logits"].array(), ch["logits"].array()
+            same_rows = lb.shape == ld.shape == lc.shape
+            if same_rows:
+                d1, d2, d3 = max_abs_diff(lb, ld), max_abs_diff(lb, lc), max_abs_diff(ld, lc)
+                scale = float(_np.abs(lb).max())
+                ok = max(d1, d2, d3) <= 1e-4 * max(1.0, scale)
+                res("%s batch/decode/chunked" % v, ok,
+                    "max |diff| batch-decode %.3g, batch-chunked %.3g, decode-chunked %.3g (max |logit| %.3g)"
+                    % (d1, d2, d3, scale))
+        s2 = get("seq2")
+        if b is not None and s2 is not None and b["logits"].dims[0] == len(b["tokens"].tolist()):
+            lb = b["logits"].array()
+            seqs, poss, l2 = s2["seq_ids"].array(), s2["positions"].array(), s2["logits"].array()
+            rows = _np.nonzero(seqs == 0)[0]
+            d = max_abs_diff(l2[rows], lb[poss[rows]])
+            ok_tok = (s2["tokens"].array()[rows] == b["tokens"].array()[poss[rows]]).all()
+            res("%s seq2 seq 0 = batch" % v, ok_tok and d <= 1e-4, "%d rows, max |diff| %.3g" % (len(rows), d))
+        st = get("state")
+        if st is not None:
+            d = max_abs_diff(st["logits"].array(), st["logits_continue"].array())
+            res("%s state restore = continue" % v, d == 0.0, "max |diff| %.3g over %d steps" % (d, st["logits"].dims[0]))
+        mt = get("mtp")
+        if mt is not None:
+            h = mt["mtp_h_in"].array()
+            dh = mt["draft_h_in"].array()
+            ok = not h[0].any() and h.shape[1] == dh.shape[1]
+            res("%s mtp inputs" % v, ok, "h_in [%d, %d], row 0 zero: %s; %d draft steps, argmax %s"
+                % (h.shape[0], h.shape[1], not h[0].any(), dh.shape[0], mt["draft_argmax"].tolist()))
+        pr = get("batch_probe")
+        if pr is not None:
+            n_probe = len(pr["probe_positions"].tolist())
+            bad = [r.name for r in pr.values() if r.name not in ("tokens", "probe_positions") and r.dims[:1] != [n_probe]]
+            res("%s batch_probe rows" % v, not bad, "%d records at positions %s%s" % (
+                len(pr) - 2, pr["probe_positions"].tolist(), ("; wrong rows: " + ", ".join(bad[:5])) if bad else ""))
+        if b is not None and "logit_positions" in b:
+            ok = b["logits"].dims[0] == len(b["logit_positions"].tolist())
+            ref = loaded.get(os.path.join("q4tiny-wide", "batch.q4o"))
+            if ok and ref is not None and v.startswith("q4tiny-wide-"):
+                lq, lr = b["logits"].array().astype(_np.float64), ref["logits"].array().astype(_np.float64)
+                nmse = float(((lq - lr) ** 2).sum() / (lr ** 2).sum())
+                top1 = int((lq.argmax(1) == lr.argmax(1)).sum())
+                res("%s vs q4tiny-wide" % v, ok, "NMSE %.3g, top-1 equal at %d/%d rows (information)" % (nmse, top1, lq.shape[0]))
+        if b is not None:
+            sel = [r for r in b.values() if r.name.startswith("indexer_sel")]
+            for r in sel:
+                a = r.array()  # [T, n_kv], 0 = selected, -inf = not
+                T = a.shape[0]
+                n_sel = (a == 0).sum(axis=1)
+                visible = _np.arange(1, T + 1)
+                fewer = [p for p in range(T) if n_sel[p] < visible[p]]
+                beyond = [p for p in range(T) if (a[p, p + 1:] == 0).any()]
+                detail = "selected/visible at positions %s: %s" % (
+                    [T - 8, T - 4, T - 1], ", ".join("%d/%d" % (n_sel[p], visible[p]) for p in (T - 8, T - 4, T - 1)))
+                if fewer:
+                    detail += "; fewer than visible from position %d on (%d positions)" % (fewer[0], len(fewer))
+                else:
+                    detail += "; all visible cells selected everywhere"
+                res("%s %s" % (v, r.name), not beyond, detail)
+    failures = [r for r in results if not r[1]]
+    return results, failures
+
+
+def cmd_check(args):
+    results, failures = check_dir(args.dir)
+    print("%d checks, %d failed" % (len(results), len(failures)))
+    return 1 if failures else 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# regeneration
+
+FULL_RUNS = "batch,decode,chunked,seq2,mtp,state"
+# variant -> (runs, intermediates); the wide file and its quantised copies store the batch logits at the probes only
+VARIANTS = [
+    ("q4tiny-full", FULL_RUNS, "compact"),
+    ("q4tiny-split", FULL_RUNS, "none"),
+    ("q4tiny-sparse", FULL_RUNS, "compact"),
+]
+WIDE_QUANTS = ["Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K",
+               "IQ4_NL", "IQ4_XS", "MXFP4_MOE", "F16", "BF16"]
+
+
+def _run(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    if p.returncode != 0:
+        sys.stdout.write(p.stdout)
+        sys.exit("q4oracle: failed: %s" % " ".join(cmd))
+    return p.stdout
+
+
+def _generate_into(args, out, full_out):
+    log = []
+    base = [args.oracle, "--threads", str(args.threads)]
+    for v, runs, inter in VARIANTS:
+        model = os.path.join(args.bench, v + ".gguf")
+        log.append(_run(base + ["--model", model, "--out", os.path.join(out, v), "--runs", runs,
+                                "--intermediates", inter]))
+        if full_out and inter != "none":
+            log.append(_run(base + ["--model", model, "--out", os.path.join(full_out, v), "--runs", "batch",
+                                    "--intermediates", "all"]))
+    for q in [None] + WIDE_QUANTS:
+        name = "q4tiny-wide" + ("" if q is None else "-" + q)
+        log.append(_run(base + ["--model", os.path.join(args.bench, name + ".gguf"), "--out", os.path.join(out, name),
+                                "--runs", "batch", "--logit-rows", "probe"]))
+    log.append(_run(base + ["--model", os.path.join(args.bench, "q4tiny-full.gguf"),
+                            "--tokenize", os.path.join(out, "tokenize.json")]))
+    log.append(_run(base + ["--model", os.path.join(args.bench, "q4tiny-dense.gguf"), "--smoke"]))
+    return "".join(log)
+
+
+def cmd_generate(args):
+    log = _generate_into(args, args.out, args.full_out)
+    if args.log:
+        with open(args.log, "w") as fp:
+            fp.write(log)
+    if args.twice:
+        with tempfile.TemporaryDirectory() as tmp:
+            _generate_into(args, tmp, None)
+            bad = []
+            for rel in _q4o_files(args.out) + ["tokenize.json"]:
+                with open(os.path.join(args.out, rel), "rb") as x, open(os.path.join(tmp, rel), "rb") as y:
+                    if x.read() != y.read():
+                        bad.append(rel)
+            print("second run: %d files compared, %d differ%s" % (len(_q4o_files(args.out)) + 1, len(bad),
+                                                                   (": " + ", ".join(bad)) if bad else ""))
+            if bad:
+                return 1
+    results, failures = check_dir(args.out)
+    print("%d checks, %d failed" % (len(results), len(failures)))
+    return 1 if failures else 0
+
+
+def main(argv=None):
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.normpath(os.path.join(here, "..", ".."))
+    ap = argparse.ArgumentParser(description="Q4O1 dumps of the qwen4moe llama.cpp oracle")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("info")
+    p.add_argument("file")
+    p.add_argument("--values", type=int, default=0)
+    p = sub.add_parser("compare")
+    p.add_argument("a")
+    p.add_argument("b")
+    p.add_argument("--tol", type=float, default=0.0)
+    p = sub.add_parser("same")
+    p.add_argument("a")
+    p.add_argument("b")
+    p = sub.add_parser("check")
+    p.add_argument("dir", nargs="?", default=os.path.join(repo, "tests", "qwen4moe", "oracle"))
+    p = sub.add_parser("generate")
+    p.add_argument("--oracle", required=True, help="the q4_oracle binary (tools/qwen4/oracle/build.sh)")
+    p.add_argument("--bench", default=os.path.join(repo, "bench", "qwen4moe"), help="directory of the tiny GGUFs")
+    p.add_argument("--out", default=os.path.join(repo, "tests", "qwen4moe", "oracle"), help="committed dumps")
+    p.add_argument("--full-out", default=os.path.join(repo, "bench", "qwen4moe", "oracle"),
+                   help="full dumps (every eval-callback tensor), outside git; '' to skip")
+    p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--twice", action="store_true", help="run everything a second time and require identical bytes")
+    p.add_argument("--log", help="write the oracle output here")
+    args = ap.parse_args(argv)
+    if args.cmd == "info":
+        cmd_info(args)
+        return 0
+    if args.cmd == "compare":
+        return cmd_compare(args)
+    if args.cmd == "same":
+        return cmd_same(args)
+    if args.cmd == "check":
+        return cmd_check(args)
+    if args.cmd == "generate":
+        return cmd_generate(args)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

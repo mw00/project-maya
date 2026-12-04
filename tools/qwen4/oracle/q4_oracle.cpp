@@ -1,0 +1,1372 @@
+// Project Maya - qwen4moe
+//
+// q4_oracle.cpp: the llama.cpp oracle of the qwen4moe tests.
+//
+// Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
+//
+// The program links libllama of that commit (a CPU build) and runs a tiny Qwen4 MoE GGUF (arch qwen4exp) with pinned
+// settings. It writes Q4O1 dumps (format: tests/qwen4moe/q4o.h) that the qwen4moe tests compare against:
+//   batch    the fixed 40-token prompt in one ubatch, logits at every position; with --intermediates, the tensors the
+//            eval callback sees (MoE router choices, QSA selections, per-layer activations)
+//   decode   prefill 16 tokens in one batch, then one token per decode
+//   chunked  n_batch = n_ubatch = 5, the prompt in 8 decodes of 5 tokens
+//   seq2     two sequences (ids 0 and 1, different tokens) in one batch, then single-token steps on both
+//   mtp      the MTP head in a LLAMA_CONTEXT_TYPE_MTP context, fed the way common/speculative.cpp (draft-mtp) feeds it
+//   state    llama_state_seq_get_data after a one-ubatch prefill, restored into a fresh context, 4 more decodes
+// and, with --tokenize, the tokenizer cases as JSON. tests/qwen4moe/oracle/README.md documents every record.
+//
+// Settings (fixed unless an option changes them): CPU only, F32 K and V cache (the QSA indexer cache takes type_k),
+// flash attention off, 2 threads, n_ctx 256, no weight repacking (use_extra_bufts = false), and
+// LLAMA_ATTN_ROT_DISABLE=1 (it only matters for a quantised cache). Every run is deterministic for a given machine
+// and build: running it twice gives the same bytes.
+
+#include "llama.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include "q4o.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------------------------------
+// fixed inputs (the README lists them with their text)
+
+// tokenized with parse_special = true and add_special = false; checked against the model's tokenizer at start-up
+const char * const k_prompt_text =
+    "<|im_start|>user\nThe quick brown fox jumps.<|im_end|>\n<|im_start|>assistant\n"
+    "I see <|vision_start|><|image_pad|><|vision_end|> in 2026, ok!";
+
+const std::vector<llama_token> k_prompt = {
+    557, 84, 326, 198, 319, 336, 466, 300, 81, 390, 77, 287, 391, 554, 82, 13, 558, 198, 557, 289,
+    395, 443, 198, 40, 339, 68, 220, 565, 568, 566, 368, 220, 17, 15, 17, 21, 11, 416, 74, 0,
+};
+constexpr int k_prompt_eos_pos   = 16;  // the PLE EOS token (558, <|im_end|>)
+constexpr int k_prompt_image_pos = 28;  // the image token (568, <|image_pad|>), fed as a plain token id
+
+// the second sequence of the seq2 run
+const char * const k_seq1_text = "def add(a, b):\n    return a+";
+const std::vector<llama_token> k_seq1 = { 448, 259, 67, 67, 7, 64, 11, 300, 432, 284, 316, 397, 259, 10 };
+
+constexpr int k_decode_prefill = 16;
+constexpr int k_chunk          = 5;
+constexpr int k_seq0_batch     = 12;  // seq 0: prompt[0..11] in the batch, then prompt[12..15] as steps
+constexpr int k_seq1_batch     = 10;  // seq 1: k_seq1[0..9] in the batch, then k_seq1[10..13] as steps
+constexpr int k_seq2_steps     = 4;
+constexpr int k_mtp_steps      = 3;
+constexpr int k_batch_cap      = 64;  // n_batch = n_ubatch of every context except the chunked one
+
+// tokens decoded after the state restore: <|im_end|> \n <|im_start|> user, at positions 40..43
+const std::vector<llama_token> k_state_tail = { 558, 198, 557, 84 };
+
+// positions kept in batch_probe.q4o (and in the batch logits of --logit-rows probe): the first token, the EOS, the
+// token after it (its PLE window is cut) and the last token
+const std::vector<int> k_default_probes = { 0, 16, 17, 39 };
+
+// eval-callback base names (the name without its "-<layer>" suffix) of --intermediates compact
+//   kept for every position, in batch.q4o: MoE router, QSA selection, and PLE (its short convolution reads the
+//   positions before, so a per-op check needs all of them)
+const std::set<std::string> k_compact_rows = {
+    "ffn_moe_probs", "ffn_moe_topk", "ffn_moe_weights_norm",
+    "indexer_score", "indexer_top_k", "indexer_sel",
+    "ple_embd", "ple_gate", "ple_gated_value", "ple_conv_out",
+};
+//   kept for the probe positions only, in batch_probe.q4o: the activations of the per-op checks
+const std::set<std::string> k_compact_probe = {
+    "model.input_embed",
+    "hc_norm", "hc_gate", "hc_mixed", "hc_inject", "hc_combine", "l_last",
+    "attn_output", "linear_attn_out",
+    "ffn_moe_out", "ffn_shexp_gated", "ffn_out",
+    "result_norm",
+};
+
+// tokenizer cases of --tokenize, each run with parse_special false and true
+const char * const k_tok_texts[] = {
+    "",
+    " ",
+    "   ",
+    "\n",
+    "\n\n\n",
+    "\t",
+    "\r\n",
+    "Hello",
+    " Hello",
+    "Hello world",
+    "Hello, world!",
+    "HELLO World",
+    "hello   world  ",
+    "The quick brown fox jumps over the lazy dog.",
+    "It's I'm we'll they've don't she'd",
+    "IT'S I'M WE'LL",
+    "1 12 123 1234 12345",
+    "2026-12-04 3.14159 -0.5e10",
+    "a+b=c; x*y/z % 7",
+    "def add(a, b):\n    return a+b",
+    "if (x == 1) {\n\treturn;\n}",
+    "foo_bar-baz.qux/path?q=1&r=2",
+    "https://example.com/index.html",
+    "na\xc3\xafve caf\xc3\xa9 r\xc3\xa9sum\xc3\xa9",
+    "Gr\xc3\xbc\xc3\x9f" "e aus K\xc3\xb6ln",
+    "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82, \xd0\xbc\xd0\xb8\xd1\x80",
+    "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe3\x83\x86\xe3\x82\xad\xe3\x82\xb9\xe3\x83\x88",
+    "\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x8b\xe8\xaf\x95",
+    "\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4",
+    "\xf0\x9f\x98\x80 \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd \xf0\x9f\x87\xa9\xf0\x9f\x87\xaa",
+    "\xce\xa9\xe2\x89\x88\xc3\xa7\xe2\x88\x9a\xe2\x88\xab\xc2\xb5\xe2\x89\xa4\xe2\x89\xa5\xc3\xb7",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\n",
+    "<|vision_start|><|image_pad|><|vision_end|>",
+    "<think>\nhmm\n</think>\n\nanswer",
+    "<tool_call>\n{\"name\": \"f\"}\n</tool_call>",
+    " <|im_end|> ",
+    "<|im_start|x <|im_end",
+    "<|IM_START|>",
+    "!!!???...,,,",
+    "\"quoted\" 'single' `back`",
+    "    leading spaces and trailing    ",
+    "line1\nline2\r\nline3\n",
+};
+constexpr int k_tok_add_special_cases = 3;  // the first texts with non-empty content also run with add_special = true
+
+// ---------------------------------------------------------------------------------------------------------------------
+// errors and logging
+
+[[noreturn]] void fail(const char * fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::fprintf(stderr, "q4_oracle: error: ");
+    std::vfprintf(stderr, fmt, ap);
+    std::fprintf(stderr, "\n");
+    va_end(ap);
+    std::exit(1);
+}
+
+bool           g_verbose  = false;
+ggml_log_level g_last_lvl = GGML_LOG_LEVEL_NONE;
+
+void log_cb(ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_CONT) {
+        level = g_last_lvl;
+    } else {
+        g_last_lvl = level;
+    }
+    if (g_verbose || level == GGML_LOG_LEVEL_ERROR) {
+        std::fputs(text, stderr);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// settings
+
+struct settings {
+    std::string        model;
+    std::string        out;
+    std::string        tokenize_out;
+    std::vector<std::string> runs = { "batch", "decode", "chunked", "seq2", "mtp", "state" };
+    std::string        intermediates = "none";  // none | compact | all
+    std::string        logit_rows    = "all";   // all | probe (batch run only)
+    std::vector<int>   probes        = k_default_probes;
+    int                threads       = 2;
+    uint32_t           n_ctx         = 256;
+    ggml_type          kv            = GGML_TYPE_F32;
+    bool               fa            = false;
+    bool               repack        = false;
+    bool               smoke         = false;
+};
+
+void usage() {
+    std::fprintf(stderr,
+        "usage: q4_oracle --model FILE.gguf --out DIR [options]\n"
+        "       q4_oracle --model FILE.gguf --tokenize OUT.json\n"
+        "       q4_oracle --model FILE.gguf --smoke\n"
+        "options:\n"
+        "  --runs LIST            comma list of batch,decode,chunked,seq2,mtp,state (default: all; mtp is skipped\n"
+        "                         for a file without an MTP block)\n"
+        "  --intermediates MODE   none (default) | compact | all: eval-callback tensors of the batch run\n"
+        "  --probe LIST           positions kept in batch_probe.q4o (default 0,16,17,39)\n"
+        "  --logit-rows MODE      all (default) | probe: logits rows stored by the batch run\n"
+        "  --threads N            default 2\n"
+        "  --n-ctx N              default 256\n"
+        "  --kv-type T            f32 (default) | f16 | bf16 | q8_0 | q4_0: K and V cache type\n"
+        "  --fa                   flash attention on (default off)\n"
+        "  --repack               allow weight repacking (use_extra_bufts = true; default off)\n"
+        "  --verbose              print the llama.cpp log\n");
+}
+
+std::vector<std::string> split_list(const std::string & s) {
+    std::vector<std::string> out;
+    size_t b = 0;
+    while (b <= s.size()) {
+        const size_t e = s.find(',', b);
+        const std::string item = s.substr(b, e == std::string::npos ? std::string::npos : e - b);
+        if (!item.empty()) {
+            out.push_back(item);
+        }
+        if (e == std::string::npos) {
+            break;
+        }
+        b = e + 1;
+    }
+    return out;
+}
+
+int parse_int(const std::string & s, const char * what) {
+    char * end = nullptr;
+    errno = 0;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (s.empty() || *end != '\0' || errno != 0 || v < INT32_MIN || v > INT32_MAX) {
+        fail("bad %s '%s'", what, s.c_str());
+    }
+    return (int) v;
+}
+
+settings parse_args(int argc, char ** argv) {
+    settings s;
+    auto value = [&](int & i) -> std::string {
+        if (i + 1 >= argc) {
+            fail("%s needs a value", argv[i]);
+        }
+        return argv[++i];
+    };
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--model") {
+            s.model = value(i);
+        } else if (a == "--out") {
+            s.out = value(i);
+        } else if (a == "--tokenize") {
+            s.tokenize_out = value(i);
+        } else if (a == "--runs") {
+            s.runs = split_list(value(i));
+        } else if (a == "--intermediates") {
+            s.intermediates = value(i);
+        } else if (a == "--logit-rows") {
+            s.logit_rows = value(i);
+        } else if (a == "--probe") {
+            s.probes.clear();
+            for (const auto & p : split_list(value(i))) {
+                s.probes.push_back(parse_int(p, "probe position"));
+            }
+        } else if (a == "--threads") {
+            s.threads = parse_int(value(i), "thread count");
+        } else if (a == "--n-ctx") {
+            s.n_ctx = (uint32_t) parse_int(value(i), "context size");
+        } else if (a == "--kv-type") {
+            const std::string t = value(i);
+            if (t == "f32") {
+                s.kv = GGML_TYPE_F32;
+            } else if (t == "f16") {
+                s.kv = GGML_TYPE_F16;
+            } else if (t == "bf16") {
+                s.kv = GGML_TYPE_BF16;
+            } else if (t == "q8_0") {
+                s.kv = GGML_TYPE_Q8_0;
+            } else if (t == "q4_0") {
+                s.kv = GGML_TYPE_Q4_0;
+            } else {
+                fail("unknown --kv-type '%s'", t.c_str());
+            }
+        } else if (a == "--fa") {
+            s.fa = true;
+        } else if (a == "--repack") {
+            s.repack = true;
+        } else if (a == "--smoke") {
+            s.smoke = true;
+        } else if (a == "--verbose") {
+            g_verbose = true;
+        } else if (a == "--help" || a == "-h") {
+            usage();
+            std::exit(0);
+        } else {
+            usage();
+            fail("unknown argument '%s'", a.c_str());
+        }
+    }
+    if (s.model.empty()) {
+        usage();
+        fail("--model is required");
+    }
+    if (s.tokenize_out.empty() && !s.smoke && s.out.empty()) {
+        usage();
+        fail("--out, --tokenize or --smoke is required");
+    }
+    if (s.intermediates != "none" && s.intermediates != "compact" && s.intermediates != "all") {
+        fail("--intermediates must be none, compact or all");
+    }
+    if (s.logit_rows != "all" && s.logit_rows != "probe") {
+        fail("--logit-rows must be all or probe");
+    }
+    if (s.threads < 1) {
+        fail("--threads must be at least 1");
+    }
+    for (int p : s.probes) {
+        if (p < 0 || p >= (int) k_prompt.size()) {
+            fail("probe position %d is outside the prompt (0..%zu)", p, k_prompt.size() - 1);
+        }
+    }
+    for (const auto & r : s.runs) {
+        if (r != "batch" && r != "decode" && r != "chunked" && r != "seq2" && r != "mtp" && r != "state") {
+            fail("unknown run '%s'", r.c_str());
+        }
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// eval-callback collector
+
+// the layer suffix "-<digits>" that llama.cpp's graph callback appends, removed
+std::string base_name(const std::string & n) {
+    const size_t p = n.rfind('-');
+    if (p == std::string::npos || p == 0 || p + 1 >= n.size()) {
+        return n;
+    }
+    for (size_t i = p + 1; i < n.size(); ++i) {
+        if (!std::isdigit((unsigned char) n[i])) {
+            return n;
+        }
+    }
+    return n.substr(0, p);
+}
+
+// true for a name set by llama.cpp's model graph, false for the names ggml derives or makes up
+bool is_graph_name(const char * name) {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    const std::string n = name;
+    if (n.find(" (") != std::string::npos || n[0] == ' ' || n[0] == '(') {
+        return false;  // "x (view)", "x (reshaped)", "x (copy of y)", ...
+    }
+    if (n.rfind("node_", 0) == 0 || n.rfind("leaf_", 0) == 0) {
+        return false;  // ggml's automatic names for unnamed tensors
+    }
+    if (n.rfind("cache_", 0) == 0) {
+        return false;  // views of the KV and recurrent caches
+    }
+    return true;
+}
+
+struct collector {
+    std::string mode;  // compact | all
+
+    std::vector<q4o::record>  items;    // in evaluation order, names not yet made unique
+    std::set<std::string>     skipped;  // graph names left out, with the reason
+
+    bool wants(const ggml_tensor * t) {
+        if (!is_graph_name(t->name)) {
+            return false;
+        }
+        const std::string base = base_name(t->name);
+        if (mode == "compact" && !k_compact_rows.count(base) && !k_compact_probe.count(base)) {
+            return false;
+        }
+        if (t->op == GGML_OP_RMS_NORM) {
+            // asking for it would end the graph view between RMS_NORM and the MUL that the CPU backend fuses with it,
+            // and the unfused pair rounds differently; the weighted result after the MUL is named and kept
+            skipped.insert(std::string(t->name) + " (RMS_NORM, kept fused)");
+            return false;
+        }
+        if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_F16) {
+            skipped.insert(std::string(t->name) + " (type " + ggml_type_name(t->type) + ")");
+            return false;
+        }
+        const ggml_tensor * owner = t->view_src ? t->view_src : t;
+        if (t->data == nullptr || owner->buffer == nullptr || !ggml_backend_buffer_is_host(owner->buffer)) {
+            skipped.insert(std::string(t->name) + " (not in host memory)");
+            return false;
+        }
+        return true;
+    }
+
+    void take(const ggml_tensor * t) {
+        q4o::record r;
+        r.name = t->name;
+        const int nd = ggml_n_dims(t);
+        for (int i = nd - 1; i >= 0; --i) {
+            r.dims.push_back((uint64_t) t->ne[i]);
+        }
+        r.type = t->type == GGML_TYPE_I32 ? q4o::dtype::i32 : q4o::dtype::f32;
+        r.data.resize((size_t) ggml_nelements(t) * 4);
+
+        // element by element through the strides: views (ffn_moe_topk, hc_inject, ...) are not contiguous
+        const char * base = (const char *) t->data;
+        unsigned char * dst = r.data.data();
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                    for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                        const char * p = base + i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3];
+                        if (t->type == GGML_TYPE_F16) {
+                            ggml_fp16_t h;
+                            std::memcpy(&h, p, sizeof(h));
+                            const float f = ggml_fp16_to_fp32(h);
+                            std::memcpy(dst, &f, 4);
+                        } else {
+                            std::memcpy(dst, p, 4);  // F32 or I32, both 4 bytes
+                        }
+                        dst += 4;
+                    }
+                }
+            }
+        }
+        items.push_back(std::move(r));
+    }
+
+    static bool callback(ggml_tensor * t, bool ask, void * user_data) {
+        auto * c = static_cast<collector *>(user_data);
+        if (ask) {
+            return c->wants(t);
+        }
+        c->take(t);
+        return true;  // false would skip the rest of this graph split
+    }
+
+    // a name evaluated n > 1 times in one graph becomes name#0 .. name#(n-1), in evaluation order
+    void make_names_unique() {
+        std::map<std::string, int> count;
+        for (const auto & r : items) {
+            count[r.name]++;
+        }
+        std::map<std::string, int> seen;
+        for (auto & r : items) {
+            if (count[r.name] > 1) {
+                const int k = seen[r.name]++;
+                r.name += "#" + std::to_string(k);
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// llama.cpp helpers
+
+llama_model * load_model(const settings & s, bool load_mtp) {
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers    = 0;
+    mp.use_extra_bufts = s.repack;
+    mp.check_tensors   = true;
+    mp.load_mtp        = load_mtp;
+    llama_model * m = llama_model_load_from_file(s.model.c_str(), mp);
+    if (m == nullptr) {
+        fail("cannot load '%s'", s.model.c_str());
+    }
+    return m;
+}
+
+llama_context * make_ctx(llama_model * m, const settings & s, uint32_t n_batch, uint32_t n_seq,
+                         llama_context_type type, collector * col, llama_context * other) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx                 = s.n_ctx;
+    cp.n_batch               = n_batch;
+    cp.n_ubatch              = n_batch;
+    cp.n_seq_max             = n_seq;
+    cp.n_rs_seq              = 0;
+    cp.n_outputs_max         = 0;  // n_batch
+    cp.n_outputs_max_per_seq = 0;  // n_outputs_max
+    cp.n_threads             = s.threads;
+    cp.n_threads_batch       = s.threads;
+    cp.ctx_type              = type;
+    cp.flash_attn_type       = s.fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.type_k                = s.kv;
+    cp.type_v                = s.kv;
+    cp.no_perf               = true;
+    cp.kv_unified            = false;
+    cp.embeddings            = false;
+    cp.ctx_other             = other;
+    if (col != nullptr) {
+        cp.cb_eval           = collector::callback;
+        cp.cb_eval_user_data = col;
+    }
+    llama_context * ctx = llama_init_from_model(m, cp);
+    if (ctx == nullptr) {
+        fail("cannot create a context");
+    }
+    return ctx;
+}
+
+struct entry {
+    llama_token  id;
+    llama_pos    pos;
+    llama_seq_id seq;
+    bool         out;
+    const float * state;  // MTP: the h row paired with this token, nullptr otherwise
+};
+
+// one llama_process call; returns the batch index of every entry
+std::vector<int32_t> process(llama_context * ctx, llama_batch_ext * b, const std::vector<entry> & es, size_t n_state) {
+    llama_batch_ext_clear(b);
+    std::vector<int32_t> idx;
+    for (const auto & e : es) {
+        const int32_t i = llama_batch_ext_add_token(b, e.seq, e.id);
+        if (i < 0) {
+            fail("llama_batch_ext_add_token returned %d", i);
+        }
+        const llama_pos pos[4] = { e.pos, 0, 0, 0 };  // a text token reads pos[0] only
+        if (!llama_batch_ext_set_pos(b, i, pos) || !llama_batch_ext_set_output_logits(b, i, e.out)) {
+            fail("cannot set up batch entry %d", i);
+        }
+        if (e.state != nullptr) {
+            const llama_embd st = { e.state, 1, n_state };
+            if (!llama_batch_ext_set_embd_state(b, i, st)) {
+                fail("llama_batch_ext_set_embd_state failed for entry %d", i);
+            }
+        }
+        idx.push_back(i);
+    }
+    const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b);
+    if (rc != 0) {
+        fail("llama_process returned %d", rc);
+    }
+    return idx;
+}
+
+void append_logits(llama_context * ctx, int32_t i, int n_vocab, std::vector<float> & dst) {
+    const float * l = llama_get_logits_ith(ctx, i);
+    if (l == nullptr) {
+        fail("no logits for batch entry %d", i);
+    }
+    dst.insert(dst.end(), l, l + n_vocab);
+}
+
+int argmax(const float * v, int n) {
+    int best = 0;
+    for (int i = 1; i < n; ++i) {
+        if (v[i] > v[best]) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool all_finite(const std::vector<float> & v) {
+    for (float x : v) {
+        if (!std::isfinite(x)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    if (a.size() != b.size()) {
+        return INFINITY;
+    }
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        m = std::max(m, (double) std::fabs((double) a[i] - (double) b[i]));
+    }
+    return m;
+}
+
+int n_vocab_of(const llama_model * m) {
+    return llama_vocab_n_tokens(llama_model_get_vocab(m));
+}
+
+std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string & text, bool add_special, bool parse_special) {
+    int n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), nullptr, 0, add_special, parse_special);
+    if (n == INT32_MIN) {
+        fail("tokenization overflow");
+    }
+    std::vector<llama_token> ids((size_t) std::max(0, n < 0 ? -n : n));
+    if (!ids.empty()) {
+        n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), add_special, parse_special);
+        if (n < 0) {
+            fail("tokenization failed");
+        }
+        ids.resize((size_t) n);
+    }
+    return ids;
+}
+
+std::string detokenize(const llama_vocab * vocab, const std::vector<llama_token> & ids, bool unparse_special) {
+    std::string out(ids.size() * 16 + 16, '\0');
+    int n = llama_detokenize(vocab, ids.data(), (int32_t) ids.size(), out.data(), (int32_t) out.size(), false, unparse_special);
+    if (n < 0) {
+        out.resize((size_t) -n);
+        n = llama_detokenize(vocab, ids.data(), (int32_t) ids.size(), out.data(), (int32_t) out.size(), false, unparse_special);
+    }
+    if (n < 0) {
+        fail("detokenization failed");
+    }
+    out.resize((size_t) n);
+    return out;
+}
+
+std::string piece(const llama_vocab * vocab, llama_token id) {
+    char buf[256];
+    const int n = llama_token_to_piece(vocab, id, buf, (int32_t) sizeof(buf), 0, true);
+    if (n < 0) {
+        fail("token %d has a piece longer than %zu bytes", id, sizeof(buf));
+    }
+    return std::string(buf, (size_t) n);
+}
+
+// the fixed token lists must be what this model's tokenizer makes of their text
+void check_fixed_tokens(const llama_model * m) {
+    const llama_vocab * vocab = llama_model_get_vocab(m);
+    if (tokenize(vocab, k_prompt_text, false, true) != k_prompt) {
+        fail("the model's tokenizer does not turn the prompt text into the fixed prompt ids");
+    }
+    if (tokenize(vocab, k_seq1_text, false, true) != k_seq1) {
+        fail("the model's tokenizer does not turn the seq2 text into the fixed seq 1 ids");
+    }
+    if (k_prompt[k_prompt_eos_pos] != 558 || k_prompt[k_prompt_image_pos] != 568) {
+        fail("internal: the prompt lost its EOS or image token");
+    }
+    char buf[64];
+    if (llama_model_meta_val_str(m, "qwen4exp.ple.eos_token_id", buf, sizeof(buf)) > 0 && std::atoi(buf) != 558) {
+        fail("the file's PLE EOS id is %s, the fixed prompt assumes 558", buf);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// dump helpers
+
+uint64_t u64(size_t v) {
+    return (uint64_t) v;
+}
+
+void add_scalar(q4o::file & f, const std::string & name, int32_t v) {
+    f.add_i32(name, {}, &v);
+}
+
+void add_cfg(q4o::file & f, const settings & s, llama_context * ctx, uint32_t n_batch, uint32_t n_seq) {
+    add_scalar(f, "cfg.n_ctx", (int32_t) llama_n_ctx(ctx));
+    add_scalar(f, "cfg.n_batch", (int32_t) n_batch);
+    add_scalar(f, "cfg.n_ubatch", (int32_t) n_batch);
+    add_scalar(f, "cfg.n_seq_max", (int32_t) n_seq);
+    add_scalar(f, "cfg.threads", s.threads);
+    add_scalar(f, "cfg.type_k", (int32_t) s.kv);
+    add_scalar(f, "cfg.type_v", (int32_t) s.kv);
+    add_scalar(f, "cfg.flash_attn", s.fa ? 1 : 0);
+    add_scalar(f, "cfg.repack", s.repack ? 1 : 0);
+}
+
+std::vector<int32_t> iota_i32(int n, int start = 0) {
+    std::vector<int32_t> v((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        v[(size_t) i] = start + i;
+    }
+    return v;
+}
+
+void write_dump(const settings & s, const std::string & run, const q4o::file & f) {
+    std::filesystem::create_directories(s.out);
+    const std::string path = (std::filesystem::path(s.out) / (run + ".q4o")).string();
+    q4o::write(path, f);
+    size_t bytes = q4o::serialize(f).size();
+    std::printf("  wrote %s (%zu records, %zu bytes)\n", path.c_str(), f.records.size(), bytes);
+}
+
+// keeps the rows of the outermost dimension at the probe positions; false if that dimension is not the token axis
+bool slice_rows(q4o::record & r, uint64_t n_tokens, const std::vector<int> & probes) {
+    if (r.dims.empty() || r.dims[0] != n_tokens) {
+        return false;
+    }
+    const size_t row = r.data.size() / (size_t) n_tokens;
+    std::vector<unsigned char> d;
+    d.reserve(row * probes.size());
+    for (int p : probes) {
+        d.insert(d.end(), r.data.begin() + (ptrdiff_t) ((size_t) p * row), r.data.begin() + (ptrdiff_t) ((size_t) (p + 1) * row));
+    }
+    r.data.swap(d);
+    r.dims[0] = u64(probes.size());
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// runs
+
+// the prompt in one ubatch with logits at every position; col != nullptr records the eval-callback tensors
+std::vector<float> batch_logits(const settings & s, llama_model * m, collector * col) {
+    const int nv = n_vocab_of(m);
+    llama_context * ctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, col, nullptr);
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+    std::vector<entry> es;
+    for (size_t i = 0; i < k_prompt.size(); ++i) {
+        es.push_back({ k_prompt[i], (llama_pos) i, 0, true, nullptr });
+    }
+    const auto idx = process(ctx, b, es, 0);
+    std::vector<float> logits;
+    for (int32_t i : idx) {
+        append_logits(ctx, i, nv, logits);
+    }
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    return logits;
+}
+
+void run_batch(const settings & s, llama_model * m, std::vector<float> & logits_out) {
+    const int nv = n_vocab_of(m);
+    const int T  = (int) k_prompt.size();
+
+    logits_out = batch_logits(s, m, nullptr);
+    if (!all_finite(logits_out)) {
+        fail("batch: non-finite logits");
+    }
+
+    q4o::file f;
+    f.add_i32("tokens", { u64(k_prompt.size()) }, k_prompt);
+    f.add_i32("positions", { u64(T) }, iota_i32(T));
+    f.add_i32("process_sizes", { 1 }, std::vector<int32_t>{ T });
+    if (s.logit_rows == "probe") {
+        std::vector<int32_t> rows;
+        std::vector<float> l;
+        for (int p : s.probes) {
+            rows.push_back(p);
+            l.insert(l.end(), logits_out.begin() + (ptrdiff_t) p * nv, logits_out.begin() + (ptrdiff_t) (p + 1) * nv);
+        }
+        f.add_i32("logit_positions", { u64(rows.size()) }, rows);
+        f.add_f32("logits", { u64(rows.size()), u64(nv) }, l);
+    } else {
+        f.add_i32("logit_positions", { u64(T) }, iota_i32(T));
+        f.add_f32("logits", { u64(T), u64(nv) }, logits_out);
+    }
+
+    q4o::file probe;
+    if (s.intermediates != "none") {
+        collector col;
+        col.mode = s.intermediates;
+        const std::vector<float> logits_cb = batch_logits(s, m, &col);
+        col.make_names_unique();
+
+        // the callback splits the graph into views; with RMS_NORM kept fused, the logits must not move
+        const double d = max_abs_diff(logits_cb, logits_out);
+        std::printf("  batch: eval callback on vs off, max |logit diff| = %.3g\n", d);
+        if (d != 0.0) {
+            fail("batch: the eval callback changed the logits (max diff %.3g)", d);
+        }
+        for (const auto & n : col.skipped) {
+            std::printf("  batch: not recorded: %s\n", n.c_str());
+        }
+
+        if (s.intermediates == "all") {
+            for (auto & r : col.items) {
+                f.records.push_back(std::move(r));
+            }
+        } else {
+            probe.add_i32("tokens", { u64(k_prompt.size()) }, k_prompt);
+            std::vector<int32_t> pp(s.probes.begin(), s.probes.end());
+            probe.add_i32("probe_positions", { u64(pp.size()) }, pp);
+            for (auto & r : col.items) {
+                const std::string base = base_name(r.name.substr(0, r.name.find('#')));
+                if (k_compact_rows.count(base)) {
+                    f.records.push_back(std::move(r));
+                } else if (slice_rows(r, u64(T), s.probes)) {
+                    probe.records.push_back(std::move(r));
+                } else {
+                    std::printf("  batch: not recorded: %s (token axis is not the outermost)\n", r.name.c_str());
+                }
+            }
+        }
+    }
+
+    llama_context * ctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    add_cfg(f, s, ctx, k_batch_cap, 1);
+    llama_free(ctx);
+
+    write_dump(s, "batch", f);
+    if (!probe.records.empty()) {
+        write_dump(s, "batch_probe", probe);
+    }
+}
+
+// prefill k_decode_prefill tokens, then one token per decode
+std::vector<float> run_decode(const settings & s, llama_model * m) {
+    const int nv = n_vocab_of(m);
+    const int T  = (int) k_prompt.size();
+    llama_context * ctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+
+    std::vector<float> logits;
+    std::vector<int32_t> sizes;
+    std::vector<entry> es;
+    for (int i = 0; i < k_decode_prefill; ++i) {
+        es.push_back({ k_prompt[(size_t) i], i, 0, true, nullptr });
+    }
+    for (int32_t i : process(ctx, b, es, 0)) {
+        append_logits(ctx, i, nv, logits);
+    }
+    sizes.push_back(k_decode_prefill);
+    for (int p = k_decode_prefill; p < T; ++p) {
+        for (int32_t i : process(ctx, b, { { k_prompt[(size_t) p], p, 0, true, nullptr } }, 0)) {
+            append_logits(ctx, i, nv, logits);
+        }
+        sizes.push_back(1);
+    }
+    if (!all_finite(logits)) {
+        fail("decode: non-finite logits");
+    }
+
+    q4o::file f;
+    f.add_i32("tokens", { u64(T) }, k_prompt);
+    f.add_i32("positions", { u64(T) }, iota_i32(T));
+    f.add_i32("process_sizes", { u64(sizes.size()) }, sizes);
+    f.add_i32("logit_positions", { u64(T) }, iota_i32(T));
+    f.add_f32("logits", { u64(T), u64(nv) }, logits);
+    add_cfg(f, s, ctx, k_batch_cap, 1);
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    write_dump(s, "decode", f);
+    return logits;
+}
+
+// n_batch = n_ubatch = k_chunk
+std::vector<float> run_chunked(const settings & s, llama_model * m) {
+    const int nv = n_vocab_of(m);
+    const int T  = (int) k_prompt.size();
+    llama_context * ctx = make_ctx(m, s, k_chunk, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+
+    std::vector<float> logits;
+    std::vector<int32_t> sizes;
+    for (int c = 0; c < T; c += k_chunk) {
+        std::vector<entry> es;
+        for (int p = c; p < std::min(T, c + k_chunk); ++p) {
+            es.push_back({ k_prompt[(size_t) p], p, 0, true, nullptr });
+        }
+        for (int32_t i : process(ctx, b, es, 0)) {
+            append_logits(ctx, i, nv, logits);
+        }
+        sizes.push_back((int32_t) es.size());
+    }
+    if (!all_finite(logits)) {
+        fail("chunked: non-finite logits");
+    }
+
+    q4o::file f;
+    f.add_i32("tokens", { u64(T) }, k_prompt);
+    f.add_i32("positions", { u64(T) }, iota_i32(T));
+    f.add_i32("process_sizes", { u64(sizes.size()) }, sizes);
+    f.add_i32("logit_positions", { u64(T) }, iota_i32(T));
+    f.add_f32("logits", { u64(T), u64(nv) }, logits);
+    add_cfg(f, s, ctx, k_chunk, 1);
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    write_dump(s, "chunked", f);
+    return logits;
+}
+
+// two sequences in one batch, then k_seq2_steps steps of one token on each
+void run_seq2(const settings & s, llama_model * m, const std::vector<float> & batch_logits_ref) {
+    const int nv = n_vocab_of(m);
+    llama_context * ctx = make_ctx(m, s, k_batch_cap, 2, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+
+    std::vector<int32_t> toks, seqs, poss, sizes;
+    std::vector<float> logits;
+    auto submit = [&](const std::vector<entry> & es) {
+        for (int32_t i : process(ctx, b, es, 0)) {
+            append_logits(ctx, i, nv, logits);
+        }
+        for (const auto & e : es) {
+            toks.push_back(e.id);
+            seqs.push_back(e.seq);
+            poss.push_back(e.pos);
+        }
+        sizes.push_back((int32_t) es.size());
+    };
+
+    std::vector<entry> es;
+    for (int i = 0; i < k_seq0_batch; ++i) {
+        es.push_back({ k_prompt[(size_t) i], i, 0, true, nullptr });
+    }
+    for (int i = 0; i < k_seq1_batch; ++i) {
+        es.push_back({ k_seq1[(size_t) i], i, 1, true, nullptr });
+    }
+    submit(es);
+    for (int st = 0; st < k_seq2_steps; ++st) {
+        submit({ { k_prompt[(size_t) (k_seq0_batch + st)], k_seq0_batch + st, 0, true, nullptr },
+                 { k_seq1[(size_t) (k_seq1_batch + st)], k_seq1_batch + st, 1, true, nullptr } });
+    }
+    if (!all_finite(logits)) {
+        fail("seq2: non-finite logits");
+    }
+
+    // seq 0 holds prompt[0..15]: its logits must follow the one-sequence batch run
+    double d = 0.0;
+    for (size_t r = 0; r < toks.size(); ++r) {
+        if (seqs[r] != 0) {
+            continue;
+        }
+        const size_t p = (size_t) poss[r];
+        for (int v = 0; v < nv; ++v) {
+            d = std::max(d, (double) std::fabs(logits[r * (size_t) nv + (size_t) v] - batch_logits_ref[p * (size_t) nv + (size_t) v]));
+        }
+    }
+    std::printf("  seq2: seq 0 vs batch, max |logit diff| = %.3g\n", d);
+
+    q4o::file f;
+    f.add_i32("tokens", { u64(toks.size()) }, toks);
+    f.add_i32("seq_ids", { u64(seqs.size()) }, seqs);
+    f.add_i32("positions", { u64(poss.size()) }, poss);
+    f.add_i32("process_sizes", { u64(sizes.size()) }, sizes);
+    f.add_f32("logits", { u64(toks.size()), u64(nv) }, logits);
+    add_cfg(f, s, ctx, k_batch_cap, 2);
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    write_dump(s, "seq2", f);
+}
+
+// the MTP head, fed like common/speculative.cpp (draft-mtp, one MTP block, no shared memory):
+//   catch-up: the MTP context decodes the prompt tokens x_k at position k, each paired with the target's h_nextn row
+//             of the previous token (h_{k-1}); the first token takes a zero row (pending_h starts at zero)
+//   draft:    the target's next token (argmax of its last logits) at position 40 with h_39, then each drafted token
+//             at the next position with the MTP context's own h_nextn row of the step before
+// The speculative driver decodes the catch-up without outputs; here every catch-up token has its logits on, which
+// does not change what the MTP context computes or caches.
+void run_mtp(const settings & s, const std::vector<float> & batch_logits_ref) {
+    llama_model * m = load_model(s, true);
+    if (llama_model_n_layer_nextn(m) <= 0) {
+        std::printf("  mtp: the file has no MTP block, skipped\n");
+        llama_model_free(m);
+        return;
+    }
+    const int    nv    = n_vocab_of(m);
+    const int    T     = (int) k_prompt.size();
+    const size_t n_out = (size_t) llama_model_n_embd_out(m);
+
+    llama_context * tgt = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    llama_set_embeddings_nextn(tgt, true, false);  // unmasked: an h row for every token
+    llama_context * dft = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_MTP, nullptr, tgt);
+    llama_set_embeddings_nextn(dft, true, true);
+    if (llama_n_ctx(dft) != llama_n_ctx(tgt)) {
+        fail("mtp: the draft context size differs from the target's");
+    }
+    llama_batch_ext * bt = llama_batch_ext_init(tgt);
+    llama_batch_ext * bd = llama_batch_ext_init(dft);
+
+    // target prefill
+    std::vector<entry> es;
+    for (int i = 0; i < T; ++i) {
+        es.push_back({ k_prompt[(size_t) i], i, 0, true, nullptr });
+    }
+    const auto idx_t = process(tgt, bt, es, 0);
+    std::vector<float> tgt_logits;
+    std::vector<float> h_tgt;  // [T, n_out]
+    for (int32_t i : idx_t) {
+        append_logits(tgt, i, nv, tgt_logits);
+        const float * h = llama_get_embeddings_nextn_ith(tgt, i);
+        if (h == nullptr) {
+            fail("mtp: no h_nextn row for target entry %d", i);
+        }
+        h_tgt.insert(h_tgt.end(), h, h + n_out);
+    }
+    const double d_tgt = max_abs_diff(tgt_logits, batch_logits_ref);
+    std::printf("  mtp: target logits (MTP loaded, h_nextn on) vs batch, max |logit diff| = %.3g\n", d_tgt);
+
+    // catch-up with the shifted rows
+    std::vector<float> h_in((size_t) T * n_out, 0.0f);
+    for (int k = 1; k < T; ++k) {
+        std::copy(h_tgt.begin() + (ptrdiff_t) ((size_t) (k - 1) * n_out), h_tgt.begin() + (ptrdiff_t) ((size_t) k * n_out),
+                  h_in.begin() + (ptrdiff_t) ((size_t) k * n_out));
+    }
+    es.clear();
+    for (int k = 0; k < T; ++k) {
+        es.push_back({ k_prompt[(size_t) k], k, 0, true, h_in.data() + (size_t) k * n_out });
+    }
+    std::vector<float> mtp_logits;
+    for (int32_t i : process(dft, bd, es, n_out)) {
+        append_logits(dft, i, nv, mtp_logits);
+    }
+
+    // draft chain
+    std::vector<int32_t> d_tok, d_pos, d_arg;
+    std::vector<float> d_h, d_logits;
+    std::vector<float> h_prev(h_tgt.end() - (ptrdiff_t) n_out, h_tgt.end());
+    llama_token tok = argmax(tgt_logits.data() + (size_t) (T - 1) * (size_t) nv, nv);
+    for (int st = 0; st < k_mtp_steps; ++st) {
+        const llama_pos pos = T + st;
+        const auto idx = process(dft, bd, { { tok, pos, 0, true, h_prev.data() } }, n_out);
+        std::vector<float> l;
+        append_logits(dft, idx[0], nv, l);
+        const float * h = llama_get_embeddings_nextn_ith(dft, idx[0]);
+        if (h == nullptr) {
+            fail("mtp: no h_nextn row for draft step %d", st);
+        }
+        d_tok.push_back(tok);
+        d_pos.push_back(pos);
+        d_h.insert(d_h.end(), h_prev.begin(), h_prev.end());
+        d_logits.insert(d_logits.end(), l.begin(), l.end());
+        tok = argmax(l.data(), nv);
+        d_arg.push_back(tok);
+        h_prev.assign(h, h + n_out);
+    }
+    if (!all_finite(mtp_logits) || !all_finite(d_logits) || !all_finite(h_tgt) || !all_finite(d_h)) {
+        fail("mtp: non-finite values");
+    }
+
+    q4o::file f;
+    f.add_i32("tokens", { u64(T) }, k_prompt);
+    f.add_i32("positions", { u64(T) }, iota_i32(T));
+    f.add_f32("mtp_h_in", { u64(T), u64(n_out) }, h_in);
+    f.add_f32("mtp_logits", { u64(T), u64(nv) }, mtp_logits);
+    f.add_i32("draft_tokens", { u64(d_tok.size()) }, d_tok);
+    f.add_i32("draft_positions", { u64(d_pos.size()) }, d_pos);
+    f.add_f32("draft_h_in", { u64(d_tok.size()), u64(n_out) }, d_h);
+    f.add_f32("draft_logits", { u64(d_tok.size()), u64(nv) }, d_logits);
+    f.add_i32("draft_argmax", { u64(d_arg.size()) }, d_arg);
+    add_cfg(f, s, dft, k_batch_cap, 1);
+
+    llama_batch_ext_free(bt);
+    llama_batch_ext_free(bd);
+    llama_free(dft);
+    llama_free(tgt);
+    llama_model_free(m);
+    write_dump(s, "mtp", f);
+}
+
+// llama_state_seq_get_data after a one-ubatch prefill, then k_state_tail decoded once in that context and once in a
+// fresh context restored with llama_state_seq_set_data
+void run_state(const settings & s, llama_model * m) {
+    const int nv = n_vocab_of(m);
+    const int T  = (int) k_prompt.size();
+
+    llama_context * a = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    llama_batch_ext * ba = llama_batch_ext_init(a);
+    std::vector<entry> es;
+    for (int i = 0; i < T; ++i) {
+        es.push_back({ k_prompt[(size_t) i], i, 0, i == T - 1, nullptr });
+    }
+    process(a, ba, es, 0);
+
+    std::vector<uint8_t> blob(llama_state_seq_get_size(a, 0));
+    if (blob.empty() || llama_state_seq_get_data(a, blob.data(), blob.size(), 0) != blob.size()) {
+        fail("state: llama_state_seq_get_data failed");
+    }
+
+    auto tail = [&](llama_context * ctx, llama_batch_ext * b) {
+        std::vector<float> logits;
+        for (size_t i = 0; i < k_state_tail.size(); ++i) {
+            const auto idx = process(ctx, b, { { k_state_tail[i], T + (llama_pos) i, 0, true, nullptr } }, 0);
+            append_logits(ctx, idx[0], nv, logits);
+        }
+        return logits;
+    };
+    const std::vector<float> cont = tail(a, ba);
+
+    llama_context * bctx = make_ctx(m, s, k_batch_cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
+    llama_batch_ext * bb = llama_batch_ext_init(bctx);
+    if (llama_state_seq_set_data(bctx, blob.data(), blob.size(), 0) == 0) {
+        fail("state: llama_state_seq_set_data failed");
+    }
+    const std::vector<float> restored = tail(bctx, bb);
+    if (!all_finite(cont) || !all_finite(restored)) {
+        fail("state: non-finite logits");
+    }
+    std::printf("  state: restored vs continued, max |logit diff| = %.3g (state blob %zu bytes)\n",
+                max_abs_diff(restored, cont), blob.size());
+
+    const size_t n = k_state_tail.size();
+    q4o::file f;
+    f.add_i32("prompt_tokens", { u64(T) }, k_prompt);
+    f.add_i32("tokens", { u64(n) }, k_state_tail);
+    f.add_i32("positions", { u64(n) }, iota_i32((int) n, T));
+    f.add_f32("logits", { u64(n), u64(nv) }, restored);
+    f.add_f32("logits_continue", { u64(n), u64(nv) }, cont);
+    const int64_t blob_size = (int64_t) blob.size();
+    f.add_i64("state_bytes", {}, &blob_size);
+    add_cfg(f, s, bctx, k_batch_cap, 1);
+
+    llama_batch_ext_free(bb);
+    llama_free(bctx);
+    llama_batch_ext_free(ba);
+    llama_free(a);
+    write_dump(s, "state", f);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// tokenizer cases
+
+bool valid_utf8(const std::string & s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = (unsigned char) s[i];
+        size_t n = 0;
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            i += 1;
+            continue;
+        } else if ((c & 0xe0) == 0xc0) {
+            n = 1;
+            cp = c & 0x1f;
+        } else if ((c & 0xf0) == 0xe0) {
+            n = 2;
+            cp = c & 0x0f;
+        } else if ((c & 0xf8) == 0xf0) {
+            n = 3;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        for (size_t k = 1; k <= n; ++k) {
+            if (i + k >= s.size()) {
+                return false;
+            }
+            const unsigned char cc = (unsigned char) s[i + k];
+            if ((cc & 0xc0) != 0x80) {
+                return false;
+            }
+            cp = (cp << 6) | (cc & 0x3f);
+        }
+        const uint32_t min_cp = n == 1 ? 0x80 : n == 2 ? 0x800 : 0x10000;
+        if (cp < min_cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            return false;
+        }
+        i += n + 1;
+    }
+    return true;
+}
+
+std::string json_str(const std::string & s) {
+    std::string o = "\"";
+    for (const char ch : s) {
+        const unsigned char c = (unsigned char) ch;
+        switch (c) {
+            case '"':  o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n";  break;
+            case '\r': o += "\\r";  break;
+            case '\t': o += "\\t";  break;
+            default:
+                if (c < 0x20 || c == 0x7f) {
+                    char b[8];
+                    std::snprintf(b, sizeof(b), "\\u%04x", c);
+                    o += b;
+                } else {
+                    o += ch;
+                }
+        }
+    }
+    return o + "\"";
+}
+
+std::string hex(const std::string & s) {
+    static const char * d = "0123456789abcdef";
+    std::string o;
+    for (const char ch : s) {
+        const unsigned char c = (unsigned char) ch;
+        o += d[c >> 4];
+        o += d[c & 15];
+    }
+    return o;
+}
+
+std::string json_ids(const std::vector<llama_token> & ids) {
+    std::string o = "[";
+    for (size_t i = 0; i < ids.size(); ++i) {
+        o += (i ? ", " : "") + std::to_string(ids[i]);
+    }
+    return o + "]";
+}
+
+void run_tokenize(const settings & s) {
+    llama_model_params mp = llama_model_default_params();
+    mp.vocab_only = true;
+    llama_model * m = llama_model_load_from_file(s.model.c_str(), mp);
+    if (m == nullptr) {
+        fail("cannot load '%s'", s.model.c_str());
+    }
+    check_fixed_tokens(m);
+    const llama_vocab * vocab = llama_model_get_vocab(m);
+    const int nv = llama_vocab_n_tokens(vocab);
+
+    std::string j = "{\n";
+    j += "  \"format\": \"q4oracle-tokenize-1\",\n";
+    j += "  \"specification\": \"llama.cpp PR #33626 (commit c1ba741d)\",\n";
+    j += "  \"model\": " + json_str(std::filesystem::path(s.model).filename().string()) + ",\n";
+    j += "  \"n_vocab\": " + std::to_string(nv) + ",\n";
+    j += "  \"bos\": " + std::to_string(llama_vocab_bos(vocab)) + ",\n";
+    j += "  \"eos\": " + std::to_string(llama_vocab_eos(vocab)) + ",\n";
+    j += "  \"eot\": " + std::to_string(llama_vocab_eot(vocab)) + ",\n";
+    j += "  \"nl\": " + std::to_string(llama_vocab_nl(vocab)) + ",\n";
+    j += "  \"pad\": " + std::to_string(llama_vocab_pad(vocab)) + ",\n";
+    j += std::string("  \"add_bos\": ") + (llama_vocab_get_add_bos(vocab) ? "true" : "false") + ",\n";
+    j += std::string("  \"add_eos\": ") + (llama_vocab_get_add_eos(vocab) ? "true" : "false") + ",\n";
+
+    std::vector<llama_token> eog;
+    for (llama_token t = 0; t < nv; ++t) {
+        if (llama_vocab_is_eog(vocab, t)) {
+            eog.push_back(t);
+        }
+    }
+    j += "  \"eog_ids\": " + json_ids(eog) + ",\n";
+
+    j += "  \"special_tokens\": [\n";
+    bool first = true;
+    for (llama_token t = 0; t < nv; ++t) {
+        const int attr = (int) llama_vocab_get_attr(vocab, t);
+        if (attr == LLAMA_TOKEN_ATTR_NORMAL) {
+            continue;
+        }
+        const std::string text = llama_vocab_get_text(vocab, t);
+        j += first ? "" : ",\n";
+        first = false;
+        j += "    {\"id\": " + std::to_string(t) + ", \"text\": " + (valid_utf8(text) ? json_str(text) : json_str(hex(text))) +
+             ", \"attr\": " + std::to_string(attr) +
+             ", \"control\": " + (llama_vocab_is_control(vocab, t) ? "true" : "false") +
+             ", \"eog\": " + (llama_vocab_is_eog(vocab, t) ? "true" : "false") + "}";
+    }
+    j += "\n  ],\n";
+
+    j += "  \"cases\": [\n";
+    first = true;
+    int n_cases = 0;
+    auto add_case = [&](const std::string & text, bool add_special, bool parse_special) {
+        const auto ids = tokenize(vocab, text, add_special, parse_special);
+        std::string pieces = "[";
+        for (size_t i = 0; i < ids.size(); ++i) {
+            pieces += (i ? ", " : "") + json_str(hex(piece(vocab, ids[i])));
+        }
+        pieces += "]";
+        const std::string detok = detokenize(vocab, ids, true);
+        const std::string plain = detokenize(vocab, ids, false);
+        j += first ? "" : ",\n";
+        first = false;
+        j += "    {\"text\": " + json_str(text) +
+             ", \"add_special\": " + (add_special ? "true" : "false") +
+             ", \"parse_special\": " + (parse_special ? "true" : "false") +
+             ",\n     \"ids\": " + json_ids(ids) +
+             ",\n     \"pieces_hex\": " + pieces +
+             ",\n     \"detok\": " + (valid_utf8(detok) ? json_str(detok) : "null") +
+             ", \"detok_hex\": " + json_str(hex(detok)) +
+             ",\n     \"detok_no_special\": " + (valid_utf8(plain) ? json_str(plain) : "null") +
+             ", \"detok_no_special_hex\": " + json_str(hex(plain)) + "}";
+        n_cases++;
+    };
+    for (const char * t : k_tok_texts) {
+        add_case(t, false, false);
+        add_case(t, false, true);
+    }
+    int n_add = 0;
+    for (const char * t : k_tok_texts) {
+        if (n_add == k_tok_add_special_cases) {
+            break;
+        }
+        if (std::strlen(t) > 1) {
+            add_case(t, true, true);
+            n_add++;
+        }
+    }
+    add_case(k_prompt_text, false, true);
+    j += "\n  ]\n}\n";
+
+    std::FILE * fp = std::fopen(s.tokenize_out.c_str(), "wb");
+    if (fp == nullptr) {
+        fail("cannot write '%s'", s.tokenize_out.c_str());
+    }
+    const bool ok = std::fwrite(j.data(), 1, j.size(), fp) == j.size();
+    if (std::fclose(fp) != 0 || !ok) {
+        fail("write error on '%s'", s.tokenize_out.c_str());
+    }
+    std::printf("wrote %s (%d cases, %zu eog ids)\n", s.tokenize_out.c_str(), n_cases, eog.size());
+    llama_model_free(m);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+void print_model(const llama_model * m) {
+    char desc[256];
+    llama_model_desc(m, desc, sizeof(desc));
+    std::printf("model: %s; %d layers + %d MTP, n_embd_out %d, n_vocab %d\n", desc, llama_model_n_layer(m),
+                llama_model_n_layer_nextn(m), llama_model_n_embd_out(m), n_vocab_of(m));
+}
+
+bool has_run(const settings & s, const char * r) {
+    return std::find(s.runs.begin(), s.runs.end(), r) != s.runs.end();
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    settings s = parse_args(argc, argv);
+
+    // a quantised cache keeps llama.cpp's default rotation; otherwise the switch is inert, but pinned
+    if (!ggml_is_quantized(s.kv)) {
+#ifdef _WIN32
+        _putenv_s("LLAMA_ATTN_ROT_DISABLE", "1");
+#else
+        setenv("LLAMA_ATTN_ROT_DISABLE", "1", 1);
+#endif
+    }
+
+    llama_log_set(log_cb, nullptr);
+    llama_backend_init();
+    std::printf("system: %s\n", llama_print_system_info());
+
+    if (!s.tokenize_out.empty()) {
+        run_tokenize(s);
+        if (s.out.empty() && !s.smoke) {
+            llama_backend_free();
+            return 0;
+        }
+    }
+
+    llama_model * m = load_model(s, false);
+    print_model(m);
+    check_fixed_tokens(m);
+
+    if (s.smoke) {
+        const std::vector<float> l = batch_logits(s, m, nullptr);
+        const int nv = n_vocab_of(m);
+        if (!all_finite(l)) {
+            fail("smoke: non-finite logits");
+        }
+        std::printf("smoke: %zu tokens decoded in one ubatch, logits finite, argmax at the last position %d\n",
+                    k_prompt.size(), argmax(l.data() + (k_prompt.size() - 1) * (size_t) nv, nv));
+        if (s.out.empty()) {
+            llama_model_free(m);
+            llama_backend_free();
+            return 0;
+        }
+    }
+
+    std::vector<float> ref;
+    if (has_run(s, "batch") || has_run(s, "seq2") || has_run(s, "mtp") || has_run(s, "decode") || has_run(s, "chunked")) {
+        if (has_run(s, "batch")) {
+            run_batch(s, m, ref);
+        } else {
+            ref = batch_logits(s, m, nullptr);
+        }
+    }
+    if (has_run(s, "decode")) {
+        const auto l = run_decode(s, m);
+        std::printf("  decode vs batch, max |logit diff| = %.3g\n", max_abs_diff(l, ref));
+    }
+    if (has_run(s, "chunked")) {
+        const auto l = run_chunked(s, m);
+        std::printf("  chunked vs batch, max |logit diff| = %.3g\n", max_abs_diff(l, ref));
+    }
+    if (has_run(s, "seq2")) {
+        run_seq2(s, m, ref);
+    }
+    if (has_run(s, "state")) {
+        run_state(s, m);
+    }
+    llama_model_free(m);
+
+    if (has_run(s, "mtp")) {
+        run_mtp(s, ref);
+    }
+
+    llama_backend_free();
+    return 0;
+}
