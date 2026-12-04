@@ -1687,6 +1687,20 @@ __device__ __forceinline__ void a_frags(const __half* A, int mt, int s, int lane
     a[3] = *reinterpret_cast<const uint32_t*>(p + 8 * AP + 8);
 }
 
+// a_frags by one ldmatrix.x4 (sm_75+: the tensor-core kernels' only): lanes 0-15 the m-tile's rows at column 0 of the
+// slice, 16-31 at column 8 - matrices 0..3 are a[0..3]'s, the same values
+__device__ __forceinline__ void a_frags_ldm(const __half* A, int mt, int s, int lane, uint32_t* a, int pitch = AP) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const __half* p = A + (mt * 16 + (lane & 15)) * pitch + s * 16 + (lane >> 4) * 8;
+    const uint32_t addr = (uint32_t) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                 : "r"(addr));
+#else
+    a_frags(A, mt, s, lane, a);
+#endif
+}
+
 // acc (this warp's 16 columns of the block's BM rows) -> T[BM][128] F32
 template <int MTt>
 __device__ __forceinline__ void store_acc(const float (&acc)[MTt][2][4], float* T) {
@@ -1767,6 +1781,10 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     const uint16_t* svh = (const uint16_t*) (blob + a.svh[0]);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float acc[MT][2][4] = {};
+    // (4-bit tiles: a lane's word of the warp's tile in a register, the next slice's loaded while this one runs, the
+    //  word before it from the lane before - frag8's words without the stage; the same states)
+    uint32_t wn = 0u;
+    if constexpr (K2 == 8) wn = tr[(size_t) (g * 8 + warp) * W + lane];
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
         if (a.xa[0] != nullptr) load_a_pre<BMt>(a.xa[0], a.k, r0, nrows, k0, A);
@@ -1775,16 +1793,24 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
             const int ks = k0 / 16 + s;
-            const uint32_t* src = tr + ((size_t) ks * a.ld[0] + g * 8 + warp) * W;
-            __syncwarp();
-            for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
-            __syncwarp();
             uint32_t b[4];
-            tile_frags<K2, cb>(stage[warp], lane, b);
+            if constexpr (K2 == 8) {
+                const uint32_t wc = wn;
+                if (ks + 1 < a.k / 16) wn = tr[((size_t) (ks + 1) * a.ld[0] + g * 8 + warp) * W + lane];
+                uint32_t st[8];
+                states4(__shfl_sync(0xffffffffu, wc, (lane + 31) & 31), wc, st);
+                decode_states<cb>(st, b);
+            } else {
+                const uint32_t* src = tr + ((size_t) ks * a.ld[0] + g * 8 + warp) * W;
+                __syncwarp();
+                for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
+                __syncwarp();
+                tile_frags<K2, cb>(stage[warp], lane, b);
+            }
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 uint32_t af[4];
-                a_frags(A, mt, s, lane, af);
+                a_frags_ldm(A, mt, s, lane, af);
                 mma16816(acc[mt][0], af, b[0], b[1]);
                 mma16816(acc[mt][1], af, b[2], b[3]);
             }
@@ -1824,6 +1850,9 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     const uint8_t* blob = a.eptr != nullptr ? (const uint8_t*) a.eptr[e] : a.wbase + (size_t) e * a.stride;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float acc[2][MT][2][4] = {};
+    uint32_t wn[2] = {0u, 0u};   // (4-bit tiles: as gemm_kernel's, a word a matrix)
+    if constexpr (K2 == 8)
+        for (int m = 0; m < 2; ++m) wn[m] = ((const uint32_t*) (blob + a.tr[m]))[(size_t) (g * 8 + warp) * W + lane];
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
         for (int m = 0; m < 2; ++m) {
@@ -1836,16 +1865,25 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
             const int ks = k0 / 16 + s;
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
-                const uint32_t* src = (const uint32_t*) (blob + a.tr[m]) + ((size_t) ks * a.ld[m] + g * 8 + warp) * W;
-                __syncwarp();
-                for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
-                __syncwarp();
                 uint32_t b[4];
-                tile_frags<K2, cb>(stage[warp], lane, b);
+                if constexpr (K2 == 8) {
+                    const uint32_t wc = wn[m];
+                    if (ks + 1 < a.k / 16)
+                        wn[m] = ((const uint32_t*) (blob + a.tr[m]))[((size_t) (ks + 1) * a.ld[m] + g * 8 + warp) * W + lane];
+                    uint32_t st[8];
+                    states4(__shfl_sync(0xffffffffu, wc, (lane + 31) & 31), wc, st);
+                    decode_states<cb>(st, b);
+                } else {
+                    const uint32_t* src = (const uint32_t*) (blob + a.tr[m]) + ((size_t) ks * a.ld[m] + g * 8 + warp) * W;
+                    __syncwarp();
+                    for (int i = lane; i < W; i += 32) stage[warp][i] = src[i];
+                    __syncwarp();
+                    tile_frags<K2, cb>(stage[warp], lane, b);
+                }
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     uint32_t af[4];
-                    a_frags(A[m], mt, s, lane, af);
+                    a_frags_ldm(A[m], mt, s, lane, af);
                     mma16816(acc[m][mt][0], af, b[0], b[1]);
                     mma16816(acc[m][mt][1], af, b[2], b[3]);
                 }
