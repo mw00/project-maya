@@ -63,6 +63,22 @@ ANTHROPIC_TOOLS = [{"name": WEATHER_FN["name"], "description": WEATHER_FN["descr
 W = None                                 # the module's engine and server (setUpModule)
 
 
+def sse_events(text: str) -> list:
+    """Server-sent events as (event name, data) pairs, in order: the data is JSON, or the string "[DONE]". Comment
+    lines (": keep-alive") and blocks without data are no events."""
+    events = []
+    for chunk in text.replace("\r\n", "\n").split("\n\n"):
+        fields = {}
+        for row in chunk.splitlines():
+            key, sep, value = row.partition(": ")
+            if sep and key in ("event", "data"):
+                fields[key] = value
+        if "data" in fields:
+            payload = fields["data"]
+            events.append((fields.get("event", ""), payload if payload == "[DONE]" else json.loads(payload)))
+    return events
+
+
 def engine_client():
     """The server's engine client - the class that writes the GEN line and the control lines - found by what it does."""
     from serve import server
@@ -285,16 +301,7 @@ class _Api(unittest.TestCase):
         start = len(W.calls)
         code, kind, raw = self.call(path, {**body, "stream": True})
         self.assertEqual((code, kind), (200, "text/event-stream"), raw[:500])
-        out = []
-        for block in raw.decode("utf-8").replace("\r\n", "\n").split("\n\n"):
-            name, data = "", None
-            for line in block.split("\n"):
-                if line.startswith("event: "):
-                    name = line[7:]
-                elif line.startswith("data: "):
-                    data = line[6:] if line[6:] == "[DONE]" else json.loads(line[6:])
-            if data is not None:
-                out.append((name, data))
+        out = sse_events(raw.decode("utf-8"))
         return out, self.calls_since(start, n)
 
     def chat(self, body: dict, n: int = 1):
