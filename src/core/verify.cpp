@@ -167,7 +167,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (le_ < 0) le_ = g.n_layers;
     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
-        (le_ < g.n_layers && hand_out_ == nullptr)) {
+        (le_ < g.n_layers && hand_out_ == nullptr) || !ss.qsa_range.covers(qsa_stage_range(g, lb_, le_))) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
@@ -500,7 +500,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
-                const QsaState& st = ss.qsa_states[qi];
+                const QsaState& st = ss.qsa_at(qi);
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -949,7 +949,7 @@ bool Verifier::capture_commit(std::string& err) {
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_);
                 ++gdn_index;
             } else {
-                const QsaState& st = ss.qsa_states[qsa_index];
+                const QsaState& st = ss.qsa_at(qsa_index);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);

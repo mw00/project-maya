@@ -544,7 +544,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, bool reuse_staging) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -613,12 +613,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
-    if (cudaHostAlloc((void**) &st.host_step, maya::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
+    if (!reuse_staging &&
+        (cudaHostAlloc((void**) &st.host_step, maya::kernels::qsa_step_bytes() + sizeof(int32_t),
+                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+         cudaHostAlloc((void**) &st.host_pos, (size_t) s.n_head * 4,
+                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)) {
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
+    if (!st.host_step || !st.host_pos) return 0;
     st.host_step[maya::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = maya::kernels::KvHostPools{};
@@ -651,6 +653,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
     }
+    // Legacy streamed MTP interprets a zero byte count as a pin failure. Only the compact
+    // rebuild propagates transfer/sync errors; ordinary init still issues every operation.
+    auto rebuild_failed = [reuse_staging](cudaError_t status) { return reuse_staging && status != cudaSuccess; };
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
@@ -658,22 +663,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         maya::kernels::build_rope_table((int) s.n_rot, g.rope_freq_base, (int) max_cells,
                                           hc.data(), hs.data());
-        cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        if (rebuild_failed(cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice)) ||
+            rebuild_failed(cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice))) return 0;
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
     if (p.mode == 0) {
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+        if (rebuild_failed(cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice))) return 0;
     } else if (p.mode == 1) {
         maya::kernels::kv_stream_reset(st.map, nullptr);
     } else {
         maya::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
-    cudaDeviceSynchronize();
-    return c.used;
+    return rebuild_failed(cudaDeviceSynchronize()) ? 0 : c.used;
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {

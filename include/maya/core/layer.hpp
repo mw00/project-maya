@@ -295,8 +295,9 @@ inline int qsa_kv_format(const QsaState& st) {
     }
     return st.kv_q4 ? maya::kernels::kKvQ4 : st.kv_int8 ? maya::kernels::kKvInt8 : maya::kernels::kKvF16;
 }
+/// `reuse_staging` is only for re-carving an initialized resident state with the same geometry before capture.
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0, bool reuse_staging = false);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 maya::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

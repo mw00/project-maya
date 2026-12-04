@@ -701,6 +701,7 @@ struct GpuStage {
     maya::core::NativeDense dense;
     maya::core::NativeHead head;
     maya::core::SessionState ss;
+    void* session_arena = nullptr;
     cudaStream_t stream = nullptr;
     maya::core::ExpertCache cache;
     std::vector<std::pair<int32_t, int32_t>> profile;   ///< its layers' share of the profile, hottest first
@@ -901,11 +902,11 @@ bool checkpoint_save(ConvCheckpoint& c, const maya::core::SessionState& ss, cons
     const ConvStateSizes z = conv_state_sizes(g);
     c.gdn.resize(z.gdn);
     c.ple.resize(ss.ple_hist != nullptr ? z.ple : 0);
-    c.tails.resize(z.tail * (size_t) g.n_qsa_layers());
+    c.tails.resize(z.tail * (size_t) ss.qsa_range.count);
     if (cudaMemcpy(c.gdn.data(), ss.gdn_state, z.gdn, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
     if (!c.ple.empty() && cudaMemcpy(c.ple.data(), ss.ple_hist, z.ple, cudaMemcpyDeviceToHost) != cudaSuccess)
         return false;
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+    for (int64_t i = 0; i < ss.qsa_range.count; ++i)
         if (cudaMemcpy(c.tails.data() + (size_t) i * z.tail, ss.qsa_states[i].idx_tail, z.tail, cudaMemcpyDeviceToHost) !=
             cudaSuccess)
             return false;
@@ -915,11 +916,11 @@ bool checkpoint_save(ConvCheckpoint& c, const maya::core::SessionState& ss, cons
 /// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
 bool checkpoint_restore(const ConvCheckpoint& c, maya::core::SessionState& ss, const maya::core::ModelGeometry& g) {
     const ConvStateSizes z = conv_state_sizes(g);
-    if (c.gdn.size() != z.gdn || c.tails.size() != z.tail * (size_t) g.n_qsa_layers()) return false;
+    if (c.gdn.size() != z.gdn || c.tails.size() != z.tail * (size_t) ss.qsa_range.count) return false;
     if (cudaMemcpy(ss.gdn_state, c.gdn.data(), z.gdn, cudaMemcpyHostToDevice) != cudaSuccess) return false;
     if (!c.ple.empty() && cudaMemcpy(ss.ple_hist, c.ple.data(), z.ple, cudaMemcpyHostToDevice) != cudaSuccess)
         return false;
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+    for (int64_t i = 0; i < ss.qsa_range.count; ++i)
         if (cudaMemcpy(ss.qsa_states[i].idx_tail, c.tails.data() + (size_t) i * z.tail, z.tail, cudaMemcpyHostToDevice) !=
             cudaSuccess)
             return false;
@@ -5693,9 +5694,8 @@ int main(int argc, char** argv) {
                          err.c_str());
             return 1;
         }
-        void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, maya::core::session_bytes(g, o.max_context, K)) != cudaSuccess ||
-            maya::core::session_init(g, o.max_context, K, sbuf_s, st.ss) == 0 ||
+        if (cudaMalloc(&st.session_arena, maya::core::session_bytes(g, o.max_context, K)) != cudaSuccess ||
+            maya::core::session_init(g, o.max_context, K, st.session_arena, st.ss) == 0 ||
             cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -6015,6 +6015,55 @@ int main(int argc, char** argv) {
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
         }
     }
+#if !defined(MAYA_USE_HIP)
+    const char* stage_qsa = std::getenv("MAYA_QWEN_STAGE_QSA");
+    const bool whole_session = o.no_capture || o.no_pool || o.graph_only || o.gpu_only_full || o.gpu_stages ||
+        o.stage_timing || !o.dump_layers.empty() || !o.dump_halves.empty() || std::getenv("MAYA_STATE_HASH");
+    const bool stage_only = native_pack && o.serve && o.spec >= 2 && !o.mtp.empty() && o.prefill_chunk > 0 &&
+        split_at.size() == 1 && !whole_session &&
+        std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int slots) { return slots != 0; });
+    if (maya::core::use_stage_qsa(stage_qsa, stages.size(), o.kv, o.kv_resident, std::getenv("MAYA_GLM_SEQS"), stage_only)) {
+        // Both full allocations were live for stage_room/predict. The released bytes become
+        // available to the expert caches below, after the split is fixed and before capture.
+        const uint64_t full = maya::core::session_bytes(g, o.max_context, K);
+        auto compact = [&](int dev, int64_t begin, int64_t end, void*& base, maya::core::SessionState& session,
+                           maya::core::QsaState* draft, maya::core::QsaStageCleanup& cleanup) {
+            const maya::core::OnDevice on(dev);
+            int current = -1;
+            if (cudaGetDevice(&current) != cudaSuccess || current != dev) {
+                std::fprintf(stderr, "maya generate: stage QSA: cannot select CUDA%d\n", dev);
+                return false;
+            }
+            const auto range = maya::core::qsa_stage_range(g, begin, end);
+            const uint64_t bytes = maya::core::session_compact_qsa(g, range, base, session, draft, cleanup, err);
+            if (!bytes) {
+                if (!cleanup.release(err)) err += "; cleanup incomplete at startup abort";
+                std::fprintf(stderr, "maya generate: stage QSA: CUDA%d: %s\n", dev, err.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "maya generate: stage QSA: CUDA%d layers [%lld,%lld), QSA [%lld,%lld); session %llu -> %llu bytes\n",
+                         dev, (long long) begin, (long long) end, (long long) range.first, (long long) (range.first + range.count),
+                         (unsigned long long) full, (unsigned long long) bytes);
+            return true;
+        };
+        maya::core::QsaStageCleanup primary(0), later(last_st->dev);
+        if (!compact(0, 0, last_st->lb, sbuf, ss, nullptr, primary)) return 1;
+        if (!compact(last_st->dev, last_st->lb, last_st->le, last_st->session_arena, last_st->ss,
+                     &mtp.kv_state_rw(), later)) {
+            if (ss.qsa_range.count < g.n_qsa_layers()) {
+                primary.detach(sbuf, ss, nullptr);
+                std::string cleanup_err;
+                if (!primary.release(cleanup_err)) {
+                    if (!primary.release(cleanup_err)) cleanup_err += "; cleanup incomplete at startup abort";
+                    std::fprintf(stderr, "maya generate: stage QSA: CUDA0: %s\n", cleanup_err.c_str());
+                }
+            }
+            return 1;
+        }
+    } else if (stage_qsa && std::strcmp(stage_qsa, "1") == 0) {
+        std::fprintf(stderr, "maya generate: stage QSA: keeping full sessions for this configuration\n");
+    }
+#endif
     // THE HEAD BEFORE THE CACHE.  The expert cache takes what is free minus the reserve, so everything allocated
     // after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after it and ate most of
     // the 700 MiB: 128K IQ3_S ended with 30 MiB free, the driver paged, and a request stalled for good at its first
