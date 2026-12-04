@@ -178,6 +178,45 @@ def pack_of(cfg: dict) -> Path | None:
     return Path(p) if p else None
 
 
+def ik2_size(cfg: dict) -> str:
+    """tools/ik2_fit.py's size of an Inkling 2 config: "mini" (Inkling-2-Mini) or "small" / "small-iq1s"
+    (Inkling-2-Small's IQ2_XXS-mix / IQ1_S-mix)."""
+    if maya_quants.is_ik2_mini(cfg):
+        return "mini"
+    return "small-iq1s" if maya_quants.config_key(cfg) == maya_quants.IK2_SMALL_IQ1S else "small"
+
+
+# (Inkling-2-Small's own lines on its card; Inkling-2-Mini's are the page's own - web/models.js)
+IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the first holds the dense weights, the "
+                      "cache and every prompt, each further one more of the experts): NVIDIA 12 GB or more, AMD 12 GB "
+                      "or more (one GPU), the experts that do not fit stay in RAM (about 150 GB of VRAM and RAM "
+                      "together, 130 GB for its IQ1_S-mix), or a Ryzen AI Max APU with 192 GB.")
+
+
+def ik2_max_gpus(cfg: dict) -> int:
+    """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
+    engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
+    if ik2_size(cfg) == "mini":
+        return 2
+    return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
+
+
+def ik2_small_verdicts(cfg: dict, vram: float, ctxs) -> dict | None:
+    """Inkling-2-Small's setup verdict (tools/ik2_fit.verdict_gpus: [word, line]) for each cache format and context on
+    the config's cards and this PC's RAM - the Models page's line where the model does not all sit on the card (RAM short
+    names the RAM; two or more cards count their experts).  None where the card is not known."""
+    if not vram:
+        return None
+    ids = gpus_of(cfg) or [0]
+    hip = cfg.get("backend") == "hip"
+    cards = {g.get("index"): float(g.get("vram_gb") or 0) for g in machine_gpus("hip" if hip else "cuda")}
+    vrams = [vram] + [cards.get(i) or vram for i in ids[1:]] if not hip else [vram]
+    ram, apu = hy4_ram_gb() or 0.0, ik2_apu(cfg)
+    z = ik2_size(cfg)                                  # (its file set's figures: IQ2_XXS-mix or IQ1_S-mix)
+    return {kv: {str(c): list(IK2F.verdict(vram, ram, c, kv, apu, z) if len(vrams) == 1 or apu else
+                              IK2F.verdict_gpus(vrams, ram, c, kv, z)) for c in ctxs} for kv in IK2F.KV_BYTES}
+
+
 def ik2_vram_gb(cfg: dict) -> float:
     """The VRAM of the card an Inkling 2 config runs on (its first "gpu"), as the setup reads it; 0 when not known.
     (AMD: a Ryzen AI Max APU's memory is the RAM - the larger figure, less the max(8 GB, 10%) kept free, as the
@@ -467,6 +506,8 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
+    if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
+        return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
         # (drafting: auto - measured once on this PC; the drafter by hand where the setup downloaded it; none)
         ctx = int(flag(cfg.get("args") or [], "--max-context") or 0)
@@ -474,7 +515,8 @@ def _choices(cfg: dict) -> dict:
         off = IK2F.drafting_off_reason((card or {}).get("arch"), ik2_vram_gb(cfg), ctx or IK2F.CONTEXTS[0],
                                        (cfg.get("env") or {}).get("IK2_KV") or IK2F.DEFAULT_KV,
                                        cfg.get("backend") == "hip", ik2_apu(cfg),
-                                       len(gpus_of(cfg) or []) == 2)   # (two cards: the split drafts, measured)
+                                       len(gpus_of(cfg) or []) == 2,   # (two cards: the split drafts, measured)
+                                       ik2_size(cfg))
         return {"draft": ["none"] if off else
                 ["auto"] + (["dspark"] if flag(cfg.get("args") or [], "--draft") else []) + ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")), "kv": list(IK2F.KV_BYTES)}
@@ -486,6 +528,8 @@ def _choices(cfg: dict) -> dict:
         # and what its engine serves today - KV streaming, answers at once decoded together (glm_dsa_product)
         return {"draft": ["mtp"], "images": False, "text_only": True, "dflash2": False,
                 "kv_streaming": G53.kv_streaming_taken(), "batched": G53.BATCHED_ROWS}
+    if cfg.get("backend") == "intel":                  # (GLM-5.3-Flash on Intel: plain decoding, text only for now)
+        return {"draft": ["none"], "images": False}
     f = dflash_file(cfg)
     return {"draft": ["mtp", "dflash2"] if f is not None else ["mtp"],
             "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
@@ -561,6 +605,8 @@ def settings_of(cfg: dict) -> dict:
                parallel=_int(flag(args, "--parallel"), 1), draft="dflash2" if flag(args, "--dflash") else "mtp",
                expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                kv_streaming=glm_streams(cfg), kv_resident=_int(flag(args, "--kv-resident")))
+    if cfg.get("backend") == "intel":                  # (the Intel engine decodes without a drafter for now)
+        out["draft"] = "none"
     if not G53.kv_streaming_taken() and G53.config_is_glm_dsa(cfg):   # (the gate closed: apply() writes it off)
         out.update(kv_streaming=False, kv_resident=None)
     return out
@@ -818,10 +864,13 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--cpu-threads", ct) if ct else args
     elif fam == "ik2":
         # (maya-ik2: --max-context above; one GPU or two - --gpus 2, the split; the cache's format, IK2_KV)
-        if len(set(gpus)) not in (1, 2):
-            raise ValueError("GPUs: Inkling 2 Mini runs on one or two GPUs for now - pick one or two")
+        most = ik2_max_gpus(cfg)                       # (Inkling-2-Mini: two; Small: what its engine takes)
+        if not 1 <= len(set(gpus)) <= most:
+            raise ValueError(f"GPUs: {IK2F.size(ik2_size(cfg))['name']} runs on one or two GPUs for now - pick one "
+                             "or two" if most == 2 else f"GPUs: {IK2F.size(ik2_size(cfg))['name']} runs on one to "
+                             f"{most} GPUs - pick up to {most}")
         if gpus != gpus_of(cfg):
-            args = set_flag(args, "--gpus", "2") if len(set(gpus)) == 2 else drop_flag(args, "--gpus")
+            args = set_flag(args, "--gpus", str(len(set(gpus)))) if len(set(gpus)) >= 2 else drop_flag(args, "--gpus")
         # (the KV cache setting; IK2_KV typed into the variables by hand where the setting itself was not sent)
         kv = str(settings.get("kv") or clean.get("IK2_KV") or s.get("kv") or IK2F.DEFAULT_KV).lower()
         kv = {"fp16": "f16", "e4m3": "fp8"}.get(kv, kv)
@@ -931,9 +980,12 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         dsa = G53.config_is_glm_dsa(cfg)                # GLM-5.3 (744B): what its engine takes (choices)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        if cfg.get("backend") == "intel" and par > 1:
+            raise ValueError("Answers at once: on Intel GPUs this model answers one request at a time for now")
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
-            raise ValueError("Drafting: GLM-5.3 drafts with its own MTP (NextN) block" if dsa else
+            raise ValueError("Drafting: not on Intel GPUs yet (plain decoding)" if cfg.get("backend") == "intel" else
+                             "Drafting: GLM-5.3 drafts with its own MTP (NextN) block" if dsa else
                              "Drafting: the DFlash2 drafter is not on this PC (the setup's --draft dflash2 downloads "
                              "it)" if s.get("draft") == "dflash2" else "Drafting: MTP or DFlash2")
         if s["draft"] == "dflash2":
@@ -1103,9 +1155,14 @@ def describe(path: Path, running: str | None) -> dict:
         #  page says where the engine would run its slower path)
         vram = ik2_vram_gb(cfg)
         ctxs = sorted({*IK2F.CONTEXTS, int(cur.get("context") or 0)} - {0})
-        own.update(ik2_fit={kv: {str(c): {k: v for k, v in IK2F.plan(vram, c, kv, ik2_apu(cfg)).items() if k != "need_gib"}
+        size = ik2_size(cfg)
+        own.update(ik2_fit={kv: {str(c): {k: v for k, v in IK2F.plan(vram, c, kv, ik2_apu(cfg), size).items()
+                                          if k != "need_gib"}
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
+        if size != "mini":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
+            own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
+                       ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
     elif family(cfg) == "ling":
         gpus_cfg = gpus_of(cfg) or [0]
         cards = [g for g in machine_gpus("cuda") if g.get("index") in gpus_cfg]
@@ -1519,7 +1576,8 @@ def machine_gpus(backend: str = "cuda") -> list:
     found = []
     try:
         import setup as SU                              # (the project's setup.py: nvidia-smi / the KFD topology)
-        raw = SU.amd_gpus() if backend == "hip" else SU.gpus()
+        raw = SU.amd_gpus() if backend == "hip" else \
+            [g for g in SU.intel_gpus() if g.get("discrete")] if backend == "intel" else SU.gpus()
         # (an AMD card keeps what says so: maya.py's hy4_usable_gib counts its memory another way - a unified-memory
         #  APU's is the PC's)
         found = [{"index": int(g["index"]), "name": g.get("name"), "vram_gb": g.get("vram_gb"),

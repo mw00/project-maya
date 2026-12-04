@@ -9,6 +9,12 @@ export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "
 export const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–"
   : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
 export const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
+// a token count in three figures: 96400 -> "96.4K", 1104000 -> "1.10M" (Settings > Token usage; the exact one in its title)
+export const cfmt = (n) => {
+  if (n == null || Number.isNaN(n)) return "–";
+  const [v, u] = n >= 999.5e6 ? [n / 1e9, "B"] : n >= 999.5e3 ? [n / 1e6, "M"] : n >= 1e3 ? [n / 1e3, "K"] : [n, ""];
+  return u ? `${fmt(v, v < 10 ? 2 : v < 100 ? 1 : 0)}${u}` : fmt(n);
+};
 // a context size: 32768 -> "32K", 1048576 -> "1M" (powers of two), else like kfmt
 export const ctxfmt = (n) => (n && n % 1048576 === 0 ? `${fmt(n / 1048576)}M` : n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 // a token count as the context meter shows it (128K = 131,072)

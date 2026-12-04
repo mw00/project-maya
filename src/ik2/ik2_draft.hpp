@@ -63,7 +63,19 @@ struct Noise {
     float inv_temp = 0.0f, cap = 30.0f;
 };
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals = kBlock - 1, const Noise* noise = nullptr);
+             int* out, int proposals = kBlock - 1, const Noise* noise = nullptr, float* conf_out = nullptr);
+/// The last propose()'s block again from its draft t0 on (1 .. its proposals - 1), tok the token really taken at
+/// the position of draft t0 - 1: out[t0 ..] and conf_out[t0 ..] the Markov head's drafts after it and their
+/// probabilities - the block's hidden rows and base logits as they are, so the head's few launches instead of the
+/// drafter's step.  The drafts before t0 must be the tokens taken (or redrafted the same way).  False: not this
+/// drafter (no int8 fold, IK2_DRAFT_REUSE=0) - a new propose() then.
+bool redraft(Drafter* d, int t0, int tok, int* out, float* conf_out);
+/// propose's conf_out is the drafter's probability of each draft (the int8 fold, IK2_DRAFT_CONF not 0), else -1.
+bool gives_conf(const Drafter* d);
+/// Before fold(): the drafts among these n tokens only (n a multiple of 32 taken; the head as FP16 rows) -
+/// a step then reads n rows of the head instead of the vocabulary's.  vocab_size: the tokens in use (0: all).
+void set_vocab(Drafter* d, const int* ids, int n);
+int vocab_size(const Drafter* d);
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);
@@ -76,5 +88,8 @@ size_t bytes(const Drafter* d);
 /// cache).  Synchronous.
 void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out);
 void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in);
+// rows 0 .. pos - 1 out of a context saved at `saved` >= pos: a window's rows no longer in it at `saved` stay as they
+// are (the drafts only worse there)
+void load_context_prefix(Drafter* d, int saved, int pos, const std::vector<uint8_t>& in);
 
 }  // namespace ik2::draft

@@ -86,6 +86,7 @@ struct Options {
     double pin_ram_gib = -1.0;       // < 0: derive from host available RAM; 0: off; > 0: explicit cap in GiB
     double ram_cap_gib = -1.0;       // < 0: auto (avail - 8 GiB); >= 0: cap RAM expert tier (remainder goes to NVMe SSD)
     std::vector<int> gpus = {0};     // CUDA device ordinals (layer split when size > 1)
+    std::vector<int> layer_split;    // optional per-GPU layer counts summing to n_layers (empty = even MoE split)
     bool auto_sort_gpus = true;      // sort GPUs non-display & larger VRAM first by default (--no-auto-sort-gpus opts out)
     OffloadMode offload = OffloadMode::kAuto;
     int mix_k_gpu = 1;               // in kMix mode, max misses fetched on GPU per layer
@@ -363,6 +364,7 @@ private:
         float* d_top_pair = nullptr;
         float* h_top_pair = nullptr;
         hy4::k::FetchScratch fxs;
+        size_t stage_bytes = 0;   // fxs.stage's size: fxs.n_stage blobs of the largest trunk expert (see stage_for)
         int* h_step = nullptr;
         int* h_ids = nullptr;
         float* h_w = nullptr;
@@ -510,6 +512,7 @@ private:
     void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
     void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr);
+    hy4::k::FetchScratch stage_for(const Gpu& gp, const Layer& l) const;
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
 
     void gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32);

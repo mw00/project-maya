@@ -82,6 +82,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <algorithm>
 #include <iostream>
@@ -1052,10 +1053,10 @@ double probe_pcie_h2d_gbps() {
 // penalties too (#273): the request's history (its prompt, then what it wrote) rides in
 // SamplerParams::host_history, and every pick counts its last penalty_last_n tokens
 // (Glm5Model::pick_tokens; a verify window's row t: those, then the drafts before it).
-// The stop set is GLM's own, from the GGUF metadata (the ids llama.cpp marks EOG): 154820
-// <|endoftext|> (eos), 154827 <|user|> (eot, the assistant yields the floor) and 154829 <|observation|> (a tool
-// call waits for its result); --eos-ids
-// overrides it.  Serve stops on them by default; non-serve stops only when asked (--stop-eos or
+// The stop set is GLM's own: 154820 <|endoftext|> (eos), 154827 <|user|> (eot, the assistant yields the floor) and
+// 154829 <|observation|> (a tool call waits for its result).  MAYA_GLM_ROLE_STOP=1 (opt-in) also stops on 154826
+// <|system|> and 154828 <|assistant|> (a next-turn boundary some answers emit after they are complete, then a second
+// reasoning cycle); --eos-ids overrides it.  Serve stops on them by default; non-serve stops only when asked (--stop-eos or
 // --eos-ids), like the qwen path.
 // a variable of this process's environment (the GLM model reads its switches from there)
 static void set_env(const char* k, const char* v) {
@@ -1189,7 +1190,16 @@ static int glm_pack_generate(const Options& o) {
     sp.temperature = o.temperature;
     sp.seed = o.seed;
 
-    const std::vector<int64_t> glm_eos = {154820, 154827, 154829};
+    const bool glm_role_stop = [] {
+        const char* v = std::getenv("MAYA_GLM_ROLE_STOP");
+        if (v == nullptr || v[0] == '\0') return false;
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        return s == "1" || s == "true" || s == "on" || s == "yes";
+    }();
+    const std::vector<int64_t> glm_eos = glm_role_stop
+        ? std::vector<int64_t>{154820, 154826, 154827, 154828, 154829}
+        : std::vector<int64_t>{154820, 154827, 154829};
     const std::vector<int64_t>& eos = o.eos_given ? o.eos_ids : glm_eos;
     // MAYA_GLM_KL_DUMP=<file>,<n> (a test of the K/V cache formats): --tokens-file's tokens teacher-forced - all but
     // the last n through the prompt path, those n one at a time through the decode - and the logits after each of the
@@ -1712,8 +1722,9 @@ static int glm_pack_generate(const Options& o) {
     // tokens - only where at least 512 fresh tokens lie before.  A prompt that leaves the conversation before the
     // snapshot's position - an edited or replaced last message, another chat with the same system prompt and tools, a
     // client that rewrote an older turn - restores the longest checkpoint it starts with and reads only the rest,
-    // where it read everything from token 0.  Text prompts only; MAYA_GLM_NO_REUSE turns it off with the rest of the
-    // reuse.  SEVERAL CONVERSATIONS AT ONCE (MAYA_GLM_SEQS > 1) keep them only with MAYA_GLM_MULTI_CKPTS=1 (#711):
+    // where it read everything from token 0.  A checkpoint of a conversation with pictures is matched only by a prompt
+    // with the same pictures at the same places (its img hash, the snapshot's rule); MAYA_GLM_NO_REUSE turns it off
+    // with the rest of the reuse.  SEVERAL CONVERSATIONS AT ONCE (MAYA_GLM_SEQS > 1) keep them only with MAYA_GLM_MULTI_CKPTS=1 (#711):
     // each context then has checkpoints of its own conversation.  The model's checkpoint slots are host buffers that
     // take whichever sequence is bound when one is written, and a checkpoint is good only for the sequence whose DSA
     // rows it stood on, so context c owns the slots [c * ckpt_max, (c + 1) * ckpt_max): its list goes in and out with
@@ -1723,6 +1734,9 @@ static int glm_pack_generate(const Options& o) {
     struct Ckpt {
         std::vector<int32_t> tokens;   // the conversation's first tokens the checkpoint holds the state after (empty: free)
         uint64_t used = 0;
+        uint64_t img = kNoImages;      // img_hash() of the pictures inside the checkpointed prefix: a checkpoint of a
+                                       // conversation with pictures is good only for the same pictures at the same
+                                       // places - the snapshot's rule, so image prompts keep checkpoints too
     };
     std::vector<Ckpt> ckpts;   // the bound context's (several conversations: each context's in turn, see bind_ctx)
     uint64_t ckpt_clock = 0;
@@ -1757,7 +1771,7 @@ static int glm_pack_generate(const Options& o) {
     const auto ckpt_marks = [&](const std::vector<int32_t>& prompt, size_t from, size_t end) {
         constexpr int32_t kUserTok = 154827, kObsTok = 154829;   // <|user|>, <|observation|>
         std::vector<size_t> at;
-        if (ckpt_max <= 0 || !cur_img_pos.empty() || end <= from + 512) return at;
+        if (ckpt_max <= 0 || end <= from + 512) return at;
         size_t first = 0, last = 0;
         for (size_t i = 1; i < end; ++i)
             if (prompt[i] == kUserTok || prompt[i] == kObsTok) {
@@ -1825,7 +1839,8 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         ckpts[c].tokens.assign(prompt.begin(), prompt.begin() + (long) p);
-        ckpts[c].used = ++ckpt_clock;
+        ckpts[c].img = img_hash(p);   // (the same rule the snapshot follows: the state is only good for these pictures
+        ckpts[c].used = ++ckpt_clock;  //  at these places - for a prefix without them, kNoImages, as the default)
     };
     // A route that found a non-finite score (or an expert id out of range) means a NaN or an infinity in the state the
     // request ran on: its conversation must not be served again.  The kept snapshot and every slot this prompt
@@ -1888,11 +1903,11 @@ static int glm_pack_generate(const Options& o) {
                              img_hash(snap_tokens.size()) == snap_img_hash && !no_reuse;
         // the longest checkpoint this prompt starts with (it holds less than the snapshot when both match)
         int ck = -1;
-        if (ckpt_max > 0 && cur_img_pos.empty() && !abl_flip)
+        if (ckpt_max > 0 && !abl_flip)
             for (int c = 0; c < (int) ckpts.size(); ++c) {
                 const auto& t = ckpts[(size_t) c].tokens;
                 if (!t.empty() && t.size() < prompt.size() && (ck < 0 || t.size() > ckpts[(size_t) ck].tokens.size()) &&
-                    std::equal(t.begin(), t.end(), prompt.begin()))
+                    std::equal(t.begin(), t.end(), prompt.begin()) && ckpts[(size_t) c].img == img_hash(t.size()))
                     ck = c;
             }
         const size_t ck_len = ck >= 0 ? ckpts[(size_t) ck].tokens.size() : 0;
@@ -1948,6 +1963,18 @@ static int glm_pack_generate(const Options& o) {
             if (abl_flip && reuse == 0) snap_tokens.clear();   // (the other setting's snapshot: never restored again)
         }
         ckpt_drop_past(reuse);   // this prompt writes the state from `reuse` on (all of it after a reset)
+        // ... and so does the snapshot past `reuse`: a snapshot (like a checkpoint) restores the running state only,
+        // the positional cells below it are this code's to guarantee.  A read that ends before it saves its own - a
+        // cancel in the token path, which reads a fresh prompt shorter than the prompt path's minimum (8 tokens on one
+        // GPU, 32 on a split) - left the previous conversation's snap_tokens standing over cells this prompt had
+        // overwritten, and that conversation's next request restored a stale snapshot over this prompt's tokens: it
+        // read the cancelled prompt as its own start (another client's words in its context).  The conversation itself
+        // was set aside above (slot_put / engine_put) when those are on and comes back from there; without them it is
+        // read again, as after any other conversation.
+        if (snap_tokens.size() > reuse) {
+            snap_tokens.clear();
+            snap_in_slot = false;
+        }
         // THE TURN'S START: a prompt that goes on from the snapshot and opens its last turn (<|user|> / <|observation|>)
         // within 512 tokens of it gets no checkpoint there from ckpt_marks - so an edit of that turn's message read the
         // whole conversation again (13.5K tokens: 20.8 s).  The snapshot itself (the previous prompt but its last
@@ -1955,16 +1982,17 @@ static int glm_pack_generate(const Options& o) {
         // while this prompt runs, so it costs the prompt nothing.  MAYA_GLM_CKPT_TURN=0: off.  After the slot
         // restore and ckpt_drop_past: a conversation just taken back from a slot gets it too (before, the restore
         // dropped the checkpoint kept here, and an edited turn after A -> B -> A read all of A again: #400)
-        if (reuse > 0 && !from_ckpt && reuse == snap_tokens.size() && reuse >= 512 && ckpt_max > 0 &&
-            cur_img_pos.empty()) {
+        if (reuse > 0 && !from_ckpt && reuse == snap_tokens.size() && reuse >= 512 && ckpt_max > 0) {
             static const bool turn_on = [] { const char* v = getenv("MAYA_GLM_CKPT_TURN"); return !v || atoi(v) != 0; }();
             constexpr int32_t kUserTok = 154827, kObsTok = 154829;   // <|user|>, <|observation|>
             size_t last = 0;
             for (size_t i = prompt.size() - 1; i-- > reuse;)
                 if (prompt[i] == kUserTok || prompt[i] == kObsTok) { last = i; break; }
             bool have = false;
+            const uint64_t want_img = img_hash(reuse);
             for (const auto& c : ckpts)
-                have = have || (c.tokens.size() == reuse && std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()));
+                have = have || (c.tokens.size() == reuse && c.img == want_img &&
+                                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()));
             if (turn_on && last >= reuse && last < reuse + 512 && !have) ckpt_keep(prompt, reuse, true);
         }
         std::vector<float> lg;
@@ -2145,7 +2173,7 @@ static int glm_pack_generate(const Options& o) {
                 static const bool keep_cancelled = env_num("MAYA_GLM_KEEP_CANCELLED", 1) != 0;
                 const size_t reached = later.empty() ? at : std::max(at, read_to.load(std::memory_order_relaxed));
                 size_t kept = 0;
-                if (keep_cancelled && ckpt_max > 0 && cur_img_pos.empty()) {
+                if (keep_cancelled && ckpt_max > 0) {
                     // (the marks in (at, reached]: each is longer than any checkpoint the read started from, so the
                     // restore below takes the last of them and ckpt_drop_past keeps them all)
                     keep_later(reached);
@@ -2154,7 +2182,8 @@ static int glm_pack_generate(const Options& o) {
                         const auto& t = ckpts[(size_t) c].tokens;
                         if (!t.empty() && t.size() <= reached &&
                             (best < 0 || t.size() > ckpts[(size_t) best].tokens.size()) &&
-                            std::equal(t.begin(), t.end(), prompt.begin()))
+                            std::equal(t.begin(), t.end(), prompt.begin()) &&
+                            ckpts[(size_t) c].img == img_hash(t.size()))
                             best = c;
                     }
                     std::string ce;
@@ -3145,11 +3174,12 @@ static int glm_pack_generate(const Options& o) {
             if (abl_same && !st.empty() && st.size() < g->prompt.size() &&
                 std::equal(st.begin(), st.end(), g->prompt.begin()) && img_hash(st.size()) == hh)
                 len = st.size();
-            if (abl_same && ckpt_max > 0 && cur_img_pos.empty()) {   // (checkpoints are kept of text prompts only)
-                const std::vector<Ckpt>& cl = c == cur_ctx ? ckpts : ctxs[(size_t) c].ckpts;
-                for (const Ckpt& k : cl)
+            if (abl_same && ckpt_max > 0) {   // (a checkpoint of a conversation with pictures matches the same
+                const std::vector<Ckpt>& cl = c == cur_ctx ? ckpts : ctxs[(size_t) c].ckpts;   // pictures in the same
+                for (const Ckpt& k : cl)                                                      // places: its img hash
                     if (k.tokens.size() > len && k.tokens.size() < g->prompt.size() &&
-                        std::equal(k.tokens.begin(), k.tokens.end(), g->prompt.begin()))
+                        std::equal(k.tokens.begin(), k.tokens.end(), g->prompt.begin()) &&
+                        img_hash(k.tokens.size()) == k.img)
                         len = k.tokens.size();
             }
             if (len > blen) {

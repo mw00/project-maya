@@ -16,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <random>
+#include <span>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -508,11 +509,13 @@ void pick_form() {
                                                      : std::vector<int>{256, 2304, 5120};
         for (int k : ks) {
 #else
+    static constexpr int ks_mx[] = {256, 1056, 1152, 1248, 2304, 5120}, ks_iq[] = {256, 2304, 5120};
     for (int type : {kIQ2_XXS, kIQ2_S, kIQ3_XXS, kIQ3_S, kMXFP4})
-        // (MXFP4 too in the band sizes a tensor-parallel member's FFN takes: 32-value blocks, not a multiple of 256 -
-        //  the AVX2 rows' scalar tail there)
-        for (int k : type == kMXFP4 ? std::initializer_list<int>{256, 1056, 1152, 1248, 2304, 5120}
-                                    : std::initializer_list<int>{256, 2304, 5120}) {
+        // (the lists named: a range-for over a ternary of initializer_list keeps the lists' object but not their
+        //  backing arrays - a pre-C++23 dangle that left k garbage on gcc 13, a std::length_error at load - so the
+        //  lists are spans of arrays that live here; MXFP4 too in the band sizes a tensor-parallel member's FFN
+        //  takes: 32-value blocks, not a multiple of 256 - the AVX2 rows' scalar tail there)
+        for (int k : type == kMXFP4 ? std::span<const int>(ks_mx) : std::span<const int>(ks_iq)) {
 #endif
             const int n = 5, nt = 3;
             const std::vector<uint8_t> w = rand_rows(type, n, k, rng);

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 namespace maya::kernels::glmf {
@@ -152,6 +153,9 @@ void kda_prep(const KdaPrepArgs& a, cudaStream_t s);
 void kda_rec(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
              float* state, const float* g2, const float* norm_w, float eps, int n_head, int head_dim,
              void* out_q8_1, cudaStream_t s);
+/// Fused multi-token KDA prep + register-resident recurrence for n_tok consecutive window tokens (1..8, head_dim=128).
+void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
+             float* tmp, void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s);
 /// kda_prep then kda_rec of one token through n <= kKdaLayers recurrent layers at once (two launches; each layer's
 /// arithmetic the one-layer kernels' bit for bit), the states only unless rec[i].out (a window commit's replay) - or of
 /// n rows' tokens through one layer (the batched rows, each row its own scratch and output; the same block
@@ -198,6 +202,7 @@ struct DsaPrepArgs {
     float eps = 1e-5f;
 };
 void dsa_prep(const DsaPrepArgs& a, cudaStream_t s);
+void dsa_prep_win(const DsaPrepArgs& a0, int T, size_t qrq_stride, cudaStream_t s);
 /// score[p] = sum_h relu(iq_h . pooled_p) * iw_h for the n_pools completed pools.
 /// token: a decode token (fast_dsa, a decode row) - only it takes the take-two kernel MAYA_GLM_DSA_SCORE2 names (a
 /// prompt's windows keep the original: their per-token calls run beside the expert copies; glm_attn_bench's override
@@ -207,6 +212,11 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
 /// The stable top-k of the pools (ties by lower index) expanded to cells, then the tail cells.
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s);
+/// dsa_score + dsa_select for one decode token in one call (src/kernels/cuda/glm_dsa_indexer.cuh): the same cells in the
+/// same order; `score` may hold upper bounds instead of scores past 12,288 pools (~49K tokens). false: not taken (MAYA_GLM_DSA_INDEXER=0,
+/// before sm_80, HIP, another shape, no VRAM for its plan) - call the pair.
+bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
+                 int kpool, int top_pools, int n_sel, int pos, float* score, int* cells, cudaStream_t s);
 /// dsa_score of up to kMaxMvNt rows of different sequences (the batched rows) in one launch: row r's query, pools,
 /// weights, scores and pool count as dsa_score's arguments - each row's scores dsa_score's
 struct DsaScoreRows {
@@ -231,6 +241,7 @@ void dsa_select_rows(const DsaSelectRows& a, int n, int kpool, cudaStream_t s);
 /// token path's bit for bit
 bool dsa_select_all_on();
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaStream_t s);
+void dsa_select_all_win(int p0, int t_count, int kpool, int tail, int64_t cells_stride, int* cells, cudaStream_t s);
 /// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
 /// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
 /// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.
@@ -376,6 +387,7 @@ struct MoeRequest {
     int win_n;                   // a batched verify window's tokens (0: not one): their CPU lanes may run at once
     int win_rows;                // ... a batched rows step's group instead (MAYA_GLM_GROUP_EXPERTS): win the row,
     int pad_;                    //     win_n the rows; their CPU lanes merged on this part's own pool
+                                 // pad_: a provisional route's (serial << 4) | t (ProvLog below; 0: not one)
     float x[kMaxEmbd];           // the FFN input, written only when cpu_mask != 0
 };
 /// A ring sized from the model (fast_setup on HIP): each entry MoeRequest's fields + n_embd floats of x (rounded up to
@@ -423,6 +435,14 @@ struct MoeResponse {
 constexpr int kRouteNormClamp = 0, kRouteNormHf = 1;
 /// Router (sigmoid + bias, stable top-k, normalised weights - router_sigmoid's arithmetic), the plan
 /// lookup in `tab`, the request publish, and the shared expert's swiglu + q8_1.
+/// Verify-window GPU scratch slot count: 8 by default, 16 when MAYA_GLM_WIN_SCRATCH_16 is set non-zero.
+inline int win_scratch_slots() {
+    static const int n = [] {
+        const char* v = std::getenv("MAYA_GLM_WIN_SCRATCH_16");
+        return (v != nullptr && std::atoi(v) != 0) ? 16 : 8;
+    }();
+    return n;
+}
 void moe_route(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
                int layer, const float* x, int n_embd, const MoeDev& d, const float* sh_gate, const float* sh_up,
                float sh_limit, int n_ff_sh, void* sh_hq, cudaStream_t s, const float* pred_logits = nullptr,
@@ -430,7 +450,34 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8,
+               int* prov = nullptr, int prov_t = 0);
+/// PROVISIONAL ROUTES: a pipelined window's tokens after its first (prov_t >= 1) may be past a wrong draft, and
+/// whether such a token ran or skipped its work is timing (each part reads the cancel when its stream reaches the
+/// token).  So none of them may leave a lasting trace in the expert tiers before the window is committed: their CPU-lane
+/// route counts are deferred (the plan reads count + 1, as the increment would have given), and each spare they claim
+/// (a promotion, a next-layer prefetch) is logged; prov_commit then undoes the cancelled tokens' claims - exactly the
+/// state a skipped token leaves - and adds the kept tokens' counts.  The request's pad_ carries (serial << 4) | t, so the
+/// host defers its own bookkeeping the same way.  `prov` (device): [0] the window's serial (prov_tag), [1] the log's
+/// stride in layers, then at kProvHead bytes the log, one ProvLog a (token, layer).
+struct ProvLog {
+    int stamp;                    // the window's serial when written (an older window's entry is ignored)
+    int n_pr, n_pf, pad;
+    int cnt[8];                   // the keys whose route count was deferred (-1: none)
+    int pr_key[8], pr_sp[8];      // promotions: tab key, the spare index of this layer it took ...
+    unsigned long long pr_ptr[8]; // ... and that spare's slot
+    int pf_key[8], pf_sp[8];      // next-layer prefetch claims: tab key, the spare index of the next layer ...
+    unsigned long long pf_ptr[8]; // ... and its slot
+};
+constexpr size_t kProvHead = 64;
+constexpr unsigned int kProvSerMask = 0x7ffffffu;   // (serial << 4 | t in an int)
+inline size_t prov_bytes(int layers, int tokens) { return kProvHead + (size_t) layers * tokens * sizeof(ProvLog); }
+/// One thread: prov[0] = serial (a window's first token, on each part's stream).
+void prov_tag(int* prov, int serial, cudaStream_t s);
+/// A provisional window's commit on one part (its stream, behind every token of the window): the claims of tokens
+/// keep..T-1 undone, the counts of tokens 1..keep-1 added (dcnt may be null), layers [l0, l1).
+void prov_commit(int* prov, int serial, int T, int keep, int l0, int l1, unsigned long long* tab, int n_keys,
+                 unsigned int* dcnt, cudaStream_t s);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
@@ -463,6 +510,21 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
 /// other formats (EXL3: exl3::win_experts)
 /// par: a thread an entry instead of one thread for all (the same groups, order and members, value for value)
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par = false);
+/// Partition window MoE entries into already-resident VRAM groups vs currently-fetching (fetch_src != 0) groups.
+struct MoeWinSplit {
+    const unsigned long long* plan_ptr = nullptr;   // [T][8]
+    const unsigned long long* fetch_src = nullptr;  // [T][8]
+    unsigned long long* grp_ptr_res = nullptr;      // [T * 8]
+    int* grp_start_res = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_res = nullptr;                     // [T * 8]
+    int* n_groups_res = nullptr;                    // [1]
+    unsigned long long* grp_ptr_fet = nullptr;      // [T * 8]
+    int* grp_start_fet = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_fet = nullptr;                     // [T * 8]
+    int* n_groups_fet = nullptr;                    // [1]
+    int T = 0, k = 0;
+};
+void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s);
 /// The CPU LANE's split: of f RAM-tier experts in a route, cpu_take(plan, f) go to the host (4 bits per f, f = 0..8).
 inline int cpu_take(unsigned long long plan, int f) { return (int) ((plan >> (4 * f)) & 15ull); }
 /// Waits (on the device) for the host's CPU-lane answer of the last route when it had CPU experts, then adds it to
@@ -480,6 +542,9 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+/// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
+void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                   size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);

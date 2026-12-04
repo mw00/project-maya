@@ -244,29 +244,40 @@ struct Lines {
     }
 };
 
-// DS4_PROF: the GPU's time a decoded token by stage between two snapshots - the CLI's run, or a serve request's
-// decode (one line a request whose decode was profiled, so a caller can count them)
+// DS4_PROF: the GPU's time by stage between two snapshots - the CLI's run, or a serve request's decode (one line a
+// request whose decode was profiled, so a caller can count them).  Every decode window counts (a verify window of
+// T rows as much as a plain step): the segments per window, and per row of them - the old per-token reading was the
+// T==1-only era's, and under DSpark it profiled the drafter's rare resting steps alone
 void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
     if (s.prof_tokens <= s0.prof_tokens) return;
-    const double pt = (double) (s.prof_tokens - s0.prof_tokens);
+    const double pw = (double) (s.prof_tokens - s0.prof_tokens);           // windows
+    const double pr = std::max(1.0, (double) (s.prof_rows - s0.prof_rows));  // their rows
     double sum = 0;
-    for (int i = 0; i < 6; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pt;
-    std::fprintf(stderr, "GPU per token (DS4_PROF): %.2f ms - between layers %.2f, attention %.2f, routing + shared "
-                         "expert %.2f, experts gate/up %.2f, waiting for the CPU lane %.2f, down + post %.2f; %lld tokens\n",
-                 sum, (s.prof_ms[0] - s0.prof_ms[0]) / pt, (s.prof_ms[1] - s0.prof_ms[1]) / pt,
-                 (s.prof_ms[2] - s0.prof_ms[2]) / pt, (s.prof_ms[3] - s0.prof_ms[3]) / pt,
-                 (s.prof_ms[4] - s0.prof_ms[4]) / pt, (s.prof_ms[5] - s0.prof_ms[5]) / pt,
-                 (long long) (s.prof_tokens - s0.prof_tokens));
-    // (each GPU apart, a step - a step being one token, or one verify window with DS4_PROF_T - and its rows)
-    const double rows = (double) (s.prof_rows - s0.prof_rows) / pt;
+    for (int i = 0; i < 6; ++i) sum += (s.prof_ms[i] - s0.prof_ms[i]) / pw;
+    const double rw = pr / pw;   // rows a window
+    std::fprintf(stderr, "GPU per window (DS4_PROF): %.2f ms (%.2f rows: %.2f ms a row) - between layers %.2f, "
+                         "attention %.2f, routing + shared expert %.2f, experts gate/up %.2f, waiting for the CPU "
+                         "lane %.2f, down + post %.2f; %lld windows, %.2f rows a window\n",
+                 sum, rw, sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pw, (s.prof_ms[1] - s0.prof_ms[1]) / pw,
+                 (s.prof_ms[2] - s0.prof_ms[2]) / pw, (s.prof_ms[3] - s0.prof_ms[3]) / pw,
+                 (s.prof_ms[4] - s0.prof_ms[4]) / pw, (s.prof_ms[5] - s0.prof_ms[5]) / pw,
+                 (long long) (s.prof_tokens - s0.prof_tokens), rw);
+    std::fprintf(stderr, "GPU per row (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
+                         "expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f\n",
+                 sum / rw, (s.prof_ms[0] - s0.prof_ms[0]) / pr, (s.prof_ms[1] - s0.prof_ms[1]) / pr,
+                 (s.prof_ms[2] - s0.prof_ms[2]) / pr, (s.prof_ms[3] - s0.prof_ms[3]) / pr,
+                 (s.prof_ms[4] - s0.prof_ms[4]) / pr, (s.prof_ms[5] - s0.prof_ms[5]) / pr);
+    // (each GPU apart, a step - a window now, plain or verify alike - and its rows)
+    const double rows = pr / pw;
     for (int dv = 0; dv < 2; ++dv) {
         double d[6], sd = 0;
-        for (int i = 0; i < 6; ++i) sd += (d[i] = (s.prof_dev_ms[dv][i] - s0.prof_dev_ms[dv][i]) / pt);
+        for (int i = 0; i < 6; ++i) sd += (d[i] = (s.prof_dev_ms[dv][i] - s0.prof_dev_ms[dv][i]) / pw);
         if (sd <= 0) continue;
-        std::fprintf(stderr, "GPU%d per step (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + shared "
-                             "expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post %.3f; %.2f rows a "
-                             "step, %lld steps\n",
-                     dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows, (long long) (s.prof_tokens - s0.prof_tokens));
+        std::fprintf(stderr, "GPU%d per window (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + "
+                             "shared expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post "
+                             "%.3f; %.2f rows a window, %lld windows\n",
+                     dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows,
+                     (long long) (s.prof_tokens - s0.prof_tokens));
     }
 }
 
@@ -814,6 +825,7 @@ std::vector<int> g_vram_gpus;   // --gpus (empty: every visible GPU): the cards 
 
 int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
           Lookup* lk, DraftCost* dc) {
+    const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
     std::vector<int> eos = parse_ids(eos_list);
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
@@ -1173,11 +1185,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // position before it, the anchor where its run of continued prompts began).  A conversation whose pictures (their
     // places, their pixels) the prompt agrees with up to that point comes back too: the KV of a picture's span needs
     // the same picture (the tokens alone are all the image token, whatever the image).
-    const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
-                               bool& whole) -> size_t {
-        whole = false;
-        if (slot_max <= 0 || prompt.size() < 2) return 0;
-        size_t best = SIZE_MAX, len = 0;
+    // slot_best: the one slot_take takes back - its index (SIZE_MAX: none) and the tokens it covers (len) - nothing
+    // loaded (prompt_begin asks it first where the state itself continues: #1272)
+    const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
+                               size_t& len) -> size_t {
+        size_t best = SIZE_MAX;
+        len = 0;
+        if (slot_max <= 0 || prompt.size() < 2) return best;
         for (size_t i = 0; i < slots.size(); ++i) {
             const auto& t = slots[i].tokens;
             const size_t lim = std::min(t.size(), prompt.size() - 1);   // (a prompt always reads its last token)
@@ -1192,6 +1206,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             best = i;
             len = u;
         }
+        return best;
+    };
+    const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
+                               bool& whole) -> size_t {
+        whole = false;
+        size_t len = 0;
+        const size_t best = slot_best(prompt, want, floor, len);
         if (best == SIZE_MAX) return 0;
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -1599,8 +1620,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
-        // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if (!state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size()) {
+        // as a continuation, the take below would never run for the folder's conversations, the case they are for.
+        // Nor when a kept conversation covers clearly more of the prompt than the state (#1272): a STOP during a read
+        // leaves the conversation at the state its read began from - e.g. a start all of a client's conversations
+        // share, which is no kept shared start - and the prompt that continues that state may continue a conversation
+        // set aside a moment ago (597,305 tokens kept, 590K read again from a 7,022-token state).  The take below
+        // brings it back, as it does on a conversation that holds another one; a gain under a prompt chunk's worth
+        // (2048 tokens: the one-GPU chunk) is read in place
+        const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
+        size_t slot_len = 0;
+        const bool slot_covers_more = in_place && !abl && !r.cold &&
+                                      slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
+        if (in_place && !slot_covers_more) {
             from = n_state;
             continued = true;
         }
@@ -1702,6 +1733,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         P.done = from;
         P.next_pp = from + 64;
         P.continued = continued;
+        // the read's first PP line, before a token of it is read: what the state already held (`from`) of the prompt's
+        // `total` - a client knows at once how much there is to read, not only after the first chunk (#1273).  None
+        // when nothing is left to read (the PP line at its end says it)
+        if (from < r.ids.size()) {
+            std::printf("PP%s %zu %zu 0.0 0.0 %zu\n", tag.c_str(), from, r.ids.size(), from);
+            std::fflush(stdout);
+        }
         // the restore points the request asks for (marks= / shared=; ds4_marks.hpp picks the ones this read reaches):
         // the read stops at each and keeps the state there.  The stretch up to each is read as runs of its own (a
         // piece ends at a point, and tells the model only of the prompt up to the next one: Model::feed's `after`),
@@ -2144,6 +2182,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool cool = false, in_think = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
+            bool inflight = false;  // its token is in a pipelined step in flight (MAYA_DS4_PIPE)
+            bool held = false;      // its token written, its step taken at the next round (the two groups evened)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
@@ -2193,7 +2233,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::string err;
         std::fprintf(stderr, "maya ds4 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>\n",
                      nseq);
+        std::function<void()> pipe_drain_fn;   // (set below: the pipelined steps in flight, done before the model is used)
         const auto bind = [&](int s) {
+            if (pipe_drain_fn) pipe_drain_fn();
             const int b = m.seq_bound();
             if (s == b) return;
             held_of[(size_t) b] = std::move(held);
@@ -2253,6 +2295,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
+            prof_line(a.sd, se);   // DS4_PROF: this request's decode (the multi windows', as a single request's are)
             release(a);
         };
         // its prompt read: its first token picked, and it writes from the next turn on
@@ -2390,6 +2433,70 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 beat();
             }
         };
+        // MAYA_DS4_PIPE=1 (Model::pipe_ready: a layer split): several conversations' plain rounds as two groups in
+        // flight - a round submits the conversations ready for their next token as one group, then waits for the other
+        // group's step (submitted the round before) and picks its tokens, so one group's later layers run on the later
+        // GPU while the other's earlier layers run on the first.  From MAYA_DS4_PIPE_MIN conversations (4: with fewer,
+        // DSpark's drafts fit a round); not with logprobs or a logit_bias (their rows go up on the head's own stream).
+        // Drained - every group's step waited for and its tokens picked - before anything else uses the model (bind).
+        struct PipeGroup {
+            int slot = 0;
+            std::vector<Act*> acts;
+            std::vector<char> closing;
+        };
+        std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
+        const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", 4));
+        const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
+            PipeGroup pg;
+            pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
+            std::vector<int> sv, tv;
+            for (Act* a : grp) {
+                sv.push_back(a->seq);
+                tv.push_back(a->tok);
+                pg.closing.push_back(close_think(*a) ? 1 : 0);
+            }
+            if (!m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), err)) {
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                fault_why = err;
+                for (Act* a : grp) {
+                    a->finish = "cancel";
+                    a->done = true;
+                }
+                return false;
+            }
+            for (Act* a : grp) a->inflight = true;
+            pg.acts = grp;
+            pipe_q.push_back(std::move(pg));
+            return true;
+        };
+        const auto pipe_take = [&] {   // the oldest group in flight: its step waited for, each row's token picked
+            PipeGroup pg = std::move(pipe_q.front());
+            pipe_q.pop_front();
+            const bool ok = m.pipe_complete(pg.slot, err);
+            if (!ok) {
+                std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                fault_why = err;
+            }
+            for (size_t i = 0; i < pg.acts.size(); ++i) {
+                Act& a = *pg.acts[i];
+                a.inflight = false;
+                if (!ok) {
+                    a.finish = "cancel";
+                    a.done = true;
+                    continue;
+                }
+                penalties(a.r);
+                m.set_logprobs(a.r.logprobs, pg.closing[i] ? a.r.think_end : -1);
+                a.tok = m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                      a.counter++);
+                if (pg.closing[i]) a.tok = a.r.think_end;
+                a.cool = false;
+            }
+        };
+        const auto pipe_drain = [&] {
+            while (!pipe_q.empty()) pipe_take();
+        };
+        pipe_drain_fn = pipe_drain;
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
@@ -2399,7 +2506,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool several = acts.size() > 1;
             for (auto& ap : acts) {
                 Act& a = *ap;
-                if (a.reading) continue;
+                if (a.reading || a.inflight) continue;
+                if (a.held) {   // (its token written last round: its step now)
+                    a.held = false;
+                    if (in.stopped(a.r.rid)) {
+                        a.finish = "cancel";
+                        a.done = true;
+                    } else
+                        need.push_back(&a);
+                    continue;
+                }
                 for (;;) {
                     if (in.stopped(a.r.rid)) {
                         a.finish = "cancel";
@@ -2446,6 +2562,43 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::printf("%s\n", st.c_str());
             }
             std::fflush(stdout);
+            // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
+            size_t in_air = 0;
+            for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
+            bool pipe_go = need.size() + in_air >= (size_t) pipe_min && m.pipe_ready();
+            for (size_t i = 0; pipe_go && i < acts.size(); ++i) {
+                const Act& a = *acts[i];
+                if (!a.reading && !a.done && (a.r.logprobs >= 0 || !a.r.bias.empty())) pipe_go = false;
+            }
+            if (pipe_go) {
+                if (m.pipe_tick_due()) {   // (the expert cache's tick: with none in flight - then two even groups again)
+                    for (Act* a : need) a->held = true;
+                    pipe_drain();
+                    m.pipe_tick();
+                    return;
+                }
+                if (!pipe_q.empty() && !need.empty() && need.size() + 1 < pipe_q.front().acts.size()) {
+                    // (far fewer ready than in flight: they wait for that group - both then go as even halves)
+                    for (Act* a : need) a->held = true;
+                    pipe_take();
+                    return;
+                }
+                if (pipe_q.empty()) {   // (none in flight: the ready ones as two groups)
+                    const size_t h = need.size() / 2;
+                    const std::vector<Act*> ga(need.begin(), need.begin() + (long) h);
+                    const std::vector<Act*> gb(need.begin() + (long) h, need.end());
+                    if (pipe_put(ga) && pipe_put(gb)) pipe_take();
+                    else pipe_drain();
+                    return;
+                }
+                if (!need.empty() && !pipe_put(need)) {
+                    pipe_drain();
+                    return;
+                }
+                pipe_take();   // (the older group: its later layers ran beside this round's earlier ones)
+                return;
+            }
+            pipe_drain();   // (not pipelined: any group in flight first)
             if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
                 Act& a = *need[0];
                 bind(a.seq);
@@ -2715,7 +2868,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // conversation given back.  True: one was
         const auto reap = [&](bool answers) -> bool {
             for (auto& ap : acts)
-                if (!ap->done && in.stopped(ap->r.rid)) {
+                if (!ap->done && !ap->inflight && in.stopped(ap->r.rid)) {   // (in flight: at its next round)
                     if (ap->reading) read_turn(*ap, 0, false);
                     else if (answers) {
                         ap->finish = "cancel";
@@ -2826,6 +2979,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             note(msg);
         }
     }
+    prof_line(s_serve0, m.stats());   // DS4_PROF: every window the serve ran (its requests' lines are per-request)
     m.save_profile();
     return 0;
 }

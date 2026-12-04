@@ -44,13 +44,14 @@ SRC_DIRS = ("src", "include", "tests")
 SRC_EXT = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", ".inl", ".ipp"}
 
 # --- check 1 --------------------------------------------------------------------------------------------------------
-MSVC_SKIP_DIRS = ("include/maya/hip_compat/", "tests/hip/")   # the AMD build's only (ROCm clang compiles them)
+MSVC_SKIP_DIRS = ("include/maya/hip_compat/", "tests/hip/",   # the AMD build's only (ROCm clang compiles them)
+                  "include/maya/sycl_compat/")                # the Intel build's only (oneAPI's clang compiles it)
 MSVC_SKIP_FILES = {
     "tests/mm3_lane_test.cpp": "CMakeLists.txt builds it only if(NOT WIN32)",
 }
 # taken by nvcc 12.8 (host and device code) and cl.exe 19.44 alike
 ALLOWED_BUILTINS = {"__builtin_bit_cast", "__builtin_addressof", "__builtin_offsetof", "__builtin_huge_val",
-                    "__builtin_huge_valf", "__builtin_nan", "__builtin_nanf"}
+                    "__builtin_huge_valf", "__builtin_nan", "__builtin_nanf", "__builtin_LINE"}
 # CUDA's documented hint builtins: fine in device code on Windows too, refused by cl.exe in host code
 DEVICE_BUILTINS = {"__builtin_expect", "__builtin_assume", "__builtin_assume_aligned", "__builtin_unreachable"}
 GNU_ONLY = [
@@ -71,7 +72,7 @@ ANY_GNU = re.compile(r"__builtin_|__attribute__|__atomic_|__sync_|typeof|__u?int
 NON_MSVC = {
     "__GNUC__", "__clang__", "__linux__", "__linux", "__gnu_linux__", "__unix__", "__unix", "__APPLE__", "__MACH__",
     "__FreeBSD__", "__HIP_DEVICE_COMPILE__", "__HIP__", "__HIPCC__", "__HIP_PLATFORM_AMD__", "__HIP_PLATFORM_HCC__",
-    "MAYA_USE_HIP", "__x86_64__", "__x86_64", "__amd64__", "__amd64", "__i386__", "__i386", "__aarch64__",
+    "MAYA_USE_HIP", "MAYA_USE_SYCL", "MAYA_GPU_PORTABLE", "__x86_64__", "__x86_64", "__amd64__", "__amd64", "__i386__", "__i386", "__aarch64__",
     "__arm__", "__powerpc64__", "__ppc64__", "__PPC64__",
 }
 AMD_GPU = re.compile(r"__(gfx|GFX)\w*__$|__AMDGCN\w*__$|__AMDGPU\w*__$")   # __gfx906__, __GFX11__: the AMD build's

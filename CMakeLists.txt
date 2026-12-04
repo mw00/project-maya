@@ -77,6 +77,146 @@ endif()
 if(MAYA_ENABLE_HIP)
   include(cmake/hip_backend.cmake)
 endif()
+# Intel GPUs: the CUDA-shaped kernel sources through include/maya/sycl_compat with oneAPI DPC++ (icx /
+# icpx -fsycl, Level Zero).  Today: the compat layer's own GPU test, maya-ik2's kernels and their two unit tests.
+option(MAYA_ENABLE_SYCL "Build the Intel GPU (SYCL) targets" OFF)
+if(MAYA_ENABLE_SYCL)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    message(FATAL_ERROR "MAYA_ENABLE_SYCL is its own backend; enable only one of CUDA, HIP and SYCL")
+  endif()
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    message(FATAL_ERROR "MAYA_ENABLE_SYCL needs the oneAPI DPC++ compiler (-DCMAKE_CXX_COMPILER=icx on Windows, icpx on Linux)")
+  endif()
+  add_library(maya_sycl_runtime INTERFACE)
+  target_include_directories(maya_sycl_runtime INTERFACE include include/maya/sycl_compat)
+  target_compile_definitions(maya_sycl_runtime INTERFACE MAYA_USE_SYCL=1)
+  target_compile_options(maya_sycl_runtime INTERFACE -fsycl)
+  target_link_options(maya_sycl_runtime INTERFACE -fsycl)
+  # (the compiler's default is fast math: every engine result is compared with a reference, so keep IEEE rules;
+  #  no contraction: with it on, the B580 fused some a*b+c and not others - a fused step is written as fmaf;
+  #  F16C: the host side of the FP16 conversions, cuda_fp16.h)
+  if(MSVC)
+    target_compile_options(maya_sycl_runtime INTERFACE /fp:precise /clang:-ffp-contract=off /clang:-mf16c)
+  else()
+    target_compile_options(maya_sycl_runtime INTERFACE -fp-model=precise -ffp-contract=off -mf16c)
+  endif()
+  # (measured on an Arc B580: the driver's own float division is not rounded to nearest - 27% of random quotients a
+  #  bit off the CPU's; this asks the driver's compiler for IEEE division and square root in every kernel)
+  target_link_options(maya_sycl_runtime INTERFACE
+                      "SHELL:-Xsycl-target-backend=spir64 \"-cl-fp32-correctly-rounded-divide-sqrt\"")
+  # maya-ik2's kernels and their unit tests (the .cu sources as C++; a kernel a device image: only what a run uses is
+  # compiled by the driver)
+  # oneMKL, when it is installed (optional): its SYCL gemm is the engine's product path (MAYA_SYCL_GEMM=mkl names it).  Not found, or
+  # -DMAYA_SYCL_ONEMKL=OFF: the compat layer's own product kernels alone - the build never needs oneMKL.
+  option(MAYA_SYCL_ONEMKL "Intel GPUs: link oneMKL's SYCL BLAS when it is installed" ON)
+  if(MAYA_SYCL_ONEMKL)
+    find_path(MAYA_MKL_INCLUDE oneapi/mkl/blas.hpp HINTS ENV MKLROOT PATH_SUFFIXES include)
+    set(_maya_mkl_libs "")
+    foreach(_l mkl_sycl_blas mkl_intel_ilp64 mkl_tbb_thread mkl_core)
+      find_library(MAYA_MKL_${_l} NAMES ${_l}_dll ${_l} HINTS ENV MKLROOT PATH_SUFFIXES lib lib/intel64)
+      list(APPEND _maya_mkl_libs "${MAYA_MKL_${_l}}")
+    endforeach()
+    if(MAYA_MKL_INCLUDE AND NOT "${_maya_mkl_libs}" MATCHES "NOTFOUND")
+      message(STATUS "Intel GPUs: oneMKL found (${MAYA_MKL_INCLUDE}) - the product path where its libraries are found at run time")
+      if(NOT WIN32)
+        # (Linux: a program linked against oneMKL does not start without its .so files, so the engine links none of
+        #  it.  oneMKL's calls are a small library of our own beside the engine, libmaya-onemkl.so, which the engine
+        #  loads before its first product when oneMKL's libraries are found - in a folder mkl beside the engine, on
+        #  the library path, in MKLROOT's lib or in the folder noted here - and runs its own kernels when not.)
+        set(_maya_mkl_so "")
+        foreach(_l mkl_core mkl_tbb_thread mkl_intel_ilp64 mkl_sycl_blas)
+          get_filename_component(_maya_mkl_real "${MAYA_MKL_${_l}}" REALPATH)
+          get_filename_component(_maya_mkl_lib "${_maya_mkl_real}" DIRECTORY)
+          file(GLOB _maya_mkl_f "${_maya_mkl_lib}/lib${_l}.so.[0-9]*")
+          if(_maya_mkl_f)
+            list(GET _maya_mkl_f 0 _maya_mkl_f)
+            get_filename_component(_maya_mkl_f "${_maya_mkl_f}" NAME)
+            string(APPEND _maya_mkl_so "${_maya_mkl_f}:")
+          endif()
+        endforeach()
+        add_library(maya-onemkl SHARED src/platform/sycl_onemkl_shim.cpp)
+        target_include_directories(maya-onemkl SYSTEM PRIVATE "${MAYA_MKL_INCLUDE}")
+        target_compile_definitions(maya-onemkl PRIVATE MAYA_SYCL_ONEMKL=1 MKL_ILP64)
+        target_link_libraries(maya-onemkl PRIVATE maya_sycl_runtime ${_maya_mkl_libs})
+        set_target_properties(maya-onemkl PROPERTIES CXX_STANDARD 20 CXX_VISIBILITY_PRESET hidden SKIP_BUILD_RPATH ON
+                              LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+        target_compile_definitions(maya_sycl_runtime INTERFACE
+                                   "MAYA_SYCL_ONEMKL_SHIM=\"libmaya-onemkl.so\""
+                                   "MAYA_SYCL_ONEMKL_SO=\"${_maya_mkl_so}\""
+                                   "MAYA_SYCL_ONEMKL_LIB=\"${_maya_mkl_lib}\"")
+        target_link_libraries(maya_sycl_runtime INTERFACE ${CMAKE_DL_LIBS})
+      else()
+      target_include_directories(maya_sycl_runtime SYSTEM INTERFACE "${MAYA_MKL_INCLUDE}")
+      target_compile_definitions(maya_sycl_runtime INTERFACE MAYA_SYCL_ONEMKL=1 MKL_ILP64)
+      target_link_libraries(maya_sycl_runtime INTERFACE ${_maya_mkl_libs})
+      endif()
+      if(WIN32)
+        # (Windows: oneMKL's DLL is linked delay-loaded - an engine built with oneMKL starts without its DLLs and
+        #  without their folder on PATH; they are loaded before the first product, from the folder noted here
+        #  when they are neither beside the engine nor on PATH)
+        get_filename_component(_maya_mkl_root "${MAYA_MKL_INCLUDE}" DIRECTORY)
+        file(GLOB _maya_mkl_dll "${_maya_mkl_root}/bin/mkl_sycl_blas.[0-9]*.dll")
+        if(_maya_mkl_dll)
+          list(GET _maya_mkl_dll 0 _maya_mkl_dll)
+          get_filename_component(_maya_mkl_dll_name "${_maya_mkl_dll}" NAME)
+          target_compile_definitions(maya_sycl_runtime INTERFACE
+                                     "MAYA_SYCL_ONEMKL_DLL=\"${_maya_mkl_dll_name}\""
+                                     "MAYA_SYCL_ONEMKL_BIN=\"${_maya_mkl_root}/bin\"")
+          target_link_options(maya_sycl_runtime INTERFACE "LINKER:/DELAYLOAD:${_maya_mkl_dll_name}")
+          target_link_libraries(maya_sycl_runtime INTERFACE delayimp)
+        endif()
+      endif()
+    else()
+      message(STATUS "Intel GPUs: oneMKL not found - the compat layer's own product kernels")
+    endif()
+  endif()
+  set(_ik2_sycl_cu src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu tests/ik2_kernels_test.cu tests/ik2_off_test.cu
+                   src/ik2/ik2_main.cu src/ik2/ik2_draft.cu)
+  set_source_files_properties(${_ik2_sycl_cu} PROPERTIES LANGUAGE CXX)
+  if(MSVC)
+    set_source_files_properties(${_ik2_sycl_cu} PROPERTIES COMPILE_OPTIONS "/TP")
+  else()
+    set_source_files_properties(${_ik2_sycl_cu} PROPERTIES COMPILE_OPTIONS "-xc++")
+  endif()
+  target_compile_options(maya_sycl_runtime INTERFACE -fsycl-device-code-split=per_kernel)
+  target_link_options(maya_sycl_runtime INTERFACE -fsycl-device-code-split=per_kernel)
+  add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
+  target_include_directories(ik2_kernels PUBLIC include src/ik2 third_party/ggml)
+  target_link_libraries(ik2_kernels PUBLIC maya_sycl_runtime)
+  set_target_properties(ik2_kernels PROPERTIES CXX_STANDARD 20)
+  add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
+  target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
+  set_target_properties(ik2_kernels_test PROPERTIES CXX_STANDARD 20)
+  add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
+  # (the offload path's exact lane and the GPU fetch, as the NVIDIA build's test below)
+  add_executable(ik2_off_test tests/ik2_off_test.cu src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp
+                              src/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(ik2_off_test PRIVATE include src/hy4 third_party/ggml)
+  target_link_libraries(ik2_off_test PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads)
+  target_compile_definitions(ik2_off_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  set_target_properties(ik2_off_test PROPERTIES CXX_STANDARD 20)
+  add_test(NAME ik2_off_test COMMAND ik2_off_test)
+  # maya-ik2 itself: one Intel GPU and the offload path (the experts in RAM, a tier of them in VRAM).  The BLAS calls
+  # are the compat layer's own kernels (include/maya/sycl_compat/cublas_v2.h); no second GPU, no graphs.
+  add_executable(maya-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp src/ik2/ik2_lane.cpp
+                          src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(maya-ik2 PRIVATE include src/hy4 src/mm3 third_party/ggml)
+  target_link_libraries(maya-ik2 PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads maya_spec)
+  if(TARGET maya-onemkl)   # (Linux: the oneMKL library beside the engine is built with it)
+    add_dependencies(maya-ik2 maya-onemkl)
+  endif()
+  target_compile_definitions(maya-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  set_target_properties(maya-ik2 PROPERTIES CXX_STANDARD 20)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_compat_test.cpp")
+    add_executable(sycl_compat_test tests/sycl_compat_test.cpp)
+    target_link_libraries(sycl_compat_test PRIVATE maya_sycl_runtime)
+    if(TARGET maya-onemkl)
+      add_dependencies(sycl_compat_test maya-onemkl)
+    endif()
+    set_target_properties(sycl_compat_test PROPERTIES CXX_STANDARD 20)
+    add_test(NAME sycl_compat_test COMMAND sycl_compat_test)
+  endif()
+endif()
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_maya_tests_default OFF)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro)
@@ -95,15 +235,256 @@ if(MAYA_ENABLE_METAL)   # (the CUDA / AMD options do not apply to this build)
   include(cmake/metal_backend.cmake)
   return()
 endif()
+# Intel GPUs, the GLM engine.  After the Metal build's return() above on purpose: a Metal configure never reads a
+# line that names the GLM engine's sources (tools/test_metal_build_inputs.py checks exactly that).
+if(MAYA_ENABLE_SYCL)
+  # ---- the GLM engine (`maya`) on Intel, in steps.  Its kernels spell launches and shared arrays the CUDA way, so
+  # this build compiles a copy in which those two are the compat layer's forms (tools/intel_src_pass.py: line for
+  # line, nothing else changes); the NVIDIA and AMD builds read the sources untouched.  The copy is made when the
+  # build is configured, and again whenever one of the sources changes.
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  set(_glm_sycl_src ${CMAKE_BINARY_DIR}/intel_src)
+  set(_glm_sycl_dirs src/core src/kernels/cuda src/prefill src/program src/platform include/maya/kernels
+      include/maya/core)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_glm_sycl_dirs}
+                  RESULT_VARIABLE _glm_sycl_pass)
+  if(NOT _glm_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on the GLM engine's sources")
+  endif()
+  foreach(_d IN LISTS _glm_sycl_dirs)
+    file(GLOB _glm_sycl_in ${CMAKE_CURRENT_SOURCE_DIR}/${_d}/*)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_glm_sycl_in})
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py)
+  # (names under src/ -> the copy's files, compiled as C++)
+  function(maya_glm_sycl_sources out)
+    set(_l)
+    foreach(_f IN LISTS ARGN)
+      set(_p ${_glm_sycl_src}/src/${_f})
+      set_source_files_properties(${_p} PROPERTIES LANGUAGE CXX GENERATED TRUE)
+      if(_f MATCHES "\\.cu$")
+        if(MSVC)
+          set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "/TP")
+        else()
+          set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "-xc++")
+        endif()
+      endif()
+      list(APPEND _l ${_p})
+    endforeach()
+    set(${out} ${_l} PARENT_SCOPE)
+  endfunction()
+  # (every GLM target: the copy's headers before the sources' own, the sources' folders for what the copy's files
+  #  include from beside them, and include/maya/sycl_compat/glm/maya_glm_sycl.h in front of every source - what the
+  #  GLM engine needs beyond the compat layer, kept out of the Inkling engine's build)
+  add_library(glm_sycl_base INTERFACE)
+  target_include_directories(glm_sycl_base INTERFACE include/maya/sycl_compat/glm ${_glm_sycl_src}/include include
+                             third_party/ggml src/core src/kernels/cuda src/prefill)
+  target_link_libraries(glm_sycl_base INTERFACE maya_sycl_runtime)
+  # (a block's run-time sized shared array: the compat layer's fixed size is 32 KB; the GLM decode's split attention
+  #  asks 34 KB and its wider form 40 KB - CUDA's own limit without an opt-in is 48 KB)
+  target_compile_definitions(glm_sycl_base INTERFACE MAYA_SYCL_DYN_SHARED_BYTES=40960)
+  if(MSVC)
+    target_compile_options(glm_sycl_base INTERFACE /FImaya_glm_sycl.h)
+  else()
+    target_compile_options(glm_sycl_base INTERFACE -include maya_glm_sycl.h)
+  endif()
+  # step 1: a layer's kernels against the reference's dumps of the toy model (data/glm5-synth.gguf)
+  maya_glm_sycl_sources(_glm_sycl_layer kernels/cuda/glm_dsa.cu kernels/cuda/glm_ffn.cu kernels/cuda/glm_hc.cu
+                        kernels/cuda/glm_kda.cu kernels/cuda/router_sigmoid.cu)
+  add_library(glm_sycl_layer STATIC ${_glm_sycl_layer})
+  target_link_libraries(glm_sycl_layer PUBLIC glm_sycl_base)
+  set_target_properties(glm_sycl_layer PROPERTIES CXX_STANDARD 20)
+  add_executable(glm_layer_parity src/kernels/glm_layer_parity.cpp)
+  target_link_libraries(glm_layer_parity PRIVATE glm_sycl_layer)
+  set_target_properties(glm_layer_parity PROPERTIES CXX_STANDARD 20)
+  add_test(NAME glm_layer_parity COMMAND glm_layer_parity --selftest)
+  set_tests_properties(glm_layer_parity PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # step 2: the engine's libraries (as maya_core / maya_kernels / maya_engine / maya_prefill below, from the copy).
+  # Not in `all` until every file compiles for Intel; EXL3 is not part of the Intel build yet.
+  maya_glm_sycl_sources(_glm_sycl_core core/device.cu core/pinned.cu platform/memory.cpp core/graph.cpp core/weights.cpp
+                        core/layout.cpp)
+  add_library(glm_sycl_core STATIC EXCLUDE_FROM_ALL ${_glm_sycl_core})
+  target_link_libraries(glm_sycl_core PUBLIC maya_plan glm_sycl_base)
+  set(_glm_sycl_kernel_names dequant_s2 s2_gemv s_gemv s2_gemv_quads router_top10 router_sigmoid
+      quantize_act rope sampler s2_gemv_q8 s2_expert_grouped shared_expert gr gdn glm_hc glm_kda glm_ffn glm_dsa qsa
+      elementwise bf16_gemv native_mmvq native_bf16 native_gr_norm native_moe native_gdn native_gr_postops
+      native_router native_gdn_preprocess native_qsa native_rope native_ple_postops native_flash_attn
+      native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn qsa_prompt_attn
+      fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels glm_fast glm_batch glm_kv_stream)
+  set(_glm_sycl_kernel_files)
+  foreach(_k IN LISTS _glm_sycl_kernel_names)
+    list(APPEND _glm_sycl_kernel_files kernels/cuda/${_k}.cu)
+  endforeach()
+  maya_glm_sycl_sources(_glm_sycl_kernels ${_glm_sycl_kernel_files} platform/direct_file.cpp)
+  # (EXL3 is not part of the Intel build yet: its entry points answer "not here", src/platform/sycl_glm_exl3_none.cpp)
+  add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
+                                                       src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
+                                                       src/platform/sycl_glm_prompt_attn.cpp)
+  # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
+  set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
+                              INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
+  target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
+  maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
+                        core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
+                        core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu
+                        core/glm_prefill.cu core/glm_multi.cu core/glm_rows.cu core/glm_window.cu core/glm_dflash.cu
+                        core/glm_mtp.cu core/glm_mtp_rows.cu core/glm_ablate.cu core/glm_tp.cu
+                        # (what cmake/glm_dsa.d adds to maya_engine on a GPU build)
+                        core/glm_residual.cu core/glm_dsa_fast.cu core/glm_dsa_fast_plan.cpp core/glm_dsa_ref.cu
+                        core/glm_dsa_ref_host.cpp core/glm_dsa_split.cpp core/glm_dsa_cpu_fast_twin.cpp
+                        core/glm_state_layout.cpp core/glm_state_bind.cpp core/glm_dsa_mixer.cu
+                        core/glm_tier_plan.cpp core/glm_tier_lane.cpp core/glm_tier_numa.cu
+                        core/glm_dsa_prompt_plan.cpp core/glm_prefill_dsa.cu core/glm_dsa_cpu_volta_twin.cpp
+                        core/glm_dsa_spec.cpp core/glm_dsa_prefill_stream_plan.cpp core/glm_dsa_prefill_share.cpp
+                        core/glm_dsa_prefill_stream.cpp core/glm_pool_classes.cpp core/glm_prompt_cache.cpp
+                        core/glm_ngram_draft.cpp core/glm_prompt_cache_engine.cpp core/glm_prompt_cache_model.cu
+                        core/glm_guards_host.cpp core/glm_mtp_state.cpp core/glm_heat_evict.cpp
+                        core/glm_mtp_state_model.cu core/glm_maya_sync.cpp core/glm_req_knobs.cpp
+                        core/glm_warm_seq.cpp core/glm_warm_seq_model.cu
+                        kernels/cuda/glmd_fast.cu kernels/cuda/glmd_mixer.cu kernels/cuda/glmd_batch.cu
+                        kernels/cuda/glmd_volta_mla.cu kernels/cuda/glmd_volta_idx.cu kernels/cuda/glmd_graph.cu
+                        kernels/cuda/glmd_dec.cu kernels/cuda/glmd_guards.cu
+                        # (cmake/glm_dsa.cmake's own lists)
+                        kernels/cuda/glmd_stub.cu kernels/cuda/glmd_ref.cu core/glm_dsa_cpu_ref.cpp
+                        core/glm_dsa_geometry.cpp core/glm_geometry_check.cpp)
+  # (the batched prompt path multiplies its experts by the FP16 route on Intel, src/platform/sycl_glm_prompt_f16.cpp, or
+  # by 8-bit tile products when asked: src/platform/sycl_glm_prompt_q8.cpp)
+  add_library(glm_sycl_engine STATIC EXCLUDE_FROM_ALL ${_glm_sycl_engine} src/platform/sycl_glm_prompt_f16.cpp
+              src/platform/sycl_glm_prompt_q8.cpp)
+  if(WIN32)
+    target_link_libraries(glm_sycl_engine PRIVATE dxgi)
+  endif()
+  target_link_libraries(glm_sycl_engine PUBLIC glm_sycl_core glm_sycl_kernels maya_kernels_cpu)
+  maya_glm_sycl_sources(_glm_sycl_prefill prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp)
+  add_library(glm_sycl_prefill STATIC EXCLUDE_FROM_ALL ${_glm_sycl_prefill})
+  target_link_libraries(glm_sycl_prefill PUBLIC glm_sycl_engine)
+  # (s2_gemv_fast.cu is not in the list: its code table is filled at run time in constant memory - no Intel form yet)
+  foreach(_t glm_sycl_layer glm_sycl_core glm_sycl_kernels glm_sycl_engine glm_sycl_prefill)
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
+    # (first on the list, before the folders the other libraries bring: the GLM headers and the copy's)
+    target_include_directories(${_t} BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+  endforeach()
+  maya_glm_sycl_sources(_glm_sycl_model_test core/glm_model_test.cpp)
+  add_executable(glm_model_test EXCLUDE_FROM_ALL ${_glm_sycl_model_test})
+  target_link_libraries(glm_model_test PRIVATE glm_sycl_engine glm_sycl_prefill)
+  set_target_properties(glm_model_test PROPERTIES CXX_STANDARD 20)
+  # step 3: the program itself
+  maya_glm_sycl_sources(_glm_sycl_maya program/generate.cpp)
+  add_executable(maya EXCLUDE_FROM_ALL ${_glm_sycl_maya})
+  target_include_directories(maya BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+  target_link_libraries(maya PRIVATE glm_sycl_engine glm_sycl_prefill maya_spec)
+  set_target_properties(maya PROPERTIES CXX_STANDARD 20)
+  # The GLM engine has over a thousand kernels: split into a device image a kernel (the build's default: the driver
+  # compiles only what a run uses) the link's split step alone takes more than an hour.  per_source makes an image a
+  # source file - a link of minutes, and the driver compiles a file's kernels together at the first use of one.
+  set(MAYA_SYCL_GLM_SPLIT "per_source" CACHE STRING "Intel GPUs, the GLM engine: device images per_source or per_kernel")
+  foreach(_t glm_model_test maya)
+    # (as a link item: after the runtime target's own split option on the link line - the last one is taken)
+    target_link_libraries(${_t} PRIVATE "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+  endforeach()
+  # ---- Hy4-Flash's engine (`maya-hy4`) on Intel: its GPU sources (src/hy4, and src/ds4's ds4_iq / ds4_lt it runs on)
+  # through the same pass into the same copy; its CPU lane (hy4_lane.cpp, ds4_iq_cpu.cpp, ds4_gguf_cpu.cpp) from the
+  # sources as they are, as maya-ik2's Intel build takes it.  One GPU; not in `all` yet.
+  # (src/hy4 whole; of src/ds4 the two GPU files maya-hy4 builds and the headers beside them)
+  file(GLOB _hy4_sycl_ds4 RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} src/ds4/*.h src/ds4/*.hpp src/ds4/*.cuh src/ds4/*.inc)
+  set(_hy4_sycl_in src/hy4 src/ds4/ds4_iq.cu src/ds4/ds4_lt.cu ${_hy4_sycl_ds4})
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_hy4_sycl_in}
+                  RESULT_VARIABLE _hy4_sycl_pass)
+  if(NOT _hy4_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on maya-hy4's sources")
+  endif()
+  file(GLOB _hy4_sycl_dep ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4/*)
+  list(TRANSFORM _hy4_sycl_in PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_sycl_dep} ${_hy4_sycl_in})
+  maya_glm_sycl_sources(_hy4_sycl_gpu hy4/hy4_main.cpp hy4/hy4_model.cu hy4/hy4_vision.cu hy4/hy4_kernels.cu
+                        hy4/hy4_tp.cpp ds4/ds4_iq.cu ds4/ds4_lt.cu)
+  # (the CPU lane's files as maya-ik2's Intel build compiles them: no GPU header in front)
+  add_library(hy4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(hy4_sycl_cpu PRIVATE include src/hy4 src/mm3 third_party/ggml)
+  target_link_libraries(hy4_sycl_cpu PRIVATE maya_sycl_runtime maya_kernels_cpu)
+  target_compile_definitions(hy4_sycl_cpu PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  set_target_properties(hy4_sycl_cpu PROPERTIES CXX_STANDARD 20)
+  # (the CPU lane kernels' build: a hash of their sources, as the NVIDIA / AMD build names it - maya-hy4 remembers per
+  #  PC whether its 4-bit expert copies pay by this too, and its route key reads "unknown" without it)
+  file(GLOB _hy4_sycl_lane src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
+       src/kernels/cpu/iq*.cpp src/kernels/cpu/iq*.inc include/maya/kernels/cpu/iq*.hpp)
+  list(SORT _hy4_sycl_lane)
+  set(_hy4_sycl_lane_sum "")
+  foreach(_f IN LISTS _hy4_sycl_lane)
+    file(MD5 "${_f}" _h)
+    string(APPEND _hy4_sycl_lane_sum "${_h}")
+  endforeach()
+  string(MD5 _hy4_sycl_lane_sum "${_hy4_sycl_lane_sum}")
+  string(SUBSTRING "${_hy4_sycl_lane_sum}" 0 12 _hy4_sycl_lane_sum)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_sycl_lane})
+  target_compile_definitions(hy4_sycl_cpu PRIVATE HY4_LANE_KERNELS=k${_hy4_sycl_lane_sum})
+  add_executable(maya-hy4 EXCLUDE_FROM_ALL ${_hy4_sycl_gpu} $<TARGET_OBJECTS:hy4_sycl_cpu>)
+  # (the copy's headers and the Intel headers first; include/maya/sycl_compat/hy4/maya_hy4_sycl.h in front of every
+  #  source: the GLM engine's Intel header and what maya-hy4 needs beyond it)
+  target_include_directories(maya-hy4 BEFORE PRIVATE include/maya/sycl_compat/hy4 include/maya/sycl_compat/glm
+                                                     ${_glm_sycl_src}/include)
+  target_include_directories(maya-hy4 PRIVATE include src/hy4 src/mm3 third_party/ggml)
+  target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_SYCL_DYN_SHARED_BYTES=40960)
+  if(MSVC)
+    target_compile_options(maya-hy4 PRIVATE /FImaya_hy4_sycl.h)
+  else()
+    target_compile_options(maya-hy4 PRIVATE -include maya_hy4_sycl.h)
+  endif()
+  target_link_libraries(maya-hy4 PRIVATE maya_sycl_runtime maya_kernels_cpu Threads::Threads
+                                         "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+  if(WIN32)
+    target_link_libraries(maya-hy4 PRIVATE dxgi)
+  endif()
+  if(TARGET maya-onemkl)
+    add_dependencies(maya-hy4 maya-onemkl)
+  endif()
+  set_target_properties(maya-hy4 PROPERTIES CXX_STANDARD 20)
+  # maya-hy4's kernel tests (no model: the kernels against their own references; the CUDA build's tests, read as C++)
+  maya_glm_sycl_sources(_hy4_sycl_k hy4/hy4_kernels.cu)
+  maya_glm_sycl_sources(_hy4_sycl_iq ds4/ds4_iq.cu)
+  set(_hy4_sycl_tests tests/hy4_kernels_test.cu tests/hy4_experts_test.cu)
+  set_source_files_properties(${_hy4_sycl_tests} PROPERTIES LANGUAGE CXX)
+  if(MSVC)
+    set_source_files_properties(${_hy4_sycl_tests} PROPERTIES COMPILE_OPTIONS "/TP")
+  else()
+    set_source_files_properties(${_hy4_sycl_tests} PROPERTIES COMPILE_OPTIONS "-xc++")
+  endif()
+  add_executable(hy4_kernels_test EXCLUDE_FROM_ALL tests/hy4_kernels_test.cu ${_hy4_sycl_k})
+  add_executable(hy4_experts_test EXCLUDE_FROM_ALL tests/hy4_experts_test.cu ${_hy4_sycl_k} ${_hy4_sycl_iq}
+                                  $<TARGET_OBJECTS:hy4_sycl_cpu>)
+  foreach(_t hy4_kernels_test hy4_experts_test)
+    target_include_directories(${_t} BEFORE PRIVATE include/maya/sycl_compat/hy4 include/maya/sycl_compat/glm
+                                                    ${_glm_sycl_src}/include)
+    target_include_directories(${_t} PRIVATE include src/hy4 src/mm3 third_party/ggml)
+    target_compile_definitions(${_t} PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_SYCL_DYN_SHARED_BYTES=40960
+                                           MAYA_HY4_SYCL_LEGACY_SYNC)
+    if(MSVC)
+      target_compile_options(${_t} PRIVATE /FImaya_hy4_sycl.h)
+    else()
+      target_compile_options(${_t} PRIVATE -include maya_hy4_sycl.h)
+    endif()
+    target_link_libraries(${_t} PRIVATE maya_sycl_runtime maya_kernels_cpu Threads::Threads
+                                        "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
+  endforeach()
+endif()
 
 if(MAYA_ENABLE_CUDA)
+  # The default has to be set BEFORE enable_language(CUDA): that call fills CMAKE_CUDA_ARCHITECTURES with nvcc's own
+  # default (sm_75 on CUDA 13) when it is unset, so a check after it never fires. A plain `cmake -S . -B build`
+  # then built for sm_75 without a word, and on an RTX 3090 (sm_86) that build loaded and answered short chats but
+  # gave wrong answers past a couple of thousand tokens of context.
+  # The default is `native`: the GPUs of the building PC (cards below compute capability 6.0 are left out below).
+  # A named architecture or a CUDAARCHS environment variable (CMake's own way, read by enable_language) is kept.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "CUDA architectures" FORCE)
+  endif()
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
-  endif()
   # "native" builds for every GPU in the PC that CUDA_VISIBLE_DEVICES leaves visible - at configure time and again at
   # build time (nvcc -arch=native), so a display card beside the GPUs (a Quadro P400 or a GTX 1060 next to V100s, sm_61)
   # was compiled for too and could stop the build (#56). It becomes the list of those cards' own architectures here:
@@ -243,6 +624,10 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
   add_executable(ds4_prefill_stats_test tests/ds4_prefill_stats_test.cpp)
   add_test(NAME ds4_prefill_stats_test COMMAND ds4_prefill_stats_test)
+  # maya-ds4's CPU worker pool: every job once, one caller and two at once (src/ds4/ds4_pool.hpp; no GPU)
+  add_executable(ds4_pool_test tests/ds4_pool_test.cpp)
+  target_link_libraries(ds4_pool_test PRIVATE Threads::Threads)
+  add_test(NAME ds4_pool_test COMMAND ds4_pool_test 5000)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
@@ -266,6 +651,13 @@ if(MAYA_BUILD_TESTS)
   # every row it reads right (src/hy4/hy4_snap.hpp; no GPU)
   add_executable(hy4_snap_test tests/hy4_snap_test.cpp)
   add_test(NAME hy4_snap_test COMMAND hy4_snap_test)
+  # maya-hy4's tensor-parallel Summer: immediate first dispatch after construction must not miss gen=1 (src/hy4/hy4_tp.cpp;
+  # no GPU)
+  add_executable(hy4_tp_summer_test tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp)
+  target_compile_definitions(hy4_tp_summer_test PRIVATE HY4_TP_HOST_ONLY)
+  find_package(Threads REQUIRED)
+  target_link_libraries(hy4_tp_summer_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_tp_summer_test COMMAND hy4_tp_summer_test)
   add_executable(ds4_pcie_test tests/ds4_pcie_test.cpp)
   add_test(NAME ds4_pcie_test COMMAND ds4_pcie_test)
   # the engines' VRAM reserve held for the whole run: the measured figure, the default reserve's rule (#1026)
@@ -956,7 +1348,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # (ik2_off.cu: the offload token path's GPU fetch - a tier of the experts in VRAM, the rest copied in by the GPU)
     add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
     # (third_party/ggml: ggml's IQ3_XXS grid and IQ4_XS values, src/ik2/ik2_iq_tables.h)
-    target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} src/ik2 third_party/ggml)
+    target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 third_party/ggml)
     target_link_libraries(ik2_kernels PUBLIC ${_maya_gpu_runtime_target})
     # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1 / IK2_TP=1)
     # (the offload path's CPU lane, ik2_lane.cpp: its rows in ik2_exact.h's arithmetic on maya-hy4's lane threads -
@@ -972,6 +1364,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(maya-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target} Threads::Threads
                           maya_spec)
     target_compile_definitions(maya-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+    # (--drafting auto's remembered choice is this build's: maya-ds4's maya_build_id.h, written at every build)
+    if(TARGET maya_build_id)
+      add_dependencies(maya-ik2 maya_build_id)
+      target_include_directories(maya-ik2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    endif()
     if(_ik2_hip)   # (AMD: the prompt's FP16 GEMMs on hipBLASLt, each shape's kernel measured and kept - ds4_lt.cu)
       target_sources(maya-ik2 PRIVATE src/ds4/ds4_lt.cu)
       target_include_directories(maya-ik2 PRIVATE src/ds4)
@@ -987,6 +1384,25 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
       set_tests_properties(ik2_kernels_test PROPERTIES TIMEOUT 300)
       list(APPEND _ik2_targets ik2_kernels_test)
+      if(_ik2_hip)   # (AMD: ik2_rdna_iq.inc's expert kernels against the generic ones, bit for bit)
+        add_executable(ik2_rdna_iq_test tests/ik2_rdna_iq_test.cu)
+        target_link_libraries(ik2_rdna_iq_test PRIVATE ik2_kernels)
+        add_test(NAME ik2_rdna_iq_test COMMAND ik2_rdna_iq_test)
+        set_tests_properties(ik2_rdna_iq_test PROPERTIES TIMEOUT 900)
+        list(APPEND _ik2_targets ik2_rdna_iq_test)
+        # (AMD: ik2_rdna_pf.inc's prompt expert kernels against the kernel they stand in for, bit for bit)
+        add_executable(ik2_rdna_pf_test tests/ik2_rdna_pf_test.cu)
+        target_link_libraries(ik2_rdna_pf_test PRIVATE ik2_kernels)
+        add_test(NAME ik2_rdna_pf_test COMMAND ik2_rdna_pf_test)
+        set_tests_properties(ik2_rdna_pf_test PROPERTIES TIMEOUT 900)
+        list(APPEND _ik2_targets ik2_rdna_pf_test)
+        # (AMD: ik2_rdna_at.inc's prompt attention against the one-head kernel it stands in for, bit for bit)
+        add_executable(ik2_rdna_at_test tests/ik2_rdna_at_test.cu)
+        target_link_libraries(ik2_rdna_at_test PRIVATE ik2_kernels)
+        add_test(NAME ik2_rdna_at_test COMMAND ik2_rdna_at_test)
+        set_tests_properties(ik2_rdna_at_test PROPERTIES TIMEOUT 900)
+        list(APPEND _ik2_targets ik2_rdna_at_test)
+      endif()
       add_executable(ik2_cpu_test tests/ik2_cpu_test.cpp src/ik2/ik2_cpu.cpp src/hy4/hy4_lane.cpp
                                   src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
       target_include_directories(ik2_cpu_test PRIVATE include src/ik2 src/hy4 third_party/ggml)
@@ -1485,6 +1901,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # the unified-memory pool/RAM-tier sizing policy (host only)
   add_executable(glm_memory_test tests/glm_memory_test.cpp)
   add_test(NAME glm_memory_test COMMAND glm_memory_test)
+  # Windows with an NVIDIA card: the pinning's margin under the process's budget and its steps down after a refused pin
+  # (include/maya/core/win_pin_plan.hpp; host only, a pretended budget and refusal - runs on every system)
+  add_executable(win_pin_plan_test tests/win_pin_plan_test.cpp)
+  target_include_directories(win_pin_plan_test PRIVATE include)
+  add_test(NAME win_pin_plan_test COMMAND win_pin_plan_test)
   # the devices of a layer split beside the expert helper (host only)
   add_executable(glm_split_devices_test tests/glm_split_devices_test.cpp)
   target_include_directories(glm_split_devices_test PRIVATE include)
@@ -2140,6 +2561,14 @@ if(MAYA_BUILD_TESTS)
     set_tests_properties(exl3_cpu_shuf_test exl3_cpu_shuf_test_env PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     set_tests_properties(exl3_cpu_shuf_test PROPERTIES ENVIRONMENT "MAYA_FORCE_AVX2=1")
     set_tests_properties(exl3_cpu_shuf_test_env PROPERTIES ENVIRONMENT "MAYA_FORCE_AVX2=1;MAYA_EXL3_AVX2_SHUF=1")
+    # MAYA_EXL3_NO_VBMI2 (PR #1422 follow-up): AVX-512 VBMI2 K2=8 (4 bpw) rows_avx512_k8<N> for N=1..8 against generic
+    # AVX-512 VNNI and scalar, bit for bit (synthetic weights, no GPU). Exit 77 (skipped) without VBMI2 or tier 3.
+    add_executable(exl3_cpu_vbmi2_test tests/exl3_cpu_vbmi2_test.cpp)
+    target_link_libraries(exl3_cpu_vbmi2_test PRIVATE maya_kernels_cpu)
+    add_test(NAME exl3_cpu_vbmi2_test COMMAND exl3_cpu_vbmi2_test)
+    add_test(NAME exl3_cpu_vbmi2_test_env COMMAND exl3_cpu_vbmi2_test --env)
+    set_tests_properties(exl3_cpu_vbmi2_test exl3_cpu_vbmi2_test_env PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    set_tests_properties(exl3_cpu_vbmi2_test_env PROPERTIES ENVIRONMENT "MAYA_EXL3_NO_VBMI2=1")
   endif()
 
   if(WIN32)
@@ -2183,3 +2612,16 @@ endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file
 include(cmake/glm_dsa.cmake OPTIONAL)
+if(MAYA_CPU_X86 AND MSVC AND MAYA_ENABLE_SYCL)
+  # (icx on Windows takes MSVC's switches but, as clang, wants each instruction set named: /arch:AVX512 has no VNNI / VBMI)
+  #  - every CPU kernel file built with /arch:AVX512 gets them)
+  get_target_property(_maya_cpu_srcs maya_kernels_cpu SOURCES)
+  foreach(_f IN LISTS _maya_cpu_srcs)
+    get_source_file_property(_o ${_f} COMPILE_OPTIONS)
+    if(_o MATCHES "/arch:AVX512")
+      set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS "/clang:-mavx512vnni" "/clang:-mavx512vbmi")
+    elseif(_o MATCHES "/arch:AVX2")
+      set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS "/clang:-mavxvnni")
+    endif()
+  endforeach()
+endif()

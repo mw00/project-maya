@@ -49,6 +49,8 @@ adds room for the system and the default context.
 | | Maya-M | 46.0 | ~47 | **56** (an 8 GB GPU + 48 GB RAM, at 262K) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
 | | Maya-L | 59.2 | ~59 | **68** (an 8 GB GPU + 60 GB RAM, at 262K) | NVIDIA (V100 and newer; cards from 8 GB), AMD on Linux ⁵ |
 | **Inkling 2 Mini** | Maya-L | 17.6 | ~24 (at 262K, FP8 cache) | **32** (a 24 GB GPU holds it whole; or an 8 GB GPU + 24 GB RAM) | NVIDIA (V100 / RTX 20 and newer; cards from 8 GB), Linux and Windows; AMD on Linux (cards from 12 GB) |
+| **Inkling 2 Small** | IQ2_XXS-mix | 150 (+ 3.4 drafter) | ~143 (at 32K, FP8 cache) | **160** (a 12 GB GPU + ~140 GB RAM at 32K; two 32 GB GPUs + ~116 GB RAM; a 192 GB Ryzen AI Max holds it whole) | NVIDIA (V100 / RTX 20 and newer; cards from 12 GB, one or more), Linux, one GPU on Windows; AMD on Linux (cards from 12 GB, a 192 GB Ryzen AI Max) |
+| | IQ1_S-mix | 129.7 (+ 3.4 drafter) | ~124 (at 32K, FP8 cache) | **140** (its experts 19 GiB fewer than the IQ2_XXS-mix's; the same cards; the setup picks it where the IQ2_XXS-mix does not fit) | as the IQ2_XXS-mix |
 
 \* Mac (Apple Silicon) support is experimental, GLM-5.3-Flash's GGUF quants only.
 ¹ DeepSeek's download includes its n-gram (Engram) tables, which always stay on the SSD and never count toward memory.
@@ -72,6 +74,21 @@ Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its expert
   keeps every expert in VRAM. Smaller cards (NVIDIA from 8 GB, AMD from 12 GB) keep the most-used experts in VRAM
   and the others in RAM: about 13 GB of RAM with an 8 GB card at its default 32K context.
 - **Total:** about 32 GB of VRAM + RAM at 262K; no part is read from the SSD.
+
+### Inkling 2 Small
+
+- **The model:** 133.8 GiB of experts and 5.4 GiB of other weights on the GPU (the embedding, 0.5 GiB, stays in RAM);
+  its cache 16 KiB a token in FP8 (the default; 32 KiB in F16): 0.5 GiB at 32K, 4 GiB at 256K, 16 GiB at 1M.
+- **VRAM:** 12 GB at least. The first GPU holds the other weights, the cache and the prompts' room (about 9 GiB at
+  32K) and as many experts as fit; a second GPU takes more of them. Everything else stays in pinned RAM: about
+  116 GB of RAM with two 32 GB GPUs, about 137 GB with one 12 GB GPU (32K context).
+- **A Ryzen AI Max (Gorgon Halo, 192 GB):** every expert in its memory (about 143 GiB at 32K, 146 GiB at 256K); a
+  128 GB one cannot hold it.
+- **Total:** about 150-160 GB of VRAM + RAM; no part is read from the SSD (the setup says so before it downloads).
+- **Its IQ1_S-mix (129.7 GB):** 114.9 GiB of experts, the rest as above - about 19 GiB less of RAM (or VRAM) for
+  the same context; about 130-140 GB of VRAM + RAM. The setup picks it where the IQ2_XXS-mix does not fit.
+- **The drafter:** its MTP block (3.4 GB) and an FP16 copy of the head (1.7 GB) on the first GPU, where they fit
+  beside the model's plan; else drafting is off, said by the setup.
 
 ### Hy4-Flash · Maya-XS
 
