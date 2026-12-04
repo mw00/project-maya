@@ -266,15 +266,16 @@ void test_graphs(ctx_ops & ops) {
 
 // two sub-devices of one CPU device in one context: the destination's compute queue must wait for a peer copy
 void test_peer() {
-    sycl::device              root(sycl::cpu_selector_v);
+    sycl::device              root;
     std::vector<sycl::device> subs;
     try {
+        root              = sycl::device(sycl::cpu_selector_v);  // none when ONEAPI_DEVICE_SELECTOR shows only a GPU
         const unsigned cu = root.get_info<sycl::info::device::max_compute_units>();
         if (cu >= 2) {
             subs = root.create_sub_devices<sycl::info::partition_property::partition_equally>(cu / 2);
         }
     } catch (const sycl::exception & ex) {
-        std::printf("peer: skipped (the CPU device cannot be partitioned: %s)\n", ex.what());
+        std::printf("peer: skipped (no CPU device, or it cannot be partitioned: %s)\n", ex.what());
         return;
     }
     if (subs.size() < 2) {

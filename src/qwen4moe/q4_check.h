@@ -59,6 +59,10 @@ const char * usage();
 
 // A JSON value: objects keep their order, integers stay exact (u64 included).
 struct json {
+    // user-provided: with a defaulted one, clang (icpx) with libstdc++ 13 in C++20 instantiates the vector of pairs
+    // below while json is still incomplete, and fails
+    json() {}
+
     enum kind_t { null_v, bool_v, int_v, num_v, str_v, arr_v, obj_v };
     kind_t                                    kind = null_v;
     bool                                      b    = false;

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -491,9 +492,13 @@ void q4s_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
     }
     sycl::queue & q = p_->q(l);
     try {
-        sycl::event e = q.memset(dst, byte, n);
         if (p_->pageable(dst)) {
-            e.wait_and_throw();  // as copy
+            // synchronous, as copy, and on the host after the queue's earlier work: Level Zero refuses a memset of
+            // memory outside USM (UR_RESULT_ERROR_INVALID_ARGUMENT on the B580; the OpenCL CPU device takes it)
+            q.wait_and_throw();
+            std::memset(dst, byte, n);
+        } else {
+            q.memset(dst, byte, n);
         }
     } catch (const sycl::exception & ex) {
         ctx_fail(std::string("fill: ") + ex.what());

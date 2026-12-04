@@ -435,9 +435,12 @@ struct scratch {
     scratch(const scratch &) = delete;
     scratch & operator=(const scratch &) = delete;
 
-    // name may hold '/': the twin goes into that subdirectory (one per case that looks beside its model)
+    // name may hold '/': the twin goes into that subdirectory (one per case that looks beside its model). The path is
+    // spelt with the platform's separator, as the engine joins a file found beside the model with the directory's own
+    // (Windows: '\' throughout, not root\sub/name)
     std::string write(const doc & d, const std::string & name) {
-        const fs::path p = root / from_u8(name + ".gguf");
+        fs::path p = root / from_u8(name + ".gguf");
+        p.make_preferred();
         fs::create_directories(p.parent_path());
         d.save(u8(p));
         ++n;
@@ -1585,7 +1588,7 @@ std::vector<std::string> write_parts(scratch & S, const std::vector<doc> & parts
         if (keep.empty() || keep[i]) {
             paths.push_back(S.write(parts[i], name));
         } else {
-            paths.push_back(u8(S.root / from_u8(name + ".gguf")));
+            paths.push_back(u8((S.root / from_u8(name + ".gguf")).make_preferred()));  // spelt as S.write spells it
         }
     }
     return paths;

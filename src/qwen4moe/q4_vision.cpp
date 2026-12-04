@@ -163,12 +163,14 @@ void softmax_row(float * p, int64_t n, float scale) {
 // build): 1 + a x x is one fused multiply-add (fma(a x, x, 1)), everything else is rounded step by step. ggml's F16
 // table is made from this function, so the contraction decides its entries: without it, the entry of x =
 // -1.9990234375 is one F16 ulp higher (-0.0454712 instead of the -0.0455017 that libmtmd's table holds), and every
-// other entry is the same. std::fma rounds once on every platform, so the table is the same everywhere.
+// other entry is the same. std::fma rounds once on every platform, so the table is the same everywhere. tanh is taken
+// in double and rounded to float: the table of glibc's tanhf (correctly rounded from glibc 2.41) and the Windows CRT's,
+// also where the C library is Intel's (an icx/icpx build), whose tanhf rounds otherwise and changes the table.
 constexpr float GELU_COEF_A    = 0.044715f;
 constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
 
 float gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + std::tanh(SQRT_2_OVER_PI * x * std::fma(GELU_COEF_A * x, x, 1.0f)));
+    return 0.5f * x * (1.0f + (float) std::tanh((double) (SQRT_2_OVER_PI * x * std::fma(GELU_COEF_A * x, x, 1.0f))));
 }
 
 // ggml_table_gelu_f16: the F16 result of ggml_gelu_f32 for every F16 input
