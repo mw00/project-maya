@@ -2245,6 +2245,34 @@ __global__ void gather_f16_16_kernel(const uint16_t* __restrict__ x16, const int
 }
 
 // out[idx[row]] += wr[row] * y[row] over rows (one expert's tokens: each token at most once, so no two rows collide)
+// moe_rows_combine for the sorted rows [r0, r1) alone (y: their rows, row r at y + (r - r0) C): each token's picks in
+// that range added onto out in row order - from 0 for the first range (first), else onto what the ranges before left -
+// so the ranges one after another give moe_rows_combine's sums bit for bit
+__global__ void rows_combine_range_kernel(const float* __restrict__ y, int r0, int r1, const int* __restrict__ inv,
+                                          const float* __restrict__ wtr, int K, int C, float* __restrict__ out, bool first) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    for (int k = 0; k < kk; ++k) {   // (insertion sort of a token's few rows)
+        int v = inv[(size_t) t * K + k], j = k;
+        while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
+        r[j] = v;
+    }
+    int k0 = 0, k1 = 0;
+    while (k0 < kk && r[k0] < r0) ++k0;
+    k1 = k0;
+    while (k1 < kk && r[k1] < r1) ++k1;
+    if (k1 == k0 && !first) return;
+    for (int c4 = threadIdx.x; c4 < C / 4; c4 += blockDim.x) {
+        float4 a = first ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : ((const float4*) (out + (size_t) t * C))[c4];
+        for (int k = k0; k < k1; ++k) {
+            const float w = wtr[r[k]];
+            const float4 v = ((const float4*) (y + (size_t) (r[k] - r0) * C))[c4];
+            a.x = fmaf(w, v.x, a.x), a.y = fmaf(w, v.y, a.y), a.z = fmaf(w, v.z, a.z), a.w = fmaf(w, v.w, a.w);
+        }
+        ((float4*) (out + (size_t) t * C))[c4] = a;
+    }
+}
 __global__ void scatter_add_rows_kernel(const float* __restrict__ y, const int* __restrict__ idx,
                                         const float* __restrict__ wr, int C, float* __restrict__ out, int ld) {
     const int row = blockIdx.x;
@@ -3144,31 +3172,41 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         //  block - into rows in lg (the attention's scratch, free until the next visit), then each token's picks summed
         //  in expert order (moe_rows_combine: run_exp's order).  IK2_EXL3_GROUP=0: an expert at a time, as before.)
         static const bool x3_group = !(getenv("IK2_EXL3_GROUP") && !std::atoi(getenv("IK2_EXL3_GROUP")));
-        if (x3_group && x3_set && d < 0 && !g_off && n_miss == 0 && X.x3eptr &&
-            (size_t) S * (F + 2 * C) * 2 + 256 <= X.lg_cap * 4) {
+        const size_t x3_row_b = (size_t) (F + 2 * C) * 2;   // (a row's h16 and y32 in lg)
+        const int x3_cap = (int) std::min<size_t>((size_t) S, (X.lg_cap * 4 > 512 ? X.lg_cap * 4 - 512 : 0) / x3_row_b);
+        if (x3_group && x3_set && d < 0 && !g_off && n_miss == 0 && X.x3eptr && x3_cap >= 256 &&
+            (S + x3_cap - 1) / x3_cap <= 16) {
             if (X.pf_layers[l % Work::kPfRing] == l) {   // (the prefetches these experts are in, waited for)
                 int b = -1;
                 for (int e = 0; e < c.E; ++e)
                     if (W.cnt[e]) b = std::max(b, X.pf_bs[l % Work::kPfRing][e]);
                 if (b >= 0) CU(cudaStreamWaitEvent(g_s, X.pf_evs[l % Work::kPfRing][b], 0));
             }
-            int max_rows = 0;
-            for (int e = 0; e < c.E; ++e) {
-                X.x3eptr_h[ps][e] = (unsigned long long) X.slot_ptrs[e];
-                max_rows = std::max(max_rows, W.cnt[e]);
-            }
+            for (int e = 0; e < c.E; ++e) X.x3eptr_h[ps][e] = (unsigned long long) X.slot_ptrs[e];
             CU(cudaMemcpyAsync(X.x3eptr, X.x3eptr_h[ps], (size_t) c.E * 8, cudaMemcpyHostToDevice, g_s));
-            uint16_t* h16r = (uint16_t*) X.lg;                                         // [S][F]
-            float* y32r = (float*) (((uintptr_t) (h16r + (size_t) S * F) + 255) & ~(uintptr_t) 255);   // [S][C]
-            ik2::exl3::SetArgs sa;
-            sa.eptr = X.x3eptr, sa.lay = Ly.x3, sa.n_exp = c.E, sa.bounds = X.x3bnd, sa.row0 = 0, sa.max_rows = max_rows;
-            sa.n_embd = C, sa.n_ff = F, sa.gcap = c.gate_cap, sa.ucap = c.up_cap;
-            ik2::exl3::set_gate_up(sa, x32, C, X.gidx, h16r, F, g_s);
-            g_pf.lap(g_pf.ex[2]);
-            ik2::exl3::set_down(sa, h16r, F, y32r, C, g_s);
-            g_pf.lap(g_pf.ex[4]);
-            k::moe_rows_combine(y32r, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
-            g_pf.lap(g_pf.ex[5]);
+            uint16_t* h16r = (uint16_t*) X.lg;                                         // [rows][F]
+            float* y32r = (float*) (((uintptr_t) (h16r + (size_t) x3_cap * F) + 255) & ~(uintptr_t) 255);   // [rows][C]
+            // (the sorted rows in ranges of at most x3_cap - a long chunk's do not fit lg at once: each range's experts
+            //  clipped to it, its rows combined onto the ranges' before in row order - the same sums)
+            const int n_rng = (S + x3_cap - 1) / x3_cap;
+            for (int g = 0; g < n_rng; ++g) {
+                const int R0 = g * x3_cap, R1 = std::min(S, R0 + x3_cap);
+                int* bh = X.x3bnd_h[ps] + (size_t) (c.E + 1) * (g + 1);
+                int max_rows = 0;
+                for (int e = 0; e <= c.E; ++e) bh[e] = std::min(std::max(W.start[e], R0), R1);
+                for (int e = 0; e < c.E; ++e) max_rows = std::max(max_rows, bh[e + 1] - bh[e]);
+                int* bd = X.x3bnd + (size_t) (c.E + 1) * (g + 1);
+                CU(cudaMemcpyAsync(bd, bh, (size_t) (c.E + 1) * 4, cudaMemcpyHostToDevice, g_s));
+                ik2::exl3::SetArgs sa;
+                sa.eptr = X.x3eptr, sa.lay = Ly.x3, sa.n_exp = c.E, sa.bounds = bd, sa.row0 = R0, sa.max_rows = max_rows;
+                sa.n_embd = C, sa.n_ff = F, sa.gcap = c.gate_cap, sa.ucap = c.up_cap;
+                ik2::exl3::set_gate_up(sa, x32, C, X.gidx + R0, h16r, F, g_s);
+                g_pf.lap(g_pf.ex[2]);
+                ik2::exl3::set_down(sa, h16r, F, y32r, C, g_s);
+                g_pf.lap(g_pf.ex[4]);
+                rows_combine_range_kernel<<<T, 256, 0, g_s>>>(y32r, R0, R1, X.inv, X.wtr, c.K, C, X.tmp, g == 0);
+                g_pf.lap(g_pf.ex[5]);
+            }
             X.pf_layers[l % Work::kPfRing] = -1;
             return;
         }
@@ -13422,8 +13460,8 @@ int main(int argc, char** argv) {
         W.x3plan = dalloc<const uint8_t*>(std::max<size_t>(64, S_buf));
         W.x3part = dalloc<float>(std::max<size_t>(64, S_buf) * c.F);
         W.x3grp = dalloc<unsigned long long>(64 + (65 + 64 + 2) / 2 + 1);
-        W.x3bnd = dalloc<int>((size_t) c.E + 1);
-        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3bnd_h[p], (size_t) (c.E + 1) * 4, cudaHostAllocPortable));
+        W.x3bnd = dalloc<int>((size_t) (c.E + 1) * 17);   // (the prompt's starts, then the grouped path's 16 ranges')
+        for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3bnd_h[p], (size_t) (c.E + 1) * 17 * 4, cudaHostAllocPortable));
         W.x3eptr = dalloc<unsigned long long>((size_t) c.E);
         for (int p = 0; p < 2; ++p) CU(cudaHostAlloc(&W.x3eptr_h[p], (size_t) c.E * 8, cudaHostAllocPortable));
     }
