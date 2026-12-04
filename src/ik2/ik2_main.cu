@@ -1132,6 +1132,34 @@ void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y
     gemm16(g_w16, m.N, m.K, x16, T, Y, ldy);
 }
 
+#ifdef IK2_EXL3
+// matmul of a segmented EXL3 matrix (FP16 decodes and a GEMM a segment, as matmul's) with each segment's rows written
+// straight to its own buffer - dst: the buffers and their widths in the segments' order, one a segment - instead of
+// the fused rows unpack_segments takes apart afterwards: the same GEMMs (shapes, inputs), the same bits.  False: not
+// such a matrix or call (the caller then takes matmul + unpack_segments).
+bool matmul_x3_split(const Mat& m, const uint16_t* x16, int T, const std::initializer_list<std::pair<float*, int>>& dst) {
+    if (m.nseg || m.x3.empty() || T <= 4 || !g_w16 || (size_t) m.N * m.K > g_w16_n || m.x3.size() != dst.size())
+        return false;
+    int r = 0;
+    auto it = dst.begin();
+    for (const auto& sg : m.x3) {
+        if (sg.r0 != r || sg.n != it->second) return false;
+        r += sg.n, ++it;
+    }
+    it = dst.begin();
+    for (const auto& sg : m.x3) {
+        const uint16_t* w = sg.f16;
+        if (!w) {
+            ik2::exl3::reconstruct_rows(sg.m, g_w16, false, g_s);
+            w = g_w16;
+        }
+        gemm16(w, sg.n, m.K, x16, T, it->first, it->second);
+        ++it;
+    }
+    return true;
+}
+#endif
+
 std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect) {
     const auto* t = S.info(n);
     if (!t) die("no tensor " + n);
@@ -2440,6 +2468,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     const int HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
     float *q_p = W.q, *k_p = W.kk, *v_p = W.vv, *r_p = W.rr, *gate_p = W.gate, *sink_p = W.sink;
     float *kd_p = W.dyn, *vd_p = W.dyn;
+    bool split_done = false;   // (matmul_x3_split wrote the segments into their buffers)
     if (Ly.sliding) {
         if (Ly.wqkvrg.N > 0) {
             if (msg) {   // the fused rows by the input they take: q | k | v | r, gate (and the sink)
@@ -2449,6 +2478,14 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 matmul_rows(Ly.wqkvrg, HD + KD, KD, in_v, xv16, T, W.qkv + HD + KD, N);
                 matmul_rows(Ly.wqkvrg, HD + 2 * KD, N - HD - 2 * KD, in_q, W.x16, T, W.qkv + HD + 2 * KD, N);
             } else {
+#ifdef IK2_EXL3   // (an EXL3 pack's segments straight into their buffers: no unpack below)
+                if (T > 1 && (!g_dense_q8 ? matmul_x3_split(Ly.wqkvrg, W.x16, T, {{W.q, HD}, {W.kk, KD}, {W.vv, KD},
+                                                                                {W.rr, HR}, {W.gate, HD}, {W.sink, c.H}})
+                                         : matmul_x3_split(Ly.wqkvrg, W.x16, T, {{W.q, HD}, {W.kk, KD}, {W.vv, KD},
+                                                                                {W.rr, HR}, {W.gate, HD}})))
+                    split_done = true;
+                else
+#endif
                 matmul(Ly.wqkvrg, in_q, W.x16, T, W.qkv, Ly.wqkvrg.N);
             }
             const bool has_sink = !g_dense_q8;
@@ -2459,7 +2496,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 r_p = v_p + KD;
                 gate_p = r_p + HR;
                 if (has_sink) sink_p = gate_p + HD;
-            } else {
+            } else if (!split_done) {
                 if (has_sink)
                     unpack_segments(W.qkv, T,
                                     {{W.q, HD}, {W.kk, KD}, {W.vv, KD}, {W.rr, HR}, {W.gate, HD}, {W.sink, c.H}}, g_s);
@@ -2481,6 +2518,12 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         k::conv4(v_p, Ly.h_v, Ly.sc_v, nullptr, 0, T, KD, W.vconv, g_s);
     } else {
         if (Ly.wqrg.N > 0) {
+#ifdef IK2_EXL3   // (an EXL3 pack's segments straight into their buffers: no unpack below)
+            if (T > 1 && (!g_dense_q8 ? matmul_x3_split(Ly.wqrg, W.x16, T, {{W.q, HD}, {W.rr, HR}, {W.gate, HD}, {W.sink, c.H}})
+                                      : matmul_x3_split(Ly.wqrg, W.x16, T, {{W.q, HD}, {W.rr, HR}, {W.gate, HD}})))
+                split_done = true;
+            else
+#endif
             matmul(Ly.wqrg, in_q, W.x16, T, W.qkv, Ly.wqrg.N);
             const bool has_sink = !g_dense_q8;
             if (T == 1) {
@@ -2488,7 +2531,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 r_p = q_p + HD;
                 gate_p = r_p + HR;
                 if (has_sink) sink_p = gate_p + HD;
-            } else {
+            } else if (!split_done) {
                 if (has_sink)
                     unpack_segments(W.qkv, T, {{W.q, HD}, {W.rr, HR}, {W.gate, HD}, {W.sink, c.H}}, g_s);
                 else
