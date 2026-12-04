@@ -8,53 +8,53 @@ macro(maya_qwen_quant_layer)
     set(MAYA_QWEN_QUANT_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   set(_sq ${MAYA_QWEN_QUANT_ROOT})
-  set(_maya_qwen_quant_srcs ${_sq}/src/quant/types.cpp ${_sq}/src/quant/isa.cpp ${_sq}/src/quant/dispatch.cpp ${_sq}/src/quant/selfcheck.cpp
-                         ${_sq}/src/quant/act_ref.cpp ${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/dequant.cpp)
+  set(_maya_qwen_quant_srcs ${_sq}/quant/types.cpp ${_sq}/quant/isa.cpp ${_sq}/quant/dispatch.cpp ${_sq}/quant/selfcheck.cpp
+                         ${_sq}/quant/act_ref.cpp ${_sq}/quant/dot_generic.cpp ${_sq}/quant/dequant.cpp)
   add_library(maya_qwen_quant STATIC ${_maya_qwen_quant_srcs})
-  target_include_directories(maya_qwen_quant PUBLIC ${_sq}/include PRIVATE ${_sq}/src/quant)
+  target_include_directories(maya_qwen_quant PUBLIC ${MAYA_QWEN_INCLUDE_ROOT} PRIVATE ${_sq}/quant)
   if(NOT MAYA_QWEN_CPU_X86)
     # arm64 and the rest: the S_K / SF4 / MX8 codecs are one compile-time-selected TU (NEON dotprod is checked at run time inside it); x86 builds them as run-time tiers below
-    target_sources(maya_qwen_quant PRIVATE ${_sq}/src/quant/sk_codecs.cpp)
+    target_sources(maya_qwen_quant PRIVATE ${_sq}/quant/sk_codecs.cpp)
   endif()
   if(NOT MSVC)
     # the Generic contract is ggml's _generic C code, summed in order: no contraction into FMA whatever the target's baseline
-    set_source_files_properties(${_sq}/src/quant/dot_generic.cpp ${_sq}/src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(${_sq}/quant/dot_generic.cpp ${_sq}/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   endif()
   if(MAYA_QWEN_CPU_X86)
     # the x86 tiers: ggml's own x86 code ported, each file compiled with its flavour's instruction-set flags so the #if __AVX2__ / __AVX__ branches
     # select what ggml-cpu selects for that flavour (the release builds are AVX2; MAYA_QWEN_ISA_FLOOR=avx is the AVX-only one)
-    target_sources(maya_qwen_quant PRIVATE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp ${_sq}/src/quant/x86/dot_avx.cpp
-                                       ${_sq}/src/quant/x86/act_avx.cpp ${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp)
+    target_sources(maya_qwen_quant PRIVATE ${_sq}/quant/x86/dot_avx2.cpp ${_sq}/quant/x86/act_avx2.cpp ${_sq}/quant/x86/dot_avx.cpp
+                                       ${_sq}/quant/x86/act_avx.cpp ${_sq}/quant/x86/dot_avx512.cpp ${_sq}/quant/x86/act_avx512.cpp)
     target_compile_definitions(maya_qwen_quant PRIVATE MAYA_QWEN_QUANT_X86_TIERS=1)
-    # The S_K / SF4 / MX8 codecs (sk_codecs.cpp) as three tiers (base / avx2 / avx512) chosen at run time by sk_dispatch.cpp from caps() (src/quant/sk_tiers.hpp):
+    # The S_K / SF4 / MX8 codecs (sk_codecs.cpp) as three tiers (base / avx2 / avx512) chosen at run time by sk_dispatch.cpp from caps() (quant/sk_tiers.hpp):
     # a CPU without AVX2 never executes an AVX2 instruction of them, and a -march=native host cannot leak wide code into the base tier.  The tier files are
     # -ffp-contract=off: the float steps are the base tier's in the base tier's order and the integer sums are exact, so the S_K dots are bit-identical per tier.
-    target_sources(maya_qwen_quant PRIVATE ${_sq}/src/quant/sk_dispatch.cpp ${_sq}/src/quant/sk_codecs_base.cpp
-                                       ${_sq}/src/quant/x86/sk_codecs_avx2.cpp ${_sq}/src/quant/x86/sk_codecs_avx512.cpp)
+    target_sources(maya_qwen_quant PRIVATE ${_sq}/quant/sk_dispatch.cpp ${_sq}/quant/sk_codecs_base.cpp
+                                       ${_sq}/quant/x86/sk_codecs_avx2.cpp ${_sq}/quant/x86/sk_codecs_avx512.cpp)
     target_compile_definitions(maya_qwen_quant PRIVATE MAYA_QWEN_SK_X86_TIERS=1)
     if(MSVC)
-      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(${_sq}/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
+        set_source_files_properties(${_sq}/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
       else()
-        set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+        set_source_files_properties(${_sq}/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
     else()
-      set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
-      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-      set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
+      set_source_files_properties(${_sq}/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+      set_source_files_properties(${_sq}/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      set_source_files_properties(${_sq}/quant/x86/sk_codecs_avx512.cpp PROPERTIES
                                   COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
     endif()
     if(MSVC)
       # MSVC contracts neither ggml-cpu's C nor these files' intrinsics (measured: 0 differences from its own ggml in all three flavours); the Windows bits
       # differ from GCC's in the Q5_K and IQ1_S dots, see below.  Under clang-cl (MSVC frontend + Clang compiler), /arch:AVX512 enables Skylake-X only,
       # so pass /clang:-mavx512vnni explicitly so dot_avx512.cpp emits VPDPBUSD.
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+      set_source_files_properties(${_sq}/quant/x86/dot_avx2.cpp ${_sq}/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(${_sq}/quant/x86/dot_avx.cpp ${_sq}/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-        set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
+        set_source_files_properties(${_sq}/quant/x86/dot_avx512.cpp ${_sq}/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
       else()
-        set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+        set_source_files_properties(${_sq}/quant/x86/dot_avx512.cpp ${_sq}/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
     else()
       # What is pinned, and against what: the reference is ggml-cpu as GCC 13.3 builds it (C, gnu11, where GCC contracts a multiply and an add into an
@@ -67,11 +67,11 @@ macro(maya_qwen_quant_layer)
       # built here is compared for information.  MSVC (branch above, no pin): ours equals MSVC's ggml, which does not contract the intrinsics, so
       # Q5_K and IQ1_S dots differ from GCC's by 1-512 ulp (the golden file's msvc lines).
       set(MAYA_QWEN_QUANT_AVX2_EXTRA "" CACHE STRING "extra compile options for the AVX2 tier files (experiments), semicolon separated")
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast;${MAYA_QWEN_QUANT_AVX2_EXTRA}")
+      set_source_files_properties(${_sq}/quant/x86/dot_avx2.cpp ${_sq}/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast;${MAYA_QWEN_QUANT_AVX2_EXTRA}")
       # AVX2, FMA and F16C explicitly off: a -march=native build host must not leak wider code into the AVX-only tier
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
+      set_source_files_properties(${_sq}/quant/x86/dot_avx.cpp ${_sq}/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
       # the 512-bit kernels of the Avx2 contract: F/DQ/BW/VL + VNNI (what Isa::Avx512 means), called only behind caps()
-      set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS
+      set_source_files_properties(${_sq}/quant/x86/dot_avx512.cpp ${_sq}/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                   "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
     endif()
   endif()
@@ -91,15 +91,15 @@ macro(maya_qwen_quant_layer)
     else()
       set(_sq_ref_contract on)
     endif()
-    set_source_files_properties(${_sq}/src/quant/act_ref.cpp ${_sq}/src/quant/dequant.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=${_sq_ref_contract}")
-    target_sources(maya_qwen_quant PRIVATE ${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp)
+    set_source_files_properties(${_sq}/quant/act_ref.cpp ${_sq}/quant/dequant.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=${_sq_ref_contract}")
+    target_sources(maya_qwen_quant PRIVATE ${_sq}/quant/arm/dot_neon.cpp ${_sq}/quant/arm/act_neon.cpp)
     target_compile_definitions(maya_qwen_quant PRIVATE MAYA_QWEN_QUANT_ARM_TIERS=1)
     set(MAYA_QWEN_QUANT_NEON_EXTRA "" CACHE STRING "extra compile options for the Arm tier files (experiments), semicolon separated")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
+      set_source_files_properties(${_sq}/quant/arm/dot_neon.cpp ${_sq}/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
                                   "-march=armv8.2-a+dotprod+fp16+i8mm;-ffp-contract=fast;${MAYA_QWEN_QUANT_NEON_EXTRA}")
     else()
-      set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
+      set_source_files_properties(${_sq}/quant/arm/dot_neon.cpp ${_sq}/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
                                   "-march=armv8.2-a+dotprod+fp16+i8mm;${MAYA_QWEN_QUANT_NEON_EXTRA}")
     endif()
   endif()
@@ -112,7 +112,7 @@ macro(maya_qwen_quant_layer)
     if(MAYA_QWEN_CPU_X86)
       # the run-time ISA tiers of the S_K / SF4 / MX8 codecs against each other: S_K bit-identical (no GPU); run it under qemu -cpu EPYC-Genoa for the avx512 tier
       add_executable(sk_tier_test ${_sq}/tests/quant/sk_tier_test.cpp)
-      target_include_directories(sk_tier_test PRIVATE ${_sq}/src/quant)
+      target_include_directories(sk_tier_test PRIVATE ${_sq}/quant)
       target_link_libraries(sk_tier_test PRIVATE maya_qwen_quant)
       add_test(NAME sk_tier_test COMMAND sk_tier_test)
     endif()
@@ -128,7 +128,7 @@ macro(maya_qwen_quant_layer)
     # the oracle: ggml-cpu's own dots and quantizers (the flavour of the ggml-cpu this build links decides the contract checked)
     add_executable(quant_parity ${_sq}/tests/quant/quant_parity.cpp)
     target_link_libraries(quant_parity PRIVATE maya_qwen_quant ggml-cpu ggml-base)
-    target_include_directories(quant_parity PRIVATE ${_sq}/src/quant)
+    target_include_directories(quant_parity PRIVATE ${_sq}/quant)
     # leg 1 of the oracle: the golden reference digests (tests/quant/quant_parity.cpp says how they are made and checked)
     target_compile_definitions(quant_parity PRIVATE MAYA_QWEN_QUANT_GOLDEN_FILE="${_sq}/tests/quant/golden_x86.txt")
     add_test(NAME quant_parity COMMAND quant_parity)

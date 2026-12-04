@@ -14,11 +14,11 @@ macro(maya_qwen_hip_gfx906_toolchain)
   add_library(CUDA::cudart INTERFACE IMPORTED)
   target_link_libraries(CUDA::cudart INTERFACE hip::host)
   target_compile_definitions(CUDA::cudart INTERFACE MAYA_QWEN_HIP_GFX906=1 __HIP_PLATFORM_AMD__=1)
-  target_include_directories(CUDA::cudart BEFORE INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+  target_include_directories(CUDA::cudart BEFORE INTERFACE ${MAYA_QWEN_INCLUDE_ROOT}/maya/qwen/platform/hip_compat)
   add_library(CUDA::cublas INTERFACE IMPORTED)
   target_link_libraries(CUDA::cublas INTERFACE roc::hipblas CUDA::cudart)
-  set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
-  include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+  set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${MAYA_QWEN_INCLUDE_ROOT}/maya/qwen/platform/hip_compat)
+  include_directories(BEFORE ${MAYA_QWEN_INCLUDE_ROOT}/maya/qwen/platform/hip_compat)
   add_compile_definitions(MAYA_QWEN_HIP_GFX906=1)
   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
   set(_maya_qwen_gpu_runtime_target CUDA::cudart)
@@ -32,15 +32,15 @@ endmacro()
 macro(maya_qwen_hip_pf_own)
     set(_maya_qwen_gg "${_maya_qwen_ggml_root}/ggml")   # (the tests' include path)
     set(_maya_qwen_pf_own_sources
-      src/prefill/moe_fused.cu
-      src/prefill/moe_fused_iq.cu
-      src/prefill/moe_fused_iq_q36.cu
-      src/prefill/moe_f16_kq.cu
-      src/prefill/moe_p1a.cu
-      src/prefill/moe_helpers.cu)
+      prefill/moe_fused.cu
+      prefill/moe_fused_iq.cu
+      prefill/moe_fused_iq_q36.cu
+      prefill/moe_f16_kq.cu
+      prefill/moe_p1a.cu
+      prefill/moe_helpers.cu)
     set_source_files_properties(${_maya_qwen_pf_own_sources} PROPERTIES LANGUAGE HIP INCLUDE_DIRECTORIES "${MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR}")
-    add_library(maya_qwen_pf_own STATIC ${_maya_qwen_pf_own_sources} src/prefill/mmq_absent.cpp src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp src/prefill/moe_fp8_mxf_tc_absent.cpp)
-    target_include_directories(maya_qwen_pf_own PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml" PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_library(maya_qwen_pf_own STATIC ${_maya_qwen_pf_own_sources} prefill/mmq_absent.cpp prefill/moe_fp4_tc_absent.cpp prefill/dense_fp4_tc_absent.cpp prefill/moe_fp8_mxf_tc_absent.cpp)
+    target_include_directories(maya_qwen_pf_own PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml" PUBLIC ${MAYA_QWEN_INCLUDE_ROOT})
     target_compile_definitions(maya_qwen_pf_own PRIVATE GGML_USE_HIP=1)
     target_link_libraries(maya_qwen_pf_own PUBLIC maya_qwen_quant hip::host roc::hipblas)
     target_link_libraries(maya_qwen_prefill PUBLIC maya_qwen_pf_own)
@@ -94,8 +94,8 @@ macro(maya_qwen_hip_prompt_tests)
     list(APPEND _maya_qwen_hip_tests hip_prefill_expert_paths_bench)
     # the hyper-connection read's fused up projection + mix (gr_upmix, MAYA_QWEN_HC_UPMIX) on gfx11: BF16 images against the default pair, and the FP16 prompt
     # path's FP16 images (MAYA_QWEN_HIP_PROMPT_F16=1) against the FP64 reference; exit 77 off gfx11 / without a card
-    set_source_files_properties(src/prefill/gr_upmix_parity.cu PROPERTIES LANGUAGE HIP INCLUDE_DIRECTORIES "${MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR}")
-    add_executable(hip_gr_upmix_parity src/prefill/gr_upmix_parity.cu)
+    set_source_files_properties(prefill/gr_upmix_parity.cu PROPERTIES LANGUAGE HIP INCLUDE_DIRECTORIES "${MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR}")
+    add_executable(hip_gr_upmix_parity prefill/gr_upmix_parity.cu)
     target_link_libraries(hip_gr_upmix_parity PRIVATE maya_qwen_prefill maya_qwen_hip_runtime)
     add_test(NAME hip_gr_upmix_parity COMMAND hip_gr_upmix_parity --max-t 8192)
     set_tests_properties(hip_gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -132,7 +132,7 @@ endmacro()
 # HIP gfx906: every CUDA source of the tree compiled as HIP
 macro(maya_qwen_hip_gfx906_sources)
 if(MAYA_QWEN_HIP_GFX906)
-  file(GLOB_RECURSE _maya_qwen_cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/*.cu
+  file(GLOB_RECURSE _maya_qwen_cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/*.cu
        ${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/*.cu)
   set_source_files_properties(${_maya_qwen_cu} PROPERTIES LANGUAGE HIP)
 endif()

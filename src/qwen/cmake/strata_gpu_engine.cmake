@@ -1,4 +1,4 @@
-# cmake/maya_qwen_gpu_engine.cmake - the GPU engine shared by the CUDA and HIP builds.
+# cmake/strata_gpu_engine.cmake - the GPU engine shared by the CUDA and HIP builds.
 #
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
@@ -6,13 +6,13 @@
 # the GPU engine of the CUDA and HIP builds (maya_qwen_core, maya_qwen_kernels, maya_qwen_prefill, maya_qwen_engine, strata, the Qwen3.6 engine and their tests): shared by both backends
 macro(maya_qwen_gpu_engine)
 if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
-  add_library(maya_qwen_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
-                               src/core/layout.cpp)
-  target_include_directories(maya_qwen_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
+  add_library(maya_qwen_core STATIC core/device.cu core/pinned.cu platform/memory.cpp platform/io_priority.cpp core/graph.cpp core/weights.cpp
+                               core/layout.cpp)
+  target_include_directories(maya_qwen_core PUBLIC ${MAYA_QWEN_INCLUDE_ROOT})
+  # the DFlash2 drafter (core/dflash2.cpp, kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
   target_compile_definitions(maya_qwen_core PUBLIC MAYA_QWEN_HAVE_DFLASH2=1)
   if(MAYA_QWEN_ENABLE_CUDA AND MAYA_QWEN_EXPERIMENTAL_SM60)
-    # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
+    # the runtime device check (core/device.cu) admits the cards this build was made for (#236)
     target_compile_definitions(maya_qwen_core PRIVATE MAYA_QWEN_EXPERIMENTAL_SM60=1)
   endif()
   # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -20,19 +20,19 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
   target_link_libraries(maya_qwen_core PUBLIC maya_qwen_plan maya_qwen_warnings ${_maya_qwen_gpu_runtime_target} ${CMAKE_DL_LIBS})
 
-  add_executable(strata-device src/core/device_main.cpp)
+  add_executable(strata-device core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE maya_qwen_core)
 
-  # maya_qwen_core (src/core/pinned.cu, MAYA_QWEN_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in maya_qwen_kernels_cpu:
+  # maya_qwen_core (core/pinned.cu, MAYA_QWEN_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in maya_qwen_kernels_cpu:
   # the programs below that pull pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
-  add_executable(strata-load src/core/load_main.cpp)
+  add_executable(strata-load core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE maya_qwen_core maya_qwen_kernels maya_qwen_kernels_cpu)
 
-  add_executable(strata-concurrent src/core/concurrent_main.cpp)
+  add_executable(strata-concurrent core/concurrent_main.cpp)
   target_include_directories(strata-concurrent PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(strata-concurrent PRIVATE maya_qwen_core maya_qwen_kernels maya_qwen_kernels_cpu ${_maya_qwen_gpu_runtime_target})
 
-  add_executable(strata-overlap src/core/overlap_main.cpp)
+  add_executable(strata-overlap core/overlap_main.cpp)
   # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
   target_include_directories(strata-overlap PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(strata-overlap PRIVATE maya_qwen_core maya_qwen_kernels maya_qwen_kernels_cpu ${_maya_qwen_gpu_runtime_target})
@@ -51,88 +51,88 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `maya_qwen_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
-  add_library(maya_qwen_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
-                          src/kernels/cuda/s_gemv.cu
-                          src/kernels/cuda/s_gemv_pair.cu
-                          src/kernels/cuda/s2_gemv_quads.cu
-                          src/kernels/cuda/s2_gemv_fast.cu
-                          src/kernels/cuda/router_top10.cu
-                          src/kernels/cuda/quantize_act.cu
-                          src/kernels/cuda/rope.cu
-                          src/kernels/cuda/sampler.cu
-                          src/kernels/cuda/s2_gemv_q8.cu
-    src/kernels/cuda/s2_expert_grouped.cu
-                          src/kernels/cuda/shared_expert.cu
-                          src/kernels/cuda/gr.cu
-                          src/kernels/cuda/gdn.cu
-                          src/kernels/cuda/qsa.cu
-                          src/kernels/cuda/elementwise.cu
-                          src/kernels/cuda/bf16_gemv.cu
-                          src/kernels/cuda/native_mmvq.cu
-                          src/kernels/cuda/native_bf16.cu
-                          src/kernels/cuda/native_gr_norm.cu
-                          src/kernels/cuda/native_moe.cu
-                          src/kernels/cuda/native_gdn.cu
-                          src/kernels/cuda/native_gr_postops.cu
-                          src/kernels/cuda/native_router.cu
-                          src/kernels/cuda/route_prior.cu
-                          src/kernels/cuda/native_gdn_preprocess.cu
-                          src/kernels/cuda/native_qsa.cu
-                          src/kernels/cuda/native_rope.cu
-                          src/kernels/cuda/native_ple_postops.cu
-                          src/kernels/cuda/native_flash_attn.cu
-                          src/kernels/cuda/native_qsa_indexer.cu
-                          src/kernels/cuda/native_qsa_score.cu
-                          src/kernels/cuda/ple.cu
-                          src/kernels/cuda/kv_q8.cu
-                          src/kernels/cuda/kv_stream.cu
-                          src/kernels/cuda/kv_q4.cu
-                          src/kernels/cuda/fused_gr.cu
-                          src/kernels/cuda/cvec.cu
-                          src/kernels/cuda/qsa_decode_attn.cu
-                          src/kernels/cuda/qsa_prompt_attn.cu
-                          src/kernels/cuda/fused_gdn.cu
-                          src/kernels/cuda/dequant_bf16.cu
-                          src/kernels/cuda/qsa_select.cu
-                          src/kernels/cuda/qsa_pattn.cu
-                          src/kernels/cuda/verify_kernels.cu
-                          src/kernels/cuda/dflash2.cu
-                          src/kernels/cuda/iq_kernels.cu
-                          src/kernels/cuda/rdna_gr.cu
-                          src/kernels/cuda/rdna_mmvq.cu
-                          src/kernels/cuda/megakernel_gdn.cu
-                          src/kernels/cuda/vhead_bitplane.cu
-                          src/kernels/cuda/dense_i8_tc.cu
-                          src/kernels/ngram.cpp
-                          src/ngram/ple_reader.cpp
-                          src/platform/direct_file.cpp)
+  add_library(maya_qwen_kernels STATIC kernels/cuda/dequant_s2.cu kernels/cuda/s2_gemv.cu
+                          kernels/cuda/s_gemv.cu
+                          kernels/cuda/s_gemv_pair.cu
+                          kernels/cuda/s2_gemv_quads.cu
+                          kernels/cuda/s2_gemv_fast.cu
+                          kernels/cuda/router_top10.cu
+                          kernels/cuda/quantize_act.cu
+                          kernels/cuda/rope.cu
+                          kernels/cuda/sampler.cu
+                          kernels/cuda/s2_gemv_q8.cu
+    kernels/cuda/s2_expert_grouped.cu
+                          kernels/cuda/shared_expert.cu
+                          kernels/cuda/gr.cu
+                          kernels/cuda/gdn.cu
+                          kernels/cuda/qsa.cu
+                          kernels/cuda/elementwise.cu
+                          kernels/cuda/bf16_gemv.cu
+                          kernels/cuda/native_mmvq.cu
+                          kernels/cuda/native_bf16.cu
+                          kernels/cuda/native_gr_norm.cu
+                          kernels/cuda/native_moe.cu
+                          kernels/cuda/native_gdn.cu
+                          kernels/cuda/native_gr_postops.cu
+                          kernels/cuda/native_router.cu
+                          kernels/cuda/route_prior.cu
+                          kernels/cuda/native_gdn_preprocess.cu
+                          kernels/cuda/native_qsa.cu
+                          kernels/cuda/native_rope.cu
+                          kernels/cuda/native_ple_postops.cu
+                          kernels/cuda/native_flash_attn.cu
+                          kernels/cuda/native_qsa_indexer.cu
+                          kernels/cuda/native_qsa_score.cu
+                          kernels/cuda/ple.cu
+                          kernels/cuda/kv_q8.cu
+                          kernels/cuda/kv_stream.cu
+                          kernels/cuda/kv_q4.cu
+                          kernels/cuda/fused_gr.cu
+                          kernels/cuda/cvec.cu
+                          kernels/cuda/qsa_decode_attn.cu
+                          kernels/cuda/qsa_prompt_attn.cu
+                          kernels/cuda/fused_gdn.cu
+                          kernels/cuda/dequant_bf16.cu
+                          kernels/cuda/qsa_select.cu
+                          kernels/cuda/qsa_pattn.cu
+                          kernels/cuda/verify_kernels.cu
+                          kernels/cuda/dflash2.cu
+                          kernels/cuda/iq_kernels.cu
+                          kernels/cuda/rdna_gr.cu
+                          kernels/cuda/rdna_mmvq.cu
+                          kernels/cuda/megakernel_gdn.cu
+                          kernels/cuda/vhead_bitplane.cu
+                          kernels/cuda/dense_i8_tc.cu
+                          kernels/ngram.cpp
+                          ngram/ple_reader.cpp
+                          platform/direct_file.cpp)
   if(MAYA_QWEN_ENABLE_HIP)
     target_sources(maya_qwen_kernels PRIVATE
-      src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
-      src/kernels/hip/hip_unsloth_wmma.cu
-      src/kernels/hip/hip_unsloth_dp4a.cu)
+      kernels/cuda/nvfp4_decode_sm120_absent.cpp
+      kernels/hip/hip_unsloth_wmma.cu
+      kernels/hip/hip_unsloth_dp4a.cu)
   endif()
   if(MAYA_QWEN_ISA_FLOOR STREQUAL "avx")
     if(MSVC)
-      set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+      set_source_files_properties(kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     else()
-      set_source_files_properties(src/kernels/ngram.cpp PROPERTIES
+      set_source_files_properties(kernels/ngram.cpp PROPERTIES
                                   COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     endif()
   endif()
   target_link_libraries(maya_qwen_kernels PUBLIC maya_qwen_core maya_qwen_artifact)
-  if(MAYA_QWEN_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
-    target_sources(maya_qwen_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+  if(MAYA_QWEN_WITH_LOOP_BUILD)   # the looped-core adapter (flash_next, q4_lite): its kernels and cuBLAS
+    target_sources(maya_qwen_kernels PRIVATE kernels/cuda/loop_adapter.cu)
     target_link_libraries(maya_qwen_kernels PUBLIC ${_maya_qwen_gpu_blas_target})
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(MAYA_QWEN_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
   if(MAYA_QWEN_ENABLE_HIP AND (MAYA_QWEN_BUILD_TESTS OR MAYA_QWEN_PARITY_GFX1100_QSA_SCORES))
-    set_source_files_properties(src/kernels/cuda/qsa_scores_gfx1100_test.cu
-                                src/kernels/qsa_scores_gfx1100_parity.cpp PROPERTIES LANGUAGE HIP)
-    add_executable(qsa_scores_gfx1100_parity src/kernels/qsa_scores_gfx1100_parity.cpp
-                                           src/kernels/cuda/qsa_scores_gfx1100_test.cu)
+    set_source_files_properties(kernels/cuda/qsa_scores_gfx1100_test.cu
+                                kernels/qsa_scores_gfx1100_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(qsa_scores_gfx1100_parity kernels/qsa_scores_gfx1100_parity.cpp
+                                           kernels/cuda/qsa_scores_gfx1100_test.cu)
     target_include_directories(qsa_scores_gfx1100_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(qsa_scores_gfx1100_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     enable_testing()
@@ -141,9 +141,9 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
       ENVIRONMENT "MAYA_QWEN_SCORES_THREAD=1;MAYA_QWEN_SCORES_THREAD_TRACE=1")
   endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
-  # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
+  # the tests, or alone with -DMAYA_QWEN_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
   if((MAYA_QWEN_BUILD_TESTS OR MAYA_QWEN_PARITY_PROMPT_ATTN) AND MAYA_QWEN_ENABLE_CUDA)
-    add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
+    add_executable(qsa_prompt_attn_parity kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE maya_qwen_kernels CUDA::cudart)
   endif()
@@ -151,7 +151,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # the merge), bitwise, on random int8 K/V (GPU, synthetic, no model).  Only in the experimental sm_60 build; it skips
   # (77) on a build without the kernels.
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA AND MAYA_QWEN_EXPERIMENTAL_SM60)
-    add_executable(qsa_pattn_parity src/kernels/qsa_pattn_parity.cpp)
+    add_executable(qsa_pattn_parity kernels/qsa_pattn_parity.cpp)
     target_include_directories(qsa_pattn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_pattn_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_pattn_parity COMMAND qsa_pattn_parity)
@@ -161,7 +161,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # qsa_block_scores, bitwise, on random scores (GPU, synthetic, no model).  The switches force the new kernels on any
   # card; the "n3" case fixes three CTAs a query.  Only in the experimental sm_60 build (skips with 77 otherwise).
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA AND MAYA_QWEN_EXPERIMENTAL_SM60)
-    add_executable(qsa_select_long_parity src/kernels/qsa_select_long_parity.cpp)
+    add_executable(qsa_select_long_parity kernels/qsa_select_long_parity.cpp)
     target_include_directories(qsa_select_long_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_select_long_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_select_long_parity COMMAND qsa_select_long_parity)
@@ -180,7 +180,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # #512: the top-k's active-block bound (Turing's dispatch, forced on any card by MAYA_QWEN_TOPK_ACTIVE_ANY) against
   # the capacity rule, selected ids bitwise
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA)
-    add_executable(qsa_topk_active_parity src/kernels/qsa_topk_active_parity.cpp)
+    add_executable(qsa_topk_active_parity kernels/qsa_topk_active_parity.cpp)
     target_include_directories(qsa_topk_active_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_topk_active_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_topk_active_parity COMMAND qsa_topk_active_parity)
@@ -191,7 +191,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(qsa_topk_active_parity_sample PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MAYA_QWEN_TOPK_SAMPLE=1")
     # MAYA_QWEN_QSA_SLOTS: a batch window's scores, top-k and attention as one launch over rows of different slots
     # against one call per row, bitwise (synthetic, no model)
-    add_executable(qsa_slots_parity src/kernels/qsa_slots_parity.cpp)
+    add_executable(qsa_slots_parity kernels/qsa_slots_parity.cpp)
     target_include_directories(qsa_slots_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_slots_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_slots_parity COMMAND qsa_slots_parity)
@@ -200,7 +200,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(qsa_slots_parity_lanecell PROPERTIES ENVIRONMENT "MAYA_QWEN_ATTN_LANECELL=1")
     # fork: the Daily's decode attention (MAYA_QWEN_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
-    add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
+    add_executable(qsa_merge_daily_parity kernels/qsa_merge_daily_parity.cpp)
     target_include_directories(qsa_merge_daily_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_merge_daily_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_merge_daily_parity_default COMMAND qsa_merge_daily_parity)
@@ -210,14 +210,14 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(qsa_merge_daily_parity_daily PROPERTIES ENVIRONMENT "MAYA_QWEN_ATTN_DAILY=1"
                          SKIP_RETURN_CODE 77)
     # the prompt path's block scores on the thread-per-head kernel (Turing) against the warp kernel, bitwise
-    add_executable(qsa_scores_parity src/kernels/qsa_scores_parity.cpp)
+    add_executable(qsa_scores_parity kernels/qsa_scores_parity.cpp)
     target_include_directories(qsa_scores_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_scores_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_scores_parity COMMAND qsa_scores_parity)
     set_tests_properties(qsa_scores_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MAYA_QWEN_SCORES_THREAD=1")
     # MAYA_QWEN_SELECT_TWO_PASS: the two-pass prompt scores' selection against the tensor-core scorer's, ids and the
     # scored-again blocks bitwise (sm_80+, synthetic, no model)
-    add_executable(qsa_two_pass_parity src/kernels/qsa_two_pass_parity.cpp)
+    add_executable(qsa_two_pass_parity kernels/qsa_two_pass_parity.cpp)
     target_include_directories(qsa_two_pass_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_two_pass_parity PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_two_pass_parity COMMAND qsa_two_pass_parity)
@@ -227,7 +227,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
   # model.  Not in the default build: `cmake --build <dir> --target qsa_rows_bench`.
   if(MAYA_QWEN_ENABLE_CUDA)
-    add_executable(qsa_rows_bench EXCLUDE_FROM_ALL src/kernels/qsa_rows_bench.cpp)
+    add_executable(qsa_rows_bench EXCLUDE_FROM_ALL kernels/qsa_rows_bench.cpp)
     target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_rows_bench PRIVATE maya_qwen_kernels CUDA::cudart)
   endif()
@@ -235,8 +235,8 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
   # 262144-cell capacity (the top-k dispatch follows the capacity) and exits non-zero on a failed gate
   if((MAYA_QWEN_BUILD_TESTS OR MAYA_QWEN_PARITY_PROMPT_ATTN) AND MAYA_QWEN_ENABLE_HIP)
-    add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
-    set_source_files_properties(src/kernels/qsa_select_bench.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(qsa_select_bench kernels/qsa_select_bench.cpp)
+    set_source_files_properties(kernels/qsa_select_bench.cpp PROPERTIES LANGUAGE HIP)
     target_link_libraries(qsa_select_bench PRIVATE maya_qwen_kernels maya_qwen_hip_runtime)
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
     # the FP32 tiled scorer (MAYA_QWEN_SELECT_SIMT=1) on HIP: FP64 gate and selections against the warp kernel at 131K
@@ -246,7 +246,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # the same on CUDA: the tensor-core scorer (sm_80+) or the FP32 tiled one (below sm_80, and forced on any card by
   # MAYA_QWEN_QSA_WARP=1 in the second test) against the warp kernel and FP64, at 32K and 131K
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA)
-    add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
+    add_executable(qsa_select_bench kernels/qsa_select_bench.cpp)
     target_include_directories(qsa_select_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_select_bench PRIVATE maya_qwen_kernels CUDA::cudart)
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
@@ -262,24 +262,24 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   target_include_directories(maya_qwen_kernels PRIVATE third_party/ggml)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(MAYA_QWEN_ENABLE_CUDA)
-    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
-      src/kernels/cuda/native_gr_norm.cu
-      src/kernels/cuda/native_moe.cu
-      src/kernels/cuda/native_gdn.cu
-      src/kernels/cuda/native_gr_postops.cu
-      src/kernels/cuda/native_router.cu
-      src/kernels/cuda/native_gdn_preprocess.cu
-      src/kernels/cuda/native_qsa.cu
-      src/kernels/cuda/native_rope.cu
-      src/kernels/cuda/native_ple_postops.cu
-      src/kernels/cuda/native_flash_attn.cu
-      src/kernels/cuda/native_qsa_indexer.cu
-      src/kernels/cuda/native_qsa_score.cu
+    set_source_files_properties(kernels/cuda/native_mmvq.cu kernels/cuda/native_bf16.cu
+      kernels/cuda/native_gr_norm.cu
+      kernels/cuda/native_moe.cu
+      kernels/cuda/native_gdn.cu
+      kernels/cuda/native_gr_postops.cu
+      kernels/cuda/native_router.cu
+      kernels/cuda/native_gdn_preprocess.cu
+      kernels/cuda/native_qsa.cu
+      kernels/cuda/native_rope.cu
+      kernels/cuda/native_ple_postops.cu
+      kernels/cuda/native_flash_attn.cu
+      kernels/cuda/native_qsa_indexer.cu
+      kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${MAYA_QWEN_HIP_GFX906}>,,--use_fast_math>")
   elseif(MAYA_QWEN_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
-    set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+    set_source_files_properties(kernels/cuda/elementwise.cu kernels/cuda/quantize_act.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   endif()
 
@@ -313,23 +313,23 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # already links `maya_qwen_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(maya_qwen_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
-    src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
-    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
-  target_include_directories(maya_qwen_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_library(maya_qwen_engine STATIC core/layer.cpp core/session.cpp core/expert_source.cpp core/remote_experts.cpp
+    core/remote_expert_opt.cu
+    core/expert_cache.cpp core/native_head.cpp core/native_dense.cpp core/verify.cpp core/mtp.cpp core/dflash2.cpp
+    core/conversation_snapshot.cpp core/conversation_state.cpp core/conversation_memory.cpp core/peer_experts.cpp
+    core/arch_defaults.cpp core/nv_defaults.cpp core/vmm.cpp core/conversation_file.cpp)
+  target_include_directories(maya_qwen_engine PUBLIC ${MAYA_QWEN_INCLUDE_ROOT})
   target_link_libraries(maya_qwen_engine PUBLIC maya_qwen_core maya_qwen_kernels maya_qwen_kernels_cpu ${_maya_qwen_gpu_runtime_target})
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA AND NOT MAYA_QWEN_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
-    target_include_directories(host_graph_launch_test PRIVATE include)
+    target_include_directories(host_graph_launch_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
     target_link_libraries(host_graph_launch_test PRIVATE CUDA::cudart Threads::Threads)
     add_test(NAME host_graph_launch_test COMMAND host_graph_launch_test)
     set_tests_properties(host_graph_launch_test PROPERTIES TIMEOUT 30)
   endif()
   if(MAYA_QWEN_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/exchange_storage_test.cpp")
     add_executable(exchange_storage_test tests/core/exchange_storage_test.cpp)
-    target_include_directories(exchange_storage_test PRIVATE include)
+    target_include_directories(exchange_storage_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
     target_link_libraries(exchange_storage_test PRIVATE Threads::Threads)
     add_test(NAME exchange_storage_test COMMAND exchange_storage_test)
     set_tests_properties(exchange_storage_test PROPERTIES TIMEOUT 60)
@@ -338,8 +338,8 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
   # - no GPU, no CUDA
   if(MAYA_QWEN_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
-    add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
-    target_include_directories(memory_guard_test PRIVATE include)
+    add_executable(memory_guard_test tests/core/memory_guard_test.cpp core/conversation_memory.cpp)
+    target_include_directories(memory_guard_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
     add_test(NAME memory_guard_test COMMAND memory_guard_test)
     set_tests_properties(memory_guard_test PROPERTIES TIMEOUT 60)
   endif()
@@ -442,7 +442,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(expert_cache_slot_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
   if(MAYA_QWEN_BUILD_CONVERSATION_TESTS)
-    add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
+    add_executable(conversation_snapshot_test core/conversation_snapshot_test.cpp)
     target_link_libraries(conversation_snapshot_test PRIVATE maya_qwen_engine)
     add_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)
     set_tests_properties(conversation_snapshot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
@@ -456,7 +456,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
       ENVIRONMENT "MAYA_QWEN_TEST_BIG_GDN=1;MAYA_QWEN_CKPT_ASYNC=1;MAYA_QWEN_CKPT_VRAM_SLOTS=3" SKIP_RETURN_CODE 77 TIMEOUT 300)
     # #6075: two threads saving checkpoints through the one background-copy buffer, forced to overlap; alone and with
     # recent states kept in VRAM
-    add_executable(conversation_ckpt_race_test src/core/conversation_ckpt_race_test.cpp)
+    add_executable(conversation_ckpt_race_test core/conversation_ckpt_race_test.cpp)
     target_link_libraries(conversation_ckpt_race_test PRIVATE maya_qwen_engine)
     add_test(NAME conversation_ckpt_race_test COMMAND conversation_ckpt_race_test)
     set_tests_properties(conversation_ckpt_race_test PROPERTIES
@@ -464,12 +464,12 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     add_test(NAME conversation_ckpt_race_test_vram_slots COMMAND conversation_ckpt_race_test)
     set_tests_properties(conversation_ckpt_race_test_vram_slots PROPERTIES
       ENVIRONMENT "MAYA_QWEN_CKPT_ASYNC=1;MAYA_QWEN_CKPT_VRAM_SLOTS=2" SKIP_RETURN_CODE 77 TIMEOUT 120)
-    add_executable(conversation_validation_test src/core/conversation_validation_test.cpp)
+    add_executable(conversation_validation_test core/conversation_validation_test.cpp)
     target_link_libraries(conversation_validation_test PRIVATE maya_qwen_engine)
     add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
     set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
     if(NOT MAYA_QWEN_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
+      add_executable(conversation_transfer_test core/conversation_validation_test.cpp)
       target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
       target_link_options(conversation_transfer_test PRIVATE
         -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
@@ -485,17 +485,17 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(maya_qwen_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(maya_qwen_prefill STATIC prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp)
   if(MAYA_QWEN_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
-    target_sources(maya_qwen_prefill PRIVATE src/prefill/wmma_gemm.cu)
+    target_sources(maya_qwen_prefill PRIVATE prefill/wmma_gemm.cu)
   endif()
-  target_include_directories(maya_qwen_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_maya_qwen_gpu_include_directories})
+  target_include_directories(maya_qwen_prefill PUBLIC ${MAYA_QWEN_INCLUDE_ROOT} ${_maya_qwen_gpu_include_directories})
   target_link_libraries(maya_qwen_prefill PUBLIC maya_qwen_engine ${_maya_qwen_gpu_blas_target} ${_maya_qwen_gpu_runtime_target})
   if(MAYA_QWEN_ENABLE_CUDA)
-    # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
+    # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on MAYA_QWEN_EXPERIMENTAL_SM60; the path itself stays opt-in (MAYA_QWEN_GDN_CHUNK).
-    target_sources(maya_qwen_prefill PRIVATE src/prefill/gdn_chunk.cu)
+    target_sources(maya_qwen_prefill PRIVATE prefill/gdn_chunk.cu)
   endif()
   if(MAYA_QWEN_ENABLE_HIP AND MAYA_QWEN_HIPBLASLT_AVAILABLE)
     target_compile_definitions(maya_qwen_prefill PRIVATE MAYA_QWEN_HIPBLASLT_AVAILABLE=1)
@@ -517,7 +517,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # staging pool's DMA, core/kv_host_dma.hpp): host copies, a read-back on another stream and the VRAM slots byte-equal
   # (GPU, synthetic, no model; skips with 77 without a GPU).  CUDA only: HIP keeps the kernel's stores by default.
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA)
-    add_executable(kv_host_dma_parity src/prefill/kv_host_dma_parity.cpp)
+    add_executable(kv_host_dma_parity prefill/kv_host_dma_parity.cpp)
     target_include_directories(kv_host_dma_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(kv_host_dma_parity PRIVATE maya_qwen_prefill maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME kv_host_dma_parity COMMAND kv_host_dma_parity)
@@ -526,32 +526,39 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
-  add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
+  add_executable(dflash2_parity EXCLUDE_FROM_ALL core/dflash2_parity.cpp)
   target_include_directories(dflash2_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_parity PRIVATE maya_qwen_engine maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_q4_parity EXCLUDE_FROM_ALL src/core/dflash2_q4_parity.cpp)
+  add_executable(dflash2_q4_parity EXCLUDE_FROM_ALL core/dflash2_q4_parity.cpp)
   target_include_directories(dflash2_q4_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_q4_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_ring_test EXCLUDE_FROM_ALL src/core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
+  add_executable(dflash2_ring_test EXCLUDE_FROM_ALL core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
   target_include_directories(dflash2_ring_test PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_ring_test PRIVATE maya_qwen_engine maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
+  add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL core/dflash2_gemm_bench.cpp)
   target_include_directories(dflash2_gemm_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_gemm_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_launch_bench EXCLUDE_FROM_ALL src/core/dflash2_launch_bench.cu)
+  add_executable(dflash2_launch_bench EXCLUDE_FROM_ALL core/dflash2_launch_bench.cu)
   target_include_directories(dflash2_launch_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_launch_bench PRIVATE ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_bw_bench EXCLUDE_FROM_ALL src/core/dflash2_bw_bench.cu)
+  add_executable(dflash2_bw_bench EXCLUDE_FROM_ALL core/dflash2_bw_bench.cu)
   target_include_directories(dflash2_bw_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_bw_bench PRIVATE ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_small_bench EXCLUDE_FROM_ALL src/core/dflash2_small_bench.cpp)
+  add_executable(dflash2_small_bench EXCLUDE_FROM_ALL core/dflash2_small_bench.cpp)
   target_include_directories(dflash2_small_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_small_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
+  add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL core/dflash2_attn_bench.cpp)
   target_include_directories(dflash2_attn_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
 
-  add_executable(strata src/program/generate.cpp)
+  add_executable(strata program/generate.cpp)
+  if(MAYA_QWEN_GEOMETRY_FILE OR NOT MAYA_QWEN_GEOMETRY MATCHES "^(flash_next|q4_lite)$")
+    set_target_properties(strata PROPERTIES OUTPUT_NAME maya-qwen-${MAYA_QWEN_GEOMETRY})
+  elseif(MAYA_QWEN_GEOMETRY STREQUAL "q4_lite")
+    set_target_properties(strata PROPERTIES OUTPUT_NAME maya-qwen4)   # Qwen4-35B-A3B (GGUF)
+  else()
+    set_target_properties(strata PROPERTIES OUTPUT_NAME maya-qwen)    # Qwen3.8 Flash Next, Gyro
+  endif()
   maya_qwen_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(strata PRIVATE maya_qwen_engine maya_qwen_prefill maya_qwen_spec ${_maya_qwen_gpu_runtime_target})
@@ -565,24 +572,24 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
-  add_executable(strata-q36ref src/qwen35/q36ref.cu)
-  target_include_directories(strata-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_maya_qwen_gpu_include_directories})
+  add_executable(strata-q36ref qwen35/q36ref.cu)
+  target_include_directories(strata-q36ref PRIVATE ${MAYA_QWEN_INCLUDE_ROOT} ${_maya_qwen_gpu_include_directories})
   target_link_libraries(strata-q36ref PRIVATE maya_qwen_kernels maya_qwen_warnings ${_maya_qwen_gpu_runtime_target})
-  # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/qwen35/q36_engine.cu, a
+  # the engine path for the same family (serve protocol, prompt chunks, decode graph): qwen35/q36_engine.cu, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # MAYA_QWEN_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT MAYA_QWEN_HIP_GFX906)
-  add_library(maya_qwen_qwen35 STATIC src/qwen35/q36_engine.cu)
-  target_include_directories(maya_qwen_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_maya_qwen_gpu_include_directories})
+  add_library(maya_qwen_qwen35 STATIC qwen35/q36_engine.cu)
+  target_include_directories(maya_qwen_qwen35 PUBLIC ${MAYA_QWEN_INCLUDE_ROOT} PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(maya_qwen_qwen35 PRIVATE maya_qwen_prefill maya_qwen_kernels maya_qwen_warnings ${_maya_qwen_gpu_runtime_target})
   if(MAYA_QWEN_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(maya_qwen_qwen35 PRIVATE maya_qwen_kernels_cpu)
     target_compile_definitions(maya_qwen_qwen35 PRIVATE MAYA_QWEN_Q36_CPU_POOL=1)
   endif()
-  add_executable(strata-q36 src/qwen35/q36_main.cpp)
+  add_executable(strata-q36 qwen35/q36_main.cpp)
   maya_qwen_utf8_manifest(strata-q36)
   target_link_libraries(strata-q36 PRIVATE maya_qwen_qwen35 ${_maya_qwen_gpu_runtime_target})
   target_link_libraries(strata PRIVATE maya_qwen_qwen35)
@@ -607,13 +614,13 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     # the QSA layer's fused norm + rope (rms_rope_rows, MAYA_QWEN_QSA_FUSE_NR) against split_q + rms_rows + rope, bit for bit over the
     # whole output; and the gfx11 prompt GEMMs' full-output coverage (every element written, sampled rows against FP64).
     # GPU, synthetic, no model; exit 77 without a gfx11 device.
-    add_executable(hip_qsa_nr_parity src/prefill/qsa_nr_parity.cu)
+    add_executable(hip_qsa_nr_parity prefill/qsa_nr_parity.cu)
     target_link_libraries(hip_qsa_nr_parity PRIVATE maya_qwen_prefill maya_qwen_hip_runtime)
     add_test(NAME hip_qsa_nr_parity COMMAND hip_qsa_nr_parity)
     set_tests_properties(hip_qsa_nr_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     list(APPEND _maya_qwen_hip_tests hip_qsa_nr_parity)
-    add_executable(hip_pf_cover_test src/prefill/pf_cover_test.cu)
-    target_include_directories(hip_pf_cover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    add_executable(hip_pf_cover_test prefill/pf_cover_test.cu)
+    target_include_directories(hip_pf_cover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/prefill)
     target_link_libraries(hip_pf_cover_test PRIVATE maya_qwen_prefill maya_qwen_hip_runtime)
     add_test(NAME hip_pf_cover_test COMMAND hip_pf_cover_test)
     set_tests_properties(hip_pf_cover_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
@@ -663,7 +670,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     # PR #5096: flag B stays behind queued copies (the same test as the CUDA build's flag_order_test; the HIP compat header maps the runtime calls)
     set_source_files_properties(tests/core/flag_order_test.cu PROPERTIES LANGUAGE HIP)
     add_executable(hip_flag_order_test tests/core/flag_order_test.cu)
-    target_include_directories(hip_flag_order_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_include_directories(hip_flag_order_test PRIVATE "${MAYA_QWEN_INCLUDE_ROOT}")
     target_link_libraries(hip_flag_order_test PRIVATE maya_qwen_hip_runtime Threads::Threads)
     add_test(NAME hip_flag_order_test COMMAND hip_flag_order_test)
     set_tests_properties(hip_flag_order_test PROPERTIES TIMEOUT 60)
@@ -680,7 +687,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     target_link_libraries(hip_gdn_stage_bench PRIVATE maya_qwen_prefill maya_qwen_hip_runtime)
     # #313: the RDNA3 / RDNA3.5 WMMA dense GEMMs (opt-in MAYA_QWEN_WMMA_GEMM=1) against a reference
     add_executable(hip_prefill_wmma_gemm_parity tests/hip/prefill_wmma_gemm_parity.cpp)
-    target_include_directories(hip_prefill_wmma_gemm_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    target_include_directories(hip_prefill_wmma_gemm_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/prefill")
     target_link_libraries(hip_prefill_wmma_gemm_parity PRIVATE maya_qwen_prefill maya_qwen_hip_runtime)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
     set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
@@ -709,14 +716,14 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     # the prompt attention on a recorded selection (MAYA_QWEN_QSA_DUMP), for A/B of kernel variants (MAYA_QWEN_QSA_UNION=1)
     add_executable(hip_pa_bench tests/cuda/pa_bench.cpp)
     target_link_libraries(hip_pa_bench PRIVATE maya_qwen_kernels maya_qwen_hip_runtime)
-    add_executable(hip_prompt_attn_wmma src/kernels/qsa_prompt_attn_parity.cpp)
+    add_executable(hip_prompt_attn_wmma kernels/qsa_prompt_attn_parity.cpp)
     target_link_libraries(hip_prompt_attn_wmma PRIVATE maya_qwen_kernels maya_qwen_hip_runtime)
     add_test(NAME hip_prompt_attn_wmma COMMAND hip_prompt_attn_wmma 32768 2048 3)
     set_tests_properties(hip_prompt_attn_wmma PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     list(APPEND _maya_qwen_hip_tests hip_prompt_attn_wmma)
     if(MAYA_QWEN_HIPBLASLT_AVAILABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/prefill_hipblaslt_gemm.cpp")
       add_executable(hip_prefill_hipblaslt_gemm tests/hip/prefill_hipblaslt_gemm.cpp)
-      target_include_directories(hip_prefill_hipblaslt_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+      target_include_directories(hip_prefill_hipblaslt_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/prefill")
       target_link_libraries(hip_prefill_hipblaslt_gemm PRIVATE maya_qwen_prefill maya_qwen_hip_runtime roc::hipblaslt roc::hipblas)
       add_test(NAME hip_prefill_hipblaslt_gemm COMMAND hip_prefill_hipblaslt_gemm)
       set_tests_properties(hip_prefill_hipblaslt_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
@@ -725,7 +732,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     if(MAYA_QWEN_ROCBLAS_AVAILABLE)
       # the rocBLAS solution table of the FP16-out prompt GEMMs (gfx103x): opt-in, skips without MAYA_QWEN_ROCBLAS_TUNING
       add_executable(hip_prefill_rocblas_gemm tests/hip/prefill_rocblas_gemm.cpp)
-      target_include_directories(hip_prefill_rocblas_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+      target_include_directories(hip_prefill_rocblas_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/prefill")
       target_link_libraries(hip_prefill_rocblas_gemm PRIVATE maya_qwen_prefill maya_qwen_hip_runtime roc::rocblas roc::hipblas)
       add_test(NAME hip_prefill_rocblas_gemm COMMAND hip_prefill_rocblas_gemm)
       set_tests_properties(hip_prefill_rocblas_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
@@ -745,7 +752,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     endif()
   endif()
 
-  add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
+  add_executable(dequant_s2_parity kernels/dequant_s2_parity.cpp)
   # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
   # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
   # target is just a C++ target and gets neither.
@@ -753,12 +760,12 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   target_link_libraries(dequant_s2_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME dequant_s2_parity COMMAND dequant_s2_parity --selftest)
 
-  add_executable(s2_gemv_parity src/kernels/s2_gemv_parity.cpp)
+  add_executable(s2_gemv_parity kernels/s2_gemv_parity.cpp)
   target_include_directories(s2_gemv_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(s2_gemv_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME s2_gemv_parity COMMAND s2_gemv_parity --selftest)
 
-  add_executable(iq_parity src/kernels/iq_parity.cpp)
+  add_executable(iq_parity kernels/iq_parity.cpp)
   target_include_directories(iq_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(iq_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   # TODO 24: the i-quant fixtures are generated, not shipped.  tools/iq_fixture.py needs python3 + numpy
@@ -807,7 +814,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   if(MAYA_QWEN_ENABLE_CUDA)
     # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
     # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
-    add_executable(mmvq_multi_parity src/kernels/mmvq_multi_parity.cpp)
+    add_executable(mmvq_multi_parity kernels/mmvq_multi_parity.cpp)
     target_include_directories(mmvq_multi_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(mmvq_multi_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
@@ -818,7 +825,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   endif()
   if(MAYA_QWEN_ENABLE_CUDA)
     # fork F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
-    add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
+    add_executable(mmvq_il_parity kernels/mmvq_il_parity.cpp)
     target_include_directories(mmvq_il_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(mmvq_il_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME mmvq_il_parity COMMAND mmvq_il_parity)
@@ -831,7 +838,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
     # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
     # no model; --bench adds old/new timings)
-    add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
+    add_executable(dequant_wide_parity kernels/dequant_wide_parity.cpp)
     target_include_directories(dequant_wide_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(dequant_wide_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME dequant_wide_parity COMMAND dequant_wide_parity)
@@ -840,7 +847,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # replays with poisoned buffers, and only kernel-to-kernel programmatic edges (GPU, synthetic, no model; the edges
   # are only made on sm_90+, elsewhere it checks that there are none).  NVIDIA only: PDL is a CUDA feature.
   if(MAYA_QWEN_ENABLE_CUDA AND NOT MAYA_QWEN_HIP_GFX906)
-    add_executable(pdl_parity src/kernels/pdl_parity.cpp)
+    add_executable(pdl_parity kernels/pdl_parity.cpp)
     target_include_directories(pdl_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(pdl_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME pdl_parity COMMAND pdl_parity)
@@ -849,13 +856,13 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   endif()
   # the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
   # (GPU, synthetic, no model; --bench adds old/new timings)
-  add_executable(iq_multi_parity src/kernels/iq_multi_parity.cpp)
+  add_executable(iq_multi_parity kernels/iq_multi_parity.cpp)
   target_include_directories(iq_multi_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(iq_multi_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME iq_multi_parity COMMAND iq_multi_parity)
   # the Gyro trellis decode kernels (TQ2_T / TQK6 / TQK7) on synthetic blocks: decode-once vs per-column bitwise, output
   # checksums to compare two builds byte for byte, --bench for timings (GPU, no model)
-  add_executable(tq_pascal_bench src/kernels/tq_pascal_bench.cpp)
+  add_executable(tq_pascal_bench kernels/tq_pascal_bench.cpp)
   target_include_directories(tq_pascal_bench PRIVATE ${_maya_qwen_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
   target_link_libraries(tq_pascal_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME tq_pascal_bench COMMAND tq_pascal_bench)
@@ -873,13 +880,13 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   if(MAYA_QWEN_ENABLE_CUDA AND NOT MAYA_QWEN_HIP_GFX906)
     # Independent pinned expert uploads: byte parity and stream/event ordering.
     add_executable(dma_batch_parity tests/core/dma_batch_parity.cu)
-    target_include_directories(dma_batch_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(dma_batch_parity PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
     target_link_libraries(dma_batch_parity PRIVATE ${_maya_qwen_gpu_runtime_target})
     add_test(NAME dma_batch_parity COMMAND dma_batch_parity)
     set_tests_properties(dma_batch_parity PROPERTIES TIMEOUT 120)
     # PR #5096: flag B stays behind queued copies (delayed host-function copy, a consumer kernel, graph replay, every device)
     add_executable(flag_order_test tests/core/flag_order_test.cu)
-    target_include_directories(flag_order_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(flag_order_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
     target_link_libraries(flag_order_test PRIVATE ${_maya_qwen_gpu_runtime_target} Threads::Threads)
     add_test(NAME flag_order_test COMMAND flag_order_test)
     set_tests_properties(flag_order_test PROPERTIES TIMEOUT 60)
@@ -887,7 +894,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
       add_test(NAME dma_batch_registered_parity COMMAND dma_batch_parity --registered)
       set_tests_properties(dma_batch_registered_parity PROPERTIES TIMEOUT 120)
     endif()
-    add_executable(gdn_rec_parity src/prefill/gdn_rec_parity.cu)
+    add_executable(gdn_rec_parity prefill/gdn_rec_parity.cu)
     target_link_libraries(gdn_rec_parity PRIVATE ${_maya_qwen_gpu_runtime_target})
     add_test(NAME gdn_rec_parity COMMAND gdn_rec_parity)
     # MAYA_QWEN_GDN_TC=1: the tensor-core helpers of the scan, each on one warp against a double-precision reference.  Any sm_80+
@@ -903,7 +910,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     if(NOT _gdn_sha)
       set(_gdn_sha unknown)
     endif()
-    add_executable(gdn_harness src/prefill/gdn_harness.cu)
+    add_executable(gdn_harness prefill/gdn_harness.cu)
     target_include_directories(gdn_harness PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/gdn)
     target_compile_definitions(gdn_harness PRIVATE GDN_HARNESS_SHA="${_gdn_sha}")
     target_link_libraries(gdn_harness PRIVATE maya_qwen_prefill)
@@ -911,28 +918,28 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(gdn_harness_smoke PROPERTIES TIMEOUT 300)
     # the prompt path's BF16 products against cuBLAS's own BF16 GEMM, within fp32 rounding (sm_7x runs them on the
     # FP16 tensor cores; GPU, synthetic, no model; --bench adds timings)
-    add_executable(gemm_bf16_parity src/prefill/gemm_bf16_parity.cu)
+    add_executable(gemm_bf16_parity prefill/gemm_bf16_parity.cu)
     target_link_libraries(gemm_bf16_parity PRIVATE maya_qwen_prefill )
     add_test(NAME gemm_bf16_parity COMMAND gemm_bf16_parity)
     # MAYA_QWEN_DEQUANT_SIDE: Gemm::native with the dense dequant on a side stream (two scratches) against the serial form,
     # bitwise (GPU, synthetic, no model; 77 without a device)
-    add_executable(gemm_dequant_side_parity src/prefill/gemm_dequant_side_parity.cu)
+    add_executable(gemm_dequant_side_parity prefill/gemm_dequant_side_parity.cu)
     target_link_libraries(gemm_dequant_side_parity PRIVATE maya_qwen_prefill )
     add_test(NAME gemm_dequant_side_parity COMMAND gemm_dequant_side_parity)
     set_tests_properties(gemm_dequant_side_parity PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(gemm_w16_parity src/prefill/gemm_w16_parity.cu)
+    add_executable(gemm_w16_parity prefill/gemm_w16_parity.cu)
     target_link_libraries(gemm_w16_parity PRIVATE maya_qwen_prefill )
     add_test(NAME gemm_w16_parity COMMAND gemm_w16_parity)
     set_tests_properties(gemm_w16_parity PROPERTIES SKIP_RETURN_CODE 77)
     # Pascal, opt-in MAYA_QWEN_DENSE_F32=1: the dense projections' FP16 GEMMs as cublasSgemm on FP32 copies, bitwise vs
     # the cuBLAS FP16 call over a sweep of chunk sizes (GPU, synthetic, no model; --full sweeps every size, --bench
     # adds timings).  Not a ctest: whether the two agree is a property of the cuBLAS build, which this checks.
-    add_executable(gemm_f32_parity src/prefill/gemm_f32_parity.cu)
+    add_executable(gemm_f32_parity prefill/gemm_f32_parity.cu)
     target_link_libraries(gemm_f32_parity PRIVATE maya_qwen_prefill )
     # the hyper-connection read's fused up projection + mix (gr_upmix, MAYA_QWEN_HC_UPMIX) against cuBLAS + gr_mix_r,
     # bitwise where cuBLAS sums K in the same order, else within FP32 rounding and as close to FP64 (GPU, synthetic,
     # no model; --bench adds timings)
-    add_executable(gr_upmix_parity src/prefill/gr_upmix_parity.cu)
+    add_executable(gr_upmix_parity prefill/gr_upmix_parity.cu)
     target_link_libraries(gr_upmix_parity PRIVATE maya_qwen_prefill )
     add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
     set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -944,7 +951,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     set_tests_properties(gr_write_norm_parity PROPERTIES SKIP_RETURN_CODE 77)
     # the two kernels of the layer-major prompt path (MAYA_QWEN_PREFILL_LAYER_MAJOR=1, #3976): moe_shared_init and
     # moe_scatter_add against a host reference, bitwise for the scatter (GPU, synthetic, no model)
-    add_executable(lm_kernels_parity src/prefill/lm_kernels_parity.cu)
+    add_executable(lm_kernels_parity prefill/lm_kernels_parity.cu)
     target_link_libraries(lm_kernels_parity PRIVATE maya_qwen_prefill )
     add_test(NAME lm_kernels_parity COMMAND lm_kernels_parity)
     set_tests_properties(lm_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -957,17 +964,17 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   endif()
   # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,
   # no model; --bench adds v1/new timings of a window's 48 calls in a graph)
-  add_executable(native_grouped_parity src/kernels/native_grouped_parity.cpp)
+  add_executable(native_grouped_parity kernels/native_grouped_parity.cpp)
   target_include_directories(native_grouped_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(native_grouped_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
   # native_expert_i8 (our own int8 dot-product tile kernels, research, off by default) against native_expert_grouped (GPU, synthetic, no model)
-  add_executable(native_i8_parity src/kernels/native_i8_parity.cpp)
+  add_executable(native_i8_parity kernels/native_i8_parity.cpp)
   target_include_directories(native_i8_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(native_i8_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME native_i8_parity COMMAND native_i8_parity)
   set_tests_properties(native_i8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  add_executable(mmvf_rows_parity src/kernels/mmvf_rows_parity.cpp)
+  add_executable(mmvf_rows_parity kernels/mmvf_rows_parity.cpp)
   target_include_directories(mmvf_rows_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(mmvf_rows_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME mmvf_rows_parity COMMAND mmvf_rows_parity)
@@ -984,31 +991,31 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   endif()
   if(MAYA_QWEN_ENABLE_CUDA)
     # the Volta prompt experts (gemm_iq_f16_grouped, MAYA_QWEN_PF_WMMA) against a double reference; skipped below sm_70
-    add_executable(pf_wmma_parity src/kernels/pf_wmma_parity.cpp)
+    add_executable(pf_wmma_parity kernels/pf_wmma_parity.cpp)
     target_include_directories(pf_wmma_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(pf_wmma_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME pf_wmma_parity COMMAND pf_wmma_parity)
     set_tests_properties(pf_wmma_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
-  add_executable(shared_expert_parity src/kernels/shared_expert_parity.cpp)
+  add_executable(shared_expert_parity kernels/shared_expert_parity.cpp)
   target_include_directories(shared_expert_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(shared_expert_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
   # the split / batched verify-window kernels (from eddoursul's fork), bitwise vs the kernels they replace
   if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
-    add_executable(verify_parity src/kernels/verify_parity.cpp)
+    add_executable(verify_parity kernels/verify_parity.cpp)
     target_include_directories(verify_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(verify_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME verify_parity COMMAND verify_parity --selftest)
   endif()
   # BW-DENSE: the v3 read's weight-prefetch variants against the plain v3 read, bit for bit, and their cold-weight time
-  add_executable(gr_v3_screen src/kernels/gr_v3_screen.cpp)
+  add_executable(gr_v3_screen kernels/gr_v3_screen.cpp)
   target_include_directories(gr_v3_screen PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(gr_v3_screen PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(mmvf_unr_hash src/kernels/mmvf_unr_hash.cpp)
+  add_executable(mmvf_unr_hash kernels/mmvf_unr_hash.cpp)
   target_include_directories(mmvf_unr_hash PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(mmvf_unr_hash PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
-  add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
+  add_executable(fused_gr_bench kernels/fused_gr_bench.cpp)
   target_include_directories(fused_gr_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA)
@@ -1022,21 +1029,21 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
         ENVIRONMENT "MAYA_QWEN_HC_Q8_TC=${_tc};MAYA_QWEN_HC_Q8_BF16TC=${_bf}" TIMEOUT 300)
     endforeach()
   endif()
-  add_executable(router_chain_bench src/kernels/router_chain_bench.cpp)
+  add_executable(router_chain_bench kernels/router_chain_bench.cpp)
   target_include_directories(router_chain_bench PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(router_chain_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   # B6: the dense projections' time per verify row at the model's shapes, default vs MAYA_QWEN_B6_MMVQ_ROWS, bitwise
   if(MAYA_QWEN_ENABLE_CUDA)
-    add_executable(b6_mmvq_bench src/kernels/b6_mmvq_bench.cpp)
+    add_executable(b6_mmvq_bench kernels/b6_mmvq_bench.cpp)
     target_include_directories(b6_mmvq_bench PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(b6_mmvq_bench PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   endif()
-  add_executable(gr_parity src/kernels/gr_parity.cpp)
+  add_executable(gr_parity kernels/gr_parity.cpp)
   target_include_directories(gr_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
 
-  add_executable(gdn_parity src/kernels/gdn_parity.cpp)
+  add_executable(gdn_parity kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(gdn_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
@@ -1049,7 +1056,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # synthetic, no model).  The chunked path changes the summation order - FP32-level, not bit-exact - so the
   # test asserts measured error bounds, and --selftest pins them.
   if(MAYA_QWEN_BUILD_TESTS AND MAYA_QWEN_ENABLE_CUDA)
-    add_executable(gdn_chunk_parity src/kernels/gdn_chunk_parity.cpp)
+    add_executable(gdn_chunk_parity kernels/gdn_chunk_parity.cpp)
     target_include_directories(gdn_chunk_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(gdn_chunk_parity PRIVATE maya_qwen_prefill ${_maya_qwen_gpu_runtime_target})
     add_test(NAME gdn_chunk_parity COMMAND gdn_chunk_parity --selftest)
@@ -1061,24 +1068,24 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     target_link_libraries(gdn_chunk_bench PRIVATE maya_qwen_prefill ${_maya_qwen_gpu_runtime_target})
   endif()
 
-  add_executable(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp)
+  add_executable(s2_gemv_q8_parity kernels/s2_gemv_q8_parity.cpp)
   target_include_directories(s2_gemv_q8_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(s2_gemv_q8_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME s2_gemv_q8_parity COMMAND s2_gemv_q8_parity --selftest)
 
-  add_executable(sampler_parity src/kernels/sampler_parity.cpp)
+  add_executable(sampler_parity kernels/sampler_parity.cpp)
   target_include_directories(sampler_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(sampler_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME sampler_parity COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity PROPERTIES ENVIRONMENT "MAYA_QWEN_OLD_SAMPLER=0;MAYA_QWEN_SAMPLER_ONE_BLOCK=0")
   # the GPU verifier of probabilistic draft acceptance against the host reference (MAYA_QWEN_SPEC_PROB)
-  add_executable(spec_verify_parity src/kernels/spec_verify_parity.cpp)
+  add_executable(spec_verify_parity kernels/spec_verify_parity.cpp)
   target_include_directories(spec_verify_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(spec_verify_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME spec_verify_parity COMMAND spec_verify_parity)
   set_tests_properties(spec_verify_parity PROPERTIES ENVIRONMENT "MAYA_QWEN_OLD_SAMPLER=0;MAYA_QWEN_SAMPLER_ONE_BLOCK=0")
   # the explicit mu / NULL verifier of the gated proposal (MAYA_QWEN_SPEC_PROB=1, pick gate) against a CPU oracle
-  add_executable(spec_proposal_parity src/kernels/spec_proposal_parity.cpp)
+  add_executable(spec_proposal_parity kernels/spec_proposal_parity.cpp)
   target_include_directories(spec_proposal_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(spec_proposal_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME spec_proposal_parity COMMAND spec_proposal_parity)
@@ -1091,38 +1098,38 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # S19: the decode QSA top-k and the greedy argmax on thread-block clusters (sm_90+) vs the one-CTA kernels, bitwise,
   # captured in a graph too (GPU, synthetic, no model; skips below sm_90); --bench: per-call times
   if(MAYA_QWEN_ENABLE_CUDA)
-    add_executable(decode_cluster_parity src/kernels/decode_cluster_parity.cpp)
+    add_executable(decode_cluster_parity kernels/decode_cluster_parity.cpp)
     target_include_directories(decode_cluster_parity PRIVATE ${_maya_qwen_gpu_include_directories})
     target_link_libraries(decode_cluster_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
     add_test(NAME decode_cluster_parity COMMAND decode_cluster_parity --selftest)
   endif()
 
-  add_executable(rope_parity src/kernels/rope_parity.cpp)
+  add_executable(rope_parity kernels/rope_parity.cpp)
   target_include_directories(rope_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(rope_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME rope_parity COMMAND rope_parity --selftest)
 
-  add_executable(quantize_act_parity src/kernels/quantize_act_parity.cpp)
+  add_executable(quantize_act_parity kernels/quantize_act_parity.cpp)
   target_include_directories(quantize_act_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(quantize_act_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
   # the verify window's routing in one multi-column BF16 projection + one top-k, bitwise the per-token calls
-  add_executable(route_window_parity src/kernels/route_window_parity.cpp)
+  add_executable(route_window_parity kernels/route_window_parity.cpp)
   target_include_directories(route_window_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(route_window_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME route_window_parity COMMAND route_window_parity)
 
   # MAYA_QWEN_ROUTE_RESIDENT's swap: the warp-per-token kernel against a scalar reference of the same semantics,
   # bitwise on the ids, the weights and the four counters (GPU, synthetic, no model)
-  add_executable(route_resident_parity src/kernels/route_resident_parity.cu)
+  add_executable(route_resident_parity kernels/route_resident_parity.cu)
   target_include_directories(route_resident_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(route_resident_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME route_resident_parity COMMAND route_resident_parity)
   set_tests_properties(route_resident_parity PROPERTIES TIMEOUT 120)
   # MAYA_QWEN_ROUTE_PRIOR (#5655): degenerate router rows keep the router's top-10 whole, rankable rows match a serial
   # reference (GPU, synthetic, no model)
-  add_executable(route_prior_parity src/kernels/route_prior_parity.cu)
+  add_executable(route_prior_parity kernels/route_prior_parity.cu)
   target_include_directories(route_prior_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(route_prior_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME route_prior_parity COMMAND route_prior_parity)
@@ -1134,33 +1141,33 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
-  add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
+  add_executable(router_top10_parity kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(router_top10_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
   # #783 PR-c: the multi-token router and the k = 10 float4 combine, bitwise against the single-token contracts
-  add_executable(native_multi_parity src/kernels/native_multi_parity.cpp)
+  add_executable(native_multi_parity kernels/native_multi_parity.cpp)
   target_include_directories(native_multi_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(native_multi_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME native_multi_parity COMMAND native_multi_parity)
   # #783 PR-d: the batched K/V append (INT8, Q4_0, the hybrid fold) against the per-cell appends, memcmp
-  add_executable(kv_steps_parity src/kernels/kv_steps_parity.cpp)
+  add_executable(kv_steps_parity kernels/kv_steps_parity.cpp)
   target_include_directories(kv_steps_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(kv_steps_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME kv_steps_parity COMMAND kv_steps_parity)
   # #783 PR-e: the device-built expert plan (parallel grouping + prefix scan) against a host replay of its contract
-  add_executable(resident_plan_parity src/kernels/resident_plan_parity.cpp)
+  add_executable(resident_plan_parity kernels/resident_plan_parity.cpp)
   target_include_directories(resident_plan_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(resident_plan_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
   # #783 PR-g: the multi-token hyper-connection read/write (exact-T projections under them) against the single-token calls
-  add_executable(gr_multi_parity src/kernels/gr_multi_parity.cpp)
+  add_executable(gr_multi_parity kernels/gr_multi_parity.cpp)
   target_include_directories(gr_multi_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(gr_multi_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME gr_multi_parity COMMAND gr_multi_parity)
   # MAYA_QWEN_HC_PERSIST=1: the persistent hyper-connection read against the default multi read (bounded, two runs bitwise),
   # and with the variable unset it never runs (a skip where the card cannot hold its 80 blocks, and on CUDA)
-  add_executable(hc_persist_parity src/kernels/hc_persist_parity.cpp)
+  add_executable(hc_persist_parity kernels/hc_persist_parity.cpp)
   target_include_directories(hc_persist_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(hc_persist_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME hc_persist_parity COMMAND hc_persist_parity)
@@ -1172,17 +1179,17 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     target_link_libraries(hip_router_fast PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   endif()
 
-  add_executable(s_gemv_parity src/kernels/s_gemv_parity.cpp)
+  add_executable(s_gemv_parity kernels/s_gemv_parity.cpp)
   target_include_directories(s_gemv_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(s_gemv_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME s_gemv_parity COMMAND s_gemv_parity --selftest)
 
-  add_executable(elementwise_parity src/kernels/elementwise_parity.cpp)
+  add_executable(elementwise_parity kernels/elementwise_parity.cpp)
   target_include_directories(elementwise_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(elementwise_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
-  add_executable(bf16_gemv_parity src/kernels/bf16_gemv_parity.cpp)
+  add_executable(bf16_gemv_parity kernels/bf16_gemv_parity.cpp)
   target_include_directories(bf16_gemv_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(bf16_gemv_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME bf16_gemv_parity COMMAND bf16_gemv_parity --selftest)
@@ -1197,19 +1204,19 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     add_test(NAME fusions_parity COMMAND fusions_parity)
   endif()
 
-  add_executable(s_gemv_q8k_parity src/kernels/s_gemv_q8k_parity.cpp)
+  add_executable(s_gemv_q8k_parity kernels/s_gemv_q8k_parity.cpp)
   target_include_directories(s_gemv_q8k_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(s_gemv_q8k_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME s_gemv_q8k_parity COMMAND s_gemv_q8k_parity --selftest)
 
-  add_executable(qsa_parity src/kernels/qsa_parity.cpp)
+  add_executable(qsa_parity kernels/qsa_parity.cpp)
   target_include_directories(qsa_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(qsa_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME qsa_parity COMMAND qsa_parity --selftest)
 
   # the QSA top-k the engine dispatches against the original kernel: identical ids on both sides of the register
   # kernel's reach, with tied and with equal scores (synthetic, no model)
-  add_executable(qsa_topk_parity src/kernels/qsa_topk_parity.cpp)
+  add_executable(qsa_topk_parity kernels/qsa_topk_parity.cpp)
   target_include_directories(qsa_topk_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(qsa_topk_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME qsa_topk_parity COMMAND qsa_topk_parity --selftest)
@@ -1225,7 +1232,7 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
-  add_executable(ple_parity src/kernels/ple_parity.cpp)
+  add_executable(ple_parity kernels/ple_parity.cpp)
   target_include_directories(ple_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(ple_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   set(MAYA_QWEN_PLE_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro" CACHE PATH
@@ -1234,60 +1241,60 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
     --in "${MAYA_QWEN_PLE_FIXTURE_DIR}/ple_in.bin" --out "${MAYA_QWEN_PLE_FIXTURE_DIR}/ple_out.bin"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # MAYA_QWEN_PLE_COMPACT: the raw IQ4_NL rows dequantized on the device against the host decode, bit for bit (synthetic, no model)
-  add_executable(ple_iq4nl_dequant_test src/kernels/ple_iq4nl_dequant_test.cpp)
+  add_executable(ple_iq4nl_dequant_test kernels/ple_iq4nl_dequant_test.cpp)
   target_include_directories(ple_iq4nl_dequant_test PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(ple_iq4nl_dequant_test PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME ple_iq4nl_dequant_test COMMAND ple_iq4nl_dequant_test)
   set_tests_properties(ple_iq4nl_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
 
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
-  add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
+  add_executable(kv_q8_parity kernels/kv_q8_parity.cpp)
   target_include_directories(kv_q8_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(kv_q8_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
   # KV streaming (docs/kv-streaming-design.md): streamed vs resident attention, bitwise (GPU, synthetic, no model).
-  add_executable(kv_stream_parity src/kernels/kv_stream_parity.cpp)
+  add_executable(kv_stream_parity kernels/kv_stream_parity.cpp)
   target_include_directories(kv_stream_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
-  add_executable(kv_window_parity src/kernels/kv_window_parity.cpp)
+  add_executable(kv_window_parity kernels/kv_window_parity.cpp)
   target_include_directories(kv_window_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(kv_window_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME kv_window_parity COMMAND kv_window_parity)
 
   # PR #120: the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
-  add_executable(kv_hybrid_parity src/kernels/kv_hybrid_parity.cpp)
+  add_executable(kv_hybrid_parity kernels/kv_hybrid_parity.cpp)
   target_include_directories(kv_hybrid_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(kv_hybrid_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME kv_hybrid_parity COMMAND kv_hybrid_parity)
   # PR #21: Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
-  add_executable(kv_q4_parity src/kernels/kv_q4_parity.cpp)
+  add_executable(kv_q4_parity kernels/kv_q4_parity.cpp)
   target_include_directories(kv_q4_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
-  add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)
+  add_executable(verify_batch_parity kernels/verify_batch_parity.cpp)
   target_include_directories(verify_batch_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(verify_batch_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME verify_batch_parity COMMAND verify_batch_parity)
   # #2234: the batch window's one-launch-for-all-rows kernels vs the per-row launches, bitwise (GPU, synthetic)
-  add_executable(batch_rows_parity src/kernels/batch_rows_parity.cpp)
+  add_executable(batch_rows_parity kernels/batch_rows_parity.cpp)
   target_include_directories(batch_rows_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(batch_rows_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME batch_rows_parity COMMAND batch_rows_parity)
-  add_executable(cvec_parity src/kernels/cvec_parity.cpp)
+  add_executable(cvec_parity kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
 
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.
-  add_executable(s2_expert_grouped_parity src/kernels/s2_expert_grouped_parity.cpp)
+  add_executable(s2_expert_grouped_parity kernels/s2_expert_grouped_parity.cpp)
   target_include_directories(s2_expert_grouped_parity PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(s2_expert_grouped_parity PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
@@ -1301,69 +1308,69 @@ if(MAYA_QWEN_ENABLE_CUDA OR MAYA_QWEN_ENABLE_HIP)
   endif()
 
   # Plan v0.3 P0.1: working-set lock of a host region (CPU only).
-  add_executable(platform_memory_test src/platform/memory_test.cpp)
+  add_executable(platform_memory_test platform/memory_test.cpp)
   target_link_libraries(platform_memory_test PRIVATE maya_qwen_core ${_maya_qwen_gpu_runtime_target})
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
   set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)   # the system refused to lock the region (small memory-lock limit): skipped, with the reason printed
 
   # The pinned-memory headroom (pin_budget.hpp) against a simulated ceiling; skips without a GPU.
-  add_executable(pin_budget_test src/core/pin_budget_test.cpp)
+  add_executable(pin_budget_test core/pin_budget_test.cpp)
   target_link_libraries(pin_budget_test PRIVATE maya_qwen_core ${_maya_qwen_gpu_runtime_target})
   add_test(NAME pin_budget_test COMMAND pin_budget_test)
 
   # #3431: the expert arena's registered ranges keep their GPU aliases clear of the process's own memory (Windows HIP; else skips)
-  add_executable(pinned_alias_test src/core/pinned_alias_test.cpp)
+  add_executable(pinned_alias_test core/pinned_alias_test.cpp)
   target_link_libraries(pinned_alias_test PRIVATE maya_qwen_core ${_maya_qwen_gpu_runtime_target})
   add_test(NAME pinned_alias_test COMMAND pinned_alias_test)
   set_tests_properties(pinned_alias_test PROPERTIES SKIP_RETURN_CODE 77)
 
   # #3350 / #3470: the conversation copy streams and events are pooled across short-lived threads (needs a device, else skips)
-  add_executable(conversation_copy_streams_test src/core/conversation_copy_streams_test.cpp)
-  target_include_directories(conversation_copy_streams_test PRIVATE include)
+  add_executable(conversation_copy_streams_test core/conversation_copy_streams_test.cpp)
+  target_include_directories(conversation_copy_streams_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
   target_link_libraries(conversation_copy_streams_test PRIVATE maya_qwen_core ${_maya_qwen_gpu_runtime_target})
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
   set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
+    add_executable(pinned_shared_test core/pinned_shared_test.cpp)
     target_link_libraries(pinned_shared_test PRIVATE maya_qwen_core maya_qwen_kernels_cpu ${_maya_qwen_gpu_runtime_target})
     add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
   endif()
-  if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle
-    add_executable(pinned_shared_win_test src/core/pinned_shared_win_test.cpp)
-    target_include_directories(pinned_shared_win_test PRIVATE include)
+  if(WIN32)   # the replicas' shared expert arena as a named section (core/pinned.cu): two arenas, a child process, the last handle
+    add_executable(pinned_shared_win_test core/pinned_shared_win_test.cpp)
+    target_include_directories(pinned_shared_win_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
     target_link_libraries(pinned_shared_win_test PRIVATE maya_qwen_core ${_maya_qwen_gpu_runtime_target})
     add_test(NAME pinned_shared_win_test COMMAND pinned_shared_win_test)
     set_tests_properties(pinned_shared_win_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
 
   # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
-  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
+  add_executable(ple_reader_test ngram/ple_reader_test.cpp)
   target_include_directories(ple_reader_test PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
   # #3602: the same reader under load - several clients, a tiny row cache, one in-flight slot, injected delays, rows on
   # every page phase, late-writer checks, the reader after a failed read. CPU and a temp file only; 77 = no direct reads here.
-  add_executable(ple_reader_stress_test src/ngram/ple_reader_stress_test.cpp)
+  add_executable(ple_reader_stress_test ngram/ple_reader_stress_test.cpp)
   target_include_directories(ple_reader_stress_test PRIVATE ${_maya_qwen_gpu_include_directories})
   target_link_libraries(ple_reader_stress_test PRIVATE maya_qwen_kernels ${_maya_qwen_gpu_runtime_target})
   add_test(NAME ple_reader_stress COMMAND ple_reader_stress_test)
   set_tests_properties(ple_reader_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   # 0.2.7: the PLE residency rule (table + expert arena + headroom); header-only, needs nothing
-  add_executable(ple_residency_test src/core/ple_residency_test.cpp)
-  target_include_directories(ple_residency_test PRIVATE include)
+  add_executable(ple_residency_test core/ple_residency_test.cpp)
+  target_include_directories(ple_residency_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
   add_test(NAME ple_residency_test COMMAND ple_residency_test)
 
   # #4474: the automatic expert cache's slot rule (the late allocation priced); header-only, needs nothing
-  add_executable(auto_cache_test src/core/auto_cache_test.cpp)
-  target_include_directories(auto_cache_test PRIVATE include)
+  add_executable(auto_cache_test core/auto_cache_test.cpp)
+  target_include_directories(auto_cache_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
   add_test(NAME auto_cache_test COMMAND auto_cache_test)
 
   # 0.2.7 (#3911): the qwen35 host sampler's penalties on a short (draft-vocab) logit row; header-only, CPU
-  add_executable(qwen35_sampling_test src/qwen35/sampling_test.cpp)
-  target_include_directories(qwen35_sampling_test PRIVATE include)
+  add_executable(qwen35_sampling_test qwen35/sampling_test.cpp)
+  target_include_directories(qwen35_sampling_test PRIVATE ${MAYA_QWEN_INCLUDE_ROOT})
   add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates

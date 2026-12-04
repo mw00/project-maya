@@ -38,7 +38,7 @@ list(REMOVE_DUPLICATES MAYA_QWEN_HIP_ARCH_LIST)
 if(NOT MAYA_QWEN_HIP_ARCH_LIST)
   message(FATAL_ERROR "Strata HIP: CMAKE_HIP_ARCHITECTURES is empty")
 endif()
-# The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1100,gfx1201": a binary
+# The compiled architectures reach the runtime device check (core/device.cu) as "gfx1100,gfx1201": a binary
 # carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
 string(REPLACE ";" "," MAYA_QWEN_HIP_ARCHS "${MAYA_QWEN_HIP_ARCH_LIST}")
 
@@ -102,10 +102,10 @@ endif()
 # HIP's link step produces a PIE; make Strata and ggml objects PIC for the ROCm linker.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat")
+set(MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR "${MAYA_QWEN_INCLUDE_ROOT}/maya/qwen/hip_compat")
 add_library(maya_qwen_hip_runtime INTERFACE)
 target_include_directories(maya_qwen_hip_runtime BEFORE INTERFACE
-  "${MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  "${MAYA_QWEN_HIP_COMPAT_INCLUDE_DIR}" "${MAYA_QWEN_INCLUDE_ROOT}")
 target_compile_definitions(maya_qwen_hip_runtime INTERFACE MAYA_QWEN_USE_HIP=1 "MAYA_QWEN_HIP_ARCHS=\"${MAYA_QWEN_HIP_ARCHS}\"")
 option(MAYA_QWEN_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on gfx1012" OFF)
 if(MAYA_QWEN_GFX1012_PORTABLE_DOT)
@@ -133,7 +133,7 @@ target_compile_options(maya_qwen_hip_runtime INTERFACE
 
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.
 file(GLOB_RECURSE _maya_qwen_hip_sources CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/*.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cu")
 if(_maya_qwen_hip_sources)

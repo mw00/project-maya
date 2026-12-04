@@ -1,17 +1,17 @@
-# cmake/maya_qwen_ggml.cmake - where ggml comes from in a TEST build: the tree vendored in third_party/strata-ggml, or -DSTRATA_ORACLE_GGML_DIR=<llama.cpp / fork checkout>.
+# cmake/strata_ggml.cmake - where ggml comes from in a TEST build: the tree vendored in third_party/strata-ggml, or -DMAYA_QWEN_ORACLE_GGML_DIR=<llama.cpp / fork checkout>.
 # A release engine builds no ggml at all (see CMakeLists.txt); the oracle option exists for the parity tests and is refused without MAYA_QWEN_BUILD_TESTS.
 #
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
 
-# which ggml tree a test build compiles as its oracle: the vendored third_party/strata-ggml, or the -DSTRATA_ORACLE_GGML_DIR checkout (repo_root: the checkout)
+# which ggml tree a test build compiles as its oracle: the vendored third_party/strata-ggml, or the -DMAYA_QWEN_ORACLE_GGML_DIR checkout (repo_root: the checkout)
 macro(maya_qwen_ggml_resolve repo_root)
 if(DEFINED CACHE{GGML_CCACHE})
   option(GGML_CCACHE "ggml: use ccache if available" ON)
 endif()
 set(MAYA_QWEN_ORACLE_GGML_DIR "" CACHE PATH "test oracle only: a llama.cpp (or fork) checkout to compile ggml from instead of the vendored third_party/strata-ggml; needs MAYA_QWEN_BUILD_TESTS=ON, never part of a release build")
 if(MAYA_QWEN_ORACLE_GGML_DIR AND NOT MAYA_QWEN_BUILD_TESTS AND NOT MAYA_QWEN_SYCL_PARITY)
-  message(FATAL_ERROR "MAYA_QWEN_ORACLE_GGML_DIR is a test oracle: it needs -DSTRATA_BUILD_TESTS=ON (or MAYA_QWEN_SYCL_PARITY on SYCL); a release build links no ggml")
+  message(FATAL_ERROR "MAYA_QWEN_ORACLE_GGML_DIR is a test oracle: it needs -DMAYA_QWEN_BUILD_TESTS=ON (or MAYA_QWEN_SYCL_PARITY on SYCL); a release build links no ggml")
 endif()
 if(MAYA_QWEN_ORACLE_GGML_DIR)
   set(_maya_qwen_ggml_root "${MAYA_QWEN_ORACLE_GGML_DIR}")
