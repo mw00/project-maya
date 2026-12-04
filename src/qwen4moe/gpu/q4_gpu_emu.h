@@ -1,17 +1,21 @@
 // Project Maya - qwen4moe
 //
 // q4_gpu_emu.h - runs the qwen4moe GPU kernels (src/qwen4moe/gpu/*.cu) as plain C++ on the CPU, for parity tests on
-// machines without a GPU. Compile a kernel file as C++ with -DQ4_GPU_EMU (and optionally -DQ4_EMU_WARP=64): q4_gpu.h
-// then includes this header instead of the CUDA or HIP runtime. Linux / macOS with GCC or Clang, C++17, -pthread.
+// machines without a GPU. Compile a kernel file as C++ with -DQ4_GPU_EMU (and optionally -DQ4_EMU_WARP=16 or 64; the
+// default is 32): q4_gpu.h then includes this header instead of the CUDA or HIP runtime. Linux / macOS with GCC or
+// Clang, C++17, -pthread.
 //
 // Model (docs/qwen4moe/GPU_DESIGN.md, section 7):
 //   - A launch runs its blocks one after the other. The threads of a block run as fibers on the calling thread
 //     (default: fast, the same interleaving every run) or as real threads (Q4_EMU_THREADS=1, and the default under
 //     AddressSanitizer / ThreadSanitizer, which then see every access of the kernel, shared-memory races included).
 //   - __shared__ is `static`: one copy, which is exactly right while one block runs at a time (launches are
-//     serialised). Dynamic shared memory is filled with 0xff bytes (a NaN for floats) before every block, so a read
-//     of a slot nobody wrote shows up.
+//     serialised). Kernel bodies take their memory from Q4_DYNAMIC_SMEM (the rules of q4_gpu.h); static __shared__
+//     is there for test kernels only. Dynamic shared memory is filled with 0xff bytes (a NaN for floats) before every
+//     block, so a read of a slot nobody wrote shows up.
 //   - __syncthreads() is a barrier of the whole block. A shuffle or ballot is two barriers of its warp (write, read).
+//     A warp of 16 lanes stands for an Intel sub-group of 16: the same kernel body then runs at the widths of all three
+//     vendors (16, 32, 64), and the canonical reductions must give the same bits at each.
 //   - The kernel rules of q4_gpu.h are checked: a lane that returns, or reaches __syncthreads(), while lanes of its
 //     warp wait in a shuffle; a __syncthreads() after a thread of the block returned; a deadlock (every thread waits
 //     and no barrier can complete); blocks that are not 1-D multiples of 64 threads; more than 48 KiB of dynamic
@@ -52,7 +56,7 @@
 #if !defined(Q4_EMU_WARP)
 #    define Q4_EMU_WARP 32
 #endif
-static_assert(Q4_EMU_WARP == 32 || Q4_EMU_WARP == 64, "Q4_EMU_WARP must be 32 or 64");
+static_assert(Q4_EMU_WARP == 16 || Q4_EMU_WARP == 32 || Q4_EMU_WARP == 64, "Q4_EMU_WARP must be 16, 32 or 64");
 
 // ----------------------------------------------------------------------------------------------------------------
 // the CUDA/HIP language subset
@@ -754,7 +758,8 @@ void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStr
     };
     if (block.y != 1 || block.z != 1 || block.x == 0 || block.x % 64 != 0 || block.x > 1024) {
         return bad("block (" + std::to_string(block.x) + "," + std::to_string(block.y) + "," +
-                   std::to_string(block.z) + "): the kernel rules want 1-D blocks of 64 to 1024 threads, a multiple of 64");
+                   std::to_string(block.z) +
+                   "): the kernel rules want 1-D blocks of 64 to 1024 threads, a multiple of 64");
     }
     if (grid.x == 0 || grid.y == 0 || grid.z == 0 || grid.y > 65535 || grid.z > 65535) {
         return bad("grid out of range");

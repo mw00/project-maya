@@ -1,28 +1,35 @@
 // Project Maya - qwen4moe
 //
-// q4_gpu.h - the portability layer of the qwen4moe GPU kernels (src/qwen4moe/gpu/*.cu). One kernel source compiles
-// as CUDA (nvcc 12.0 and newer, sm_70 and newer), as HIP (clang, gfx906 and newer, HIP 5.7 to 7.x) and, for the
-// parity tests on machines without a GPU, as plain C++ on the CPU (Q4_GPU_EMU, see q4_gpu_emu.h). A kernel file
-// includes this header and nothing vendor-specific: no cuda*/hip* names, no <<<>>> outside Q4_LAUNCH, no inline PTX
-// or AMDGCN builtins outside an architecture guard with a portable fallback. The rules and the reasons are in
-// docs/qwen4moe/GPU_DESIGN.md, section 5 (portability).
-//
-// Kernel rules this header relies on:
-//   - 1-D thread blocks whose size is a multiple of 64 (valid for wave32 and wave64), so q4_lane() is
-//     threadIdx.x % Q4_WARP and a warp is Q4_WARP consecutive threads.
-//   - Lanes exchange values only through q4_shfl*/q4_ballot, called by every lane of the warp (warp-uniform
-//     control flow); threads of a block exchange shared memory only across __syncthreads().
-//   - Q4_WARP is a device-side constant. Host code takes the warp size from q4g_device_info::warp, never from
-//     Q4_WARP (in a HIP host pass Q4_WARP is a placeholder; q4g_probe checks the two agree on the device).
-//   - No floating-point atomics on values that reach the logits (the order would change the bits); integer
-//     atomics for counters only.
+// q4_gpu.h - the portability layer of the qwen4moe GPU kernels. A kernel body is written once, against this header
+// only, and compiles four ways:
+//   - CUDA: nvcc 12.0 or newer; sm_70 and newer (sm_60/61 experimental, compile-checked only);
+//   - HIP: clang (hipcc), gfx906 and newer, HIP 5.7 to 7.x, Linux and Windows;
+//   - SYCL: icpx / icx with -fsycl, Intel GPUs, sub-group 16 or 32 (the SYCL half is src/qwen4moe/sycl/q4_sycl.h);
+//   - the CPU emulation (-DQ4_GPU_EMU, q4_gpu_emu.h): plain C++, for the parity tests on machines without a GPU.
+// The rules and the reasons are in docs/qwen4moe/GPU_DESIGN.md, section 5 (portability). In short, a kernel body:
+//   - takes the calling work-item as `const q4_item & it` (it.tid(), it.bx(), ...) and passes it to every helper here
+//     that needs it; it never names threadIdx, blockIdx, __syncthreads, __shfl*, nd_item or a vendor API;
+//   - gets its group-local memory as an argument (16-byte aligned) and carves it with q4_lds_take; no __shared__
+//     arrays in a body. Only the entry point gets the memory: Q4_DYNAMIC_SMEM (CUDA, HIP, emulation) or a
+//     sycl::local_accessor (q4_sycl.h);
+//   - runs in 1-D work-groups of NT threads, NT a compile-time multiple of 64 (every sub-group width divides it), in a
+//     grid of up to three dimensions;
+//   - exchanges values between lanes only through q4_shfl*, q4_ballot and the reductions, called by every lane of the
+//     sub-group (sub-group-uniform control flow), and group-local memory only across q4_sync(it);
+//   - sums floats whose order reaches a result only with the canonical reductions (q4_sum16, q4_block_sum16): fixed
+//     trees over aligned groups of 16 lanes, the same bits for every sub-group width and every backend. Max, min,
+//     integer sums and ballots may use the whole sub-group (their result does not depend on the order);
+//   - uses no floating-point atomics on values that reach the logits (integer atomics for counters only).
+// Q4_WARP, the sub-group width, is a compile-time constant of the device code: 32 (NVIDIA, RDNA), 64 (gfx9), 16 or 32
+// (Intel), 16, 32 or 64 (emulation). Host code never uses it (in a HIP host pass it is a placeholder): it reads the
+// width from the device (q4g_device_info::warp), and launch shapes never depend on it.
 
 #pragma once
 
 #include <cmath>
-#include <cstring>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -32,6 +39,10 @@
 #if defined(Q4_GPU_EMU)
 #    include "q4_gpu_emu.h"  // the CPU emulation: threadIdx & co., __syncthreads, __shfl*, the hip* runtime subset
 #    define Q4_GPU_BACKEND "emu"
+#elif defined(SYCL_LANGUAGE_VERSION)
+#    define Q4_GPU_SYCL 1
+#    include "../sycl/q4_sycl.h"  // q4_item over sycl::nd_item, Q4_SYCL_SG, the launch helpers
+#    define Q4_GPU_BACKEND "sycl"
 #elif defined(__HIP__)
 #    define Q4_GPU_HIP 1
 #    include <hip/hip_runtime.h>
@@ -42,18 +53,18 @@
 #    include <cuda_fp16.h>
 #    define Q4_GPU_BACKEND "cuda"
 #else
-#    error "q4_gpu.h: compile as CUDA (nvcc), as HIP (clang -x hip, hipcc) or as the CPU emulation (-DQ4_GPU_EMU)"
+#    error "q4_gpu.h: compile as CUDA (nvcc), HIP (clang -x hip), SYCL (icpx -fsycl) or the emulation (-DQ4_GPU_EMU)"
 #endif
 
-// Q4_DEVICE_PASS: this compilation emits device code (nvcc and clang compile each .cu once for the host and once
-// per GPU architecture; the emulation has one pass that is both)
+// Q4_DEVICE_PASS: this compilation emits device code (nvcc, clang and icpx compile a source once for the host and once
+// per device target; the emulation has one pass that is both)
 #if (defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)) || (defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)) || \
-    defined(Q4_GPU_EMU)
+    (defined(Q4_GPU_SYCL) && defined(__SYCL_DEVICE_ONLY__)) || defined(Q4_GPU_EMU)
 #    define Q4_DEVICE_PASS 1
 #endif
 
 // ----------------------------------------------------------------------------------------------------------------
-// warp size
+// the sub-group width
 
 #if defined(Q4_GPU_CUDA)
 #    define Q4_WARP 32
@@ -70,42 +81,24 @@
 #elif defined(Q4_GPU_HIP)
 // HIP host pass: kernel bodies are parsed but not compiled, so any constant works here (see the rules above)
 #    define Q4_WARP 64
+#elif defined(Q4_GPU_SYCL)
+#    define Q4_WARP Q4_SYCL_SG  // pinned on every kernel with [[sycl::reqd_sub_group_size(Q4_WARP)]]
 #elif defined(Q4_GPU_EMU)
 #    define Q4_WARP Q4_EMU_WARP
 #endif
 
-static_assert(Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the warp size must be 32 or 64");
+static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the sub-group width must be 16, 32 or 64");
 
 // ----------------------------------------------------------------------------------------------------------------
-// launches and shared memory
+// function attributes, launches, group-local memory
 
-// Q4_LAUNCH(kernel, grid, block, smem_bytes, stream, args...). A template kernel with several template arguments
-// is launched through a function pointer: `auto * k = &my_kernel<128, 4>; Q4_LAUNCH(k, ...)`.
-#if defined(Q4_GPU_EMU)
-#    define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
-        hipLaunchKernelGGL(kernel, (grid), (block), (smem), (stream), __VA_ARGS__)
-#else
-#    define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) kernel<<<(grid), (block), (smem), (stream)>>>(__VA_ARGS__)
-#endif
-
-// Dynamic shared memory of a kernel, 16-byte aligned: Q4_DYNAMIC_SMEM(float, buf); then buf[i].
-#if defined(Q4_GPU_EMU)
-#    define Q4_DYNAMIC_SMEM(type, name) HIP_DYNAMIC_SHARED(type, name)
-#elif defined(Q4_GPU_HIP)
-#    define Q4_DYNAMIC_SMEM(type, name)                                              \
-        extern __shared__ __attribute__((aligned(16))) unsigned char q4_dsmem_[];   \
-        type * name = reinterpret_cast<type *>(q4_dsmem_)
-#else
-#    define Q4_DYNAMIC_SMEM(type, name)                         \
-        extern __shared__ __align__(16) unsigned char q4_dsmem_[]; \
-        type * name = reinterpret_cast<type *>(q4_dsmem_)
-#endif
-
-// device helper functions; in the emulation they are ordinary inline C++ functions
-#if defined(Q4_GPU_EMU)
+// device helper functions; in the emulation and in SYCL they are ordinary inline C++ functions
+#if defined(Q4_GPU_EMU) || defined(Q4_GPU_SYCL)
 #    define Q4_DEV inline
+#    define Q4_HD  inline
 #else
 #    define Q4_DEV __device__ __forceinline__
+#    define Q4_HD  __host__ __device__ __forceinline__  // also callable from host code (constants, shapes)
 #endif
 
 // loop unrolling hints: Q4_UNROLL before a loop with a constant trip count, Q4_UNROLL_N(4) for a factor. A macro
@@ -119,18 +112,95 @@ static_assert(Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the warp size must be 3
 #    define Q4_UNROLL_N(n) Q4_PRAGMA(unroll n)
 #endif
 
+#if !defined(Q4_GPU_SYCL)
+// Q4_LAUNCH(kernel, grid, block, lds_bytes, stream, args...), in launch code only (never in a kernel body). A template
+// kernel with several template arguments is launched through a function pointer: `auto * k = &my_kernel<128, 4>;`.
+// SYCL launches through q4_sycl.h (q4s_range, q4s_lds_ptr).
+#    if defined(Q4_GPU_EMU)
+#        define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
+            hipLaunchKernelGGL(kernel, (grid), (block), (smem), (stream), __VA_ARGS__)
+#    else
+#        define Q4_LAUNCH(kernel, grid, block, smem, stream, ...) \
+            kernel<<<(grid), (block), (smem), (stream)>>>(__VA_ARGS__)
+#    endif
+
+// The group-local memory of a kernel, 16-byte aligned, in an entry point only: Q4_DYNAMIC_SMEM(unsigned char, lds);
+// then pass lds to the body. Its size is the lds_bytes of the launch (at most Q4_LDS_MAX).
+#    if defined(Q4_GPU_EMU)
+#        define Q4_DYNAMIC_SMEM(type, name) HIP_DYNAMIC_SHARED(type, name)
+#    elif defined(Q4_GPU_HIP)
+#        define Q4_DYNAMIC_SMEM(type, name)                                            \
+            extern __shared__ __attribute__((aligned(16))) unsigned char q4_dsmem_[]; \
+            type * name = reinterpret_cast<type *>(q4_dsmem_)
+#    else
+#        define Q4_DYNAMIC_SMEM(type, name)                           \
+            extern __shared__ __align__(16) unsigned char q4_dsmem_[]; \
+            type * name = reinterpret_cast<type *>(q4_dsmem_)
+#    endif
+#endif
+
+#define Q4_LDS_MAX 49152  // bytes of group-local memory a launch may ask for (CUDA's limit without an opt-in)
+
+// Carve n objects of type T out of the group-local memory p, keeping 16-byte alignment:
+//   float * xs = q4_lds_take<float>(lds, n); float * red = q4_lds_take<float>(lds, NT / 16);
+template <class T>
+Q4_DEV T * q4_lds_take(unsigned char *& p, size_t n) {
+    T * r = reinterpret_cast<T *>(p);
+    p += (n * sizeof(T) + 15) & ~(size_t) 15;
+    return r;
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// the work-item
+
+#if !defined(Q4_GPU_SYCL)
+// The calling thread of a kernel body (CUDA, HIP, emulation): an empty object whose accessors read the built-in
+// indices. The SYCL q4_item (q4_sycl.h) wraps a sycl::nd_item<3> and has the same accessors.
+struct q4_item {
+    Q4_DEV int tid() const { return (int) threadIdx.x; }  // thread in its 1-D work-group, 0 .. NT-1
+    Q4_DEV int nt() const { return (int) blockDim.x; }    // NT
+    Q4_DEV int bx() const { return (int) blockIdx.x; }    // work-group in the grid
+    Q4_DEV int by() const { return (int) blockIdx.y; }
+    Q4_DEV int bz() const { return (int) blockIdx.z; }
+    Q4_DEV int nbx() const { return (int) gridDim.x; }    // grid size in work-groups
+    Q4_DEV int nby() const { return (int) gridDim.y; }
+    Q4_DEV int nbz() const { return (int) gridDim.z; }
+};
+#endif
+
+// lane and sub-group of the calling thread (sub-groups are Q4_WARP consecutive threads; the probe checks that the
+// device agrees), and its place in the canonical groups of 16 lanes (section 5.3 of the design)
+Q4_DEV int q4_lane(const q4_item & it) {
+    return it.tid() % Q4_WARP;
+}
+
+Q4_DEV int q4_warp_id(const q4_item & it) {
+    return it.tid() / Q4_WARP;
+}
+
+Q4_DEV int q4_lane16(const q4_item & it) {
+    return it.tid() & 15;
+}
+
+Q4_DEV int q4_group16(const q4_item & it) {
+    return it.tid() >> 4;
+}
+
+// barrier of the work-group: every thread of the group calls it, and group-local memory written before it is
+// visible to every thread after it
+Q4_DEV void q4_sync(const q4_item & it) {
+#if defined(Q4_GPU_SYCL)
+    sycl::group_barrier(it.ndi.get_group());
+#else
+    (void) it;
+    __syncthreads();
+#endif
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // lanes, shuffles, ballots, reductions
 
-using q4_mask_t = uint64_t;  // a ballot: bit i is lane i (32 bits used on wave32)
-
-Q4_DEV int q4_lane() {
-    return (int) (threadIdx.x % Q4_WARP);
-}
-
-Q4_DEV int q4_warp_id() {
-    return (int) (threadIdx.x / Q4_WARP);
-}
+using q4_mask_t = uint64_t;  // a ballot: bit i is lane i (Q4_WARP bits used)
 
 #if defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
 // ds_bpermute: every lane reads the value of lane `src` (a byte address, hence << 2). Builtins rather than the HIP
@@ -140,71 +210,103 @@ Q4_DEV int q4_amd_bpermute(int src, int v) {
 }
 #endif
 
-Q4_DEV int q4_shfl_xor(int v, int mask) {
+// the value of lane (my lane ^ mask), 0 < mask < Q4_WARP
+Q4_DEV int q4_shfl_xor(const q4_item & it, int v, int mask) {
 #if defined(Q4_GPU_CUDA)
+    (void) it;
     return __shfl_xor_sync(0xffffffffu, v, mask, 32);
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
-    return q4_amd_bpermute(q4_lane() ^ mask, v);
+    return q4_amd_bpermute(q4_lane(it) ^ mask, v);
+#elif defined(Q4_GPU_SYCL)
+    return sycl::permute_group_by_xor(it.ndi.get_sub_group(), v, (uint32_t) mask);
 #elif defined(Q4_GPU_EMU)
+    (void) it;
     return __shfl_xor(v, mask, Q4_WARP);
 #else
-    (void) mask;  // HIP host pass: never executed
+    (void) it;  // HIP host pass: never executed
+    (void) mask;
     return v;
 #endif
 }
 
-Q4_DEV float q4_shfl_xor(float v, int mask) {
+Q4_DEV float q4_shfl_xor(const q4_item & it, float v, int mask) {
 #if defined(Q4_GPU_CUDA)
+    (void) it;
     return __shfl_xor_sync(0xffffffffu, v, mask, 32);
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_bit_cast(float, q4_amd_bpermute(q4_lane() ^ mask, __builtin_bit_cast(int, v)));
+    return __builtin_bit_cast(float, q4_amd_bpermute(q4_lane(it) ^ mask, __builtin_bit_cast(int, v)));
+#elif defined(Q4_GPU_SYCL)
+    return sycl::permute_group_by_xor(it.ndi.get_sub_group(), v, (uint32_t) mask);
 #elif defined(Q4_GPU_EMU)
+    (void) it;
     return __shfl_xor(v, mask, Q4_WARP);
 #else
+    (void) it;
     (void) mask;
     return v;
 #endif
 }
 
 // the value of lane `src` (0 <= src < Q4_WARP)
-Q4_DEV int q4_shfl(int v, int src) {
+Q4_DEV int q4_shfl(const q4_item & it, int v, int src) {
 #if defined(Q4_GPU_CUDA)
+    (void) it;
     return __shfl_sync(0xffffffffu, v, src, 32);
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    (void) it;
     return q4_amd_bpermute(src, v);
+#elif defined(Q4_GPU_SYCL)
+    return sycl::select_from_group(it.ndi.get_sub_group(), v, (uint32_t) src);
 #elif defined(Q4_GPU_EMU)
+    (void) it;
     return __shfl(v, src, Q4_WARP);
 #else
+    (void) it;
     (void) src;
     return v;
 #endif
 }
 
-Q4_DEV float q4_shfl(float v, int src) {
+Q4_DEV float q4_shfl(const q4_item & it, float v, int src) {
 #if defined(Q4_GPU_CUDA)
+    (void) it;
     return __shfl_sync(0xffffffffu, v, src, 32);
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    (void) it;
     return __builtin_bit_cast(float, q4_amd_bpermute(src, __builtin_bit_cast(int, v)));
+#elif defined(Q4_GPU_SYCL)
+    return sycl::select_from_group(it.ndi.get_sub_group(), v, (uint32_t) src);
 #elif defined(Q4_GPU_EMU)
+    (void) it;
     return __shfl(v, src, Q4_WARP);
 #else
+    (void) it;
     (void) src;
     return v;
 #endif
 }
 
-Q4_DEV q4_mask_t q4_ballot(bool p) {
+// bit i set when lane i's p is true
+Q4_DEV q4_mask_t q4_ballot(const q4_item & it, bool p) {
 #if defined(Q4_GPU_CUDA)
+    (void) it;
     return (q4_mask_t) __ballot_sync(0xffffffffu, p);
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    (void) it;
 #    if Q4_WARP == 64
     return (q4_mask_t) __builtin_amdgcn_ballot_w64(p);
 #    else
     return (q4_mask_t) __builtin_amdgcn_ballot_w32(p);
 #    endif
+#elif defined(Q4_GPU_SYCL)
+    // SYCL 2020 has no ballot without an extension: an OR over the sub-group of each lane's bit
+    const q4_mask_t bit = p ? (q4_mask_t) 1 << q4_lane(it) : (q4_mask_t) 0;
+    return sycl::reduce_over_group(it.ndi.get_sub_group(), bit, sycl::bit_or<q4_mask_t>());
 #elif defined(Q4_GPU_EMU)
+    (void) it;
     return (q4_mask_t) __ballot(p);
 #else
+    (void) it;
     return p ? 1u : 0u;
 #endif
 }
@@ -222,113 +324,154 @@ Q4_DEV int q4_popc(q4_mask_t m) {
 #endif
 }
 
-// Butterfly reductions: every lane ends with the same bits (each step adds the same two partial sums), and the
-// order is fixed by Q4_WARP, so a result is repeatable on one architecture (it differs between wave32 and wave64).
-Q4_DEV float q4_warp_sum(float v) {
+// Reductions over the whole sub-group whose result does not depend on the order: integer sums (exact, wrapping) and
+// max. Every lane gets the result.
+Q4_DEV int q4_warp_sum_i32(const q4_item & it, int v) {
     Q4_UNROLL
     for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
-        v += q4_shfl_xor(v, o);
+        v += q4_shfl_xor(it, v, o);
     }
     return v;
 }
 
-Q4_DEV float q4_warp_max(float v) {
+Q4_DEV float q4_warp_max(const q4_item & it, float v) {
     Q4_UNROLL
     for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
-        v = fmaxf(v, q4_shfl_xor(v, o));
+        v = fmaxf(v, q4_shfl_xor(it, v, o));
     }
     return v;
 }
 
-Q4_DEV int q4_warp_sum_i32(int v) {
+// The canonical sum (docs/qwen4moe/GPU_DESIGN.md 5.3): a butterfly over aligned groups of 16 lanes (xor 8, 4, 2, 1).
+// Each step adds the same two partial sums on both lanes (IEEE addition is commutative), so all 16 lanes end with the
+// same bits, and a sub-group of 16, 32 or 64 lanes gives the same result: wave32, wave64, Intel sub-groups and the CPU
+// lane (q4_canon_sum16 in the design) agree bit for bit. Every float sum that reaches a result uses this or
+// q4_block_sum16.
+Q4_DEV float q4_sum16(const q4_item & it, float v) {
     Q4_UNROLL
-    for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
-        v += q4_shfl_xor(v, o);
+    for (int o = 8; o > 0; o >>= 1) {
+        v += q4_shfl_xor(it, v, o);
     }
     return v;
 }
 
-// The canonical reduction (docs/qwen4moe/GPU_DESIGN.md, 4.0): a butterfly over aligned groups of 32 lanes
-// (xor 16, 8, 4, 2, 1). On wave64 each half-wave is a group of its own, so wave32 and wave64 (and a SYCL sub-group of
-// 16 holding two of the 32 virtual lanes per work-item) produce the same bits. Kernels whose results must not depend
-// on the GPU (the K reductions of GEMV / GEMM, attention, norms) reduce with this, never with q4_warp_sum.
-Q4_DEV float q4_sum32(float v) {
+Q4_DEV float q4_max16(const q4_item & it, float v) {
     Q4_UNROLL
-    for (int o = 16; o > 0; o >>= 1) {
-        v += q4_shfl_xor(v, o);
+    for (int o = 8; o > 0; o >>= 1) {
+        v = fmaxf(v, q4_shfl_xor(it, v, o));
     }
     return v;
 }
 
-Q4_DEV float q4_max32(float v) {
-    Q4_UNROLL
-    for (int o = 16; o > 0; o >>= 1) {
-        v = fmaxf(v, q4_shfl_xor(v, o));
-    }
-    return v;
-}
-
-// Sum over the NT threads of a block (NT a multiple of Q4_WARP); `red` is shared memory of NT / Q4_WARP floats.
-// Every thread gets the total. Called by all threads of the block.
+// The canonical work-group sum: q4_sum16 in each group of 16 threads, then each group reduces the NT / 16 group sums
+// the same way (lane l adds red[l], red[l + 16], red[l + 32], ... in that order, then q4_sum16). A fixed tree for a
+// given NT, whatever the sub-group width. `red` is group-local memory of NT / 16 floats; every thread gets the total.
+// Called by all threads of the group.
 template <int NT>
-Q4_DEV float q4_block_sum(float v, float * red) {
-    static_assert(NT % Q4_WARP == 0, "q4_block_sum: the block must hold whole warps");
+Q4_DEV float q4_block_sum16(const q4_item & it, float v, float * red) {
+    static_assert(NT % 64 == 0 && NT <= 1024, "q4_block_sum16: 64 to 1024 threads, a multiple of 64");
+    constexpr int NG = NT / 16;
+    v = q4_sum16(it, v);
+    const int l = it.tid() & 15;
+    if (l == 0) {
+        red[it.tid() >> 4] = v;
+    }
+    q4_sync(it);
+    float s = l < NG ? red[l] : 0.0f;
+    for (int g = l + 16; g < NG; g += 16) {
+        s += red[g];
+    }
+    v = q4_sum16(it, s);
+    q4_sync(it);  // red may be reused right after
+    return v;
+}
+
+// work-group max (order-free); `red` is group-local memory of NT / Q4_WARP floats
+template <int NT>
+Q4_DEV float q4_block_max(const q4_item & it, float v, float * red) {
+    static_assert(NT % 64 == 0 && NT <= 1024, "q4_block_max: 64 to 1024 threads, a multiple of 64");
     constexpr int NW = NT / Q4_WARP;
-    v = q4_warp_sum(v);
-    if constexpr (NW > 1) {
-        if (q4_lane() == 0) {
-            red[q4_warp_id()] = v;
-        }
-        __syncthreads();
-        v = q4_lane() < NW ? red[q4_lane()] : 0.0f;
-        v = q4_warp_sum(v);
-        __syncthreads();  // red may be reused right after
+    v = q4_warp_max(it, v);
+    if (q4_lane(it) == 0) {
+        red[q4_warp_id(it)] = v;
     }
+    q4_sync(it);
+    v = -INFINITY;
+    for (int w = 0; w < NW; ++w) {
+        v = fmaxf(v, red[w]);
+    }
+    q4_sync(it);
     return v;
 }
 
-// The canonical block sum: q4_sum32 within each group of 32 threads, then the NT / 32 group sums by q4_sum32 again
-// (a fixed tree for a given NT, the same bits on wave32 and wave64). `red` is shared memory of NT / 32 floats.
-template <int NT>
-Q4_DEV float q4_block_sum32(float v, float * red) {
-    static_assert(NT % 64 == 0 && NT <= 1024, "q4_block_sum32: 64 to 1024 threads, a multiple of 64");
-    constexpr int NG = NT / 32;
-    v = q4_sum32(v);
-    if ((threadIdx.x & 31) == 0) {
-        red[threadIdx.x >> 5] = v;
+// The canonical dot-product order (GPU_DESIGN.md 5.3): for a vector of k elements, lane l of a group of 16 takes the
+// segments s = l, l + 16, l + 32, ... of q4_seg_len(k) consecutive elements, accumulates their products in increasing
+// element order into one q4_fma chain, and the group ends with q4_sum16. A pure function of k.
+Q4_HD int q4_seg_len(int k) {
+    int l = 32;
+    while (l > 1 && l * 16 > k) {
+        l >>= 1;
     }
-    __syncthreads();
-    v = (threadIdx.x & 31) < NG ? red[threadIdx.x & 31] : 0.0f;  // every group reads the same values
-    v = q4_sum32(v);
-    __syncthreads();  // red may be reused right after
-    return v;
-}
-
-template <int NT>
-Q4_DEV float q4_block_max(float v, float * red) {
-    static_assert(NT % Q4_WARP == 0, "q4_block_max: the block must hold whole warps");
-    constexpr int NW = NT / Q4_WARP;
-    v = q4_warp_max(v);
-    if constexpr (NW > 1) {
-        if (q4_lane() == 0) {
-            red[q4_warp_id()] = v;
-        }
-        __syncthreads();
-        v = q4_lane() < NW ? red[q4_lane()] : -INFINITY;
-        v = q4_warp_max(v);
-        __syncthreads();
-    }
-    return v;
+    return l;
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// numbers: bit casts, FP16 / BF16 (stored as uint16_t), int8 dot products, the activation functions
+// numbers: math wrappers, bit casts, FP16 / BF16 (stored as uint16_t), int8 dot products, activation functions
+
+// math through these names (SYCL device code takes sycl:: math; CUDA, HIP and the emulation the C names)
+#if defined(Q4_GPU_SYCL)
+Q4_DEV float q4_fma(float a, float b, float c) {
+    return sycl::fma(a, b, c);
+}
+Q4_DEV float q4_expf(float x) {
+    return sycl::exp(x);
+}
+Q4_DEV float q4_logf(float x) {
+    return sycl::log(x);
+}
+Q4_DEV float q4_log1pf(float x) {
+    return sycl::log1p(x);
+}
+Q4_DEV float q4_sqrtf(float x) {
+    return sycl::sqrt(x);
+}
+Q4_DEV float q4_rintf(float x) {
+    return sycl::rint(x);
+}
+Q4_DEV float q4_fabsf(float x) {
+    return sycl::fabs(x);
+}
+#else
+Q4_DEV float q4_fma(float a, float b, float c) {
+    return fmaf(a, b, c);
+}
+Q4_DEV float q4_expf(float x) {
+    return expf(x);
+}
+Q4_DEV float q4_logf(float x) {
+    return logf(x);
+}
+Q4_DEV float q4_log1pf(float x) {
+    return log1pf(x);
+}
+Q4_DEV float q4_sqrtf(float x) {
+    return sqrtf(x);
+}
+Q4_DEV float q4_rintf(float x) {
+    return rintf(x);
+}
+Q4_DEV float q4_fabsf(float x) {
+    return fabsf(x);
+}
+#endif
 
 Q4_DEV float q4_as_f32(uint32_t u) {
 #if defined(Q4_GPU_CUDA)
     return __uint_as_float(u);
 #elif defined(Q4_GPU_HIP)
     return __builtin_bit_cast(float, u);
+#elif defined(Q4_GPU_SYCL)
+    return sycl::bit_cast<float>(u);
 #else
     float f;
     memcpy(&f, &u, 4);
@@ -341,6 +484,8 @@ Q4_DEV uint32_t q4_as_u32(float f) {
     return __float_as_uint(f);
 #elif defined(Q4_GPU_HIP)
     return __builtin_bit_cast(uint32_t, f);
+#elif defined(Q4_GPU_SYCL)
+    return sycl::bit_cast<uint32_t>(f);
 #else
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -369,7 +514,7 @@ Q4_DEV float q4_f16_to_f32(uint16_t h) {
 #elif defined(Q4_GPU_HIP)
     return (float) __builtin_bit_cast(_Float16, h);
 #else
-    // the emulation: integer decode (subnormals, infinities and NaNs included)
+    // the emulation and SYCL: integer decode (subnormals, infinities and NaNs included)
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
     const uint32_t e = (h >> 10) & 0x1fu;
     uint32_t       m = h & 0x3ffu;
@@ -408,8 +553,8 @@ Q4_DEV uint16_t q4_f32_to_f16(float f) {
         return (uint16_t) (s | 0x7c00u);
     }
     if (a < 0x38800000u) {  // subnormal or zero in FP16: scale into the integer range and round
-        const float r = q4_as_f32(a) * 16777216.0f;  // * 2^24: one FP16 subnormal step is 2^-24
-        const uint32_t q = (uint32_t) rintf(r);
+        const float    r = q4_as_f32(a) * 16777216.0f;  // * 2^24: one FP16 subnormal step is 2^-24
+        const uint32_t q = (uint32_t) q4_rintf(r);
         return (uint16_t) (s | q);
     }
     const uint32_t r = a + 0xfffu + ((a >> 13) & 1u) - (112u << 23);
@@ -417,9 +562,9 @@ Q4_DEV uint16_t q4_f32_to_f16(float f) {
 #endif
 }
 
-// sum of the four int8 products of a and b, plus c (dp4a)
+// sum of the four int8 products of a and b, plus c (dp4a); exact, so every path gives the same result
 Q4_DEV int q4_dp4a(int a, int b, int c) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__) &&                                                \
     (defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) ||               \
@@ -430,9 +575,28 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);  // v_dot4_i32_iu8, both operands signed
 #else
-    const int8_t * x = (const int8_t *) &a;
-    const int8_t * y = (const int8_t *) &b;
-    return c + x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + x[3] * y[3];
+    // sm_60, gfx1010-1013, SYCL, the emulation, host passes
+    return c + (int) (int8_t) (a & 0xff) * (int) (int8_t) (b & 0xff) +
+           (int) (int8_t) ((a >> 8) & 0xff) * (int) (int8_t) ((b >> 8) & 0xff) +
+           (int) (int8_t) ((a >> 16) & 0xff) * (int) (int8_t) ((b >> 16) & 0xff) +
+           (int) (int8_t) ((a >> 24) & 0xff) * (int) (int8_t) ((b >> 24) & 0xff);
+#endif
+}
+
+// integer atomics (counters, work queues); never on floats that reach a result
+Q4_DEV int q4_atomic_add(int * p, int v) {
+#if defined(Q4_GPU_SYCL)
+    return sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
+#else
+    return atomicAdd(p, v);
+#endif
+}
+
+Q4_DEV unsigned q4_atomic_add(unsigned * p, unsigned v) {
+#if defined(Q4_GPU_SYCL)
+    return sycl::atomic_ref<unsigned, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
+#else
+    return atomicAdd(p, v);
 #endif
 }
 
@@ -447,30 +611,34 @@ Q4_DEV T q4_max(T a, T b) {
     return a < b ? b : a;
 }
 
-// the activation functions, written as the CPU reference writes them (q4_ref.cpp: op_sigmoid, op_silu,
-// op_softplus); expf is the accurate one on every backend (no fast-math anywhere)
+// The activation functions, written as the CPU reference writes them (q4_ref.cpp: op_sigmoid, op_silu, op_softplus);
+// the accurate library exp on every backend (no fast-math anywhere). Where lane parity needs the same bits on the CPU
+// lane, the exact versions of the design's section 5.4 replace them.
 Q4_DEV float q4_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + q4_expf(-x));
 }
 
 Q4_DEV float q4_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + q4_expf(-x));
 }
 
 Q4_DEV float q4_softplus(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
+    return x > 20.0f ? x : q4_log1pf(q4_expf(x));
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// host side: the runtime API under one prefix, errors, device facts
+// host side (CUDA, HIP, emulation): the runtime API under one prefix, errors, device facts. The SYCL runtime side is
+// in src/qwen4moe/sycl/.
 
-#if defined(Q4_GPU_CUDA)
-#    define Q4G(name) cuda##name
+#if !defined(Q4_GPU_SYCL)
+
+#    if defined(Q4_GPU_CUDA)
+#        define Q4G(name) cuda##name
 using q4g_device_prop_t = cudaDeviceProp;
-#else
-#    define Q4G(name) hip##name  // HIP, and the emulation (which implements the subset the engine uses)
+#    else
+#        define Q4G(name) hip##name  // HIP, and the emulation (which implements the subset the engine uses)
 using q4g_device_prop_t = hipDeviceProp_t;
-#endif
+#    endif
 
 using q4g_error_t  = Q4G(Error_t);
 using q4g_stream_t = Q4G(Stream_t);
@@ -481,46 +649,46 @@ using q4g_event_t  = Q4G(Event_t);
                              Q4G(GetErrorString)(e));
 }
 
-#define Q4G_CHECK(call)                                     \
-    do {                                                    \
-        const q4g_error_t q4g_e_ = (call);                  \
-        if (q4g_e_ != Q4G(Success)) {                       \
-            q4g_fail(#call, q4g_e_, __FILE__, __LINE__);    \
-        }                                                   \
-    } while (0)
+#    define Q4G_CHECK(call)                                  \
+        do {                                                 \
+            const q4g_error_t q4g_e_ = (call);               \
+            if (q4g_e_ != Q4G(Success)) {                    \
+                q4g_fail(#call, q4g_e_, __FILE__, __LINE__); \
+            }                                                \
+        } while (0)
 
 // pinned host memory (the names differ between CUDA and HIP; newer HIP releases deprecate some of the host
 // allocation names, and -Werror is on, hence the pragmas)
-#if defined(__clang__)
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Wdeprecated-declarations"
-#endif
+#    if defined(__clang__)
+#        pragma clang diagnostic push
+#        pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#    endif
 inline q4g_error_t q4g_malloc_host(void ** p, size_t n) {
-#if defined(Q4_GPU_CUDA)
+#    if defined(Q4_GPU_CUDA)
     return cudaMallocHost(p, n);
-#else
+#    else
     return hipHostMalloc(p, n, hipHostMallocDefault);
-#endif
+#    endif
 }
 
 inline q4g_error_t q4g_free_host(void * p) {
-#if defined(Q4_GPU_CUDA)
+#    if defined(Q4_GPU_CUDA)
     return cudaFreeHost(p);
-#else
+#    else
     return hipHostFree(p);
-#endif
+#    endif
 }
-#if defined(__clang__)
-#    pragma clang diagnostic pop
-#endif
+#    if defined(__clang__)
+#        pragma clang diagnostic pop
+#    endif
 
 // What the host needs to know about a device to pick kernels and launch shapes.
 struct q4g_device_info {
     int         index          = 0;
     std::string name;
-    std::string arch;            // "sm_86", "gfx1100", "emu64"
-    int         warp           = 32;  // from the device: what the kernels were compiled with must agree (q4g_probe)
-    int         n_sm           = 0;   // multiprocessors / compute units
+    std::string arch;                    // "sm_86", "gfx1100", "emu64"
+    int         warp           = 32;     // from the device: what the kernels were compiled with must agree (q4g_probe)
+    int         n_sm           = 0;      // multiprocessors / compute units
     size_t      smem_per_block = 0;
     size_t      total_mem      = 0;
     bool        integrated     = false;  // shares host memory (APU): pinned host buffers are as fast as device ones
@@ -537,28 +705,31 @@ inline q4g_device_info q4g_query_device(int dev) {
     d.smem_per_block = p.sharedMemPerBlock;
     d.total_mem      = p.totalGlobalMem;
     d.integrated     = p.integrated != 0;
-#if defined(Q4_GPU_CUDA)
+#    if defined(Q4_GPU_CUDA)
     d.arch = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
-#elif defined(Q4_GPU_HIP)
-    d.arch = p.gcnArchName;
+#    elif defined(Q4_GPU_HIP)
+    d.arch             = p.gcnArchName;
     const size_t colon = d.arch.find(':');  // "gfx90a:sramecc+:xnack-"
     if (colon != std::string::npos) {
         d.arch.resize(colon);
     }
-#else
+#    else
     d.arch = "emu" + std::to_string(Q4_WARP);
-#endif
+#    endif
     return d;
 }
 
-// The warp size the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
-// RDNA build with -mwavefrontsize64, or a fat binary without this architecture) must stop the backend. Defined in
-// the one .cu file that launches it (q4_gpu_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
-#if defined(Q4_GPU_PROBE_IMPL)
+// The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
+// RDNA build with -mwavefrontsize64, or a fat binary without this architecture) must stop the backend. Defined in the
+// one .cu file that launches it (q4_gpu_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
+// out[0] = Q4_WARP, out[1] = the device's warpSize.
+#    if defined(Q4_GPU_PROBE_IMPL)
 __global__ void q4g_probe_kernel(int * out) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         out[0] = Q4_WARP;
         out[1] = (int) warpSize;
     }
 }
-#endif
+#    endif
+
+#endif  // !Q4_GPU_SYCL
