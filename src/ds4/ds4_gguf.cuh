@@ -104,6 +104,9 @@ void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int 
 /// (tests) rows of k values (k % 256 == 0, rows k apart) rounded as the CPU lane rounds a low-bit expert's activations
 /// (ggml's Q8_K): q[r][k] int8 and d[r][k / 32] (each 256's scale in its eight 32-blocks) - what the low-bit experts'
 /// kernels take (unless DS4_IQ_Q8K=0)
+void act_q8_per32_indexed(const float* x, const int* input_rows, int rows, int k,
+                          int8_t* q, float* d, cudaStream_t s);
+void act_q8_per32(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s);
 void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s);
 
 /// DS4_LANE_PARITY (MAYA_DS4_LANE_PARITY=1, off by default; mw00/project-maya#644): the low-bit experts' token kernels

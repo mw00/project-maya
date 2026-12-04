@@ -84,6 +84,21 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// (F32 rows, ldx); down: y[local] = down(h16[local]) (F16 rows in, ldx; F32 out, ldo).  A set's experts of at most 16
 /// rows take the token kernels' form (each weight read once, the rows' inputs rounded to int8 per 32 as the token path
 /// rounds them; MAYA_DS4_NO_LIGHT=1: never), the others GEMM tiles (tensor cores on CUDA, F16 operands).
+struct FlowLightGuState {
+    const float* const* sources = nullptr;
+    unsigned long long* checks = nullptr;  // [elements, gate_bit_diff, up_bit_diff, h16_bit_diff]
+    int mode = 0;                         // 1 hybrid; 2 reference-owned shadow
+};
+FlowLightGuState flow_light_gu_state();
+bool prepare_flow_light_gu(cudaStream_t s, int k);
+class FlowLightGuScope {
+public:
+    FlowLightGuScope(const float* const* sources, int mode, unsigned long long* checks);
+    ~FlowLightGuScope();
+private:
+    FlowLightGuState previous_;
+};
+
 struct SetArgs {
     const uint8_t* wbase = nullptr;
     size_t stride = 0;
@@ -100,6 +115,9 @@ struct SetArgs {
     float* y = nullptr;
     int ldo = 0;
     int tg = 0, td = 0;
+    const float* const* cpu_gu = nullptr;
+    unsigned long long* gu_checks = nullptr;
+    int gu_mode = 0;
     int skip_le = 0;   // (the tiles) the experts of at most this many rows are left out: the light kernels took them
     int xh_vec = 0;    // (launch_set's: xh 16-byte aligned rows - the tensor-core tiles load 8 values at once)
     int skip_ge = 0;   // (the tiles) > 0: the experts of at least this many rows are left out - the caller's GEMMs
