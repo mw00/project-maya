@@ -5130,6 +5130,11 @@ int main(int argc, char** argv) {
         }
     }
     const bool multi_gpu = !split_devs.empty() && !split_same;
+    // A layer split borrows like a single GPU: each stage's expert cache lends its prompt path the chunk's
+    // buffers (the stage caches are sized without the prompt reservation, so the reservation's bytes become
+    // cache slots between prompts) and refills them after the prompt.  --no-prefill-borrow keeps the stages'
+    // own buffers: the boot then reserves for them and the chunk shrinks to what every stage can hold.
+    const bool split_borrow = multi_gpu && !o.no_prefill_borrow && !o.expert_profile.empty();
     if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty() || o.adapt_every != 0)) {
         std::fprintf(stderr, "maya generate: --resident-cpu-experts requires --mmap-experts, a static --expert-profile and --adapt-every 0\n");
         return 2;
@@ -5148,7 +5153,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: a layer split across GPUs needs --expert-profile\n");
             return 2;
         }
-        o.no_prefill_borrow = true;   // each stage's prompt path has its own buffers
         int n_vis = 1;
         if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 1) n_vis = 1;
         cudaGetLastError();
@@ -6013,7 +6017,9 @@ int main(int argc, char** argv) {
     //     99.53/99.34/99.15%, measured 99.5/99.4/99.0%).
     // Up to 3 GPUs every placement is tried; beyond, the layers are shared in proportion to speed.
     // MAYA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
-    int64_t split_pf_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+    // (a borrowing split sizes its stage caches without the reservation: the prompt path carves its buffers from
+    // the cache slots themselves, so the bytes reserved here would only sit idle)
+    int64_t split_pf_mib = o.prefill_chunk > 0 && !split_borrow ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
     auto stage_room = [&](int dev, bool later) -> int64_t {
         const maya::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -6135,9 +6141,9 @@ int main(int argc, char** argv) {
     // context) the tightest cache can be left with no room for even one expert - the boot then stops at "expert
     // cache: no room".  Halve the chunk until every stage holds at least its hottest profile pair; the caches are
     // sized after this, so the reservation and the caches agree, and `--prefill auto` (2048) shrinks by itself.
-    if (multi_gpu && o.prefill_chunk > 0 && !stages.empty()) {
+    if (multi_gpu && o.prefill_chunk > 0 && !split_borrow && !stages.empty()) {
         const auto& lay = maya::kernels::cpu::expert_layout();
-        auto chunk_fits = [&](int64_t pf_mib) -> bool {
+        auto chunk_fits = [&](int64_t c, int64_t pf_mib) -> bool {
             for (const auto& stp : stages) {
                 GpuStage& st = *stp;
                 const maya::core::OnDevice on(st.dev);
@@ -6148,12 +6154,15 @@ int main(int argc, char** argv) {
                 const int64_t first = native_pack ? (int64_t) lay.blob_bytes(st.profile[0].first)
                                                   : (int64_t) lay.max_blob;
                 if (room < first) return false;
+                // the reservation must hold the buffers the prompt path will really ask for: from chunk 2048 up
+                // its ring is 384 expert blobs, which the blob-independent formula under-counts for Q8/BF16
+                if ((int64_t) maya::prefill::Prefill::bytes_needed(g, st.ss, c) > (pf_mib << 20)) return false;
             }
             return true;
         };
         for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) {
             const int64_t pf = 160 + (c * 680) / 1024;
-            if (chunk_fits(pf)) {
+            if (chunk_fits(c, pf)) {
                 if (c != o.prefill_chunk) {
                     std::fprintf(stderr, "maya generate: layer split: the prompt chunk %lld -> %lld tokens so every "
                                          "stage's expert cache keeps room\n", (long long) o.prefill_chunk, (long long) c);
@@ -6243,11 +6252,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya generate: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, o.expert_cache);
     } else if (multi_gpu && o.expert_cache > 0) {
-        // a layer split's prompt path has its own buffers (it borrows no slots): an explicit cache size leaves room
-        // for them and the reserve, or the first prompt fails with "device buffers ... do not fit"
+        // a layer split's prompt path has its own buffers unless the caches lend (a borrowing split needs no room
+        // beyond what the slots themselves lend): an explicit cache size leaves room for them and the reserve, or
+        // the first prompt fails with "device buffers ... do not fit"
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        const int64_t prefill_mib = o.prefill_chunk > 0 ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        const int64_t prefill_mib = o.prefill_chunk > 0 && !split_borrow ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) maya::kernels::cpu::expert_layout().max_blob, 0);
         if (o.expert_cache > fit) {
@@ -7291,6 +7301,24 @@ int main(int argc, char** argv) {
                                      : (uint64_t) (xcache.slots() - first) *
                                            (uint64_t) maya::kernels::cpu::expert_layout().max_blob;
     };
+    // a layer split's per-stage lend: the slots a stage's prompt path needs for a chunk, from its own cache tail
+    // (it allocates only the layers it runs; its session sizes the buffers), and the bytes from `first` to the end
+    auto stage_slots_for = [&](const GpuStage& st, int64_t c) -> int64_t {
+        const uint64_t need = maya::prefill::Prefill::bytes_needed(g, st.ss, c);
+        const int64_t blob = (int64_t) maya::kernels::cpu::expert_layout().max_blob;
+        if (st.cache.slot_offsets() != nullptr) {
+            int64_t k = 0;
+            while (k < st.cache.slots() &&
+                   (uint64_t) (st.cache.bytes() - (int64_t) st.cache.slot_offsets()[st.cache.slots() - k]) < need) ++k;
+            return k;
+        }
+        return (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
+    };
+    auto stage_lend_bytes = [&](const GpuStage& st, int32_t first) -> uint64_t {
+        return st.cache.slot_offsets() ? (uint64_t) (st.cache.bytes() - (int64_t) st.cache.slot_offsets()[first])
+                                       : (uint64_t) (st.cache.slots() - first) *
+                                             (uint64_t) maya::kernels::cpu::expert_layout().max_blob;
+    };
     auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
         if (tokens <= 0 || max_chunk <= 0) return 0;
         const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
@@ -7314,16 +7342,28 @@ int main(int argc, char** argv) {
                      : (int64_t) (maya::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
         }();
         auto slots_for = lend_slots;
+        // a layer split: the same chunk must fit in EVERY stage's lendable tail as well as the main cache's
+        auto all_fit = [&](int64_t c, int64_t k, bool pct) -> bool {
+            if (k + 128 > xcache.slots() || (pct && k * 100 > kAutoLendPct * xcache.slots())) return false;
+            for (const auto& stp : stages) {
+                if (stp->cache.slots() <= 0) return false;
+                const int64_t ks = stage_slots_for(*stp, c);
+                if (ks + 128 > stp->cache.slots() ||
+                    (pct && ks * 100 > kAutoLendPct * stp->cache.slots()))
+                    return false;
+            }
+            return true;
+        };
         if (o.prefill_auto) {
             for (const int64_t c : kAutoChunks) {
                 const int64_t k = slots_for(c);
-                if (k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
+                if (all_fit(c, k, true)) { chunk = c; return k; }
             }
             return 0;
         }
         for (int64_t c = chunk; c >= 256; c /= 2) {
             const int64_t k = slots_for(c);
-            if (k + 128 <= xcache.slots()) { chunk = c; return k; }
+            if (all_fit(c, k, false)) { chunk = c; return k; }
         }
         return 0;
     };
@@ -7345,6 +7385,8 @@ int main(int argc, char** argv) {
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
         int32_t lend_first_now = -1;      // where its buffers are laid out now
+        std::vector<int32_t> stage_lend_first(stages.size(), -1);   // the same, per stage of a layer split
+        std::vector<int32_t> stage_first_now(stages.size(), -1);
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card the
         // cache already filled to its reserve, that is the over-subscription the auto sizing avoids - so the
         // prompt chunk is halved until its buffers fit in the lendable slots (a smaller chunk only reads slower)
@@ -7363,23 +7405,47 @@ int main(int argc, char** argv) {
                 borrow_bytes = xcache.slot_offsets()
                                    ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[lend_first])
                                    : (uint64_t) k * (uint64_t) maya::kernels::cpu::expert_layout().max_blob;
+                for (size_t i = 0; i < stages.size(); ++i) {   // each stage lends its own tail for the same chunk
+                    GpuStage& st = *stages[i];
+                    stage_lend_first[i] = (int32_t) (st.cache.slots() - stage_slots_for(st, o.prefill_chunk));
+                    stage_first_now[i] = stage_lend_first[i];
+                }
+            } else if (multi_gpu) {
+                std::fprintf(stderr, "maya serve: layer split: no prompt chunk fits every stage's lendable slots "
+                                     "(the stage caches were sized expecting to lend): pass --no-prefill-borrow\n");
+                return 1;
             } else if (o.prefill_auto) {
                 o.prefill_chunk = 1024;   // nothing lendable: small buffers of its own
             }
         } else if (o.prefill_auto && d_res == nullptr) {
             o.prefill_chunk = 1024;       // #85: no expert cache at all (a full 8 GB card): small buffers of its own
         }
-        if (borrow != nullptr)
+        if (borrow != nullptr) {
             std::fprintf(stderr, "maya serve: the prompt path borrows %lld cache slots (%.2f GiB)\n",
                          (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
-        else
+            for (size_t i = 0; i < stages.size(); ++i)
+                if (stage_lend_first[i] >= 0) {
+                    GpuStage& st = *stages[i];
+                    std::fprintf(stderr, "maya serve: layer split: CUDA%d lends the prompt path %lld of its slots "
+                                         "(%.2f GiB)\n", st.dev, (long long) (st.cache.slots() - stage_lend_first[i]),
+                                 (double) stage_lend_bytes(st, stage_lend_first[i]) / 1073741824.0);
+                }
+        } else {
             std::fprintf(stderr, "maya serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+        }
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next
         for (size_t i = 0; i < stages.size(); ++i) {
             GpuStage& st = *stages[i];
             st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
             const maya::core::OnDevice on(st.dev);
-            if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream, err)) {
+            void* st_borrow = nullptr;
+            uint64_t st_borrow_bytes = 0;
+            if (stage_lend_first[i] >= 0) {
+                st_borrow = st.cache.device_slot(stage_lend_first[i]);
+                st_borrow_bytes = stage_lend_bytes(st, stage_lend_first[i]);
+            }
+            if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream, err,
+                            st_borrow, st_borrow_bytes)) {
                 std::fprintf(stderr, "maya serve: layer split, CUDA%d prompt path: %s\n", st.dev, err.c_str());
                 return 1;
             }
@@ -8397,31 +8463,41 @@ int main(int argc, char** argv) {
             };
             // the batched path's slots are lent just before its first run and given back (refilled) before a window
             // reads - so the windows always see the whole expert cache - or once the prompt is read
-            std::vector<std::pair<int32_t, int32_t>> lent_now;
+            struct LentSlot { int32_t i, slot, stage; };   // stage 0 = the main cache; 1.. = the layer split's
+            std::vector<LentSlot> lent_now;
             int64_t lent_chunk = 0;   // the chunk the lent slots hold the prompt path's buffers for
             auto refill = [&](std::string& e) -> bool {
                 if (lent_now.empty()) return true;
                 tr("refill start", (long long) lent_now.size());
-                for (const auto& [i, slot] : lent_now) {   // D-4: queued, one wait (MAYA_REFILL_BLOCKING=1: each)
-                    const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-                    const int64_t nb = (int64_t) maya::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                for (const LentSlot& L : lent_now) {   // D-4: queued, one wait (MAYA_REFILL_BLOCKING=1: each)
+                    const uint8_t* b = srcp->blob(L.i / g.n_expert, L.i % g.n_expert);
+                    const int64_t nb = (int64_t) maya::kernels::cpu::expert_layout().blob_bytes(L.i / g.n_expert);
                     // (an expert staged from the model file: its ring slot is reused - copied and waited for)
-                    const bool blocking = refill_blocking() || !srcp->stable(i / g.n_expert, i % g.n_expert);
-                    if (b == nullptr || !(blocking ? xcache.fill_slot_blocking(slot, b, e, nb)
-                                                   : xcache.fill_slot_queued(slot, b, e, nb)))
-                        return false;
-                    host_res[(size_t) i] = slot;
+                    const bool blocking = refill_blocking() || !srcp->stable(L.i / g.n_expert, L.i % g.n_expert);
+                    if (L.stage == 0) {
+                        if (b == nullptr || !(blocking ? xcache.fill_slot_blocking(L.slot, b, e, nb)
+                                                       : xcache.fill_slot_queued(L.slot, b, e, nb)))
+                            return false;
+                    } else {
+                        GpuStage& st = *stages[(size_t) L.stage - 1];
+                        const maya::core::OnDevice on(st.dev);
+                        if (b == nullptr || !st.cache.fill_slot_blocking(L.slot, b, e, nb)) return false;
+                    }
+                    host_res[(size_t) L.i] = L.slot;
                 }
                 if (!xcache.sync_queued(e)) return false;
-                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                res_upload();
                 lent_now.clear();
                 lent_chunk = 0;
                 return true;
             };
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
-            // rounded up to 256), laid out in the last of the slots it may borrow
+            // rounded up to 256), laid out in the last of the slots it may borrow - the main cache's and, in a
+            // layer split, every stage's (each stage reads the same chunk of its layers)
             auto lend = [&](int64_t tokens, std::string& e) -> bool {
-                if (lend_first < 0) return true;                       // its own buffers: nothing to lend
+                bool any_lend = lend_first >= 0;
+                for (const int32_t f : stage_lend_first) any_lend = any_lend || f >= 0;
+                if (!any_lend) return true;                                    // its own buffers: nothing to lend
                 int64_t want = request_chunk(tokens, chunk_cap);
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
@@ -8431,19 +8507,43 @@ int main(int argc, char** argv) {
                     if (want <= lent_chunk) return true;
                     if (!refill(e)) return false;
                 }
-                int64_t slots = lend_slots(want);
-                if (slots <= 0 || slots > xcache.slots() - lend_first) {
+                // the region each stage's buffers go in for chunk `want` (its tail, from the planned first slot)
+                std::vector<int32_t> sfirst(stages.size(), -1);
+                auto plan_stage_firsts = [&](int64_t w) -> bool {
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        if (stage_lend_first[i] < 0) continue;
+                        GpuStage& st = *stages[i];
+                        const int64_t ks = stage_slots_for(st, w);
+                        if (ks <= 0 || ks > st.cache.slots() - stage_lend_first[i]) return false;
+                        sfirst[i] = std::max<int32_t>(stage_lend_first[i], (int32_t) (st.cache.slots() - ks));
+                    }
+                    return true;
+                };
+                int64_t slots = lend_first >= 0 ? lend_slots(want) : 0;
+                if ((lend_first >= 0 && (slots <= 0 || slots > xcache.slots() - lend_first)) || !plan_stage_firsts(want)) {
                     e = "prefill: request-sized buffers exceed the configured lend region";
                     return false;
                 }
-                int32_t first = std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - slots));
+                int32_t first = lend_first >= 0 ? std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - slots)) : -1;
                 // The layout of the chunk: a chunk whose buffers do not fit the lent slots is read again with a
                 // smaller one (nothing has been computed yet, so this is safe).
                 for (;;) {
-                    if (want == sp.chunk() && first == lend_first_now) break;
                     std::string rerr;
-                    if (sp.relayout(want, xcache.device_slot(first), lend_bytes(first), rerr)) {
-                        lend_first_now = first;
+                    bool ok = true;
+                    const bool main_moved = lend_first >= 0 && !(want == sp.chunk() && first == lend_first_now);
+                    if (main_moved && !sp.relayout(want, xcache.device_slot(first), lend_bytes(first), rerr)) ok = false;
+                    for (size_t i = 0; ok && i < stages.size(); ++i) {
+                        if (sfirst[i] < 0) continue;
+                        GpuStage& st = *stages[i];
+                        if (want == st.sp.chunk() && sfirst[i] == stage_first_now[i]) continue;
+                        const maya::core::OnDevice on(st.dev);
+                        if (!st.sp.relayout(want, st.cache.device_slot(sfirst[i]), stage_lend_bytes(st, sfirst[i]), rerr))
+                            ok = false;
+                    }
+                    if (ok) {
+                        if (main_moved) lend_first_now = first;
+                        for (size_t i = 0; i < stages.size(); ++i)
+                            if (sfirst[i] >= 0) stage_first_now[i] = sfirst[i];
                         break;
                     }
                     if (!maya::prefill::is_allocation_failure(rerr) || want <= kMinPromptChunk) {
@@ -8452,21 +8552,33 @@ int main(int argc, char** argv) {
                     }
                     want = std::max<int64_t>(kMinPromptChunk, want / 2);
                     chunk_cap = std::min(chunk_cap, want);
-                    slots = lend_slots(want);
-                    if (slots <= 0 || slots > xcache.slots() - lend_first) {
+                    slots = lend_first >= 0 ? lend_slots(want) : 0;
+                    if ((lend_first >= 0 && (slots <= 0 || slots > xcache.slots() - lend_first)) ||
+                        !plan_stage_firsts(want)) {
                         e = "prefill: request-sized buffers exceed the configured lend region";
                         return false;
                     }
-                    first = std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - slots));
+                    first = lend_first >= 0 ? std::max<int32_t>(lend_first, (int32_t) (xcache.slots() - slots)) : -1;
                     std::fprintf(stderr, "maya serve: the prompt path's buffers do not fit (%s): the chunk is %lld "
                                          "tokens now\n", rerr.c_str(), (long long) want);
                 }
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= first) {
-                        lent_now.emplace_back((int32_t) i, host_res[i]);
-                        host_res[i] = maya::core::kNotResident;
-                    }
-                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+                const int64_t n0 = split_at.empty() ? g.n_layers : split_at[0];
+                if (lend_first >= 0)
+                    for (int64_t i = 0; i < n0 * g.n_expert; ++i)
+                        if (host_res[(size_t) i] >= first) {
+                            lent_now.push_back({(int32_t) i, host_res[(size_t) i], 0});
+                            host_res[(size_t) i] = maya::core::kNotResident;
+                        }
+                for (size_t si = 0; si < stages.size(); ++si) {
+                    if (sfirst[si] < 0) continue;
+                    GpuStage& st = *stages[si];
+                    for (int64_t i = st.lb * g.n_expert; i < st.le * g.n_expert; ++i)
+                        if (host_res[(size_t) i] >= sfirst[si]) {
+                            lent_now.push_back({(int32_t) i, host_res[(size_t) i], (int32_t) (si + 1)});
+                            host_res[(size_t) i] = maya::core::kNotResident;
+                        }
+                }
+                res_upload();
                 lent_chunk = want;
                 return true;
             };
