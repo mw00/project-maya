@@ -779,7 +779,7 @@ pre-tokenizer with `ignore_merges` on and `clean_spaces` off (vocab.cpp:2585-258
 
 1. Special tokens: when special parsing is on (the server's prompts), the text is first cut around every
    occurrence of a control or user-defined token text, which become single tokens (vocab.cpp:3656, 3831).
-2. Pre-tokenizer (unicode.cpp:766-889, selected at 1387-1392), on each remaining fragment, by code point, with the
+2. Pre-tokenizer (unicode.cpp:766-889, selected at 1390-1392), on each remaining fragment, by code point, with the
    Unicode categories of unicode-data.cpp. At each position the first rule that applies cuts one piece:
    1. An apostrophe followed by s, t, m or d, or by re, ve or ll, compared after lower-casing: 2 or 3 code points.
    2. A code point that is not CR, LF or a number, when it is a letter or mark or is followed by a letter or mark:
