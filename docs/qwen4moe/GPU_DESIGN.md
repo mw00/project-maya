@@ -4,9 +4,11 @@ The design every GPU kernel of maya-qwen4moe follows: the backends, every kernel
 numerics, CPU reference and tolerance, the portability rules, multi-GPU, testing without a GPU, and the split of the
 work into packages that agents can write in parallel. It is the detail behind step 4 of `docs/QWEN4MOE_PLAN.md`.
 
-- Written 2026-12-04 in a workspace without a GPU. Everything marked *verified* ran here: compiles for every target
-  (section 1), the CPU emulation at sub-group widths 16, 32 and 64, and SYCL on the OpenCL CPU device. Nothing has run
-  on a GPU yet; that is Step 9.
+- Written 2026-12-04 in a workspace without a GPU, and revised the same day after a review (indexer keys in the KV
+  type, attention scratch bounded independently of the context, launch bounds and NT ≤ 512, implicit-FP64 checks,
+  targets and bars per KV type, self-test kernels in the compile gate). Everything marked *verified* ran here:
+  compiles for every target (section 1), the CPU emulation at sub-group widths 16, 32 and 64, and SYCL on the OpenCL
+  CPU device. Nothing has run on a GPU yet; that is Step 9.
 - `q4_ref.cpp:NNN` is a line of `src/qwen4moe/q4_ref.cpp` (the FP32 CPU reference, 2376 lines, last changed in
   commit `25bc698` and the same at `d307bd0`; if the file moves, the function and dump names find the place). Dump
   names (`"hc_mixed"`, ...) are the names it passes to its dump callback (`ref_engine::set_dump`,
@@ -19,8 +21,10 @@ work into packages that agents can write in parallel. It is the detail behind st
   checkout at the same commit (the four vendored files are identical to it). `q4_ref.cpp` implements these lines in
   FP32; the GPU kernels are tested against `q4_ref.cpp` (its dumps), which is tested against llama.cpp by its owner.
 - Files that exist today: `src/qwen4moe/gpu/q4_gpu.h` (portability layer), `src/qwen4moe/gpu/q4_gpu_emu.h` (CPU
-  emulation), `src/qwen4moe/sycl/q4_sycl.h` (SYCL half of the layer), `tools/qwen4/gpu_toolchains.sh`,
-  `tools/qwen4/gpu_compile_check.sh`. Everything else named here is to be written (section 8).
+  emulation), `src/qwen4moe/sycl/q4_sycl.h` (SYCL half of the layer), the self-test kernels the compile gate builds
+  (`src/qwen4moe/gpu/q4k_selftest.h`, `q4g_selftest.cu`, `src/qwen4moe/sycl/q4s_selftest.cpp`; 1.2),
+  `tools/qwen4/gpu_toolchains.sh`, `tools/qwen4/gpu_compile_check.sh`. Everything else named here is to be written
+  (section 8).
 
 ## 0. Decisions
 
@@ -30,7 +34,7 @@ work into packages that agents can write in parallel. It is the detail behind st
 | D2 | A *canonical* path for every kernel: FP32 activations, explicit FMAs only, the 16-lane reduction orders of 5.3, our own `exp`/`log1p` (5.4), correctly rounded divide and sqrt. It gives the same bits on CUDA, HIP wave32 and wave64, SYCL sub-groups 16 and 32, the emulation and the CPU lane. `--repeatable` uses only canonical paths. | 5.3, 5.4 |
 | D3 | Weights stay in their GGUF blocks on the device: uploaded byte for byte from the mapped file, decoded in registers by our own decoders, bit-exact with `q4::dequantize_row`. No repacking on the canonical path. | 3.3, 4.1 |
 | D4 | Type order: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, BF16, F16, F32, MXFP4; then Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL, F8_E4M3 (with its scale), NVFP4. Anything else is refused at load, naming the tensor and the type. | 3.4 |
-| D5 | Residual FP32 `[T][hc][n_embd]` as in the reference. KV cache F16 by default, Q8_0 and F32 (parity tests) as options; pooled indexer keys and recurrent states FP32. | 3.5 to 3.7 |
+| D5 | Residual FP32 `[T][hc][n_embd]` as in the reference. KV cache F16 by default, Q8_0 and F32 (parity tests) as options; the indexer keys (the raw keys of a pool being filled and the pooled keys) are stored in the same KV type, as llama.cpp stores them in its indexer cache; recurrent states FP32. Each KV type has its own comparison target and bars (4.0). | 3.5 to 3.7, 4.0 |
 | D6 | The host does tokens, sampling, the PLE hash and row gather (through a host row cache: the table is never uploaded), the RoPE cos/sin rows and the cell bookkeeping; the device does the rest. Per step: one host-to-device copy (the step record), one device-to-host copy (the logits rows). | 3.8, 4.10 |
 | D7 | Decode steps are captured as CUDA/HIP graphs; SYCL uses an in-order queue first, the graph extension later. | 6.3 |
 | D8 | Multi-GPU: split by layers first, expert parallel later. Expert tiers: VRAM, RAM (computed by the CPU lane in the canonical arithmetic), SSD (streamed). | 6.1, 6.2 |
@@ -43,8 +47,15 @@ work into packages that agents can write in parallel. It is the detail behind st
 
 Installs, without root and without touching the system, everything under `PREFIX` (default `./.q4-toolchains`). The
 prefix is added to nothing (not to `PATH`, a shell profile or the repository): `source PREFIX/env.sh` sets the
-variables for one shell. Idempotent: a part is skipped when its stamp (`PREFIX/<part>/.q4-ok`) records the same
-versions and its compiler still runs.
+variables for one shell. Idempotent and safe to re-run:
+- a part is skipped when the first line of its stamp (`PREFIX/<part>/.q4-ok`) names the versions the script pins and
+  its compiler still runs; apt is asked only when a part is (re)installed, so a re-run over a complete prefix needs no
+  apt lists (a CI cache restored without `apt-get update`); the stamp's second line records the package versions that
+  were installed, so an Ubuntu rebuild of a package does not trigger a reinstall;
+- a part is built and self-tested in `PREFIX/<part>.new` and only then moved into place, so a failed download or
+  self-test keeps the previous install;
+- an `flock` on `PREFIX/.q4-lock` serialises runs that share a prefix (the second waits up to `Q4_TC_LOCK_WAIT`
+  seconds, default 3600); `env.sh` is written to a temporary file and renamed.
 
 | Part | Source | Compiles | Size |
 | --- | --- | --- | --- |
@@ -54,8 +65,11 @@ versions and its compiler still runs.
 | `rocm/` | Ubuntu noble's HIP 5.7.1: hipcc, clang 17, lld 17, `libamdhip64-dev`, `rocm-device-libs-17`, unpacked from the .debs | gfx906, gfx90a, gfx942, gfx1030, gfx1100 to gfx1102, gfx1150, gfx1151 | 391 MB |
 | `rocm/gfx12-bitcode/` | the system's clang 18 with the HIP 5.7 headers, the device libraries and ISA-version stubs | gfx1200, gfx1201 (compile-only stand-in; real RDNA4 builds need ROCm 6.3 or newer) | (in rocm) |
 
-Verified: fresh installs took 38.8 s and, into a new prefix on 2026-12-04, 191.6 s (the download speed decides;
-1021 MB on disk); re-runs took 3.96 to 5.28 s (every part skipped). `env.sh` exports
+Verified: fresh installs took 38.8 s and, into a new prefix on 2026-12-04, 191.6 s and (after the review's changes)
+144.2 s (the download speed decides; 1021 MB on disk); re-runs took 3.96 to 6.9 s (every part skipped), also with
+empty apt lists; two runs started together on one prefix: the second waited for the lock, then skipped every part;
+a reinstall that failed (a cuda13 version pip cannot find) exited 1 and left the previous cuda13, its stamp and
+`env.sh` unchanged. `env.sh` exports
 `Q4_CUDA13_HOME`, `Q4_CUDA12_HOME`, `Q4_CUDA12_CCBIN`, `Q4_ROCM_HOME`, `Q4_ROCM_CLANG`, `Q4_ROCM_DEVICE_LIBS`,
 `Q4_GFX12_CLANG`, `Q4_GFX12_BITCODE` and `HIP_PATH`. The SYCL compilers come from the SYCL role's
 `tools/qwen4/sycl_toolchain.sh PREFIX` (icpx 2026.2.0, ocloc 24.52, AdaptiveCpp 25.10, all from conda-forge;
@@ -65,15 +79,27 @@ Verified: fresh installs took 38.8 s and, into a new prefix on 2026-12-04, 191.6
 
 Compiles, links nothing, runs nothing; needs no GPU. Every `src/qwen4moe/gpu/*.cu` becomes an object file, every
 `src/qwen4moe/gpu/*.h` is compiled on its own (a one-line file that includes it), and every `src/qwen4moe/sycl/*.cpp`
-and `*.h` is compiled with icpx:
+and `*.h` is compiled with icpx. A header compiled on its own instantiates no template and, under SYCL, generates no
+device code, so the gate also builds the self-test kernels of G0: `gpu/q4k_selftest.h` is one body that calls every
+helper of `q4_gpu.h` (the 16-lane and block reductions, shuffles, ballot, group-local memory, F16/BF16 conversions,
+the math wrappers, int8 dots, atomics, `Q4_UNROLL` in device and host-callable code), instantiated for NT = 64,
+128, 256 and 512 by `gpu/q4g_selftest.cu` (entry points with `Q4_LAUNCH_BOUNDS`, `Q4_LAUNCH`, `q4g_check_kernel`)
+and `sycl/q4s_selftest.cpp` (`parallel_for` with `Q4S_KERNEL`, `q4s_check_kernel`). The G0 tests run the same
+kernels on the emulation and on SYCL's CPU device (1.3).
 
 | Toolchain | Targets | Command (abridged) |
 | --- | --- | --- |
-| `cuda12` | sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 (sm_60 sm_61 on request) | `nvcc -std=c++17 -O3 --fmad=false -Werror all-warnings -Xptxas --warning-as-error -Xcompiler -Wall,-Wextra,-Werror -gencode arch=compute_XX,code=sm_XX -c` |
+| `cuda12` | sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 (sm_60 sm_61 on request) | `nvcc -std=c++17 -O3 --fmad=false -Werror all-warnings -Xptxas --warning-as-error -Xcompiler -Wall,-Wextra,-Werror,-Wdouble-promotion -gencode arch=compute_XX,code=sm_XX -c` |
 | `cuda13` | sm_75 sm_80 sm_86 sm_89 sm_90 sm_120 (sm_100 on request) | the same |
-| `hip` | gfx906 gfx90a (wave64), gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 (wave32) | `clang++ -x hip -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror --offload-arch=...` |
+| `hip` | gfx906 gfx90a gfx942 (wave64), gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 (wave32); gfx950 once the compiler knows it (clang 17 does not) | `clang++ -x hip -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror -Wdouble-promotion --offload-arch=...` |
 | `gfx12` | gfx1200 gfx1201 | the same with the stand-in clang and bitcode |
-| `sycl16`, `sycl32` | spir64, plus `intel_gpu_bmg_g21` (Arc B580) and `intel_gpu_acm_g10` (Arc A770) when ocloc is there | `icpx -fsycl -std=c++17 -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -DQ4_SYCL_SG=16` (or 32); the ahead-of-time targets are linked into a shared object with `-foffload-fp32-prec-div -foffload-fp32-prec-sqrt`, since DPC++ builds device code at the link |
+| `sycl16`, `sycl32` | spir64, plus `intel_gpu_bmg_g21` (Arc B580) and `intel_gpu_acm_g10` (Arc A770) when ocloc is there | `icpx -fsycl -std=c++17 -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -Wdouble-promotion -DQ4_SYCL_SG=16` (or 32); the ahead-of-time targets are linked into a shared object with `-foffload-fp32-prec-div -foffload-fp32-prec-sqrt`, since DPC++ builds device code at the link |
+
+`-Wdouble-promotion` makes every implicit float → double promotion an error in HIP and SYCL device code (nvcc passes
+it to the host compiler only); every SYCL kernel also carries `[[sycl::device_has()]]` through `Q4S_KERNEL` (5.1),
+so icpx rejects any FP64 in a kernel with `-Wsycl-aspect-mismatch` (an error under `-Werror`; checked with a planted
+`x * 0.5`). Without these, a double constant compiles everywhere and runs on NVIDIA and AMD, and fails only at submit
+on an Arc A770, which has no FP64.
 
 Options: `--toolchains PREFIX`, `--sycl PREFIX`, `--only cuda12,cuda13,hip,gfx12,sycl16,sycl32`, `--cuda-arch`,
 `--hip-arch`, `--sycl-targets`, `-j N` (default 2), `-I`, `-D`, `-O`, `--keep DIR`, `--resource-usage` (registers,
@@ -82,9 +108,13 @@ LDS, spills), `--no-lint`. Exit 0 when everything compiles and the lint passes, 
 The lint runs first. In `gpu/*.cu` and `gpu/*.h` (except `q4_gpu.h` and `q4_gpu_emu.h`) it rejects, outside `//`
 comments: `cuda*`/`hip*` API names (use `Q4G(Name)`), `<<<`, `__shfl*`, `__ballot*`, `warpSize`, `__syncwarp`,
 `#include <cuda...>`/`<hip...>`, `#pragma unroll` (use `Q4_UNROLL`), `__shared__`, `threadIdx`, `blockIdx`,
-`blockDim`, `gridDim`, `__syncthreads`, and `double` (Intel Arc has no FP64; host arithmetic belongs in
-`src/qwen4moe/q4_dev_*.cpp`). In `sycl/*` it rejects `dpct`, `sycl_compat`, `#include "maya/..."` and
-`#pragma unroll`.
+`blockDim`, `gridDim`, `__syncthreads`, and a `__global__` line without `Q4_LAUNCH_BOUNDS(` (rule R4). In `sycl/*`
+it rejects `dpct`, `sycl_compat`, `#include "maya/..."`, `#pragma unroll`, a `parallel_for` without `Q4S_KERNEL(`
+on it or the next two lines, and the bare `reqd_sub_group_size`, `reqd_work_group_size` or `device_has` attributes.
+In both, outside comments and string literals: `double` and `long` (Intel Arc has no FP64; `long` is 32 bits on
+Windows; host arithmetic belongs in `src/qwen4moe/q4_dev_*.cpp`), floating literals without the `f` suffix (`0.5`,
+`1e-6` and `2.` are doubles; `1.5L` is a long double), and `Q4_WARP` in launch code (`q4g_*.cu`, `q4s_*.cpp`,
+`q4a_*.h`: rule R6).
 
 ### 1.3 Verified results
 
