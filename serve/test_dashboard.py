@@ -1315,11 +1315,20 @@ const out = {be: [[], ["--serve", "--backend", "cuda"], ["--backend", "hip"], ["
     .map(([d, now]) => md.qwen4moeDraftOptions({draft: d}, now).map((o) => o.id + ":" + o.label)),
   flag: ["auto", "mtp", "none"].map((d) => md.qwen4moeDraftFlag(d)), downloads: md.QWEN4MOE_DOWNLOADS};
 // its Engine settings as the sheet builds them (the rows, their flags and lines): a config the setup writes today (no
-// --backend: the CPU) at 128K, and one on a GPU with the 8-bit cache
+// --backend: the CPU) at 128K, and one on a GPU with the 8-bit cache (the default - owner, 4 Dec 2026)
 md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
 const m = {family: "qwen4moe", model: "qwen4-35b-a3b", file: "maya-qwen4-ud-q4_k_xl.json", running: false, backend: "cuda",
-  choices: {draft: ["auto", "mtp", "none"], images: false, kv: ["f16", "q8"]}, context_range: {min: 4096, max: 1048576, tested: 32768},
-  settings: {context: 32768, gpus: [0], env: {}, images: false, parallel: 1, kv: "f16", draft: "auto", reserve_gb: null,
+  choices: {draft: ["auto", "mtp", "none"], images: false, kv: ["q8", "f16"]},
+  context_range: {min: 4096, max: 1048576, tested: 32768},
+  qwen4moe_kv_bytes: {q8: 12342, f16: 23232},
+  qwen4moe_fit: {
+    q8: {131072: {mode: "gpu", mode_name: "resident", speed: "the fastest: every weight stays on the GPU",
+                  cache_gb: 1.8, fits: true, runs: true},
+         1048576: {mode: "drive", mode_name: "drive", cache_gb: 12.9, fits: false, runs: true,
+                   speed: "slower: 21.3 GiB are read from the drive as they are used"}},
+    f16: {131072: {mode: "gpu", mode_name: "resident", speed: "the fastest: every weight stays on the GPU",
+                   cache_gb: 3.4, fits: true, runs: true}}},
+  settings: {context: 32768, gpus: [0], env: {}, images: false, parallel: 1, kv: "q8", draft: "auto", reserve_gb: null,
              prefill_chunk: null, cpu_threads: null}, command: {exe: "maya-qwen4moe", args: ["--serve", "--model", "/m/a.gguf"]}};
 const walk = (v, rows) => {
   if (!v || typeof v !== "object") return;
@@ -1333,7 +1342,10 @@ const walk = (v, rows) => {
 const tabs = (mm, d) => md.fieldsOf(mm, d).map((t) => { const rows = []; walk(t.rows, rows); return [t.label, rows]; });
 out.cpu = tabs(m, {...m.settings, context: 131072});
 out.gpu = tabs({...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}}, {...m.settings, kv: "q8"});
-out.intel = tabs({...m, backend: "intel", choices: {draft: ["none"], images: false, kv: ["f16", "q8"]}}, m.settings);
+out.drive = tabs({...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}},
+                 {...m.settings, kv: "q8", context: 1048576});
+out.defaults = md.QWEN4MOE_KV_BYTES;
+out.intel = tabs({...m, backend: "intel", choices: {draft: ["none"], images: false, kv: ["q8", "f16"]}}, m.settings);
 console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual(got["be"], ["CPU", "CUDA", "HIP", "SYCL", "CPU", "CPU"])
         self.assertEqual(got["opts"], [["auto:Auto", "mtp:MTP", "none:Off"], ["auto:Auto", "none:Off"], ["none:Off"],
@@ -1343,11 +1355,13 @@ console.log(JSON.stringify(out));""", fields=True)
         rows = {t: {r[0]: r[1:] for r in rs} for t, rs in got["cpu"]}
         self.assertEqual([t for t, _ in got["cpu"]], ["Model", "GPUs and memory", "Speed"])
         self.assertEqual([r[0] for _, rs in got["cpu"] for r in rs if r[0] not in ("slider", "options")],
-                         ["Context size", "Drafting", "Images", "Answers at once", "GPUs", "VRAM kept free", "KV cache",
-                          "Prompt chunk", "CPU threads"])
+                         ["Context size", "Fit", "Drafting", "Images", "Answers at once", "GPUs", "VRAM kept free",
+                          "KV cache", "Prompt chunk", "CPU threads"])
         model, mem, speed = rows["Model"], rows["GPUs and memory"], rows["Speed"]
         self.assertEqual(model["slider"][1], "≈ 5.8 GB of RAM for the context, computed on the CPU · 4.3 GB more than now.")
         self.assertEqual(model["Context size"][2], "Beyond 32K is untested on this engine.")
+        self.assertIn("in resident mode: the fastest: every weight stays on the GPU", model["Fit"][1])
+        self.assertIn("never too big to offer", model["Fit"][1])
         self.assertEqual(model["Drafting"][0], "--drafting auto")
         self.assertIn("The CPU backend drafts nothing yet", model["Drafting"][1])
         self.assertTrue(model["Images"][1].startswith("Coming soon: Qwen4-35B-A3B reads text only"))
@@ -1356,14 +1370,19 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("applies once the engine runs on a GPU", mem["GPUs"][1])
         self.assertIn("applies once the engine runs on a GPU", mem["VRAM kept free"][1])
         self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
-        self.assertEqual(mem["options"][1], "f16,q8")
+        self.assertIn("Q8, the default", mem["KV cache"][1])
+        self.assertEqual(mem["options"][1], "q8,f16")
         self.assertIn("Empty: the engine's own, 512.", speed["Prompt chunk"][1])
         self.assertIn("one a physical core", speed["CPU threads"][1])
         gpu = {t: {r[0]: r[1:] for r in rs} for t, rs in got["gpu"]}
-        self.assertEqual(gpu["Model"]["slider"][1], "≈ 0.5 GB of GPU memory for the context, taken from the experts.")
+        self.assertEqual(gpu["Model"]["slider"][1], "≈ 0.4 GB of GPU memory for the context, taken from the experts.")
         self.assertNotIn("CPU backend", gpu["Model"]["Drafting"][1])
         self.assertEqual(gpu["GPUs and memory"]["GPUs"][1], "The engine splits the model across the GPUs picked. At least one.")
-        self.assertIn("about 26,048 bytes a context token. Q8: about 15,488", gpu["GPUs and memory"]["KV cache"][1])
+        self.assertIn("Q8, the default (int8 rows): about 12,342 bytes a context token. F16: about 23,232",
+                      gpu["GPUs and memory"]["KV cache"][1])
+        # (owner, 4 Dec 2026: a quant is never too big - at 1M the page says the drive, slower)
+        drive = {t: {r[0]: r[1:] for r in rs} for t, rs in got["drive"]}
+        self.assertIn("in drive mode: slower: 21.3 GiB are read from the drive", drive["Model"]["Fit"][1])
         intel = {t: {r[0]: r[1:] for r in rs} for t, rs in got["intel"]}
         self.assertEqual(intel["Model"]["options"][1], "auto,none")      # (the config's own auto stays shown)
         self.assertTrue(intel["Model"]["Drafting"][1].startswith("Intel GPUs decode token by token for now."))
@@ -1382,7 +1401,8 @@ console.log(JSON.stringify(out));""", fields=True)
         from serve import models as M
         sent = {"context", "draft", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
-        self.assertEqual(M.QWEN4MOE_KV, ("f16", "q8"))
+        self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
+        self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
         self.assertIn('if (m.family === "ling") return lingFields(m, d, s, ch, gpus);\n'
                       '  if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);', js)
         self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)

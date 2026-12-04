@@ -658,9 +658,12 @@ function lingFields(m, d, s, ch, gpus) {
 // Qwen4-35B-A3B's (maya-qwen4moe: it stops at a flag it does not know, so only its own are offered - the server's
 // QWEN4MOE_KEYS; text only and one answer at a time for now, said as Hy4's are).  It computes on the CPU until its GPU
 // kernels are in - a config without --backend (qwen4moeBackend): its cache then in RAM, FP32 whatever --kv says, and its
-// GPU settings kept for later; on a GPU, the cache in VRAM by its format.  Its bytes a context token: the server's
-// m.qwen4moe_kv_bytes where it sends them, else server.js' QWEN4MOE_KV_BYTES.  Drafting: Auto (measured once on this PC),
-// MTP (the GGUF's own MTP layer) or Off - --drafting auto | mtp | off (the server's qwen4moe_draft_of)
+// GPU settings kept for later; on a GPU, the cache in VRAM by its format (Q8, the default - int8 rows - or F16, the
+// option: owner, 4 Dec 2026).  Its bytes a context token: the server's m.qwen4moe_kv_bytes (the fit planner's, where
+// it sends them) else server.js' QWEN4MOE_KV_BYTES; m.qwen4moe_fit says at each context how the model runs there -
+// resident, hybrid, unified memory or drive, with a rough speed note (a quant is never shown as too big).
+// Drafting: Auto (measured once on this PC), MTP (the GGUF's own MTP layer) or Off - --drafting auto | mtp | off (the
+// server's qwen4moe_draft_of)
 const QWEN4MOE_CPU = "This build computes on the CPU: it applies once the engine runs on a GPU.";
 export function qwen4moeBackend(args) {
   const a = (args || []).map(String), i = a.indexOf("--backend");
@@ -675,11 +678,16 @@ export function qwen4moeDraftOptions(choices, now) {
 }
 function qwen4moeFields(m, d, s, ch, gpus) {
   const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
-  const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv === "q8" ? "q8" : "f16";
+  // (owner, 4 Dec 2026: int8 / Q8_0 rows are the default cache; F16 stays the option)
+  const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv === "f16" ? "f16" : "q8";
   const mtp = m.choices.draft.includes("mtp");
+  const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
+      html`<${Row} label="Fit" hint=${fit && fit.mode_name
+        ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
+        : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
       html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
         hint=${(mtp ? "The model's own MTP layer drafts a few tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
             : m.backend === "intel" ? "Intel GPUs decode token by token for now." : "This model file has no MTP layer: it decodes token by token.") +
@@ -693,9 +701,9 @@ function qwen4moeFields(m, d, s, ch, gpus) {
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${cpu ? `The attention cache's format on a GPU: F16, the default, or Q8. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
-          : `F16, the default: about ${fmt(kb.f16)} bytes a context token. Q8: about ${fmt(kb.q8)}, more VRAM left to the experts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        hint=${cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
+          : `Q8, the default (int8 rows): about ${fmt(kb.q8)} bytes a context token. F16: about ${fmt(kb.f16)}, the sharper cache, more VRAM taken from the experts.`}>
+        <${Seg} label="KV cache" value=${kv} options=${[{id: "q8", label: "Q8"}, {id: "f16", label: "F16"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."

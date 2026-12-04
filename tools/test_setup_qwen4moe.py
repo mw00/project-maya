@@ -286,17 +286,27 @@ class Suggestion(unittest.TestCase):
     man = real_manifest()
 
     def test_the_owners_starting_points(self):
-        s = lambda vrams, ram, ctx=32768: Q4S.suggested(self.man, vrams, ram, ctx)   # noqa: E731
-        self.assertEqual(s([32.0], 64), "UD-Q4_K_XL")              # one V100 32 GB
-        self.assertEqual(s([32.0, 32.0], 128), "UD-Q8_K_XL")       # two V100s
-        self.assertEqual(s([32.0] * 3, 192), "UD-Q8_K_XL")         # three V100s (BF16: by name only)
-        self.assertEqual(s([180.0], 12), "UD-Q8_K_XL")             # 192 GB of unified memory
-        self.assertEqual(s([12.0], 64), "UD-Q4_K_XL")              # Arc B580 12 GB + 64 GB RAM: experts in RAM
-        self.assertEqual(s([32.0], 64, 131072), "UD-Q4_K_M")       # (a 128K context leaves less room)
-        self.assertEqual(s([24.0], 64), "UD-IQ3_XXS")              # (a 24 GB card: the largest its VRAM holds)
-        self.assertEqual(s([8.0], 16), "UD-IQ1_M")                 # (a small PC: the largest VRAM and RAM hold)
-        self.assertEqual(s([4.0], 4), "UD-IQ1_S")                  # (nothing holds one: the smallest)
-        self.assertIsNone(Q4S.suggested({}, [32.0], 64))           # (no manifest: nothing to suggest)
+        # (the fit planner settles it, at the Q8_0 cache the owner made the default on 4 Dec 2026; with F16 - the
+        #  option - the same figures as plan D7 give: one V100 -> UD-Q4_K_XL, two or three -> UD-Q8_K_XL)
+        s = lambda vrams, ram, kv="q8", **kw: Q4S.suggested(self.man, vrams, ram, kv=kv, **kw)   # noqa: E731
+        self.assertEqual(s([32.0], 64), "UD-Q5_K_XL")               # one V100 32 GB: a size up on the smaller cache
+        self.assertEqual(s([32.0], 64, kv="f16"), "UD-Q4_K_XL")     # D7's starting point with the F16 cache
+        self.assertEqual(s([32.0, 32.0], 128), "UD-Q8_K_XL")        # two V100s
+        self.assertEqual(s([32.0] * 3, 192), "UD-Q8_K_XL")          # three V100s (BF16: by name only)
+        self.assertEqual(s([180.0], 12, unified=True, ram_total_gb=192), "UD-Q8_K_XL")   # 192 GB of unified memory
+        self.assertEqual(s([12.0], 64), "UD-Q4_K_XL")               # Arc B580 12 GB + 64 GB RAM: experts in RAM
+        self.assertEqual(s([24.0], 64), "UD-Q4_K_XL")               # (a 24 GB card: part of the experts in RAM)
+        self.assertEqual(s([8.0], 16), "UD-IQ1_S")                  # (a small PC: nothing fits, the drive)
+        self.assertEqual(s([4.0], 4), "UD-IQ1_S")                   # (nothing holds one: the smallest)
+        self.assertIsNone(Q4S.suggested({}, [32.0], 64))            # (no manifest: nothing to suggest)
+
+    def test_the_apu_budget_is_one_copy(self):
+        # (owner, 4 Dec 2026: an integrated-memory PC's budget is min(the GPU's share, the RAM less max(8 GiB, 8%)))
+        self.assertEqual(Q4S.apu_margin_gb(192), 0.08 * 192)
+        self.assertEqual(Q4S.apu_margin_gb(64), 8.0)
+        self.assertAlmostEqual(Q4S.apu_budget_gb(180, 192), 192 - 0.08 * 192, places=6)   # (the RAM side: 176.64)
+        self.assertAlmostEqual(Q4S.apu_budget_gb(180, 192), min(180.0, 192 - 0.08 * 192), places=6)
+        self.assertAlmostEqual(Q4S.apu_budget_gb(96, 96), 96 - 8.0, places=6)             # (max(8, 7.68) = 8)
 
     def test_the_setups_question(self):
         rows = []
@@ -306,9 +316,9 @@ class Suggestion(unittest.TestCase):
             return default
         with mock.patch.object(maya, "choose", pick):
             key = maya.qwen4_choose_quant(args(), {}, self.man, [32.0], 64, 32768)
-        self.assertEqual(key, "ud-q4_k_xl")
+        self.assertEqual(key, "ud-q5_k_xl")                       # (the Q8_0 cache: one size up)
         self.assertEqual(len(rows), 22)
-        self.assertEqual([r[0] for r in rows if r[1] == "suggested"], ["Qwen4-35B-A3B · UD-Q4_K_XL"])
+        self.assertEqual([r[0] for r in rows if r[1] == "suggested"], ["Qwen4-35B-A3B · UD-Q5_K_XL"])
         prev = {"installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q2_k_xl"}, "exe": "maya-qwen4moe"}
         with mock.patch.object(maya, "choose", lambda q, i, o, d, y, *x: d):   # (the one set up before: the default)
             self.assertEqual(maya.qwen4_choose_quant(args(), prev, self.man, [32.0], 64, 32768), "ud-q2_k_xl")
@@ -319,6 +329,120 @@ class Suggestion(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------- options
+class OwnerDecisions4Dec(TempDir):
+    """The owner's decisions of 4 Dec 2026 for the setup: a quant is never refused as too big (drive mode, slower),
+    int8/Q8_0 the default cache with F16 the option, the context menu to 1M with the memory each needs, and an
+    integrated-memory PC's budget."""
+
+    man = real_manifest()
+
+    def test_a_quant_is_never_refused_as_too_big(self):
+        # (1) what the memory does not hold runs from the drive - named "drive", worded as slower, never blocked
+        for vrams, ram in (([4.0], 8), ([8.0], 16), ([32.0], 16)):
+            v = Q4S.fit_verdict("UD-Q8_K_XL", vrams, ram, 131072)
+            self.assertEqual(v["mode"], "drive", (vrams, ram))
+            self.assertEqual(v["mode_name"], "drive")
+            self.assertIn("slower", v["speed"])
+            self.assertIn("read from the drive", v["speed"])
+            self.assertGreater(v["ssd_gb"], 0)
+            self.assertTrue(v["runs"])
+            self.assertFalse(v["fits"])                     # (not in VRAM + RAM: the drive)
+            self.assertNotIn("too big", v["line"].lower())
+            self.assertNotIn("does not fit", v["line"].lower())
+        # and what fits is named resident, hybrid or unified memory, with a speed note
+        for vrams, ram, mode, name, word in (([32.0], 64, "gpu", "resident", "fastest"),
+                                             ([12.0], 64, "gpu+ram", "hybrid", "RAM"),
+                                             ([180.0], 192, "unified", "unified memory", "one pool")):
+            v = Q4S.fit_verdict("UD-Q4_K_XL", vrams, ram, 131072,
+                                unified=mode == "unified", ram_total_gb=192 if mode == "unified" else None)
+            self.assertEqual((v["mode"], v["mode_name"]), (mode, name), vrams)
+            self.assertIn(word, v["speed"])
+
+    def test_int8_is_the_default_cache_and_f16_the_option(self):
+        # (2) int8 / Q8_0 rows by default (owner, 4 Dec 2026); F16 stays
+        self.assertEqual(Q4S.DEFAULT_KV, "q8")
+        self.assertEqual((Q4S.kv_of(None), Q4S.kv_of("int8"), Q4S.kv_of("q8_0"), Q4S.kv_of("f16"),
+                          Q4S.kv_of(None, "f16")), ("q8", "q8", "q8", "f16", "f16"))
+        with self.assertRaises(Q4S.Refused):
+            Q4S.kv_of("q4_0")
+        a = Q4S.engine_args(Path("/m/a.gguf"), 131072, "int8", 1, "auto", Path("/c.txt"))
+        self.assertEqual(a[a.index("--kv") + 1], "q8")
+        a = Q4S.engine_args(Path("/m/a.gguf"), 131072, "f16", 1, "auto", Path("/c.txt"))
+        self.assertEqual(a[a.index("--kv") + 1], "f16")
+        # the cache a token: 10 attention layers x 2 KV heads x 256 x 2 B x the format, plus the indexer's keys and
+        # the MTP layer's cache (GPU_DESIGN 2.5) - the menu's figures
+        self.assertEqual(Q4S.cache_bytes(8192, "f16") // 8192 >= 21120, True)
+        self.assertLess(Q4S.cache_bytes(262144, "q8"), Q4S.cache_bytes(262144, "f16") / 1.7)
+
+    def test_the_context_menu_runs_to_1m_with_the_memory_each_needs(self):
+        # (2) 8K, 32K, 64K, 128K (default), 256K, 512K and 1M, each with its cache's memory
+        self.assertEqual(Q4S.CONTEXTS, (8192, 32768, 65536, 131072, 262144, 524288, 1048576))
+        self.assertEqual(Q4S.DEFAULT_CONTEXT, 131072)
+        notes = Q4S.context_notes([32.0], 64, "UD-Q4_K_XL")
+        self.assertEqual(sorted(notes), list(Q4S.CONTEXTS))
+        for n in Q4S.CONTEXTS:
+            self.assertRegex(notes[n], r"^\d+\.\d\d GB cache, (resident|hybrid|unified memory|drive)$")
+        self.assertLess(float(notes[8192].split()[0]), float(notes[1048576].split()[0]))
+        # (the setup's menu shows them beside each size)
+        seen = []
+
+        def pick(q, intro, opts, default, yes, *x):
+            seen.extend(opts)
+            return default
+        with mock.patch.object(maya, "choose", pick):
+            ctx = maya.choose_context(args(), None, Q4S.CONTEXTS, Q4S.DEFAULT_CONTEXT, notes=notes)
+        self.assertEqual(ctx, Q4S.DEFAULT_CONTEXT)
+        self.assertEqual([o[0].split(" tokens")[0] for o in seen], ["8K", "32K", "64K", "128K", "256K", "512K", "1M"])
+        self.assertIn("GB cache", seen[3][0])
+        self.assertEqual([o[1] for o in seen if o[1]], ["recommended"])   # (128K is the default)
+        self.assertIn("128K tokens", seen[3][0])
+
+    def test_an_integrated_memory_pc_is_one_pool_one_copy(self):
+        # (3) min(the GPU's free memory, the RAM free less max(8 GiB, 8% of the RAM)), one copy of the experts
+        self.assertEqual(Q4S.apu_margin_gb(192), 0.08 * 192)
+        budget = Q4S.apu_budget_gb(180, 192)
+        self.assertAlmostEqual(budget, 192 - 0.08 * 192)              # (the RAM side, not 180 + 192)
+        v = Q4S.fit_verdict("UD-Q8_K_XL", [192.0], 192.0, 262144, unified=True, ram_total_gb=192.0)
+        self.assertEqual(v["mode"], "unified")
+        self.assertIn("unified memory", v["mode_name"])
+        self.assertEqual(Q4S.suggested(self.man, [180.0], 192, unified=True, ram_total_gb=192), "UD-Q8_K_XL")
+
+    def test_a_line_for_every_context_even_without_a_table_row(self):
+        # (review, 4 Dec 2026: a GGUF of the user's own has no quant to plan with, and its note used to end ", None")
+        self.assertEqual(Q4S.context_note([32.0], 64, None, 131072, "q8"), "1.82 GB cache")
+        self.assertEqual(Q4S.context_note([32.0], 64, "UD-Q4_K_XL", 131072, "q8"), "1.82 GB cache, resident")
+        self.assertNotIn("None", Q4S.context_note([4.0], 8, None, 8192, "q8"))
+
+    def test_the_page_asks_the_pcs_own_backend(self):
+        # (review, 4 Dec 2026: the engine is CPU-only today, and asking for "cuda" hid an AMD card - the page then
+        #  planned a GPU-less PC; and a unified card's sysfs carve-out is no figure for the model)
+        cfg = {"args": ["--model", "/m/a.gguf"], "backend": "hip",
+               "installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q4_k_xl"}}
+        asked = []
+
+        def cards(backend):
+            asked.append(backend)
+            return ([{"index": 0, "name": "AMD Radeon 8065S", "vram_gb": 0.512, "arch": "gfx1151",
+                      "vendor": "amd"}] if backend == "hip" else [])
+        d = Q4S.page_data(cfg, "qwen4moe", {"context": 131072}, [0], cards, lambda: 192.0)
+        self.assertEqual(asked[0], "hip")
+        fit = d["qwen4moe_fit"]["q8"]["131072"]
+        self.assertEqual((fit["mode"], fit["mode_name"]), ("unified", "unified memory"))
+        self.assertTrue(fit["fits"])
+        # (maya.hy4_apu_gib, where serve/models.py hands it in: the driver's limit under the RAM's figure)
+        d = Q4S.page_data(cfg, "qwen4moe", {"context": 131072}, [0], cards, lambda: 192.0, lambda g: 96.0)
+        self.assertEqual(d["qwen4moe_fit"]["q8"]["131072"]["mode_name"], "unified memory")
+
+    def test_a_cuda_unified_card_is_seen_on_the_page(self):
+        # (review, 4 Dec 2026: setup.py marks a DGX Spark unified_memory - the page must count one pool, not VRAM + RAM)
+        cfg = {"args": ["--model", "/m/a.gguf"], "backend": "cuda",
+               "installer": {"family": "qwen4moe", "qwen4moe_quant": "ud-q4_k_xl"}}
+        fit = Q4S.page_data(cfg, "qwen4moe", {"context": 131072}, [0],
+                            lambda backend: [{"index": 0, "name": "NVIDIA GB10", "vram_gb": 121,
+                                              "unified_memory": True}], lambda: 121.0)["qwen4moe_fit"]["q8"]["131072"]
+        self.assertEqual((fit["mode"], fit["mode_name"]), ("unified", "unified memory"))
+
+
 class Options(TempDir):
     man = real_manifest()
 
@@ -469,6 +593,11 @@ class Config(TempDir):
         self.assertEqual(c2["args"][c2["args"].index("--max-context") + 1], "65536")
         self.assertEqual(c2["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})   # (the model's own again)
         self.assertEqual(len(list(path.parent.glob(path.name + ".bak-*"))), 1)
+
+    def test_a_context_outside_the_menu_gets_its_own_note(self):
+        # (review, 4 Dec 2026: --context 100000 is not one of the menu's sizes, and the setup raised KeyError)
+        path, cfg = self.write(args(), ctx=100000)
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "100000")
 
     def test_a_config_for_the_users_own_gguf(self):
         path, cfg = self.write(args(), key=None)
@@ -774,7 +903,8 @@ class FakeInstall(TempDir):
         with mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
                 mock.patch.object(Q4S, "load_manifest", return_value=real_manifest()):
             _, out = said(maya.qwen4_check_preview, args(), {"backend": "cuda", "gpus": [{"vram_gb": 32.0}]})
-        self.assertIn("suggested Qwen4-35B-A3B · UD-Q4_K_XL", out)
+        self.assertIn("suggested Qwen4-35B-A3B · UD-Q5_K_XL", out)   # (D7 at the Q8_0 cache: one size up)
+        self.assertIn("resident, the fastest", out)                 # (the verdict names the mode)
 
 
 # ---------------------------------------------------------------------------------------------------- the tokenizer
@@ -878,7 +1008,7 @@ class Check(TempDir):
         table_gguf(d / "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", 1, 2)
         got, out, seen = self.check("--model-dir", str(d))
         self.assertEqual((got, seen), (0, ["qwen4moe"]))
-        self.assertIn("suggested Qwen4-35B-A3B · UD-Q4_K_XL", out)   # (plan D7 on one 32 GB GPU)
+        self.assertIn("suggested Qwen4-35B-A3B · UD-Q5_K_XL", out)   # (plan D7 on one 32 GB GPU, the Q8_0 cache)
         quoted = subprocess.list2cmdline([str(d)]) if maya.WIN else shlex.quote(str(d))   # (the platform's quoting)
         self.assertIn(f"--model qwen4 --model-dir {quoted} to set it up", out)
 
@@ -886,8 +1016,8 @@ class Check(TempDir):
         got, out, seen = self.check("--model", "qwen4-ud-q8_k_xl")
         self.assertEqual((got, seen), (0, ["qwen4moe"]))
         self.assertIn("--model qwen4-ud-q8_k_xl to set it up", out)
-        self.assertIn("UD-Q8_K_XL (asked for): its main file 40.5 GB, 25.5 GB of GPU memory for it beside a 32K "
-                      "context - the experts that do not fit are kept in RAM", out)
+        self.assertIn("UD-Q8_K_XL (asked for): its main file 40.5 GB; hybrid, experts read from RAM every token", out)
+        self.assertIn("at 128K", out)                      # (the default context)
         self.assertIn("computes on the CPU for now", out)
 
 

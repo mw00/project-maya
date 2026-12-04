@@ -2557,13 +2557,16 @@ def context_label(n: int) -> str:
     return f"{n // 1048576}M" if n % 1048576 == 0 else f"{n // 1024}K"
 
 
-def choose_context(a, prev_ctx, contexts=CONTEXTS, recommended=DEFAULT_CONTEXT) -> int:
+def choose_context(a, prev_ctx, contexts=CONTEXTS, recommended=DEFAULT_CONTEXT, notes=None) -> int:
+    """The context from the menu; `notes` ({context: text}, optional) says what each one takes - memory and how the
+    model runs there - beside its size (Qwen4-35B-A3B: tools/qwen4moe_setup.py context_notes)."""
     if a.context:
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
     pick = choose("Context?", ["Context length = how much text the model sees at once (the chat, files, tool output). "
                                "A longer one takes", "VRAM from the expert cache, so answers get a little slower:"],
-                  [(f"{context_label(c)} tokens", "recommended" if c == recommended else None, None) for c in contexts],
+                  [(f"{context_label(c)} tokens" + (f" - {notes[c]}" if notes and c in notes else ""),
+                    "recommended" if c == recommended else None, None) for c in contexts],
                   contexts.index(default), a.yes)
     return contexts[pick]
 
@@ -13655,15 +13658,18 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     if not Q4S.published(man) or not names:
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
-    best = Q4S.suggested(man, vrams, ram_gb, ctx) or names[0]
+    best = Q4S.suggested(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
+                                                               Q4S.kv_in_args((prev or {}).get("args"))))
     before = Q4S.name_of(Q.config_key(prev)) if prev else None
     default = before if before in names else best
     rows = [(Q4S.shown(n.lower()), "suggested" if n == best else None,
              f"main file {Q4S.main_gb(man, n):.1f} GB (in the GPUs' memory as far as it goes), its engram table "
              f"{Q4S.download_gb(man, n) - Q4S.main_gb(man, n):.1f} GB (in RAM); {Q4S.download_gb(man, n):.0f} GB to "
              "download") for n in names]
-    pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up (suggested: the largest whose "
-                             f"main file fits this PC's GPUs with room for a {context_label(ctx)} context):"],
+    pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up (suggested: the largest "
+                             f"whose main file fits this PC's GPUs with room for a "
+                             f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
+                             "where the memory does not hold it):"],
                   rows, names.index(default), a.yes)
     return names[pick].lower()
 
@@ -13743,24 +13749,27 @@ def qwen4_tokenizer_step(a, d: Path, first: Path) -> Path:
 
 
 def qwen4_check_preview(a, pc: dict) -> None:
-    """--check with Qwen4-35B-A3B: the quant this PC is suggested (plan D7), how the one asked for fits, and where its
-    engine computes now."""
+    """--check with Qwen4-35B-A3B: the quant this PC is suggested (plan D7), how the one asked for runs, and where its
+    engine computes now.  A quant is never refused as too big: a fit that the memory does not hold says the drive
+    (owner, 4 Dec 2026)."""
     ram = mem_gb()[0]
     vrams, ram_fit = ling_memory(pc, ram)
     man = Q4S.load_manifest()
     ctx = getattr(a, "context", None) or Q4S.DEFAULT_CONTEXT
-    best = Q4S.suggested(man, vrams, ram_fit, ctx)
+    kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
+    # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
+    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    best = Q4S.suggested(man, vrams, ram_fit, ctx, kv=kv, unified=apu, ram_total_gb=ram)
     if best:
+        v = Q4S.fit_verdict(best, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
         ok(f"{QWEN4_SHOWN}: suggested {Q4S.shown(best.lower(), Q4S.download_gb(man, best))} - its main file "
-           f"{Q4S.main_gb(man, best):.1f} GB")
+           f"{Q4S.main_gb(man, best):.1f} GB" + (f"; {v['mode_name']}, {v['speed']}" if v["mode"] else ""))
     named = Q4S.name_of(getattr(a, "qwen4moe_quant", None))
-    if named and named != best and named in Q4S.listed(man):   # (the one asked for: whether its main file fits)
-        main, room = Q4S.main_gb(man, named), sum(vrams) - Q4S.room_gb(ctx)
-        (ok if main <= room else warn)(
-            f"{named} (asked for): its main file {main:.1f} GB" + (" fits the GPUs" if main <= room else
-                                                                  f", {max(room, 0.0):.1f} GB of GPU memory for it "
-                                                                  f"beside a {context_label(ctx)} context - the "
-                                                                  "experts that do not fit are kept in RAM, slower"))
+    if named and named != best and named in Q4S.listed(man):   # (the one asked for: how it runs here)
+        v = Q4S.fit_verdict(named, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram)
+        line = (f"{named} (asked for): its main file {Q4S.main_gb(man, named):.1f} GB; "
+                f"{v['line']} at {context_label(ctx)}")
+        (warn if v["mode"] == "drive" else ok)(line)
     if Q4S.engine_backend(pc.get("backend")) == "cpu":
         warn(f"{QWEN4_EXE.name} computes on the CPU for now: its GPU kernels are not in this build yet")
 
@@ -13850,7 +13859,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     inst = prev.get("installer") or {}
     prev_args = [str(x) for x in (prev.get("args") or [])]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "f16"
+    prev_kv = Q4S.kv_in_args(prev_args)
     a.gpus_before = prev.get("gpu")
 
     pc = check_pc(a, "qwen4moe")                       # 1
@@ -13896,21 +13905,30 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         main = Q4S.main_gb(man, Q4S.name_of(key)) or 0.0
         ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in unsloth's GGUF "
            f"quant ({Q4S.LICENSE})")
-    ctx = choose_context(a, prev_ctx, Q4S.CONTEXTS, Q4S.DEFAULT_CONTEXT)
-    ok(f"context: {ctx} tokens")
-    kv = "q8" if str(getattr(a, "kv", None) or prev_kv).lower() in ("q8", "q8_0") else "f16"
-    if backend == "cpu":
-        total = main + (0.0 if own is not None else
-                        (Q4S.download_gb(man, Q4S.name_of(key)) or 0.0) - main)
+    # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
+    kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
+    # (an APU, or a CUDA device whose memory is the PC's - a DGX Spark, a Jetson - review, 4 Dec 2026)
+    apu = any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
+    #  less max(8 GiB, 8% of the RAM)) with one copy of the experts - owner, 4 Dec 2026)
+    notes = Q4S.context_notes(vrams, ram_fit, key, kv, unified=apu, ram_total_gb=ram_gb)
+    ctx = choose_context(a, prev_ctx, Q4S.CONTEXTS, Q4S.DEFAULT_CONTEXT, notes=notes)
+    if ctx not in notes:                               # (--context names one the menu does not offer: its own note,
+        notes[ctx] = Q4S.context_note(vrams, ram_fit, key, ctx, kv, unified=apu,   #  not a traceback - review, 4 Dec 2026)
+                                      ram_total_gb=ram_gb)
+    ok(f"context: {ctx} tokens - {notes[ctx]}; the cache is {kv.upper() if kv != 'q8' else 'Q8 (int8)'}")
+    verdict = Q4S.fit_verdict(key, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram_gb)
+    if verdict["mode"] is None:                        # (a GGUF of the user's own: no table row for the planner)
+        total = main + (0.0 if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or 0.0) - main)
         (ok if total <= max(ram_gb - Q4S.RAM_HEADROOM_GB, 0.0) else warn)(
-            f"fit: on the CPU the model is read from RAM - {total:.1f} GB of files, {ram_gb:.0f} GB of RAM here" +
+            f"fit: {total:.1f} GB of files, {ram_gb:.0f} GB of RAM here" +
             ("" if total <= max(ram_gb - Q4S.RAM_HEADROOM_GB, 0.0) else ": the rest is read from the drive, slower"))
     else:
-        room = sum(vrams) - Q4S.room_gb(ctx)
-        (ok if main <= room else warn)(
-            f"fit: the main file {main:.1f} GB, {sum(vrams):.0f} GB of GPU memory with {Q4S.room_gb(ctx):.1f} GB for "
-            f"a {context_label(ctx)} context" + ("" if main <= room else
-                                                  " - the experts that do not fit are kept in RAM, slower"))
+        # (a quant is never refused as too big: the verdict names the mode - resident, hybrid, unified memory or
+        #  drive - and says roughly how fast it is; owner, 4 Dec 2026)
+        (warn if verdict["mode"] == "drive" else ok)(
+            f"fit: {verdict['line']} - {main:.1f} GB of main file, {verdict['cache_gb']:.1f} GB of cache at "
+            f"{context_label(ctx)}, {sum(vrams):.0f} GB of GPU memory here")
     drafting = Q4S.drafting_of(getattr(a, "drafting", None), prev_args)
     if intel and drafting != "off":                    # (plan D3: drafting on Intel GPUs comes later)
         drafting = "off"
@@ -14122,6 +14140,9 @@ def main() -> int:
                          f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
                          f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}); not given: the largest whose main file fits this PC's "
                          "GPUs with room for the context is suggested")
+    ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
+                    help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
+                         "memory of F16), f16 = F16 rows (the sharper cache)")
     ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",
                     help=f"{QWEN4_SHOWN}: the engram table the engine reads - own = the quant's own, in its last file "
                          f"(the default); {', '.join(Q4S.TABLES)} = that table of the repo's engram/ folder instead (the "

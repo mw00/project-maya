@@ -138,21 +138,33 @@ class D7StartingPoints(unittest.TestCase):
         self.assertEqual(p["ram"]["engram"], p["engram_bytes"])     # the n-gram table always in RAM
 
     def test_one_v100(self):
-        s = F.suggest(F.make_hw([32], 64))
+        s = F.suggest(F.make_hw([32], 64), kv="f16")   # (D7's starting points: measured with the F16 cache)
         self.check_whole(s, "UD-Q4_K_XL", F.CONTEXT_FLOOR)
         self.assertEqual((s["mode"], s["rule"]), ("gpu", 1))      # with the vision tower: 256K beside it
         self.assertEqual(s["plan"]["gpus"][0]["layers"], [0, 39])
         self.assertIn("floor_why", s)
         self.assertEqual(s["floor"], F.CONTEXT_FLOOR)
 
+    def test_the_int8_cache_leaves_room_for_a_bigger_quant(self):
+        # (owner, 4 Dec 2026: Q8_0 is the default cache - 11.2 KB a token instead of 21.1 - so the same 256K floor
+        #  and the same V100 hold one size more; the F16 cache stays the option)
+        q8 = F.suggest(F.make_hw([32], 64))
+        f16 = F.suggest(F.make_hw([32], 64), kv="f16")
+        self.assertEqual((q8["quant"], f16["quant"]), ("UD-Q5_K_XL", "UD-Q4_K_XL"))
+        self.assertEqual(q8["plan"]["kv"], "Q8_0/Q8_0")
+        self.assertEqual(f16["plan"]["kv"], "F16/F16")
+        for s in (q8, f16):
+            self.assertTrue(s["plan"]["fits"])
+            self.assertGreaterEqual(s["context"], F.CONTEXT_FLOOR)
+
     def test_one_v100_without_vision_keeps_the_floor(self):
-        s = F.suggest(F.make_hw([32], 64), vision=False)      # D7's rule picks one size up without the tower
+        s = F.suggest(F.make_hw([32], 64), vision=False, kv="f16")   # D7's rule picks one size up without the tower
         self.check_whole(s, "UD-Q5_K_S", F.CONTEXT_FLOOR)
         self.assertEqual(s["rule"], 1)
 
     def test_two_and_three_v100s(self):
         for n, ctx in ((2, 524288), (3, 1048576)):
-            s = F.suggest(F.make_hw([32] * n, 128))
+            s = F.suggest(F.make_hw([32] * n, 128), kv="f16")
             self.check_whole(s, "UD-Q8_K_XL", ctx)
             self.assertEqual(s["rule"], 1)
             layers = [g["layers"] for g in s["plan"]["gpus"]]
@@ -164,12 +176,14 @@ class D7StartingPoints(unittest.TestCase):
             self.assertGreater(s["plan"]["gpus"][0]["vision"], 0)
 
     def test_192_gb_unified(self):
-        s = F.suggest(F.make_hw([(192, "amd")], 192, unified=True))
+        s = F.suggest(F.make_hw([(192, "amd")], 192, unified=True), kv="f16")
         self.assertEqual((s["quant"], s["mode"], s["context"]), ("UD-Q8_K_XL", "unified", 1048576))
         self.assertEqual(s["plan"]["ram"]["gpu_kept_free"], (1024 + F.RUNTIME_MIB + F.WORK_MIB) * MIB)
+        self.assertEqual(s["plan"]["ram"]["budget"],
+                         F.unified_budget(F.make_hw([(192, "amd")], 192, unified=True)))
 
     def test_b580_with_64_gb(self):
-        s = F.suggest(F.make_hw([(12, "intel")], 64))
+        s = F.suggest(F.make_hw([(12, "intel")], 64), kv="f16")
         p = s["plan"]
         self.assertEqual((s["quant"], s["mode"], s["rule"], s["context"]), ("UD-Q4_K_XL", "gpu+ram", 3, 32768))
         self.assertTrue(p["fits"])
@@ -188,9 +202,9 @@ class D7StartingPoints(unittest.TestCase):
                  ([31.75] * 3, 170, False, "UD-Q8_K_XL"), ([(96, "amd")], 178.8, True, "UD-Q8_K_XL"),
                  ([(11.6, "intel")], 62.6, False, "UD-Q4_K_XL"))
         for gpus, ram, unified, quant in cases:
-            s = F.suggest(F.make_hw(gpus, ram, unified=unified))
+            s = F.suggest(F.make_hw(gpus, ram, unified=unified), kv="f16")   # (D7's F16 starting points)
             self.assertEqual(s["quant"], quant, (gpus, ram, s["why"]))
-        self.assertEqual(F.suggest(F.make_hw([(11.6, "intel")], 62.6))["mode"], "gpu+ram")
+        self.assertEqual(F.suggest(F.make_hw([(11.6, "intel")], 62.6), kv="f16")["mode"], "gpu+ram")
 
     def test_main_files_quoted_in_d7(self):
         t = F.load_table()["quants"]
@@ -265,7 +279,7 @@ class CacheBytes(unittest.TestCase):
         self.assertEqual(r["total"], 2 * 262144 * 23232 + 2 * 4 * c["per_sequence"])
         self.assertEqual(sum(r["layers"]) + r["mtp"], r["total"])
         # the plans use this layout, with llama.cpp's figure beside it
-        p = F.fit(F.make_hw([32], 64), "UD-Q4_K_XL", 131072)
+        p = F.fit(F.make_hw([32], 64), "UD-Q4_K_XL", 131072, kv="f16")
         want = F.engine_cache_bytes(g, 131072, 1, "f16", F.RESTORE_POINTS, True)
         self.assertEqual(p["cache"]["total"], want["total"])
         self.assertEqual(p["cache"]["llama_cpp_total"], F.cache_bytes(g, 131072, 1, "f16", F.MTP_DRAFTS, True)["total"])
@@ -287,8 +301,8 @@ class CacheBytes(unittest.TestCase):
 
     def test_context_is_per_sequence(self):
         hw = F.make_hw([32] * 2, 128)
-        one = F.fit(hw, "UD-Q4_K_XL", 65536)
-        two = F.fit(hw, "UD-Q4_K_XL", 65536, parallel=2)
+        one = F.fit(hw, "UD-Q4_K_XL", 65536, kv="f16")
+        two = F.fit(hw, "UD-Q4_K_XL", 65536, parallel=2, kv="f16")
         self.assertEqual((one["context"], two["context"]), (65536, 65536))
         self.assertEqual((one["cache"]["cells"], two["cache"]["cells"]), (65536, 131072))
         self.assertEqual(two["cache"]["recurrent"], 2 * one["cache"]["recurrent"])
@@ -307,9 +321,11 @@ class CacheBytes(unittest.TestCase):
     def test_cache_types(self):
         self.assertEqual(F.kv_types("k8v4"), ("Q8_0", "Q4_0"))
         self.assertEqual(F.kv_types("q8_0/f16"), ("Q8_0", "F16"))
+        self.assertEqual(F.kv_types("int8"), ("Q8_0", "Q8_0"))      # (the setup's name for Q8_0)
         self.assertEqual(F.kv_types(("q4_0", "q4_0")), ("Q4_0", "Q4_0"))
         hw = F.make_hw([32], 64)
-        self.assertGreater(F.fit(hw, "UD-Q4_K_XL", kv="q8_0")["max_context"], F.fit(hw, "UD-Q4_K_XL")["max_context"])
+        self.assertGreater(F.fit(hw, "UD-Q4_K_XL", kv="q8_0")["max_context"],
+                           F.fit(hw, "UD-Q4_K_XL", kv="f16")["max_context"])
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -325,7 +341,7 @@ class EdgeCases(unittest.TestCase):
         self.assertEqual((p["mode"], p["gpus"]), ("cpu", []))
         r = p["ram"]
         self.assertEqual(r["used"] + r["free"], r["total"])
-        self.assertEqual(r["weights"], p["main_bytes"])
+        self.assertEqual(r["experts"] + r["token_embd"], p["main_bytes"])   # (every weight in the RAM)
         s = F.suggest(F.make_hw([], 32))
         self.assertEqual(s["rule"], 5)
         self.assertNotEqual(s["quant"], "UD-Q4_K_XL")              # a smaller quant on 32 GiB
@@ -336,9 +352,11 @@ class EdgeCases(unittest.TestCase):
         self.assertTrue(any("cannot hold the trunk" in n for n in p["notes"]), p["notes"])
         self.assertEqual(F.suggest(F.make_hw([2], 64))["rule"], 5)
         p = F.fit(F.make_hw([2], 24), "UD-Q4_K_XL")
-        self.assertFalse(p["fits"])
-        self.assertIsNone(p["mode"])
-        self.assertIn("does not fit", p["why"])
+        self.assertFalse(p["fits"])                     # (not in the memory: the drive, never refused)
+        self.assertEqual((p["mode"], p["hosted"]), ("drive", "cpu"))
+        self.assertGreater(p["ssd_bytes"], 0)
+        self.assertIn("read from the drive", p["why"])
+        self.assertEqual(run(FIT, "--gpu", "2", "--ram", "24", "--quant", "UD-Q4_K_XL").returncode, 0)
 
     def test_gpu_smaller_than_its_reserve(self):
         p = F.fit(F.make_hw([(3, "amd"), (32, "amd")], 64), "UD-Q4_K_XL")
@@ -349,9 +367,13 @@ class EdgeCases(unittest.TestCase):
         self.assertTrue(any("not used" in line for line in F.describe(p)))
 
     def test_too_little_ram(self):
+        # (owner, 4 Dec 2026: never refused - the quant runs from the drive, slower; the smallest is the fastest there,
+        #  the drive reading it as it goes)
         s = F.suggest(F.make_hw([32], 16))
-        self.assertEqual((s["quant"], s["rule"]), (None, 0))
-        self.assertIn("RAM is too small", s["why"])
+        self.assertEqual((s["quant"], s["mode"], s["rule"]), ("UD-IQ1_S", "drive", 7))
+        self.assertIn("drive", s["why"])
+        self.assertFalse(s["plan"]["fits"])
+        self.assertTrue(s["plan"]["runs"])
 
     def test_unknown_quant(self):
         with self.assertRaises(ValueError):
@@ -370,14 +392,16 @@ class EdgeCases(unittest.TestCase):
     def test_context_that_does_not_fit(self):
         p = F.fit(F.make_hw([24], 32), "UD-Q4_K_XL", F.MAX_CONTEXT)
         self.assertFalse(p["fits"])
+        self.assertEqual(p["mode"], "drive")
         self.assertIn("at 1048576", p["why"])
-        p = F.fit(F.make_hw([(12, "intel")], 32), "UD-Q8_K_XL", 65536)     # experts beyond the RAM: the SSD
+        self.assertIn("read from the drive", p["why"])
+        p = F.fit(F.make_hw([(12, "intel")], 32), "UD-Q8_K_XL", 65536)     # experts beyond the RAM: the drive
         self.assertFalse(p["fits"])
-        self.assertEqual(p["mode"], "gpu+ram")
+        self.assertEqual((p["mode"], p["hosted"]), ("drive", "gpu+ram"))
         self.assertGreater(p["ssd_bytes"], 0)
         self.assertEqual(p["ram"]["free"], 0)
         r = run(FIT, "--gpu", "24", "--ram", "32", "--quant", "UD-Q4_K_XL", "--context", "1048576")
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 0)               # (it runs from the drive: not an error)
 
     def test_reserves(self):
         self.assertEqual(F.make_hw([(16, "amd")])["gpus"][0]["reserve_mib"], 3072)
@@ -391,6 +415,29 @@ class EdgeCases(unittest.TestCase):
     def test_unified_pool(self):
         self.assertEqual(F.unified_pool(F.make_hw([(96, "amd")], 192, unified=True)), 192 * GIB)
         self.assertEqual(F.unified_pool(F.make_hw([(96, "amd")], 96, unified=True, os_name="windows")), 192 * GIB)
+
+    def test_unified_budget_is_one_pool_and_one_copy(self):
+        # (owner, 4 Dec 2026: an integrated-memory PC's budget is min(the GPU's free memory, the RAM free less
+        #  max(8 GiB, 8% of the RAM)) - the experts exist once)
+        self.assertEqual(F.apu_margin(64), 8 * GIB)
+        self.assertEqual(F.apu_margin(192), int(0.08 * 192 * GIB))
+        apu = F.make_hw([(192, "amd")], 192, unified=True)
+        self.assertEqual(F.unified_budget(apu),
+                         min(int(192 * GIB) - (1024 + F.RUNTIME_MIB + F.WORK_MIB) * MIB,
+                             int(192 * GIB) - F.apu_margin(192)))
+        self.assertEqual(F.unified_budget(apu), int(192 * GIB) - F.apu_margin(192))   # (the RAM side is smaller)
+        win = F.make_hw([(96, "amd")], 96, unified=True, os_name="windows")   # carve-out + RAM: still one copy
+        self.assertEqual(F.unified_budget(win), min(int(96 * GIB) - (3072 + F.RUNTIME_MIB + F.WORK_MIB) * MIB,
+                                                   int(96 * GIB) - F.apu_margin(96)))
+        self.assertEqual(F.unified_budget(win), int(96 * GIB) - 8 * GIB)      # (max(8 GiB, 8% of 96) is 8)
+        self.assertLess(F.unified_budget(win), F.unified_pool(win) - F.ram_margin(96))   # (not 96 + 96)
+        p = F.fit(apu, "UD-Q8_K_XL", 262144)
+        self.assertEqual(p["mode"], "unified")
+        r = p["ram"]
+        self.assertEqual(r["experts"] + r["token_embd"] + r["engram"] + r["cache"] + r["vision"] + r["host"] +
+                         r["gpu_kept_free"] + r["kept_free"], r["used"])      # (every byte reported once)
+        self.assertEqual(r["used"] + r["free"], r["total"])                 # (one margin, not two)
+        self.assertLessEqual(r["used"], F.unified_budget(apu) + r["kept_free"])
 
     def test_maya_pc_record(self):
         hw = F.hw_from_pc({"backend": "hip", "gpus": [{"vram_gb": 96, "name": "AMD Radeon(TM) 8060S Graphics",
@@ -409,6 +456,136 @@ class EdgeCases(unittest.TestCase):
         self.assertTrue(p["fits"])
         self.assertEqual(p["quant"], "q4tiny-full.gguf")
         self.assertEqual(p["cache"]["n_ctx"], 4096)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3b. the owner's decisions of 4 Dec 2026 (drive mode, the int8 cache, the context menu, the APU budget)
+
+class OwnerDecisions4Dec(unittest.TestCase):
+    def test_no_quant_is_ever_refused_as_too_big(self):
+        # (1) a quant that fits neither the VRAM nor the RAM is offered in "drive" mode - slower, never blocked
+        tiny = F.make_hw([4], 8)
+        for q in F.quants(F.load_table()):
+            p = F.fit(tiny, q, 32768)
+            self.assertTrue(p["runs"], q)
+            self.assertIsNotNone(p["mode"], q)
+            text = " ".join(F.describe(p)).lower()
+            self.assertNotIn("too big", text, q)
+            self.assertNotIn("does not fit", text, q)
+            if not p["fits"]:
+                self.assertEqual(p["mode"], "drive", q)
+                self.assertGreater(p["ssd_bytes"], 0, q)
+                self.assertIn("read from the drive", p["why"], q)
+                self.assertIn("drive", p["mode_name"], q)
+
+    def test_the_verdict_names_the_mode_and_a_rough_speed(self):
+        cases = ((F.make_hw([32], 64), "UD-Q4_K_XL", 131072, "gpu", "resident", "the fastest"),
+                 (F.make_hw([(12, "intel")], 64), "UD-Q4_K_XL", 32768, "gpu+ram", "hybrid", "RAM"),
+                 (F.make_hw([], 64), "UD-Q4_K_XL", 32768, "cpu", "resident", "CPU"),
+                 (F.make_hw([(192, "amd")], 192, unified=True), "UD-Q8_K_XL", 262144, "unified", "unified memory",
+                  "one pool"),
+                 (F.make_hw([8], 8), "UD-Q8_K_XL", 32768, "drive", "drive", "slower"))
+        for hw, q, ctx, mode, name, word in cases:
+            p = F.fit(hw, q, ctx)
+            self.assertEqual((p["mode"], p["mode_name"]), (mode, name), q)
+            self.assertIn(word, p["speed"], (q, p["speed"]))
+            self.assertIn(name, " ".join(F.describe(p)))
+
+    def test_the_context_menu_runs_to_1m_with_the_memory_each_needs(self):
+        # (2) 8K, 32K, 64K, 128K (default), 256K, 512K, 1M - the model's native 1,048,576
+        self.assertEqual(F.CONTEXTS, (8192, 32768, 65536, 131072, 262144, 524288, 1048576))
+        self.assertEqual(F.DEFAULT_CONTEXT, 131072)
+        hw = F.make_hw([32], 64)
+        rows = F.context_rows(hw, "UD-Q4_K_XL")
+        self.assertEqual([r["context"] for r in rows], list(F.CONTEXTS))
+        self.assertEqual(len(rows), 7)
+        sizes = [r["cache_bytes"] for r in rows]
+        self.assertEqual(sizes, sorted(sizes))
+        self.assertGreater(sizes[-1], 10 * sizes[0])
+        # the owner's arithmetic: 10 attention layers x 2 KV heads x 256 x 2 (K and V) x the format, plus the
+        # indexer's keys and the fixed DeltaNet state (GPU_DESIGN 2.5; the CPU backend's count)
+        g = F.load_table()["geometry"]
+        self.assertEqual(F.engine_cache_bytes(g, 8192, 1, "q8", 0, False)["per_token"], 10 * 1122)
+        self.assertEqual(F.engine_cache_bytes(g, 8192, 1, "f16", 0, False)["per_token"], 10 * 2112)
+        self.assertEqual(F.engine_cache_bytes(g, 8192, 1, "q8", 0, True)["per_token"], 11 * 1122)
+        self.assertEqual(rows[0]["cache_bytes"],
+                         F.engine_cache_bytes(g, 8192, 1, "q8", F.RESTORE_POINTS, True)["total"])
+        self.assertEqual(rows[0]["cache_per_token"], 11 * 1122)   # (the menu shows the Q8_0 default)
+        self.assertEqual(rows[3]["mode"], "gpu")                  # (the 128K default: every weight on the GPU)
+        self.assertEqual(rows[3]["mode_name"], "resident")
+        for r in rows:
+            self.assertIn(r["mode"], ("gpu", "gpu+ram", "unified", "cpu", "drive"))
+            self.assertTrue(r["speed"])
+
+    def test_the_cache_moves_to_ram_only_from_64k_up(self):
+        # (2, last part) the cache may move to RAM from 64K up: the VRAM it frees is the experts' - never below
+        hw = F.make_hw([(12, "intel")], 64)
+        model, opts = F.load_model("UD-Q4_K_XL"), F._opts()
+        forced = F._place(model, hw, 32768, "gpu+ram", opts, cache_ram=True)
+        self.assertIsNotNone(forced)
+        self.assertEqual(forced["cache_in_ram"], 0)          # (asked for below 64K: refused by the rule)
+        small = F.fit(hw, "UD-Q4_K_XL", 65536)
+        big = F.fit(hw, "UD-Q4_K_XL", 1048576)
+        self.assertEqual(small["cache_in_ram"], 0)
+        self.assertGreater(big["cache_in_ram"], 0)
+        self.assertEqual(big["cache_in_ram"], big["cache"]["total"])
+        self.assertGreater(big["gpus"][0]["experts_per_layer"],
+                           F.fit(hw, "UD-Q4_K_XL", 131072)["gpus"][0]["experts_per_layer"])  # (more experts in VRAM)
+        self.assertTrue(any("lives in RAM" in n for n in big["notes"]), big["notes"])
+
+    def test_the_apu_budget_and_ling_are_not_touched(self):
+        # (3) an integrated-memory PC: min(GPU free, the RAM free less max(8 GiB, 8% of the RAM)), one copy
+        hw = F.make_hw([(192, "amd")], 192, unified=True)
+        self.assertEqual(F.apu_margin(192), int(0.08 * 192 * GIB))
+        self.assertEqual(F.ram_margin(192), int(0.10 * 192 * GIB))     # (the discrete rule is not changed)
+        budget = F.unified_budget(hw)
+        g = hw["gpus"][0]
+        self.assertEqual(budget, min(int(192 * GIB) - (g["reserve_mib"] + F.RUNTIME_MIB + F.WORK_MIB) * MIB,
+                                     int(192 * GIB) - F.apu_margin(192)))
+        self.assertNotEqual(budget, F.unified_pool(hw) - F.ram_margin(192))   # (not the old two-figure pool)
+
+    def test_the_largest_context_counts_the_cache_in_ram(self):
+        # (review, 4 Dec 2026: the reported maximum stopped at the VRAM-only figure, 601856, while a 1M context fit
+        #  with the cache in RAM - the forced context and the maximum disagreed)
+        hw = F.make_hw([12], 64)
+        forced = F.fit(hw, "UD-Q4_K_XL", F.MAX_CONTEXT)
+        self.assertEqual(forced["mode"], "gpu+ram")
+        self.assertGreater(forced["cache_in_ram"], 0)
+        self.assertTrue(forced["fits"])
+        auto = F.fit(hw, "UD-Q4_K_XL")
+        self.assertEqual(auto["context"], F.PARTIAL_CONTEXT)            # (hybrid plans 32K by design)
+        self.assertEqual(auto["max_context"], forced["max_context"])    # (and reports the same ceiling)
+        self.assertGreaterEqual(auto["max_context"], F.MAX_CONTEXT)
+        self.assertIn(f"largest that fits: {F.MAX_CONTEXT}", " ".join(F.describe(auto)))
+
+    def test_the_ram_block_reports_what_the_ram_holds(self):
+        # (6) on the CPU with less RAM than the model: only what the RAM holds is listed, the drive reads the rest
+        p = F.fit(F.make_hw([4], 8), "UD-Q4_K_XL", 32768)
+        self.assertEqual(p["mode"], "drive")
+        r = p["ram"]
+        self.assertNotIn("weights", r)
+        self.assertEqual(r["used"] + r["free"], r["total"])
+        self.assertEqual(sum(r[k] for k in ("host", "engram", "token_embd", "cache", "experts", "vision")),
+                         r["used"] - r["kept_free"])
+        self.assertGreater(p["ssd_bytes"], 0)
+        self.assertIn("is larger than the RAM", " ".join(p["notes"]))
+        # (7) a unified PC's used + free is its RAM, not more (one margin, not two)
+        q = F.fit(F.make_hw([(192, "amd")], 192, unified=True), "UD-Q8_K_XL", 262144)
+        self.assertEqual(q["ram"]["used"] + q["ram"]["free"], q["ram"]["total"])
+        self.assertLessEqual(q["ram"]["used"], F.unified_budget(F.make_hw([(192, "amd")], 192, unified=True)) +
+                             q["ram"]["kept_free"])
+
+    def test_a_cuda_unified_pc_is_one_pool(self):
+        # (2) a DGX Spark or a Jetson: setup.py marks it unified_memory and sets vram_gb to the whole RAM - one pool
+        hw = F.hw_from_pc({"backend": "cuda", "gpus": [{"vram_gb": 121, "name": "NVIDIA GB10",
+                                                        "unified_memory": True}]}, 121)
+        self.assertTrue(hw["unified"])
+        self.assertEqual(F.fit(hw, "UD-Q4_K_XL", 131072)["mode"], "unified")
+        small = F.hw_from_pc({"backend": "cuda", "gpus": [{"vram_gb": 32, "name": "Jetson AGX",
+                                                           "unified_memory": True}]}, 32)
+        self.assertTrue(small["unified"])
+        self.assertEqual(F.fit(small, "UD-Q4_K_XL", 131072)["mode"], "drive")   # (the one pool cannot hold it)
+        self.assertTrue(F.is_unified({"unified_memory": True, "name": "NVIDIA GB10"}))
 
 
 # ---------------------------------------------------------------------------------------------------------------

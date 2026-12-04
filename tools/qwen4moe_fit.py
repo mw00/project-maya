@@ -5,12 +5,13 @@
 and the quant the setup suggests (decision D7).
 
     qwen4moe_fit.py --gpu 32 [--gpu 32 ...] --ram 128 [--vendor nvidia|amd|intel] [--unified] [--os linux|windows]
-                    [--quant UD-Q4_K_XL | --gguf FILE] [--context N] [--parallel N] [--kv f16|q8_0|q4_0|k8v4|...]
+                    [--quant UD-Q4_K_XL | --gguf FILE] [--context N] [--parallel N] [--kv q8_0|f16|q4_0|k8v4|...]
                     [--mtp main|file|off] [--no-vision] [--reserve-mib N] [--json]
 
 A GPU is --gpu GiB or --gpu GiB:vendor (--vendor sets the default, nvidia); --ram is the system RAM in GiB. Without
 --quant or --gguf the planner suggests a quant and shows its placement; with one, it shows that quant's placement.
-Exit status: 0 it fits (or a quant was suggested), 1 it does not, 2 a usage error (an unknown quant, for one).
+--kv's default is q8_0 (int8 rows: owner, 4 Dec 2026); f16 is the option.
+Exit status: 0 it runs (from the drive too), 1 it cannot be placed, 2 a usage error (an unknown quant, for one).
 
 Python API, for the setup (tools/qwen4moe_setup.py):
 
@@ -19,13 +20,16 @@ Python API, for the setup (tools/qwen4moe_setup.py):
     plan = fit(hw, "UD-Q4_K_XL", context=131072)         #   context (tokens per sequence) None: the planner picks it
     pick = suggest(hw)                                   # pick["quant"], ["context"], ["mode"], ["rule"], ["why"],
                                                          #   ["floor"] and ["floor_why"] (D7's room for the context)
+    rows = context_rows(hw, "UD-Q4_K_XL")                 # the context menu: each context's cache and mode
     engine_cache_bytes(geometry, n_ctx, n_seq=1, kv="f16")                 # maya-qwen4moe's cache bytes, by part
     cache_bytes(geometry, n_ctx, n_seq=1, kv="f16", n_rs_seq=0, mtp=True)   # llama.cpp's, the cross-reference
     describe(plan)                                       # the plan as text lines
 
-fit() returns {"fits", "quant", "mode" ("gpu", "gpu+ram", "unified", "cpu" or None), "context", "max_context",
-"max_context_gpu", "cache", "gpus" (per GPU: layers, trunk, experts and experts_per_layer, head, mtp, vision, cache,
-kept free, free), "ram", "ssd_bytes", "notes", "why"}; all sizes in bytes.
+fit() returns {"fits" (in VRAM + RAM), "runs" (always: the drive holds the rest), "quant", "mode" ("gpu", "gpu+ram",
+"unified", "cpu" or "drive"), "mode_name" ("resident", "hybrid", "unified memory" or "drive"), "hosted", "speed" (a
+rough word on how fast it answers), "context", "max_context", "max_context_gpu", "cache", "cache_in_ram", "gpus" (per
+GPU: layers, trunk, experts and experts_per_layer, head, mtp, vision, cache, kept free, free), "ram", "ssd_bytes",
+"notes", "why"}; all sizes in bytes.
 
 What goes where (a layer split, as llama.cpp places layers):
   * each GPU: the trunk layers of its range, with their non-expert weights (attention or Gated DeltaNet, QSA indexer,
@@ -35,11 +39,16 @@ What goes where (a layer split, as llama.cpp places layers):
   * RAM: the PLE n-gram table always (D7: only 16 of its rows are read per token), the token embedding (llama.cpp
     keeps the input layer on the CPU, llama-model.cpp:1942-1944), routed experts the GPUs cannot hold, the engine's
     own host memory, and what is kept free for the OS: max(8 GiB, 10% of the RAM), as maya.py's apu_margin_gb;
+  * the cache lives on the GPUs; from 64K up it may move to RAM instead (KV_RAM_MIN: the VRAM it frees is the
+    experts', owner 4 Dec 2026) - the planner tries the GPUs first and RAM only where that does not fit;
   * kept free on each GPU: the reserve Maya's setup writes (maya.py hip_reserve_mib: 3072 MiB on AMD, 1024 MiB on an
     AMD APU under Linux; none on NVIDIA and Intel, where only --reserve-gb set by hand keeps some), plus the driver
     context and the engine's work buffers (RUNTIME_MIB, WORK_MIB: estimates until Step 9 measures them).
-  * A unified-memory PC (--unified) has one pool for everything: on Linux the larger of the GPU and RAM figures, on
-    Windows their sum (maya.py apu_memory), less the same OS margin.
+  * A unified-memory PC (--unified, an APU or a DGX Spark) has one budget (owner, 4 Dec 2026): min(the GPU's free
+    memory, the RAM free less max(8 GiB, 8% of the RAM)), with one copy of the experts in it (unified_budget);
+    unified_pool keeps maya.py apu_memory's figure for the messages.
+  * What neither VRAM nor RAM holds is not a refusal: the plan's mode is "drive" and those bytes are read from the
+    drive as they are used, slower (owner, 4 Dec 2026).
 
 The plans use the engine's cache layout (engine_cache_bytes, docs/qwen4moe/GPU_DESIGN.md 2.5, 3.6, 3.7): per token
 and QSA layer K, V and the pooled-key share only (23,232 B in F16 with the MTP layer), per sequence its fixed state and
@@ -64,7 +73,10 @@ import make_quant_table as qt  # noqa: E402  (the type sizes, the GGUF header re
 GIB, MIB = 1 << 30, 1 << 20
 
 MAX_CONTEXT = 1048576      # qwen4exp.context_length, the trained context: the planner's cap
-CONTEXTS = (32768, 65536, 131072, 262144, 524288, 1048576)   # the contexts the planner offers (Maya's steps)
+CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)   # the setup's context menu (owner, 4 Dec: 8K to 1M)
+DEFAULT_CONTEXT = 131072   # the menu's default (owner, 4 Dec 2026): a cache of about 1.1 GiB on the Q8_0 default
+DEFAULT_KV = "q8"          # int8/Q8_0 rows are the default for qwen4moe (owner, 4 Dec); F16 stays an option
+KV_RAM_MIN = 65536         # the cache may move to RAM only from this context up (owner, 4 Dec 2026)
 # D7's "room for the context": a quant fits the GPUs only with room for a 256K context beside it (maya.py
 # QWEN_CONTEXTS tops out at 256K; 22.7 KiB per token because 10 of the 40 layers keep a KV cache, the other 30 a fixed
 # state). suggest() returns the reason with its pick.
@@ -90,9 +102,12 @@ RESTORE_POINTS = 2         # restore points planned per sequence (GPU_DESIGN 2.5
 CPU_ALIGN = 32             # llama.cpp's CPU buffer alignment; every cache tensor is padded to it
 
 _KV_NAMES = {"f32": ("F32", "F32"), "f16": ("F16", "F16"), "bf16": ("BF16", "BF16"), "q8": ("Q8_0", "Q8_0"),
-             "q8_0": ("Q8_0", "Q8_0"), "q4": ("Q4_0", "Q4_0"), "q4_0": ("Q4_0", "Q4_0"), "q4_1": ("Q4_1", "Q4_1"),
+             "int8": ("Q8_0", "Q8_0"), "q8_0": ("Q8_0", "Q8_0"), "q4": ("Q4_0", "Q4_0"), "q4_0": ("Q4_0", "Q4_0"),
+             "q4_1": ("Q4_1", "Q4_1"),
              "q5_0": ("Q5_0", "Q5_0"), "q5_1": ("Q5_1", "Q5_1"), "iq4_nl": ("IQ4_NL", "IQ4_NL"),
              "fp8": ("F8_E4M3", "F8_E4M3"), "k8v4": ("Q8_0", "Q4_0")}
+MODE_NAMES = {"gpu": "resident", "cpu": "resident", "gpu+ram": "hybrid", "unified": "unified memory",
+              "drive": "drive"}
 
 
 def kv_types(kv) -> tuple:
@@ -328,8 +343,22 @@ def make_hw(gpus=(), ram_gib: float = 0.0, unified: bool = False, os_name: str =
         ven = str(g.get("vendor") or vendor).lower()
         res = g.get("reserve_mib", reserve_mib)
         res = setup_reserve_mib(ven, unified, os_name) if res is None else int(res)
-        out.append({"vram_gib": vram, "vendor": ven, "reserve_mib": res, "name": g.get("name", "")})
+        card = {"vram_gib": vram, "vendor": ven, "reserve_mib": res, "name": g.get("name", "")}
+        if g.get("unified_memory"):                 # (a CUDA unified device: the PC's memory, not a card's)
+            card["unified_memory"] = True
+        out.append(card)
     return {"gpus": out, "ram_gib": float(ram_gib), "unified": bool(unified), "os": os_name}
+
+
+APU_NAME = re.compile(r"Ryzen AI Max|Radeon(?:\s*\(TM\))?\s+80[4-6]\dS", re.I)
+
+
+def is_unified(g: dict) -> bool:
+    """Whether one GPU is an integrated-memory one (an AMD APU like the Radeon 8065S, an Apple GPU, a CUDA device
+    whose memory is the PC's - a DGX Spark or a Jetson, which setup.py marks unified_memory): gfx1151, marked
+    integrated or unified_memory, or its name - the rule maya.py hip_unified_memory has."""
+    return (g.get("arch") == "gfx1151" or bool(g.get("integrated")) or bool(g.get("unified_memory"))
+            or bool(APU_NAME.search(str(g.get("name", "")))))
 
 
 def hw_from_pc(pc: dict, ram_gib: float, os_name=None, unified=None) -> dict:
@@ -338,12 +367,11 @@ def hw_from_pc(pc: dict, ram_gib: float, os_name=None, unified=None) -> dict:
     an Apple GPU counts as unified memory, as maya.py hip_unified_memory decides it."""
     vendor = {"cuda": "nvidia", "hip": "amd", "rocm": "amd", "intel": "intel", "sycl": "intel",
               "metal": "apple"}.get(str(pc.get("backend", "")).lower(), "nvidia")
-    gpus = [{"vram_gib": g.get("vram_gb", 0), "vendor": g.get("vendor") or vendor, "name": g.get("name", "")}
+    gpus = [{"vram_gib": g.get("vram_gb", 0), "vendor": g.get("vendor") or vendor, "name": g.get("name", ""),
+             **({"unified_memory": True} if g.get("unified_memory") else {})}
             for g in pc.get("gpus") or []]
     if unified is None:
-        apu = re.compile(r"Ryzen AI Max|Radeon(?:\s*\(TM\))?\s+80[4-6]\dS", re.I)
-        unified = vendor == "apple" or any(g.get("integrated") or g.get("arch") == "gfx1151" or
-                                           apu.search(str(g.get("name", ""))) for g in pc.get("gpus") or [])
+        unified = vendor == "apple" or any(is_unified(g) for g in pc.get("gpus") or [])
     os_name = os_name or ("windows" if os.name == "nt" else "linux")
     return make_hw(gpus, ram_gib, unified=unified, os_name=os_name)
 
@@ -353,12 +381,31 @@ def ram_margin(ram_gib: float) -> int:
     return int(max(8.0, 0.1 * ram_gib) * GIB)
 
 
+APU_RAM_SHARE = 0.08       # an integrated-memory PC keeps max(8 GiB, 8% of its RAM) for the OS (owner, 4 Dec 2026)
+
+
+def apu_margin(ram_gib: float) -> int:
+    """The RAM an integrated-memory PC (an AMD APU like the Radeon 8065S, a DGX Spark) keeps for the OS and the other
+    programs: max(8 GiB, 8% of the RAM) (owner, 4 Dec 2026)."""
+    return int(max(8.0, APU_RAM_SHARE * ram_gib) * GIB)
+
+
 def unified_pool(hw: dict) -> int:
     """A unified-memory PC's one pool (maya.py apu_memory): Linux draws the GPU's memory from the RAM (the larger
-    figure); Windows counts the GPU's carve-out beside the RAM (the sum)."""
+    figure); Windows counts the GPU's carve-out beside the RAM (the sum).  Kept for the messages: the budget is
+    unified_budget's, not this figure - the experts exist once."""
     vram = max((g["vram_gib"] for g in hw["gpus"]), default=0.0)
     ram = hw["ram_gib"]
     return int((max(vram, ram) if hw["os"] == "linux" else vram + ram) * GIB)
+
+
+def unified_budget(hw: dict) -> int:
+    """The memory an integrated-memory PC may fill (owner, 4 Dec 2026): min(the GPU's free memory, the RAM free less
+    max(8 GiB, 8% of the RAM)) - one pool, and one copy of the experts in it."""
+    g = hw["gpus"][0] if hw["gpus"] else {"vram_gib": 0.0, "reserve_mib": 0, "vendor": "amd"}
+    gpu_free = int(g["vram_gib"] * GIB) - (g["reserve_mib"] + RUNTIME_MIB + WORK_MIB) * MIB
+    ram_free = int(hw["ram_gib"] * GIB) - apu_margin(hw["ram_gib"])
+    return max(0, min(gpu_free, ram_free))
 
 
 def gpu_budget(g: dict) -> int:
@@ -474,33 +521,46 @@ def _split(sizes: list, caps: list, first: int, last: int):
     return bounds if ok(bounds) else None
 
 
-def _place(model: dict, hw: dict, n_ctx: int, mode: str, opts: dict):
+def _place(model: dict, hw: dict, n_ctx: int, mode: str, opts: dict, cache_ram: bool = False, disk: bool = False):
     """The placement of the model at n_ctx in a mode ("gpu": every weight on the GPUs; "gpu+ram": routed experts
-    the GPUs cannot hold in RAM; "unified"; "cpu"), or None when it does not fit. The result's "ssd_bytes" is what
-    RAM is short of in gpu+ram mode (those experts would be read from the SSD)."""
+    the GPUs cannot hold in RAM; "unified"; "cpu"), or None when it does not fit.  cache_ram: the cache lives in RAM
+    from KV_RAM_MIN up (the VRAM it frees is the experts'); never below.  disk: a plan that also reads what memory
+    cannot hold from the drive instead of returning None.  The result's "ssd_bytes" is what is left for the drive."""
     parts = _parts(model, opts)
     cache = _cache(model, parts, opts, n_ctx)
+    cache_ram = bool(cache_ram) and n_ctx >= KV_RAM_MIN
     ram_total = int(hw["ram_gib"] * GIB)
     margin = ram_margin(hw["ram_gib"])
     host = HOST_MIB * MIB
-    res = {"mode": mode, "context": qt.pad(n_ctx, 256), "cache": cache, "gpus": [], "ssd_bytes": 0}
+    res = {"mode": mode, "context": qt.pad(n_ctx, 256), "cache": cache, "gpus": [], "ssd_bytes": 0,
+           "cache_in_ram": 0}
     if mode in ("cpu", "unified"):
-        need = parts["weights"] + parts["engram"] + cache["total"] + parts["vision"] + host
-        if mode == "cpu":
-            avail = ram_total - margin
-            ram = {"weights": parts["weights"], "engram": parts["engram"], "cache": cache["total"],
-                   "vision": parts["vision"]}
-        else:
+        content = parts["weights"] + parts["engram"] + cache["total"] + parts["vision"] + host
+        kept = 0
+        avail = ram_total - margin
+        if mode == "unified":
             g = hw["gpus"][0]
             kept = (g["reserve_mib"] + RUNTIME_MIB + WORK_MIB) * MIB
-            need += kept
-            avail = unified_pool(hw) - margin
-            ram = {"weights": parts["weights"], "engram": parts["engram"], "cache": cache["total"],
-                   "vision": parts["vision"], "gpu_kept_free": kept, "pool": unified_pool(hw)}
-        if need > avail:
+            avail = unified_budget(hw)
+        room = max(0, avail - kept)              # what the RAM holds beside what the GPU keeps free
+        if content > room and not disk:
             return None
-        ram.update({"host": host, "kept_free": margin, "used": need + margin, "free": avail - need,
-                    "total": ram_total})
+        # what the RAM holds when it cannot hold everything, in the order the engine wants it there - the same
+        # order as the GPU branch below: its own host memory, the n-gram table, the token embedding (both read
+        # every token), the cache, the other weights and the vision tower.  The rest is read from the drive
+        # (review, 4 Dec 2026: this block used to claim the whole model while the drive read part of it).
+        take, left = {}, room
+        for key, want in (("host", host), ("engram", parts["engram"]), ("token_embd", parts["token_embd"]),
+                          ("cache", cache["total"]), ("experts", max(0, parts["weights"] - parts["token_embd"])),
+                          ("vision", parts["vision"])):
+            take[key] = min(want, left)
+            left -= take[key]
+        held = sum(take.values())
+        res["ssd_bytes"] = max(0, content - held)
+        ram = {**take, "kept_free": margin, "used": held + kept + margin,
+               "free": max(0, ram_total - held - kept - margin), "total": ram_total}
+        if mode == "unified":                    # (one margin, not two: the budget already took the RAM's)
+            ram.update(gpu_kept_free=kept, pool=unified_pool(hw), budget=unified_budget(hw))
         res["ram"] = ram
         return res
     # a GPU with no room beside its reserve, runtime and work buffers takes no part
@@ -508,7 +568,7 @@ def _place(model: dict, hw: dict, n_ctx: int, mode: str, opts: dict):
     if not gpus:
         return None
     caps = [gpu_budget(g) for _, g in gpus]
-    layer_cache = cache["layers"]
+    layer_cache = [0] * len(cache["layers"]) if cache_ram else cache["layers"]
     last = parts["head"] + parts["mtp_other"] + cache["mtp"]
     n_expert = parts["n_expert"]
     if mode == "gpu":
@@ -527,7 +587,7 @@ def _place(model: dict, hw: dict, n_ctx: int, mode: str, opts: dict):
         exp_mtp = parts["mtp_experts"] if is_last else 0
         # one expert of every layer on this GPU (the MTP block counts as a layer): the unit of the expert cache
         per_expert = (exp_trunk + exp_mtp) // n_expert
-        cache_g = sum(layer_cache[a:b]) + (cache["mtp"] if is_last else 0)
+        cache_g = sum(layer_cache[a:b]) + (cache["mtp"] if is_last and not cache_ram else 0)
         fixed = trunk + cache_g + (parts["vision"] if gi == 0 else 0) + \
             (parts["head"] + parts["mtp_other"] if is_last else 0)
         if mode == "gpu" or per_expert == 0:
@@ -551,23 +611,76 @@ def _place(model: dict, hw: dict, n_ctx: int, mode: str, opts: dict):
                                 "cache": 0, "kept_free": 0, "reserve_mib": g["reserve_mib"], "used": 0,
                                 "free": int(g["vram_gib"] * GIB), "unused": True})
     res["gpus"].sort(key=lambda e: e["index"])
-    need = parts["engram"] + parts["token_embd"] + spilled + host
-    ssd = max(0, need + margin - ram_total)      # spilled experts the RAM cannot hold: read from the SSD
-    if ssd and (mode == "gpu" or ssd > spilled):
+    res["cache_in_ram"] = cache["total"] if cache_ram else 0
+    need = parts["engram"] + parts["token_embd"] + spilled + host + res["cache_in_ram"]
+    avail = max(0, ram_total - margin)
+    # what the RAM holds when it cannot hold everything, in the order the engine wants it there: its own host memory,
+    # the n-gram table (16 rows read a token), the token embedding, the cache from 64K up, then the experts
+    take, left = {}, avail
+    for key, want in (("host", host), ("engram", parts["engram"]), ("token_embd", parts["token_embd"]),
+                      ("cache", res["cache_in_ram"]), ("experts", spilled)):
+        take[key] = min(want, left)
+        left -= take[key]
+    ssd = max(0, need - avail)                   # what the RAM cannot hold: read from the drive
+    if ssd and (mode == "gpu" or ssd > spilled + res["cache_in_ram"]) and not disk:
         return None                  # not even the n-gram table and the token embedding fit beside the OS margin
     res["ssd_bytes"] = ssd
-    held = need - ssd                            # what the RAM holds
-    res["ram"] = {"engram": parts["engram"], "token_embd": parts["token_embd"], "experts": spilled - ssd,
-                  "host": host, "kept_free": margin, "used": held + margin, "free": ram_total - margin - held,
-                  "total": ram_total}
+    held = sum(take.values())        # what the RAM holds
+    res["ram"] = {"engram": take["engram"], "token_embd": take["token_embd"], "experts": take["experts"],
+                  "cache": take["cache"], "host": take["host"], "kept_free": margin, "used": held + margin,
+                  "free": avail - held, "total": ram_total}
     return res
 
 
+def _place_drive(model: dict, hw: dict, n_ctx: int, opts: dict):
+    """The placement when neither VRAM nor RAM holds everything (owner, 4 Dec 2026: never refused as too big): the
+    first layout that runs - every weight on the GPUs, else the experts the GPUs cannot hold in RAM, else the CPU -
+    with what neither holds read from the drive.  "mode" is "drive"; "hosted" is the layout behind it."""
+    if not hw["gpus"]:
+        order = ("cpu",)
+    elif hw["unified"]:
+        order = ("unified", "cpu")
+    else:
+        order = ("gpu", "gpu+ram", "cpu")
+    for hosted in order:
+        variants = (False, True) if hosted == "gpu+ram" else (False,)
+        for c_ram in variants:
+            p = _place(model, hw, n_ctx, hosted, opts, cache_ram=c_ram, disk=True)
+            if p is not None:
+                p["hosted"] = hosted
+                p["mode"] = "drive"
+                return p
+    return None
+
+
+def _cache_ram_variants(mode: str, n_ctx: int) -> tuple:
+    """The cache's homes to try in a mode: VRAM first (faster), RAM after - and in RAM only from KV_RAM_MIN up."""
+    return (False, True) if mode == "gpu+ram" and n_ctx >= KV_RAM_MIN else (False,)
+
+
+def _pick(model: dict, hw: dict, n: int, opts: dict, allow_disk: bool = True):
+    """The first placement of the quant at n tokens: every weight on the GPUs, then with experts in RAM (the cache in
+    RAM from 64K up where the VRAM is short), then on the CPU; a layout that needs the drive only when allow_disk.
+    None: nothing at all."""
+    for mode in _modes(hw):
+        for c_ram in _cache_ram_variants(mode, n):
+            p = _place(model, hw, n, mode, opts, cache_ram=c_ram)
+            if p is not None and not p["ssd_bytes"]:
+                return p
+    return _place_drive(model, hw, n, opts) if allow_disk else None
+
+
+
 def _max_context(model, hw, mode, opts, cap=MAX_CONTEXT) -> int:
-    """The largest context (a multiple of 256, at most cap) whose placement in this mode fits without the SSD."""
+    """The largest context (a multiple of 256, at most cap) whose placement in this mode fits without the SSD - with
+    the cache's homes tried as _pick tries them, so a big context that only fits with the cache in RAM (from 64K up)
+    is not missed (review, 4 Dec 2026)."""
     def fits(n):
-        p = _place(model, hw, n, mode, opts)
-        return p is not None and not p["ssd_bytes"]
+        for c_ram in _cache_ram_variants(mode, n):
+            p = _place(model, hw, n, mode, opts, cache_ram=c_ram)
+            if p is not None and not p["ssd_bytes"]:
+                return True
+        return False
 
     lo, hi = 0, cap // 256
     if not fits(256):
@@ -599,7 +712,7 @@ def _modes(hw) -> list:
     return ["gpu", "gpu+ram", "cpu"]
 
 
-def _opts(parallel=1, kv="f16", mtp="main", vision=True, unified_kv=False) -> dict:
+def _opts(parallel=1, kv=DEFAULT_KV, mtp="main", vision=True, unified_kv=False) -> dict:
     if mtp not in ("main", "file", "off"):
         raise ValueError(f"mtp must be main, file or off, not {mtp!r}")
     kv_types(kv)
@@ -607,11 +720,14 @@ def _opts(parallel=1, kv="f16", mtp="main", vision=True, unified_kv=False) -> di
             "unified_kv": bool(unified_kv)}
 
 
-def fit(hw: dict, quant: str, context=None, *, parallel: int = 1, kv="f16", mtp: str = "main", vision: bool = True,
+def fit(hw: dict, quant: str, context=None, *, parallel: int = 1, kv=DEFAULT_KV, mtp: str = "main", vision: bool = True,
         unified_kv: bool = False, table=None) -> dict:
     """Where the quant (a name of the table, or a GGUF path) goes on this hardware, at `context` tokens or, with
     None, at the context the planner picks: the largest of CONTEXTS that fits with every weight on the GPUs (at least
-    32K); else 32K with the routed experts the GPUs cannot hold in RAM; else on the CPU. See the module doc."""
+    32K); else 32K with the routed experts the GPUs cannot hold in RAM (the cache in RAM from 64K up where the VRAM
+    is short); else on the CPU; else in "drive" mode at 8K - what neither VRAM nor RAM holds read from the drive,
+    never refused as too big (owner, 4 Dec 2026).  The verdict's "mode_name" is resident, hybrid, unified memory or
+    drive, and "speed" says roughly how fast that is.  See the module doc."""
     opts = _opts(parallel, kv, mtp, vision, unified_kv)
     if context and not 0 < int(context) <= MAX_CONTEXT:
         raise ValueError(f"context must be 1..{MAX_CONTEXT} tokens, not {context}")
@@ -621,13 +737,7 @@ def fit(hw: dict, quant: str, context=None, *, parallel: int = 1, kv="f16", mtp:
     gpu_mode = "unified" if hw["unified"] else "gpu"
     max_gpu = _max_context(model, hw, gpu_mode, opts) if hw["gpus"] else 0
     if context:
-        n = qt.pad(int(context), 256)
-        for mode in modes:
-            if _place_ok(model, hw, n, mode, opts):
-                plan = _place(model, hw, n, mode, opts)
-                break
-        if plan is None and "gpu+ram" in modes:
-            plan = _place(model, hw, n, "gpu+ram", opts)     # it may fit with the SSD as a third tier
+        plan = _pick(model, hw, qt.pad(int(context), 256), opts)
     else:
         for mode in modes:
             if mode in ("gpu", "unified"):
@@ -638,30 +748,56 @@ def fit(hw: dict, quant: str, context=None, *, parallel: int = 1, kv="f16", mtp:
                 n = _step(_max_context(model, hw, mode, opts))
                 n = n if n >= PARTIAL_CONTEXT else 0
             if n:
-                plan = _place(model, hw, n, mode, opts)
+                plan = _pick(model, hw, n, opts, allow_disk=False)
                 break
         if plan is None:   # nothing reaches 32K: the first mode that fits a smaller context
             for mode in modes:
                 n = _step(_max_context(model, hw, mode, opts))
                 if n:
-                    plan = _place(model, hw, n, mode, opts)
+                    plan = _pick(model, hw, n, opts, allow_disk=False)
                     break
+        if plan is None:   # nothing fits at all: the drive, at the smallest context the menu offers
+            plan = _place_drive(model, hw, CONTEXTS[0], opts)
     f = model["facts"]
-    out = {"fits": plan is not None and not plan["ssd_bytes"], "quant": model["name"],
-           "mode": plan["mode"] if plan else None, "context": plan["context"] if plan else 0,
-           "max_context": _max_context(model, hw, plan["mode"], opts) if plan else 0, "max_context_gpu": max_gpu,
+    hosted = (plan.get("hosted") or plan["mode"]) if plan else None
+    out = {"fits": plan is not None and not plan["ssd_bytes"], "runs": plan is not None, "quant": model["name"],
+           "mode": plan["mode"] if plan else None, "mode_name": MODE_NAMES.get(plan["mode"]) if plan else None,
+           "hosted": hosted, "speed": "", "context": plan["context"] if plan else 0,
+           "max_context": _max_context(model, hw, hosted, opts) if plan else 0, "max_context_gpu": max_gpu,
            "parallel": opts["parallel"], "kv": "/".join(kv_types(kv)), "mtp": _parts(model, opts)["mtp"],
            "vision": opts["vision"], "main_file_bytes": sum(s for _, s in f["main"]), "main_bytes": f["main_bytes"],
            "engram_bytes": f["engram_bytes"], "cache": None, "gpus": [], "ram": None, "ssd_bytes": 0,
-           "notes": [], "why": ""}
+           "cache_in_ram": 0, "notes": [], "why": ""}
     if plan:
         c = plan["cache"]
         out.update({"cache": {k: c[k] for k in ("n_ctx", "cells", "kv", "indexer", "rotation", "recurrent", "mtp",
                                                  "total", "per_token", "per_sequence", "restore_points",
                                                  "llama_cpp_total")},
-                    "gpus": plan["gpus"], "ram": plan["ram"], "ssd_bytes": plan["ssd_bytes"]})
+                    "gpus": plan["gpus"], "ram": plan["ram"], "ssd_bytes": plan["ssd_bytes"],
+                    "cache_in_ram": plan["cache_in_ram"]})
+        out["speed"] = _speed_note(out, hw)
     _explain(out, model, hw, opts, plan, context)
     return out
+
+
+def _speed_note(out: dict, hw: dict) -> str:
+    """A rough word on how fast a placement answers (owner, 4 Dec 2026: the verdict says it)."""
+    mode = out["mode"]
+    if mode == "gpu":
+        return "the fastest: every weight stays on the GPU" + ("s" if len(hw["gpus"]) > 1 else "")
+    if mode == "unified":
+        return "one pool of memory shared by the GPU and the CPU"
+    if mode == "cpu":
+        return "computed on the CPU from RAM" + (": the GPU cannot hold the trunk" if hw["gpus"] else
+                                                 " (this PC has no usable GPU)")
+    if mode == "gpu+ram":
+        ks = [g["experts_per_layer"] for g in out["gpus"] if not g.get("unused")]
+        return ("experts read from RAM every token: slower than all in VRAM"
+                + (f" ({'/'.join(map(str, ks))} per layer stay on the GPU)" if ks else ""))
+    if mode == "drive":
+        return (f"slower: {_gib(out['ssd_bytes'])} are read from the drive as they are used"
+                + (" (the experts the memory cannot hold)" if out["hosted"] in ("gpu+ram", "cpu") else ""))
+    return ""
 
 
 def _place_ok(model, hw, n, mode, opts) -> bool:
@@ -686,66 +822,57 @@ def _explain(out, model, hw, opts, plan, context):
                          f"({(g['reserve_mib'] + RUNTIME_MIB + WORK_MIB) / 1024:.2f} GiB): it is not used")
     trunk = sum(parts["other"]) + parts["head"] + parts["mtp_other"] + parts["vision"]
     room = sum(max(0, gpu_budget(g)) for g in hw["gpus"])
-    if plan is None or out["ssd_bytes"]:
+    if plan is None:      # only a hardware record with nothing usable at all reaches this
         n = qt.pad(int(context), 256) if context else MIN_CONTEXT
-        at = f" at {n}" if context else f" even at {MIN_CONTEXT}"
-        cache = _cache(model, parts, opts, n)["total"]
-        host, margin, ram = HOST_MIB * MIB, ram_margin(hw["ram_gib"]), int(hw["ram_gib"] * GIB)
-        ram_fixed = parts["engram"] + parts["token_embd"] + host      # what the RAM holds in every mode
-        whole = parts["weights"] + parts["engram"] + parts["vision"] + cache + host
-        if out["ssd_bytes"]:
-            out["why"] = (f"the RAM is {_gib(out['ssd_bytes'])} short of the experts the GPUs cannot hold{at}: "
-                          "those would be read from the SSD")
-        elif hw["unified"]:
-            g = hw["gpus"][0]
+        out["why"] = f"{out['quant']} cannot be placed at {n} tokens on this PC"
+        return
+    if out["ssd_bytes"]:
+        n = out["context"] or (qt.pad(int(context), 256) if context else MIN_CONTEXT)
+        host, margin = HOST_MIB * MIB, ram_margin(hw["ram_gib"])
+        whole = parts["weights"] + parts["engram"] + parts["vision"] + _cache(model, parts, opts, n)["total"] + host
+        if hw["unified"]:
+            g = hw["gpus"][0] if hw["gpus"] else {"reserve_mib": 0}
             whole += (g["reserve_mib"] + RUNTIME_MIB + WORK_MIB) * MIB
-            out["why"] = (f"{out['quant']} does not fit{at}: the weights, the n-gram table, the cache and the GPU's "
-                          f"work buffers need {_gib(whole)}, the unified memory has {_gib(unified_pool(hw) - margin)} "
-                          f"beside the {_gib(margin)} kept free for the OS")
-        elif ram_fixed + margin > ram:
-            out["why"] = (f"the RAM is too small: the n-gram table ({_gib(parts['engram'])}), the token embedding "
-                          f"and the engine need {_gib(ram_fixed)} beside the {_gib(margin)} kept free for the OS, the "
-                          f"PC has {hw['ram_gib']:g} GiB")
-        else:
-            many = len(hw["gpus"]) > 1
-            part = _place(model, hw, n, "gpu+ram", opts) if hw["gpus"] else None
-            if part is not None:     # the trunk fits the GPUs; the RAM is short of the experts they cannot hold
-                spilled = part["ram"]["experts"] + part["ssd_bytes"]
-                on_gpu = (f"the GPU{'s hold' if many else ' holds'} the trunk and the cache, the RAM is "
-                          f"{_gib(part['ssd_bytes'])} short of the {_gib(spilled)} of experts left over; ")
-            elif hw["gpus"]:
-                on_gpu = (f"the GPU{'s hold' if many else ' holds'} {_gib(room)} beside the reserve and work "
-                          f"buffers, the trunk, head and vision tower need {_gib(trunk)} and the cache "
-                          f"{_gib(cache)}; ")
-            else:
-                on_gpu = ""
-            out["why"] = (f"{out['quant']} does not fit{at}: {on_gpu}on the CPU the weights, the n-gram table and the "
-                          f"cache need {_gib(whole)}, the RAM has {_gib(ram - margin)} beside the {_gib(margin)} kept "
-                          "free for the OS")
-        if plan is None:
-            return
+        out["why"] = (f"this PC's memory does not hold {out['quant']} at {n} tokens: {_gib(out['ssd_bytes'])} of what "
+                      f"{_gib(whole)} needs is read from the drive as it is used (slower, and every token that reads "
+                      "it waits for the disk)")
     mode = plan["mode"]
-    if mode == "gpu+ram":
+    if mode == "gpu+ram" or (mode == "drive" and plan.get("hosted") == "gpu+ram"):
         ks = [g["experts_per_layer"] for g in plan["gpus"] if not g["unused"]]
         rest = f"the other {_gib(plan['ram']['experts'])} are read from RAM"
         if plan["ssd_bytes"]:
-            rest = (f"the other {_gib(plan['ram']['experts'] + plan['ssd_bytes'])} are read from RAM "
-                    f"({_gib(plan['ram']['experts'])}) and the SSD ({_gib(plan['ssd_bytes'])})")
+            rest = (f"the other {_gib(plan['ram']['experts'])} are read from RAM and {_gib(plan['ssd_bytes'])} "
+                    "from the drive")
         notes.append(f"{'/'.join(map(str, ks))} of {parts['n_expert']} experts per layer stay on the GPU"
                      f"{'s' if len(ks) > 1 else ''}; {rest}")
+    if plan["cache_in_ram"]:
+        notes.append(f"the cache of {plan['context']} tokens ({_gib(plan['cache_in_ram'])}) lives in RAM, as it may "
+                     f"from {KV_RAM_MIN // 1024}K up: the VRAM it frees is the experts'")
     if mode == "cpu" and hw["gpus"]:
         many = len(hw["gpus"]) > 1
         what = "the trunk" if trunk > room else f"the trunk with the cache of {plan['context']} tokens"
         notes.append(f"the GPU{'s' if many else ''} cannot hold {what}: its non-expert weights, the head and the "
                      f"vision tower take {_gib(trunk)} before any cache, the GPU{'s have' if many else ' has'} "
                      f"{_gib(room)} beside the reserve and work buffers; the model runs on the CPU")
-    if mode != "cpu":
+    if mode == "drive" and hw["gpus"]:
+        notes.append(f"an integrated-memory PC: its budget is min(the GPU's free memory, the RAM free less "
+                     f"{_gib(apu_margin(hw['ram_gib']))}), one copy of the experts"
+                     if hw["unified"] else
+                     f"the drive holds what neither the GPUs ({_gib(room)} beside their reserves) nor the RAM "
+                     f"({_gib(int(hw['ram_gib'] * GIB) - ram_margin(hw['ram_gib']))}) hold")
+    if mode == "unified":
+        notes.append(f"an integrated-memory PC: its budget is min(the GPU's free memory, the RAM free less "
+                     f"{_gib(apu_margin(hw['ram_gib']))}), with one copy of the experts in it")
+    if mode != "cpu" and plan["ram"]["engram"] >= parts["engram"]:
         notes.append(f"the n-gram table ({_gib(parts['engram'])}) stays in RAM: 16 of its rows are read per token")
+    elif mode != "cpu":
+        notes.append(f"the n-gram table ({_gib(parts['engram'])}) is larger than the RAM: "
+                     f"{_gib(plan['ram']['engram'])} of it stay there, the rest is read from the drive as it is used")
     if out["max_context"] >= MAX_CONTEXT:
         notes.append("the full trained context (1M) fits")
 
 
-def suggest(hw: dict, *, parallel: int = 1, kv="f16", mtp: str = "main", vision: bool = True, table=None,
+def suggest(hw: dict, *, parallel: int = 1, kv=DEFAULT_KV, mtp: str = "main", vision: bool = True, table=None,
             floor: int = CONTEXT_FLOOR) -> dict:
     """The quant the setup suggests (D7), with its placement:
       1. the largest quant from UD-Q4_K_XL up (BF16 left out: NOT_SUGGESTED) whose main file fits the GPUs with room
@@ -754,9 +881,11 @@ def suggest(hw: dict, *, parallel: int = 1, kv="f16", mtp: str = "main", vision:
       3. else UD-Q4_K_XL with part of the experts in RAM, at 32K (a small GPU with enough RAM);
       4. else the largest smaller quant whole on the GPUs at 32K or more, else with experts in RAM at 32K;
       5. else (no GPU, or none that holds the trunk) the CPU: UD-Q4_K_XL if the RAM holds it at 32K or more, else
-         the largest smaller quant that does.
-    Returns {"quant", "context", "mode", "rule", "why", "floor", "floor_why", "plan"}; quant None when nothing
-    fits."""
+         the largest smaller quant that does;
+      6. else the largest that runs on the CPU at the smallest context the menu offers (8K);
+      7. else UD-Q4_K_XL in "drive" mode (never refused as too big, owner 4 Dec 2026: slower).
+    Returns {"quant", "context", "mode", "rule", "why", "floor", "floor_why", "plan"}; quant None only when the table
+    lists no quant."""
     table = table or load_table()
     opts = _opts(parallel, kv, mtp, vision)
     q_all = [q for q in reversed(quants(table)) if q not in NOT_SUGGESTED]
@@ -810,14 +939,26 @@ def suggest(hw: dict, *, parallel: int = 1, kv="f16", mtp: str = "main", vision:
                 pick = (q, _step(m), 5, f"{why}: the model runs on the CPU from RAM"
                         + ("" if q == QUALITY_FLOOR else f" ({QUALITY_FLOOR} does not fit)"))
                 break
-    if pick is None:
-        plan = fit(hw, QUALITY_FLOOR, parallel=parallel, kv=kv, mtp=mtp, vision=vision, table=table)
-        return {"quant": None, "context": 0, "mode": None, "rule": 0, "floor": floor, "floor_why": CONTEXT_FLOOR_WHY,
-                "plan": plan, "why": "no quant fits this PC: " + (plan["why"] or "not even the smallest at 32K")}
-    q, ctx, rule, why = pick
-    plan = fit(hw, q, ctx, parallel=parallel, kv=kv, mtp=mtp, vision=vision, table=table)
-    return {"quant": q, "context": ctx, "mode": plan["mode"], "rule": rule, "why": why, "floor": floor,
-            "floor_why": CONTEXT_FLOOR_WHY, "plan": plan}
+    if pick is None and not hw["unified"]:      # the smallest context the menu offers, on the CPU
+        for q in [QUALITY_FLOOR] + lower:
+            m = _max_context(model(q), hw, "cpu", opts)
+            if m >= CONTEXTS[0]:
+                pick = (q, _step(m), 6, f"the RAM holds {q} only up to {_step(m) // 1024}K: the model runs on the "
+                        "CPU from RAM at that context")
+                break
+    if pick is not None:
+        q, ctx, rule, why = pick
+        plan = fit(hw, q, ctx, parallel=parallel, kv=kv, mtp=mtp, vision=vision, table=table)
+        if plan["mode"] != "drive":
+            return {"quant": q, "context": ctx, "mode": plan["mode"], "rule": rule, "why": why, "floor": floor,
+                    "floor_why": CONTEXT_FLOOR_WHY, "plan": plan}
+    # nothing fits in the memory: the drive (never refused as too big, owner 4 Dec 2026).  The smallest quant is the
+    # fastest there - the drive reads it as it goes
+    quant = quants(table)[0]
+    plan = fit(hw, quant, DEFAULT_CONTEXT, parallel=parallel, kv=kv, mtp=mtp, vision=vision, table=table)
+    return {"quant": quant, "context": plan["context"], "mode": plan["mode"], "rule": 7, "floor": floor,
+            "floor_why": CONTEXT_FLOOR_WHY, "plan": plan,
+            "why": f"the memory does not hold it: {quant} runs from the drive, slower"}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -842,16 +983,19 @@ def describe(plan: dict) -> list:
     head = f"{plan['quant']}: main file {plan['main_file_bytes'] / 1e9:.2f} GB, n-gram table " \
            f"{plan['engram_bytes'] / 1e9:.2f} GB"
     if not plan["mode"]:
-        return [head, f"  does not fit: {plan['why']}"]
+        return [head, f"  not placed: {plan['why']}"]
     where = {"gpu": "every weight on the GPUs", "gpu+ram": "experts partly in RAM", "unified": "one unified pool",
-             "cpu": "on the CPU"}[plan["mode"]]
-    largest = f"largest that fits: {plan['max_context']}" if plan["max_context"] else "none fits without the SSD"
-    lines.append(f"{head}; {where}, context {plan['context']} ({largest})")
+             "cpu": "on the CPU", "drive": "the rest read from the drive"}[plan["mode"]]
+    largest = f"largest that fits: {plan['max_context']}" if plan["max_context"] else "none fits without the drive"
+    lines.append(f"{head}; {plan['mode_name']} ({where}), context {plan['context']} ({largest})")
+    if plan["speed"]:
+        lines.append(f"  speed: {plan['speed']}")
     if c:
         lines.append(f"  cache: {c['per_token'] / 1024:.2f} KiB per token, {c['per_sequence'] / MIB:.2f} MiB per "
                      f"sequence; {_gib(c['total'])} at {c['n_ctx']} (KV {_gib(c['kv'])}, indexer "
                      f"{_gib(c['indexer'])}, state {_gib(c['recurrent'])} with {RESTORE_POINTS} restore points per "
-                     f"sequence, MTP {_gib(c['mtp'])}; llama.cpp would keep {_gib(c['llama_cpp_total'])})")
+                     f"sequence, MTP {_gib(c['mtp'])}; llama.cpp would keep {_gib(c['llama_cpp_total'])}"
+                     + (f"; {_gib(plan['cache_in_ram'])} of it in RAM)" if plan.get("cache_in_ram") else ")"))
     for g in plan["gpus"]:
         if g.get("unused"):
             lines.append(f"  GPU {g['index']} ({g['vendor']}, {g['vram_gib']:g} GiB): not used, no room beside its "
@@ -865,14 +1009,29 @@ def describe(plan: dict) -> list:
     r = plan["ram"]
     if r:
         items = ", ".join(f"{_RAM_LABELS.get(k, k.replace('_', ' '))} {_gib(v)}" for k, v in r.items()
-                          if k not in ("used", "free", "total", "pool") and v)
+                          if k not in ("used", "free", "total", "pool", "budget") and v)
         lines.append(f"  RAM ({r['total'] / GIB:g} GiB): {items}; free {_gib(r['free'])}")
     if plan["ssd_bytes"]:
-        lines.append(f"  SSD: {_gib(plan['ssd_bytes'])} of experts would be read from the SSD")
+        lines.append(f"  drive: {_gib(plan['ssd_bytes'])} read from the drive as they are used")
     lines += [f"  note: {n}" for n in plan["notes"]]
-    if plan["why"] and plan["mode"]:
+    if plan["why"]:
         lines.append(f"  {plan['why']}")
     return lines
+
+
+def context_rows(hw: dict, quant: str, contexts=None, *, parallel: int = 1, kv=DEFAULT_KV, mtp: str = "main",
+                 vision: bool = True, table=None) -> list:
+    """One row a context of the menu (the setup's and the Models page's): the context, the bytes its cache needs,
+    and the placement's mode, mode_name and speed - so the menu shows the memory each context asks for and a quant is
+    never called too big (owner, 4 Dec 2026)."""
+    rows = []
+    for n in (contexts or CONTEXTS):
+        p = fit(hw, quant, n, parallel=parallel, kv=kv, mtp=mtp, vision=vision, table=table)
+        rows.append({"context": n, "cache_bytes": p["cache"]["total"] if p["cache"] else 0,
+                     "cache_per_token": p["cache"]["per_token"] if p["cache"] else 0,
+                     "mode": p["mode"], "mode_name": p["mode_name"], "speed": p["speed"], "fits": p["fits"],
+                     "ssd_bytes": p["ssd_bytes"]})
+    return rows
 
 
 def main(argv=None) -> int:
@@ -887,7 +1046,8 @@ def main(argv=None) -> int:
     ap.add_argument("--gguf", help="a GGUF file (any shard of a split one), read with the header reader")
     ap.add_argument("--context", type=int, help="the context to plan (default: the planner picks it)")
     ap.add_argument("--parallel", type=int, default=1, help="sequences served at once")
-    ap.add_argument("--kv", default="f16", help="cache types: f16, q8_0, q4_0, k8v4, K/V ... (default f16)")
+    ap.add_argument("--kv", default=DEFAULT_KV, help="cache types: q8_0 (int8, the default), f16, q4_0, k8v4, "
+                                                    "K/V ...")
     ap.add_argument("--mtp", default="main", choices=("main", "file", "off"),
                     help="MTP drafting from the main file's block (D8), the separate Q8_0 file, or off")
     ap.add_argument("--no-vision", action="store_true", help="leave the vision tower (mmproj-F16) out")
@@ -902,13 +1062,14 @@ def main(argv=None) -> int:
         kw = {"parallel": a.parallel, "kv": a.kv, "mtp": a.mtp, "vision": not a.no_vision, "table": table}
         if a.quant or a.gguf:
             result = fit(hw, a.gguf or a.quant, a.context, **kw)
-            ok = result["fits"]
+            ok = result["runs"]
             text = describe(result)
         else:
             result = suggest(hw, **kw)
             ok = result["quant"] is not None
-            text = ([f"suggested: {result['quant']} at {result['context']} (rule {result['rule']}: {result['why']})"]
-                    if ok else [f"nothing to suggest: {result['why']}"]) + describe(result["plan"])
+            text = ([f"suggested: {result['quant']} at {result['context']} ({result['mode']}, rule {result['rule']}: "
+                     f"{result['why']})"] if ok else [f"nothing to suggest: {result['why']}"]) + \
+                describe(result["plan"])
     except (ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

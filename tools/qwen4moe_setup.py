@@ -16,8 +16,12 @@ test_setup_qwen4moe.py):
   - the options: another engram table instead of the quant's own last file (loaded with --ple; the quant's own table
     file is then not downloaded), the MTP block built into every main file (the default, plan D8) or the Q8_0 MTP
     file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
-  - the quant suggested for a PC (plan D7), the disk space a download needs, the groups maya.py's offer_download
-    downloads (one a folder of the repo), the tokenizer (serve/qwen4_tokenizer.py) and the config's arguments;
+  - the quant suggested for a PC (plan D7), how a quant runs there (the fit planner's verdict: resident, hybrid,
+    unified memory or drive - a quant is never refused as too big, it runs from the drive, slower - with the cache's
+    memory at each context of the menu, 8K to the native 1M at 128K by default), the Q8_0 cache by default with F16
+    the option (owner, 4 Dec 2026), an integrated-memory PC's budget, the disk space a download needs, the groups
+    maya.py's offer_download downloads (one a folder of the repo), the tokenizer (serve/qwen4_tokenizer.py) and the
+    config's arguments;
   - the calibration store (tools/qwen4moe_cal.py, src/qwen4moe/q4_cal.h): its path in the model folder, what this PC
     measured for the file (cal_summary, for the setup's output), and the expert profile a backend learned beside it -
     the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again.
@@ -118,10 +122,17 @@ SUGGESTED_TOP = "UD-Q8_K_XL"              # (the largest the setup suggests, and
 # the room beside the main file in the GPUs' memory at the default context (plan D7's starting points: one V100 32 GB
 # takes UD-Q4_K_XL, 24.7 GB, not UD-Q5_K_S, 25.9 GB), and what each further 32K tokens of context adds - until the
 # fit planner (tools/qwen4moe_fit.py) and Step 9's measurements replace them
-ROOM_GB, ROOM_GB_PER_32K = 6.5, 0.5
+ROOM_GB = 5.8                             # runtime, work buffers and the vision tower's room beside the main file
+KV_PER_32K = {"f16": 0.71, "q8": 0.39}    # GiB a 32K context's cache takes (GPU_DESIGN 2.5: 22.7 / 12.3 KB a token)
+CONTEXT_FLOOR = 262144                    # (plan D7: the quant suggested leaves room for a 256K context)
 RAM_HEADROOM_GB = 6.0                     # (the RAM left to the OS when experts are kept in RAM)
-CONTEXTS = (8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-DEFAULT_CONTEXT = 32768                   # (the engine's own default: min(32768, the trained 1M))
+APU_RAM_SHARE = 0.08                      # an integrated-memory PC keeps max(8 GiB, 8% of the RAM) (owner, 4 Dec 2026)
+# (owner, 4 Dec 2026: the context menu - 8K to the model's native 1M - with 128K the default)
+CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
+DEFAULT_CONTEXT = 131072
+# (owner, 4 Dec 2026: int8 / Q8_0 rows are the default cache for qwen4moe; F16 stays the option)
+DEFAULT_KV = "q8"
+KV_CHOICES = ("q8", "f16")
 # sampling and effort when tools/maya_quants.py has none for the family: Qwen/Qwen4-35B-A3B's card, thinking mode
 # (temperature 1.0, top_p 0.95, top_k 20, min_p 0); the template's default effort, high
 DEFAULTS = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}, "high")
@@ -355,23 +366,200 @@ def download_gb(man: dict, name: str) -> float | None:
 
 
 # ---------------------------------------------------------------------------------------------------- choices
-def room_gb(ctx: int) -> float:
-    """The GPU memory the context and the engine's buffers take beside the main file (D7's room)."""
-    return ROOM_GB + ROOM_GB_PER_32K * max(0, int(ctx) - DEFAULT_CONTEXT) / 32768
+def kv_of(value, prev=None) -> str:
+    """The cache format a setup runs and writes: "q8" (int8 / Q8_0 rows, the default - owner, 4 Dec 2026) or "f16"
+    (the option).  None: `prev`, else the default."""
+    v = str(value if value not in (None, "") else (prev or DEFAULT_KV)).lower()
+    if v in ("q8", "q8_0", "int8", "8bit", "8-bit"):
+        return "q8"
+    if v in ("f16", "fp16", "half"):
+        return "f16"
+    raise Refused(f"the cache's format {value!r}: Q8 (int8, the default) or F16",
+                  "Q8 is smaller (about half the memory of F16), F16 the sharper one")
 
 
-def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT) -> str | None:
+def kv_in_args(args, default: str = DEFAULT_KV) -> str:
+    """The cache format a config's arguments say (--kv: "q8" - int8, Q8_0 - or "f16"), else the default."""
+    a = [str(x) for x in args or []]
+    return kv_of(a[a.index("--kv") + 1], default) if "--kv" in a[:-1] else kv_of(default)
+
+
+def room_gb(ctx: int, kv: str = DEFAULT_KV) -> float:
+    """The GPU memory the context and the engine's buffers take beside the main file (D7's room): the cache grows with
+    the context, 0.71 GiB a 32K in F16 rows and 0.39 in Q8_0 (GPU_DESIGN 2.5)."""
+    return ROOM_GB + KV_PER_32K[kv_of(kv)] * max(1, int(ctx)) / 32768
+
+
+def apu_margin_gb(ram_gb: float) -> float:
+    """What an integrated-memory PC keeps for the OS and the other programs: max(8 GiB, 8% of the RAM)
+    (owner, 4 Dec 2026)."""
+    return max(8.0, APU_RAM_SHARE * float(ram_gb or 0))
+
+
+def apu_budget_gb(gpu_free_gb, ram_gb: float) -> float:
+    """An integrated-memory PC's budget (owner, 4 Dec 2026): min(the GPU's free memory, the RAM free less
+    max(8 GiB, 8% of the RAM)) - one pool, and one copy of the experts in it."""
+    return max(0.0, min(float(gpu_free_gb or 0), float(ram_gb or 0) - apu_margin_gb(ram_gb)))
+
+
+def hw_of(vrams, ram_gb: float, unified: bool = False):
+    """The fit planner's hardware record (tools/qwen4moe_fit.py) from the figures the setup has: each GPU's free
+    memory and the RAM - no second reserve taken (ling_memory and apu_budget_gb already took it)."""
+    import qwen4moe_fit as QF
+    gpus = [{"vram_gib": max(float(v or 0), 0.0), "vendor": "amd" if unified else "nvidia", "reserve_mib": 0,
+             "name": ""} for v in (vrams or [])]
+    return QF.make_hw(gpus, ram_gb, unified=unified, os_name="linux", reserve_mib=0)
+
+
+def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parallel: int = 1, table=None) -> int:
+    """The cache a context of ctx tokens asks for, bytes: 10 attention layers x 2 KV heads x 256 x 2 (K and V) x the
+    format, the indexer's keys and the fixed DeltaNet state, plus the MTP layer's cache (docs/qwen4moe/GPU_DESIGN.md
+    2.5, the CPU backend's count) - from the fit planner, which counts them layer by layer."""
+    import qwen4moe_fit as QF
+    try:
+        g = (QF.load_model(quant, table) if quant else
+             {"geometry": (QF.load_table(table) if table else QF.load_table())["geometry"]})["geometry"]
+        return QF.engine_cache_bytes(g, int(ctx), max(1, int(parallel)), kv_of(kv))["total"]
+    except (ValueError, OSError, KeyError):
+        return int(KV_PER_32K[kv_of(kv)] * (1 << 30) * max(1, int(ctx)) / 32768) + 66 * (1 << 20)
+
+
+def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unified: bool = False,
+                ram_total_gb: float | None = None, parallel: int = 1, table=None) -> dict:
+    """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
+    resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
+    that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
+    the disk).  unified: an integrated-memory PC, whose budget is apu_budget_gb.  Returns {"mode", "mode_name",
+    "speed", "cache_bytes", "cache_gb", "ssd_gb", "line", "fits", "runs", "quant"}."""
+    import qwen4moe_fit as QF
+    name = name_of(key) or str(key)
+    if unified:
+        budget = apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]),
+                               float(ram_total_gb if ram_total_gb is not None else ram_gb))
+        hw = hw_of([budget], budget, unified=True)
+        hw["ram_gib"] = float(ram_total_gb if ram_total_gb is not None else ram_gb)
+    else:
+        hw = hw_of(vrams, ram_gb)
+    try:
+        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=table)
+    except (ValueError, OSError) as e:      # (a GGUF of the user's own: the planner has no table row for it)
+        cache = cache_bytes(ctx, kv, None, parallel, table)
+        return {"quant": name, "mode": None, "mode_name": None, "speed": "", "cache_bytes": cache,
+                "cache_gb": cache / 1e9, "ssd_gb": 0.0, "fits": None, "runs": None, "line": "", "why": str(e)}
+    cache = p["cache"]["total"] if p["cache"] else 0
+    line = f"{p['mode_name']}, {p['speed']}"
+    return {"quant": p["quant"], "mode": p["mode"], "mode_name": p["mode_name"], "speed": p["speed"],
+            "cache_bytes": cache, "cache_gb": cache / 1e9, "ssd_gb": p["ssd_bytes"] / 1e9, "fits": p["fits"],
+            "runs": p["runs"], "line": line, "why": p["why"], "plan": p}
+
+
+def context_note(vrams, ram_gb: float, key, ctx: int, kv: str = DEFAULT_KV, unified: bool = False,
+                 ram_total_gb: float | None = None, parallel: int = 1, table=None) -> str:
+    """The context menu's note for one context: the memory its cache needs, and how the quant runs there (the mode's
+    name) where a quant is known - "1.82 GB cache" for a GGUF of the user's own, which has no table row to plan with
+    (review, 4 Dec 2026: the note used to end ", None")."""
+    v = fit_verdict(key, vrams, ram_gb, ctx, kv, unified, ram_total_gb, parallel=parallel, table=table)
+    gb, mode = v["cache_gb"], v["mode_name"]
+    return f"{gb:.2f} GB cache, {mode}" if gb and mode else f"{gb:.2f} GB cache" if gb else (mode or "")
+
+
+def context_notes(vrams, ram_gb: float, key=None, kv: str = DEFAULT_KV, unified: bool = False,
+                  ram_total_gb: float | None = None, table=None) -> dict:
+    """The context menu's note for each context: the memory its cache needs and how the quant runs there (context_note)
+    - owner, 4 Dec 2026."""
+    return {n: context_note(vrams, ram_gb, key, n, kv, unified, ram_total_gb, table=table) for n in CONTEXTS}
+
+
+def page_data(cfg: dict, fam: str, cur: dict, picked, machine_gpus, ram_gb, apu_gib=None) -> dict:
+    """The Models page's Qwen4 figures for a config - {"qwen4moe_kv_bytes" (the cache's bytes a context token, by
+    format), "qwen4moe_fit" (at each context the page offers, how the model runs there: the mode's name and its speed
+    note - owner, 4 Dec 2026)} - and {} for a config of any other family, so serve/models.py asks Qwen4's own module
+    without a branch of its own.  picked: the config's GPU indices; machine_gpus(backend): the PC's cards (serve/
+    models.py's); ram_gb(): this PC's RAM in GiB; apu_gib(cards): a unified-memory card's figure for the model
+    (maya.hy4_apu_gib, optional).  The PC's own backend is asked, not the engine's: maya-qwen4moe's CPU-only build
+    must not hide the card (review, 4 Dec 2026).  A quant is never shown as too big: "drive" says the experts are
+    read from the disk, slower."""
+    if fam != FAMILY:
+        return {}
+    import qwen4moe_fit as QF
+    back = str(cfg.get("backend") or "cuda").lower()   # (what Maya's setup would use on this PC)
+    cards = [g for g in machine_gpus(back) if g.get("index") in picked]
+    ram = float(ram_gb() or 0.0)
+    unified = any(QF.is_unified(g) for g in cards)
+    vrams = []
+    for g in cards:
+        if not QF.is_unified(g):
+            vrams.append(float(g.get("vram_gb") or 0))
+            continue
+        # (a unified card: the PC's one memory less the margin, inside the driver's limit - maya.hy4_apu_gib; its
+        #  sysfs carve-out, 0.5-2 GiB on a Strix Halo, is no figure for the model - review, 4 Dec 2026)
+        fig = float(apu_gib([g]) or 0.0) if apu_gib else 0.0
+        vrams.append(fig or apu_budget_gb(max(float(g.get("vram_gb") or 0), ram), ram))
+    vrams = vrams or [0.0] * len(picked)
+    ctxs = sorted({*CONTEXTS, int(cur.get("context") or 0)} - {0})
+    key = config_key(cfg)
+    fits = {}
+    for k in KV_CHOICES:
+        fits[k] = {}
+        for c in ctxs:
+            v = fit_verdict(key, vrams, ram, c, k, unified=unified, ram_total_gb=ram)
+            fits[k][str(c)] = {kk: v[kk] for kk in ("mode", "mode_name", "speed", "cache_gb", "fits", "runs")}
+    tab = QF.load_table()
+    rates = {k: QF.engine_cache_bytes(tab["geometry"], 4096, 1, k)["per_token"] for k in KV_CHOICES}
+    out = {"qwen4moe_kv_bytes": rates}
+    if key:                          # (a GGUF of the user's own: no table row to plan with, the page says nothing)
+        out["qwen4moe_fit"] = fits
+    return out
+
+
+def config_key(cfg: dict):
+    """The setup's key of a config's files (tools/maya_quants.py's config_key when Maya handed its table in), else the
+    installer record's own."""
+    q = _q()
+    if q is not None and hasattr(q, "config_key"):
+        return q.config_key(cfg)
+    return ((cfg.get("installer") or {}).get("qwen4moe_quant") or None)
+
+
+def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+              unified: bool = False, ram_total_gb: float | None = None) -> str | None:
     """Plan D7: the largest quant (up to UD-Q8_K_XL) whose main file fits the GPUs with room for the context; none
-    fits: UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it, else the largest they hold.  The
-    engram table stays in RAM (16 of its rows are read a token).  None: the manifest lists no quant."""
+    fits: UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it, else the largest they hold, else the
+    smallest the repo has (owner, 4 Dec 2026: a quant is never refused - it runs from the drive).  The engram table
+    stays in RAM (16 of its rows are read a token).  unified: an integrated-memory PC - the budget is
+    apu_budget_gb(the GPU's share, the RAM), one copy of the experts.  None: the manifest lists no quant."""
     names = [n for n in listed(man) if QUANT_NAMES.index(n) <= QUANT_NAMES.index(SUGGESTED_TOP)]
     if not names:
         return None
-    gpu = sum(float(v or 0) for v in vrams) - room_gb(ctx)
+    try:
+        import qwen4moe_fit as QF
+    except (ImportError, OSError):
+        QF = None
+    if QF is not None:
+        # the fit planner settles it layer by layer (cache, vision, MTP, the n-gram table in RAM); its own table must
+        # know every quant the manifest lists, else the room arithmetic below stands
+        try:
+            t = QF.load_table()
+            if all(n in t["quants"] for n in names):
+                hw = hw_of([apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]), ram_total_gb or ram_gb)]
+                           if unified else vrams,
+                           (ram_total_gb or ram_gb) if unified else ram_gb, unified=unified)
+                best = QF.suggest(hw, kv=kv_of(kv), table=t)   # (its floor: room for a 256K context, D7)
+                if best["quant"] in names:
+                    return best["quant"]
+        except (ValueError, OSError, KeyError):
+            pass
+    if unified:
+        budget = apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]),
+                               float(ram_total_gb if ram_total_gb is not None else ram_gb))
+        gpu = budget - room_gb(ctx, kv)
+        both = gpu
+    else:
+        gpu = sum(float(v or 0) for v in vrams) - room_gb(ctx, kv)
+        both = gpu + max(0.0, float(ram_gb or 0) - RAM_HEADROOM_GB)
     fits = [n for n in names if main_gb(man, n) <= gpu]
     if fits:
         return fits[-1]
-    both = gpu + max(0.0, float(ram_gb or 0) - RAM_HEADROOM_GB)
     if DEFAULT_QUANT in names and main_gb(man, DEFAULT_QUANT) <= both:
         return DEFAULT_QUANT
     held = [n for n in names if main_gb(man, n) <= both]
@@ -595,7 +783,7 @@ def engine_args(first: Path, ctx: int, kv: str, gpus: int, drafting: str, cal_fi
     config's), the reserve, drafting, the options' files, the calibration store, and the expert profile - the one a
     backend learned beside the store first, the shipped starting one otherwise."""
     args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
-            "--kv", "q8" if str(kv).lower() in ("q8", "q8_0") else "f16"]
+            "--kv", kv_of(kv)]
     if backend and backend != "cpu":
         args += ["--backend", backend]
     if gpus > 1:

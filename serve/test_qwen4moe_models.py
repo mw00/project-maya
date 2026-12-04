@@ -157,7 +157,7 @@ class Reading(Base):
         _, cfg = setup_config(self.root, self.models)
         self.assertIs(M.qwen4moe_has_mtp(cfg), True)
         c = M.choices(cfg)
-        self.assertEqual((c["draft"], c["images"], c["kv"]), (["auto", "mtp", "none"], False, ["f16", "q8"]))
+        self.assertEqual((c["draft"], c["images"], c["kv"]), (["auto", "mtp", "none"], False, ["q8", "f16"]))
         self.assertEqual(c["ablate"], {"available": False,                    # (its GPU backends do not steer yet)
                                        "why": "not on this backend yet (maya-qwen4moe's CPU backend projects a "
                                               "direction; its GPU backends do not)"})
@@ -261,7 +261,7 @@ class Writing(Base):
         with self.assertRaisesRegex(ValueError, "text only"):
             M.apply(cfg, {"images": True})
         M.apply(cfg, {"parallel": 1, "images": False})                     # (what it is: fine)
-        with self.assertRaisesRegex(ValueError, "KV cache: F16 or Q8"):
+        with self.assertRaisesRegex(ValueError, "KV cache: Q8 \\(int8, the default\\) or F16"):
             M.apply(cfg, {"kv": "fp8"})
         for key, bad in (("reserve_gb", 65), ("prefill_chunk", 8), ("cpu_threads", 0)):
             with self.assertRaises(ValueError, msg=key):

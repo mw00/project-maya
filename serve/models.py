@@ -39,6 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import maya_names  # noqa: E402  (tools/) a setting under either of its names
 import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
+import qwen4moe_setup as Q4S  # noqa: E402  (tools/) Qwen4-35B-A3B's own: its page figures, no family branch here
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa): what its engine serves today
 
 SWITCH_FILE = ".maya-switch.json"           # the server's note to maya.py: start this config next (a switch)
@@ -64,8 +65,8 @@ CONTEXT_TESTED_DEFAULT = 262144
 # Qwen4-35B-A3B (maya-qwen4moe): the contexts offered - the setup's choices (tools/qwen4moe_setup.py CONTEXTS), up to
 # its 1M reach (past CONTEXT_TESTED the page says untested) - its --kv, its settings, and what its engine does not
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
-QWEN4MOE_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
-QWEN4MOE_KV = ("f16", "q8")
+QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
+QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
 QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
 QWEN4MOE_OFF = {"parallel": 1, "images": False}
 QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
@@ -670,8 +671,12 @@ def settings_of(cfg: dict) -> dict:
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "qwen4moe":                      # (maya-qwen4moe's own defaults where the config names none)
+        # (int8 / Q8_0 rows are the default the setup writes - owner, 4 Dec 2026; F16 stays the option.  A config
+        #  without --kv runs the engine's own F16 (src/qwen4moe/q4_main.cpp:258), so the page shows F16 there
+        #  instead of claiming the setup's default - review, 4 Dec 2026)
         kv = str(flag(args, "--kv", "f16")).lower()
-        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv="f16" if kv in ("f16", "fp16") else kv,
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv=kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -874,10 +879,11 @@ def apply(cfg: dict, settings: dict) -> dict:
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
-        kv = str(s.get("kv") or "f16").lower()
-        if kv not in ("f16", "fp16", "q8"):
-            raise ValueError("KV cache: F16 or Q8")
-        args = set_flag(args, "--kv", "q8" if kv == "q8" else "f16") if kv == "q8" or "--kv" in args else args
+        kv = str(s.get("kv") or "f16").lower()         # (no setting: the engine's own F16 - settings_of's figure)
+        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
+            raise ValueError("KV cache: Q8 (int8, the default) or F16")
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        args = set_flag(args, "--kv", kv) if kv == "q8" or "--kv" in args else args
         shown = "none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args)   # (as settings_of shows it)
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:
@@ -1331,6 +1337,10 @@ def describe(path: Path, running: str | None) -> dict:
         own.update(ling_fit={kv: {str(c): LINGF.plan(vrams, c, kv, gguf_gib=gguf_gib) for c in ctxs}
                              for kv in LINGF.KV_BYTES},
                    ling_kv_bytes=LINGF.KV_BYTES)
+    # (Qwen4-35B-A3B: the page's fit figures at each context it offers - Qwen4's own module works them out, and
+    #  answers nothing for every other family; a unified card's figure is the setup's, not the sysfs carve-out;
+    #  owner, 4 Dec 2026)
+    own.update(Q4S.page_data(cfg, family(cfg), cur, gpus_of(cfg) or [0], machine_gpus, hy4_ram_gb, apu_gpu_gib))
     return {**own, "file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
@@ -1383,6 +1393,19 @@ def hy4_ram_gb() -> float | None:
             sys.path.insert(0, root)
         import maya                                    # (the setup's own reading; nothing runs on import)
         return float(maya.mem_gb()[0]) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def apu_gpu_gib(cards: list) -> float | None:
+    """A unified-memory GPU's memory for the model (maya.hy4_apu_gib: the PC's one memory less the margin kept free,
+    inside the driver's limit - not the card's sysfs carve-out), as the setup counts it; None where maya cannot say."""
+    try:
+        root = str(Path(__file__).resolve().parents[1])
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import maya                                    # (the setup's own count; nothing runs on import)
+        return float(maya.hy4_apu_gib([dict(g) for g in cards])) or None
     except Exception:  # noqa: BLE001
         return None
 
@@ -1720,10 +1743,18 @@ def machine_gpus(backend: str = "cuda") -> list:
         raw = SU.amd_gpus() if backend == "hip" else \
             [g for g in SU.intel_gpus() if g.get("discrete")] if backend == "intel" else SU.gpus()
         # (an AMD card keeps what says so: maya.py's hy4_usable_gib counts its memory another way - a unified-memory
-        #  APU's is the PC's)
-        found = [{"index": int(g["index"]), "name": g.get("name"), "vram_gb": g.get("vram_gb"),
-                  **({"arch": g.get("arch"), "vendor": "amd"} if backend == "hip" else
-                     {"arch": g["arch"]} if g.get("arch") else {})} for g in raw or []]
+        #  APU's is the PC's; a CUDA unified device - a DGX Spark, a Jetson - keeps the flag setup.py gives it, so
+        #  the page's fit counts it as one pool - review, 4 Dec 2026)
+        def card(g: dict) -> dict:
+            out = {"index": int(g["index"]), "name": g.get("name"), "vram_gb": g.get("vram_gb")}
+            if backend == "hip":
+                out.update(arch=g.get("arch"), vendor="amd")
+            elif g.get("arch"):
+                out["arch"] = g["arch"]
+            if g.get("unified_memory"):
+                out["unified_memory"] = True
+            return out
+        found = [card(g) for g in raw or []]
     except (ImportError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         found = []
     _gpu_cache[backend] = (now, found)
