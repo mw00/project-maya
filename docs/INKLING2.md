@@ -737,10 +737,17 @@ with a GGUF; `IK2_PART` stays off as with Mini's GGUF (whole experts); `IK2_CPU`
 (a note).  NVIDIA only (the EXL3 kernels are not in the AMD / Intel builds).  A prompt's experts run as one grouped
 launch a visit (the set kernels over every expert's rows, each row rotated once, `IK2_EXL3_GROUP=0`: an expert at a
 time) - on the offload path in batches as AMD's path does.  Measured, our own 4.0 bpw quant (11.4 GiB of experts, 8-bit
-head) against the UD-Q4_K_XL GGUF on the same build: an RTX 3090, a 16K prompt 2,868 against 2,180 tok/s (`--chunk 8192`:
-3,122 / 2,911), DSpark code / edit / tool 224 / 247 / 190 tok/s; one RTX 5060 Ti at a 262,144 context (the offload
-path, lane parity): 80 against 49 tok/s, prompts 1,456 against 1,149; wikitext-2 against exllamav3's own forward KL
-0.0030, the same top token 97.6%.
+head) against the UD-Q4_K_XL GGUF on the same build: an RTX 3090, a 16K prompt 2,920 against 2,180 tok/s (`--chunk 8192`:
+3,190 / 2,911), DSpark code / edit / tool / prose 239 / 245 / 240 / 145 tok/s at a 262,144 context with an FP8 cache
+(the GGUF 206 on code); one RTX 5060 Ti at a 262,144 context (the offload path, lane parity): 80 against 49 tok/s,
+prompts 1,456 against 1,149; wikitext-2 against exllamav3's own forward KL 0.0030, the same top token 97.6%.
+
+**The drafter's vocabulary** (NVIDIA, Inkling-2-Mini's GGUFs and EXL3 packs alike): the setup points `IK2_DRAFT_VOCAB`
+at `data/draft-vocab-ik2mini.bin` - the 32,768 tokens most used in source code, docs and wikitext
+(`IK2_DRAFT_VOCAB_N`) - and, on a planar Q8_0 head (Maya-L's, an EXL3 pack's), 4,096 rows more for the conversation's
+own other tokens as they come (`IK2_DRAFT_VOCAB_DYN`, 0: none): a draft step reads those rows of the head instead of
+all 200,058.  The answers are the model's own either way (the target checks every draft); on a 3090, code 223 -> 232
+tok/s on the EXL3 pack, 198 -> 206 on the GGUF.
 
 ## 9. A checkpoint of the same family as an inkling2 GGUF (a converter, not a model we ship)
 

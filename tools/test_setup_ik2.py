@@ -909,6 +909,14 @@ class Exl3Pack(unittest.TestCase):
             self.gguf(d / "c.gguf", [("general.architecture", "llama"), ("inkling2.exl3.codebook", 2)])
             self.assertFalse(maya.ik2_exl3_pack(d / "c.gguf"))
 
+    def test_setup_again_keeps_the_pack(self):
+        """A setup again of an EXL3 install (no --model, or --model inkling-2-mini) keeps the pack: no download."""
+        was = {"exe": "/b/maya-ik2", "args": ["--model", "/m/p.gguf"],
+               "installer": {"family": "ik2", "quant": "EXL3", "ik2_quant": Q.IK2_EXL3}}
+        with patch.object(maya, "ik2_whole", lambda m, at: False):
+            self.assertEqual(maya.ik2_quant_pick(args(), Path("/m"), was), Q.IK2_EXL3)
+            self.assertEqual(maya.ik2_quant_pick(args(ik2_quant=Q.IK2_QUANT), Path("/m"), was), Q.IK2_QUANT)
+
 
 if __name__ == "__main__":
     unittest.main()
