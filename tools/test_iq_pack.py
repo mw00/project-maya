@@ -136,17 +136,24 @@ class CompatibilityTests(unittest.TestCase):
             first, second, expected = bf16_split_fixture(root, mixed=True)
             self.assertEqual(iq_pack.index_standalone(first, root, iq_pack.Model(first), True, block_count=4), 0)
             _, rows = iq_pack.read_index(root / "index.txt")
-            with (root / "dense.bin").open("ab") as packed:
-                # Canonical Q8_0 S8 planes: bytes 129 decode to code +1, with one F32 scale per 32 weights.
-                for name in ("blk.3.attn_output.weight", "blk.0.ffn_down_shexp.weight"):
-                    cols, output_rows = map(int, rows[name][7:9])
-                    codes = bytes([129]) * (cols * output_rows)
-                    scales = struct.pack("<f", 0.125) * (cols * output_rows // 32)
-                    size = len(codes) + len(scales)
+            def write_canonical(name, bits=8, group=32, has_offset=False):
+                cols, output_rows = map(int, rows[name][7:9])
+                elements = cols * output_rows
+                codes = bytes([0x99 if bits == 4 else 129]) * (elements * bits // 8)
+                pairs = elements // group // 2
+                scales = struct.pack("<ff", 0.125, 0.25) * pairs
+                offsets = struct.pack("<ff", -0.5, 0.25) * pairs if has_offset else b""
+                size = len(codes) + len(scales) + len(offsets)
+                with (root / "dense.bin").open("ab") as packed:
                     rows[name] = [name, "0", "0", str(packed.tell()), str(size), "0", str(size),
-                                  str(cols), str(output_rows), "8", "-128", "32", "0", "0",
-                                  str(len(codes)), str(len(scales)), "0", "0", "0"]
-                    packed.write(codes + scales)
+                                  str(cols), str(output_rows), str(bits), str(-(1 << (bits - 1))), str(group),
+                                  "0", str(int(has_offset)), str(len(codes)), str(len(scales)), str(len(offsets)),
+                                  "0", "0"]
+                    packed.write(codes + scales + offsets)
+
+            shared_down = "blk.0.ffn_down_shexp.weight"
+            write_canonical("blk.3.attn_output.weight")
+            write_canonical(shared_down)
             iq_pack.write_index(root, rows.values(), first, len(expected), 0)
             for case, error in (
                 ("scalar", None),
@@ -161,6 +168,16 @@ class CompatibilityTests(unittest.TestCase):
                     self.assertEqual(result.returncode, int(error is not None), result.stderr)
                     if error:
                         self.assertIn(error, result.stderr)
+            for bits in (4, 8):
+                for group in (16, 8):
+                    with self.subTest(bits=bits, group=group):
+                        write_canonical(shared_down, bits, group, has_offset=True)
+                        iq_pack.write_index(root, rows.values(), first, len(expected), 0)
+                        result = subprocess.run([executable, root, first, second, "scalar"], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, int(group == 8), result.stderr)
+                        if group == 8:
+                            self.assertIn(f"{shared_down}: expected native projection or resident packed BF16 or valid scalar",
+                                          result.stderr)
 
     def test_native_mixed_and_bf16_residency_and_projection_parity(self):
         executable = os.environ.get("MAYA_NATIVE_DENSE_TEST")

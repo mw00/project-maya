@@ -62,7 +62,8 @@ bool canonical_projection(const WeightRef& w, ScalarActivation activation) {
     if (w.ne0 % block) return false;
     if (w.code_bits == 2) {
         if (q8k || group != 64 || w.code_bias != -1 || w.codebook_iq4nl || w.has_offset) return false;
-    } else if ((w.code_bits != 4 && w.code_bits != 8) || group % (q8k ? 16 : 4)) {
+    } else if ((w.code_bits != 4 && w.code_bits != 8) || group % 16) {
+        // The split GEMV uses one scale and offset for each lane's 16 weights.
         return false;
     }
     const uint64_t codes = (uint64_t) w.elements / (8 / w.code_bits);
