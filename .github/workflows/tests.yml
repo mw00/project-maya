@@ -103,6 +103,8 @@ jobs:
         env:
           Q4_CI_TEST: "1"
           Q4_CI_JOBS: "4"
+          # no llama-quantize here: the 15 quantised tiny copies are made and tested on the test PCs
+          Q4_TINY_OPTIONAL: "1"
         run: bash tools/qwen4/ci/build_backend.sh cpu - "$RUNNER_TEMP/build-q4"
       - name: Serve contract on the built engine
         if: ${{ !cancelled() && steps.build.outputs.engine != '' }}

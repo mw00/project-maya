@@ -139,9 +139,9 @@ export const GLM_KV_BYTES = 12288;   // GLM's attention cache per token (KV stre
 // Qwen4-35B-A3B's (maya-qwen4moe) attention cache a context token, from its GGUF's geometry: 10 attention layers (the
 // other 30 keep a fixed-size state), each 2 KV heads x 256 for K and for V, and the sparse attention's 128-wide indexer
 // key.  cpu: the CPU backend's - its only one today - which keeps them in FP32 whatever --kv says, with 16 bytes a
-// position for its cell (src/qwen4moe/q4_backend_cpu.cpp: 46,096); f16 / q8: a GPU backend's, estimated with the MTP
+// position for its cell and a quarter of a pooled key (src/qwen4moe/q4_backend_cpu.cpp: 47,376); f16 / q8: a GPU backend's, estimated with the MTP
 // layer's cache and the pooled keys, until the server sends the engine's own (the Models page's m.qwen4moe_kv_bytes)
-export const QWEN4MOE_KV_BYTES = {cpu: 46096, f16: 26048, q8: 15488};
+export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q4_backend_cpu.cpp kv_per_input (MTP off)
 // maya-qwen4moe computing on the CPU: its INFO's backend - none said, the CPU (its only backend until its GPU kernels)
 export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];

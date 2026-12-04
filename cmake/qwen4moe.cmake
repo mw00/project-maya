@@ -284,6 +284,8 @@ if(MAYA_QWEN4MOE)
 
   # tests: one executable per tests/qwen4moe/test_*.cpp, registered with CTest
   if(MAYA_BUILD_TESTS OR Q4_STANDALONE)
+    # (the top-level MAYA_QWEN4MOE_ONLY build returns before its own enable_testing(): register the tests here)
+    enable_testing()
     file(GLOB _q4_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/test_*.cpp")
     foreach(_t ${_q4_tests})
       get_filename_component(_n "${_t}" NAME_WE)
