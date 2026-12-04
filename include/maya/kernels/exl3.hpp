@@ -165,6 +165,9 @@ struct WinArgs {
     // part arrives while the device computes the experts); cpu_flag may be null (no CPU part)
     const unsigned* wait_ptr = nullptr;
     unsigned wait_val = 0;
+    int max_groups = 0;
+    bool do_experts = true;
+    bool do_combine = true;
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does
@@ -212,6 +215,12 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s);
 /// floats a row): an EXL3 matrix's rotated input rows, as the decode kernels rotate theirs.
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s);
+/// Pair of rotated input rows (gate & up) reading each scattered x[idx[r]] once.
+void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
+                       const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);
+/// Fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass.
+void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
+                             const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s);
 /// y[r][c] = H(y_r)[c] * svh[c] in place for r < nrows, c < ncols (each 128 values one block; ldy floats a row).
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s);
 /// The decoded W' alone, row-major [k][n] F16 bits (tests).

@@ -28,6 +28,13 @@ public:
     Lane& operator=(const Lane&) = delete;
     void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr);
     int threads() const;
+    /// only the first `workers` take part from now on (0 .. threads()), the others parked - asleep, out of the jobs:
+    /// the lane's size changed while it runs.  An item's work is the same whoever does it.  For a lane of a size asked
+    /// for (one of the default size keeps its measured reserve instead: nothing done)
+    void set_active(int workers);
+    int active() const;
+    /// the logical CPUs this process may run on (Linux: its mask as the first lane found it; elsewhere the system's)
+    static int cpus();
     int nodes() const;
     /// every worker asleep - no job for longer than the spin (between answers); false for a lane of no workers
     bool idle() const;
@@ -87,6 +94,9 @@ struct LoadWatch {
 /// The CPU time all programs and this process have used so far (microseconds, summed over the CPUs); false: not
 /// known on this system
 bool cpu_times(double& all_us, double& self_us);
+/// The same over the CPUs this process may run on (exact: each of them read - Linux under an affinity mask; else
+/// cpu_times' whole PC)
+bool cpu_times_own(double& all_us, double& self_us, bool& exact);
 
 /// A layer's routed experts in host memory: each role's tensor (the GGUF's stacked [n_exp][rows][row bytes]) and the
 /// layer's format (ds4's IqCpu: the types, the row bytes, the activations' types).

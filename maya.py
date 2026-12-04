@@ -906,8 +906,8 @@ def ik2_small(a) -> bool:
 
 
 def ik2_size(a) -> str:
-    """tools/ik2_fit.py's size of this setup's model: "small" or "mini"."""
-    return "small" if ik2_small(a) else "mini"
+    """tools/ik2_fit.py's size of this setup's model: "small", "small-iq1s" (Small's IQ1_S-mix) or "mini"."""
+    return Q.ik2_fit_size(getattr(a, "ik2_quant", None))
 
 
 def ik2_shown(a) -> str:
@@ -1053,6 +1053,8 @@ def rotational(path: Path) -> bool:
         return drive.isalpha() and S.out(
             ["powershell", "-NoProfile", "-Command", "Get-PhysicalDisk | Where-Object DeviceId -eq "
              f"(Get-Partition -DriveLetter {drive}).DiskNumber | Select-Object -ExpandProperty MediaType"]).strip() == "HDD"
+    if S.is_wsl():      # (WSL2's disks are virtual - its own a file on a Windows drive - and all say "rotational")
+        return False
     src = S.out(["findmnt", "-no", "SOURCE", "--target", str(existing(path))]).strip().split("[")[0]
     rota = S.out(["lsblk", "-ndo", "ROTA", src]).split() if src.startswith("/dev/") else []
     return bool(rota) and rota[0] == "1"
@@ -1149,7 +1151,7 @@ def fix_config_names(cfg: dict) -> bool:
 def select_build_backend(backend: str) -> None:
     """Separate build folders and stamps prevent reusing a binary from the other backend."""
     global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
-    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(backend, "build")
+    BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}.get(backend, "build")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
     MM3_EXE = BUILD / ("maya-mm3.exe" if WIN else "maya-mm3")
@@ -1353,7 +1355,14 @@ def first_run_backend() -> str:
         return "cuda"
     amd = S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()
     takes = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
-    return "hip" if any(g["arch"] in takes for g in amd) else "cuda"
+    if any(g["arch"] in takes for g in amd):
+        return "hip"
+    # (no NVIDIA card and no AMD one Maya runs on: a discrete Intel Arc card takes the Intel engine - a processor's own
+    #  Intel GPU does not, and the CUDA checks say what is missing as before)
+    try:
+        return "intel" if S.intel_verdict(S.intel_gpus())[0] else "cuda"
+    except Exception:  # noqa: BLE001 - no reading of the adapters: as before
+        return "cuda"
 
 
 THEROCK_INDEX = "https://repo.amd.com/rocm/whl-multi-arch/"   # AMD's ROCm for Windows: TheRock's pip wheels
@@ -1543,6 +1552,503 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
     return {"backend": "hip", "gpus": chosen, "archs": sorted({g["arch"] for g in chosen}), "rocm": str(root),
             "amd_found": usable,                       # (the build's archs: every installed model's GPUs - hip_archs_in_use)
             **({"rocm_bin": str(bindir)} if WIN else {})}
+
+
+# GLM-5.3-Flash on the Intel backend (experimental): one quant, the one run on an Arc card - text only, one
+# conversation, no drafting.  The engine never refuses to start there for memory: what does not fit in VRAM and RAM
+# is read from the drive (its own tiers), so the setup checks the disk only.
+INTEL_GLM_QUANT = "Maya-XS-IQ1_S"                  # (a MODELS key)
+INTEL_GLM_SHOWN = Q.shown("glm", INTEL_GLM_QUANT)
+INTEL_GLM_ID = Q.setup_id("glm", INTEL_GLM_QUANT)   # (what --model takes)
+INTEL_GLM_ENV = {"MAYA_GLM_NO_MTP": "1", "MAYA_GLM_NO_SPEC": "1",          # (no drafting on Intel yet)
+                 "MAYA_GLM_KDA_GRAPH": "0", "MAYA_GLM_DSA_FFN_GRAPH": "0"}   # (no captured graphs there)
+# (the Arc card through Level Zero, the programs the driver compiled kept between starts, its memory read: as
+#  Inkling's Intel config)
+INTEL_RUNTIME_ENV = {"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu", "SYCL_CACHE_PERSISTENT": "1", "ZES_ENABLE_SYSMAN": "1"}
+INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
+INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
+INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
+INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, and {INTEL_GLM_SHOWN} and {Q.shown('hy4', 'maya-xs')} "
+                     f"as experiments, only for now (a discrete Arc card, one GPU, text only): set it up with --model "
+                     f"{IK2_MODEL_NAME}, --model {INTEL_GLM_ID} or --model {Q.setup_id('hy4', 'maya-xs')}")
+
+
+def intel_glm_asked(a, family: str) -> bool:
+    """The Intel backend's GLM model was named: --model with GLM-5.3-Flash Maya-XS (model_option's key).  Any other
+    GLM quant, GGUF files of the user's own (--gguf-dir) and EXL3 folders are not run there yet."""
+    return family == "glm" and getattr(a, "model", None) == INTEL_GLM_QUANT and not getattr(a, "gguf_dir", None)
+
+
+def intel_glm_cfg(cfg: dict | None) -> bool:
+    """A config of GLM-5.3-Flash on the Intel backend."""
+    return bool(cfg) and cfg.get("backend") == "intel" and config_family(cfg) == "glm"
+
+
+def intel_model_dir(a) -> Path | None:
+    """The Intel setup's --model-dir: the folder that has (or gets) GLM-5.3-Flash's files.  None on every other
+    backend, and without the option (the models folder's own layout then: download_dir)."""
+    if getattr(a, "backend", None) != "intel" or not getattr(a, "model_dir", None):
+        return None
+    return Path(a.model_dir).expanduser().resolve()
+
+
+def choose_intel_model(a, prev: dict) -> str:
+    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer, as before), then
+    GLM-5.3-Flash Maya-XS (experimental there; the default where it was set up before)."""
+    rows = [(IK2_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time."),
+            (INTEL_GLM_SHOWN, "experimental on Intel",
+             f"{MODELS[INTEL_GLM_QUANT]['download_gb']:.0f} GB of files. What does not fit in the card's VRAM and "
+             "this PC's RAM is read from the drive, so it starts on any PC with the disk space - slower with less "
+             "RAM. Text only, one conversation at a time, no drafting yet.")]
+    was_glm = intel_glm_cfg(prev)
+    pick = choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, 1 if was_glm else 0, a.yes)
+    return INTEL_GLM_QUANT if pick == 1 else IK2
+
+
+INTEL_GLM_WSL_KEEP_GB = 8      # (RAM left to Windows in the WSL2 memory line's suggestion)
+
+
+def intel_glm_wsl(a, models: Path, quant: str) -> None:
+    """GLM-5.3-Flash on Intel under WSL2 (nothing anywhere else): the engine reads the experts that are in neither
+    VRAM nor RAM from the model's files on every token, so two things of WSL2 decide its speed there.
+    (1) Files on a Windows drive (/mnt/c ...) are read through WSL's file-sharing layer (~0.6 GB/s, against several
+    GB/s from the Linux disk): files given by --model-dir there are copied once to the models folder on the Linux
+    disk (asked; --yes copies) and used from it; a models folder on a Windows drive gets one line.
+    (2) WSL2 gives Linux half of the PC's RAM by default: one line with the setting that gives it more (the user's
+    own .wslconfig - the setup never writes it)."""
+    if not S.is_wsl():
+        return
+    m = glm_downloads()[quant]
+    shown = Q.shown("glm", quant)
+    src, dst = intel_model_dir(a), download_dir(models, quant)
+    if src is not None and S.wsl_windows_drive(src) and not S.wsl_windows_drive(dst) and src != dst.resolve():
+        shards = local_shards(m, src)
+        if shards and not any(file_incomplete(m, s) for s in shards):
+            size = sum(s.stat().st_size for s in shards)
+            there = [dst / s.name for s in shards]
+            if all(t.is_file() and t.stat().st_size == s.stat().st_size and not file_incomplete(m, t)
+                   for s, t in zip(shards, there)):
+                ok(f"{shown}: the copy on the Linux disk is used ({dst}), not the files on the Windows drive")
+                a.model_dir = str(dst)
+            else:
+                free = shutil.disk_usage(existing(dst)).free
+                if Path("/mnt/c").is_dir():        # (WSL's own disk is a file on a Windows drive, C: by default)
+                    free = min(free, shutil.disk_usage("/mnt/c").free)
+                gb = size / 1e9
+                if free / 1e9 < gb + INTEL_GLM_DISK_SPARE_GB:
+                    warn(f"{shown}'s files are on a Windows drive ({src}): Linux under WSL2 reads them several times "
+                         f"slower than its own disk, and there is no room to copy them there ({gb:.0f} GB and "
+                         f"{INTEL_GLM_DISK_SPARE_GB} GB to spare are needed, {free / 1e9:.0f} GB are free)")
+                elif choose("Copy the model to the Linux disk?",
+                            [f"{shown}'s files are on a Windows drive ({src}). Linux under WSL2 reads them through "
+                             "WSL's file sharing, several times slower than its own disk - and the engine reads "
+                             "from them while it answers."],
+                            [(f"Copy them to {dst} ({gb:.0f} GB, once)", None,
+                              "A few minutes. The files on the Windows drive stay; delete them yourself later."),
+                             ("Use them where they are", "slower", None)], 0, a.yes) == 0:
+                    wsl_copy_files(shards, dst)
+                    ok(f"{shown}: copied to {dst} - used from there")
+                    a.model_dir = str(dst)
+    elif S.wsl_windows_drive(intel_model_dir(a) or dst):
+        warn(f"the model's folder is on a Windows drive ({intel_model_dir(a) or dst}): Linux under WSL2 reads it "
+             f"several times slower than its own disk - for {shown}, use a folder in Linux: "
+             f"{ME} --setup --models-dir ~/maya-models")
+    host, vm = S.wsl_host_ram_gb(), mem_gb()[0]
+    size = m["download_gb"] / 1.073741824
+    want = int(min(host - INTEL_GLM_WSL_KEEP_GB, size + 16))
+    if host and vm and vm < size and want > vm + 4:
+        warn(f"WSL2 gives Linux {vm:.0f} GB of this PC's {host:.0f} GB of RAM, so more of {shown} is read from the "
+             f"drive while it answers. To give Linux more: on Windows, put the line memory={want}GB under [wsl2] "
+             "in %UserProfile%\\.wslconfig (create the file if needed), run 'wsl --shutdown', then start Maya again")
+
+
+def wsl_copy_files(files: list, dst: Path, threads: int = 8, block: int = 16 << 20) -> None:
+    """Copies `files` into `dst` with several reads at once (WSL's file sharing serves one read at a time slowly),
+    each file under a .part name until whole.  Written past the page cache where the disk allows it (O_DIRECT), and
+    the source's pages dropped: the copy does not fill the VM's memory, which is the model's RAM tier later.  An
+    error leaves no whole-looking file."""
+    import mmap
+    import threading
+    block = max(4096, block & ~4095)
+    dst.mkdir(parents=True, exist_ok=True)
+    total = sum(f.stat().st_size for f in files) or 1
+    done = [0]
+    lock = threading.Lock()
+    for f in files:
+        part = dst / (f.name + ".part")
+        n = f.stat().st_size
+        si = os.open(f, os.O_RDONLY)
+        direct = getattr(os, "O_DIRECT", 0)
+        try:
+            so = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | direct, 0o644)
+        except OSError:                                # (a file system without O_DIRECT: through the page cache)
+            direct = 0
+            so = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        errs = []
+        try:
+            nxt = [0]
+
+            def work():
+                buf = mmap.mmap(-1, block)              # (page-aligned: what O_DIRECT needs)
+                try:
+                    while True:
+                        with lock:
+                            off = nxt[0]
+                            nxt[0] += block
+                        if off >= n or errs:
+                            return
+                        want = min(block, n - off)
+                        view = memoryview(buf)[:want]
+                        got = 0
+                        while got < want:
+                            r = os.preadv(si, [view[got:]], off + got)
+                            if r <= 0:
+                                raise OSError(f"{f}: short read at {off + got}")
+                            got += r
+                        # (O_DIRECT writes whole 4 KiB pages: the last block padded, the file cut to size after)
+                        out_len = (want + 4095) & ~4095 if direct else want
+                        if out_len > want:
+                            buf[want:out_len] = bytes(out_len - want)
+                        put = 0
+                        while put < out_len:
+                            put += os.pwritev(so, [memoryview(buf)[put:out_len]], off + put)
+                        if hasattr(os, "posix_fadvise"):
+                            os.posix_fadvise(si, off, want, os.POSIX_FADV_DONTNEED)
+                        with lock:
+                            done[0] += want
+                except OSError as e:
+                    errs.append(e)
+            ts = [threading.Thread(target=work, daemon=True) for _ in range(threads)]
+            for t in ts:
+                t.start()
+            while any(t.is_alive() for t in ts):
+                time.sleep(0.5)
+                S.progress(f"copying {f.name}: {done[0] / 1e9:.1f} / {total / 1e9:.1f} GB", done[0] / total)
+            if errs:
+                raise errs[0]
+            os.ftruncate(so, n)
+            os.fsync(so)
+        except OSError as e:
+            os.close(so)
+            part.unlink(missing_ok=True)
+            S.progress(None)
+            fail(f"the copy to {dst} failed ({e})", "free some space there, or use the files where they are: "
+                 "answer the copy question with the second choice")
+        finally:
+            os.close(si)
+        os.close(so)
+        os.replace(part, dst / f.name)
+    S.progress(None)
+
+
+def intel_glm_fit(a, models: Path, quant: str) -> None:
+    """GLM-5.3-Flash on Intel, before the tools, the build and the download: no memory check (the engine holds what
+    fits in VRAM and RAM and reads the rest from the drive) - the disk alone: files still to download need their size
+    and INTEL_GLM_DISK_SPARE_GB free; files already there need nothing.  A PC with less RAM than the model: one line."""
+    m = glm_downloads()[quant]
+    intel_glm_wsl(a, models, quant)
+    d = intel_model_dir(a) or download_dir(models, quant)
+    shards = local_shards(m, d)
+    if any(file_incomplete(m, s) for s in shards):
+        on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
+        need = max(0.0, m["download_gb"] - on_disk) + INTEL_GLM_DISK_SPARE_GB
+        free = shutil.disk_usage(existing(d)).free / 1e9
+        if free < need:
+            fail(f"not enough free space in {d}: about {need:.0f} GB are needed ({Q.shown('glm', quant)}'s files and "
+                 f"{INTEL_GLM_DISK_SPARE_GB} GB to spare), {free:.0f} GB are free",
+                 f"free some space, or put the model on another drive: {ME} --setup --models-dir <folder>")
+    total = mem_gb()[0]
+    size = m["download_gb"] / 1.073741824               # (GiB, as the engine's own line counts)
+    if total and total < size:
+        warn(f"{Q.shown('glm', quant)} works on this PC, slower: the model is about {size:.0f} GiB and this PC has "
+             f"{total:.0f} GB of RAM, so part of it is read from the drive while it answers")
+    else:
+        ok(f"{Q.shown('glm', quant)}: no memory check on Intel - what does not fit in VRAM and RAM is read from the "
+           "drive")
+    ok("not on Intel GPUs yet: drafting, pictures, several conversations at once (text only, one conversation)")
+
+
+def intel_glm_config(cfg: dict, env: dict) -> dict:
+    """GLM-5.3-Flash's config on Intel: the backend, the cache kept in VRAM (no KV streaming there yet), one
+    conversation, no drafter - and its environment: INTEL_GLM_ENV and the Arc runtime's, under `env` (an --env given
+    now wins).  The environment to write."""
+    cfg["backend"] = "intel"
+    args = cfg["args"]
+    set_arg(args, "--kv-streaming", "off")
+    for flag_ in ("--parallel", "--dflash"):
+        while flag_ in args:
+            i = args.index(flag_)
+            del args[i:i + 2]
+    return {**INTEL_RUNTIME_ENV, **INTEL_GLM_ENV, **env}
+
+
+def intel_glm_first_start(cfg_path: Path, a) -> None:
+    """A start of GLM-5.3-Flash on Intel: the engine's own line of how the model is held (INTEL_GLM_HELD, from its
+    log) is shown when the load reaches it; after a setup (a.intel_glm_test) one test question is asked through
+    Maya's model API and its answer shown.  In the background: the server runs as on every start.  Any other config:
+    nothing."""
+    cfg = read_json(cfg_path)
+    if not intel_glm_cfg(cfg):
+        return
+    import threading
+    log = Path(cfg["log"]) if cfg.get("log") else None
+    seen = log.stat().st_size if log is not None and log.is_file() else 0
+    port = getattr(a, "port", None) or cfg.get("port") or 8080
+    host = getattr(a, "host", None) or cfg.get("host") or "127.0.0.1"
+    host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    key = (getattr(a, "api_key", None) or cfg.get("api_key") or "").split(",")[0]
+    ask_it = bool(getattr(a, "intel_glm_test", False))
+
+    def watch():
+        try:
+            held = intel_glm_held_line(log, seen, 3600.0)
+            if held:
+                say(f"  {held}")
+            if ask_it:
+                answer = intel_glm_ask(port, key, 3600.0, host=host)
+                if answer:
+                    ok(f"test question answered ({INTEL_GLM_QUESTION!r}): {answer}")
+                else:
+                    warn("the test question got no answer - the engine's log says why: " + str(cfg.get("log", "")))
+        except Exception as e:  # noqa: BLE001 - nothing here may stop the server
+            warn(f"the first start's check did not run ({e})")
+    threading.Thread(target=watch, daemon=True, name="intel-glm-first-start").start()
+
+
+def intel_glm_held_line(log: Path | None, since: int, wait_s: float, pause_s: float = 1.0) -> str:
+    """The engine's INTEL_GLM_HELD line written to `log` after byte `since` ("" when none came within `wait_s`)."""
+    end = time.monotonic() + wait_s
+    while log is not None:
+        try:
+            with open(log, "rb") as f:
+                f.seek(since)
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        for line in text[:text.rfind("\n") + 1].splitlines():   # (whole lines only)
+            if INTEL_GLM_HELD in line:
+                return line[line.index(INTEL_GLM_HELD):].strip()
+        if time.monotonic() > end:
+            break
+        time.sleep(pause_s)
+    return ""
+
+
+def intel_glm_ask(port: int, key: str, wait_s: float, pause_s: float = 3.0, host: str = "127.0.0.1") -> str:
+    """INTEL_GLM_QUESTION asked once through Maya's model API on this PC (thinking off, a short answer): the answer's
+    text, "" when none came within `wait_s` (the server not up yet, or still loading: asked again)."""
+    import urllib.error
+    import urllib.request
+    body = json.dumps({"messages": [{"role": "user", "content": INTEL_GLM_QUESTION}], "max_tokens": 256,
+                       "temperature": 0, "enable_thinking": False, "stream": False}).encode()
+    head = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        try:
+            req = urllib.request.Request(f"http://{host}:{port}/v1/chat/completions", data=body, headers=head)
+            with urllib.request.urlopen(req, timeout=max(60.0, end - time.monotonic())) as r:
+                msg = (json.loads(r.read().decode("utf-8", "replace")).get("choices") or [{}])[0].get("message") or {}
+            text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+            if text:
+                return " ".join(text.split())[:200]
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404):          # (not a wait: the request itself is refused)
+                return ""
+        except (OSError, ValueError):
+            pass
+        time.sleep(pause_s)
+    return ""
+
+
+INTEL_ONEAPI_LINE = "2026.2"   # (the oneAPI line Maya's Intel engine is tested with: compiler 2026.2.1, oneMKL 2026.2.0)
+INTEL_ONEAPI_PAGE = "https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html"
+INTEL_ONEMKL_APT = f"intel-oneapi-mkl-sycl-devel-{INTEL_ONEAPI_LINE}"
+ONEMKL_HOW = ((f"Intel's oneAPI installer (the file the compiler came from, {INTEL_ONEAPI_PAGE}): Modify > add "
+               "'Intel oneAPI Math Kernel Library' (component intel.oneapi.win.mkl.devel), no new download") if WIN else
+              f"sudo apt-get install --no-install-recommends {INTEL_ONEMKL_APT}   (Intel's apt repository, the one "
+              "the compiler came from; about 2 GB on disk; dnf: the same package name)")
+ONEAPI_HINT = ("Intel's oneAPI DPC++/C++ compiler is needed to compile the Intel engine, and oneMKL from the same "
+               f"installer makes prompts about twice as fast (optional). Tested line: {INTEL_ONEAPI_LINE}. " +
+               (f"{INTEL_ONEAPI_PAGE} (the offline installer, default folder; choose the components 'Intel oneAPI "
+                "DPC++/C++ Compiler' and 'Intel oneAPI Math Kernel Library' - one download for both)" if WIN else
+                f"from Intel's apt / dnf repository ({INTEL_ONEAPI_PAGE}): sudo apt-get install "
+                f"--no-install-recommends intel-oneapi-compiler-dpcpp-cpp-{INTEL_ONEAPI_LINE} {INTEL_ONEMKL_APT} - "
+                "with the GPU's runtime: intel-opencl-icd, libze-intel-gpu1, libze1"))
+
+
+def intel_onemkl(env: dict) -> str | None:
+    """oneMKL's development files as the Intel build will find them (CMake: MKLROOT of oneAPI's environment, the
+    SYCL BLAS header and library): its folder, or None - the engine is then built for Maya's own kernels alone."""
+    root = next((v for k, v in env.items() if k.upper() == "MKLROOT"), "")
+    if not root:
+        return None
+    r = Path(root)
+    libs = ("mkl_sycl_blas_dll.lib", "mkl_sycl_blas.lib") if WIN else ("libmkl_sycl_blas.so",)
+    return str(r) if (r / "include" / "oneapi" / "mkl" / "blas.hpp").is_file() and \
+        any((r / "lib" / n).exists() for n in libs) else None
+
+
+def offer_intel_onemkl(pc: dict) -> bool:
+    """No oneMKL on this PC: say what that means and how to add it (Intel's own packages, the compiler's source).
+    Linux with apt and Intel's repository, asked and answered yes at the keyboard (never by --yes: the licence is
+    Intel's, the install is system-wide): installs it now.  True: installed.  Any failure: False - the build goes
+    on without it and the engine runs Maya's own kernels."""
+    warn("oneMKL is not installed: the engine will be built for Maya's own kernels - it works the same, long prompts "
+         "are read at about half the speed")
+    say(f"      to add it (optional; then run {ME} --setup again, the engine is compiled once more): {ONEMKL_HOW}")
+    try:
+        apt = None if WIN else shutil.which("apt-get")
+        if not apt or pc.get("yes") or not sys.stdin.isatty():
+            return False
+        if "Candidate: (none)" in S.out(["apt-cache", "policy", INTEL_ONEMKL_APT]) or \
+                INTEL_ONEMKL_APT not in S.out(["apt-cache", "policy", INTEL_ONEMKL_APT]):
+            return False                                # (Intel's repository does not offer it here)
+        if S.ask(f"  Install oneMKL now with apt ({INTEL_ONEMKL_APT}, Intel's licence, about 2 GB, asks for the sudo "
+                 "password)? (y/n)", ["y", "n"], "n", False) != "y":
+            return False
+        cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [apt, "install", "-y", "--no-install-recommends",
+                                                         INTEL_ONEMKL_APT]
+        if subprocess.run(cmd).returncode != 0:
+            warn("oneMKL's install did not finish - going on without it")
+            return False
+        return True
+    except Exception as e:                              # (nothing here may stop the setup)
+        warn(f"oneMKL's install was not tried ({e}) - going on without it")
+        return False
+
+
+def check_intel_pc(a, glm: bool = False) -> dict:
+    """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
+    words), one GPU, Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
+    experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
+    - what it means for that model is intel_glm_fit's line."""
+    if not WIN and not sys.platform.startswith("linux"):
+        fail("Maya's Intel backend runs on Windows and Linux")
+    found = S.intel_gpus()
+    usable, why = S.intel_verdict(found)
+    for g in found:
+        say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else
+                                         "not supported (the processor's integrated GPU)" if not g["discrete"] else
+                                         "not supported (under %.0f GB)" % S.INTEL_MIN_VRAM_GB))
+    if not usable:
+        fail(why, "Maya's Intel engine needs a discrete Arc card (A-series or B-series) with "
+                  f"{S.INTEL_MIN_VRAM_GB:.0f} GB or more" +
+                  ("; under WSL2 the card is asked from Windows (powershell.exe must be reachable from WSL)"
+                   if S.is_wsl() and not found else ""))
+    if ik2_gpus_asked(a) > 1:
+        fail("Maya's Intel backend runs on one GPU for now: pick one (--gpu N)")
+    chosen = usable[0]
+    if a.gpu is not None:
+        chosen = next((g for g in usable if g["index"] == a.gpu), None)
+        if chosen is None:
+            fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
+                 "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
+    ok(f"using {gpu_label(chosen)}" + (f", driver {chosen['driver']}" if chosen.get("driver") else "") +
+       "; experimental Intel backend: text only, one conversation at a time")
+    vcvars = S.find_vcvars(cuda=False) if WIN else None
+    if WIN and vcvars is None:
+        fail("Visual Studio Build Tools (2022 or 2026) are needed: Intel's compiler uses their headers and linker",
+             "winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override \"--wait --passive --add "
+             "Microsoft.VisualStudio.Workload.VCTools --includeRecommended\" - or "
+             "https://visualstudio.microsoft.com/visual-cpp-build-tools/ with 'Desktop development with C++'")
+    one = S.find_oneapi()
+    if one is None:
+        fail("Intel's oneAPI DPC++ compiler was not found (" + ("icx, setvars.bat" if WIN else "icpx, setvars.sh") +
+             "; looked in ONEAPI_ROOT and the installer's default folder)", ONEAPI_HINT)
+    ok(f"oneAPI DPC++ compiler: {one['compiler']}")
+    total, avail = mem_gb()
+    if total < 23 and not glm:
+        warn(f"{total:.0f} GB of RAM: the experts that do not fit on the card are kept in RAM (about 15 GB for "
+             f"{IK2_SHOWN}) - 32 GB or more is the comfortable size")
+    else:
+        ok(f"RAM: {total:.0f} GB ({avail:.0f} GB available now)")
+    select_build_backend("intel")
+    return {"backend": "intel", "gpus": [chosen], "archs": [], "oneapi": one, "intel_found": found,
+            "yes": bool(getattr(a, "yes", False) or getattr(a, "check", False))}
+
+
+def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: str = "maya-ik2") -> dict | None:
+    """The Intel build of `target` in build-sycl/: CMake + Ninja with oneAPI's DPC++ compiler (icx on Windows, inside
+    Visual Studio's environment; icpx on Linux), in the environment oneAPI's setvars gives.  The stamp keeps the
+    runtime's folders (lib_dirs: the engine starts without setvars).  soft: an update's rebuild (refresh_engine).
+
+    oneMKL (the engine's product path where its libraries are found): the engine looks first in a folder `mkl`
+    beside itself (build-sycl/mkl), then on PATH / MKLROOT (Linux: the library path, MKLROOT's lib), and runs its
+    own kernels when there is none.  Linux: the engine links no oneMKL; where the build found it, a small library
+    of ours, libmaya-onemkl.so, is built beside the engine and loaded with oneMKL's libraries.
+    oneMKL comes from Intel's own installer, like the compiler (ONEAPI_HINT: one install for both), never from
+    Maya: its calls are compiled here, on this PC, against the installed headers - no prebuilt piece of ours has to
+    match the PC's SYCL runtime.  Not installed (offer_intel_onemkl), or its part of the build fails: the engine is
+    built without it (MAYA_SYCL_ONEMKL=OFF) and runs Maya's own kernels - the setup never stops for oneMKL."""
+    cmake = pick_cmake()
+    if not cmake:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    ninja = venv_tool("ninja") or shutil.which("ninja")
+    if not ninja:
+        fail("Ninja is needed to compile the Intel engine", f"run {ME} --setup again (pip puts it into .venv)")
+    one = pc["oneapi"]
+    vcvars = S.find_vcvars(cuda=False) if WIN else None
+    env = S.oneapi_env(one, vcvars)
+    if not env:
+        fail(f"oneAPI's environment script gave nothing ({one['setvars']})", ONEAPI_HINT)
+    comp = Path(one["compiler"])
+    conf = [cmake, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}",
+            f"-DCMAKE_C_COMPILER={(comp.parent / ('icx.exe' if WIN else 'icx')).as_posix()}",
+            f"-DCMAKE_CXX_COMPILER={comp.as_posix()}", "-S", str(ROOT), "-B", str(BUILD),
+            "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_SYCL=ON", "-DMAYA_BUILD_TESTS=OFF",
+            f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+    mkl = intel_onemkl(env)
+    if not mkl and not soft and offer_intel_onemkl(pc):
+        env = S.oneapi_env(one, vcvars) or env
+        mkl = intel_onemkl(env)
+    if mkl:
+        ok(f"oneMKL: {mkl} (prompts are read through it)")
+    jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
+    if target == "maya":   # (the GLM engine: a longer build, and a longer first start)
+        say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... the first build takes about 7 minutes.")
+        say("  The first start then prepares the card's programs for about 1.5 minutes, once.")
+    else:
+        say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
+            "the kernels happens once more at the first start, " +
+            ("up to ten minutes, once)" if target == "maya-hy4" else "about a minute)"))
+    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
+    #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
+    conf += ["-UMAYA_MKL_*"]
+    bad = cmake_steps(conf + [f"-DMAYA_SYCL_ONEMKL={'ON' if mkl else 'OFF'}"], build, env, "build-maya-intel.bat",
+                      vcvars=vcvars)
+    if bad and mkl:
+        # (oneMKL's part may be what failed - another release of it than the compiler's: once more without it)
+        warn("the build with oneMKL failed - compiling once more without it (Maya's own kernels; the compiler's "
+             "reason is above)")
+        mkl = None
+        bad = cmake_steps(conf + ["-DMAYA_SYCL_ONEMKL=OFF"], build, env, "build-maya-intel.bat", vcvars=vcvars)
+    if bad:
+        if soft:
+            fail("Maya's Intel engine changed with this update, and compiling it failed: the engine from before does "
+                 "not match this version, so it is not started",
+                 "the compiler's reason is above - fix it, then start Maya again (it compiles again)")
+        fail("the Intel engine build failed", "see the compiler output above")
+    # (the runtime the engine starts with: oneAPI's own folders of the build's library path, in its order)
+    key = "PATH" if WIN else "LD_LIBRARY_PATH"
+    base = str(Path(one["root"]).resolve()).lower()
+    libs = []
+    for d in next((v for k, v in env.items() if k.upper() == key), "").split(os.pathsep):
+        d = str(Path(d).resolve()) if d else ""
+        if d and d not in libs and d.lower().startswith(base) and Path(d).is_dir() and \
+                not any(part in ("debugger", "dev-utilities") for part in Path(d).parts):
+            libs.append(d)
+    # (the Intel backend's other engine, compiled from this same source before and still there: kept in the stamp,
+    #  so a start of its model does not compile it again - the two share one stamp)
+    was = read_json(STAMP)
+    others = [t for t in (was.get("targets") or []) if t != target and t in ("maya", "maya-ik2", "maya-hy4")
+              and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists()]
+    meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
+            "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
+            "date": time.strftime("%Y-%m-%d %H:%M"), "targets": others + [target], "onemkl": bool(mkl)}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    ok(f"engine compiled: {exe_for_target(target)}" + (" (with oneMKL)" if mkl else " (Maya's own kernels, no oneMKL)"))
+    return meta
 
 
 def check_metal_pc(a) -> dict:
@@ -1817,6 +2323,14 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         warn(f"{HY4} on an AMD GPU under Windows is experimental: Maya's team has not tested it there (it runs on "
              "Linux) - if it does not start or its answers look wrong, docs/AMD_MAYA.md says how to report it and "
              "what to use instead")
+    if a.backend == "intel":
+        if intel_glm_asked(a, family):                 # (GLM-5.3-Flash Maya-XS: experimental there)
+            return check_intel_pc(a, glm=True)
+        if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
+            return check_intel_pc(a, glm=True)
+        if not ik2 or ik2_small(a):
+            fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
+        return check_intel_pc(a)
     if a.backend == "hip":
         # (Inkling 2, Ling: pictures on AMD too)
         return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2 or family == "ling"))
@@ -1846,7 +2360,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
     if ik2:                                            # (no card new or large enough: the one line, before the list)
-        why = IK2F.unsupported("cuda", False, 0, found, mem_gb()[0], model=ik2_size(a))
+        why = IK2F.unsupported("cuda", WIN, 0, found, mem_gb()[0], model=ik2_size(a))
         if why:
             fail(why)
     say("  NVIDIA GPUs:")
@@ -1856,7 +2370,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                                        f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"))
     chosen = choose_gpus(a, found, min_cc, family)
     if ik2:                                            # (the cards picked: 8 GB or more; two: the larger first)
-        why = IK2F.unsupported("cuda", False, len(chosen), chosen, mem_gb()[0], model=ik2_size(a))
+        why = IK2F.unsupported("cuda", WIN, len(chosen), chosen, mem_gb()[0], model=ik2_size(a))
         if why:
             fail(why)
         chosen = sorted(chosen, key=lambda g: -float(g["vram_gb"] or 0))
@@ -2142,19 +2656,30 @@ def setup_title(cfg: dict) -> str:
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
-# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark)
+# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
+# resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
+# parallel_ok)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax")
 
 
+def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
+    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, and Inkling 2 Mini (from the
+    config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
+    every expert stays on one GPU, which Maya has not run Small on."""
+    if family == "ik2":
+        return Q.is_ik2_mini(cfg) if cfg is not None else not ik2_small(a)
+    return family in PARALLEL_FAMILIES
+
+
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
-    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2: Mini or Small,
-    from the config when there is one, else from the setup's options)."""
-    if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
+    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2 Small, from the
+    config when there is one, else from the setup's options)."""
+    if getattr(a, "parallel", None) is not None and not parallel_ok(a, family, cfg):
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash; {model} serves "
-             "one request at a time",
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and {IK2_SHOWN}; "
+             f"{model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -2254,7 +2779,7 @@ def choose_family(a, prev: dict) -> str:
         a.glm_part = "glm53" if pick == "glm53" else "flash"   # (choose_model lists that model's files only)
         return "glm"
     if pick == "ik2-small":
-        a.ik2_quant = Q.IK2_SMALL_QUANT
+        a.ik2_quant, a.ik2_small_auto = Q.IK2_SMALL_QUANT, True   # (its file set: ik2_quant_pick, by the PC)
         return "ik2"
     return pick
 
@@ -3420,6 +3945,16 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     every = engines_in_use(target) if a.rebuild else [target]
     if len(every) > 1:
         say("  --rebuild: compiling every engine this PC uses (" + ", ".join(every) + "), not only this model's")
+    if pc.get("backend") == "intel":
+        if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
+                and target in (meta.get("targets") or [])):
+            # (built without oneMKL and it is installed now: once more, to use it)
+            if meta.get("onemkl") is not False or not intel_onemkl(
+                    S.oneapi_env(pc["oneapi"], S.find_vcvars(cuda=False) if WIN else None)):
+                ok(f"Intel engine already compiled: {exe}")
+                return meta
+            say("  oneMKL is installed now: the engine is compiled once more to use it")
+        return compile_engine_intel(pc, llama, src, target=target)
     if pc.get("backend") == "hip":
         # (compiled for this model's GPUs and the other installed models' already: nothing to do - hip_archs_in_use)
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
@@ -3556,6 +4091,16 @@ def refresh_engine(cfg: dict) -> None:
         if WIN and meta.get("lib_dirs"):
             pc["rocm_bin"] = meta["lib_dirs"][0]
         compile_engine_hip(pc, llama, src, soft=True, target=target)
+        return
+    if cfg.get("backend") == "intel":
+        one = S.find_oneapi()
+        llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+        if one is None or not (llama / "ggml/CMakeLists.txt").exists():
+            fail("Maya's Intel engine changed with this update, but oneAPI's compiler or llama.cpp's source "
+                 f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
+                 "is not started", f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+        compile_engine_intel({"oneapi": one, "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}, llama, src,
+                             soft=True, target=target)
         return
     if cfg.get("backend") == "metal":
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
@@ -4136,7 +4681,7 @@ def model_step(a, models: Path, choice: tuple):
     else:
         quant = what
         m = glm_downloads()[quant]
-        d = download_dir(models, quant)
+        d = intel_model_dir(a) or download_dir(models, quant)   # (the Intel setup's --model-dir; else as before)
         shards = local_shards(m, d)
         if any(file_incomplete(m, s) for s in shards) and not offer_download(a, quant, d, shards):
             return None
@@ -4808,6 +5353,20 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str) -> dict | None:
     return {"exe": str(VEXE), "mmproj": str(files["mmproj"]), "model": str(files["vocab"]), "gpu": True}
 
 
+VISION_KEEP = ("gpu", "threads", "max_tokens", "no_flash_attn", "resident")
+
+
+def vision_keep(old: dict | None, new: dict) -> dict:
+    """The config's fresh "vision" entry with the encoder's settings from the config before: a card it is pinned
+    to ("gpu": <n>, serve/server.py), its image-token cap, threads, precision and the resident switch are settings
+    the user chose, not files the setup owns - they survive a setup again like the kept engine args do."""
+    out = dict(new)
+    for k in VISION_KEEP:
+        if old and k in old:
+            out[k] = old[k]
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ 8. config + start
 def parse_env(items) -> dict:
     env = {}
@@ -4912,7 +5471,7 @@ def g53_defaults(choice: tuple | None, quant: str) -> tuple:
 
 def glm_config_path(pc: dict, quant: str) -> Path:
     """The config write_config writes for `quant` on this PC's backend (and keeps settings from, when it is there)."""
-    return ROOT / f"maya-{quant.lower()}{({'hip': '-hip', 'metal': '-metal'}.get(pc.get('backend'), ''))}.json"
+    return ROOT / f"maya-{quant.lower()}{({'hip': '-hip', 'metal': '-metal', 'intel': '-intel'}.get(pc.get('backend'), ''))}.json"
 
 
 # the environment settings the GLM setup itself writes (or leaves out) by the PC and GPUs chosen - a setup again works
@@ -5035,6 +5594,8 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
             # the OS's path-list separator: a ':' would also split a Windows drive letter (C:\...)
             hip_env["MAYA_HIPBLASLT_TUNING"] = os.pathsep.join(tables)
         env = {**hip_env, **env}
+    if pc.get("backend") == "intel":                   # (GLM-5.3-Flash on an Arc card: intel_glm_config)
+        env = intel_glm_config(cfg, env)
     cfg_path = glm_config_path(pc, quant)
     old_cfg = read_json(cfg_path)
     same_service = same_cuda_flash_service(old_cfg, cfg)
@@ -5061,7 +5622,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     if a.api_key:
         cfg["api_key"] = a.api_key
     if vision:
-        cfg["vision"] = vision
+        cfg["vision"] = vision_keep(old_cfg.get("vision") or old_cfg.get("vision_off"), vision)
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     local = choice[1] if choice and choice[0] == "local" else None   # (choose_model's answer)
     if dsa:                                            # GLM-5.3: the pack's own profile, else its shipped one, if it fits
@@ -5099,6 +5660,8 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
             ok("kept from the config before: " + ", ".join(kept))
     if getattr(a, "parallel", None) and not metal:      # (Metal: one conversation)
         set_arg(cfg["args"], "--parallel", a.parallel)
+    if pc.get("backend") == "intel":                   # (one conversation, the cache in VRAM: whatever was kept above)
+        intel_glm_config(cfg, {})
     if getattr(a, "vram_reserve_mib", None) is not None and not metal:   # given now: written, and a later setup keeps it
         set_arg(cfg["args"], "--vram-reserve-mib", a.vram_reserve_mib)
         if "env" in cfg:
@@ -6949,7 +7512,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     env = dict(os.environ, MAYA_RESTART_ON_UPDATE="1")  # (the dashboard may update Maya)
     if S.UI is not None:                               # (the setup's screen shows the same in its card, and reads
         env["PYTHONUNBUFFERED"] = "1"                  # the server's output from a pipe)
-        found = S.amd_gpus() if cfg.get("backend") == "hip" else metal_gpus() if metal else S.gpus()
+        found = S.amd_gpus() if cfg.get("backend") == "hip" else metal_gpus() if metal else \
+            S.intel_gpus() if cfg.get("backend") == "intel" else S.gpus()
         info["vram"] = {g["index"]: g["vram_gb"] for g in found}   # (its load: a GPU not started yet, by its VRAM)
         return cmd, env, info
     say()
@@ -6972,12 +7536,16 @@ def server_command(cfg_path: Path, a) -> tuple:
         for line in hy4_first_start_said(cfg):
             say("  " + line)
     elif config_family(cfg) == "ik2":
-        if Q.is_ik2_mini(cfg):
+        if Q.is_ik2_mini(cfg) and cfg.get("backend") == "intel":
+            say(f"  {IK2_SHOWN} on Intel Arc: loading takes about half a minute (the experts that fit go to VRAM, the")
+            say("  others stay in RAM); the first answer after a new build waits for the GPU's own compile of the")
+            say("  kernels (about a minute, once); one answer at a time, text only.")
+        elif Q.is_ik2_mini(cfg):
             say(f"  {IK2_SHOWN}: loading takes a few seconds to a minute (every expert is")
             say("  copied into VRAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
                                                               if cfg.get("vision") else ", text only."))
         else:
-            say(f"  {IK2_SMALL_SHOWN}: loading takes about a minute (its 134 GB of experts are read into VRAM and")
+            say(f"  {IK2_SMALL_SHOWN}: loading takes about a minute (its experts, 115-134 GB, are read into VRAM and")
             say("  pinned RAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
                                                         if cfg.get("vision") else ", text only."))
     elif config_family(cfg) == "qwen":
@@ -6990,6 +7558,11 @@ def server_command(cfg_path: Path, a) -> tuple:
     elif metal:
         say("  Loading takes a few minutes: the engine reads the GGUF files; with less unified memory than the model the")
         say("  experts stream from the SSD while it answers (decode speed is SSD-bound) - the first answers are the slowest.")
+    elif intel_glm_cfg(cfg):
+        say("  GLM-5.3-Flash on Intel Arc (experimental): loading takes a few minutes - the engine holds what fits in")
+        say("  VRAM and RAM and reads the rest from the drive, and says how the model is held. The first start after a")
+        say("  new build prepares the card's programs for about 1.5 minutes, once. Text only, one answer at a time,")
+        say("  no drafting yet.")
     else:
         say("  Loading takes a few minutes: the engine pins up to all but about 6 GB of the free RAM for its expert tier")
         say("  (MAYA_GLM_RAM_HEADROOM_GB changes the 6) and warms its caches - the first answers are the slowest.")
@@ -7006,6 +7579,7 @@ def start(cfg_path: Path, a) -> int:
         rc = setup_tui.run(lambda: serve_on_screen(cfg_path, a), maya_version(), None, ME, steps=False)
         return after_server(rc, a)
     cmd, env, _ = server_command(cfg_path, a)
+    intel_glm_first_start(cfg_path, a)                 # (GLM-5.3-Flash on Intel: how the model is held; else nothing)
     return after_server(run_server(cmd, env=env), a)
 
 
@@ -7064,6 +7638,7 @@ def serve_on_screen(cfg_path: Path, a) -> int:
     cmd, env, info = server_command(cfg_path, a)
     log = Path(info["log"]) if info.get("log") else None
     seen = log.stat().st_size if log is not None and log.is_file() else 0
+    intel_glm_first_start(cfg_path, a)                 # (GLM-5.3-Flash on Intel: how the model is held; else nothing)
     rc = S.UI.serve(cmd, env, info)
     if rc not in (0, UPDATE_EXIT, RESTART_EXIT):
         last = last_line(log, seen)
@@ -7256,6 +7831,10 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
         add("ROCm", rocm_report(rocm))
     elif backend == "metal":
         add("GPUs", S.out(["system_profiler", "SPDisplaysDataType"]) or "system_profiler did not answer")
+    elif backend == "intel":
+        add("GPUs", "\n".join(f"{g['index']}: {g['name']}, {g['vram_gb']:.0f} GB, device {g['device']:04x}, driver "
+                              f"{g.get('driver') or '?'}, {'discrete' if g['discrete'] else 'integrated'}"
+                              for g in S.intel_gpus()) or "no Intel GPU found")
     else:
         add("GPUs", S.out(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version,"
                                          "pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,power.limit,"
@@ -7273,7 +7852,7 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     else:
         disks = S.out(["lsblk", "-d", "-o", "NAME,MODEL,ROTA,TRAN,SIZE"])
     add("Disks", disks)
-    keys = ("backend", "archs", "rocm", "date") if backend == "hip" else ("backend", "version", "date") if backend == "metal" else ("archs", "nvcc", "host_compiler", "date")
+    keys = ("backend", "archs", "rocm", "date") if backend == "hip" else ("backend", "version", "date") if backend == "metal" else ("backend", "oneapi", "compiler", "date") if backend == "intel" else ("archs", "nvcc", "host_compiler", "date")
     add("Engine build", json.dumps({k: stamp.get(k) for k in keys})
         if stamp else "not compiled yet")
     if not have:
@@ -7488,10 +8067,12 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
         start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
-        found = S.amd_gpus() if backend == "hip" else S.gpus()
+        found = S.amd_gpus() if backend == "hip" else S.intel_gpus() if backend == "intel" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
+        if backend == "intel":                   # (the card the engine runs on: a discrete Arc, never the processor's own)
+            found = [g for g in found if g.get("discrete")][:1] or S.intel_verdict(S.intel_gpus())[0][:1]
         gpu_text, driver = MB.gpu_summary(backend, found)
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
@@ -7507,6 +8088,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             res = MB.summarize([run], prompts)
             drafting = MB.drafting_choice(args, cfg.get("env") or {}, run["engine_lines"], res["answers"],
                                         config_family(cfg))
+            if cfg.get("backend") == "intel" and drafting == "drafting auto":   # (auto: plain decoding there)
+                drafting = "no drafting"
             new = sorted(set(MB.learned_listing(ROOT, cfg)) - set(before))
             if new:                              # (a first start here: it measured this PC - not a speed number yet)
                 warn("this was the model's first start here: it measured this PC and wrote " +
@@ -7635,6 +8218,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     for side, root, ver in (("other", other, o_ver), ("this", ROOT, version)):
         drafting = MB.drafting_choice(args, cfg.get("env") or {}, runs[side][0]["engine_lines"], res[side]["answers"],
                                         config_family(cfg))
+        if cfg.get("backend") == "intel" and drafting == "drafting auto":   # (auto: plain decoding there)
+            drafting = "no drafting"
         records.append(MB.record_line(dict(base, config=bench_config_text(cfg, ctx, drafting),
                                            commit=MB.commit_of(root), version=ver, decode=res[side]["decode"],
                                            prompt=res[side]["prompt"], note=f"A/B {rounds} rounds")))
@@ -7797,7 +8382,20 @@ def _set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the tuning: the config written, or None when the model was not downloaded.  `prev`: the
     config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
     Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
+    intel = getattr(a, "backend", None) == "intel"
+    if intel and not a.model and not (a.model_dir or a.gguf_dir or a.draft):
+        a.model = choose_intel_model(a, prev)          # (Inkling 2 Mini, or GLM-5.3-Flash Maya-XS as an experiment)
     family = choose_family(a, prev)
+    if intel and (family != "ik2" or ik2_small(a)) and not intel_glm_asked(a, family) and family != "hy4":
+        fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
+    if intel and family == "glm":                      # (said before anything is checked or built)
+        if getattr(a, "parallel", None) and int(a.parallel) > 1:
+            fail(f"--parallel is not on Intel GPUs yet: {INTEL_GLM_SHOWN} answers one conversation at a time there",
+                 "remove --parallel")
+        if getattr(a, "draft", None) == "dflash2":
+            fail(f"drafting is not on Intel GPUs yet: {INTEL_GLM_SHOWN} decodes without a drafter there",
+                 "remove --draft")
+        a.intel_glm_test = True                        # (this run's first start asks the test question)
     S.model_named(FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
     check_parallel(a, family)
     if config_family(prev) != family:
@@ -7830,11 +8428,16 @@ def _set_up(a, prev: dict) -> Path | None:
     choice = choose_model(a, models, inst, pc)
     # a GLM-5.3-Flash quant that cannot start on this PC's one card: said here, before the tools, the build and the
     # download (glm_fit_gate; --force-fit goes on)
-    fit = glm_fit_gate(a, choice[1], pc) if choice[0] == "download" and choice[1] in GLM_FIT else None
+    # (Intel: no memory check - what does not fit in VRAM and RAM is read from the drive; the disk alone, intel_glm_fit)
+    fit = glm_fit_gate(a, choice[1], pc) if choice[0] == "download" and choice[1] in GLM_FIT and not intel else None
+    if intel:
+        if choice != ("download", INTEL_GLM_QUANT):    # (an EXL3 folder, files of the user's own: not there yet)
+            fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
+        intel_glm_fit(a, models, choice[1])
     if choice[0] == "download" and choice[1] in G53_MODELS:   # (GLM-5.3: "GLM-5.3 (744B) · UD-IQ2_M")
         ok(f"model: {G53.LABEL} · {Q.glm53_quant(choice[1])}, in {download_dir(models, choice[1])}")
     elif choice[0] == "download":
-        ok(f"model: {Q.shown('glm', choice[1])}, in {download_dir(models, choice[1])}")
+        ok(f"model: {Q.shown('glm', choice[1])}, in {intel_model_dir(a) or download_dir(models, choice[1])}")
     else:
         ok(f"model: {choice[1]} (yours)")
     if g53_choice(choice):                             # GLM-5.3 (744B): the contexts its cache fits on these GPUs
@@ -7860,8 +8463,9 @@ def _set_up(a, prev: dict) -> Path | None:
         else:
             ctx = choose_context(a, prev_ctx, recommended=rec_ctx)
     ok(f"context: {ctx} tokens")
-    draft = choose_draft(a, pc, inst)
-    ok(g53_drafting_line(pc, choice, draft) if g53_choice(choice) else
+    draft = "mtp" if intel else choose_draft(a, pc, inst)   # (Intel: no question, nothing downloaded)
+    ok("drafting: off on Intel GPUs for now (plain decoding)" if intel else
+       g53_drafting_line(pc, choice, draft) if g53_choice(choice) else
        "drafting: " + ("a DFlash2 drafter (downloaded with the model)" if draft == "dflash2" else "the MTP block"))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
@@ -7885,10 +8489,14 @@ def _set_up(a, prev: dict) -> Path | None:
         step(7, "images (the vision encoder)")
         ok(f"{G53.SHOWN}: text only (the model has no vision tower)")
         vision = None
+    elif intel:
+        step(7, "pictures")
+        ok("pictures: not on Intel GPUs yet (text only)")
+        vision = None
     else:
         vision = vision_step(a, pc, meta, llama, d, quant)  # 7
     cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash, shards[0] if metal else None)   # 8
-    if not metal:                                      # (the Mac engine does not project a direction)
+    if not metal and not intel:                        # (the Mac engine does not project a direction; Intel: not yet)
         ablate_step(cfg_path, "glm-dsa" if dsa else "glm", models, a)
     if dflash is not None and metal:                   # (the speed calibration is CUDA's: on a Mac the choice is yours)
         ok("DFlash2 drafts on this Mac, not measured against the MTP block (the model checks both): "
@@ -7912,7 +8520,7 @@ def _set_up(a, prev: dict) -> Path | None:
             if S.UI is not None:
                 S.UI.step(9, "speed calibration: drafting or not")
             speed_calibration(cfg_path, measure_asked(a))
-    elif glm_draft_length_wanted(read_json(cfg_path)) and not getattr(a, "no_speed_calibration", False):
+    elif not intel and glm_draft_length_wanted(read_json(cfg_path)) and not getattr(a, "no_speed_calibration", False):
         if S.UI is not None:
             S.UI.step(9, "speed calibration: the draft length")
         speed_calibration(cfg_path, measure_asked(a))
@@ -7920,11 +8528,13 @@ def _set_up(a, prev: dict) -> Path | None:
     # answers (--yes and --no-start setups are not held up by it)
     tuned = None
     cfg = read_json(cfg_path)
-    offer = (cfg.get("backend") not in ("hip", "metal") and saved_calibration(cfg, any_context=True) is None
+    offer = (cfg.get("backend") not in ("hip", "metal", "intel") and saved_calibration(cfg, any_context=True) is None
              and not a.yes and not a.no_start)
     if metal and a.calibrate:
         warn("--calibrate does not apply to Metal: there is no CPU lane to tune")
-    if (a.calibrate and not metal) or (offer and ask(
+    if intel and a.calibrate:
+        warn("--calibrate is not on Intel GPUs yet: the engine's own settings are used")
+    if (a.calibrate and not metal and not intel) or (offer and ask(
             "Tune Maya for this PC now? It measures the split of the work between the CPU and the PCIe link and the "
             f"CPU threads (about {G53.CALIBRATE_MINUTES if dsa else '10-15'} minutes; later: ./maya.sh --calibrate)",
             ["y", "n"], "y", a.yes) == "y"):
@@ -10959,9 +11569,14 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
            "model_name": HY4_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
-           **({"backend": "hip"} if pc.get("backend") == "hip" else {})}
+           **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {})}
     kept += keep_server_settings(cfg, old, a)
     env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if pc.get("backend") == "intel":   # (the Arc card through Level Zero, the driver's compiled kernels kept)
+        for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
+                     ("ZES_ENABLE_SYSMAN", "1")):
+            env.setdefault(k, v)
+        inst["experimental"] = True
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     if env:
@@ -11121,6 +11736,57 @@ def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = Fa
     return fast, None
 
 
+def hy4_intel_wsl(a, d: Path, files: list, models: Path, quant: str, layout: str) -> tuple:
+    """Hy4-Flash on Intel under WSL2: a model folder on a Windows drive (/mnt/c ...) is read through WSL's file
+    sharing, several times slower than the Linux disk - and the engine reads its experts from the trunk while it
+    answers.  The files are copied once to the models folder on the Linux disk (asked; --yes copies), the trunk first,
+    the size's DFly2 drafter with them where the folder has it;
+    a file there is no room for (the n-gram table: a few rows a token) is linked to the Windows copy instead.  The pack
+    is then made in that folder (its model folder line is the Linux one).  (folder, files) to go on with."""
+    if not S.is_wsl() or not S.wsl_windows_drive(d):
+        return d, files
+    dst = models / hy4_entry(quant, layout)["dir"]
+    name = Q.shown("hy4", quant)
+    if S.wsl_windows_drive(dst) or dst.resolve() == d.resolve():
+        warn(f"the model's folder is on a Windows drive ({d}): Linux under WSL2 reads it several times slower than its "
+             f"own disk - for {name}, use a folder in Linux: {ME} --setup --models-dir ~/maya-models")
+        return d, files
+    srcs = [Path(f) for f in files]
+    e = hy4_dfly2_entry(quant)   # (the size's DFly2 drafter beside them: taken along, not downloaded again)
+    more = [d / e["name"]] if e and (d / e["name"]).is_file() else []
+    same = lambda s: (dst / s.name).exists() and (dst / s.name).stat().st_size == s.stat().st_size  # noqa: E731
+    todo = [s for s in srcs + more if not same(s)]
+    if not todo:
+        ok(f"{name}: the copy on the Linux disk is used ({dst}), not the files on the Windows drive")
+        return dst, [dst / s.name for s in srcs]
+    gb = sum(s.stat().st_size for s in todo) / 1e9
+    if choose("Copy the model to the Linux disk?",
+              [f"{name}'s files are on a Windows drive ({d}). Linux under WSL2 reads them through WSL's file sharing, "
+               "several times slower than its own disk - and the engine reads experts from them while it answers."],
+              [(f"Copy them to {dst} (up to {gb:.0f} GB, once)", None,
+                "A few minutes. A file there is no room for is read from the Windows drive. The files there stay."),
+               ("Use them where they are", "slower", None)], 0, a.yes) != 0:
+        return d, files
+    dst.mkdir(parents=True, exist_ok=True)
+    for s in todo:
+        free = shutil.disk_usage(existing(dst)).free
+        if Path("/mnt/c").is_dir():                    # (WSL's own disk is a file on a Windows drive, C: by default)
+            free = min(free, shutil.disk_usage("/mnt/c").free)
+        t = dst / s.name
+        if free / 1e9 >= s.stat().st_size / 1e9 + INTEL_GLM_DISK_SPARE_GB:
+            if t.is_symlink():
+                t.unlink()
+            wsl_copy_files([s], dst)
+            ok(f"{s.name}: copied to {dst}")
+        else:
+            if t.exists() or t.is_symlink():
+                t.unlink()
+            t.symlink_to(s)
+            warn(f"{s.name}: no room on the Linux disk ({free / 1e9:.0f} GB free) - read from the Windows drive ({s})")
+    a.model_dir = str(dst)
+    return dst, [dst / s.name for s in srcs]
+
+
 def set_up_hy4(a, prev: dict) -> Path | None:
     """Hy4-Flash's steps 1-8: the files (Maya's sizes, or Tencent's own Q4_K_M), the PC (NVIDIA from V100 on; AMD on
     Linux - under Windows experimental: hy4_usable_gib counts a unified-memory APU's memory, hy4_apu_note says what
@@ -11139,6 +11805,16 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     name = Q.shown("hy4", quant)
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
     pc = check_pc(a, "hy4")                            # 1
+    intel = pc.get("backend") == "intel"
+    if intel:   # (an Arc card: text only, plain decoding - pictures and the drafters not run there yet)
+        if quant == HY4_Q4:
+            fail(f"{name} on Intel: only Maya's sizes are run there for now",
+                 f"{ME} --backend intel --setup --model {Q.setup_id('hy4', 'maya-xs')}")
+        warn(f"{name} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet on other Arc cards: "
+             "experimental, text only, drafting with the DFly2 drafter - tell us how it goes in an issue")
+        a.no_vision = True
+        if getattr(a, "drafting", None) == "mtp":   # (the MTP block: not run on Intel yet - the DFly2 drafter is)
+            a.drafting = "dfly2"
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     room = hy4_engine_room(pc)                         # (Windows: what the engine's CUDA gets on each card, measured)
@@ -11202,6 +11878,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     files = hy4_model_step(a, d, quant, fit["layout"], models)   # 5
     if files is None:
         return None
+    if intel:   # (WSL2: files on a Windows drive copied to the Linux disk; the pack then made there)
+        d, files = hy4_intel_wsl(a, d, files, models, quant, fit["layout"])
     vis = hy4_vision_step(a, d, quant, models)
     # a Maya size's drafts: the block where it fits on the main GPU beside the model's own parts at this context
     # (pictures take no VRAM of their own) - a small-card layout has no room for it, and it is not fetched there;
@@ -11214,7 +11892,9 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     usable = float(fit.get("usable") or 0)
     # (the engine loads the block only where its room leaves the start as it is but for the experts' places - the
     #  cache's rows, KV streaming - and counts that room with drafting off too: hy4_mtp_need_gib)
-    if quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
+    if intel:
+        mtp_why = "the MTP block is not run on Intel GPUs yet (the DFly2 drafter is)"
+    elif quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
         room = hy4_mtp_need_gib(quant, f0)
         if f0["layout"] != HY4_STANDARD:
             mtp_why = (f"the draft block needs about {hy4_mtp_gib():.1f} GB of VRAM beside the model's own parts, "
@@ -11274,7 +11954,9 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     pack = hy4_pack_step(a, d, files, vis, mtp, dfly)  # 6
     step(7, "images (the vision tower)")               # 7
     pictures = hy4_pack_has_vision(pack) and not a.no_vision and bool(fit.get("vision", True))
-    if not hy4_pack_has_vision(pack):
+    if intel:   # (set above: not the user's --no-vision)
+        ok("pictures: off - not run on Intel GPUs yet: the model reads text only")
+    elif not hy4_pack_has_vision(pack):
         (ok if a.no_vision else warn)("pictures: off (--no-vision): the model reads text only" if a.no_vision else
                                       f"no vision tower beside {name}'s files: the model reads text only ({ME} "
                                       "--setup asks for it again)")
@@ -11572,7 +12254,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
-           **({"vision": vision} if vision else {})}
+           **({"vision": vision_keep(old.get("vision") or old.get("vision_off"), vision)} if vision else {})}
     kept += keep_server_settings(cfg, old, a, ("layer_split",))
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if env:
@@ -11814,6 +12496,8 @@ def ik2_entry(key: str | None = None) -> dict:
     small = Q.ik2_small_key(key)                       # (Inkling-2-Small's file set: the table's "small")
     if small:
         man = man.get("small") or {}
+        if key != man.get("quant", Q.IK2_SMALL_QUANT):   # (its smaller GGUF: the table's "small" "sizes")
+            man = (man.get("sizes") or {}).get(key) or {}
     elif key != man.get("quant", Q.IK2_QUANT):
         man = (man.get("earlier") or {}).get(key) or {}
     if not man.get("files") or not man.get("revision") or man.get("gguf") not in (man.get("files") or {}):
@@ -11830,12 +12514,33 @@ def ik2_entry(key: str | None = None) -> dict:
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
 
 
-def ik2_quant_pick(a, d: Path, prev: dict) -> str:
+def ik2_small_pick(d: Path, prev: dict, fits: bool) -> str:
+    """Inkling-2-Small's file set where only the model is named (--model inkling-2-small, the setup's list): the config
+    before's; else one whole in the model's folder (nothing downloaded again); else the IQ2_XXS-mix (~150 GB) where it
+    fits in this PC's VRAM and RAM together (fits), else the IQ1_S-mix (129.7 GB)."""
+    if config_family(prev) == "ik2" and Q.ik2_small_key(Q.config_key(prev)):
+        return Q.config_key(prev)
+    for k in Q.IK2_SMALL_QUANTS:
+        if ik2_whole(ik2_entry(k), d):
+            return k
+    return Q.IK2_SMALL_QUANT if fits else Q.IK2_SMALL_IQ1S
+
+
+def ik2_small_fits(vrams: list, ram_gb: float, apu: bool) -> bool:
+    """Whether Inkling-2-Small's IQ2_XXS-mix fits here (tools/ik2_fit.py "small"): an APU's memory holds every expert,
+    else the cards' VRAM and the RAM together hold the model."""
+    z = IK2F.size("small")
+    return vrams[0] >= z["apu_min"] if apu else sum(vrams) + ram_gb >= z["min_total"]
+
+
+def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
     """The file set the setup uses: the one --model names (inkling-2-mini-maya-l / inkling-2-mini-ud-q4_k_xl); else
     the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL where it was set up so - nothing
     downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
     else Maya's Maya-L (Q.IK2_QUANT)."""
     asked = getattr(a, "ik2_quant", None)
+    if asked and Q.ik2_small_key(asked) and getattr(a, "ik2_small_auto", False):
+        return ik2_small_pick(d, prev, fits)               # (Inkling-2-Small by the model's name: by the PC)
     if asked:
         return asked
     if config_family(prev) == "ik2" and (prev.get("installer") or {}).get("ik2_quant"):
@@ -11858,8 +12563,11 @@ def ik2_about(small: bool = False) -> str:
     files = ik2_man(small).get("files") or {}          # (damaged: the setup says so when it is picked)
     if small:
         gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 150 GB"
+        low = ((ik2_man(True).get("sizes") or {}).get(Q.IK2_SMALL_IQ1S) or {}).get("files") or {}
+        gb1 = f"{sum(v[0] for v in low.values()) / 1e9:.1f} GB" if low else "129.7 GB"
         return ("thinkingmachines' Inkling-2-Small (594B, ~17B active: 8 of 384 experts a token) on the engine "
-                f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}); about 150 GB of VRAM and RAM together: "
+                f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}) where it fits, else its IQ1_S-mix ({gb1}; "
+                f"--model {Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one); about 150 / 130 GB of VRAM and RAM together: "
                 "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
                 "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
                 "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
@@ -12105,7 +12813,12 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
     how = ik2_drafting(a)
     args += (["--draft", str(drafter)] if drafter and how != "off" else []) + ["--drafting", how]
-    kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb"))
+    # (--parallel: Answers at once - given now, written; else the config before's, the Models page's or an earlier
+    #  setup's, kept)
+    par = getattr(a, "parallel", None)
+    kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb") + (() if par else ("--parallel",)))
+    if par:
+        set_arg(args, "--parallel", par)
     key = getattr(a, "ik2_quant", None) or Q.IK2_QUANT   # (ik2_quant_pick's)
     inst = {"family": "ik2", "quant": Q.OTHERS[("ik2", key)], "ik2_quant": key, "drafting": how}
     if pc["gpus"][0].get("ik2_vram_gb"):              # (Windows: the card as CUDA gets it, measured - the Models page)
@@ -12113,10 +12826,10 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok),
            "model_name": IK2_SMALL_MODEL_NAME if small else IK2_MODEL_NAME,
-           **({"backend": "hip"} if pc.get("backend") == "hip" else {}),
+           **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
            "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
-           **({"vision": vision} if vision else {})}
+           **({"vision": vision_keep(old.get("vision") or old.get("vision_off"), vision)} if vision else {})}
     kept += keep_server_settings(cfg, old, a)
     # (its cache in FP8 - half the bytes, the faster one deep in a context; the user's own variables kept)
     env = dict(old.get("env") or {})
@@ -12131,7 +12844,12 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
     #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
     apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
-    if not apu_small and IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident" and \
+    intel = pc.get("backend") == "intel"
+    if intel:   # (the Arc card through Level Zero, the kernels the driver compiled kept between starts, its memory read)
+        for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
+                     ("ZES_ENABLE_SYSMAN", "1")):
+            env.setdefault(k, v)
+    if not apu_small and (intel or IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident") and \
             profile.is_file():
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
@@ -12198,6 +12916,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     pc = check_pc(a, "ik2")                            # 1
     vram = float(pc["gpus"][0].get("vram_gb") or 0)
     amd = pc.get("backend") == "hip"
+    intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     apu = False
     if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, the offload path under 24; an APU's memory is the RAM)
         g = dict(pc["gpus"][0])
@@ -12217,7 +12936,10 @@ def set_up_ik2(a, prev: dict) -> Path | None:
             vram = pc["gpus"][0]["ik2_vram_gb"] = round(room, 2)
     step(2, "your choices")                            # 2
     small, size = ik2_small(a), ik2_size(a)            # (Inkling-2-Small: the same steps, its own files and figures)
-    if small:
+    if intel:
+        warn(f"{IK2_SHOWN} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet on other Arc "
+             "cards: experimental, text only - tell us how it goes in an issue")
+    elif small:
         warn(f"{IK2_SMALL_SHOWN} is run by Maya's team on V100s (Linux, one to three with the other experts in RAM) "
              "and a Radeon 8065S (Gorgon Halo, 192 GB, Linux), not yet on every card - tell us how it goes in an issue")
     else:
@@ -12230,7 +12952,10 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = ik2_dir(a, models, prev)
-    a.ik2_quant = ik2_quant_pick(a, d, prev)          # (Maya's Maya-L; an install of unsloth's keeps it)
+    fits = ik2_small_fits([vram] + ([float(g.get("vram_gb") or 0) for g in pc["gpus"][1:]] if not amd else []),
+                          mem_gb()[0], apu) if small else True
+    a.ik2_quant = ik2_quant_pick(a, d, prev, fits)    # (Maya's Maya-L; an install of unsloth's keeps it)
+    size = ik2_size(a)                                 # (Small: its file set's own figures)
     m = ik2_entry(a.ik2_quant)
     if small:
         ok(f"model: {Q.shown('ik2', a.ik2_quant, m['download_gb'])} - thinkingmachines' Inkling-2-Small in "
@@ -12275,12 +13000,30 @@ def set_up_ik2(a, prev: dict) -> Path | None:
                 if IK2F.plan(vram, rec, kv, apu, size)["resident"] else "")
         warn(f"at {context_label(ctx)} the model and its cache do not all fit in this card's {vram:.0f} GB: "
              f"{line}{keep}" + (" - it may not start" if word == "tight" else ""))
+    # (--parallel: given now, else the config before's - maya-ik2 runs it on the resident path on one GPU, the
+    #  context shared out between the conversations, at least 4096 positions each; elsewhere one at a time, a NOTE)
+    par = int(getattr(a, "parallel", None) or (None if other else flag_value(prev_args, "--parallel")) or 1)
+    if par > 1:
+        one = len(vrams) == 1 or (len(vrams) == 2 and IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 1)
+        why = ("the model is split across two GPUs" if not one else
+               "not every expert fits in VRAM" if not fit["resident"] else
+               "the cache is streamed from RAM" if fit.get("kv_streamed") else
+               f"{ctx // par:,} positions a conversation is under 4,096" if ctx // par < 4096 else "")
+        if why:
+            warn(f"--parallel {par}: {ik2_shown(a)} answers several requests at once where every expert stays in "
+                 f"VRAM on one GPU, with at least 4,096 positions each; here {why}, so it answers one at a time "
+                 f"(the config keeps --parallel {par})")
+        else:
+            ok(f"answers at once: {par} (--parallel): each conversation up to {ctx // par:,} tokens of the "
+               f"{context_label(ctx)} context; no drafting while it is above 1; the engine starts fewer where the "
+               "VRAM left beside the model does not hold them all, and says so")
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
     if not IK2_EXE.exists():
         fail(f"the engine was not built ({IK2_EXE})", "the reason is in the build's messages above (maya-ik2 needs "
              + ("an RDNA 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
+                "oneAPI's DPC++ compiler and a discrete Arc card)" if intel else
                 "a V100 / RTX 20 or newer card in the build's GPU list)"))
     gguf = ik2_model_step(a, d, models)               # 5
     if gguf is None:
@@ -12288,16 +13031,24 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     off = IK2F.drafting_off_reason(None if amd else pc["gpus"][0].get("arch"), vram, ctx, kv, amd, apu,
                                    bool(vram1) and IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 2,
                                    size)
-    if off:                                            # (a streamed cache, no room: no drafter, drafting off)
+    if intel:   # (maya-ik2's --drafting auto keeps plain decoding on Intel: no drafter downloaded)
+        ok("drafting: off on Intel GPUs for now (a verify window costs more there than the tokens it saves)")
+        drafter = None
+    elif off:                                          # (a streamed cache, no room: no drafter, drafting off)
         ok(off)
         a.drafting = "off"
         drafter = None
     else:
         drafter = ik2_drafter_step(a, d, vram, ctx, kv, amd)   # (5: its drafter)
     tok = ik2_tokenizer_step(a, d, gguf)              # 6
-    vision = ik2_vision_step(a, pc, meta, llama, d)   # 7
+    if intel:
+        step(7, "pictures")
+        ok("pictures: not on Intel GPUs yet (text only)")
+        vision = None
+    else:
+        vision = ik2_vision_step(a, pc, meta, llama, d)   # 7
     cfg_path = write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, vision, drafter)   # 8
-    if not small:                                      # (Inkling-2-Small: no direction file of its own yet)
+    if not small and not intel:                        # (Inkling-2-Small: no direction file of its own yet;
         ablate_step(cfg_path, "ik2", models, a)        # (its refusal direction, loaded and off by default, when the repo has one)
     return cfg_path
 
@@ -12768,6 +13519,7 @@ def model_option(a) -> str | None:
             a.qwen_quant = key
         return None
     if family == "ik2":                                  # (Inkling-2-Mini; a file set by its id: ik2_quant_pick)
+        a.ik2_small_auto = a.model.strip().lower() not in Q.IK2_SMALL_FILE_IDS   # (Small by its name: by the PC)
         a.model = IK2
         if key is not None:
             a.ik2_quant = key
@@ -12795,9 +13547,10 @@ def main() -> int:
     N.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["cuda", "hip", "metal"],
+    ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
                     help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: experimental, "
-                         "Apple Silicon Macs, text only; the default on a Mac)")
+                         "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
+                         "card, Inkling-2-Mini, and GLM-5.3-Flash Maya-XS as an experiment)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--ablation", choices=["on", "off"],
                     help="GLM, DeepSeek, MiniMax and Inkling-2-Mini: the model's refusal direction loaded (on - each request still "
@@ -12824,7 +13577,8 @@ def main() -> int:
                          f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / --hy4-quant), "
                          f"cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (Maya-L; an install of unsloth's "
                          f"UD-Q4_K_XL keeps it: {Q.IK2_IDS[3]} / {Q.IK2_IDS[4]} name one), "
-                         f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN},"
+                         f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN} (IQ2_XXS-mix where it fits, else IQ1_S-mix: "
+                         f"{Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
     ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {HY4} or {QWEN_SHOWN}: their "
@@ -12883,11 +13637,13 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: answer up to N requests at once "
-                         "(1-8, default 1), kept in the config: they are decoded together, more tokens per second in "
-                         "all; each extra conversation keeps its own context in VRAM, which the expert cache gives "
-                         "up (MiniMax: no KV streaming and no DSpark while N is above 1); Qwen-3.8-Flash-Next and "
-                         "Hy4-Flash serve one request at a time")
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
+                         "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
+                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
+                         "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
+                         "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
+                         "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
+                         "one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "
@@ -13017,7 +13773,7 @@ def main() -> int:
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
     elif have:
-        a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal") else "cuda"
+        a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
     else:
         # nothing set up yet (START-MAYA.bat / ./maya.sh without --backend): Metal on a Mac with Apple Silicon, HIP on
         # a PC with a supported AMD GPU and no NVIDIA one (e.g. Strix Halo)
@@ -13103,8 +13859,11 @@ def main() -> int:
     prev = read_json(have[0]) if have else {}
     if a.check:
         hy4 = a.model == HY4 or bool(getattr(a, "hy4_quant", None))
-        ik2 = a.model == IK2                           # (Inkling-2-Mini's preview: its refusals, or this PC's card)
+        ik2 = a.model == IK2 or (a.backend == "intel" and not a.model)   # (Inkling-2-Mini's preview: its refusals, or
+                                                       #  this PC's card; the Intel backend's one model)
         ds4 = not hy4 and not ik2 and (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
+        if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
+            ds4 = False
         quant = choose_ds4_quant(a, prev) if ds4 else None
         pc = check_pc(a, "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
                       gguf=ds4 and quant != "exl3")
@@ -13115,6 +13874,15 @@ def main() -> int:
         say()
         if a.backend == "metal":
             say(f"This Mac can run Maya on Metal (experimental). Run {ME} without --check to set it up.")
+        elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
+            say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
+                f"--model {INTEL_GLM_ID} to set it up.")
+        elif a.backend == "intel" and hy4:
+            say(f"This PC can run {Q.shown('hy4', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
+                f"intel --model {Q.setup_id('hy4', quant)} to set it up.")
+        elif a.backend == "intel":
+            say(f"This PC can run {IK2_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
+                f"--model {IK2_MODEL_NAME} to set it up.")
         elif a.backend == "hip":
             pick = (f"--gpus {','.join(str(g['index']) for g in pc['gpus'])}" if len(pc["gpus"]) > 1
                     else f"--gpu {pc['gpus'][0]['index']}")

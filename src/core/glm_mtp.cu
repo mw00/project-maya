@@ -31,6 +31,7 @@
 #include "glm_dsa_fast.hpp"   // glm-dsa L1-4: the block's cache rows through its mixer
 #include "glm_fast_state.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
 #include "maya/platform/env_switch.hpp"
@@ -1013,19 +1014,12 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
             rows_hx = TL->fast_->win.head_x + sl0 * (size_t) g.n_embd;
         }
         // ---- the kept tokens go out in order
-        bool more = true;
-        int kept = 0;
-        for (; kept < acc; ++kept) {
-            sp.counter += 1;
-            ++produced;
-            more = emit(forced(out[(size_t) kept])) && produced < max_new;
-            if (!more || force_tok_ >= 0) {
-                ++kept;
-                break;
-            }
-        }
-        const int keep = 1 + kept;
-        const int32_t y2 = forced(out[(size_t) keep - 1]);
+        const auto vc = commit_verify_window_tokens(
+            acc, out.data(), max_new, sp.counter, produced, last_tok_, force_tok_,
+            [this](int32_t s) { return forced(s); }, emit);
+        const bool more = vc.more;
+        const int keep = vc.keep;
+        const int32_t y2 = vc.y2;
         // ---- the commit: the kept rows' recurrent states restored/replayed per part; wait for the crew threads to
         // finish enqueueing their commit work before touching the block part's stream below
         if (!window_commit(keep, err, commit_wait || !more)) { ok = false; break; }

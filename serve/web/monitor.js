@@ -81,7 +81,9 @@ function Throughput({m}) {
     : null;
   const pwhat = live.state === "reading" ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
-  const ms = gen && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
+  // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
+  //  step time: their total rate is not one answer's pace)
+  const ms = many && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
   const hit = fresh && tn.vram_hit != null ? 100 * tn.vram_hit : last && last.hit_rate != null ? 100 * last.hit_rate : null;
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
@@ -245,7 +247,7 @@ const TIER_SETS = {
   // Inkling 2 (maya-ik2): every expert in VRAM (the resident path), or a tier of them with the rest in pinned RAM -
   // fetched over PCIe by the GPU or computed by the CPU lane (the offload path)
   ik2: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the GPU fetched from pinned RAM"},
+    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the GPUs copied from pinned RAM"},
     {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, sub: "experts the CPU lane computed from RAM"},
   ],
   // Ling-3.2-air (maya-ling's STAT lines): the experts VRAM does not hold, taken from RAM (computed on the CPU or copied
@@ -329,6 +331,8 @@ function Tiers({t, eng}) {
                 `${fmt(n.eg_lookup_reads || 0)} read from the SSD`;
         }
         if ((x.key === "disk" || x.key === "ram_fetch") && v == null && ds4) sub = "not measured on this system";
+        // (Inkling 2's mode A - lane parity off: drafting, the split - has no CPU lane: every expert runs on a GPU)
+        if (x.key === "cpu" && eng && eng.engine_kind === "ik2" && eng.lane === 0) sub = "no CPU lane in this mode: every expert runs on a GPU";
         return html`<div class="tile" title=${tip}><span class="stat__label">${x.label}</span>
           <${Num} v=${v == null ? null : fmt(v, x.digits)} unit=${x.unit}/>
           <span class="tile__sub">${stale ? "last answer: " : ""}${sub}</span>
@@ -588,8 +592,9 @@ function totalsLine(t, lg = {}) {
               : tools ? ` · loop guard: ${tools}` : lg.on === false ? " · loop guard off" : "";
   const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
   const read = t.prompt_tokens - t.reused;
-  const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s` : "";
-  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
+  // (every request's tokens over all their time: a mean over the requests, not the last one's - Throughput's figures)
+  const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s overall` : "";
+  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s overall` : "";
   // (the requests' count is the hero's Requests served)
   return `Since ${since}: ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ${fmt(t.output_tokens)} written${oSpeed}${loops}`;
 }

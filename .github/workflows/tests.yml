@@ -48,6 +48,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_numa_diag_test.cpp -o "$RUNNER_TEMP/glm_numa_diag_test"
           "$RUNNER_TEMP/glm_numa_diag_test"
+      - name: GLM speculative verify-window commit invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
+          "$RUNNER_TEMP/glm_verify_commit_test"
       - name: DeepSeek CPU row preparation (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_cpu_prepare_rows_test.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
@@ -58,6 +62,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
           "$RUNNER_TEMP/ling_unit_test"
+      - name: Hy4 tensor-parallel Summer startup race (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
+          "$RUNNER_TEMP/hy4_tp_summer_test"
       - name: Server tests
         # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
         # step at 14 minutes instead of the job's 20 with nothing to read

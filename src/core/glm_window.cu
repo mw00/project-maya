@@ -45,6 +45,30 @@ namespace maya::core {
 
 namespace {
 
+static bool win_kda_fused_env() {
+    static const bool v = [] {
+        const char* e = getenv("MAYA_GLM_WIN_KDA_FUSED");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+static bool win_fetch_batch_env() {
+    static const bool v = [] {
+        const char* e = getenv("MAYA_GLM_WIN_FETCH_BATCH");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
+static bool win_fetch_overlap_env() {
+    static const bool v = [] {
+        const char* e = getenv("MAYA_GLM_WIN_FETCH_OVERLAP");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 float* take_f(uint8_t*& at, size_t floats) {
     float* p = (float*) at;
     at += (floats * sizeof(float) + 255u) & ~(size_t) 255u;
@@ -233,6 +257,8 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     for (auto* a : W.ans_h)
         if (a) cudaFreeHost(a);
     cudaEvent_t ev = W.ev_hop;
+    cudaStream_t fs = W.fetch_s;
+    cudaEvent_t evr = W.ev_routed, evf = W.ev_fetched;
     cudaEvent_t evt[kPipeSlots], evp[kPipeSlots];
     std::copy(std::begin(W.ev_tok), std::end(W.ev_tok), evt);
     std::copy(std::begin(W.ev_pick), std::end(W.ev_pick), evp);
@@ -243,6 +269,9 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     std::vector<const char*> pnm = std::move(W.ev_name);
     W = FastState::Win{};
     W.ev_hop = ev;
+    W.fetch_s = fs;
+    W.ev_routed = evr;
+    W.ev_fetched = evf;
     std::copy(evt, evt + kPipeSlots, W.ev_tok);
     std::copy(evp, evp + kPipeSlots, W.ev_pick);
     W.bank = bank;
@@ -269,6 +298,8 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.kin_layer = T * (3 * DI + 2 * (size_t) g.kda_head_dim + (size_t) g.n_head);
     const size_t f4 = sizeof(float);
     const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
+    const bool need_kda_tmp = win_kda_fused_env() && n_kda > 0 && g.kda_head_dim == 128 && g.d_conv <= 5;
+    const bool need_overlap = win_fetch_overlap_env();
     const size_t need = 2 * al(T * hcE * f4) + al(T * E * f4) * 3 + al(T * 8 * f4) * 2 + al(T * 16 * f4) +
                         al(T * W.xq_s) + al(T * W.gq_s) + 2 * al(T * (size_t) g.q_lora * f4) + al(T * W.qrq_s) +
                         al(T * (size_t) g.kv_lora * f4) + 2 * al(T * (size_t) g.idx_key * f4) +
@@ -284,7 +315,9 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
                         al(T * ((size_t) FF / 32 * q8)) + al(T * E * f4) + al(T * 8 * ((size_t) g.n_ff_exp / 32 * q8)) +
                         al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(64) + al(T * 64) +
                         al(T * ((4 * E / 512) * 26 + 64) * f4) + al(T * 64) +   // each token's hc partials and counter
-                        (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0);
+                        (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0) +
+                        (need_kda_tmp ? al((size_t) 5 * 8 * DI * f4) : 0) +
+                        (need_overlap ? al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) : 0);
     if (cudaMalloc(&W.arena, need) != cudaSuccess) {
         cudaGetLastError();
         W.arena = nullptr;
@@ -323,6 +356,7 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.tok = (int*) take_b(at, TS * sizeof(int));
     W.emb = take_f(at, TS * E);
     W.kin = n_kda > 0 ? take_f(at, (size_t) n_kda * W.kin_layer) : nullptr;
+    W.kda_tmp = need_kda_tmp ? take_f(at, (size_t) 5 * 8 * DI) : nullptr;
     W.q_abs = take_f(at, T * (size_t) g.n_head * g.kv_lora);
     W.ctx = take_f(at, T * (size_t) g.n_head * g.kv_lora);
     W.cells = (int*) take_b(at, T * (size_t) g.n_sel_max() * sizeof(int));
@@ -341,6 +375,10 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
     W.grp_start = (int*) take_b(at, (T * 8 + 1) * f4);
     W.grp_ent = (int*) take_b(at, (T * 8 + 1) * f4);
     W.n_groups = (int*) take_b(at, (T * 8 + 1) * f4);
+    W.grp_ptr2 = need_overlap ? (unsigned long long*) take_b(at, T * 8 * 8) : nullptr;
+    W.grp_start2 = need_overlap ? (int*) take_b(at, (T * 8 + 1) * f4) : nullptr;
+    W.grp_ent2 = need_overlap ? (int*) take_b(at, (T * 8 + 1) * f4) : nullptr;
+    W.n_groups2 = need_overlap ? (int*) take_b(at, (T * 8 + 1) * f4) : nullptr;
     W.scr = (unsigned int*) take_b(at, 64);
     W.cpu_seq_w = (unsigned int*) take_b(at, T * 64);
     W.hc_part_n = (4 * E / 512) * 26 + 64;   // (as the token path's F->part)
@@ -369,10 +407,27 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
         cudaHostAlloc((void**) &W.tok_h, TS * sizeof(int), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &W.emb_h, TS * E * f4, cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &W.hop_h, TS * hcE * f4, cudaHostAllocPortable) != cudaSuccess ||
-        (W.ev_hop == nullptr && cudaEventCreateWithFlags(&W.ev_hop, cudaEventDisableTiming) != cudaSuccess)) {
+        (W.ev_hop == nullptr && cudaEventCreateWithFlags(&W.ev_hop, cudaEventDisableTiming) != cudaSuccess) ||
+        (need_overlap && W.ev_routed == nullptr && cudaEventCreateWithFlags(&W.ev_routed, cudaEventDisableTiming) != cudaSuccess) ||
+        (need_overlap && W.ev_fetched == nullptr && cudaEventCreateWithFlags(&W.ev_fetched, cudaEventDisableTiming) != cudaSuccess)) {
         cudaGetLastError();
         err = "glm window: the pinned window buffers did not allocate";
         return false;
+    }
+    if (need_overlap && W.fetch_s == nullptr) {
+#if !defined(MAYA_USE_HIP)
+        int lo = 0, hi = 0;
+        if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && hi < lo) {
+            if (cudaStreamCreateWithPriority(&W.fetch_s, cudaStreamNonBlocking, hi) != cudaSuccess) {
+                cudaGetLastError();
+                W.fetch_s = nullptr;
+            }
+        }
+#endif
+        if (W.fetch_s == nullptr && cudaStreamCreateWithFlags(&W.fetch_s, cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            W.fetch_s = nullptr;
+        }
     }
     if (W.skip_d == nullptr && cudaMalloc((void**) &W.skip_d, sizeof(int)) != cudaSuccess) {
         cudaGetLastError();
@@ -461,6 +516,9 @@ void Glm5Model::win_free() {
     if (W.emb_h) cudaFreeHost(W.emb_h);
     if (W.hop_h) cudaFreeHost(W.hop_h);
     if (W.ev_hop) cudaEventDestroy(W.ev_hop);
+    if (W.ev_routed) cudaEventDestroy(W.ev_routed);
+    if (W.ev_fetched) cudaEventDestroy(W.ev_fetched);
+    if (W.fetch_s) cudaStreamDestroy(W.fetch_s);
     for (cudaEvent_t e : W.ev)
         if (e) cudaEventDestroy(e);
     if (W.uid) cudaFree(W.uid);
@@ -513,7 +571,11 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
     if (!gf::mv(j, 5, s)) { err = "glm window: dsa projections"; return false; }
     mark("dsa_proj_mv");
     // every token's caches first (a query reads only positions up to its own, and only completed pools)
-    for (int t = t0; t < t0 + T; ++t) {
+    static const bool dsa_prep_batch = [] {
+        const char* v = getenv("MAYA_GLM_WIN_DSA_PREP_BATCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const auto make_dsa_prep = [&](int t) {
         gf::DsaPrepArgs d;
         d.qr_raw = W.qr_raw + (size_t) t * g.q_lora;
         d.q_a_norm = Ly.q_a_norm;
@@ -538,7 +600,12 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         d.ring = ik_ring_;
         d.p = (int) (p0 + t);
         d.eps = g.norm_eps;
-        gf::dsa_prep(d, s);
+        return d;
+    };
+    if (dsa_prep_batch && T > 1 && !kv_streamed(kv_, il) && g.idx_key <= 128 && g.idx_kpool <= 16) {
+        gf::dsa_prep_win(make_dsa_prep(t0), T, W.qrq_s, s);
+    } else {
+        for (int t = t0; t < t0 + T; ++t) gf::dsa_prep(make_dsa_prep(t), s);
     }
     mark("dsa_prep");
     gf::MvJob j2[2];
@@ -573,39 +640,54 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
     thread_local std::vector<int> nsel;
     nsel.clear();
     const bool rows = batched && W.cells != nullptr && !kv_streamed(kv_, il);
-    for (int t = t0; t < t0 + T; ++t) {
-        const int64_t p = p0 + t;
-        const float* iq = W.iq + (size_t) t * g.idx_heads * g.idx_key;
-        const int pool_done = (int) ((p + 1) / g.idx_kpool);
-        const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();   // (as fast_dsa)
-        if (pool_done > 0 && !all)
-            // (token = true: MAYA_GLM_DSA_SCORE2's kernel for a window's tokens as for the single-token path - the same
-            //  bits; without it the switch did nothing in a DFlash decode, where every token is a window token)
-            gf::dsa_score(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key, g.idx_heads,
-                          pool_done, F->score, s, true);
-        const int top_pools = std::min(g.top_pools_max(), pool_done);
-        const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
-        int* const sel = rows ? W.cells + (size_t) (t - t0) * nsm : F->cells;
-        if (all) gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, sel, s);
-        else gf::dsa_select(F->score, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, sel, s);
-        if (rows) {
-            nsel.push_back(n_sel);
-            continue;
+    const int last_pool_done = (int) ((p0 + t0 + T) / g.idx_kpool);
+    if (rows && T > 1 && last_pool_done <= g.top_pools_max() && gf::dsa_select_all_on()) {
+        const int tail = g.idx_select_tail ? g.idx_kpool - 1 : 0;
+        gf::dsa_select_all_win((int) (p0 + t0), T, g.idx_kpool, tail, nsm, W.cells, s);
+        for (int t = t0; t < t0 + T; ++t) {
+            const int pool_done = (int) ((p0 + t + 1) / g.idx_kpool);
+            nsel.push_back(g.idx_kpool * pool_done + tail);
         }
-        // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
-        const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
-        if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
-                                      W.ctx + (size_t) t * ad, s, lat_q8_))
-            continue;
-        if (batched) {   // (the first token: the split attention is not available here - every token per token)
-            batched = false;
-            if (t > t0) {
-                err = "glm window: the batched MLA lost its attention mid-window";
-                return false;
+    } else {
+        for (int t = t0; t < t0 + T; ++t) {
+            const int64_t p = p0 + t;
+            const float* iq = W.iq + (size_t) t * g.idx_heads * g.idx_key;
+            const int pool_done = (int) ((p + 1) / g.idx_kpool);
+            const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();   // (as fast_dsa)
+            const int top_pools = std::min(g.top_pools_max(), pool_done);
+            const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
+            int* const sel = rows ? W.cells + (size_t) (t - t0) * nsm : F->cells;
+            // dsa_score + dsa_select in one call where it runs (MAYA_GLM_DSA_INDEXER), as fast_dsa
+            if (all || pool_done == 0 ||
+                !gf::dsa_indexer(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key,
+                                 g.idx_heads, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, F->score, sel, s)) {
+                if (pool_done > 0 && !all)
+                    // (token = true: MAYA_GLM_DSA_SCORE2's kernel for a window's tokens as for the single-token path - the
+                    //  same bits; without it the switch did nothing in a DFlash decode, where every token is a window token)
+                    gf::dsa_score(iq, state_ + dsa_pool_[(size_t) il], W.iw + (size_t) t * g.idx_heads, g.idx_key,
+                                  g.idx_heads, pool_done, F->score, s, true);
+                if (all) gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, sel, s);
+                else gf::dsa_select(F->score, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, sel, s);
             }
+            if (rows) {
+                nsel.push_back(n_sel);
+                continue;
+            }
+            // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
+            const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
+            if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
+                                          W.ctx + (size_t) t * ad, s, lat_q8_))
+                continue;
+            if (batched) {   // (the first token: the split attention is not available here - every token per token)
+                batched = false;
+                if (t > t0) {
+                    err = "glm window: the batched MLA lost its attention mid-window";
+                    return false;
+                }
+            }
+            gf::mla(W.q + (size_t) t * qd, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head,
+                    (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
         }
-        gf::mla(W.q + (size_t) t * qd, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head,
-                (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
     }
     if (rows && !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
                                       g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
@@ -643,7 +725,7 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
 // scratch slots are single: a token's are used up before the next token's route.
 // tokens t0 .. t0 + T - 1; part 0: the whole FFN, 1: its front (router, routes, fetches), 2: its back (the experts and
 // the CPU lane's answers) - a staggered window issues another group's attention between the two.  gid: the group
-// (0 / 1: scratch slots 0-3 / 4-7 with a claim word each, so a group's next layer cannot reuse the other's slots)
+// (0 / 1: scratch slots 0-3 / 4-7 for 8 slots, or 0-7 / 8-15 with MAYA_GLM_WIN_SCRATCH_16=1)
 bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::string& err) {
     FastState* F = fast_;
     auto& W = F->win;
@@ -708,8 +790,14 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         const char* v = getenv("MAYA_GLM_WIN_ALLCPU");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    static const int win_allcpu_max_t = [] {
+        const char* v = getenv("MAYA_GLM_WIN_ALLCPU_MAX_T");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
     unsigned long long win_plan = F->cpu_plan;
-    if (all_cpu_env && F->cpu_plan != 0ull && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) {
+    if (F->cpu_plan != 0ull &&
+        ((all_cpu_env && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) ||
+         (win_allcpu_max_t > 0 && T <= win_allcpu_max_t))) {
         win_plan = 0ull;
         for (int f = 1; f <= 8; ++f) win_plan |= (unsigned long long) f << (4 * f);
     }
@@ -771,29 +859,87 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             }
             gf::moe_cpu_wait_rows(cw, T, E, s);
         };
-        // this layer's scratch claims (word 1 stays sticky): all 8 slots free, or the group's 4 (words 8 / 9 hold the
+        // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
         // claim words that leave a group only its own slots free)
         unsigned int* scr = W.scr + (gid == 1 ? 2 : 0);
+        const bool fetch_batch_env = win_fetch_batch_env();
+        const bool fetch_overlap_env = win_fetch_overlap_env();
+        static const int fetch_sms_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_FETCH_SMS");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 24;
+        }();
+        static const bool x3_batch_early = [] {
+            const char* v = getenv("MAYA_GLM_WIN_X3");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool batch_fetch = (fetch_batch_env || fetch_overlap_env) && F->ram_resident_warm;
+        const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+        const bool overlap_fetch = fetch_overlap_env && batch_fetch && part == 0 && !multi && Ly.exl3 && x3_batch_early &&
+                                   W.wh != nullptr && x3::several_ok() && !F->all_resident && !win_all_cpu_now &&
+                                   W.grp_ptr2 != nullptr && W.fetch_s != nullptr && W.ev_routed != nullptr &&
+                                   W.ev_fetched != nullptr;
         if (part != 2) {
         if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
         else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
-        for (int t = t0; t < t0 + T; ++t) {
-            const gf::MoeDev mt = tok_dev(t);
-            gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
-                          g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
-                          W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
-                          nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
-                          scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
-                          g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
-            ++F->expected;
-            // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
-            if (!F->all_resident) {
-                gf::moe_wait(mt, E, s);
-                gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
+        if (batch_fetch) {
+            static bool said_fb = false;
+            if (!said_fb) {
+                said_fb = true;
+                std::fprintf(stderr, "glm window: batched route-first + moe_fetch_win active (overlap=%d, fetch_sms=%d)\n",
+                             overlap_fetch ? 1 : 0, fetch_sms_env);
             }
-            if (W.uid != nullptr)
-                cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
-                                cudaMemcpyDeviceToDevice, s);
+            {
+                for (int t = t0; t < t0 + T; ++t) {
+                    const gf::MoeDev mt = tok_dev(t);
+                    gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
+                                  g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
+                                  W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
+                                  nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
+                                  scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
+                                  g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
+                                  gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
+                    ++F->expected;
+                    if (W.uid != nullptr)
+                        cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
+                                        cudaMemcpyDeviceToDevice, s);
+                }
+            }
+            if (!F->all_resident && !win_all_cpu_now) {
+                if (overlap_fetch) {
+                    cudaEventRecord(W.ev_routed, s);
+                    cudaStreamWaitEvent(W.fetch_s, W.ev_routed, 0);
+                    gf::moe_fetch_win(W.mfetch + 8 * t0, W.mplan_ptr + 8 * t0, T * 8, Ly.blob, W.fetch_s, fetch_sms_env);
+                    cudaEventRecord(W.ev_fetched, W.fetch_s);
+                } else {
+                    gf::moe_fetch_win(W.mfetch + 8 * t0, W.mplan_ptr + 8 * t0, T * 8, Ly.blob, s);
+                }
+            }
+        } else {
+            for (int t = t0; t < t0 + T; ++t) {
+                const gf::MoeDev mt = tok_dev(t);
+                gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
+                              g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
+                              W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
+                              nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
+                              scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
+                              g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
+                              gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
+                ++F->expected;
+                // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
+                // (only after the start's warm check: MAYA_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
+                // disk needs the wait's answer)
+                static const bool warm_checked = [] {
+                    const char* v = getenv("MAYA_GLM_WARM");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (!F->all_resident && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
+                    gf::moe_wait(mt, E, s);
+                    gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
+                }
+                if (W.uid != nullptr)
+                    cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
+                                    cudaMemcpyDeviceToDevice, s);
+            }
         }
         if (prof_b) W.mark("moe_routes", s);
         }
@@ -857,20 +1003,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             return v == nullptr || std::atoi(v) != 0;
         }();
         if (Ly.exl3 && x3_batch && W.wh != nullptr && x3::several_ok()) {
-            gf::MoeWin mw;
-            mw.plan_ptr = W.mplan_ptr + 8 * t0;
-            mw.grp_ptr = W.grp_ptr;
-            mw.grp_start = W.grp_start;
-            mw.grp_ent = W.grp_ent;
-            mw.n_groups = W.n_groups;
-            mw.T = T;
-            mw.k = g.n_exp_used;
-            gf::moe_win_group(mw, s);
             x3::WinArgs xa;
-            xa.grp_ptr = W.grp_ptr;
-            xa.grp_start = W.grp_start;
-            xa.grp_ent = W.grp_ent;
-            xa.n_groups = W.n_groups;
             xa.plan_ptr = W.mplan_ptr + 8 * t0;
             xa.plan_w = W.mplan_w + 8 * t0;
             xa.cpu_part = W.mcpu_part + (size_t) E * t0;
@@ -888,9 +1021,64 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             xa.n_embd = E;
             xa.n_ff = g.n_ff_exp;
             xa.limit = g.swiglu_exp;
-            if (!x3::win_experts(xa, s)) {
-                err = "glm window: the batched EXL3 experts";
-                return false;
+            if (overlap_fetch) {
+                gf::MoeWinSplit ms;
+                ms.plan_ptr = W.mplan_ptr + 8 * t0;
+                ms.fetch_src = W.mfetch + 8 * t0;
+                ms.grp_ptr_res = W.grp_ptr;
+                ms.grp_start_res = W.grp_start;
+                ms.grp_ent_res = W.grp_ent;
+                ms.n_groups_res = W.n_groups;
+                ms.grp_ptr_fet = W.grp_ptr2;
+                ms.grp_start_fet = W.grp_start2;
+                ms.grp_ent_fet = W.grp_ent2;
+                ms.n_groups_fet = W.n_groups2;
+                ms.T = T;
+                ms.k = g.n_exp_used;
+                gf::moe_win_group_split(ms, s);
+                // Pass 1: resident VRAM experts while fetch_s copies fetched experts over PCIe in parallel!
+                xa.grp_ptr = W.grp_ptr;
+                xa.grp_start = W.grp_start;
+                xa.grp_ent = W.grp_ent;
+                xa.n_groups = W.n_groups;
+                xa.do_experts = true;
+                xa.do_combine = false;
+                if (!x3::win_experts(xa, s)) {
+                    err = "glm window: the batched EXL3 resident experts";
+                    return false;
+                }
+                if (prof_b) W.mark("moe_res_exp", s);
+                cudaStreamWaitEvent(s, W.ev_fetched, 0);
+                if (prof_b) W.mark("moe_fetch_wait", s);
+                // Pass 2: fetched experts + combine all entries in exact plan order
+                xa.grp_ptr = W.grp_ptr2;
+                xa.grp_start = W.grp_start2;
+                xa.grp_ent = W.grp_ent2;
+                xa.n_groups = W.n_groups2;
+                xa.do_experts = true;
+                xa.do_combine = true;
+                if (!x3::win_experts(xa, s)) {
+                    err = "glm window: the batched EXL3 fetched experts";
+                    return false;
+                }
+            } else {
+                gf::MoeWin mw;
+                mw.plan_ptr = W.mplan_ptr + 8 * t0;
+                mw.grp_ptr = W.grp_ptr;
+                mw.grp_start = W.grp_start;
+                mw.grp_ent = W.grp_ent;
+                mw.n_groups = W.n_groups;
+                mw.T = T;
+                mw.k = g.n_exp_used;
+                gf::moe_win_group(mw, s);
+                xa.grp_ptr = W.grp_ptr;
+                xa.grp_start = W.grp_start;
+                xa.grp_ent = W.grp_ent;
+                xa.n_groups = W.n_groups;
+                if (!x3::win_experts(xa, s)) {
+                    err = "glm window: the batched EXL3 experts";
+                    return false;
+                }
             }
         } else if (Ly.exl3) {
             // EXL3: each token's routed experts on the token path's kernels (its own plan, F32 input and host part)
@@ -1078,9 +1266,23 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             for (int i = 0; i < 6; ++i) cols(j[i], n, (int64_t) W.xq_s, E, ys[i]);
             if (!gf::mv(j, 6, s)) { err = "glm window: kda projections"; return false; }
             mark("kda_proj_mv");
-            for (int t = t0; t < t0 + n; ++t)
-                kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
-                          state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
+            if (win_kda_fused_env() && W.kda_tmp != nullptr && n > 1 && n <= 8 && g.kda_head_dim == 128 && g.d_conv <= 5) {
+                const KdaIn in0 = kda_in(g, base, W.tmax, t0);
+                gf::KdaPrepArgs kp;
+                for (int i = 0; i < 3; ++i) { kp.proj[i] = in0.proj[i]; kp.conv_w[i] = Ly.conv[i]; }
+                kp.conv_state = state_ + kda_conv_[(size_t) il];
+                kp.fa = in0.fa; kp.ga = in0.ga;
+                kp.f_b = Ly.f_b; kp.g_b = Ly.g_b;
+                kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
+                kp.lower_bound = g.kda_lb;
+                kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
+                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
+                            (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
+            } else {
+                for (int t = t0; t < t0 + n; ++t)
+                    kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
+                              state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
+            }
             mark("kda_tokens");
             gf::MvJob o = {Ly.out.q, (const uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, nullptr, W.mixer + (size_t) t0 * E,
                            nullptr, 1.0f, Ly.out.type, DI, E};
@@ -1127,7 +1329,11 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     // layer; the routes reach the host in order A(l), B(l), A(l + 1), ..), and each token's arithmetic is the same.
     // MAYA_GLM_WIN_STAGGER=0: all the tokens a layer at a time; auto: window()'s measured choice (win_stagger_mode)
     static const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");   // (fast_moe_window's)
-    const bool stagger = W.stagger_now && batch_env && T >= 2 && !W.per_token && W.mplan_ptr != nullptr;
+    static const int stag_min_t = [] {
+        const char* v = getenv("MAYA_GLM_WIN_STAGGER_MIN_T");
+        return v != nullptr ? std::max(2, std::atoi(v)) : 2;
+    }();
+    const bool stagger = W.stagger_now && batch_env && T >= stag_min_t && !W.per_token && W.mplan_ptr != nullptr;
     if (stagger) {
         const int ka = (T + 1) / 2, kb = T - ka;
         if (!pre(l0_, 0, ka, 1, 0) || !pre(l0_, ka, kb, 1, 1)) return false;
@@ -1157,7 +1363,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
 }
 
 bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                       const maya::kernels::SamplerParams* sp) {
+                       const maya::kernels::SamplerParams* sp, bool fresh) {
     if (fast_ == nullptr || T < 1 || T > kWinMax) {
         err = "glm window: needs the fast path and 1.." + std::to_string(kWinMax) + " tokens";
         return false;
@@ -1183,11 +1389,14 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
     // between tokens: every device idle, the tiers' edits in; the recurrent states saved (window_commit restores them)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        cudaStreamSynchronize(m->fast_->cs);
+        if (m->fast_->win.tmax < kWinMax || m->fast_->lp.empty() || m->fast_->rc.empty())
+            cudaStreamSynchronize(m->fast_->cs);
         if (!m->win_alloc(kWinMax, err)) return false;
         if (!m->fast_boundary(err)) return false;
-        // (a window of one token keeps it: nothing to restore)
-        if (T > 1 && !m->spec_kda_copy(false)) {
+        // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
+        const bool cur = m->kda_bak_cur_ && !fresh;
+        m->kda_bak_cur_ = false;
+        if (T > 1 && !cur && !m->spec_kda_copy(false)) {
             err = "glm window: the recurrent-state backup did not allocate";
             return false;
         }
@@ -1198,12 +1407,18 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         auto& Wm = m->fast_->win;
         if (Wm.scr != nullptr) {
             // the claim and sticky words of both groups; words 8 / 9: the claim words that leave group A slots 0-3
-            // and group B slots 4-7 (a staggered window's layer halves: fast_moe_window)
+            // (0-7 when 16-slot opt-in is enabled) and group B slots 4-7 (8-15) (fast_moe_window)
             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
             if (Wm.scr_h != nullptr) {
-                // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
-                Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
-                Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
+                if (gf::win_scratch_slots() == 16) {
+                    // bits 16-31: the group's own slots in 16-slot mode
+                    Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
+                    Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
+                } else {
+                    // bits 8-15: the group's own slots in default 8-slot mode
+                    Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
+                    Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
+                }
                 cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
                                 m->fast_->cs);
             }
@@ -1533,6 +1748,8 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
                             cudaMemcpyHostToDevice, F->cs);
         }
     }
+    // (the window's serial into the device's word, ahead of its provisional routes - gf::ProvLog)
+    if (t == 0 && F->prov_ser != 0 && F->prov_d != nullptr) gf::prov_tag(F->prov_d, F->prov_ser, F->cs);
     W.pipe_t = t;
     F->bnd_tokens.fetch_add(1, std::memory_order_relaxed);
     gf::set_skip(W.from != nullptr ? W.skip_d : nullptr);
@@ -1765,6 +1982,40 @@ bool Glm5Model::win_pipe_begin(int32_t first, std::string& err, const maya::kern
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
             m->fast_->win.from = skip_on ? WH.from_h + WH.bank : nullptr;
     }
+    // ... and since whether such a token ran is timing, the routes of every token after the first are PROVISIONAL
+    // (gf::ProvLog): no lasting tier trace until window_commit keeps or drops them - the same expert placement from
+    // start to start.  MAYA_GLM_WIN_PROV=0: their tier moves count at once, as before (A/B; not steady on a split)
+    static const bool prov_on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_PROV");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (skip_on && prov_on) {
+        win_serial_ = win_serial_ % gf::kProvSerMask + 1;
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+            FastState* F = m->fast_;
+            if (F->prov_ser != 0) {   // (a window that ended without its commit - an error: its drafts' routes drop)
+                F->prov_keep[(unsigned int) F->prov_ser & 63u].store(((uint64_t) (unsigned int) F->prov_ser << 8) | 1u,
+                                                                     std::memory_order_release);
+                F->prov_ser = 0;
+            }
+            if (F->prov_d == nullptr) {
+                const int stride = g_.n_layers + 2;   // (a log entry per layer, the NextN block's included)
+                const size_t bytes = gf::prov_bytes(stride, kPipeMax);
+                cudaSetDevice(m->dev_);
+                int* d = nullptr;
+                const int head[2] = {0, stride};
+                if (cudaMalloc((void**) &d, bytes) != cudaSuccess || cudaMemset(d, 0, bytes) != cudaSuccess ||
+                    cudaMemcpy(d, head, sizeof(head), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (d != nullptr) cudaFree(d);
+                    err = "glm window: the provisional route log did not allocate";
+                    return false;
+                }
+                F->prov_d = d;
+            }
+            F->prov_ser = (int) win_serial_;
+        }
+        cudaSetDevice(dev_);
+    }
     cudaSetDevice(dev_);
     if (n_parts > 1 && win_threads_on()) {
         if (crew_ == nullptr) {
@@ -1956,6 +2207,7 @@ bool Glm5Model::win_pipe_end(int32_t* out, std::string& err) {
     for (int t = 0; t < T; ++t)
         if (!win_pipe_pick(t, out[t], err)) return false;
     if (!win_pipe_settle(err)) return false;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) m->win_prov_commit(T);   // (every token kept)
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
         cudaStreamSynchronize(m->fast_->cs);
@@ -2128,6 +2380,21 @@ void Glm5Model::win_commit_part(int n_keep) {
     }
 }
 
+// this part's share of a provisional window's commit (gf::ProvLog): prov_commit on its stream, then the keep out to
+// its service thread (fast_prov_resolve) - once a window
+void Glm5Model::win_prov_commit(int keep) {
+    FastState* F = fast_;
+    if (F == nullptr || F->prov_ser == 0) return;
+    const unsigned int ser = (unsigned int) F->prov_ser;
+    F->prov_ser = 0;
+    keep = std::max(1, std::min(keep, 255));
+    if (F->prov_d != nullptr && F->win.T > 1) {
+        cudaSetDevice(dev_);
+        gf::prov_commit(F->prov_d, (int) ser, F->win.T, keep, l0_, l1_, F->md.tab, F->md.n_keys, F->md.dcnt, F->cs);
+    }
+    F->prov_keep[ser & 63u].store(((uint64_t) ser << 8) | (uint64_t) keep, std::memory_order_release);
+}
+
 void Glm5Model::win_commit_wait() {
     if (crew_ == nullptr || crew_->commit_want.empty()) return;
     for (size_t i = 0; i < crew_->w.size() && i < crew_->commit_want.size(); ++i)
@@ -2142,6 +2409,11 @@ bool Glm5Model::window_commit(int n_keep, std::string& err, bool wait) {
     }
     const int T = fast_->win.T;
     const int64_t p0 = fast_->win.p0;
+    // a pipelined window's provisional routes (gf::ProvLog): the cancelled tokens' claims undone and the kept ones'
+    // counts added on each part's stream, behind all of the window's tokens (every one is enqueued: win_pipe_settle
+    // came first), and the keep out to the service threads
+    if (fast_->win.piped)
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) m->win_prov_commit(n_keep);
     // a pipelined window's parts each enqueue their own restore and replay on their crew thread, at once (one after
     // the other here, ~0.5 ms of the round on 9 GPUs between the last pick and the next anchor); this waits for the
     // enqueues, so the state is committed in stream order when it returns, as below

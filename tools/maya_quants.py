@@ -245,10 +245,12 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
-          ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix"}        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
+          ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
+          ("ik2", "iq1_s-mix"): "IQ1_S-mix"}            # (its smaller GGUF, the same repo: 129.7 GB)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
-             ("ik2", "iq2_xxs-mix"): "Inkling 2 Small"}   # (Inkling 2's other size: its own name on screen)
+             ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
+             ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
@@ -269,13 +271,24 @@ IK2_IDS = ("inkling-2-mini", "inkling2-mini", "ik2-mini", *IK2_FILE_IDS)
 IK2_SMALL = "Inkling-2-Small"
 IK2_SMALL_SHOWN = "Inkling 2 Small"
 IK2_SMALL_QUANT = "iq2_xxs-mix"
-IK2_SMALL_QUANTS = (IK2_SMALL_QUANT,)
-IK2_SMALL_IDS = ("inkling-2-small", "inkling2-small", "ik2-small", "inkling-2-small-iq2_xxs-mix")
+# (its two file sets: IQ2_XXS-mix, ~150 GB - the setup's where it fits - and IQ1_S-mix, 129.7 GB - the setup's where
+#  the larger one does not fit; download.json's "small" and its "sizes").  The model's name alone: the setup picks
+IK2_SMALL_IQ1S = "iq1_s-mix"
+IK2_SMALL_QUANTS = (IK2_SMALL_QUANT, IK2_SMALL_IQ1S)
+IK2_SMALL_FILE_IDS = {"inkling-2-small-iq2_xxs-mix": IK2_SMALL_QUANT, "inkling-2-small-iq1_s-mix": IK2_SMALL_IQ1S,
+                      "inkling-2-small-iq1s": IK2_SMALL_IQ1S}
+IK2_SMALL_IDS = ("inkling-2-small", "inkling2-small", "ik2-small", *IK2_SMALL_FILE_IDS)
 
 
 def ik2_small_key(key) -> bool:
     """Whether an Inkling 2 file set (the setup's key) is Inkling-2-Small's."""
     return str(key or "").lower() in IK2_SMALL_QUANTS
+
+
+def ik2_fit_size(key) -> str:
+    """tools/ik2_fit.py's size of an Inkling 2 file set: "mini", "small" (IQ2_XXS-mix) or "small-iq1s" (IQ1_S-mix)."""
+    k = str(key or "").lower()
+    return "small-iq1s" if k == IK2_SMALL_IQ1S else "small" if k in IK2_SMALL_QUANTS else "mini"
 # --mm3-quant also takes the tier as DeepSeek's --ds4-quant does (maya-xs), beside its first names (gguf-xs)
 MM3_QUANT_ALIASES = {"maya-xs": "gguf-xs", "maya-s": "gguf-s"}
 
@@ -342,8 +355,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "hy4", None
     if low in IK2_IDS:                                 # (Inkling-2-Mini: the model, or one of its file sets)
         return "ik2", IK2_FILE_IDS.get(low)
-    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small: its one file set)
-        return "ik2", IK2_SMALL_QUANT
+    if low in IK2_SMALL_IDS:                           # (Inkling-2-Small: a file set by its id; the model: the larger)
+        return "ik2", IK2_SMALL_FILE_IDS.get(low, IK2_SMALL_QUANT)
     if low in ("ling", "ling-3.2-air", "ling32", "ling32-air"):
         return "ling", None
     for f in ("deepseek", "minimax", "qwen", "hy4"):

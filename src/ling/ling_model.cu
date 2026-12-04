@@ -620,10 +620,30 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.numa_node = sys::gpu_numa_node(bus_id);
         }
         if (gp.numa_node < 0 && !cpu_topo_.node_ids.empty()) gp.numa_node = cpu_topo_.node_ids[0];
-        const int m0 = (n_moe * gi) / ngpu;
-        const int m1 = (n_moe * (gi + 1)) / ngpu;
-        gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
-        gp.l1 = c.n_dense_lead + m1;
+        if (!o_.layer_split.empty()) {
+            if (o_.layer_split.size() != (size_t) ngpu) {
+                throw std::runtime_error("maya-ling: --layer-split count (" + std::to_string(o_.layer_split.size()) +
+                                         ") must match GPU count (" + std::to_string(ngpu) + ")");
+            }
+            int sum = 0;
+            for (int v : o_.layer_split) {
+                if (v < 1) throw std::runtime_error("maya-ling: --layer-split entries must be >= 1");
+                sum += v;
+            }
+            if (sum != c.n_layers) {
+                throw std::runtime_error("maya-ling: --layer-split sum (" + std::to_string(sum) +
+                                         ") must equal model layers (" + std::to_string(c.n_layers) + ")");
+            }
+            int cur = 0;
+            for (int k = 0; k < gi; ++k) cur += o_.layer_split[(size_t) k];
+            gp.l0 = cur;
+            gp.l1 = cur + o_.layer_split[(size_t) gi];
+        } else {
+            const int m0 = (n_moe * gi) / ngpu;
+            const int m1 = (n_moe * (gi + 1)) / ngpu;
+            gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
+            gp.l1 = c.n_dense_lead + m1;
+        }
     }
     if (ngpu > 1) {
         std::ostringstream go;
@@ -633,6 +653,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         std::fprintf(stderr, "ling gpus: order=[%s] auto_sort=%s\n", go.str().c_str(),
                      o_.auto_sort_gpus ? "on" : "off");
+        if (!o_.layer_split.empty()) {
+            std::ostringstream ls;
+            for (int gi = 0; gi < ngpu; ++gi) {
+                if (gi > 0) ls << " ";
+                ls << "GPU" << gpus_[(size_t) gi].dev << ":" << gpus_[(size_t) gi].l0 << "-" << (gpus_[(size_t) gi].l1 - 1);
+            }
+            std::fprintf(stderr, "ling layer-split: %s\n", ls.str().c_str());
+        }
     }
     if (cpu_topo_.numa_nodes > 1) {
         std::ostringstream nm;
@@ -915,7 +943,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.fxs.dst = (unsigned long long*) dev_alloc(gp, (size_t) Wcap * 16 * sizeof(unsigned long long));
         gp.fxs.nf = (unsigned*) dev_alloc(gp, sizeof(unsigned));
         gp.fxs.n_stage = std::max(c.n_used * 2, 16);
-        gp.fxs.stage = (uint8_t*) dev_alloc(gp, (size_t) gp.fxs.n_stage * max_blob_);
+        gp.stage_bytes = (size_t) gp.fxs.n_stage * max_blob_;
+        gp.fxs.stage = (uint8_t*) dev_alloc(gp, gp.stage_bytes);
         gp.fxs.stats = (unsigned long long*) dev_alloc(gp, 8 * sizeof(unsigned long long));
         CK(cudaMemsetAsync(gp.fxs.stats, 0, 8 * sizeof(unsigned long long), gp.s));
 
@@ -1221,7 +1250,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     const uint64_t avail_ram = hy4::ram_available();
     const uint64_t total_ram = hy4::ram_total();
-    const uint64_t ram_spare = 8ULL << 30;
+    uint64_t ram_spare = 8ULL << 30;   // RAM left to the OS; MAYA_LING_RAM_HEADROOM_GB (GiB) overrides it
+    bool ram_spare_set = false;
+    if (const char* hs = std::getenv("MAYA_LING_RAM_HEADROOM_GB")) {
+        const double hg = std::atof(hs);
+        if (hg >= 0.0) {
+            ram_spare = (uint64_t) (hg * (double) (1ULL << 30));
+            ram_spare_set = true;
+        }
+    }
     uint64_t ram_budget_bytes = (avail_ram > ram_spare) ? (avail_ram - ram_spare) : 0ULL;
     if (o_.ram_cap_gib >= 0.0) {
         const uint64_t cap_b = (uint64_t) (o_.ram_cap_gib * (double) (1ULL << 30));
@@ -1313,8 +1350,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     const double est_vram_frac =
         total_experts > 0 ? (double) total_vram_experts / (double) total_experts : 1.0;
     const uint64_t ram_headroom = std::max<uint64_t>(8ULL << 30, total_ram / 10);
+    // (the host tier is already allocated: pinning it takes no more RAM - with MAYA_LING_RAM_HEADROOM_GB set, the
+    //  whole tier may be pinned so --offload mix/gpu and auto's calibration can use it instead of the CPU lane only)
     const uint64_t host_pin_cap =
-        (avail_ram > ram_headroom)
+        ram_spare_set ? (avail_ram > ram_spare ? avail_ram - ram_spare : 0ULL)
+        : (avail_ram > ram_headroom)
             ? std::min<uint64_t>(avail_ram - ram_headroom, (uint64_t) (0.75 * (double) avail_ram))
             : 0ULL;
     const bool mode_uses_pin = !any_ssd && (o_.offload == OffloadMode::kGpu || o_.offload == OffloadMode::kMix ||
@@ -2131,8 +2171,10 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
 
     if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                          gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+        // (any_device: maya-ling has no other decode attention on AMD, so it takes mla_dec on every arch it fits -
+        // RX 7000 / 9000 as well as gfx1151, mla_dec's own default on HIP)
         if (!glmd::mla_dec(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx,
-                           gp.d_step + 2, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s))
+                           gp.d_step + 2, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s, true))
             throw std::runtime_error("mla: mla_dec refused shape");
     }
 
@@ -2168,6 +2210,19 @@ void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* 
     } else {
         hy::add(gp.x, gp.out, (size_t) c.n_embd, s);
     }
+}
+
+// The staging slots a layer's misses may take: as many of its blobs as fit in the stage.  The stage is sized before
+// the draft block is read (the trunk's plan does not depend on drafting), by the trunk's largest expert, and the draft
+// block's experts can be larger (Maya-S: Q4_K beside the trunk's IQ2_XXS, over twice the size): eight staged misses
+// of one draft step then wrote past the stage - an illegal memory access a few hundred tokens into an answer with
+// drafting on (#1398).  The misses past the slots are read in place from pinned RAM, as when the slots run out (the
+// same bits).  The trunk's layers keep every slot.
+hy4::k::FetchScratch Model::stage_for(const Gpu& gp, const Layer& l) const {
+    hy4::k::FetchScratch fs = gp.fxs;
+    const size_t fit = l.blob > 0 ? gp.stage_bytes / l.blob : 0;
+    fs.n_stage = (int) std::min((size_t) gp.fxs.n_stage, fit);
+    return fs;
 }
 
 void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm) {
@@ -2270,7 +2325,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     }
 
     if (!use_lane) {
-        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, -1, l.n_res > 0 && !o_.repeatable && !o_.no_promo, 0.98f, s);
+        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), -1, l.n_res > 0 && !o_.repeatable && !o_.no_promo, 0.98f, s);
         hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
@@ -2302,7 +2357,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
+    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
     k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
     CK(cudaEventRecord(gp.ev_route, s));
 
@@ -4118,7 +4173,8 @@ void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
         for (int t = 0; t < W; ++t)
             if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
                                l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, gp.d_step + k::kStepWinCounts + t, H,
-                               KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s))
+                               KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s,
+                               true))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
 #else
         throw std::runtime_error("mla_win: mla_dec_wmma failed");
@@ -4233,7 +4289,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
 
     if (!use_lane) {
-        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, -1, l.n_res > 0 && !o_.repeatable, 0.98f, s);
+        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, stage_for(gp, l), -1, l.n_res > 0 && !o_.repeatable, 0.98f, s);
         hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
                           s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
@@ -4263,7 +4319,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
+    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
     k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
     CK(cudaEventRecord(gp.ev_route, s));
 

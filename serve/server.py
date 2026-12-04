@@ -627,12 +627,19 @@ THINK_LONG_RESERVE = 32768
 # at the engine's own EOS token it goes on from the quote with this note as the server's (Service.run), at most
 # THINK_RESTARTS times.  The answer's own markers still end the turn, in the answer.
 THINK_RESTARTS = 2
+# #1286: after a thinking budget's close, GLM's own second </think> in the answer ends the thinking there
+# (OutputParser.late_close; a whole Chat Completions reply moves the text before it to reasoning_content)
+LATE_CLOSE = os.environ.get("MAYA_LATE_CLOSE", "1") != "0"
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
 # Inkling 2, thinking off, a picture in the request (Service.prepare): the prompt opens the model's own thinking
 # segment, and run() leaves that reasoning out of the answer.  This is that prompt's end - and run()'s sign for it.
 IK2_HIDDEN_THINK = "<|message_model|><|content_thinking|>"
+# Inkling 2, thinking off, text (Service.prepare): the prompt opens the answer's text segment.  The model may still
+# write a note of its reasoning there and answer in a second message: run() reads that note as the reasoning
+# (OutputParser's inkling_note, InklingRewriter's `note`).
+IK2_TEXT_PREFILL = "<|message_model|><|content_text|>"
 
 
 def without_reasoning(answer):
@@ -643,6 +650,71 @@ def without_reasoning(answer):
                 yield item
     finally:
         answer.close()
+
+
+# DeepSeek can close its thinking early, go on thinking in the answer and close a second time before the real answer
+# (#1392).  The end-of-thinking token's text is dropped (no literal tag in the answer), so the server itself moves what
+# came between the two closes into the reasoning: after a close, the answer's first text is held back - up to
+# THINK_RECLOSE_HOLD characters, a tool call, or a new thinking - and a second close turns what was held into reasoning.
+# Text beyond the hold has gone out already and stays the answer's.  The tokens are the same; only their label moves.
+# MAYA_THINK_RECLOSE_HOLD=0: no hold (as before).
+THINK_RECLOSE_HOLD = max(0, int(os.environ.get("MAYA_THINK_RECLOSE_HOLD") or 400))
+THINK_CLOSED = "think_closed"       # _answer's own item: (THINK_CLOSED, tokens so far); never leaves run()
+
+
+def reclose_as_reasoning(answer, limit: int | None = None):
+    """Service.run's items with DeepSeek's second end-of-thinking handled (see THINK_RECLOSE_HOLD); closed with it."""
+    limit = THINK_RECLOSE_HOLD if limit is None else limit
+    state, held, size, at, moved = "idle", [], 0, 0, 0     # idle -> hold (after a close) -> spent (the hold overflowed)
+
+    def out():
+        nonlocal held, size
+        evs, held, size = held, [], 0
+        return [("event", ev) for ev in evs]
+    try:
+        for item in answer:
+            kind, value = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
+            if kind == THINK_CLOSED:
+                if limit <= 0:
+                    continue
+                if state == "hold" and held:
+                    # closed again with nothing but text since the last close: that text was thinking
+                    print(f"[maya] thinking closed a second time after {value - at} tokens: they go to the reasoning",
+                          flush=True)
+                    for ev in held:
+                        yield "event", dataclasses.replace(ev, kind="reasoning")
+                    moved += value - at
+                    held, size = [], 0
+                elif state == "spent":
+                    print("[maya] thinking closed a second time after more text than is held back: that text stays "
+                          "the answer's", flush=True)
+                    continue
+                state, at = "hold", value
+                continue
+            if state == "hold" and kind == "event" and value.kind == "content":
+                held.append(value)
+                size += len(value.text or "")
+                if size > limit:
+                    yield from out()
+                    state = "spent"
+                continue
+            if kind == "event" and value.kind != "content":
+                if state == "hold" and (held or value.kind != "reasoning"):
+                    yield from out()                       # (a call, or a new thinking: what was held is the answer)
+                    state = "idle"
+                elif state == "spent" and value.kind == "reasoning":
+                    state = "idle"
+            elif kind == "done":
+                yield from out()
+                if moved and isinstance(value, dict) and value.get("reasoning_tokens") is not None:
+                    value = {**value, "reasoning_tokens": min(value["reasoning_tokens"] + moved,
+                                                              value.get("completion_tokens") or 0)}
+                item = (kind, value)
+            yield item
+        yield from out()
+    finally:
+        answer.close()
+
 
 # A model whose thinking ends the turn even after the restarts above leaves nothing for the answer; the turn goes out
 # with a reasoning block and no content at all, which an agent client retries as an empty answer.  As the loop guard
@@ -1196,7 +1268,9 @@ class StrataEngine:
                 print("[maya] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
+                    k, eq, v = kv.partition("=")
+                    if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
+                        continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
@@ -1375,6 +1449,12 @@ class StrataEngine:
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
                     + " report it at github.com/mw00/project-maya/issues.")
+        if rc == 1:   # (#1306: an engine that stops itself names why in its last line, "maya-ik2: ..." - not a lack of RAM)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"maya-[\w.-]+: \S", hit):
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/mw00/project-maya/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -2201,7 +2281,7 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu"):
+        if cfg.get("gpu") is True or isinstance(cfg.get("gpu"), int):   # "gpu": <n> means GPU <n>: still --gpu
             args.append("--gpu")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
@@ -2491,12 +2571,23 @@ def vision_plan(cfg: dict, env: dict, cache_file: Path):
     picture arrives, else the CPU."""
     vcfg = cfg.get("vision") or None
     venv = dict(env)
-    if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
-        venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+    # the encoder's GPU: "gpu": true is the engine's first card as before, "gpu": <n> pins it to card n
+    # (nvidia-smi's number): on a second card the encoder's ~2 GB come off that card instead of off the
+    # expert pool of the model's own card (where VLEND would have to empty its tail for every picture)
+    vgpu = vcfg.get("gpu") if vcfg else None
+    vdev = vgpu if isinstance(vgpu, int) and not isinstance(vgpu, bool) else None
+    if vcfg and (vdev is not None or vgpu) and cfg.get("backend") != "metal":
+        vis = vdev if vdev is not None else (gpu_list(cfg) or [None])[0]
+        if vis is not None:   # CUDA_DEVICE_ORDER=PCI_BUS_ID in child_env keeps nvidia-smi's numbering
+            venv["HIP_VISIBLE_DEVICES" if cfg.get("backend") == "hip" else "CUDA_VISIBLE_DEVICES"] = str(vis)
     # the GLM engine lends the encoder the tail of its expert cache while it encodes, sized by what the encoder
     # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
     # (Metal: one memory shared with the engine, which answers ERR to VLEND / VRECLAIM: the encoder stays resident)
-    on_demand = bool(vcfg) and vcfg.get("gpu") and not vcfg.get("resident") and cfg.get("backend") != "metal"
+    # (a pinned card: the lending frees the pool on the engine's own card, which the encoder does not run on
+    # there, so a pinned encoder is resident; pinned to the engine's first card, it still lends as before)
+    on_demand = (bool(vcfg) and (vdev is not None or vgpu) and not vcfg.get("resident")
+                 and cfg.get("backend") != "metal"
+                 and (vdev is None or vdev == (gpu_list(cfg) or [None])[0]))
     engine_env, fp = env, None
     if on_demand:
         fp = vision_footprint(vcfg, venv, cache_file, (gpu_list(cfg) or [0])[0])
@@ -2692,7 +2783,7 @@ def child_env(cfg: dict) -> dict:
     env = dict(os.environ)
     if gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
-    elif gpu_list(cfg) and cfg.get("backend") != "metal":   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
+    elif gpu_list(cfg) and cfg.get("backend") not in ("metal", "intel"):   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
@@ -3151,9 +3242,16 @@ class Service:
             ids = tokenizer.encode(s, parse_special=True)
             return ids if len(ids) == 1 else []
         # GLM ends an assistant turn with the next role's token (<|user|> / <|observation|>): the engine stops on it,
-        # and it must not reach the answer's text either
+        # and it must not reach the answer's text either.  GLM-5.3-Flash can also emit special <|assistant|> (154828)
+        # or <|system|> (154826) after a completed answer and start a second reasoning cycle; MAYA_GLM_ROLE_STOP=1
+        # (opt-in, the engine reads it too) stops on those at the token-id level ONLY (never in stop_texts), so a literal
+        # "<|assistant|>" in code / JSON / prose (ordinary BPE pieces) stays intact
+        glm_role_stop = os.environ.get("MAYA_GLM_ROLE_STOP", "").strip().lower() in ("1", "true", "on", "yes")
+        glm_turn_ids = (_special_ids("<|assistant|>") + _special_ids("<|system|>")) \
+            if (glm_role_stop and _special_ids("<|user|>") and _special_ids("<|observation|>") and
+                _special_ids("<|assistant|>")) else []
         self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
-                            _special_ids("<|observation|>") +
+                            _special_ids("<|observation|>") + glm_turn_ids +
                             # DeepSeek-V4.1 ends a turn with its EOS (and would start the next with <｜User｜>)
                             _special_ids("<｜end▁of▁sentence｜>") + _special_ids("<｜User｜>") +
                             # MiniMax-M3.1 with [e~[ (and would start the next turn with ]~b])
@@ -3266,9 +3364,9 @@ class Service:
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
-            if getattr(self, "_lit_memo", None) is None:
-                self._lit_memo = LiteralMemo(self.literals)
+            if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)
+                self._lit_memo = LiteralMemo(self.literals)
             marked, marked_tools, changed = self._lit_memo.mark_literals(messages, tools)
         else:
             marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
@@ -3967,6 +4065,7 @@ class Service:
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
+                                       intel=getattr(self, "backend", None) == "intel",
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4353,7 +4452,7 @@ class Service:
             # template writes an earlier turn that had no reasoning.  (With tools the turn is left to the model: its
             # first segment may be a call.)
             kwargs = {**kwargs, "enable_thinking": False}
-            prefill = "<|message_model|><|content_text|>"
+            prefill = IK2_TEXT_PREFILL   # (a note of its reasoning there and a second message: run() reads it so)
             if self.ik2_hidden_think and media_of(messages):
                 # Inkling 2 Small, a picture: at that level the model still reasons first - and with its text segment
                 # opened, it wrote that reasoning as the answer's text, then a second text message with the answer
@@ -4547,7 +4646,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False))
+        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4714,6 +4813,9 @@ class Service:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
+        if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
+            reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
         room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
         return (budget + grace, budget) if grace > 0 else (budget, None)
@@ -5138,6 +5240,8 @@ class Service:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
+        if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
+            answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
         return answer
@@ -5150,17 +5254,26 @@ class Service:
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
-        def new_parser(in_thinking=None):
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
+        def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
                                 token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                                quoted_think_end=(getattr(self.template, "glm_effort", False)
+                                                  or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False))
-        parser = new_parser()
+                                unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
+                                reject_tool_protocol=reject_tool_protocol)
+        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
+        # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
+        # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
+        parser = new_parser(note=bool(getattr(self.template, "inkling", False)) and not thinking and
+                            prefill == IK2_TEXT_PREFILL)
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone
         # with a blocked call never goes out - the server answers it in the prompt and the model goes on, as often as
@@ -5176,10 +5289,10 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
+        note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
@@ -5258,7 +5371,11 @@ class Service:
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
                 budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
-                ink_think = bool(thinking) and bool(self.think_close_ids) and self.think_budget > 0 and \
+                # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
+                #  so that a reserve is kept for the answer; without it a small max_tokens or a JSON reply could be
+                #  thought away whole and come back empty, #1397)
+                ink_tiny = not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
+                ink_think = bool(thinking) and bool(self.think_close_ids) and (self.think_budget > 0 or ink_tiny) and \
                     (getattr(self.engine, "info", None) or {}).get("think") == 1
                 budgeted = budgeted or ink_think
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
@@ -5268,7 +5385,7 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget
+                think_budget = self.think_budget or (int(max_new) if ink_think else 0)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the
@@ -5404,6 +5521,9 @@ class Service:
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
                                 held = ""
+                            for ev in parser.release():  # (Inkling's held note: the answer's text, as before)
+                                answered = answered or ev.kind != "reasoning"
+                                yield "event", ev
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
                                 said_note = True
                                 yield "event", Event("content", LOOP_STOP_NOTE)
@@ -5421,6 +5541,13 @@ class Service:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
+                            # one) goes on with its working in the answer and closes it again itself - that second
+                            # </think> ends the thinking (OutputParser.late_close).  GLM's text tag only (DeepSeek's
+                            # end is a token: #1392); MAYA_LATE_CLOSE=0 turns it off
+                            if think_budget > 0 and n > (soft if soft else think_budget) and parser.quoted_think_end \
+                                    and not parser.token_only_end and LATE_CLOSE:
+                                parser.late_close = True
                         text, stopped = detok.push(t), False
                         if t == self.think_end_id and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
@@ -5428,6 +5555,8 @@ class Service:
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
                             # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
                             text = ""
+                            if thinking and (end_think or parser.state == "content"):
+                                yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
@@ -5455,6 +5584,8 @@ class Service:
                                 for ev in parser.close_reasoning():
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
+                                if thinks and parser.token_only_end:
+                                    yield THINK_CLOSED, n  # (closed for the model: the same as its own close)
                                 if thinks and self.think_end_id is not None:
                                     ids_k = [*ids_k, self.think_end_id]
                                 thinks = False
@@ -5527,6 +5658,8 @@ class Service:
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
                             reasoning_tokens += 1
+                        elif parser.holding:
+                            note_tokens += 1
                         if n_top is not None:
                             e = logprob_entry(self.tok, t, n_top)
                             if e is not None:
@@ -5560,6 +5693,9 @@ class Service:
                         evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
                                       else parser.feed(text), was)
                         self._say_malformed(parser)
+                        if note_tokens and not parser.holding:   # (the note went out: as the reasoning, or not)
+                            reasoning_tokens += note_tokens if parser.noted else 0
+                            note_tokens = 0
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
                         for ev in evs:
@@ -5578,6 +5714,9 @@ class Service:
                                 said.append(ev.text)
                             elif ev.kind == "reasoning":
                                 reason_said.append(ev.text)
+                            elif ev.kind == "late_close":   # (#1286: the answer's text so far was thinking)
+                                reason_said += said
+                                said.clear()
                             elif ev.kind == "tool_call":
                                 called = True
                             if blocked and (pending or ev.kind.startswith("tool")):
@@ -5597,6 +5736,10 @@ class Service:
                         for ev in with_lp(parser.feed(held), was):
                             yield "event", ev
                         held = ""
+                    was = parser.state          # (Inkling's held note at the answer's end: its text, as before)
+                    for ev in with_lp(parser.release(), was):
+                        answered = answered or ev.kind != "reasoning"
+                        yield "event", ev
                     if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
                         # reasoning holds a whole <tool_call>, the answer holds nothing, and an agent client sees a
@@ -5654,6 +5797,9 @@ class Service:
                             for ev in with_lp(parser.feed(held), was):
                                 yield "event", ev
                             held = ""
+                        was = parser.state
+                        for ev in with_lp(parser.release(), was):   # (what was written stands: Inkling's note too)
+                            yield "event", ev
                         raise EngineFault(f"the engine's numbers went non-finite after {n} tokens ({e}); the answer "
                                           "was cut there (not the token limit)") from e
                     else:
@@ -5719,7 +5865,7 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
-                    book = (len(ids), last.get("reused") or 0, n)
+                    book = (len(ids), last.get("reused") or 0, n, (sampling or {}).get("_usage"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
@@ -5751,7 +5897,7 @@ class Service:
                     self.active -= 1
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
-                self.savings.add(*book)
+                self.savings.add(*book[:3], who=book[3])
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -6008,6 +6154,17 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     held_lp += ev.logprobs or []
                     continue
                 yield text_chunk({"content": ev.text}, ev.logprobs)
+            elif ev.kind == "late_close":
+                # #1286: the text so far was the thinking, closed late by the model itself.  Held JSON-mode text goes
+                # out as reasoning; a whole reply (openai_collect) moves what it has; a stream already sent it
+                if json_mode and held:
+                    yield text_chunk({"reasoning_content": "".join(held)}, held_lp, "reasoning_content")
+                    held.clear()
+                    held_lp = []
+                elif not req.get("stream"):
+                    c = chunk({})
+                    c["maya_late_close"] = True
+                    yield c
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
@@ -6237,6 +6394,12 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
+        if c.get("maya_late_close"):              # (#1286: the answer's text so far was the thinking)
+            reasoning += content
+            content.clear()
+            lp_reasoning += lp_content
+            lp_content = []
+            continue
         lp = c["choices"][0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []
@@ -6729,8 +6892,9 @@ def make_handler(svc: Service):
             svc.keep_alive_s = ka                               # (the model stays loaded that long after this request)
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
+            oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -6854,6 +7018,19 @@ def make_handler(svc: Service):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
+
+        def _usage_who(self) -> str:
+            """Token usage's name for this API client: the User-Agent's product token (serve/savings.py), with the
+            key's number when the config has more than one key ("key 2": never the key itself)."""
+            name = savings.client_name(self.headers.get("User-Agent"))
+            keys = key_list(svc.api_key) if svc.api_key else []
+            if len(keys) > 1:
+                auth = self.headers.get("Authorization", "")
+                given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+                for i, k in enumerate(keys):
+                    if given and hmac.compare_digest(given.encode(), k.encode()):
+                        return f"{name} (key {i + 1})"
+            return name
 
         def _response_owner(self):
             if not svc.api_key:
@@ -7119,6 +7296,14 @@ def make_handler(svc: Service):
                 # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
                 if self._authorized():
                     self._json(200, svc.savings.report() if svc.savings is not None else {"usd": None, "models": []})
+            elif path == "/api/usage":
+                # Settings > Token usage: ?period=today|7|30|all
+                if self._authorized():
+                    if svc.savings is None:
+                        self._json(200, {"period": None, "totals": None, "rows": [], "chart": {"unit": "day", "bars": []}})
+                    else:
+                        q = parse_qs(urlsplit(self.path).query)
+                        self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
             elif path == "/api/update":
                 # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
                 # folder can update itself
@@ -7268,6 +7453,18 @@ def make_handler(svc: Service):
                         return
                     svc.savings.reset()
                     self._json(200, svc.savings.report())
+                    return
+                if path == "/api/usage/reset":
+                    # Token usage's "Start over from 0": the app's own page only
+                    self._body()
+                    if not self._own_page("the token usage can be reset"):
+                        return
+                    if svc.savings is None:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "nothing is counted here"}})
+                        return
+                    svc.savings.usage_reset()
+                    q = parse_qs(urlsplit(self.path).query)
+                    self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
                     return
                 if path == "/api/savings/prices":
                     # Settings > Savings: a model's API prices ({"model", "price": {input, cached, output} or null:
@@ -7563,6 +7760,7 @@ def make_handler(svc: Service):
             history = input_items(req["input"]) if req.get("store") else None
             sampling = svc.with_shared(sampling, "openai")
             sampling["_api"] = "openai"
+            sampling["_usage"] = self._usage_who()
             sampling["_responses"] = True
             svc.check_request(sampling)
             if req.get("background"):
@@ -7604,7 +7802,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -7638,8 +7836,9 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
+            req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -7748,8 +7947,9 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
+            req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -7825,8 +8025,8 @@ class Server(ThreadingHTTPServer):
 
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
-              "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
+              "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
@@ -8417,7 +8617,9 @@ def main() -> int:
             print("[maya] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
                   flush=True)
         if vcfg and not on_demand:
-            print("loading the vision encoder ...", flush=True)
+            vgpu = vcfg_in.get("gpu") if vcfg_in else None
+            print("loading the vision encoder ..." + (f" (GPU {vgpu}, resident)"
+                  if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":

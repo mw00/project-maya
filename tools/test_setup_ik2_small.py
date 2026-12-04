@@ -8,6 +8,7 @@ writes - and Inkling-2-Mini's figures, names and choices pinned as they were in 
 """
 from pathlib import Path
 import hashlib
+import io
 import json
 import sys
 import tempfile
@@ -54,14 +55,15 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.config_label(cfg), "Inkling 2 Small · IQ2_XXS-mix")
 
     def test_parallel_refusal_names_the_model(self):
-        """--parallel on Inkling 2: the refusal names the model the config (or the setup's options) runs."""
+        """--parallel on Inkling 2: Inkling 2 Mini takes it; on Small the refusal names Small - the model the config
+        (or the setup's options) runs."""
         small_cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_QUANT}}
         mini_cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
-        for a, cfg, name in ((args(parallel=2), small_cfg, "Inkling 2 Small"), (args(parallel=2), mini_cfg, "Inkling 2 Mini"),
-                             (small(parallel=2), None, "Inkling 2 Small"), (args(parallel=2), None, "Inkling 2 Mini")):
+        for a, cfg in ((args(parallel=2), small_cfg), (small(parallel=2), None)):
             said = refusal(lambda: maya.check_parallel(a, "ik2", cfg))
-            self.assertIn(f"{name} serves one request at a time", said)
-            self.assertNotIn("Inkling 2 Small" if name.endswith("Mini") else "Inkling 2 Mini", said)
+            self.assertIn("Inkling 2 Small serves one request at a time", said)
+        for a, cfg in ((args(parallel=2), mini_cfg), (args(parallel=2), None)):   # (Mini: taken)
+            maya.check_parallel(a, "ik2", cfg)
         maya.check_parallel(args(), "ik2", small_cfg)                     # (not asked: nothing)
 
 
@@ -111,11 +113,12 @@ class Fit(unittest.TestCase):
     def test_two_v100s_and_ram(self):
         p = F.plan_two(32, 32, 32768, model="small")
         self.assertEqual((p["gpus"], p["layout"], p["tier_gib"], p["gpu1_gib"], p["ram_gib"]),
-                         (2, "split+ram", 21.6, 31.2, 115.7))
+                         (2, "split+ram", 21.6, 30.0, 85.7))   # (the second card's experts out of the RAM)
         word, line = F.verdict_two(32, 32, 183, 32768, model="small")
         self.assertEqual(word, "runs")
         self.assertIn("133.8 GB", line)
-        self.assertEqual(F.verdict_two(32, 32, 96, 32768, model="small")[0], "does not fit")
+        self.assertEqual(F.verdict_two(32, 32, 96, 32768, model="small")[0], "runs")
+        self.assertEqual(F.verdict_two(32, 32, 64, 32768, model="small")[0], "does not fit")
         self.assertIsNone(F.drafting_off_reason("70", 32, 32768, gpus2=True, model="small"))   # (the split drafts)
         self.assertEqual(F.recommended_context(32, model="small"), 32768)   # (the smallest: the most experts kept)
 
@@ -155,10 +158,12 @@ class Fit(unittest.TestCase):
     def test_three_cards(self):
         p = F.plan_gpus([32, 32, 32], 32768, model="small")
         self.assertEqual((p["gpus"], p["layout"], p["tier_gib"], p["gpu_gib"], p["ram_gib"]),
-                         (3, "split+ram", 21.6, [31.2, 31.2], 115.7))
+                         (3, "split+ram", 21.6, [30.0, 30.0], 55.7))
         word, line = F.verdict_gpus([32, 32, 32], 183, 32768, model="small")
         self.assertEqual(word, "runs")
-        self.assertIn("about 84.0 of the experts' 133.8 GB on the 3 cards (63%)", line)
+        self.assertIn("about 81.6 of the experts' 133.8 GB on the 3 cards (61%)", line)
+
+    def test_mini_as_before(self):
         for v in ([24], [16, 8], [32, 32]):                           # (one or two cards: plan() / plan_two() as before)
             for m in ("mini", "small"):
                 q = F.plan_gpus(v, 65536, model=m)
@@ -173,6 +178,107 @@ class Fit(unittest.TestCase):
         self.assertAlmostEqual(F.draft_gib(32768, "small"), 5.2 + 32768 * 4096 / 2**30)
         self.assertTrue(F.draft_fits(32, 32768, model="small"))
         self.assertFalse(F.draft_fits(12, 32768, model="small"))      # (a 12 GB card's tier has no room for it)
+
+
+GB16, GB24 = {"arch": 89, "vram_gb": 16.0}, {"arch": 86, "vram_gb": 24.0}
+
+
+class SplitRam(unittest.TestCase):
+    """Two consumer cards (v1.1.85's reports): the setup counts every card the engine runs on - the second card's
+    experts stay out of the RAM (maya-ik2's split_unpin_plan) - and refuses, before anything loads, only a PC whose RAM
+    and cards together cannot hold the model; Windows runs it on one card and says what Linux would take."""
+
+    def test_two_16gb_cards_125gb_ram(self):
+        # (the report: "about 132GB of RAM with this 16GB card (this PC has 125GB of RAM)" - the second card ignored)
+        self.assertIsNone(F.unsupported("cuda", False, 0, [GB16, GB16], 125, model="small"))
+        self.assertIsNone(F.unsupported("cuda", False, 2, [GB16, GB16], 125, model="small"))
+        p = F.plan_two(16, 16, 32768, model="small")
+        self.assertEqual((p["gpus"], p["layout"], p["tier_gib"], p["gpu1_gib"], p["ram_gib"]),
+                         (2, "split+ram", 5.6, 14.0, 117.7))
+        self.assertEqual(F.verdict_two(16, 16, 125, 32768, model="small")[0], "runs")
+        # (one of them only: the one card's figure, as before)
+        why = F.unsupported("cuda", False, 1, [GB16], 125, model="small")
+        self.assertIn("about 132 GB of RAM with this 16 GB card (this PC has 125 GB of RAM)", why)
+
+    def test_two_16gb_cards_windows(self):
+        why = F.unsupported("cuda", True, 0, [GB16, GB16], 125, model="small")
+        self.assertIn("about 132 GB of RAM with this 16 GB card", why)
+        self.assertIn("on Windows it runs on one GPU for now - under Linux it splits over the 2 cards, with about "
+                      "118 GB of RAM beside them", why)
+        self.assertIn("(two are Linux only)", F.unsupported("cuda", True, 2, [GB16, GB16], 125, model="small"))
+
+    def test_two_24gb_cards(self):
+        p = F.plan_two(24, 24, 32768, model="small")
+        self.assertEqual((p["tier_gib"], p["gpu1_gib"], p["ram_gib"]), (13.6, 22.0, 101.7))
+        for ram, fits in ((64, False), (96, False), (128, True)):
+            why = F.unsupported("cuda", False, 0, [GB24, GB24], ram, model="small")
+            self.assertEqual(why is None, fits, (ram, why))
+            if not fits:
+                self.assertIn(f"about 102 GB of RAM with these two cards (24 + 24 GB) (this PC has {ram} GB of RAM)",
+                              why)
+            self.assertEqual(F.verdict_two(24, 24, ram, 32768, model="small")[0], "runs" if fits else "does not fit")
+        # (Windows: one card - 124 GB of RAM beside it, so 128 GB is tight but not refused; 96 is refused)
+        self.assertIsNone(F.unsupported("cuda", True, 0, [GB24, GB24], 128, model="small"))
+        self.assertIn("under Linux it splits over the 2 cards, with about 102 GB",
+                      F.unsupported("cuda", True, 0, [GB24, GB24], 96, model="small"))
+        self.assertEqual(F.verdict(24, 128, 32768, model="small")[0], "runs")
+
+    def test_cards_used(self):
+        self.assertEqual(F.cards_used([GB16, GB24, {"arch": 61, "vram_gb": 24}], 0, False, "small"), [24.0, 16.0])
+        self.assertEqual(F.cards_used([GB16, GB24], 0, True, "small"), [24.0])
+        self.assertEqual(F.cards_used([GB16] * 4, 0, False, "mini"), [16.0, 16.0])   # (Mini: two at most)
+        self.assertEqual(F.cards_used([GB16, GB16], 1, False, "small"), [16.0])
+
+    def test_mini_split_as_before(self):
+        # (Mini's prompts read the second card's experts from RAM: its figure stays one card's, and its line too)
+        self.assertEqual(F.plan_two(12, 12, 32768)["ram_gib"], F.plan(12, 32768)["ram_gib"])
+        self.assertEqual(F.unsupported("cuda", False, 0, [card(8.0), card(8.0)], 8),
+                         F.unsupported("cuda", False, 1, [card(8.0)], 8))
+
+    def pc(self, gibs, ram, win=False):
+        """check_pc on fake hardware (nvidia-smi's cards, the RAM, the OS): its refusal, else the GPUs it picks for
+        Small (its checks up to the GPU question and the question itself; the compiler's checks after it stopped)."""
+        cards = [card(g, index=i) for i, g in enumerate(gibs)]
+        picked = []
+
+        def choose(*a, **k):
+            picked[:] = real(*a, **k)
+            raise SystemExit(0)
+        real = maya.choose_gpus
+        with patch.object(maya, "WIN", win), patch.object(maya.sys, "platform", "win32" if win else "linux"), \
+                patch.object(maya.S, "is_wsl", return_value=False), \
+                patch.object(maya, "mem_gb", return_value=(float(ram), ram - 4.0)), \
+                patch.object(maya.S, "gpus", return_value=cards), patch.object(maya.S, "UI", None), \
+                patch.object(maya, "choose_gpus", choose):
+            try:
+                maya.check_pc(small(), "ik2")
+            except SystemExit:
+                pass
+        if not picked:
+            raise SystemExit(1)   # (refused: refusal() reads the line)
+        return [g["index"] for g in picked]
+
+    def test_setup_uses_both_cards(self):
+        with patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(self.pc([16, 16], 125), [0, 1])          # (report A: set up, on both cards)
+            self.assertEqual(self.pc([24, 24], 128), [0, 1])
+            self.assertEqual(self.pc([24, 24], 128, win=True), [0])   # (Windows: one card)
+        for ram in (64, 96):                                            # (2 x 24 GB: refused before a download)
+            self.assertIn("with these two cards (24 + 24 GB)", refusal(lambda: self.pc([24, 24], ram)))
+        self.assertIn("under Linux it splits over the 2 cards", refusal(lambda: self.pc([16, 16], 125, win=True)))
+
+    def test_config_names_both_cards(self):
+        """write_config_ik2: --gpus 2 and the cards' numbers in the config (the larger first, check_pc's order)."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            pc = {"backend": "cuda", "gpus": [card(16, index=1), card(16, index=0)]}
+            with patch.object(maya, "ROOT", root), patch.object(maya, "write_run_script", lambda *a: root / "run"), \
+                    patch("sys.stdout", new=io.StringIO()):
+                p = maya.write_config_ik2(small(), pc, {}, root / "m.gguf", root / "tok", 32768, root, root)
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["gpu"], [1, 0])
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "2")
+
 
 
 # Inkling-2-Mini's answers of tools/ik2_fit.py over a grid of cards, RAM, contexts and caches - the sha256 of v1.1.84's
@@ -471,7 +577,7 @@ class ModelsPageVerdict(unittest.TestCase):
         from serve import models as M
         cfg = {"family": "ik2", "gpu": [0, 1, 2], "backend": "cuda"}
         cards = [{"index": i, "vram_gb": 32.0} for i in range(3)]
-        with patch.object(M, "machine_gpus", lambda *a: cards), patch.object(M, "hy4_ram_gb", lambda: 64.0):
+        with patch.object(M, "machine_gpus", lambda *a: cards), patch.object(M, "hy4_ram_gb", lambda: 48.0):
             v = M.ik2_small_verdicts(cfg, 32.0, [32768])
         self.assertEqual(v["fp8"]["32768"][0], "does not fit")
         self.assertTrue(v["fp8"]["32768"][1].startswith("Inkling 2 Small needs about 150 GB of RAM"))
@@ -480,6 +586,89 @@ class ModelsPageVerdict(unittest.TestCase):
         self.assertEqual(v["fp8"]["32768"][0], "runs")
         self.assertIn("on the 3 cards", v["fp8"]["32768"][1])
         self.assertIsNone(M.ik2_small_verdicts(cfg, 0.0, [32768]))
+
+
+IQ1S = {"Inkling-2-Small-IQ1_S-mix-00001-of-00003.gguf": 44265834752,
+        "Inkling-2-Small-IQ1_S-mix-00002-of-00003.gguf": 44967140320,
+        "Inkling-2-Small-IQ1_S-mix-00003-of-00003.gguf": 40509324448}
+
+
+class SmallerFile(unittest.TestCase):
+    """Inkling-2-Small's IQ1_S-mix (129.7 GB): its ids, its pinned files, its fit figures, the setup's pick (the
+    IQ2_XXS-mix where it fits, else this one; a named file set as named; the config before's kept), its Models row."""
+
+    def test_ids(self):
+        for name in ("inkling-2-small-iq1_s-mix", "inkling-2-small-iq1s", "Inkling-2-Small-IQ1_S-mix"):
+            self.assertEqual(Q.resolve(name), ("ik2", Q.IK2_SMALL_IQ1S), name)
+        self.assertEqual(Q.resolve("inkling-2-small"), ("ik2", Q.IK2_SMALL_QUANT))
+        for name, auto in (("inkling-2-small", True), ("inkling-2-small-iq1_s-mix", False),
+                           ("inkling-2-small-iq2_xxs-mix", False)):
+            a = args(model=name)
+            self.assertIsNone(maya.model_option(a))
+            self.assertEqual(a.ik2_small_auto, auto, name)
+        self.assertTrue(Q.ik2_small_key(Q.IK2_SMALL_IQ1S))
+        self.assertFalse(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_IQ1S}}))
+        self.assertEqual(Q.shown("ik2", Q.IK2_SMALL_IQ1S), "Inkling 2 Small · IQ1_S-mix")
+        self.assertEqual(Q.config_stem("ik2", Q.IK2_SMALL_IQ1S), "maya-inkling-2-small")
+        self.assertEqual([Q.ik2_fit_size(k) for k in (Q.IK2_QUANT, Q.IK2_SMALL_QUANT, Q.IK2_SMALL_IQ1S)],
+                         ["mini", "small", "small-iq1s"])
+        self.assertEqual(maya.ik2_size(args(ik2_quant=Q.IK2_SMALL_IQ1S)), "small-iq1s")
+
+    def test_pinned(self):
+        top = json.loads(maya.IK2_MANIFEST.read_text(encoding="utf-8"))["small"]
+        man = top["sizes"][Q.IK2_SMALL_IQ1S]
+        self.assertEqual(man["repo"], "peasantsmith/Inkling-2-Small-GGUF")
+        self.assertRegex(man["revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual({k: v[0] for k, v in man["files"].items()}, IQ1S)
+        self.assertAlmostEqual(sum(IQ1S.values()) / 1e9, 129.742, places=3)
+        for name, (_, sha) in man["files"].items():
+            self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
+            self.assertNotIn("maya", name.lower())
+        m = maya.ik2_entry(Q.IK2_SMALL_IQ1S)
+        self.assertEqual((m["gguf"], m["quant"], m["repo"]), (next(iter(IQ1S)), Q.IK2_SMALL_IQ1S, man["repo"]))
+        self.assertEqual(maya.ik2_entry(Q.IK2_SMALL_QUANT)["gguf"], next(iter(SHARDS)))   # (the larger: as before)
+
+    def test_fit(self):
+        z, big = F.size("small-iq1s"), F.size("small")
+        self.assertLess(z["experts"], big["experts"])
+        self.assertEqual(z["min_total"], 130.0)
+        self.assertEqual(F.verdict(32, 183, 32768, model="small-iq1s")[0], "runs")
+        # (two cards: the other card's experts stay out of RAM - split_ram)
+        self.assertEqual(F.verdict_two(16, 16, 96, 32768, model="small-iq1s")[0], "does not fit")
+        # (the 129.7 GB file runs where the 150 GB one does not fit)
+        self.assertEqual(F.verdict(32, 110, 32768, model="small-iq1s")[0], "runs")
+        self.assertEqual(F.verdict(32, 110, 32768, model="small")[0], "does not fit")
+        self.assertEqual(F.verdict_two(24, 24, 96, 32768, model="small-iq1s")[0], "runs")
+        self.assertEqual(F.verdict_two(24, 24, 96, 32768, model="small")[0], "does not fit")
+        self.assertIsNone(F.drafting_off_reason("70", 32, 32768, gpus2=True, model="small-iq1s"))
+
+    def test_pick(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            self.assertEqual(maya.ik2_small_pick(d, {}, True), Q.IK2_SMALL_QUANT)    # (fits: the larger)
+            self.assertEqual(maya.ik2_small_pick(d, {}, False), Q.IK2_SMALL_IQ1S)    # (else the smaller)
+            prev = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_IQ1S}}
+            self.assertEqual(maya.ik2_small_pick(d, prev, True), Q.IK2_SMALL_IQ1S)   # (the config before's)
+            a = small(ik2_small_auto=False)
+            self.assertEqual(maya.ik2_quant_pick(a, d, {}, False), Q.IK2_SMALL_QUANT)   # (named: as named)
+            a = small(ik2_small_auto=True)
+            self.assertEqual(maya.ik2_quant_pick(a, d, {}, False), Q.IK2_SMALL_IQ1S)
+        self.assertTrue(maya.ik2_small_fits([32.0], 183.0, False))      # (VRAM + RAM >= 150)
+        self.assertFalse(maya.ik2_small_fits([24.0], 110.0, False))     # (134: the smaller one)
+        self.assertTrue(maya.ik2_small_fits([24.0, 24.0], 110.0, False))
+        self.assertFalse(maya.ik2_small_fits([120.0], 0.0, True))       # (a 128 GB APU)
+        self.assertTrue(maya.ik2_small_fits([176.0], 0.0, True))
+
+    def test_models_page_row(self):
+        from serve import model_pull as P
+        self.assertEqual(P.IK2_SMALL_IQ1S[:3], ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S))
+        cmd = P.setup_command("inkling-2-small-iq1_s-mix", None)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "inkling-2-small-iq1_s-mix")
+        rows = {r["id"]: r for r in P.catalog(ROOT, glm_sizes={}, cfg={"backend": "cuda"}, ccs=[70], other_sizes={})}
+        self.assertEqual(rows["inkling-2-small-iq1_s-mix"]["name"], "Inkling 2 Small · IQ1_S-mix")
+        from serve import models as M
+        cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_IQ1S}}
+        self.assertEqual(M.ik2_size(cfg), "small-iq1s")
 
 
 if __name__ == "__main__":

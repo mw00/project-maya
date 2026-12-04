@@ -142,6 +142,23 @@ __global__ void off_fetch_plan_win_kernel(const uint8_t** blob, const int* __res
     }
 }
 
+#ifdef MAYA_USE_SYCL
+// (Intel: the picks in VRAM already and the fetched ones as two lists, the plan's list where the host reads it)
+__global__ void off_fetch_split_kernel(const uint8_t* const* blob, int K, const OffFetch* __restrict__ fl,
+                                       const uint8_t** held, const uint8_t** got, OffFetch* hl) {
+    if (threadIdx.x) return;
+    const int n = fl->n;
+    for (int i = 0; i < K; ++i) {
+        bool f = false;
+        for (int j = 0; j < n; ++j) f = f || fl->dst[j] == blob[i];
+        held[i] = f ? nullptr : blob[i];
+        got[i] = f ? blob[i] : nullptr;
+    }
+    for (int j = 0; j < n; ++j) hl->src[j] = fl->src[j], hl->dst[j] = fl->dst[j];
+    hl->n = n;
+}
+#endif
+
 // 4 x 16 bytes in flight a thread: the bus's latency (a microsecond or two) hidden by many reads at once
 __global__ void off_fetch_copy_kernel(const OffFetch* __restrict__ fl, size_t n16) {
     const int n = fl->n;
@@ -643,7 +660,7 @@ __global__ void __launch_bounds__(256) off_gate_up_x_kernel(const uint8_t* const
     const int slot = blockIdx.y;
     const uint8_t* base = blob[slot];
     if (cls[slot] || !base) return;
-    extern __shared__ float xs[];
+    MAYA_SHARED_DYN(float, xs);
     for (int i = threadIdx.x; i < C; i += blockDim.x) xs[i] = xin[i];
     __syncthreads();
     const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
@@ -663,7 +680,7 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     const int slot = blockIdx.y;
     const uint8_t* base = blob[slot];
     if (cls[slot] || !base) return;
-    extern __shared__ float xs[];
+    MAYA_SHARED_DYN(float, xs);
     for (int i = threadIdx.x; i < F; i += blockDim.x) xs[i] = h[(size_t) slot * F + i];
     __syncthreads();
     const int r = blockIdx.x * 64 + (threadIdx.x >> 2);
@@ -678,6 +695,8 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
 __device__ __forceinline__ unsigned long long globaltimer() {
 #ifdef MAYA_USE_HIP   // (AMD: no PTX timer - the constant 100 MHz wall clock of RDNA 3 / 4, 10 ns a tick)
     return (unsigned long long) wall_clock64() * 10ull;
+#elif defined(MAYA_USE_SYCL)   // (Intel: no clock a kernel can read - the wait has no time limit there)
+    return 0ull;
 #else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -685,7 +704,7 @@ __device__ __forceinline__ unsigned long long globaltimer() {
 #endif
 }
 __global__ void off_lane_wait_kernel(LaneState* ls, const LaneDone* done, int C, float* __restrict__ y) {
-    __shared__ int n;
+    MAYA_SHARED_VAR(int, n);
     if (threadIdx.x == 0) {
         n = ls->n;
         if (n > 0) {
@@ -723,72 +742,78 @@ __global__ void off_lane_wait_kernel(LaneState* ls, const LaneDone* done, int C,
 
 void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                     OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, cudaStream_t s) {
-    off_fetch_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat);
+    MAYA_LAUNCH(1, 32, s, off_fetch_plan_kernel)(blob, top, K, key0, host, hstride, st, fl, cnt, heat);
 }
 
 void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, cudaStream_t s) {
-    off_peer_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark);
+    MAYA_LAUNCH(1, 32, s, off_peer_plan_kernel)(blob, top, K, key0, host, hstride, st, fl, cnt, mark);
 }
 
 void off_ahead_plan(const uint8_t* const* tab, const uint8_t* mark, const int* pred, int n, int key0,
                     const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt, int cap,
                     cudaStream_t s) {
-    off_ahead_plan_kernel<<<1, 32, 0, s>>>(tab, mark, pred, n, key0, host, hstride, st, fl, cnt, cap);
+    MAYA_LAUNCH(1, 32, s, off_ahead_plan_kernel)(tab, mark, pred, n, key0, host, hstride, st, fl, cnt, cap);
 }
 
 void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
                         const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
                         uint32_t* heat, cudaStream_t s) {
-    off_fetch_plan_win_kernel<<<1, 32, 0, s>>>(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, heat);
+    MAYA_LAUNCH(1, 32, s, off_fetch_plan_win_kernel)(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, heat);
 }
 
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s) {
-    off_fetch_copy_kernel<<<blocks, 256, 0, s>>>(fl, bytes / 16);
+    MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_kernel)(fl, bytes / 16);
 }
+#ifdef MAYA_USE_SYCL
+void off_fetch_split(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** held, const uint8_t** got,
+                     OffFetch* hl, cudaStream_t s) {
+    MAYA_LAUNCH(1, 32, s, off_fetch_split_kernel)(blob, K, fl, held, got, hl);
+}
+#endif
 
 void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
                    size_t pbytes, cudaStream_t s, int* guard) {
-    off_part_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes, guard);
+    MAYA_LAUNCH(1, 32, s, off_part_plan_kernel)(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes, guard);
 }
 
 void off_part_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
                        const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
                        const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap, int* guard, cudaStream_t s) {
-    off_part_plan_win_kernel<<<1, 32, 0, s>>>(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, mark,
+    MAYA_LAUNCH(1, 32, s, off_part_plan_win_kernel)(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, mark,
                                               pblob, pbytes, cap, guard);
 }
 
 void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s, int n_fl) {
-    off_fetch_copy_part_kernel<<<blocks, 256, 0, s>>>(fl, p, n_fl);
+    MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_part_kernel)(fl, p, n_fl);
 }
 
 void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h, cudaStream_t s) {
-    part_gather_h_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) K), 256, 0, s>>>(src, nf, Fd, F, h);
+    MAYA_LAUNCH(dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) K), 256, s, part_gather_h_kernel)(src, nf, Fd, F, h);
 }
 
 void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const uint8_t* const* pblob, const int* n,
                        const int* row, int GM, uint16_t* h, cudaStream_t s) {
-    part_gather_h_win_kernel<<<dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) S), 256, 0, s>>>(src, nf, Fd, F,
+    MAYA_LAUNCH(dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) S), 256, s, part_gather_h_win_kernel)(src, nf, Fd, F,
                                                                                                    pblob, n, row, GM, h);
 }
 
 void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int GM, int S,
                  const uint8_t** pblob, int* ptok, cudaStream_t s) {
-    group_picks_kernel<<<1, 64, 0, s>>>(blob, n, tok, row, GM, S, pblob, ptok);
+    MAYA_LAUNCH(1, 64, s, group_picks_kernel)(blob, n, tok, row, GM, S, pblob, ptok);
 }
 
 void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int Cd, int C, const uint8_t* const* blob,
                    const int* n, const int* row, int GM, const int* top, const uint8_t* hold, int mark, float* y,
                    cudaStream_t s) {
-    part_take_win_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, 0, s>>>(src, whole, nf, Cd, C, blob, n,
+    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, s, part_take_win_kernel)(src, whole, nf, Cd, C, blob, n,
                                                                                            row, GM, top, hold, mark, y);
 }
 
 void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
                  const int* top, const uint8_t* hold, int mark, float* y, cudaStream_t s) {
-    part_take_y_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, 0, s>>>(src, whole, nf, Cd, C, blob, top,
+    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, s, part_take_y_kernel)(src, whole, nf, Cd, C, blob, top,
                                                                                          hold, mark, y);
 }
 
@@ -797,10 +822,10 @@ void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const 
                    const float* x, int C, const float* sg, const float* su, int layer, LaneJob* job, LaneState* ls,
                    int* cls, cudaStream_t s, bool split) {
     if (split)
-        off_lane_plan_kernel<true><<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C,
+        MAYA_LAUNCH(1, 32, s, off_lane_plan_kernel<true>)(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C,
                                                     sg, su, layer, job, ls, cls);
     else
-        off_lane_plan_kernel<false><<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x,
+        MAYA_LAUNCH(1, 32, s, off_lane_plan_kernel<false>)(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x,
                                                      C, sg, su, layer, job, ls, cls);
 }
 
@@ -808,22 +833,22 @@ void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, si
                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
     const dim3 g((F + 31) / 32, K);
     if (x::iq_type(ty))
-        off_gate_up_x_kernel<true><<<g, 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
+        MAYA_LAUNCH_DYN(g, 256, (size_t) C * 4, s, off_gate_up_x_kernel<true>)(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
     else
-        off_gate_up_x_kernel<false><<<g, 256, (size_t) C * 4, s>>>(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
+        MAYA_LAUNCH_DYN(g, 256, (size_t) C * 4, s, off_gate_up_x_kernel<false>)(blob, cls, ty, eb0, x, C, F, sg, su, gcap, ucap, h);
 }
 
 void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t off_down, const float* h, int C,
                 int F, float* y, cudaStream_t s) {
     const dim3 g((C + 63) / 64, K);
     if (x::iq_type(ty))
-        off_down_x_kernel<true><<<g, 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
+        MAYA_LAUNCH_DYN(g, 256, (size_t) F * 4, s, off_down_x_kernel<true>)(blob, cls, ty, off_down, h, C, F, y);
     else
-        off_down_x_kernel<false><<<g, 256, (size_t) F * 4, s>>>(blob, cls, ty, off_down, h, C, F, y);
+        MAYA_LAUNCH_DYN(g, 256, (size_t) F * 4, s, off_down_x_kernel<false>)(blob, cls, ty, off_down, h, C, F, y);
 }
 
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s) {
-    off_lane_wait_kernel<<<1, 256, 0, s>>>(ls, done, C, y);
+    MAYA_LAUNCH(1, 256, s, off_lane_wait_kernel)(ls, done, C, y);
 }
 
 }  // namespace ik2::k

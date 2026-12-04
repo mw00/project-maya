@@ -325,6 +325,21 @@ public:
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
+    /// turn, so the split's GPUs run at once.  pipe_ready(): the setting is on, the model is split across GPUs and every
+    /// trunk layer is host-free on its GPU.  pipe_submit(slot, ...): one token into each of n distinct conversations
+    /// (none in the other slot's step), queued behind the other slot's step without waiting for it.  pipe_complete(slot):
+    /// waits for that step, the conversations' positions past it; then pipe_sample(slot, i, ...) for each row i as
+    /// sample_multi's.  No drafter rings are seeded (a conversation drafting alone later seeds them as it goes).  While a
+    /// slot is in flight nothing else may use the model; the bound conversation stays bound.
+    bool pipe_ready() const;
+    bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err);
+    bool pipe_complete(int slot, std::string& err);
+    // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
+    bool pipe_tick_due() const;
+    void pipe_tick();
+    int pipe_sample(int slot, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
+                    uint64_t counter);
     /// The drafter for n conversations (2 or more, distinct) in one pass: draft()'s drafts and confidences for each
     /// conversation seqs[i] after its token ys[i] (the drafter's argmax), the blocks' rows through the DSpark blocks
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its

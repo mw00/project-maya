@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "maya/gpu_kernel.h"   // (MAYA_SHARED / MAYA_LAUNCH: a block's shared arrays and the launches)
+
 namespace ik2::k {
 
 /// The current GPU's class for the kernels that differ by architecture: 70 (Volta: its own attention and NVFP4
@@ -131,6 +133,19 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
 constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// The rows a tile holds in the launches that follow, for a layer whose rows make n32 tiles of up to 32 rows or n64
+/// of up to 64: 64 on ik2_rdna_pf.inc's kernels when n64 is at most three quarters of n32 (a wave two groups of 16
+/// rows, empty groups skipped; the old kernel's sums to the bit), else 32; always 32 on the old kernel
+/// (IK2_RDNA_PF=0) and with IK2_RDNA_PF=1.  experts_rdna_pf_set: 0 / 1 / 2 as the setting, -1 the default.
+int experts_rdna_tile_rows(int n32, int n64);
+void experts_rdna_pf_set(int mode);
+/// AMD: the prompt's fused attention with a block several heads of a K / V head (ik2_rdna_at.inc; the one-head
+/// kernel's partials, bit for bit).  0: the one-head kernel (IK2_RDNA_AT=0), 1: the default, 10 + n: n heads a
+/// block (a measurement), -1: the setting again.
+void attn_flash_rdna_set(int mode);
+/// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
+/// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
+void experts_rdna_iq_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
@@ -143,6 +158,12 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
 /// ... FP16 in (the drafter's base logits through an FP16 copy of the head: the BLAS has no FP16-in F32-out product)
 bool gemm_f16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+/// ... a planar Q8_0 matrix (q8, d as mv_q8p's), x FP16: the drafter's layers (q8_tile's job; the drafts only).  False
+/// (nothing launched): K not a multiple of 256, T > 8, or alignment - q8_tile then.
+bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                 cudaStream_t s);
+/// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default)
+void q8_f16_cols_rows(int r);
 #endif
 
 /// o *= sigmoid(g), n values.
@@ -300,6 +321,15 @@ void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const 
                       cudaStream_t s);
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s);
+#ifdef MAYA_USE_SYCL
+/// Intel GPUs: the rows a sub-group owns in the Q8_0 experts' kernels (1, 2 or 4; 0: the portable kernels) - set at
+/// start from IK2_XE_Q8 / IK2_XE_Q8_ROWS; a test's switch between the two.  Returns the value before.
+int xe_q8_rows_set(int rows);
+/// Intel GPUs: a decoded token's attention kernel - the heads of a K / V group a thread carries in the shared-key
+/// kernel (1 to 4; 0: the portable kernel; -1: the tiled kernel, the default) - set at start from IK2_XE_ATTN; a
+/// test's switch.  Returns the value before.
+int xe_attn_set(int heads);
+#endif
 
 /// y [N] = W [N][K] . x [K] for a dense matrix as the GGUF holds it (rows of `type` blocks: Q8_0, NVFP4, Q5_K, Q6_K),
 /// a warp a row in a fixed order - one token's products, half the bytes of an FP16 copy for Q8_0.  K <= 8192.
@@ -408,7 +438,8 @@ struct MvAlt {
     int r0 = 0, n = 0;
 };
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
-/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).
+/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).  Volta (sm_70):
+/// the same values on mma.m8n8k4 (K a multiple of 32, q aligned to 8 bytes, x to 16).
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
@@ -584,7 +615,9 @@ inline float gumbel_noise(uint64_t salt, int pos, int token) {
 /// 1 / temperature (0: none) - then the token is the argmax of cap tanh(logit / cap) / temperature + gumbel_noise(salt,
 /// par[0] + pos_off, v).
 void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
-                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f);
+                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f,
+                    float* conf = nullptr, const int* ids = nullptr);
+// (conf: the softmax probability of the token taken, written there; ids: row v is token ids[v] - its noise's key)
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} W[r * ld + v] * x[r]), where W is [R][ld] FP16,
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
@@ -594,7 +627,8 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 /// ggml type ids of the blocks these decode.
 constexpr int kQ4_K = 12, kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
-               kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40;
+               kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40,
+               kMXFP4 = 39, kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);

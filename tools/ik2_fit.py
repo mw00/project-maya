@@ -55,11 +55,21 @@ SIZES = {
     "mini": {"name": "Inkling 2 Mini", "base": BASE_GIB, "experts": EXPERTS_GIB, "host": HOST_GIB,
              "off_host": OFF_HOST_GIB, "scratch": SCRATCH_TOKEN_BYTES, "min_vram": MIN_VRAM_GB,
              "amd_min_vram": AMD_MIN_VRAM_GB, "apu_min": AMD_APU_MIN_GB, "min_total": MIN_TOTAL_GB,
-             "card_gb": 8, "amd_gb": 12, "apu_gb": 24},
+             "card_gb": 8, "amd_gb": 12, "apu_gb": 24, "peer_room": 0.3, "split_ram": False},
     "small": {"name": "Inkling 2 Small", "base": 142.0, "experts": 133.8, "host": 3.5, "off_host": 3.5,
               "scratch": 2304, "min_vram": 11.0, "amd_min_vram": 11.0, "apu_min": 143.0, "min_total": 150.0,
-              "card_gb": 12, "amd_gb": 12, "apu_gb": 150},
+              "card_gb": 12, "amd_gb": 12, "apu_gb": 150, "peer_room": 1.5, "split_ram": True},
+    # (Inkling-2-Small's IQ1_S-mix, 129.7 GB: its experts in fewer bits, 18.9 GiB less - the files' sizes; the dense
+    #  weights, embedding, cache, scratch and drafter as the IQ2_XXS-mix's)
+    "small-iq1s": {"name": "Inkling 2 Small", "base": 123.1, "experts": 114.9, "host": 3.5, "off_host": 3.5,
+                   "scratch": 2304, "min_vram": 11.0, "amd_min_vram": 11.0, "apu_min": 124.1, "min_total": 130.0,
+                   "card_gb": 12, "amd_gb": 12, "apu_gb": 130, "peer_room": 1.5,
+                   "split_ram": True},
 }
+# The split (two cards or more, Linux): "peer_room" - each card after the first keeps that beside its experts (Mini:
+# TWO_ROOM_GIB; Small: its prompts' scratch and its share of the misses' staging too); "split_ram" - the RAM holds only
+# the experts no card holds (Small, a model without looped layers: maya-ik2's split_unpin_plan copies the other cards'
+# experts to them from the files where the RAM does not hold them all; Mini's prompts read them from RAM: pinned too).
 MODELS = tuple(SIZES)
 
 
@@ -136,9 +146,18 @@ def plan_two(vram0_gb: float, vram1_gb: float, ctx: int, kv: str = DEFAULT_KV, m
     p0 = plan(vram0_gb, ctx, kv, model=model)
     if p0["resident"]:
         return dict(p0, gpus=1, gpu1_gib=0.0)
-    ex = size(model)["experts"]
-    g1 = round(max(0.0, min(ex - p0["tier_gib"], float(vram1_gb or 0) - MARGIN_GIB - TWO_ROOM_GIB)), 1)
-    return dict(p0, gpus=2, gpu1_gib=g1, layout="split" if p0["tier_gib"] + g1 >= ex - 0.05 else "split+ram")
+    Z = size(model)
+    ex = Z["experts"]
+    g1 = round(max(0.0, min(ex - p0["tier_gib"], float(vram1_gb or 0) - MARGIN_GIB - Z["peer_room"])), 1)
+    return dict(p0, gpus=2, gpu1_gib=g1, layout="split" if p0["tier_gib"] + g1 >= ex - 0.05 else "split+ram",
+                **_split_ram(p0, g1, model))
+
+
+def _split_ram(p0: dict, held: float, model: str) -> dict:
+    """The split's RAM where the other cards' experts stay out of it (size()'s "split_ram": Small): one card's offload
+    path's less what they hold; else nothing to change (Mini: one card's - its prompts read them from RAM)."""
+    Z = size(model)
+    return {"ram_gib": round(max(Z["off_host"], p0["ram_gib"] - held), 1)} if Z["split_ram"] else {}
 
 
 def plan_gpus(vrams: list, ctx: int, kv: str = DEFAULT_KV, model: str = "mini") -> dict:
@@ -158,11 +177,12 @@ def plan_gpus(vrams: list, ctx: int, kv: str = DEFAULT_KV, model: str = "mini") 
     ex = size(model)["experts"]
     left, held = ex - p0["tier_gib"], []
     for v in vrams[1:]:
-        g = round(max(0.0, min(left, v - MARGIN_GIB - TWO_ROOM_GIB)), 1)
+        g = round(max(0.0, min(left, v - MARGIN_GIB - size(model)["peer_room"])), 1)
         held.append(g)
         left -= g
     return dict(p0, gpus=len(vrams), gpu1_gib=held[0], gpu_gib=held,
-                layout="split" if p0["tier_gib"] + sum(held) >= ex - 0.05 else "split+ram")
+                layout="split" if p0["tier_gib"] + sum(held) >= ex - 0.05 else "split+ram",
+                **_split_ram(p0, sum(held), model))
 
 
 def max_gpus(backend: str = "cuda", windows: bool = False, model: str = "mini") -> int:
@@ -180,7 +200,7 @@ def verdict_gpus(vrams: list, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, mod
     if p["gpus"] == 1:
         return verdict(vrams[0], ram_gb, ctx, kv, model=model)
     if ram_gb and ram_gb < p["ram_gib"]:
-        return "does not fit", too_small_line(ram_gb, vrams[0], p["ram_gib"], model)
+        return "does not fit", too_small_line(ram_gb, vrams[0], p["ram_gib"], model, vrams)
     ex, held = size(model)["experts"], p["tier_gib"] + sum(p["gpu_gib"])
     if p["layout"] == "split":
         word, line = "fast", f"every expert in VRAM across the {p['gpus']} cards"
@@ -201,12 +221,13 @@ def verdict_two(vram0_gb: float, vram1_gb: float, ram_gb: float, ctx: int, kv: s
     if p["gpus"] == 1:
         return verdict(vram0_gb, ram_gb, ctx, kv, model=model)
     if ram_gb and ram_gb < p["ram_gib"]:
-        return "does not fit", too_small_line(ram_gb, vram0_gb, p["ram_gib"], model)
+        return "does not fit", too_small_line(ram_gb, vram0_gb, p["ram_gib"], model, [vram0_gb, vram1_gb])
     EXPERTS_GIB = size(model)["experts"]
     held = p["tier_gib"] + p["gpu1_gib"]
     if p["layout"] == "split":
         line = (f"every expert in VRAM across the two cards (about {p['tier_gib']:.1f} GB on the first, "
-                f"{p['gpu1_gib']:.1f} GB on the second; the second's also pinned in RAM for prompts)")
+                f"{p['gpu1_gib']:.1f} GB on the second" +
+                ("" if size(model)["split_ram"] else "; the second's also pinned in RAM for prompts") + ")")
         word = "fast"
     else:
         line = (f"about {held:.1f} of the experts' {EXPERTS_GIB:.1f} GB on the two cards ({100.0 * held / EXPERTS_GIB:.0f}%"
@@ -232,7 +253,8 @@ DRAFT_MIN_ROWS = 65536                              # the fewest context rows th
 # (Inkling-2-Small's: its drafter 3.19 GiB + the FP16 copy of its Q6_K head 1.73 + its 4 rings and taps; its dense
 #  weights 5.43 GiB; its verify window's staging four slot sizes of 64 slots, ~7 MiB a slot)
 DRAFT_SIZES = {"mini": {"base": DRAFT_BASE_GIB, "dense": PLAN_DENSE_GIB, "stage": OFF_WIN_STAGE_GIB},
-               "small": {"base": 5.2, "dense": 5.43, "stage": 1.8}}
+               "small": {"base": 5.2, "dense": 5.43, "stage": 1.8},
+               "small-iq1s": {"base": 5.2, "dense": 5.43, "stage": 1.8}}
 
 
 def draft_gib(ctx: int, model: str = "mini") -> float:
@@ -366,10 +388,28 @@ def verdict(vram_gb: float, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, apu: 
     return "runs", line
 
 
-def too_small_line(ram_gb: float, vram_gb: float, need: float | None = None, model: str = "mini") -> str:
+def too_small_line(ram_gb: float, vram_gb: float, need: float | None = None, model: str = "mini",
+                   vrams: list | None = None) -> str:
+    """The refusal: RAM short of what the model takes beside the cards it runs on (vrams: each of them, the largest
+    first, where it runs on more than one; else the one card of vram_gb)."""
     need = plan(vram_gb, CONTEXTS[0], model=model)["ram_gib"] if need is None else need
+    vs = [float(v or 0) for v in (vrams or [])]
+    cards = (f"this {vram_gb:.0f} GB card" if len(vs) < 2 else
+             f"these two cards ({vs[0]:.0f} + {vs[1]:.0f} GB)" if len(vs) == 2 else
+             f"these {len(vs)} cards ({' + '.join(f'{v:.0f}' for v in vs)} GB)")
     return _named(f"Inkling 2 Mini needs about {size(model)['min_total']:.0f} GB of RAM and VRAM together to hold the model: about "
-            f"{need:.0f} GB of RAM with this {vram_gb:.0f} GB card (this PC has {ram_gb:.0f} GB of RAM)", model)
+            f"{need:.0f} GB of RAM with {cards} (this PC has {ram_gb:.0f} GB of RAM)", model)
+
+
+def cards_used(cards: list, gpus_asked: int, windows: bool, model: str = "mini") -> list:
+    """The VRAM of the cards the engine runs on, the largest first: the ones --gpu / --gpus named (gpus_asked: cards
+    are those), else - before the GPU question - as many of the largest new-enough ones as it takes here (one on
+    Windows, two for Mini, max_gpus() for Small): what its RAM is counted beside."""
+    vs = sorted((float(g.get("vram_gb") or 0) for g in cards
+                 if int(g.get("arch") or 0) >= MIN_CC and float(g.get("vram_gb") or 0) >= MIN_VRAM_GB), reverse=True)
+    if gpus_asked >= 1:
+        return vs[:gpus_asked]
+    return vs[:1 if windows else max_gpus("cuda", False, model) if size(model)["split_ram"] else 2]
 
 
 def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_gb: float = 0.0,
@@ -387,6 +427,10 @@ def _unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_
     if backend == "metal":
         return ("Inkling 2 Mini runs on NVIDIA and AMD GPUs only for now (no Mac "
                 "engine yet)")
+    if backend == "intel":   # (a discrete Arc card: one GPU; the card itself is the setup's check_intel_pc)
+        if gpus_asked > 1:
+            return "Inkling 2 Mini on Intel runs on one GPU for now: pick one (--gpu N)"
+        return None
     if backend == "hip":
         if windows:
             return ("Inkling 2 Mini on AMD runs on Linux only for now (its engine is not built for AMD on Windows "
@@ -414,7 +458,18 @@ def _unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_
         if gpus_asked >= 2 and min(float(g.get("vram_gb") or 0) for g in cards) < MIN_VRAM_GB:
             return (f"Inkling 2 Mini on {'two' if gpus_asked == 2 else gpus_asked} GPUs needs 8 GB of VRAM or more on "
                     "each of them (or one GPU: --gpu N)")
-        if ram_gb and vram - MARGIN_GIB < need_gib(CONTEXTS[0], model=model) and \
-                ram_gb < plan(vram, CONTEXTS[0], model=model)["ram_gib"]:
-            return too_small_line(ram_gb, vram, None, model)
+        if ram_gb and vram - MARGIN_GIB < need_gib(CONTEXTS[0], model=model):
+            # (the RAM beside every card the engine runs on: the split's - Small's other cards' experts stay out of
+            #  the RAM; Mini's figure is one card's either way)
+            use = cards_used(cards, gpus_asked, windows, model) or [vram]
+            p = plan_gpus(use, CONTEXTS[0], model=model)
+            if ram_gb < p["ram_gib"]:
+                line = too_small_line(ram_gb, use[0], p["ram_gib"], model,
+                                      use if p["gpus"] > 1 and size(model)["split_ram"] else None)
+                lin = cards_used(cards, 0, False, model)   # (Windows: one card - Linux splits it over the others)
+                q = plan_gpus(lin, CONTEXTS[0], model=model) if windows and gpus_asked <= 1 and len(lin) > 1 else None
+                if q and q["gpus"] > 1 and q["ram_gib"] < p["ram_gib"]:
+                    line += (f"; on Windows it runs on one GPU for now - under Linux it splits over the {len(lin)} "
+                             f"cards, with about {q['ram_gib']:.0f} GB of RAM beside them")
+                return line
     return None

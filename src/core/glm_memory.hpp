@@ -257,6 +257,24 @@ inline int64_t pin_left_since(int64_t measured_more, int64_t pinned_since) {
     return std::max<int64_t>(0, measured_more - std::max<int64_t>(0, pinned_since));
 }
 
+// Windows with an NVIDIA card: what a pinning probe may ask for, `limit` bounded by the process's WDDM system-memory
+// budget left (DXGI NON_LOCAL: Budget less CurrentUsage, which counts every pinned byte - an RTX 3050 under Windows 11
+// pinned 46.75 GB in 1 GB / 256 MB pieces and was refused the next 256 MB with 0.15 GB of it left).  So a probe stops
+// under the cap instead of at a refusal: on an RTX 3090 under Windows 10 the first refusal left the device unusable for
+// the rest of the process - the VRAM then read 0 of 0 GB and every later pin was refused (#1366).  No budget read
+// (`have` false, or a budget of 0): `limit` as before.
+inline int64_t pin_probe_limit(int64_t limit, bool have, uint64_t budget, uint64_t usage) {
+    if (!have || budget == 0) return limit;
+    const uint64_t left = budget > usage ? budget - usage : 0;
+    return left < (uint64_t) std::max<int64_t>(0, limit) ? (int64_t) left : limit;
+}
+
+// ... and whether a RAM tier's plan (`need`: its bytes and the room kept above it) passes that budget: the cap is then
+// measured under the budget before the tier's first pin, not by a refused pin (#1366).  No budget read: false.
+inline bool pin_plan_over_budget(int64_t need, bool have, uint64_t budget, uint64_t usage) {
+    return pin_probe_limit(need, have, budget, usage) < need;
+}
+
 // A RAM tier class's slots under a pinning cap: `left` more pins, `keep` stays pinnable above the tier, `planned` the
 // bytes this class and the classes after it planned, `n` this class's planned slots.  Taken class by class (each one's
 // bytes off `left` before the next), the classes together never pass left - keep.

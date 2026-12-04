@@ -59,7 +59,7 @@
   }
  },
  "small": {
-  "_": "Inkling-2-Small (thinkingmachines/Inkling-2-Small, 594B, ~17B active: 48 layers, 8 of 384 experts a token) on the same engine, maya-ik2: the GGUF in four shards (llama.cpp PR #32187's layout, general.architecture inkling2) - gate/up experts IQ2_XXS, down IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS by layer, attention Q8_0, attention output and head Q6_K, the embedding Q4_K. Its drafter (the model's own MTP block, BF16, read verbatim: arch inkling2-mtp) and its vision tower (mmproj, F16) from the same repo. Every file pinned by revision, size and sha256: the setup checks them. --model inkling-2-small sets it up.",
+  "_": "Inkling-2-Small (thinkingmachines/Inkling-2-Small, 594B, ~17B active: 48 layers, 8 of 384 experts a token) on the same engine, maya-ik2: the GGUF in four shards (llama.cpp PR #32187's layout, general.architecture inkling2) - gate/up experts IQ2_XXS, down IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS by layer, attention Q8_0, attention output and head Q6_K, the embedding Q4_K. Its drafter (the model's own MTP block, BF16, read verbatim: arch inkling2-mtp) and its vision tower (mmproj, F16) from the same repo. Every file pinned by revision, size and sha256: the setup checks them. --model inkling-2-small sets it up (this GGUF where it fits in the PC's VRAM and RAM together, else its smaller one, \"sizes\" below).",
   "name": "Inkling-2-Small-IQ2_XXS-mix",
   "quant": "iq2_xxs-mix",
   "repo": "peasantsmith/Inkling-2-Small-GGUF",
@@ -74,6 +74,23 @@
    "Inkling-2-Small-IQ2_XXS-mix-00004-of-00004.gguf": [7060083040, "8b819c2bcee20f0176e27356408dafa5481be9562794545e73c9189667bd4d2f"]
   },
   "gguf": "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf",
+  "sizes": {
+   "iq1_s-mix": {
+    "_": "Its smaller GGUF (the same repo, three shards, the same header and layout; experts in fewer bits): the setup's where the IQ2_XXS-mix above does not fit in the PC's VRAM and RAM together; --model inkling-2-small-iq1_s-mix sets it up by name (inkling-2-small-iq2_xxs-mix the one above). The same vision tower and drafter as above.",
+    "name": "Inkling-2-Small-IQ1_S-mix",
+    "repo": "peasantsmith/Inkling-2-Small-GGUF",
+    "revision": "a2df5495e1f01de834aef1d4f8807dac830a0776",
+    "folder": "",
+    "license": "Apache 2.0",
+    "about": "IQ1_S-mix: 1-bit and 2-bit experts, Q8_0 / Q6_K dense weights; 594B parameters, 8 of 384 experts a token",
+    "files": {
+     "Inkling-2-Small-IQ1_S-mix-00001-of-00003.gguf": [44265834752, "60c2eee1690ad4708c430466c3d56aa2fbcdf37193abdf398073e6d1be06dbe3"],
+     "Inkling-2-Small-IQ1_S-mix-00002-of-00003.gguf": [44967140320, "b253703eb2cc3bda458c5b3da86c672602bfa115d33cc7810ddc200f64a5a490"],
+     "Inkling-2-Small-IQ1_S-mix-00003-of-00003.gguf": [40509324448, "49836594594cf219e07be3405cb0d59a7810d9d70fa99d138e12811199d2b37f"]
+    },
+    "gguf": "Inkling-2-Small-IQ1_S-mix-00001-of-00003.gguf"
+   }
+  },
   "vision": {
    "_": "The pictures: the model's vision tower (llama.cpp's inkling2 projector, F16) from the same repo, read by maya-vision (its Inkling-2-Small projector) only while a request's pictures are encoded - vision on demand, as Inkling-2-Mini's; not with --no-vision.  \"ready\": false would keep the setup from fetching it (pictures off).",
    "repo": "peasantsmith/Inkling-2-Small-GGUF",
