@@ -4,7 +4,11 @@
 // on a quiet machine, and read the numbers as indicative (the load average is printed with them).
 //
 //   q4_bench_cpu_lane [--lane generic|avx2|avx512|all] [--threads N] [--types Q4_K,IQ2_XXS,...] [--seconds S]
-//                     [--model <first .gguf of the real model>] [--layer L]
+//                     [--pin off|nodes|cores|interleave] [--model <first .gguf of the real model>] [--layer L]
+//
+// --threads defaults to the physical cores, not the hyperthreads. --pin (default: MAYA_Q4_NUMA) places the threads
+// per NUMA node or per physical core; with interleave the model file's weight pages are spread over the nodes first
+// (src/qwen4moe/q4_numa.h). The bench prints the placement it got.
 //
 // Per weight type and lane:
 //   matvec   GB/s of weights read: one token through a matrix of 2048-value rows of at least 64 MiB (larger than the
@@ -281,7 +285,8 @@ uint64_t bytes_of(const cpu::wmat_view & v) { return v.data ? (uint64_t) v.rb * 
 
 int main(int argc, char ** argv) {
     std::string              lane_arg = "all", model_path, types_arg;
-    int                      n_thr    = (int) std::max(1u, std::thread::hardware_concurrency());
+    int                      n_thr    = q4::physical_core_count();  // the physical cores, not the hyperthreads
+    q4::numa::mode           pin      = q4::numa::mode_from_env();
     double                   budget   = 0.4;
     int                      layer    = 0;
     for (int i = 1; i < argc; ++i) {
@@ -291,6 +296,13 @@ int main(int argc, char ** argv) {
             lane_arg = next();
         } else if (a == "--threads") {
             n_thr = std::max(1, std::atoi(next().c_str()));
+        } else if (a == "--pin") {
+            const std::string v = next();
+            pin = v == "off" || v == "0"     ? q4::numa::mode::off
+                  : v == "cores"             ? q4::numa::mode::cores
+                  : v == "interleave"        ? q4::numa::mode::interleave
+                  : v == "nodes" || v == "1" || v == "on" ? q4::numa::mode::nodes
+                                                           : q4::numa::mode_from_env();
         } else if (a == "--types") {
             types_arg = upper(next());
         } else if (a == "--seconds") {
@@ -301,7 +313,7 @@ int main(int argc, char ** argv) {
             layer = std::atoi(next().c_str());
         } else {
             std::printf("usage: q4_bench_cpu_lane [--lane generic|avx2|avx512|all] [--threads N] [--types A,B] "
-                        "[--seconds S] [--model file.gguf] [--layer L]\n");
+                        "[--seconds S] [--pin off|nodes|cores|interleave] [--model file.gguf] [--layer L]\n");
             return a == "--help" || a == "-h" ? 0 : 2;
         }
     }
@@ -315,8 +327,23 @@ int main(int argc, char ** argv) {
         std::printf("no lane %s on this CPU\n", lane_arg.c_str());
         return 2;
     }
-    q4::thread_pool pool(n_thr);
-    std::printf("bench_cpu_lane: %d thread(s); load average %s; lanes:", pool.size(), load_line().c_str());
+    // the weight pages of a real model, placed over the nodes before the first read (MAYA_Q4_NUMA's interleave level;
+    // the file's page cache is what the bench and the engine read). One node: nothing to spread, and no 0 GiB line.
+    // Before the pool: it pins the calling thread to one node, and then placeable_nodes() sees that node only.
+    if (pin == q4::numa::mode::interleave && !model_path.empty() && q4::numa::placeable_nodes().size() >= 2) {
+        std::string why;
+        uint64_t    placed = 0;
+        if (q4::numa::interleave_file(model_path, &why, &placed)) {
+            const double mib = (double) placed / (1u << 20);
+            std::printf("bench_cpu_lane: %s interleaved (%.2f %s)\n", model_path.c_str(), mib < 1024.0 ? mib : mib / 1024.0,
+                        mib < 1024.0 ? "MiB" : "GiB");
+        } else {
+            std::printf("bench_cpu_lane: %s not interleaved: %s\n", model_path.c_str(), why.c_str());
+        }
+    }
+    q4::thread_pool pool(n_thr, pin);
+    std::printf("bench_cpu_lane: %d thread(s); %s; load average %s; lanes:", pool.size(), pool.placement().c_str(),
+                load_line().c_str());
     for (const cpu::lane * l : lanes) {
         std::printf(" %s", cpu::lane_name(*l).c_str());
     }
@@ -339,7 +366,19 @@ int main(int argc, char ** argv) {
         rows               = (rows + 15) / 16 * 16;
         const std::vector<uint8_t> big = random_matrix(t, n, rows, R);
         const std::vector<uint8_t> exp = random_matrix(t, n, 512, R);
-        const cpu::wmat_view       vb{big.data(), t, n, rows, rb};
+        // with interleave, the weight bytes the lane reads live in pages spread over the nodes, as the engine's model
+        // file's are: an anonymous region, which mbind does place (a file's page-cache pages need move_pages, which
+        // interleave_file does for the model above); the copy keeps the same bytes
+        std::unique_ptr<q4::numa::interleaved_region> big_region;
+        const uint8_t *                               bigp = big.data();
+        if (pin == q4::numa::mode::interleave) {
+            big_region = std::make_unique<q4::numa::interleaved_region>(big.size());
+            if (big_region->data() != nullptr) {
+                std::memcpy(big_region->data(), big.data(), big.size());
+                bigp = static_cast<const uint8_t *>(big_region->data());
+            }
+        }
+        const cpu::wmat_view       vb{bigp, t, n, rows, rb};
         const cpu::wmat_view       ve{exp.data(), t, n, 512, rb};
         const std::vector<float>   x  = random_vec(n, R);
         const std::vector<float>   X  = random_vec(512 * n, R);
@@ -350,13 +389,13 @@ int main(int argc, char ** argv) {
         std::vector<float> buf;
         const double t_dr = time_it([&] {
             for (int64_t r = 0; r < rs; ++r) {
-                y[(size_t) r] = q4::dot_row_f32(t, big.data() + rb * (size_t) r, x.data(), n);
+                y[(size_t) r] = q4::dot_row_f32(t, bigp + rb * (size_t) r, x.data(), n);
             }
         }, budget);
-        const double t_rm = time_it([&] { ref_matvec(cpu::wmat_view{big.data(), t, n, rs, rb}, x.data(), y.data(), buf); },
+        const double t_rm = time_it([&] { ref_matvec(cpu::wmat_view{bigp, t, n, rs, rb}, x.data(), y.data(), buf); },
                                     budget);
         const double gs = (double) rb * (double) rs / 1e9;
-        const cpu::wmat_view vs{big.data(), t, n, rs, rb};
+        const cpu::wmat_view vs{bigp, t, n, rs, rb};
         for (const cpu::lane * l : lanes) {
             const double t1 = time_it([&] { cpu::matvec(*l, nullptr, vb, x.data(), y.data()); }, budget);
             const double tn_ = time_it([&] { cpu::matvec(*l, &pool, vb, x.data(), y.data()); }, budget);

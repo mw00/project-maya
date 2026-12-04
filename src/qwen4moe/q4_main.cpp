@@ -17,6 +17,7 @@
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_serve.h"
+#include "q4_threads.h"  // the physical-core thread count and the NUMA placement (q4_numa.h)
 
 #include <algorithm>
 #include <chrono>
@@ -148,57 +149,6 @@ std::string cpu_features() {
     return "arm64";
 #else
     return "cpu";
-#endif
-}
-
-// the physical cores this process may run on (the default --cpu-threads); the logical CPUs when that is unknown
-int physical_cores() {
-    const int logical = (int) std::max(1u, std::thread::hardware_concurrency());
-#if defined(_WIN32)
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) {
-        return logical;
-    }
-    std::vector<char> buf(len);
-    auto *            info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) {
-        return logical;
-    }
-    int cores = 0;
-    for (DWORD off = 0; off < len;) {
-        auto * rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (rec->Size == 0) {
-            break;
-        }
-        ++cores;
-        off += rec->Size;
-    }
-    return cores > 0 ? std::min(cores, logical) : logical;
-#elif defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof set, &set) != 0) {
-        return logical;
-    }
-    std::set<std::pair<int, int>> cores;
-    int                           n = 0;
-    for (int c = 0; c < CPU_SETSIZE; ++c) {
-        if (!CPU_ISSET(c, &set)) {
-            continue;
-        }
-        ++n;
-        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
-        std::ifstream     fc(base + "core_id"), fp(base + "physical_package_id");
-        int               core = -1, pkg = -1;
-        if (!(fc >> core) || !(fp >> pkg)) {
-            return n > 0 ? std::max(1, (int) CPU_COUNT(&set)) : logical;
-        }
-        cores.insert({pkg, core});
-    }
-    return cores.empty() ? logical : (int) cores.size();
-#else
-    return logical;
 #endif
 }
 
@@ -703,7 +653,7 @@ int run(int argc, char ** argv) {
         }
     }
     const int threads =
-        a.cpu_threads > 0 ? a.cpu_threads : (cal_threads > 0 ? (int) cal_threads : physical_cores());
+        a.cpu_threads > 0 ? a.cpu_threads : (cal_threads > 0 ? (int) cal_threads : q4::physical_core_count());
     say(strf("maya-qwen4moe: %s, %s, %d threads, spec_ref=%s", q4::engine_version(), cpu_features().c_str(), threads,
              q4::check::k_spec_ref));
     if (a.cpu_threads == 0 && cal_threads > 0) {
@@ -852,6 +802,29 @@ int run(int argc, char ** argv) {
         return fail(e.what(), 1);
     }
     const q4::hparams & hp = m->hp();
+    // NUMA (q4_numa.h, MAYA_Q4_NUMA): one log line, and with =interleave the weight pages spread over the nodes before
+    // the CPU lane reads them
+    {
+        const q4::numa::mode nm = q4::numa::mode_from_env();
+        const std::string     note = q4::numa::start_note(nm);
+        if (!note.empty()) {
+            say("maya-qwen4moe: " + note);
+        }
+        if (nm == q4::numa::mode::interleave && q4::numa::placeable_nodes().size() >= 2) {
+            // (one node: start_note is silent and there is nothing to spread, so no 0.00 GiB line either)
+            for (const std::string & f : m->files()) {
+                std::string why;
+                uint64_t    placed = 0;
+                if (q4::numa::interleave_file(f, &why, &placed)) {
+                    const double mib = (double) placed / (1u << 20);  // (a GiB, or a part small enough for MiB)
+                    say(strf("maya-qwen4moe: NUMA: %s, %0.2f %s interleaved", f.c_str(), mib < 1024.0 ? mib : mib / 1024.0,
+                             mib < 1024.0 ? "MiB" : "GiB"));
+                } else {
+                    say("maya-qwen4moe: WARNING - NUMA: " + f + " not interleaved: " + why);
+                }
+            }
+        }
+    }
     uint32_t            n_recr = 0;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         n_recr += hp.is_recr[il] ? 1 : 0;
@@ -894,7 +867,7 @@ int run(int argc, char ** argv) {
         std::cout << "mtp " << (m->has_mtp() ? "usable" : "none") << (m->mtp_note().empty() ? "" : ": ")
                   << m->mtp_note() << "\n";
         std::cout << "cal_host " << q4::cal_host_key() << " (" << q4::cal_host_text() << ")\n";
-        std::cout << "cpu_threads_default " << physical_cores() << "\n";  // (the tool measures against this default)
+        std::cout << "cpu_threads_default " << q4::physical_core_count() << "\n";  // (the tool measures against this default)
         std::cout << "end ids " << (a.eos_given ? id_list(ends) + " (--eos)" : ids_and_texts(ends, vf)) << "\n";
         for (const std::string & o : odd) {
             std::cout << "note " << o << "\n";
