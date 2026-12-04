@@ -41,6 +41,10 @@ struct LayerW {
 /// y [128] = outputs n0 .. n0 + 127 in the header's sums (the fastest form here - the same bits as every other)
 void x3_rot_in(const float* x, const uint16_t* suh, int k, float* xr);
 void x3_block(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y);
+/// x3_block in its parts: part [128] = chain j's sums (tile rows kt = j mod 4) of outputs n0 .. n0 + 127; then y [128]
+/// from the four parts [4][128] (the chains' sum, the output transform)
+void x3_chain(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part);
+void x3_finish(const float* parts, const uint16_t* svh, int n0, float* y);
 /// whether this CPU's form takes K2 (else x3_block is the scalar reference)
 bool x3_fast(int K2);
 /// One EXL3 expert (an x3 layer's layout, its bytes at `expert`): h [F] = swiglu(gate . x, up . x), y [C] = down . h -
@@ -112,6 +116,9 @@ private:
     uint8_t *job_, *done_;
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<float> h_;   // [16][F]
+    // (an EXL3 layer's jobs: the chains' parts, gate's and up's outputs, the pieces' counters)
+    std::vector<float> x3p_, x3g_;
+    std::unique_ptr<std::atomic<int>[]> x3c_;
     std::atomic<bool> quit_{false};
     std::atomic<unsigned long long> n_done_{0};
     std::atomic<double> us_[2];

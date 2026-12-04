@@ -637,12 +637,12 @@ IK2L_T512 void x3_rot_in_512(const float* xin, const uint16_t* suh, int k, float
         for (int i = 0; i < 128; i += 16) _mm512_storeu_ps(xr + b + i, _mm512_mul_ps(_mm512_loadu_ps(xr + b + i), sc));
     }
 }
-IK2L_T512 void x3_block_512(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0,
-                            float* y) {
+// chain j (tile rows kt = j mod 4) of outputs n0 .. n0 + 127: part [128]
+IK2L_T512 void x3_chain_512(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
     const X3Tab& T = x3_tab(K2);
     const int nw = 4 * K2;
-    alignas(64) float acc[8][4][16];
-    std::memset(acc, 0, sizeof acc);
+    __m512 acc[8];
+    for (int tc = 0; tc < 8; ++tc) acc[tc] = _mm512_setzero_ps();
     const __m512i m16 = _mm512_set1_epi32(0xffff), mul = _mm512_set1_epi32((int) x3x::kMul1);
     const __m512i one8 = _mm512_set1_epi8(1), one16 = _mm512_set1_epi16(1), k1024 = _mm512_set1_epi32(1024);
     const __m512 kinv = _mm512_set1_ps(x3x::kKInv), kbias = _mm512_set1_ps(x3x::kKBias);
@@ -650,13 +650,13 @@ IK2L_T512 void x3_block_512(const uint32_t* tr, const uint16_t* svh, int k, int 
     const uint32_t* t0 = tr + (size_t) (n0 / 16) * nw;
     const __mmask16 ml = nw >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << nw) - 1u);
     const __mmask16 mh = nw > 16 ? (__mmask16) ((1u << (nw - 16)) - 1u) : (__mmask16) 0;
-    for (int kt = 0; kt < k / 16; ++kt) {
+    for (int kt = j; kt < k / 16; kt += 4) {
         const float* xk = xr + 16 * kt;
         for (int tc = 0; tc < 8; ++tc) {
             const uint32_t* w = t0 + kt * row_w + (size_t) tc * nw;
             const __m512i wl = _mm512_maskz_loadu_epi32(ml, w);
             const __m512i wh = nw > 16 ? _mm512_maskz_loadu_epi32(mh, w + 16) : wl;
-            __m512 a = _mm512_load_ps(acc[tc][kt & 3]);
+            __m512 a = acc[tc];
             for (int r = 0; r < 16; ++r) {
                 const __m512i A = _mm512_permutex2var_epi32(wl, _mm512_load_si512(T.ia[r]), wh);
                 const __m512i B = _mm512_permutex2var_epi32(wl, _mm512_load_si512(T.ib[r]), wh);
@@ -669,22 +669,39 @@ IK2L_T512 void x3_block_512(const uint32_t* tr, const uint16_t* svh, int k, int 
                 wv = _mm512_cvtph_ps(_mm512_cvtps_ph(wv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                 a = _mm512_fmadd_ps(wv, _mm512_set1_ps(xk[r]), a);
             }
-            _mm512_store_ps(acc[tc][kt & 3], a);
+            acc[tc] = a;
         }
     }
+    for (int tc = 0; tc < 8; ++tc) _mm512_storeu_ps(part + 16 * tc, acc[tc]);
+}
+// outputs n0 .. n0 + 127 from the four chains' parts [4][128]: (c0 + c1) + (c2 + c3), the transform, * kRScale * svh
+IK2L_T512 void x3_finish_512(const float* parts, const uint16_t* svh, int n0, float* y) {
     alignas(64) float z[128];
-    for (int tc = 0; tc < 8; ++tc)
-        _mm512_store_ps(z + 16 * tc,
-                        _mm512_add_ps(_mm512_add_ps(_mm512_load_ps(acc[tc][0]), _mm512_load_ps(acc[tc][1])),
-                                      _mm512_add_ps(_mm512_load_ps(acc[tc][2]), _mm512_load_ps(acc[tc][3]))));
+    for (int i = 0; i < 128; i += 16)
+        _mm512_store_ps(z + i, _mm512_add_ps(_mm512_add_ps(_mm512_loadu_ps(parts + i), _mm512_loadu_ps(parts + 128 + i)),
+                                             _mm512_add_ps(_mm512_loadu_ps(parts + 256 + i), _mm512_loadu_ps(parts + 384 + i))));
     fwht128_512(z);
     const __m512 sc = _mm512_set1_ps(x3x::kRScale);
     for (int i = 0; i < 128; i += 16)
         _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(z + i), sc),
                                               _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (svh + n0 + i)))));
 }
-void x3_block_scalar(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y) {
-    for (int i = 0; i < 128; ++i) y[i] = x3x::col_z(tr, k, n, K2, n0 + i, xr);
+// the scalar forms (x3x's reference: chain j of col_z's sums)
+void x3_chain_scalar(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+    const int nw = 4 * K2;
+    for (int i = 0; i < 128; ++i) {
+        const int col = n0 + i, tc = col >> 4, c = col & 15;
+        float a = 0.0f;
+        for (int kt = j; kt < k / 16; kt += 4) {
+            const uint32_t* w = tr + ((size_t) kt * (n / 16) + tc) * nw;
+            for (int r = 0; r < 16; ++r)
+                a = x::fma(x3x::wt(x3x::window(w, K2, x3x::ring_end(K2, x3x::tile_pos(r, c)))), xr[16 * kt + r], a);
+        }
+        part[i] = a;
+    }
+}
+void x3_finish_scalar(const float* parts, const uint16_t* svh, int n0, float* y) {
+    for (int i = 0; i < 128; ++i) y[i] = x::add(x::add(parts[i], parts[128 + i]), x::add(parts[256 + i], parts[384 + i]));
     x3x::rot_out(y, svh, n0);
 }
 
@@ -695,9 +712,18 @@ void x3_rot_in(const float* x, const uint16_t* suh, int k, float* xr) {
     x3x::rot_in(x, suh, k, xr);
 }
 bool x3_fast(int K2) { return form() == kAvx512 && K2 >= 2 && K2 <= 8; }
+void x3_chain(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+    if (x3_fast(K2)) return x3_chain_512(tr, k, n, K2, xr, n0, j, part);
+    x3_chain_scalar(tr, k, n, K2, xr, n0, j, part);
+}
+void x3_finish(const float* parts, const uint16_t* svh, int n0, float* y) {
+    if (form() == kAvx512) return x3_finish_512(parts, svh, n0, y);
+    x3_finish_scalar(parts, svh, n0, y);
+}
 void x3_block(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y) {
-    if (x3_fast(K2)) return x3_block_512(tr, svh, k, n, K2, xr, n0, y);
-    x3_block_scalar(tr, svh, k, n, K2, xr, n0, y);
+    float parts[4 * 128];
+    for (int j = 0; j < 4; ++j) x3_chain(tr, k, n, K2, xr, n0, j, parts + 128 * j);
+    x3_finish(parts, svh, n0, y);
 }
 
 void x3_expert(const LayerW& L, const uint8_t* b, const float* x, int C, int F, float gcap, float ucap, float* h,
@@ -934,10 +960,17 @@ void Server::compute(int layer, const int* e, const float* sg, const float* su, 
     const LayerW& Ly = L_[(size_t) layer];
     const int pg = (F_ + kGuRows - 1) / kGuRows, pd = (C_ + kDownRows - 1) / kDownRows;
     const auto t0 = std::chrono::steady_clock::now();
-    if (Ly.x3) {   // (an EXL3 pack's layer: pieces of 128 outputs, one output transform each - ik2_exact_x3.h's sums)
-        const int pg3 = F_ / 128, pd3 = C_ / 128;
+    if (Ly.x3) {   // (an EXL3 pack's layer: ik2_exact_x3.h's sums in pieces of one chain of 128 outputs - the last of a
+                   //  block's four chains finishes it (the chains' sum and the transform), the second of gate / up its
+                   //  SwiGLU: the same values whichever worker does what)
+        const int nbg = F_ / 128, nbd = C_ / 128;
         static std::atomic<unsigned long long> x3jobs{0};
         const unsigned long long job = ++x3jobs;
+        if (x3p_.size() < (size_t) n * std::max(2 * nbg, nbd) * 512) x3p_.resize((size_t) k::kOffMaxK * std::max(2 * nbg, nbd) * 512);
+        if (x3g_.size() < (size_t) n * 2 * F_) x3g_.resize((size_t) k::kOffMaxK * 2 * F_);
+        const size_t ncnt = (size_t) k::kOffMaxK * std::max(2 * nbg + nbg, nbd);
+        if (!x3c_) x3c_.reset(new std::atomic<int>[ncnt]);
+        for (size_t i = 0; i < (size_t) n * (2 * nbg + nbg); ++i) x3c_[i].store(0, std::memory_order_relaxed);
         // (a piece's input rotation kept by the worker for the job's next piece of the same expert and matrix)
         auto rot = [&](int k, int r, const float* xv, int len) -> const float* {
             struct Rot {
@@ -955,23 +988,30 @@ void Server::compute(int layer, const int* e, const float* sg, const float* su, 
             }
             return R.v.data();
         };
-        auto mat = [&](int k, int r, const float* xr, int kin, int nout, int b, float* out) {
-            const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride;
-            x3_block((const uint32_t*) (base + Ly.x3_tr[r]), (const uint16_t*) (base + Ly.x3_svh[r]), kin, nout,
-                     Ly.x3_k2[r], xr, b * 128, out);
-        };
-        lane_->parallel_for(n * pg3, [&](int p) {
-            const int k = p / pg3, b = p % pg3;
-            float g[128], u[128];
-            mat(k, 0, rot(k, 0, xin, C_), C_, F_, b, g);
-            mat(k, 1, rot(k, 1, xin, C_), C_, F_, b, u);
+        auto tr_of = [&](int k, int r) { return (const uint32_t*) (Ly.base + (size_t) e[k] * Ly.stride + Ly.x3_tr[r]); };
+        auto svh_of = [&](int k, int r) { return (const uint16_t*) (Ly.base + (size_t) e[k] * Ly.stride + Ly.x3_svh[r]); };
+        std::atomic<int>* cnt = x3c_.get();
+        lane_->parallel_for(n * 2 * nbg * 4, [&](int p) {   // (gate / up: piece = chain j of (k, r, block b))
+            const int j = p & 3, q = p >> 2, b = q % nbg, r = (q / nbg) & 1, k = q / (2 * nbg);
+            float* part = x3p_.data() + ((size_t) (k * 2 + r) * nbg + b) * 512;
+            x3_chain(tr_of(k, r), C_, F_, Ly.x3_k2[r], rot(k, r, xin, C_), b * 128, j, part + 128 * j);
+            if (cnt[(k * 2 + r) * nbg + b].fetch_add(1, std::memory_order_acq_rel) != 3) return;
+            float* g = x3g_.data() + (size_t) (k * 2 + r) * F_ + (size_t) b * 128;
+            x3_finish(part, svh_of(k, r), b * 128, g);
+            if (cnt[(size_t) n * 2 * nbg + (size_t) k * nbg + b].fetch_add(1, std::memory_order_acq_rel) != 1) return;
+            const float* gg = x3g_.data() + (size_t) (k * 2) * F_ + (size_t) b * 128;
+            const float* uu = gg + F_;
             float* h = h_.data() + (size_t) k * F_ + (size_t) b * 128;
-            for (int i = 0; i < 128; ++i) h[i] = x::swiglu(x::mul(g[i], sg[k]), x::mul(u[i], su[k]), gcap_, ucap_);
+            for (int i = 0; i < 128; ++i) h[i] = x::swiglu(x::mul(gg[i], sg[k]), x::mul(uu[i], su[k]), gcap_, ucap_);
         }, nullptr);
         t_gu_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-        lane_->parallel_for(n * pd3, [&](int p) {
-            const int k = p / pd3, b = p % pd3;
-            mat(k, 2, rot(k, 2, h_.data() + (size_t) k * F_, F_), F_, C_, b, y + (size_t) k * C_ + (size_t) b * 128);
+        for (size_t i = 0; i < (size_t) n * nbd; ++i) cnt[i].store(0, std::memory_order_relaxed);
+        lane_->parallel_for(n * nbd * 4, [&](int p) {   // (down: piece = chain j of (k, block b))
+            const int j = p & 3, q = p >> 2, b = q % nbd, k = q / nbd;
+            float* part = x3p_.data() + ((size_t) k * nbd + b) * 512;
+            x3_chain(tr_of(k, 2), F_, C_, Ly.x3_k2[2], rot(k, 2, h_.data() + (size_t) k * F_, F_), b * 128, j, part + 128 * j);
+            if (cnt[k * nbd + b].fetch_add(1, std::memory_order_acq_rel) != 3) return;
+            x3_finish(part, svh_of(k, 2), b * 128, y + (size_t) k * C_ + (size_t) b * 128);
         }, nullptr);
         return;
     }
