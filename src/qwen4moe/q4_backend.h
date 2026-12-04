@@ -1,0 +1,190 @@
+// Project Maya - qwen4moe
+//
+// The compute backend: what the engine process (q4_serve, q4_main) asks of whatever holds the model and runs its
+// forward pass. The FP32 CPU reference implements it now (q4_backend_cpu.cpp, over q4_ref); the CUDA, HIP and SYCL
+// backends implement the same calls. The engine process never sees tensors, kernels or devices: ids in, logits out.
+//
+// SEQUENCES. A sequence is one conversation's state, named by a small non-negative id. Its LENGTH is the number of
+// inputs it holds (tokens and embedding rows). Its state has two parts:
+//   - the part that can be cut back to any length: the full-attention layers' K/V and the indexer's raw keys, one
+//     entry per input;
+//   - the part that cannot: the Gated DeltaNet convolution and recurrent states, the PLE convolution history and the
+//     k-pool block still being filled (its pooled key is a mean over inputs that a cut would remove).
+// A token takes the position after the last stored one; an embedding row (a picture's) carries its own four M-RoPE
+// components (t, y, x, z) and may repeat the last position (rows of one picture share t).
+//
+// RESTORE POINTS. Going back to an earlier length needs the uncuttable part as it was at that length: a restore
+// point holds it. rp_take() takes one at a sequence's current length; seq_restore() cuts a sequence back to the
+// point's length and puts that part back. A restore point is a copy: it does not change when its sequence moves on,
+// and it can be restored any number of times, onto its own sequence or onto another one (a seq_copy of it), as long
+// as the target still holds the same first `pos` inputs as the sequence the point was taken from. The backend checks
+// what it can (the target holds at least `pos` inputs; a backend may check more), the caller guarantees the rest: the
+// engine keeps the token history of what it put in each sequence and frees a point once the inputs it was taken over
+// are cut away. A point costs the uncuttable part only (fixed in size, whatever the length) on the GPU backends; the
+// CPU reference keeps its whole sequence state in one (see make_cpu_backend).
+//
+// THREADS. One thread at a time drives a backend (the engine's worker); no call is safe against another call. A
+// backend may use its own threads inside a call, and calls its progress callback on the calling thread.
+//
+// ERRORS. A call throws q4::error (q4_gguf.h) with a message for the user. A call that throws on its input checks
+// (an unknown sequence, an id outside the vocabulary, no room) has changed nothing. A call that fails part way (out
+// of memory, a device fault) leaves the sequences it was working on in an unknown state: the caller clears them.
+// Non-finite logits are not an error here: the caller checks the rows it reads (the protocol's `non-finite`).
+
+#pragma once
+
+#include "q4_gguf.h"  // q4::error
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace q4 {
+
+class model;
+
+// What a backend is and holds, for the engine's start lines and INFO keys (docs/qwen4moe/PROTOCOL.md section 2).
+struct backend_info {
+    std::string name;                // "cpu", "cuda", "hip", "sycl"
+    std::string description;         // one line for the log: the device(s) and the precision
+    uint32_t    n_vocab   = 0;       // logits per row
+    uint32_t    n_embd    = 0;       // floats per embedding row (seq_input::embd)
+    int64_t     n_ctx     = 0;       // inputs one sequence can hold
+    int32_t     n_seq_max = 1;       // sequences that can exist at once
+    int32_t     n_threads = 0;       // CPU threads it computes with (INFO cpu_threads)
+    std::string kv_type;             // what its attention cache stores: "f32", "f16", "q8"
+    uint64_t    experts_total = 0;   // routed experts over every trunk MoE layer (INFO experts)
+    uint64_t    experts_vram  = 0;   // of those, held in VRAM (INFO expert_slots)
+    uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
+    bool        embd_input    = false;  // append() takes embedding rows (pictures)
+    bool        mtp           = false;  // draft() works
+};
+
+// Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
+struct backend_memory {
+    uint64_t weights       = 0;  // model weights it reads (mapped file pages included)
+    uint64_t state_per_seq = 0;  // the uncuttable part of one sequence (fixed)
+    uint64_t kv_per_input  = 0;  // what one more input adds to a sequence (K/V, indexer keys, cells)
+    uint64_t sequences     = 0;  // every sequence's state as it is now
+    uint64_t restore_points = 0; // every restore point held
+    uint64_t vram_used     = 0;
+    uint64_t ram_used      = 0;
+};
+
+// Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
+struct backend_counters {
+    uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
+    uint64_t expert_lookups = 0;  // expert-cache lookups
+    uint64_t inputs         = 0;  // inputs run through the trunk
+};
+
+enum class logits_mode : uint8_t {
+    none,  // no logits (a prompt chunk before the last)
+    last,  // the row of the last input of the call
+    all,   // a row for every input of the call (verifying drafts)
+};
+
+// One call's input: n tokens, or n embedding rows.
+struct seq_input {
+    int64_t         n      = 0;
+    const int32_t * tokens = nullptr;  // n ids in [0, n_vocab); they take the next positions
+    const float *   embd   = nullptr;  // or n rows of n_embd floats (needs backend_info::embd_input)
+    const int32_t * pos    = nullptr;  // embd: n x 4 positions (t, y, x, z); tokens: must be nullptr
+};
+
+struct restore_point {
+    int32_t id  = -1;  // the backend's handle: rp_free / seq_restore
+    int64_t pos = 0;   // the sequence length it was taken at
+};
+
+// Called after every step of an append (on the calling thread): the inputs of this call appended so far, and n.
+// Returning false stops the append there, after a whole step.
+using progress_fn = std::function<bool(int64_t done, int64_t n)>;
+
+struct append_options {
+    logits_mode          logits     = logits_mode::last;
+    std::vector<float> * logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
+    int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
+                                                // smaller steps, never larger ones
+    // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
+    // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
+    // not taken.
+    std::vector<int64_t> snap_at;
+    progress_fn          progress;  // empty: never stops
+};
+
+struct append_result {
+    int64_t                    n_done = 0;  // inputs appended: n, or fewer when progress stopped the call
+    std::vector<restore_point> snaps;       // the restore points taken (in snap_at order)
+};
+
+class backend {
+  public:
+    virtual ~backend() = default;
+
+    virtual const backend_info & info() const = 0;
+    virtual backend_memory       memory() const = 0;
+    virtual backend_counters     counters() const = 0;
+
+    // --- sequences ----------------------------------------------------------------------------------------------
+    // A new empty sequence, its id. Throws when n_seq_max sequences exist.
+    virtual int32_t seq_new() = 0;
+    // Frees a sequence; its id may be given out again. Restore points taken from it stay valid as copies.
+    virtual void    seq_free(int32_t seq) = 0;
+    // Empties a sequence (length 0), keeping its id.
+    virtual void    seq_clear(int32_t seq) = 0;
+    // dst (an existing sequence) becomes a copy of src: the same inputs and state. src == dst does nothing.
+    virtual void    seq_copy(int32_t src, int32_t dst) = 0;
+    // The inputs the sequence holds.
+    virtual int64_t seq_len(int32_t seq) const = 0;
+
+    // --- input --------------------------------------------------------------------------------------------------
+    // Appends in.n inputs to seq in steps, calling opt.progress after each, taking the restore points of
+    // opt.snap_at on the way, and writes the logits asked for into opt.logits_out (when the call completes: after a
+    // stop the rows are not written). Throws (changing nothing) when seq + in.n would hold more than n_ctx inputs, an
+    // id is outside the vocabulary, or the input is malformed. On a stop the sequence holds exactly the inputs of the
+    // completed steps: n_done of them.
+    virtual append_result append(int32_t seq, const seq_input & in, const append_options & opt) = 0;
+
+    // --- restore points -----------------------------------------------------------------------------------------
+    // A restore point at seq's current length (> 0).
+    virtual restore_point rp_take(int32_t seq) = 0;
+    // Frees a restore point. An unknown id is ignored.
+    virtual void          rp_free(int32_t rp) = 0;
+    // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
+    // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
+    virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+
+    // --- drafting (optional) ------------------------------------------------------------------------------------
+    // The model's own MTP head (backend_info::mtp): up to n_max greedy draft tokens that follow `last` (the token
+    // written after seq's inputs, not yet appended), stopping early when the top token's probability is below p_min.
+    // Leaves seq as it was. Returns the number of drafts written to out. Without MTP: 0.
+    virtual int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) {
+        (void) seq;
+        (void) last;
+        (void) n_max;
+        (void) p_min;
+        out.clear();
+        return 0;
+    }
+};
+
+// --- the backends ----------------------------------------------------------------------------------------------
+
+struct cpu_backend_options {
+    int      n_threads = 0;     // 0: std::thread::hardware_concurrency()
+    int64_t  n_ctx     = 4096;  // inputs a sequence may hold
+    int32_t  n_seq_max = 4;     // sequences at once
+    uint32_t n_ubatch  = 512;   // inputs per forward micro-batch
+    bool     mtp       = false; // run the MTP block alongside (needed for draft(); costs a block per input)
+};
+
+// The FP32 CPU reference (q4_ref) as a backend: the correctness baseline, slow on a big model. Its restore points
+// hold the whole sequence state (q4_ref's seq_save: K/V included), so one costs as much as the sequence at that
+// length; keep few. The model must outlive the backend. Throws q4::error when the model cannot run on it.
+std::unique_ptr<backend> make_cpu_backend(const model & m, const cpu_backend_options & opt);
+
+}  // namespace q4

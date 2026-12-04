@@ -248,6 +248,26 @@ Q4_DEV int q4_warp_sum_i32(int v) {
     return v;
 }
 
+// The canonical reduction (docs/qwen4moe/GPU_DESIGN.md, 4.0): a butterfly over aligned groups of 32 lanes
+// (xor 16, 8, 4, 2, 1). On wave64 each half-wave is a group of its own, so wave32 and wave64 (and a SYCL sub-group of
+// 16 holding two of the 32 virtual lanes per work-item) produce the same bits. Kernels whose results must not depend
+// on the GPU (the K reductions of GEMV / GEMM, attention, norms) reduce with this, never with q4_warp_sum.
+Q4_DEV float q4_sum32(float v) {
+    Q4_UNROLL
+    for (int o = 16; o > 0; o >>= 1) {
+        v += q4_shfl_xor(v, o);
+    }
+    return v;
+}
+
+Q4_DEV float q4_max32(float v) {
+    Q4_UNROLL
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, q4_shfl_xor(v, o));
+    }
+    return v;
+}
+
 // Sum over the NT threads of a block (NT a multiple of Q4_WARP); `red` is shared memory of NT / Q4_WARP floats.
 // Every thread gets the total. Called by all threads of the block.
 template <int NT>
@@ -264,6 +284,23 @@ Q4_DEV float q4_block_sum(float v, float * red) {
         v = q4_warp_sum(v);
         __syncthreads();  // red may be reused right after
     }
+    return v;
+}
+
+// The canonical block sum: q4_sum32 within each group of 32 threads, then the NT / 32 group sums by q4_sum32 again
+// (a fixed tree for a given NT, the same bits on wave32 and wave64). `red` is shared memory of NT / 32 floats.
+template <int NT>
+Q4_DEV float q4_block_sum32(float v, float * red) {
+    static_assert(NT % 64 == 0 && NT <= 1024, "q4_block_sum32: 64 to 1024 threads, a multiple of 64");
+    constexpr int NG = NT / 32;
+    v = q4_sum32(v);
+    if ((threadIdx.x & 31) == 0) {
+        red[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    v = (threadIdx.x & 31) < NG ? red[threadIdx.x & 31] : 0.0f;  // every group reads the same values
+    v = q4_sum32(v);
+    __syncthreads();  // red may be reused right after
     return v;
 }
 

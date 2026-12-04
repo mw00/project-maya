@@ -147,6 +147,7 @@ public:
     // --- MTP (options.mtp) -------------------------------------------------------------------------------------
     // One MTP decode of `token` at `pos` with hidden state h (hc_dim floats), appended to the sequence's MTP block:
     // writes the n_vocab logits and the block's own output hidden state (hc_dim floats, the next step's h).
+    // The next forward of the sequence drops these cells again (the MTP block keeps one cell per target token).
     void mtp_step(int32_t seq, int32_t token, int32_t pos, const float * h, float * logits, float * h_out);
     // Removes the MTP cells at positions >= pos (draft-mtp keeps the MTP cache at the target's length).
     void mtp_rollback(int32_t seq, int32_t pos);

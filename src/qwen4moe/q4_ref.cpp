@@ -2191,6 +2191,10 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) 
         seq_state & st = P.get(sp.seq);
         P.cur_seq      = sp.seq;
         int32_t prev   = st.trunk.pos_max();
+        if (P.mtp_ok) {
+            // the MTP block holds one cell per target token; cells a manual mtp_step left after them go first
+            P.truncate_mem(st.mtp, (int64_t) st.trunk.cells.size());
+        }
 
         for (int64_t b0 = 0; b0 < sp.n; b0 += (int64_t) P.opt.n_ubatch) {
             const int64_t T    = std::min<int64_t>((int64_t) P.opt.n_ubatch, sp.n - b0);

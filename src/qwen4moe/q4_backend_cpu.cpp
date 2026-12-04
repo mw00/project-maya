@@ -1,0 +1,286 @@
+// Project Maya - qwen4moe
+//
+// The FP32 CPU reference engine (q4_ref) behind the backend interface (q4_backend.h). This file adapts calls; the
+// arithmetic is q4_ref's. Restore points are q4_ref's seq_save bytes: the whole sequence state at that length (the
+// reference has no call that cuts a sequence back, so a point keeps the K/V too, and costs what the sequence did).
+
+#include "q4_backend.h"
+#include "q4_model.h"
+#include "q4_ref.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace q4 {
+namespace {
+
+std::string strf(const char * f, ...) {
+    char    buf[512];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    return buf;
+}
+
+ref_options ref_opts(const cpu_backend_options & o) {
+    ref_options r;
+    r.n_threads = o.n_threads;
+    r.n_ubatch  = o.n_ubatch;
+    r.mtp       = o.mtp;
+    return r;
+}
+
+class cpu_backend final : public backend {
+  public:
+    cpu_backend(const model & m, const cpu_backend_options & opt) : opt_(opt), ref_(m, ref_opts(opt)) {
+        if (opt.n_ctx <= 0) {
+            throw error("cpu backend: the context must hold at least one position");
+        }
+        if (opt.n_seq_max <= 0) {
+            throw error("cpu backend: n_seq_max must be at least 1");
+        }
+        const hparams & hp = m.hp();
+        info_.name          = "cpu";
+        info_.n_vocab       = hp.n_vocab;
+        info_.n_embd        = hp.n_embd;
+        info_.n_ctx         = opt.n_ctx;
+        info_.n_seq_max     = opt.n_seq_max;
+        info_.n_threads     = ref_.n_threads();
+        info_.kv_type       = "f32";
+        info_.experts_total = (uint64_t) hp.n_expert * hp.n_layer;
+        info_.experts_vram  = 0;
+        info_.experts_ram   = info_.experts_total;
+        info_.embd_input    = true;
+        info_.mtp           = ref_.mtp_enabled();
+        info_.description   = strf("CPU, the FP32 reference (q4_ref), %d threads, micro-batches of %u%s",
+                                   info_.n_threads, opt.n_ubatch, info_.mtp ? ", MTP block on" : "");
+
+        // sizes, for the start lines (the reference keeps everything in FP32)
+        uint64_t state = 0, kv = 0;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recr[il]) {
+                state += hp.gdn_conv_state_floats() + hp.gdn_ssm_state_floats();
+            } else {
+                kv += 2ull * hp.n_embd_kv(il);
+                if (hp.is_qsa(il)) {
+                    kv += hp.indexer_head_size;  // the raw indexer key (its pooled keys add 1 / kpool of that)
+                }
+            }
+        }
+        state += hp.ple_state_floats() + hp.hc_dim();  // the PLE history and the last hidden state
+        mem_.weights       = m.file().data_bytes();
+        mem_.state_per_seq = 4 * state;
+        mem_.kv_per_input  = 4 * kv + 16;  // + the cell (token, position)
+    }
+
+    const backend_info & info() const override { return info_; }
+
+    backend_memory memory() const override {
+        backend_memory r = mem_;
+        r.sequences      = 0;
+        for (int32_t s : live_) {
+            r.sequences += mem_.state_per_seq + (uint64_t) ref_.seq_n_tokens(s) * mem_.kv_per_input;
+        }
+        r.restore_points = 0;
+        for (const auto & kv : rps_) {
+            r.restore_points += kv.second.bytes.size();
+        }
+        r.ram_used = r.weights + r.sequences + r.restore_points;
+        return r;
+    }
+
+    backend_counters counters() const override { return counters_; }
+
+    int32_t seq_new() override {
+        if ((int32_t) live_.size() >= opt_.n_seq_max) {
+            throw error(strf("cpu backend: all %d sequences are in use", opt_.n_seq_max));
+        }
+        const int32_t s = ref_.seq_new();
+        live_.push_back(s);
+        return s;
+    }
+
+    void seq_free(int32_t seq) override {
+        need(seq);
+        ref_.seq_free(seq);
+        live_.erase(std::find(live_.begin(), live_.end(), seq));
+    }
+
+    void seq_clear(int32_t seq) override {
+        need(seq);
+        ref_.seq_clear(seq);
+    }
+
+    void seq_copy(int32_t src, int32_t dst) override {
+        need(src);
+        need(dst);
+        ref_.seq_copy(src, dst);
+    }
+
+    int64_t seq_len(int32_t seq) const override {
+        need(seq);
+        return ref_.seq_n_tokens(seq);
+    }
+
+    append_result append(int32_t seq, const seq_input & in, const append_options & opt) override {
+        need(seq);
+        // every check before the first step: a refused call changes nothing
+        if (in.n < 0) {
+            throw error("append: a negative input count");
+        }
+        if (in.n > 0 && (in.tokens == nullptr) == (in.embd == nullptr)) {
+            throw error("append: give either tokens or embedding rows");
+        }
+        if (in.tokens && in.pos) {
+            throw error("append: tokens take the next positions; explicit positions are for embedding rows");
+        }
+        if (in.embd && !in.pos) {
+            throw error("append: embedding rows need their positions");
+        }
+        const int64_t len0 = ref_.seq_n_tokens(seq);
+        if (len0 + in.n > opt_.n_ctx) {
+            throw error(strf("append: the sequence would hold %lld inputs; the context holds %lld",
+                             (long long) (len0 + in.n), (long long) opt_.n_ctx));
+        }
+        if (in.tokens) {
+            for (int64_t i = 0; i < in.n; ++i) {
+                if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
+                    throw error(strf("append: token %d is outside the vocabulary (0..%u)", in.tokens[i],
+                                     info_.n_vocab - 1));
+                }
+            }
+        }
+        int64_t prev = len0;
+        for (int64_t p : opt.snap_at) {
+            if (p <= prev || p > len0 + in.n) {
+                throw error(strf("append: restore point at %lld is not between %lld and %lld, ascending",
+                                 (long long) p, (long long) len0 + 1, (long long) (len0 + in.n)));
+            }
+            prev = p;
+        }
+
+        append_result r;
+        const int64_t step = opt.chunk > 0 ? opt.chunk : 512;
+        size_t        si   = 0;
+        int64_t       done = 0;
+        rows_.clear();
+        while (done < in.n) {
+            int64_t end = std::min(in.n, done + step);
+            if (si < opt.snap_at.size()) {
+                end = std::min(end, opt.snap_at[si] - len0);
+            }
+            const bool last = end == in.n;
+            ref_span   sp;
+            sp.seq = seq;
+            sp.n   = end - done;
+            if (in.tokens) {
+                sp.tokens = in.tokens + done;
+            } else {
+                sp.embd = in.embd + done * (int64_t) info_.n_embd;
+                sp.pos  = in.pos + 4 * done;
+            }
+            sp.logits = opt.logits == logits_mode::all                  ? ref_logits::all
+                        : (opt.logits == logits_mode::last && last)     ? ref_logits::last
+                                                                        : ref_logits::none;
+            ref_output out;
+            ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out);
+            counters_.inputs += (uint64_t) sp.n;
+            if (sp.logits != ref_logits::none && !out.logits.empty()) {
+                if (rows_.empty()) {
+                    rows_.swap(out.logits[0]);
+                } else {
+                    rows_.insert(rows_.end(), out.logits[0].begin(), out.logits[0].end());
+                }
+            }
+            done = end;
+            while (si < opt.snap_at.size() && opt.snap_at[si] == len0 + done) {
+                r.snaps.push_back(rp_take(seq));
+                ++si;
+            }
+            if (opt.progress && !opt.progress(done, in.n)) {
+                break;
+            }
+        }
+        r.n_done = done;
+        if (done == in.n && opt.logits_out && opt.logits != logits_mode::none) {
+            opt.logits_out->swap(rows_);
+        }
+        return r;
+    }
+
+    restore_point rp_take(int32_t seq) override {
+        need(seq);
+        const int64_t len = ref_.seq_n_tokens(seq);
+        if (len <= 0) {
+            throw error("a restore point needs a sequence that holds inputs");
+        }
+        const int32_t id = next_rp_++;
+        rp_data &     d  = rps_[id];
+        d.pos            = len;
+        d.bytes          = ref_.seq_save(seq);
+        return restore_point{id, len};
+    }
+
+    void rp_free(int32_t rp) override { rps_.erase(rp); }
+
+    void seq_restore(int32_t seq, int32_t rp) override {
+        need(seq);
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error(strf("no restore point %d", rp));
+        }
+        const int64_t len = ref_.seq_n_tokens(seq);
+        if (len < it->second.pos) {
+            throw error(strf("restore point %d is at %lld, the sequence holds %lld inputs", rp,
+                             (long long) it->second.pos, (long long) len));
+        }
+        ref_.seq_load(seq, it->second.bytes.data(), it->second.bytes.size());
+    }
+
+    int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
+        out.clear();
+        need(seq);
+        if (!info_.mtp || n_max <= 0) {
+            return 0;
+        }
+        ref_draft d = ref_.mtp_draft(seq, last, n_max, p_min);
+        out         = std::move(d.tokens);
+        return (int32_t) out.size();
+    }
+
+  private:
+    struct rp_data {
+        int64_t              pos = 0;
+        std::vector<uint8_t> bytes;
+    };
+
+    void need(int32_t seq) const {
+        if (std::find(live_.begin(), live_.end(), seq) == live_.end()) {
+            throw error(strf("cpu backend: no sequence %d", seq));
+        }
+    }
+
+    cpu_backend_options        opt_;
+    ref_engine                 ref_;
+    backend_info               info_;
+    backend_memory             mem_;
+    backend_counters           counters_;
+    std::vector<int32_t>       live_;
+    std::map<int32_t, rp_data> rps_;
+    int32_t                    next_rp_ = 0;
+    std::vector<float>         rows_;
+};
+
+}  // namespace
+
+std::unique_ptr<backend> make_cpu_backend(const model & m, const cpu_backend_options & opt) {
+    return std::unique_ptr<backend>(new cpu_backend(m, opt));
+}
+
+}  // namespace q4
