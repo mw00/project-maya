@@ -5627,8 +5627,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // A layer split's stage 0 sizes its session to the layers it runs, like every stage does: at 500k a full
+    // session is ~6 GiB (all the QSA states) and stage 0 needs only its share - the rest was VRAM the expert
+    // cache (and then the prompt path's borrow) could not use.  (--layer-split auto picks its split points later,
+    // so it keeps the full session.)
+    const int64_t main_le = multi_gpu && !split_at.empty() ? split_at[0] : -1;
     void* sbuf = nullptr;
-    if (cudaMalloc(&sbuf, maya::core::session_bytes(g, o.max_context, K)) != cudaSuccess) {
+    if (cudaMalloc(&sbuf, maya::core::session_bytes(g, o.max_context, K, 0, main_le)) != cudaSuccess) {
         std::fprintf(stderr, "maya generate: session state allocation failed\n");
         return 1;
     }
@@ -5646,7 +5651,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     void* const main_cs = (void*) main_stream;
-    if (maya::core::session_init(g, o.max_context, K, sbuf, ss) == 0) {
+    if (maya::core::session_init(g, o.max_context, K, sbuf, ss, 0, main_le) == 0) {
         std::fprintf(stderr, "maya generate: session_init failed\n");
         return 1;
     }
@@ -6020,13 +6025,19 @@ int main(int argc, char** argv) {
     // (a borrowing split sizes its stage caches without the reservation: the prompt path carves its buffers from
     // the cache slots themselves, so the bytes reserved here would only sit idle)
     int64_t split_pf_mib = o.prefill_chunk > 0 && !split_borrow ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+    // A stage's margin past the reserve: its verify windows and the hand-off buffers.  The 1 GiB default is
+    // conservative (the windows measure ~112 MiB a stage); MAYA_SPLIT_LATER_MIB lowers it for chunk experiments.
+    const int64_t split_later_mib = [] {
+        const char* v = std::getenv("MAYA_SPLIT_LATER_MIB");
+        return v ? (int64_t) std::atoll(v) : (int64_t) 1024;
+    }();
     auto stage_room = [&](int dev, bool later) -> int64_t {
         const maya::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = cudaMemGetInfo(&fb, &tb); e != cudaSuccess)
             std::fprintf(stderr, "maya generate: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? 1024 : 0)) << 20;
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? split_later_mib : 0)) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu && split_auto) {
@@ -6150,7 +6161,7 @@ int main(int argc, char** argv) {
                 size_t fb = 0, tb = 0;
                 if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { cudaGetLastError(); return true; }  // the open reports it
                 if (st.profile.empty()) return false;
-                const int64_t room = (int64_t) fb - (((int64_t) o.vram_reserve_mib + pf_mib + 1024) << 20);
+                const int64_t room = (int64_t) fb - (((int64_t) o.vram_reserve_mib + pf_mib + split_later_mib) << 20);
                 const int64_t first = native_pack ? (int64_t) lay.blob_bytes(st.profile[0].first)
                                                   : (int64_t) lay.max_blob;
                 if (room < first) return false;
@@ -7342,13 +7353,18 @@ int main(int argc, char** argv) {
                      : (int64_t) (maya::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
         }();
         auto slots_for = lend_slots;
+        // the slots kept out of the lend region (the prompt path's own bookkeeping): MAYA_LEND_MARGIN overrides
+        const int64_t lend_margin = [] {
+            const char* v = std::getenv("MAYA_LEND_MARGIN");
+            return v ? (int64_t) std::atoll(v) : (int64_t) 128;
+        }();
         // a layer split: the same chunk must fit in EVERY stage's lendable tail as well as the main cache's
         auto all_fit = [&](int64_t c, int64_t k, bool pct) -> bool {
-            if (k + 128 > xcache.slots() || (pct && k * 100 > kAutoLendPct * xcache.slots())) return false;
+            if (k + lend_margin > xcache.slots() || (pct && k * 100 > kAutoLendPct * xcache.slots())) return false;
             for (const auto& stp : stages) {
                 if (stp->cache.slots() <= 0) return false;
                 const int64_t ks = stage_slots_for(*stp, c);
-                if (ks + 128 > stp->cache.slots() ||
+                if (ks + lend_margin > stp->cache.slots() ||
                     (pct && ks * 100 > kAutoLendPct * stp->cache.slots()))
                     return false;
             }
