@@ -18,9 +18,11 @@
 #include "q4_modes.h"
 #include "q4_serve.h"
 #include "q4_threads.h"  // the physical-core thread count and the NUMA placement (q4_numa.h)
+#include "q4_steer.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdarg>
 #include <cstdint>
@@ -36,6 +38,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // --- platform: binary stdio and UTF-8 arguments on Windows, the CPU's features and cores --------------------------
@@ -202,6 +205,30 @@ std::string file_fingerprint(const std::string & path, uint64_t size) {
     return strf("%016llx", (unsigned long long) h);
 }
 
+// --control-vector-scaled's list: FILE:SCALE[,FILE:SCALE...]; a file may hold a ':', the last one splits.
+bool parse_cvec_list(const std::string & text, std::vector<std::pair<std::string, float>> & out) {
+    size_t at = 0;
+    for (;;) {
+        const size_t comma = text.find(',', at);
+        const std::string entry = text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        const size_t colon = entry.rfind(':');
+        if (entry.empty() || colon == std::string::npos || colon == 0 || colon + 1 == entry.size()) {
+            return false;
+        }
+        const std::string num = entry.substr(colon + 1);
+        char *            end = nullptr;
+        const double      scale = std::strtod(num.c_str(), &end);
+        if (end != num.c_str() + num.size() || !std::isfinite(scale)) {
+            return false;
+        }
+        out.emplace_back(entry.substr(0, colon), (float) scale);
+        if (comma == std::string::npos) {
+            return true;
+        }
+        at = comma + 1;
+    }
+}
+
 struct args {
     bool                 serve = false, info = false, help = false, version = false;
     std::string          model;
@@ -224,6 +251,16 @@ struct args {
     bool                 prefill_chunk_given = false;
     bool                 eos_given = false;
     std::vector<int32_t> eos;
+    // residual steering (PARITY.md: control-vectors, ablation): a control vector and/or a refusal direction
+    std::vector<std::pair<std::string, float>> cvec_files;  // --control-vector FILE (1) / --control-vector-scaled
+    int                  cvec_first  = -1;   // --control-vector-layer-range A B (-1: 1 .. the last)
+    int                  cvec_last   = -1;
+    bool                 cvec_project = false;  // --cvec-mode project
+    int                  cvec_single  = -1;     // --cvec-dir single:L (-1: each layer's own direction)
+    std::string          ablate_file;           // --ablate FILE
+    bool                 ablate_default = true; // --ablate-default on|off
+    int                  ablate_layer   = -1;   // --ablate-layer N
+    double               ablate_scale   = 0.0;  // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
@@ -283,6 +320,17 @@ const char * const USAGE =
     "                           start (cpu threads, prompt chunk) and written after a measurement\n"
     "  --ignore-cal             do not read or write the store (the flags' defaults are used)\n"
     "  --recalibrate            measure again what the store has (--drafting auto), instead of reading it\n"
+    "  --control-vector F       a control vector GGUF (llama.cpp's format, scale 1) on the residual stream; --serve\n"
+    "                           requests switch it (cvec=0|1), INFO cvec=1\n"
+    "  --control-vector-scaled F:SCALE[,F:SCALE...]  the same with scales (the files' directions are summed)\n"
+    "  --control-vector-layer-range A B  the layers it follows, inclusive (default 1 .. the last)\n"
+    "  --cvec-mode add|project  h += s v (default) or h -= s (h . v) v, v unit\n"
+    "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+    "  --ablate F               a refusal direction (a control vector GGUF) projected out of every layer's writes;\n"
+    "                           --serve requests switch it (ablate=1 / ablate=0), INFO ablate=1 ablate_default=N\n"
+    "  --ablate-default on|off  on (default): every request projects it; off: only those with ablate=1\n"
+    "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
+    "  --ablate-scale F         the strength (default: the file's maya.ablate.scale, else 1)\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
     "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
@@ -532,6 +580,59 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.profile)) {
                 return "--profile needs a file";
             }
+        } else if (f == "--control-vector") {
+            if (!value(v) || v.empty()) {
+                return f + " needs a file";
+            }
+            a.cvec_files.emplace_back(v, 1.0f);
+        } else if (f == "--control-vector-scaled") {
+            if (!value(v) || !parse_cvec_list(v, a.cvec_files)) {
+                return f + " needs FILE:SCALE[,FILE:SCALE...]";
+            }
+        } else if (f == "--control-vector-layer-range") {
+            if (!value(v) || !to_int(v, 0, INT32_MAX, n)) {
+                return f + " needs the first layer";
+            }
+            a.cvec_first = (int) n;
+            if (!value(v) || !to_int(v, 0, INT32_MAX, n)) {
+                return f + " needs the last layer";
+            }
+            a.cvec_last = (int) n;
+        } else if (f == "--cvec-mode") {
+            if (!value(v) || (v != "add" && v != "project")) {
+                return "--cvec-mode needs add or project";
+            }
+            a.cvec_project = v == "project";
+        } else if (f == "--cvec-dir") {
+            if (!value(v) ||
+                (v != "per-layer" && (v.compare(0, 7, "single:") != 0 || !to_int(v.substr(7), 1, INT32_MAX, n)))) {
+                return "--cvec-dir needs per-layer or single:L";
+            }
+            a.cvec_single = v == "per-layer" ? -1 : (int) n;
+        } else if (f == "--ablate") {
+            if (!value(a.ablate_file) || a.ablate_file.empty()) {
+                return f + " needs a file";
+            }
+        } else if (f == "--ablate-default") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return "--ablate-default needs on or off";
+            }
+            a.ablate_default = v == "on";
+        } else if (f == "--ablate-layer") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
+                return f + " needs a layer from 1 up";
+            }
+            a.ablate_layer = (int) n;
+        } else if (f == "--ablate-scale") {
+            if (!value(v)) {
+                return f + " needs a number";
+            }
+            char *       send = nullptr;
+            const double sc   = std::strtod(v.c_str(), &send);
+            if (v.empty() || send != v.c_str() + v.size() || !std::isfinite(sc) || sc <= 0.0) {
+                return f + " needs a number above 0";
+            }
+            a.ablate_scale = sc;
         } else if (f == "--gpus" || f == "--reserve-gb" || f == "--layer-split") {
             if (!value(v)) {
                 return f + " needs a value";
@@ -1087,6 +1188,61 @@ int run(int argc, char ** argv) {
         }
         return 0;
     }
+    // residual steering (PARITY.md rows control-vectors and ablation): the tables the backend applies to the requests
+    // that switch them. A file the user named is loaded here or the run fails (nothing runs unsteered unnoticed).
+    bool        cvec_loaded = false, ablate_loaded = false;
+    std::string cvec_desc, ablate_desc;
+    if (!a.cvec_files.empty()) {
+        try {
+            if (!be->steering(q4::steer_kind::control_vector)) {
+                return fail("this backend cannot apply a control vector", 1);
+            }
+            q4::steer_load_options o;
+            o.first   = a.cvec_first;
+            o.last    = a.cvec_last;
+            o.project = a.cvec_project;
+            o.single  = a.cvec_single;
+            std::vector<std::string> notes;
+            const q4::steer_table    t =
+                q4::load_control_vector(a.cvec_files, o, (int64_t) hp.n_layer, (int64_t) hp.n_embd, &notes);
+            be->set_steer(t);
+            for (const std::string & n : notes) {
+                say("maya-qwen4moe: WARNING - " + n);
+            }
+            cvec_desc   = q4::describe_steer(t);
+            cvec_loaded = true;
+            say("maya-qwen4moe: control vector " + cvec_desc + " on the residual stream; INFO cvec=1 (a request "
+                "switches it with cvec=0|1, absent = on)");
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
+    if (!a.ablate_file.empty()) {
+        try {
+            if (!be->steering(q4::steer_kind::ablation)) {
+                return fail("this backend cannot project a refusal direction out", 1);
+            }
+            q4::steer_load_options o;
+            o.layer = a.ablate_layer;
+            o.scale = a.ablate_scale;
+            std::vector<std::string> notes;
+            const q4::steer_table    t = q4::load_refusal_direction(a.ablate_file, o, (int64_t) hp.n_layer,
+                                                                   (int64_t) hp.n_embd, &notes);
+            be->set_steer(t);
+            for (const std::string & n : notes) {
+                say("maya-qwen4moe: WARNING - " + n);
+            }
+            ablate_desc   = q4::describe_steer(t);
+            ablate_loaded = true;
+            say("maya-qwen4moe: refusal direction " + ablate_desc + " from " + a.ablate_file + ", scale " +
+                strf("%g", (double) t.scale[1]) + "; INFO ablate=1 ablate_default=" +
+                (a.ablate_default ? "1" : "0") +
+                (a.ablate_default ? " (every request projects it)" : " (only a request with ablate=1)"));
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
+
     if (a.ids_mode) {
         q4::ids_run_options io;
         io.ids         = a.ids;
@@ -1094,6 +1250,8 @@ int run(int argc, char ** argv) {
         io.end_ids     = ends;
         io.chunk       = a.prefill_chunk;
         io.dump_logits = a.dump_logits;
+        io.cvec        = cvec_loaded;
+        io.ablate      = ablate_loaded && a.ablate_default;
         try {
             const q4::ids_run_result r = q4::run_ids(*be, io);
             std::string              line = "ids ";
@@ -1169,6 +1327,9 @@ int run(int argc, char ** argv) {
     so.snapshots_max  = snaps;
     so.snapshot_bytes = (uint64_t) mib << 20;
     so.snapshot_every = every;
+    so.cvec_loaded    = cvec_loaded;
+    so.ablate_loaded  = ablate_loaded;
+    so.ablate_default = a.ablate_default;
     so.info_extra.push_back(std::string("spec_ref=") + q4::check::k_spec_ref);
     so.snapshot_written = written;
     so.no_reuse         = no_reuse;

@@ -115,11 +115,40 @@ struct restore_point {
 // Returning false stops the append there, after a whole step.
 using progress_fn = std::function<bool(int64_t done, int64_t n)>;
 
+// --- STEERING (optional: a control vector or a refusal direction) --------------------------------------------
+// A direction on the residual stream that a call runs with (docs/qwen4moe/PARITY.md, rows control-vectors and
+// ablation). The engine loads one from a GGUF file (q4_steer.h) once and hands it to the backend with set_steer();
+// a request switches it on with append_options::cvec / ::ablate. The table is the same for every backend, so the
+// GPU backends apply the same arithmetic in their own kernels:
+//   control_vector  after the layer's FFN write, every residual stream h of the token becomes
+//                   h += scale * dir  (add), or h -= scale * (h . dir) * dir  (project; dir is unit, scale |d|),
+//                   for the layers whose scale is not 0;
+//   ablation        each of the layer's two writes y (the attention's output, the FFN's output) becomes
+//                   y -= scale * (y . dir) * dir  (dir is unit) before it joins the residual streams, in every layer:
+//                   the trunk's first layer's writes too (docs/SETTINGS.md, DeepSeek's --ablate).
+// A control vector steers the layers whose `direction.<l>` the file holds, 1 .. n_layer-1 (llama.cpp's format has no
+// direction.0). The caller guarantees that a sequence's earlier inputs were read with the same
+// setting: the engine's conversation cache is keyed on it (q4_convo).
+enum class steer_kind : uint8_t {
+    control_vector,
+    ablation,
+};
+
+struct steer_table {
+    steer_kind         kind   = steer_kind::control_vector;
+    int32_t            n_embd = 0;      // floats in one direction row
+    bool               add    = false;  // control vectors: add the row (h += scale * dir) instead of projecting it
+    std::vector<float> dir;             // one row per layer, n_embd floats each: the unit direction or the value
+    std::vector<float> scale;           // one per layer: 0 = the layer is not steered
+};
+
 struct append_options {
     logits_mode          logits     = logits_mode::last;
     std::vector<float> * logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
+    bool                 cvec       = false;    // this call's inputs run with the loaded control vector
+    bool                 ablate     = false;    // ... with the refusal direction projected out of the writes
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.
@@ -198,6 +227,22 @@ class backend {
     // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+
+    // --- steering (optional) ------------------------------------------------------------------------------------
+    // True when this backend applies a steer_table of that kind (set_steer and append_options).
+    virtual bool steering(steer_kind kind) const {
+        (void) kind;
+        return false;
+    }
+    // Holds the table for the calls whose append_options ask for it; replaces the one of its kind. Throws q4::error
+    // (changing nothing) on a table the backend cannot use: a size that is not the model's, a row count that is not
+    // the layer count.
+    virtual void set_steer(const steer_table & table) {
+        (void) table;
+        throw error("this backend does not steer the residual stream");
+    }
+    // Forgets the table of that kind (a later call that asks for it appends without it).
+    virtual void clear_steer(steer_kind kind) { (void) kind; }
 
     // --- drafting (optional) ------------------------------------------------------------------------------------
     // The model's own MTP head (backend_info::mtp): up to n_max greedy draft tokens that follow `last` (the token

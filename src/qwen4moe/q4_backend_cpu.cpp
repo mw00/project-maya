@@ -157,6 +157,13 @@ class cpu_backend final : public backend {
         return ref_.seq_n_tokens(seq);
     }
 
+    bool steering(steer_kind kind) const override {
+        (void) kind;
+        return true;  // both tables: the reference applies them in its forward (q4_steer.h)
+    }
+    void set_steer(const steer_table & t) override { ref_.set_steer(t); }
+    void clear_steer(steer_kind kind) override { ref_.clear_steer(kind); }
+
     append_result append(int32_t seq, const seq_input & in, const append_options & opt) override {
         need(seq);
         // every check before the first step: a refused call changes nothing
@@ -234,7 +241,7 @@ class cpu_backend final : public backend {
                         : (opt.logits == logits_mode::last && last)     ? ref_logits::last
                                                                         : ref_logits::none;
             ref_output out;
-            ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out);
+            ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out, opt.cvec, opt.ablate);
             counters_.inputs += (uint64_t) sp.n;
             if (sp.logits != ref_logits::none && !out.logits.empty()) {
                 if (rows_.empty()) {

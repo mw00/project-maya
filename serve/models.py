@@ -515,12 +515,14 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 
 # ------------------------------------------------------------------ refusal ablation (an optional direction file)
 # The engines that project a direction out per request (GEN ablate=1; loaded with --ablate FILE --ablate-default off):
-# maya-ds4, maya-mm3, maya-ik2 (Inkling-2-Mini) and the `maya` engine's GLM models (GLM-5.3-Flash, GLM-5.3; not on the Mac
-# engine).  Qwen
-# (CYBER-FROST) has none; without a direction file the dashboard shows no switch.  maya-qwen4moe (Qwen4-35B-A3B) joins
-# the day it takes --ablate (docs/QWEN4MOE_PLAN.md, Step 6: refusal ablation): it stops at a flag it does not know, so
-# until then a direction file next to its config must not put the flags into its command.
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2")
+# maya-ds4, maya-mm3, maya-ik2 (Inkling-2-Mini), the `maya` engine's GLM models (GLM-5.3-Flash, GLM-5.3; not on the
+# Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
+# shows no switch.  maya-qwen4moe projects on its CPU backend so far: its GPU backends do not steer yet, and the engine
+# refuses --ablate there rather than running unsteered, so those configs are offered neither the switch nor the flags
+# (lift the gate as each backend learns to).
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe")
+# and the backends it projects on: maya-qwen4moe's CPU backend only so far (see above)
+QWEN4MOE_ABLATE_BACKENDS = ("cpu",)
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
 # GGUF (general.architecture "controlvector", direction.1 F32 [n_embd]) with maya.ablate.scale / .fit_layer / .model
 # / .fitted_on / .version metadata; the setup downloads it with the model and records it as cfg["ablate"]["file"]
@@ -538,8 +540,11 @@ def ablate_file(cfg: dict) -> Path | None:
 def ablate_choice(cfg: dict) -> dict:
     """{"available": bool, "why": the reason when not} - the Models page's and the Chat's switch (hidden without)."""
     fam = family(cfg)
-    if fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal"):
-        return {"available": False, "why": "not available for this model"}
+    if fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or (
+            fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS):
+        why = ("not on this backend yet (maya-qwen4moe's CPU backend projects a direction; its GPU backends do not)"
+               if fam == "qwen4moe" else "not available for this model")
+        return {"available": False, "why": why}
     if ablate_file(cfg) is None:
         return {"available": False, "why": "no refusal direction file for this model (its repo ships none yet)"}
     if fam == "minimax" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 0:
@@ -560,7 +565,8 @@ def ablate_args(cfg: dict, args: list) -> list:
     for f in ("--ablate", "--ablate-default", "--ablate-layer", "--ablate-scale"):
         args = drop_flag(args, f)
     p = ablate_file(cfg)
-    if p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal"):
+    if p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") or (
+            family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS):
         return args
     a = cfg.get("ablate") if isinstance(cfg.get("ablate"), dict) else {}
     args = set_flag(args, "--ablate", str(p))

@@ -173,6 +173,9 @@ struct convo::impl {
 
     std::vector<kept_conv> kept;
     uint64_t               kept_b = 0;
+    // the steering setting the live and kept conversations were read with (set_steer); 0 = none
+    uint32_t steer_key  = 0;
+    bool     steer_seen = false;
 
     impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
         io       = be.state_io();
@@ -399,7 +402,7 @@ struct convo::impl {
     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
     // is kept and the live one goes on as it is.
     void set_aside(bool move) {
-        if (live.empty() || seq < 0) {
+        if (live.empty() || seq < 0 || steer_key != 0) {  // (a steered conversation is not set aside)
             return;
         }
         kept_conv c;
@@ -707,6 +710,10 @@ struct convo::impl {
         if (o.file.empty() || !io) {
             return;
         }
+        if (steer_key != 0) {  // (a steered conversation is not written: its setting is not recorded in the file)
+            say("maya-qwen4moe: slots: the conversation is steered: nothing is written to the file");
+            return;
+        }
         std::vector<kept_conv> all;
         if (!live.empty() && seq >= 0) {
             kept_conv c;
@@ -966,6 +973,34 @@ void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,
 
 void convo::written(int32_t tok) {
     p_->written(tok);
+}
+
+void convo::set_steer(uint32_t key) {
+    impl & P = *p_;
+    if (!P.steer_seen) {
+        P.steer_seen = true;
+        P.steer_key  = key;
+        if (key != 0 && !P.kept.empty()) {  // (the file keeps no record of a conversation's setting)
+            while (!P.kept.empty()) {
+                P.kept_erase(P.kept.size() - 1);
+            }
+            P.say("maya-qwen4moe: slots: a steered request: the conversations read from the file are given up");
+        }
+        return;
+    }
+    if (key == P.steer_key) {
+        return;
+    }
+    const size_t n = P.kept.size();
+    P.steer_key    = key;
+    P.drop();
+    while (!P.kept.empty()) {
+        P.kept_erase(P.kept.size() - 1);
+    }
+    if (n > 0) {
+        P.say("maya-qwen4moe: slots: the steering setting changed: gave up " + std::to_string(n) +
+              " kept conversation(s) and the live one");
+    }
 }
 
 void convo::keep() {

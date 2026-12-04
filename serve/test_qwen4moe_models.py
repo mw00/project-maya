@@ -158,7 +158,9 @@ class Reading(Base):
         self.assertIs(M.qwen4moe_has_mtp(cfg), True)
         c = M.choices(cfg)
         self.assertEqual((c["draft"], c["images"], c["kv"]), (["auto", "mtp", "none"], False, ["f16", "q8"]))
-        self.assertEqual(c["ablate"], {"available": False, "why": "not available for this model"})
+        self.assertEqual(c["ablate"], {"available": False,                    # (its GPU backends do not steer yet)
+                                       "why": "not on this backend yet (maya-qwen4moe's CPU backend projects a "
+                                              "direction; its GPU backends do not)"})
         quant_files(self.model, "UD-IQ1_S", mtp=False)                    # (a GGUF without the MTP layer)
         _, plain = setup_config(self.root, self.models, "UD-IQ1_S")
         self.assertIs(M.qwen4moe_has_mtp(plain), False)
@@ -267,16 +269,26 @@ class Writing(Base):
         with self.assertRaisesRegex(ValueError, "Refusal ablation"):
             M.apply(cfg, {"ablate": True})
 
-    def test_no_ablation_flags_even_with_a_direction_file(self):
-        """maya-qwen4moe takes no --ablate (yet): a direction file the setup recorded must not put it in the command."""
+    def test_ablation_flags_with_a_direction_file(self):
+        """maya-qwen4moe takes --ablate: a direction file the setup recorded is loaded, off by default, on the CPU
+        backend (the one that projects it; its GPU backends do not steer yet, and the engine refuses the flag there)."""
         quant_files(self.model)
         direction = self.model / "Qwen4-35B-A3B-refusal-direction.gguf"
         direction.write_bytes(b"GGUF")
-        _, cfg = setup_config(self.root, self.models, ablate={"file": str(direction)})
-        self.assertNotIn("qwen4moe", M.ABLATE_FAMILIES)
-        self.assertFalse(M.choices(cfg)["ablate"]["available"])
-        a = M.apply(cfg, {"kv": "q8"})["args"]
-        self.assertFalse({"--ablate", "--ablate-default", "--ablate-scale"} & set(a))
+        _, cfg = setup_config(self.root, self.models, backend="cpu", ablate={"file": str(direction)})
+        self.assertIn("qwen4moe", M.ABLATE_FAMILIES)
+        self.assertTrue(M.choices(cfg)["ablate"]["available"])
+        a = M.apply(cfg, {"kv": "q8", "ablate": True})["args"]
+        self.assertEqual(M.flag(a, "--ablate"), str(direction))
+        self.assertEqual(M.flag(a, "--ablate-default"), "off")   # (each request says when it projects it)
+        self.assertNotIn("--ablate-scale", a)                    # (the file's maya.ablate.scale otherwise)
+
+        _, gpu = setup_config(self.root, self.models, ablate={"file": str(direction)})   # (backend: cuda)
+        self.assertFalse(M.choices(gpu)["ablate"]["available"])
+        self.assertIn("backend", M.choices(gpu)["ablate"]["why"])
+        self.assertFalse({"--ablate", "--ablate-default"} & set(M.apply(gpu, {"kv": "q8"})["args"]))
+        with self.assertRaisesRegex(ValueError, "Refusal ablation"):   # (the switch is not offered: no silent no-op)
+            M.apply(gpu, {"ablate": True})
 
 
 class Files(Base):

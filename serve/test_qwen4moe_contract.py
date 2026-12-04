@@ -152,6 +152,28 @@ def write_gguf_header(path, kvs) -> None:
     Path(path).write_bytes(bytes(out))
 
 
+def write_controlvector(path, n_embd: int, layers, direction=None) -> None:
+    """A control vector GGUF (llama.cpp's format: general.architecture controlvector, direction.<l> of F32 [n_embd]),
+    one tensor per layer, all holding `direction`."""
+    direction = direction or [0.5 * ((j % 5) - 2) for j in range(n_embd)]
+    kvs = (("general.architecture", "controlvector"), ("general.name", "contract direction"))
+    out = bytearray(b"GGUF") + struct.pack("<IQQ", 3, len(layers), len(kvs))
+    for key, value in kvs:
+        k, b = key.encode("utf-8"), value.encode("utf-8")
+        out += struct.pack("<Q", len(k)) + k + struct.pack("<IQ", _STRING, len(b)) + b
+    stride = 4 * n_embd + (-4 * n_embd) % 32                 # every tensor starts on the data section's alignment
+    off = 0
+    for layer in layers:
+        name = f"direction.{layer}".encode("utf-8")
+        out += struct.pack("<Q", len(name)) + name + struct.pack("<IQ", 1, n_embd)
+        out += struct.pack("<IQ", 0, off)                    # F32; the tensor's offset in the data section
+        off += stride
+    out += bytes(-len(out) % 32)
+    for _ in layers:
+        out += struct.pack("<%df" % n_embd, *direction) + bytes((-4 * n_embd) % 32)
+    Path(path).write_bytes(bytes(out))
+
+
 def golden_end_set(path):
     """llama.cpp's end set for this GGUF when tests/qwen4moe/eog_goldens.json has the file as it is (sorted ids), or
     None."""
@@ -580,6 +602,30 @@ class Qwen4moeContract(unittest.TestCase):
             if golden is not None:
                 self.assertEqual(got, golden, "INFO eos= is not llama.cpp's end set for this GGUF "
                                               "(tests/qwen4moe/eog_goldens.json)")
+
+    def test_02b_steering(self):
+        """PARITY.md rows control-vectors and ablation (PROTOCOL.md 2, 3.2): with a direction loaded, INFO says
+        cvec=1 / ablate=1 ablate_default=0, the request keys cvec=0|1 and ablate=0|1 are taken, and a cvec=2 is
+        refused."""
+        n_embd = int(gguf_metadata(GGUF)["qwen4exp.embedding_length"])
+        cv = Path(self.tmp.name) / "refusal-direction.gguf"
+        write_controlvector(cv, n_embd, [1])                 # one direction: --ablate takes it without --ablate-layer
+        proc, lines, log_path = self.spawn("steering", [
+            ENGINE, "--serve", "--serve", "--model", GGUF, "--max-context", str(self.context),
+            "--control-vector-scaled", f"{cv}:1", "--cvec-mode", "project",
+            "--ablate", str(cv), "--ablate-default", "off"])
+        ready, before, info, _ = type(self).wait_ready(lines)
+        self.assertIsNotNone(ready, f"the steering engine: no READY; stdout {before[-5:]}; log {log_path}")
+        self.assertEqual(info.get("cvec"), "1", f"INFO cvec: {info.get('cvec')!r}")
+        self.assertEqual((info.get("ablate"), info.get("ablate_default")), ("1", "0"), info)
+        for keys in ("cvec=1", "cvec=0", "ablate=1", "ablate=0", "cvec=0 ablate=0", "cvec=1 ablate=1"):
+            got = self.gen(1, self.keys(keys), proc=proc, lines=lines)
+            self.assertEqual(len(got["T"]), 1, f"{keys}: {got['order']}")
+        bad = self.gen(1, self.keys("cvec=2"), proc=proc, lines=lines, allow_err=True)
+        self.assertTrue(bad["ERR"] and "cvec=2" in bad["ERR"][0][1], f"cvec=2 was not refused: {bad['ERR']}")
+        after = self.gen(1, self.keys("cvec=1"), proc=proc, lines=lines)   # (a refusal leaves the engine as it was)
+        self.assertEqual(len(after["T"]), 1, f"after cvec=2 was refused: {after['order']}")
+        self.quit(proc, "the steering engine")
 
     def test_03_start_log(self):
         """11.3 [D3] the start's log: the first line, the drafting line, `session is up`; the report's prefix."""

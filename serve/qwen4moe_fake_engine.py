@@ -265,6 +265,9 @@ class Options:
         self.eos = None
         self.glm = []                 # (flag, value) of GLM's flags, in order
         self.cpu_only = []            # (flag, value) of the GPU flags the CPU path does not use
+        self.cvec = False             # a control vector is loaded (--control-vector*): INFO cvec=1
+        self.ablate = False           # a refusal direction is loaded (--ablate): INFO ablate=1 ablate_default=N
+        self.ablate_default = True    # --ablate-default on|off
 
 
 def whole(flag: str, v: str, least: int = 1) -> int:
@@ -283,7 +286,14 @@ def parse_args(argv: list[str]) -> Options:
             i += 1
             continue
         known = ("--model", "--gguf", "-m", "--max-context", "--ctx", "--kv", "--drafting", "--cpu-threads",
-                 "--prefill-chunk", "--prefill", "--cal-file", "--parallel", "--eos") + GLM_FLAGS + CPU_ONLY_FLAGS
+                 "--prefill-chunk", "--prefill", "--cal-file", "--parallel", "--eos", "--control-vector",
+                 "--control-vector-scaled", "--cvec-mode", "--cvec-dir", "--ablate", "--ablate-default",
+                 "--ablate-layer", "--ablate-scale", "--control-vector-layer-range") + GLM_FLAGS + CPU_ONLY_FLAGS
+        if a == "--control-vector-layer-range":   # (two values; the fake has no layers to steer)
+            if i + 2 >= len(argv) or not argv[i + 1].isdigit() or not argv[i + 2].isdigit():
+                raise StartError(f"{a} needs the first and the last layer", 2)
+            i += 3
+            continue
         if a not in known:
             raise StartError(f"{a}: not a flag this engine takes", 2)
         if i + 1 >= len(argv):
@@ -317,6 +327,33 @@ def parse_args(argv: list[str]) -> Options:
             if not v or not all(p.isdigit() for p in parts):
                 raise StartError(f"--eos {v}: ids separated by commas", 2)
             o.eos = sorted({int(p) for p in parts})
+        elif a in ("--control-vector", "--control-vector-scaled"):
+            if not v:
+                raise StartError(f"{a} needs a file", 2)
+            o.cvec = True
+        elif a == "--cvec-mode":
+            if v not in ("add", "project"):
+                raise StartError(f"--cvec-mode {v}: add or project", 2)
+        elif a == "--cvec-dir":
+            if v != "per-layer" and not (v.startswith("single:") and v[7:].isdigit() and int(v[7:]) >= 1):
+                raise StartError(f"--cvec-dir {v}: per-layer or single:L", 2)
+        elif a == "--ablate":
+            if not v:
+                raise StartError("--ablate needs a file", 2)
+            o.ablate = True
+        elif a == "--ablate-default":
+            if v not in ("on", "off"):
+                raise StartError(f"--ablate-default {v}: on or off", 2)
+            o.ablate_default = v == "on"
+        elif a == "--ablate-layer":
+            whole(a, v)
+        elif a == "--ablate-scale":
+            try:
+                x = float(v)
+            except ValueError:
+                x = 0.0
+            if not (x > 0.0):
+                raise StartError(f"--ablate-scale {v}: a number above 0", 2)
         elif a in GLM_FLAGS:
             o.glm.append((a, v))
         else:
@@ -440,6 +477,15 @@ class Request:
                 except OverflowError:
                     x = math.copysign(math.inf, x)
                 self.bias[tid] = x
+        self.cvec, self.ablate = True, False   # absent: cvec on, ablate as the engine's default says
+        if "cvec" in k:
+            if k["cvec"] not in ("0", "1"):
+                raise Refused(f"cvec={k['cvec']}: 0 or 1")
+            self.cvec = k["cvec"] == "1"
+        if "ablate" in k:
+            if k["ablate"] not in ("0", "1"):
+                raise Refused(f"ablate={k['ablate']}: 0 or 1")
+            self.ablate = k["ablate"] == "1"
         self.logprobs = None
         if "logprobs" in k:
             v = k["logprobs"]
@@ -1085,6 +1131,11 @@ def main(argv: list[str]) -> int:
             "experts": n_moe * experts, "expert_slots": 0, "ram_slots": n_moe * experts, "vision": "none",
             "spec": "off", "mtp": 0, "lookup": 0, "cpu_threads": opt.cpu_threads or threads, "logit_bias": 1,
             "logprobs": LOGPROBS_MAX, "think_soft": 1, "eos": ",".join(map(str, shown)) or ""}
+    if opt.cvec:                       # a control vector is loaded: a request switches it with cvec=0|1
+        info["cvec"] = 1
+    if opt.ablate:                     # a refusal direction is loaded: ablate=1 projects it (or ablate_default)
+        info["ablate"] = 1
+        info["ablate_default"] = int(opt.ablate_default)
     log(f"{NAME}: session is up (serve, context {opt.context})")
     out(["INFO " + " ".join(f"{k}={v}" for k, v in info.items() if v != ""), f"READY {opt.context} stop pause"])
     serve = Serve(engine)

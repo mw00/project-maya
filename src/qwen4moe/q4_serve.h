@@ -23,7 +23,9 @@
 // writes `ERR <message>` and its DONE in one flush.
 //   Keys: temperature top_p top_k min_p seed penalty_repeat penalty_freq penalty_present penalty_last_n logit_bias
 //   (sampling: q4_sampler.h), think_budget think_end think_end_also (6.2), think_soft think_stop think_weak think_dig
-//   (6.4), logprobs (LP lines, 4.5), and stop_ids=<id,...>, an
+//   (6.4), logprobs (LP lines, 4.5), cvec=0|1 (the control vector for this request; absent = on, and ignored without
+//   INFO cvec), ablate=0|1 (the refusal direction; absent = INFO ablate_default, and ignored without INFO ablate),
+//   and stop_ids=<id,...>, an
 //   engine extension that adds end ids for one request (the server sends none), cold=0|1 (reuse off for this
 //   request: every prompt read from 0; MAYA_Q4_NO_REUSE does it for every request) and marks=<p>,... tail=<p>
 //   shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
@@ -119,6 +121,10 @@ struct serve_options {
                                                  // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
                                                  // logprobs= key is refused)
+    bool                 cvec_loaded    = false;  // INFO cvec: a control vector is loaded (--control-vector*), so a
+                                                 // request's `cvec=0|1` switches it
+    bool                 ablate_loaded  = false;  // INFO ablate: a refusal direction is loaded (--ablate)
+    bool                 ablate_default = true;   // INFO ablate_default: requests without `ablate` project it out
     // The watchdog (PROTOCOL.md 1.6, INFO watchdog_s): a request that writes no line for this long (a PP or a T; the
     // time a write to stdout blocks does not count) is a hang; the engine says so on stderr naming "issue #29" and
     // ends with exit code 4. 0: off. on_hang (tests): called with that line instead, and the session goes on.

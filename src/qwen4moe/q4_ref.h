@@ -44,6 +44,7 @@
 
 #pragma once
 
+#include "q4_backend.h"  // steer_table
 #include "q4_model.h"
 
 #include <array>
@@ -199,12 +200,24 @@ public:
 
     // --- forward -----------------------------------------------------------------------------------------------
     // Runs the spans in order (spans of one sequence in their order; sequences do not interact). Throws q4::error
-    // on bad input, before any state changes when the error is found in the input checks.
-    void forward(const std::vector<ref_span> & spans, ref_output * out = nullptr);
+    // on bad input, before any state changes when the error is found in the input checks. With `cvec` / `ablate`
+    // the call's own inputs are steered (set_steer's tables; see q4_backend.h and q4_steer.h): the caller
+    // guarantees that the sequence's earlier inputs were read with the same setting.
+    void forward(const std::vector<ref_span> & spans, ref_output * out = nullptr, bool cvec = false,
+                 bool ablate = false);
 
     // convenience: tokens of one sequence, returns the logits of the requested rows
     std::vector<float> forward_tokens(int32_t seq, const std::vector<int32_t> & tokens,
-                                      ref_logits logits = ref_logits::last);
+                                      ref_logits logits = ref_logits::last, bool cvec = false,
+                                      bool ablate = false);
+
+    // --- residual steering (q4_backend.h's steer_table, q4_steer.h) --------------------------------------------
+    // Holds the table of its kind for the forwards that ask for it (forward's cvec / ablate); replaces the one
+    // held. Throws q4::error (changing nothing) on a table that does not fit the model. The MTP block is never
+    // steered: it proposes tokens and the main layers check them.
+    void set_steer(const steer_table & t);
+    void clear_steer(steer_kind kind);
+    bool has_steer(steer_kind kind) const;
 
     // The hc-wide hidden state (h_nextn, hc_dim floats) of the last forwarded token of seq: the h the MTP block
     // pairs with the next token. Zeros for an empty sequence, as draft-mtp starts.

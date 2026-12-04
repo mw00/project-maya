@@ -215,8 +215,8 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `kv_cap` | no reader yet (7.5) | float (MiB) | what one conversation's state holds at the full context | **day one** |
 | `watchdog_s` | no reader yet (1.6) | float (s) | the engine's own hang watchdog; 0: off | **day one**: 1800 |
 | `path` | no reader yet (ik2 sends it; no page reads either) | str | where the weights are read from: ik2's expert path `resident` / `offload` / `cache` | **day one**: `map` (the model file, mapped and read as it is used) |
-| `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded | later |
-| `cvec` | server.py:5731 | 0/1 | a control vector is loaded | later |
+| `ablate` | server.py:3249-3251 | 1 | a refusal direction is loaded (`--ablate FILE`), so a request's `ablate=1` projects it out | **day one**: 1 with `--ablate`, with `ablate_default=0\|1` (`--ablate-default`) |
+| `cvec` | server.py:5731 | 0/1 | a control vector is loaded (`--control-vector*`), so a request's `cvec=0\|1` switches it | **day one**: 1 with `--control-vector*` |
 | `think` | server.py:5289-5290 | 1 | Inkling 2's `think_*` segment keys | never |
 | `reserve_short` | server.py:1224-1234 | int (MiB) | the VRAM reserve came out short: start once more | later (GPU) |
 | `arena_mib` | server.py:8524 (`warn_tight_ram`) | int | RAM pinned for the GPU | later (GPU) |
@@ -287,8 +287,8 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `starts` | `ids;ids;...`: the answer opens with one of these sequences (server.py:754-762 `openings_left`, 1719) | none | only with INFO `starts=1` | **day one**: while the answer still matches one, only the next tokens of those it matches can be written (the others' logits are -inf before the sampler, so LP lines show the masked row); free once one is written whole or none matches; an empty sequence, a non-id or an id outside the vocabulary refuses the request |
 | `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | for the Qwen4, DeepSeek and Ling templates (server.py:5461-5477) | each taken while the prompt is read when it is a position of it (`1..len - 1`, past what is reused); a value that does not parse: ERR |
 | `cold` | `1`: reuse off for this request - every prompt read from 0 (a cold measurement); `0`: as configured | 0 | never: an engine extension for tests and tools | 0 or 1; else ERR |
-| `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | later (ignored) |
-| `ablate` | 1: project the refusal direction out | off | server.py:1735-1740 | later (ignored) |
+| `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | the request's inputs run with the loaded vector on (1) or without it (0); without INFO `cvec` it applies nothing |
+| `ablate` | 1: project the refusal direction out | INFO `ablate_default` | server.py:1735-1740 | the request's inputs project the loaded direction out (1) or not (0); without INFO `ablate` it applies nothing |
 | `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | `spec`, `spec_n_min`, `spec_min_p`, `spec_cum`, `suffix_draft`, `lookup_trust` and the engine's own `spec_mtp` (0/1) are read (8); a bad value is refused (4.9); the others ignored |
 | `rid` | the request's id, section 3.4 | - | with `multi=` only (server.py:1962) | only in the `multi=` mode: no rid, or one already running, is refused |
 
@@ -540,7 +540,7 @@ finish from the tokens (server.py:5207, 5471, 5517), so `length` / `stop` must b
     `penalty_repeat <= 0`; `top_k`, `penalty_last_n` or `think_budget` not a whole number, `penalty_last_n < -1`,
     `think_budget < 0`; a `seed` that is not all decimal digits (`-1`, `+5`, `1x`, `1.5`, empty); a `think_end`, a
     `logit_bias` id or a `stop_ids` id outside the vocabulary; a `logit_bias` entry without `:<bias>` or with a
-    `nan` bias; `logprobs` not a whole number from 0 to INFO `logprobs`;
+    `nan` bias; `logprobs` not a whole number from 0 to INFO `logprobs`; `cvec` or `ablate` not 0 or 1;
   - GENI on a text-only engine.
 - Refused once the answer starts: every token banned by `logit_bias` (ERR before the first T).
 - `<message>` is one sentence for a person: the server raises it as the request's error (server.py:1840, 5701-5706).
@@ -1079,6 +1079,10 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
 33. `test_33_tail_position` [7.4] `tail=<pos>` keeps a restore point at a position of the prompt: a later prompt that
     leaves this one there goes on from exactly `pos`; without the key it goes back to the prompt's own point (a
     lesser position).
+34. `test_02b_steering` [2, 3.2] an engine started with `--control-vector-scaled FILE:1 --cvec-mode project --ablate
+    FILE --ablate-default off` (a control vector the test writes with the model's hidden size): INFO `cvec=1` and
+    `ablate=1 ablate_default=0`; `cvec=1`, `cvec=0`, `ablate=1`, `ablate=0` and both together each answer one token;
+    `cvec=2` refused (4.9), then the engine answers as before.
 
 Later items, for when those features land: DP before DONE (serve/test_dspark_dp.py), VRAM / STAT tier keys
 (serve/test_engine_contract.py:49-55, 193-236), GENI MMI1 pictures.

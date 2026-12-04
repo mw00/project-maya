@@ -8,6 +8,7 @@
 #include "q4_ref.h"
 
 #include "q4_quant.h"
+#include "q4_steer.h"
 #include "q4_threads.h"
 #include "cpu/q4_cpu.h"  // [cpu lane]
 
@@ -408,6 +409,9 @@ struct ref_engine::impl {
     ref_layer_fn layer_fn;  // set_layer_tap
     int32_t      cur_seq = -1;
 
+    // residual steering (set_steer): [0] the control vector, [1] the refusal direction; empty until set
+    steer_table steer[2];
+
     // forced QSA selection (set_qsa_select)
     ref_qsa_fn qsa_fn;
     // forced expert selection (set_moe_select)
@@ -446,7 +450,7 @@ struct ref_engine::impl {
     void head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
               const wmat & w_out, int il, float * logits);
 
-    void trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows);
+    void trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows, bool cvec, bool ablate);
     void mtp_ubatch(seq_state & st, const ubatch & ub, const float * h_in, float * logits, float * h_out);
 
     void truncate_mem(block_mem & mem, int64_t n_keep) const;
@@ -1953,9 +1957,12 @@ void ref_engine::impl::head(const float * res_rows, int64_t n_out, const vecf & 
 // ---------------------------------------------------------------------------------------------------------------
 // one micro-batch of the trunk (llama_model_qwen4exp::graph)
 
-void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows) {
+void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * logits, vecf * h_rows,
+                                    bool cvec, bool ablate) {
     const int64_t T  = ub.T;
     const int64_t n0 = (int64_t) st.trunk.cells.size();
+    const bool    do_cvec = cvec && steer[0].n_embd == (int32_t) n_embd;
+    const bool    do_ablate = ablate && steer[1].n_embd == (int32_t) n_embd;
 
     // the cells of this micro-batch exist before the graph runs (apply_ubatch)
     for (int64_t t = 0; t < T; ++t) {
@@ -2024,11 +2031,20 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
         } else {
             attn_layer((int) il, st.trunk, st.trunk.attn[(size_t) attn_slot[il]], n0, ub, cur.data(), blk.data());
         }
+        if (do_ablate) {
+            steer_rows(steer[1], il, blk.data(), T, n_embd);  // the attention's write, before hc_post
+        }
         hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
         hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, (int) il,
                "hc_mixed", (int) il, cur.data(), inject.data());
         ffn_layer((int) il, ub, cur.data(), T, blk.data());
+        if (do_ablate) {
+            steer_rows(steer[1], il, blk.data(), T, n_embd);  // the FFN's write
+        }
         hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "l_last");
+        if (do_cvec) {
+            steer_rows(steer[0], il, res.data(), T, hc_dim);  // after the FFN write, on every stream
+        }
     }
 
     // the MTP head reads this hc-wide residual (h_nextn)
@@ -2489,7 +2505,7 @@ void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
     }
 }
 
-void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) {
+void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out, bool cvec, bool ablate) {
     impl & P = *p_;
 
     // input checks, before any state changes: positions are followed across the spans of a sequence
@@ -2617,7 +2633,7 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) 
             if (P.mtp_ok) {
                 pending = st.last_h;
             }
-            P.trunk_ubatch(st, ub, logits.data(), P.mtp_ok ? &h_rows : nullptr);
+            P.trunk_ubatch(st, ub, logits.data(), P.mtp_ok ? &h_rows : nullptr, cvec, ablate);
             if (out && !logits.empty()) {
                 auto & dst = out->logits[si];
                 dst.insert(dst.end(), logits.begin(), logits.end());
@@ -2637,14 +2653,35 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) 
     }
 }
 
-std::vector<float> ref_engine::forward_tokens(int32_t seq, const std::vector<int32_t> & tokens, ref_logits logits) {
+void ref_engine::set_steer(const steer_table & t) {
+    impl & P = *p_;
+    if (t.n_embd != (int32_t) P.n_embd) {
+        throw error("steering: a direction of " + std::to_string(t.n_embd) + " values; the model's hidden size is " +
+                    std::to_string((long long) P.n_embd));
+    }
+    if ((int64_t) t.scale.size() != P.n_layer) {
+        throw error("steering: the table holds " + std::to_string(t.scale.size()) + " layers; the model has " +
+                    std::to_string((long long) P.n_layer));
+    }
+    if (t.dir.size() < t.scale.size() * (size_t) t.n_embd) {
+        throw error("steering: the table's directions are shorter than its layers and hidden size");
+    }
+    P.steer[(int) t.kind] = t;
+}
+
+void ref_engine::clear_steer(steer_kind kind) { p_->steer[(int) kind] = steer_table(); }
+
+bool ref_engine::has_steer(steer_kind kind) const { return p_->steer[(int) kind].n_embd > 0; }
+
+std::vector<float> ref_engine::forward_tokens(int32_t seq, const std::vector<int32_t> & tokens, ref_logits logits,
+                                             bool cvec, bool ablate) {
     ref_span sp;
     sp.seq    = seq;
     sp.n      = (int64_t) tokens.size();
     sp.tokens = tokens.data();
     sp.logits = logits;
     ref_output out;
-    forward({sp}, &out);
+    forward({sp}, &out, cvec, ablate);
     return std::move(out.logits[0]);
 }
 

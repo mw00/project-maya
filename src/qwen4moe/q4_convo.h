@@ -86,6 +86,11 @@ class convo {
     void written(int32_t tok);
     // PAUSE keep: the live conversation is pinned until a prompt continues it or takes it back.
     void keep();
+    // The steering setting (q4_backend.h: the control vector, the refusal direction) this conversation is read with;
+    // 0 = none. A prompt with another setting starts over: the live sequence and its points are dropped and the
+    // conversations set aside are given up, since their state is only valid with the setting they were read with. A
+    // steered conversation is never set aside, kept for a next turn or written to the file.
+    void set_steer(uint32_t key);
     // After a failure: nothing of the live conversation is trusted (the kept ones stay).
     void drop();
 

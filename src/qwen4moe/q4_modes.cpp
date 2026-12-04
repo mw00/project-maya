@@ -160,6 +160,8 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         ao.logits     = logits_mode::last;
         ao.logits_out = &logits;
         ao.chunk      = o.chunk;
+        ao.cvec       = o.cvec;
+        ao.ablate     = o.ablate;
         be.append(seq, in, ao);
         check_and_dump((int64_t) o.ids.size());
         r.prompt_ms = ms_since(t0);
@@ -184,6 +186,8 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
             append_options ad;
             ad.logits     = logits_mode::last;
             ad.logits_out = &logits;
+            ad.cvec       = o.cvec;
+            ad.ablate     = o.ablate;
             be.append(seq, one, ad);
             check_and_dump((int64_t) o.ids.size() + k + 1);
         }

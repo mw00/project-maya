@@ -261,6 +261,9 @@ struct gen_req {
     std::vector<int32_t> think_dig;          // and the tokens that end in a digit or a dot
     std::vector<int32_t> stop_ids;
     int32_t              logprobs = -1;      // -1: no LP lines
+    bool                 cvec       = true;  // the control vector for this request (absent = on)
+    bool                 ablate     = false; // the refusal direction: absent = --ablate-default (has_ablate)
+    bool                 has_ablate = false; // the request carried ablate=0|1
     convo_marks          marks;              // marks= tail= shared= (7.4)
     bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
@@ -283,8 +286,11 @@ struct gen_req {
         think_dig.clear();
         stop_ids.clear();
         logprobs = -1;
-        marks    = convo_marks();
-        cold     = false;
+        cvec       = true;
+        ablate     = false;
+        has_ablate = false;
+        marks      = convo_marks();
+        cold       = false;
         starts.clear();
     }
 };
@@ -441,6 +447,17 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
             }
             r.logprobs    = (int32_t) v;
             r.sp.logprobs = (int32_t) v;
+        } else if (k == "cvec") {  // 0 / 1: the control vector off / on for this request (PROTOCOL.md 3.2)
+            if (!whole() || v < 0 || v > 1) {
+                return bad("0 or 1 is needed");
+            }
+            r.cvec = v == 1;
+        } else if (k == "ablate") {  // 1: project the refusal direction out (0: the request says not to)
+            if (!whole() || v < 0 || v > 1) {
+                return bad("0 or 1 is needed");
+            }
+            r.ablate     = v == 1;
+            r.has_ablate = true;
         } else if (k == "logit_bias") {
             r.sp.logit_bias.clear();
             const char * p = val.data();
@@ -874,6 +891,12 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     if (opt.logprobs_max > 0) {
         l += strf(" logprobs=%d", opt.logprobs_max);
+    }
+    if (opt.cvec_loaded) {
+        l += " cvec=1";  // a control vector is loaded: a request switches it with cvec=0|1
+    }
+    if (opt.ablate_loaded) {
+        l += strf(" ablate=1 ablate_default=%d", opt.ablate_default ? 1 : 0);
     }
     // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
     l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
@@ -1537,6 +1560,10 @@ struct serve_session::impl {
         clk::time_point        t_dec = t0;
         const bool             want_lp = r.logprobs >= 0;
         std::unique_ptr<spec_decoder> dec;  // the decode loop, with or without drafts (q4_draft.h)
+        // steering (PARITY.md rows control-vectors, ablation): a loaded vector or direction is on by the request's
+        // key; one that is not loaded is not applied (the key is then moot, PROTOCOL.md 3.2)
+        const bool cvec_on   = opt.cvec_loaded && r.cvec;
+        const bool ablate_on = opt.ablate_loaded && (r.has_ablate ? r.ablate : opt.ablate_default);
 
         for (int32_t id : r.stop_ids) {
             if (end_mask[(size_t) id] == 0) {
@@ -1549,6 +1576,9 @@ struct serve_session::impl {
             if (stopped_by == halt::none) {
                 // where it goes on from, and the restore points to take while it is read (room made for them)
                 append_options ao;
+                ao.cvec   = cvec_on;
+                ao.ablate = ablate_on;
+                cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
                 reused            = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold);
                 const int32_t seq = cv.seq();
 
@@ -1613,6 +1643,8 @@ struct serve_session::impl {
                     ds.think_end    = r.think_end;
                     ds.think_also   = r.think_also;
                     ds.want_lp      = want_lp;
+                    ds.cvec         = cvec_on;
+                    ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };

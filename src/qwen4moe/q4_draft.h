@@ -201,6 +201,8 @@ struct decode_setup {
     int32_t                think_end    = -1;   // -1: none
     int32_t                think_also   = -1;   // another id that ends the reasoning (-1: none)
     bool                   want_lp      = false;
+    bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
+    bool                   ablate       = false;  // every append projects the loaded refusal direction out
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type

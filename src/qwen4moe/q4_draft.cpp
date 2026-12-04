@@ -522,6 +522,8 @@ void spec_decoder::flush_carry() {
     in.tokens = carry_.data();
     append_options ao;
     ao.logits = logits_mode::none;
+    ao.cvec   = s_.cvec;
+    ao.ablate = s_.ablate;
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
     st_.verify_ms += ms_since(t);
@@ -694,6 +696,8 @@ void spec_decoder::round() {
     append_options ao;
     ao.logits     = p.logits;
     ao.logits_out = &rows_;
+    ao.cvec       = s_.cvec;
+    ao.ablate     = s_.ablate;
     rows_.clear();
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);

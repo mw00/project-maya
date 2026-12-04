@@ -34,6 +34,8 @@ struct ids_run_options {
     // --dump-logits: every row a token is picked from (with n_predict 0: the prompt's last row) goes to this file:
     // int32 n_vocab, int32 0, then the rows as float32, all little-endian. "": none.
     std::string dump_logits;
+    bool                 cvec   = false;  // the run is steered with the backend's control vector (--control-vector*)
+    bool                 ablate = false;  // ... and/or with its refusal direction projected out (--ablate)
 };
 
 struct ids_run_result {
