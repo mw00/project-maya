@@ -317,6 +317,10 @@ public:
     /// seeded as its own step would seed them, so it drafts on alone later.  The bound conversation stays bound.
     bool step_multi(const int* seqs, const int* tokens, int n, std::string& err);
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
+    /// step_multi's whole round of picks in one sampler launch and one read back - every row greedy on the same
+    /// penalties and logit_bias (set once for them all; a mixed round: sample_multi a row, as before).  The rows
+    /// the step's own 0 .. n-1; -1 a row on a CUDA error.
+    std::vector<int> sample_multi_window(int n);
     /// The drafter beside --parallel: n conversations' verify windows through the model together - window i is
     /// conversation seqs[i]'s token y and its drafts (each conversation's own draft(), bound to it), toks[i][0 ..
     /// lens[i]) with toks[i][0] = y - as step_multi's rows (distinct conversations, at most verify_max() rows in all),
@@ -347,8 +351,14 @@ public:
     bool can_draft_multi(const int* seqs, int n) const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);
+    /// verify_multi's greedy sampling for every open window of the last step_multi_spec in one launch and one read
+    /// back - every window greedy on the same penalties and logit_bias (set once for them all; a mixed round:
+    /// verify_multi its own, as before).  One answer a window row, the runs' rows in the window's order; pass it to
+    /// each verify_multi's `pre` to spare it the launch and the sync of its own.  false: a CUDA error.
+    bool verify_multi_sample_all(std::vector<int>& picked, std::string& err);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err,
+                      const std::vector<int>* pre = nullptr);
 
     void reset();
     /// Keep the state at the current position in checkpoint slot 0 or 1 (the end of a prompt, the position before it);
