@@ -4,8 +4,13 @@
 //     IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M experts at Small's, and real ones (IK2_OFF_TEST_EXPERTS);
 //   * ik2_exact.h's exp / tanh / swiglu / FP16 rounding: the GPU's bits against the host's over a sweep;
 //   * the GPU fetch: off_fetch_plan + off_fetch_copy fill staging with the host bytes, reuse a staged expert, and
-//     never evict a slot the visit uses.
+//     never evict a slot the visit uses;
+//   * EXL3 experts (an NVIDIA build's, IK2_EXL3): the GPU's off_gate_up_x3 / off_down_x3 and the CPU's x3_expert in
+//     every form this machine runs against ik2_exact_x3.h's reference, bit for bit, on random trellises.
 #include "ik2_exact.h"
+#ifdef IK2_EXL3
+#include "ik2_exact_x3.h"
+#endif
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 
@@ -391,6 +396,131 @@ static int bench(int argc, char** argv) {
     return 0;
 }
 
+#ifdef IK2_EXL3
+// EXL3 experts in a pack's layout (each role - gate, up, down - its FP16 suh | FP16 svh | trellis, each part on a 256-byte
+// boundary): random signs and scales, random trellis words; K slots, the last one the CPU's (left alone by the GPU)
+static void test_x3(int C, int F, int K, int k2_gu, int k2_dn, unsigned seed) {
+    namespace x3 = ik2::x3x;
+    std::mt19937 g(seed);
+    auto up = [](size_t v) { return (v + 255) / 256 * 256; };
+    ik2::lane::LayerW lw{};
+    k::OffX3 lay{};
+    size_t eb = 0;
+    for (int r = 0; r < 3; ++r) {
+        const size_t kk = r < 2 ? C : F, nn = r < 2 ? F : C;
+        const int k2 = r < 2 ? k2_gu : k2_dn;
+        lw.x3_suh[r] = lay.suh[r] = eb;
+        lw.x3_svh[r] = lay.svh[r] = eb + up(kk * 2);
+        lw.x3_tr[r] = lay.tr[r] = eb + up(kk * 2) + up(nn * 2);
+        lw.x3_k2[r] = lay.k2[r] = k2;
+        eb += up(kk * 2) + up(nn * 2) + up(kk / 16 * (nn / 16) * 16 * (size_t) k2);
+    }
+    lw.x3 = true;
+    std::vector<std::vector<uint8_t>> ex(K, std::vector<uint8_t>(eb, 0));
+    for (auto& e : ex)
+        for (int r = 0; r < 3; ++r) {
+            const size_t kk = r < 2 ? C : F, nn = r < 2 ? F : C, tw = kk / 16 * (nn / 16) * 4 * (size_t) lay.k2[r];
+            uint16_t* su_ = (uint16_t*) (e.data() + lay.suh[r]);
+            uint16_t* sv_ = (uint16_t*) (e.data() + lay.svh[r]);
+            uint32_t* tr = (uint32_t*) (e.data() + lay.tr[r]);
+            for (size_t i = 0; i < kk; ++i) su_[i] = (uint16_t) ((g() & 1) << 15 | (0x3800 + g() % 0x800));   // (+-[0.5, 2))
+            for (size_t i = 0; i < nn; ++i) sv_[i] = (uint16_t) ((g() & 1) << 15 | (0x2000 + g() % 0x800));   // (+-[2^-7, 2^-6))
+            for (size_t i = 0; i < tw; ++i) tr[i] = (uint32_t) g();
+        }
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> xv(C), sg(K, 1.0f), su(K, 1.0f);
+    for (int i = 0; i < C; ++i) xv[i] = (i % 97 == 0) ? 0.0f : nd(g) * (i % 13 == 0 ? 8.0f : 1.0f);
+    const float gcap = 4.0f, ucap = 25.0f;
+    // the reference (ik2_exact_x3.h's mat_ref; the expert scales 1, as an EXL3 pack's)
+    auto ref = [&](const std::vector<float>& sgv, const std::vector<float>& suv, std::vector<float>& h, std::vector<float>& y) {
+        h.assign((size_t) K * F, 0.0f), y.assign((size_t) K * C, 0.0f);
+        std::vector<float> xr(std::max(C, F)), gg(F), uu(F);
+        for (int s = 0; s < K; ++s) {
+            const uint8_t* e = ex[s].data();
+            auto mat = [&](int r, const float* in, int kin, int nout, float* out) {
+                x3::mat_ref((const uint32_t*) (e + lay.tr[r]), (const uint16_t*) (e + lay.suh[r]),
+                            (const uint16_t*) (e + lay.svh[r]), kin, nout, lay.k2[r], in, xr.data(), out);
+            };
+            mat(0, xv.data(), C, F, gg.data());
+            mat(1, xv.data(), C, F, uu.data());
+            for (int f = 0; f < F; ++f) h[(size_t) s * F + f] = x::swiglu(x::mul(gg[f], sgv[s]), x::mul(uu[f], suv[s]), gcap, ucap);
+            mat(2, h.data() + (size_t) s * F, F, C, y.data() + (size_t) s * C);
+        }
+    };
+    std::vector<float> h_ref, y_ref;
+    ref(sg, su, h_ref, y_ref);
+    char what[200];
+    for (const char* f : {"scalar", "avx2", "avx512"}) {   // (x3_expert: AVX-512 where the CPU has it and K2 <= 8)
+        if (!ik2::lane::rows_force(f)) {
+            std::printf("  (%s: not on this CPU)\n", f);
+            continue;
+        }
+        int bad = 0;
+        std::vector<float> h(F), y(C);
+        for (int s = 0; s < K; ++s) {
+            ik2::lane::x3_expert(lw, ex[s].data(), xv.data(), C, F, gcap, ucap, h.data(), y.data());
+            bad += std::memcmp(h.data(), h_ref.data() + (size_t) s * F, (size_t) F * 4) != 0;
+            bad += std::memcmp(y.data(), y_ref.data() + (size_t) s * C, (size_t) C * 4) != 0;
+        }
+        std::snprintf(what, sizeof what, "CPU %s x3_expert = the reference (EXL3 K2 %d / %d, %d x %d)", f, k2_gu, k2_dn, C, F);
+        check(bad == 0, what);
+    }
+    ik2::lane::rows_force("avx512") || ik2::lane::rows_force("avx2");
+    // the GPU: the scales 1 (an EXL3 pack's), then others (the kernels' own multiplies)
+    uint8_t* dex = nullptr;
+    CK(cudaMalloc(&dex, eb * K));
+    std::vector<const uint8_t*> blob(K);
+    for (int s = 0; s < K; ++s) {
+        CK(cudaMemcpy(dex + eb * s, ex[s].data(), eb, cudaMemcpyHostToDevice));
+        blob[s] = dex + eb * s;
+    }
+    const uint8_t** dblob;
+    int* dcls;
+    float *dx, *dsg, *dsu, *dh, *dy;
+    CK(cudaMalloc(&dblob, K * sizeof(void*)));
+    CK(cudaMalloc(&dcls, K * 4));
+    CK(cudaMalloc(&dx, C * 4));
+    CK(cudaMalloc(&dsg, K * 4));
+    CK(cudaMalloc(&dsu, K * 4));
+    CK(cudaMalloc(&dh, (size_t) K * F * 4));
+    CK(cudaMalloc(&dy, (size_t) K * C * 4));
+    std::vector<int> cls(K, 0);
+    cls[K - 1] = 1;
+    CK(cudaMemcpy(dblob, blob.data(), K * sizeof(void*), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dcls, cls.data(), K * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, xv.data(), C * 4, cudaMemcpyHostToDevice));
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            for (int s = 0; s < K; ++s) sg[s] = 0.5f + 0.1f * s, su[s] = 1.5f - 0.05f * s;
+            ref(sg, su, h_ref, y_ref);
+        }
+        CK(cudaMemcpy(dsg, sg.data(), K * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dsu, su.data(), K * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(dh, 0x7f, (size_t) K * F * 4));
+        CK(cudaMemset(dy, 0x7f, (size_t) K * C * 4));
+        k::off_gate_up_x3(dblob, dcls, K, lay, dx, C, F, dsg, dsu, gcap, ucap, dh, nullptr);
+        k::off_down_x3(dblob, dcls, K, lay, dh, C, F, dy, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> h((size_t) K * F), y((size_t) K * C);
+        CK(cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        const size_t nh = (size_t) (K - 1) * F, ny = (size_t) (K - 1) * C;
+        int dh_n = 0, dy_n = 0;
+        for (size_t i = 0; i < nh; ++i) dh_n += std::memcmp(&h[i], &h_ref[i], 4) != 0;
+        for (size_t i = 0; i < ny; ++i) dy_n += std::memcmp(&y[i], &y_ref[i], 4) != 0;
+        std::snprintf(what, sizeof what, "GPU EXL3 gate/up/SwiGLU = the reference bit for bit (K2 %d, %s: %d of %zu differ)",
+                      k2_gu, pass ? "scales" : "scales 1", dh_n, nh);
+        check(dh_n == 0, what);
+        std::snprintf(what, sizeof what, "GPU EXL3 down = the reference bit for bit (K2 %d, %s: %d of %zu differ)", k2_dn,
+                      pass ? "scales" : "scales 1", dy_n, ny);
+        check(dy_n == 0, what);
+        uint32_t u;
+        std::memcpy(&u, &y[ny], 4);
+        check(u == 0x7f7f7f7fu, "GPU EXL3: the CPU's slot left alone");
+    }
+    cudaFree(dex), cudaFree(dblob), cudaFree(dcls), cudaFree(dx), cudaFree(dsg), cudaFree(dsu), cudaFree(dh), cudaFree(dy);
+}
+#endif
 int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "bench")) return bench(argc, argv);
     std::printf("ik2_off_test: the CPU's rows here: %s\n", ik2::lane::rows_form());
@@ -425,6 +555,10 @@ int main(int argc, char** argv) {
         std::printf("  (real experts: %d read)\n", n_real);
     }
     test_fetch();
+#ifdef IK2_EXL3
+    test_x3(2304, 1152, 4, 8, 8, 7);    // (Inkling-2-Mini's experts at 4 bits, the AVX-512 form's K2)
+    test_x3(256, 256, 3, 5, 16, 8);     // (2.5 bits - the odd K2's extra bit - and 8 bits: the scalar form's)
+#endif
     std::printf("ik2_off_test: %d ok, %d FAIL\n", g_ok, g_fail);
     return g_fail ? 1 : 0;
 }
