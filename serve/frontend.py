@@ -31,6 +31,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
 from serve.glm_dsa_template import effort_dialect
+from serve import qwen4moe_chat
 
 # What the chat template refuses a request with (its `raise_exception` global, ChatTemplate below).  jinja2's exception
 # is no ValueError, so an uncaught one escapes the server's except clauses and the connection is dropped with no answer:
@@ -49,11 +50,16 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        # (Qwen4's template marks the assistant's tokens with {% generation %}: a tag that renders its body)
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=["jinja2.ext.loopcontrols", qwen4moe_chat.GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        # Qwen4 (qwen4moe, tools/qwen4/chat_template.jinja): told apart first - the Qwen3.x heuristics below would claim
+        # it, and their <think>\n rules do not hold for it.  Its prompt is its template's own (serve/qwen4moe_chat.py)
+        self.qwen4 = qwen4moe_chat.is_qwen4_template(self.source)
         # GLM-5.x: the template knows reasoning_effort "low" and "high" only - anything else, an absent one included,
         # is "Max", its most verbose - and it always opens <think> (no enable_thinking).  The server's levels are
         # GLM's own (low / high / max, or thinking off: the think block closed the way the template writes a turn
@@ -72,11 +78,13 @@ class ChatTemplate:
         # A Qwen3.x template (Qwen3.8-Flash-Next's - unsloth's GGUF copy - and CYBER-FROST's): it writes each tool as
         # `tool | tojson`, and Qwen's reference render (transformers' apply_chat_template, the pack's chat_golden.json)
         # gets the tools in OpenAI's form - {"type": "function", "function": {...}} - so that is how they go in.
-        self.qwen = (not self.glm_effort and not self.deepseek and not self.minimax and "<|im_start|>" in self.source
-                     and "<function=" in self.source and "tool | tojson" in self.source)
+        self.qwen = (not self.qwen4 and not self.glm_effort and not self.deepseek and not self.minimax
+                     and "<|im_start|>" in self.source and "<function=" in self.source and "tool | tojson" in self.source)
         # ... and it keeps a past turn's thinking (reasoning_content) unless told preserve_thinking=false: a client that
-        # sends the reasoning back gets the conversation as the model wrote it (the engine then goes on from it)
-        self.keeps_thinking = self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source
+        # sends the reasoning back gets the conversation as the model wrote it (the engine then goes on from it).
+        # Qwen4's does too (its preserve_thinking defaults to true)
+        self.keeps_thinking = self.qwen4 or (
+            self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source)
         # GLM-5.3 (744B, glm-dsa: the server sets it from the pack): text only; its template gets the tool call ids
         # (it orders parallel results by them) and clear_thinking, and a parameter whose schema allows a string stays
         # one (openai_to_messages / anthropic_to_messages / OutputParser with glm_dsa).  Its effort words are read from
@@ -104,7 +112,10 @@ class ChatTemplate:
     def effort_shown(self, value) -> str | None:
         """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
         runs it at, in the server's words: "none", or "high" for every other level (render's rule) - what /health and
-        the start's line report.  None for another model's template, or a value that is no level."""
+        the start's line report.  None for another model's template, or a value that is no level.  Qwen4: its four
+        levels (none, low, high, max), auto being its default, high."""
+        if self.qwen4:
+            return qwen4moe_chat.shown_level(effort_level(value))
         level = effort_level(value) if (self.hy4 or self.ling) else None
         if level is None:
             return None
@@ -112,7 +123,9 @@ class ChatTemplate:
 
     def thinking_levels(self) -> list | None:
         """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
-        "thinking_levels".  None for every other model."""
+        "thinking_levels".  Qwen4: none, low, high and max.  None for every other model."""
+        if self.qwen4:
+            return list(qwen4moe_chat.LEVELS)
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
@@ -131,6 +144,11 @@ class ChatTemplate:
         if kwargs.get("reasoning_effort") == AUTO:   # "auto": the model's own default - the template is told nothing
             kwargs.pop("reasoning_effort")
             name = None
+        if self.qwen4:
+            # Qwen4: the prompt is its template's own - the effort turn with the tools, compact thinking, tool turns -
+            # given the options it takes, the server's levels in its words (serve/qwen4moe_chat.py)
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **qwen4moe_chat.template_kwargs(kwargs))
         if self.deepseek:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.
@@ -430,6 +448,19 @@ def _parts_of(content):
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
+
+
+def _media_item(part: dict) -> dict | None:
+    """An image or video part as _parts_of writes it (its kind and source), None for any other part - for
+    qwen4moe_chat.request_messages, whose template keeps the other parts as they are."""
+    kind = part.get("type")
+    if kind in IMAGE_PARTS:
+        return {"type": "image", "source": _image_source(part) or (part.get("image") if isinstance(part.get("image"), str)
+                                                                   else "")}
+    if kind in VIDEO_PARTS:
+        return {"type": "video", "source": _video_source(part) or (part.get("video") if isinstance(part.get("video"), str)
+                                                                   else "")}
+    return None
 
 
 def images_of(messages: list[dict]) -> list[str]:
@@ -732,11 +763,12 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
                              f"{_JSON_KINDS.get(type(m), 'that')}")
 
 
-def openai_to_messages(req: dict, deepseek: bool = False,
-                       glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
+                       qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
     ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
-    the tool call ids and a tool message's name do (its template names a tool result by them)."""
+    the tool call ids and a tool message's name do (its template names a tool result by them).  qwen4
+    (ChatTemplate.qwen4): the messages and the thinking settings in its template's form (serve/qwen4moe_chat.py)."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -791,8 +823,8 @@ def openai_to_messages(req: dict, deepseek: bool = False,
                 function["namespace"] = choice["namespace"]
             kwargs["_force_tool"] = _tool_name_for_encoding(function) if function.get("name") else ""
         return _json_format_note(req, messages), tools, kwargs
-    messages = []
-    for m in req.get("messages", []):
+    messages = qwen4moe_chat.request_messages(req.get("messages", []), _media_item) if qwen4 else []
+    for m in [] if qwen4 else req.get("messages", []):
         role = m.get("role")
         if role == "developer":
             role = "system"
@@ -826,8 +858,10 @@ def openai_to_messages(req: dict, deepseek: bool = False,
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     kwargs.update(effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort")))
+    if qwen4:   # (its chat_template_kwargs reach its template as given; the server's effort words are levels)
+        kwargs = qwen4moe_chat.request_kwargs(kwargs, req.get("chat_template_kwargs"), effort_level)
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
-    for k, v in (req.get("chat_template_kwargs") or {}).items():
+    for k, v in ({} if qwen4 else req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
@@ -839,13 +873,15 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
         kwargs["_force_tool"] = tc["function"]["name"]
-    return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
+    messages = _json_format_note(req, messages)
+    # (Qwen4's template takes a system message anywhere: each is a system turn where it is)
+    return (messages if qwen4 else _late_system_to_user(messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict, deepseek: bool = False,
-                          glm_dsa: bool = False, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
+                          qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
-    openai_to_messages."""
+    openai_to_messages.  qwen4: the tool call ids too (its template orders a run of results by them)."""
     check_messages(req)
     messages = []
     system = req.get("system")
@@ -877,12 +913,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif (glm_dsa or inkling) and block.get("id"):
+                elif (glm_dsa or inkling or qwen4) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if (glm_dsa or inkling) and block.get("tool_use_id"):
+                if (glm_dsa or inkling or qwen4) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -914,7 +950,7 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and tc.get("type") == "tool" and tc.get("name"):
         kwargs["_force_tool"] = tc["name"]
-    return messages if deepseek else _late_system_to_user(messages), tools, kwargs
+    return messages if deepseek or qwen4 else _late_system_to_user(messages), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser
