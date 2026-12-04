@@ -128,6 +128,7 @@ def tearDownModule():
     if tmp is not None:
         tmp.unlink(missing_ok=True)
         tmp.parent.rmdir()
+        S.clear()                       # the class also runs from serve/test_qwen4_tokenizer.py: the next run unpacks again
 
 
 def show(pieces: dict, ids: list[int], start: int, n: int = 6) -> str:
