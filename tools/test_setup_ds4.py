@@ -473,6 +473,32 @@ class Config(unittest.TestCase):
         self.assertEqual(c["installer"]["ds4_quant"], "gguf-q8")
         self.assertEqual(maya.config_family(c), "deepseek")
 
+    def test_gguf_tp_is_the_layer_split_it_ran(self):
+        """A GGUF's experts split only in whole blocks of their type, so --tp 2 forms no group on them: the config
+        asks for the layer split it always fell back to, --tp 1 - and a --tp the shapes do not split in is an engine
+        error now, not that quiet fall-back.  Where the config before had UNEVEN in its env (a width made to work),
+        its --tp stays."""
+        pc = {"gpus": [{"index": i} for i in range(2)]}
+        p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                  "gguf-q8")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--tp") + 1], "1")        # (was 2, the fall-back to 1 silent)
+        (self.root / "maya-ds4.json").write_text(json.dumps(                 # (a config before with --tp 2, no env)
+            {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1]}))
+        p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                  "gguf-q8")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--tp") + 1], "1")        # (rewritten, not kept)
+        for key in ("MAYA_DS4_TP_GGUF_UNEVEN", "DS4_TP_GGUF_UNEVEN"):       # (a width the config before made work)
+            (self.root / "maya-ds4.json").write_text(json.dumps(
+                {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1],
+                 "env": {key: "1"}}))
+            p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                      "gguf-q8")
+            c = json.loads(p.read_text())
+            a = c["args"]
+            self.assertEqual((a[a.index("--tp") + 1], c["env"][key]), ("2", "1"))
+
     def test_hip_reserve(self):
         def reserve(gpu, old=None, **kw):
             (self.root / "maya-ds4-hip.json").unlink(missing_ok=True)   # (a fresh setup, or the one before: `old`)
