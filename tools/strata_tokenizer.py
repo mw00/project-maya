@@ -175,13 +175,14 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2") + O200K:
-            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, glm4, glm5, deepseek3, minimax, "
-                             "hy_v4, gpt-4o, inkling, inkling2" % pre)
+        if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2") + O200K:
+            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, "
+                             "minimax, hy_v4, gpt-4o, inkling, inkling2" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same
-        self.ignore_merges = pre in ("glm4", "glm5") + O200K
+        # Qwen4-35B-A3B's "qwen4": qwen35's split with ignore_merges on (src/llama-vocab.cpp: pre_type = QWEN35)
+        self.ignore_merges = pre in ("glm4", "glm5", "qwen4") + O200K
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -203,7 +204,7 @@ class Tokenizer:
         self._re = (_IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
                     regex.compile(BAILINGMOE2_PATTERN) if pre == "bailingmoe2" else
                     regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K else
-                    regex.compile(GLM_PATTERN if self.ignore_merges else QWEN35_PATTERN))
+                    regex.compile(GLM_PATTERN if pre in ("glm4", "glm5") else QWEN35_PATTERN))
         self._nfc = pre == "minimax"
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
@@ -463,10 +464,10 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "ignore_merges": tk.ignore_merges,
         "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else
-                       GLM_PATTERN if tk.ignore_merges else QWEN35_PATTERN,
+                       GLM_PATTERN if tk.pre in ("glm4", "glm5") else QWEN35_PATTERN,
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
                                ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "
-                               "glm4/glm5 set ignore_merges)" if tk.ignore_merges else
+                               "glm4/glm5 set ignore_merges)" if tk.pre in ("glm4", "glm5") else
                                ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
