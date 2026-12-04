@@ -137,6 +137,74 @@ vecf load_vec(const gguf_tensor * t) {
     return v;
 }
 
+// ref_options.act_round: the activation format of a weight type's dot product (ggml-cpu's vec_dot_type)
+enum class act_fmt { f32, bf16, q8_0, q8_1, q8_k };
+
+act_fmt act_fmt_of(uint32_t type) {
+    switch (type) {
+        case T_BF16:
+            return act_fmt::bf16;
+        case T_Q4_0: case T_Q5_0: case T_Q8_0: case T_IQ4_NL: case T_MXFP4: case T_NVFP4:
+            return act_fmt::q8_0;
+        case T_Q4_1: case T_Q5_1:
+            return act_fmt::q8_1;
+        case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ1_S: case T_IQ1_M:
+        case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_IQ4_XS:
+            return act_fmt::q8_k;
+        default:
+            return act_fmt::f32;  // F32, F16 and F8_E4M3 dot F32 activations
+    }
+}
+
+// one row of activations as the dot product sees it after the rounding of its format: Q8_0 / Q8_1 blocks of 32
+// with scale amax/127 (FP16) and 127/amax for the rounding, half to even (the x86 quantizers); Q8_K blocks of 256
+// with scale 1/(-127/v) for the value v of largest magnitude (FP32); BF16 round to nearest even. For Q8_1, `s_fix`
+// (one per block) gets the block's sum term as ggml stores it, FP16(amax/127 * sum q), minus the sum of the rounded
+// values, which the dot product of a Q4_1 / Q5_1 weight adds times the block's minimum m.
+void round_act(act_fmt f, const float * x, float * y, int64_t n, float * s_fix = nullptr) {
+    if (f == act_fmt::bf16) {
+        for (int64_t i = 0; i < n; ++i) {
+            y[i] = bf16_to_fp32(fp32_to_bf16(x[i]));
+        }
+        return;
+    }
+    const int64_t qb = f == act_fmt::q8_k ? 256 : 32;
+    for (int64_t b0 = 0; b0 < n; b0 += qb) {
+        const int64_t b1   = std::min(n, b0 + qb);
+        float         amax = 0.0f, vmax = 0.0f;
+        for (int64_t i = b0; i < b1; ++i) {
+            const float a = std::fabs(x[i]);
+            if (a > amax) {
+                amax = a;
+                vmax = x[i];
+            }
+        }
+        float d = 0.0f, id = 0.0f;
+        if (f == act_fmt::q8_k) {
+            id = amax != 0.0f ? -127.0f / vmax : 0.0f;
+            d  = amax != 0.0f ? 1.0f / id : 0.0f;
+        } else {
+            d  = fp16_to_fp32(fp32_to_fp16(amax / 127.0f));
+            id = amax != 0.0f ? 127.0f / amax : 0.0f;
+        }
+        float sum_q = 0.0f;  // exact: at most 32 x 127
+        for (int64_t i = b0; i < b1; ++i) {
+            const float q = std::min(127.0f, std::nearbyint(x[i] * id));
+            y[i]          = d * q;
+            sum_q += q;
+        }
+        if (s_fix != nullptr) {
+            s_fix[b0 / qb] = fp16_to_fp32(fp32_to_fp16(amax / 127.0f * sum_q)) - d * sum_q;
+        }
+    }
+}
+
+// the minimum m of block b of a Q4_1 / Q5_1 row (FP16 after the scale d)
+float block_min(const uint8_t * row, int64_t b, uint64_t block_bytes) {
+    const uint8_t * p = row + (uint64_t) b * block_bytes + 2;
+    return fp16_to_fp32((uint16_t) (p[0] | (p[1] << 8)));
+}
+
 struct layer_w {
     bool recr = false;
     bool qsa  = false;
@@ -159,7 +227,8 @@ struct layer_w {
 
     // PLE
     wmat ple_key, ple_value;
-    vecf ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+    vecf     ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+    uint32_t ple_conv1d_type = T_F32;  // its type in the file (a mul_mat in the specification: act_round applies)
 
     // FFN
     wmat              gate_inp;
@@ -321,6 +390,9 @@ struct ref_engine::impl {
     // dumps
     ref_dump_fn dump_fn;
     int32_t     cur_seq = -1;
+
+    // forced QSA selection (set_qsa_select)
+    ref_qsa_fn qsa_fn;
 
     impl(const model & mdl, const ref_options & o);
 
@@ -542,6 +614,7 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
             L.ple_norm_query = load_vec(t.ple_norm_query);
             L.ple_norm_conv  = load_vec(t.ple_norm_conv);
             L.ple_conv1d     = load_vec(t.ple_conv1d);
+            L.ple_conv1d_type = t.ple_conv1d != nullptr ? t.ple_conv1d->type : (uint32_t) T_F32;
         }
 
         L.gate_inp = view2d(t.ffn_gate_inp);
@@ -657,6 +730,20 @@ void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64
     }
     const int64_t n_in      = w.n_in;
     const int64_t min_chunk = std::max<int64_t>(1, 65536 / std::max<int64_t>(1, n_in * T));
+    const act_fmt af        = opt.act_round ? act_fmt_of(w.type) : act_fmt::f32;
+    const bool    has_min   = af == act_fmt::q8_1;  // Q4_1 / Q5_1: blocks of 32 with a minimum
+    const int64_t n_blk     = (n_in + 31) / 32;
+    vecf          xr, s_fix;
+    if (af != act_fmt::f32) {
+        xr.resize((size_t) (T * n_in));
+        s_fix.resize(has_min ? (size_t) (T * n_blk) : 0);
+        for (int64_t t = 0; t < T; ++t) {
+            round_act(af, x + t * xs, xr.data() + t * n_in, n_in, has_min ? s_fix.data() + t * n_blk : nullptr);
+        }
+        x  = xr.data();
+        xs = n_in;
+    }
+    const uint64_t blk_bytes = has_min ? w.rb / (uint64_t) n_blk : 0;
     tp.parallel_for(w.n_out, [&](int64_t o0, int64_t o1) {
         constexpr int64_t RB = 16;  // rows decoded together
         constexpr int64_t TB = 32;  // tokens per tile
@@ -681,6 +768,15 @@ void ref_engine::impl::matmul(const wmat & w, const float * x, int64_t xs, int64
                     const float * r = rows[o - ob];
                     for (int64_t t = t0; t < t1; ++t) {
                         y[t * ys + o] = dot(r, x + t * xs, n_in);
+                    }
+                    if (has_min) {  // the Q8_1 sum term, as ggml's Q4_1 / Q5_1 dot product uses it
+                        for (int64_t t = t0; t < t1; ++t) {
+                            float fix = 0.0f;
+                            for (int64_t b = 0; b < n_blk; ++b) {
+                                fix += block_min(w.row(o), b, blk_bytes) * s_fix[(size_t) (t * n_blk + b)];
+                            }
+                            y[t * ys + o] += fix;
+                        }
                     }
                 }
             }
@@ -949,8 +1045,10 @@ void ref_engine::impl::ple_layer(int il, seq_state & st, const float * emb, floa
     dump("conv_state_at", il, st.ple_conv.data(), ple_hist, hc_dim, 1);
     vecf          conv((size_t) (T * hc_dim));
     const int64_t dil = ple_ngram;
+    // the specification's im2col + mul_mat: with act_round, each window of ple_kern inputs is rounded as a row
+    const act_fmt caf = opt.act_round ? act_fmt_of(L.ple_conv1d_type) : act_fmt::f32;
     tp.parallel_for(hc_dim, [&](int64_t c0, int64_t c1) {
-        vecf padded((size_t) (ple_hist + T));
+        vecf padded((size_t) (ple_hist + T)), win((size_t) ple_kern);
         for (int64_t c = c0; c < c1; ++c) {
             float * hist = st.ple_conv.data() + c * ple_hist;
             for (int64_t j = 0; j < ple_hist; ++j) {
@@ -961,9 +1059,15 @@ void ref_engine::impl::ple_layer(int il, seq_state & st, const float * emb, floa
             }
             const float * w = L.ple_conv1d.data() + c * ple_kern;
             for (int64_t t = 0; t < T; ++t) {
+                for (int64_t k = 0; k < ple_kern; ++k) {
+                    win[(size_t) k] = padded[t + k * dil];
+                }
+                if (caf != act_fmt::f32) {
+                    round_act(caf, win.data(), win.data(), ple_kern);
+                }
                 float sum = 0.0f;
                 for (int64_t k = 0; k < ple_kern; ++k) {
-                    sum += w[k] * padded[t + k * dil];
+                    sum += w[k] * win[(size_t) k];
                 }
                 conv[t * hc_dim + c] = op_silu(sum);
             }
@@ -1297,6 +1401,42 @@ void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64
                 kl.erase(std::unique(kl.begin(), kl.end()), kl.end());
             }
         });
+        // forced selection: the caller may replace a token's picks (set_qsa_select)
+        if (qsa_fn) {
+            std::vector<int32_t> pools;
+            for (int64_t t = 0; t < T; ++t) {
+                ref_qsa_step s;
+                s.il        = il;
+                s.seq       = cur_seq;
+                s.rank      = n0 + t;
+                s.pos       = ub.pin[(size_t) t][0];
+                s.n_visible = std::min<int64_t>(n_pools, (s.rank + 1) / kpool);
+                s.n_top     = n_top;
+                s.score     = score.data() + t * n_pool;
+                s.picked    = topk.data() + t * n_top;
+                pools.clear();
+                if (!qsa_fn(s, pools)) {
+                    continue;
+                }
+                std::vector<int32_t> & kl = keep[(size_t) t];
+                kl.clear();
+                for (int32_t pl : pools) {
+                    if (pl < 0 || pl >= s.n_visible) {
+                        throw error("forced QSA selection: pool " + std::to_string(pl) + " is not visible to rank " +
+                                    std::to_string(s.rank) + " in layer " + std::to_string(il));
+                    }
+                    for (int64_t mbr = 0; mbr < kpool; ++mbr) {
+                        kl.push_back((int32_t) (pl * kpool + mbr));
+                    }
+                }
+                const int64_t n_tail = (s.rank + 1) % kpool;
+                for (int64_t k = 0; k < n_tail; ++k) {
+                    kl.push_back((int32_t) (s.rank - k));
+                }
+                std::sort(kl.begin(), kl.end());
+                kl.erase(std::unique(kl.begin(), kl.end()), kl.end());
+            }
+        }
         dump("indexer_score", il, score.data(), n_pool, T);
         dump_i("indexer_top_k", il, topk.data(), n_top, T);
         if (dumping()) {
@@ -2371,6 +2511,10 @@ ref_draft ref_engine::mtp_draft(int32_t seq, int32_t id_last, int n_max, float p
 
 void ref_engine::set_dump(ref_dump_fn fn) {
     p_->dump_fn = std::move(fn);
+}
+
+void ref_engine::set_qsa_select(ref_qsa_fn fn) {
+    p_->qsa_fn = std::move(fn);
 }
 
 }  // namespace q4

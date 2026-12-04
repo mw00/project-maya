@@ -1,0 +1,643 @@
+{
+  "about": "Project Maya - qwen4moe: the bars of tests/qwen4moe/test_oracle.cpp, the CPU reference (src/qwen4moe/q4_ref.cpp) against the llama.cpp dumps of this directory, teacher-forced (docs/QWEN4MOE_PLAN.md 3.2 and section 5). Specification: llama.cpp PR #33626 (commit c1ba741d), MIT.",
+  "format": "q4oracle-bars-1",
+  "metrics": "Per comparison: rel = max |ref - oracle| / max |oracle| and nmse = sum (ref - oracle)^2 / sum oracle^2 over its values. A group's bar holds for each of its comparisons: logits/<weight type>[+kv_<cache type>][+fa], mtp/F32, hidden/F32, and act/<name> for every intermediate of batch.q4o and batch_probe.q4o under its llama.cpp name.",
+  "margin": "Each bar is 4x the worst value measured in its group (test_oracle --measure on these dumps; reference built with -O3 -ffp-contract=off, x86-64) over two machines, rounded up to two significant digits; a measured 0 (a lookup) keeps a bar of 0. First machine: GCC 13.3. Second machine: glibc 2.43, GCC 13 and GCC 15.2 giving the same values; there the F32 groups measure up to about 2.3x the first machine's values with the same engine, dumps and models (rounding-level differences of the platform, likely its math library, not of the compiler), the quantized groups the same. \"measured\" holds the worst value over both machines, where it was seen (tagged \"second machine\" when it comes from there) and the number of comparisons in the group.",
+  "top1_margin": 0.001,
+  "top1_rule": "The top-1 token must agree wherever the oracle's top-1/top-2 margin is above top1_margin (the plan's 1e-3, section 5), in every logits comparison.",
+  "plan_rel_f32": 0.0001,
+  "plan_rel_rule": "Logits of F32 or F16 weights with an F32 cache (groups logits/F32, logits/F16, mtp/F32) must also meet rel <= plan_rel_f32 (plan 3.2).",
+  "moe_tie_rel": 0.00014,
+  "qsa_tie_rel": {
+    "f32": 0.00012
+  },
+  "tie_rules": {
+    "moe_tie_rel": "MoE expert choices must be equal sets except for experts whose oracle probability is within moe_tie_rel x the k-th probability. A rounding flip needs the two probabilities within the sum of their errors, 2 x rel x max p; measured: rel 7.95e-7 (act/ffn_moe_probs), max p / k-th p at most 21.7 (sparse), so 3.45e-5 of the k-th; set to 4x, rounded up. No dump has a near-tie: the closest gap at the cut is 3.4e-4 of the k-th probability.",
+    "qsa_tie_rel": "QSA selections must be equal pool sets except for pools whose oracle score is within qsa_tie_rel[K cache type] x the k-th score; at such a step the reference keeps the oracle's pools (ref_engine::set_qsa_select). Measured for f32: rel 8.92e-7 (act/indexer_score), max score / k-th score at most 16.0 (sparse, layer 5), so 2.85e-5 of the k-th; set to 4x, rounded up. No dump has a near-tie: the closest gap at the cut is 5.2e-4 of the k-th score. f16 is not set: no F16-cache dump has a QSA layer that drops pools (full keeps every visible pool), so only equal sets pass there."
+  },
+  "weight_types": "ggml-cpu at c1ba741d rounds the activations of a weight to its vec_dot_type before the dot product: F16 -> F32 (none), BF16 -> BF16, Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4 -> Q8_0, Q4_1, Q5_1 -> Q8_1, K-quants and IQ4_XS -> Q8_K. The test runs the reference with the same rounding (ref_options.act_round, a no-op for F32 and F16 weights), and each BF16 or quantized type has its own bar, measured with that rounding (plan section 5).",
+  "models": {
+    "q4tiny-full.gguf": "f500cde749faf0360ef8a0cdd72ead75999988b4f708dbbd848a276e94bb34eb",
+    "q4tiny-split.gguf": "b9d4b2da91048edc40f40f67f74fb0d0849be28f958d80da079cd214bd39f6fd",
+    "q4tiny-sparse.gguf": "f0d91c9a006a19f3fa093be9135c2a06e7b957eb609ca9383e6190cc8ff0ef97",
+    "q4tiny-wide.gguf": "88756342cabc99ff00941e24614b97d174d0f2c4aee7ac520e203385283d99a7",
+    "q4tiny-dense.gguf": "f819d3cd1107461c31dc006e9b197f09193cef796f6a6f006f13c26385b106be",
+    "q4tiny-wide-BF16.gguf": "ea9f134f7bed46e43e10363756e40f5d4899b96c96f90c8f8c9359eee3d4cbab",
+    "q4tiny-wide-F16.gguf": "54392f845dd62325fe96d1704aedc1fae55efaef00c7ec2ecbae2b2cb6aedb78",
+    "q4tiny-wide-IQ4_NL.gguf": "b0c8a820660d1d6b59cb4fd443d2f41c560a2153a21ff311718212b74ac06fd2",
+    "q4tiny-wide-IQ4_XS.gguf": "37fa78ff6c14e6e9ad2fb68d75444dfead068bffc7aeaa33794b8c0fdf231dd1",
+    "q4tiny-wide-MXFP4_MOE.gguf": "85d73d0f140ae7b163790cd037cacea14ca7fd772ce777e56b884e9b0a0594de",
+    "q4tiny-wide-Q2_K.gguf": "85afbfbc831641965f38e097789c330199a33f37381d259c7f3414d239178ae7",
+    "q4tiny-wide-Q3_K_M.gguf": "1243e3cc0425b66ae8045d47c5741e991a02809a1f4c2248b8533c208412b23a",
+    "q4tiny-wide-Q4_0.gguf": "a17c1ef4060107ac31c9849959bd8b51e72bb951b582c761b0cbd843114c1f0a",
+    "q4tiny-wide-Q4_1.gguf": "75b1f023b131a5eda1ef5599062841200803142f53afe4b89eff5a8ca65d3466",
+    "q4tiny-wide-Q4_K_M.gguf": "c8085de2966006a02204d2c7cdbc6f7f391ec319d955357d71e49d1eb551c29e",
+    "q4tiny-wide-Q5_0.gguf": "943434d0b3ebd356faef922536abba00355cbb3998aaf85018c9723cf9f682b4",
+    "q4tiny-wide-Q5_1.gguf": "050c3a1e4750fa477cbb476eec5b0bf5e05365c71057b710cfc9b4d5acf33a45",
+    "q4tiny-wide-Q5_K_M.gguf": "489dc6be7abe84a4149fc6a6bf7b8373d30fa3c133a440e03a590d35556569d1",
+    "q4tiny-wide-Q6_K.gguf": "71becae8c00c80fb2be7cf0f7f5bbc02ed2bfea8b3dfe74b8a3f0297b03ff896",
+    "q4tiny-wide-Q8_0.gguf": "cf9446eedee0a1e2af990e7ab94abec0185077343924158f95bbdba477fb194b"
+  },
+  "bars": {
+    "act/Kcur": {
+      "rel": 7.3e-06,
+      "nmse": 7.9e-12,
+      "measured": {
+        "rel": 1.82e-06,
+        "nmse": 1.97e-12,
+        "at": "rel q4tiny-full batch_probe Kcur-7#1 (second machine); nmse q4tiny-full batch_probe Kcur-7#0 (second machine)",
+        "n": 8
+      }
+    },
+    "act/Qcur": {
+      "rel": 8.1e-06,
+      "nmse": 8.9e-12,
+      "measured": {
+        "rel": 2.02e-06,
+        "nmse": 2.22e-12,
+        "at": "q4tiny-full batch_probe Qcur-7 (second machine)",
+        "n": 4
+      }
+    },
+    "act/Vcur": {
+      "rel": 7.7e-06,
+      "nmse": 6e-12,
+      "measured": {
+        "rel": 1.92e-06,
+        "nmse": 1.49e-12,
+        "at": "q4tiny-full batch_probe Vcur-7#0 (second machine)",
+        "n": 8
+      }
+    },
+    "act/alpha": {
+      "rel": 8.2e-06,
+      "nmse": 8.8e-12,
+      "measured": {
+        "rel": 2.03e-06,
+        "nmse": 2.19e-12,
+        "at": "q4tiny-full batch_probe alpha-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/attn_output": {
+      "rel": 9.1e-06,
+      "nmse": 9.8e-12,
+      "measured": {
+        "rel": 2.27e-06,
+        "nmse": 2.44e-12,
+        "at": "q4tiny-full batch_probe attn_output-6 (second machine)",
+        "n": 14
+      }
+    },
+    "act/attn_pregate": {
+      "rel": 3.3e-06,
+      "nmse": 3.1e-12,
+      "measured": {
+        "rel": 8.08e-07,
+        "nmse": 7.7e-13,
+        "at": "rel q4tiny-full batch_probe attn_pregate-7; nmse q4tiny-full batch_probe attn_pregate-7 (second machine)",
+        "n": 4
+      }
+    },
+    "act/beta": {
+      "rel": 5.1e-06,
+      "nmse": 6.1e-12,
+      "measured": {
+        "rel": 1.26e-06,
+        "nmse": 1.51e-12,
+        "at": "q4tiny-full batch_probe beta-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/conv_output_silu": {
+      "rel": 4.2e-06,
+      "nmse": 4.2e-12,
+      "measured": {
+        "rel": 1.03e-06,
+        "nmse": 1.03e-12,
+        "at": "q4tiny-full batch_probe conv_output_silu-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/ffn_moe_out": {
+      "rel": 1.2e-05,
+      "nmse": 2.3e-11,
+      "measured": {
+        "rel": 2.89e-06,
+        "nmse": 5.56e-12,
+        "at": "q4tiny-full batch_probe ffn_moe_out-7 (second machine)",
+        "n": 14
+      }
+    },
+    "act/ffn_moe_probs": {
+      "rel": 4.4e-06,
+      "nmse": 1.3e-12,
+      "measured": {
+        "rel": 1.1e-06,
+        "nmse": 3.06e-13,
+        "at": "q4tiny-full batch ffn_moe_probs-7 (second machine)",
+        "n": 14
+      }
+    },
+    "act/ffn_moe_weights_norm": {
+      "rel": 3.4e-06,
+      "nmse": 7.2e-13,
+      "measured": {
+        "rel": 8.48e-07,
+        "nmse": 1.78e-13,
+        "at": "q4tiny-full batch ffn_moe_weights_norm-7 (second machine)",
+        "n": 14
+      }
+    },
+    "act/ffn_out": {
+      "rel": 7.9e-06,
+      "nmse": 1.6e-11,
+      "measured": {
+        "rel": 1.96e-06,
+        "nmse": 3.85e-12,
+        "at": "rel q4tiny-full batch_probe ffn_out-6 (rel); q4tiny-full batch_probe ffn_out-7 (nmse); nmse q4tiny-full batch_probe ffn_out-7 (second machine)",
+        "n": 14
+      }
+    },
+    "act/ffn_shexp": {
+      "rel": 1.1e-05,
+      "nmse": 1.8e-11,
+      "measured": {
+        "rel": 2.7e-06,
+        "nmse": 4.33e-12,
+        "at": "q4tiny-full batch_probe ffn_shexp-6 (second machine)",
+        "n": 14
+      }
+    },
+    "act/final_output": {
+      "rel": 2.5e-05,
+      "nmse": 6.8e-11,
+      "measured": {
+        "rel": 6.01e-06,
+        "nmse": 1.7e-11,
+        "at": "q4tiny-full batch_probe final_output-5 (second machine)",
+        "n": 10
+      }
+    },
+    "act/h_nextn": {
+      "rel": 7.4e-06,
+      "nmse": 8.1e-12,
+      "measured": {
+        "rel": 1.83e-06,
+        "nmse": 2.02e-12,
+        "at": "q4tiny-full batch_probe h_nextn (second machine)",
+        "n": 2
+      }
+    },
+    "act/hc_combine": {
+      "rel": 7.4e-06,
+      "nmse": 8.3e-12,
+      "measured": {
+        "rel": 1.83e-06,
+        "nmse": 2.06e-12,
+        "at": "q4tiny-full batch_probe hc_combine-7 (second machine)",
+        "n": 14
+      }
+    },
+    "act/hc_gate": {
+      "rel": 8.2e-06,
+      "nmse": 1.1e-11,
+      "measured": {
+        "rel": 2.03e-06,
+        "nmse": 2.65e-12,
+        "at": "q4tiny-full batch_probe hc_gate-6#1 (second machine)",
+        "n": 30
+      }
+    },
+    "act/hc_init": {
+      "rel": 0.0,
+      "nmse": 0.0,
+      "measured": {
+        "rel": 0.0,
+        "nmse": 0.0,
+        "at": "q4tiny-full batch_probe hc_init",
+        "n": 2
+      }
+    },
+    "act/hc_inject": {
+      "rel": 1.4e-05,
+      "nmse": 3e-11,
+      "measured": {
+        "rel": 3.35e-06,
+        "nmse": 7.37e-12,
+        "at": "q4tiny-full batch_probe hc_inject-7#1 (second machine)",
+        "n": 28
+      }
+    },
+    "act/hc_mixed": {
+      "rel": 7.2e-06,
+      "nmse": 8.4e-12,
+      "measured": {
+        "rel": 1.8e-06,
+        "nmse": 2.08e-12,
+        "at": "q4tiny-full batch_probe hc_mixed-7#1 (second machine)",
+        "n": 28
+      }
+    },
+    "act/hc_norm": {
+      "rel": 7.8e-06,
+      "nmse": 8e-12,
+      "measured": {
+        "rel": 1.95e-06,
+        "nmse": 1.99e-12,
+        "at": "rel q4tiny-full batch_probe hc_norm (second machine); nmse q4tiny-full batch_probe hc_norm-7#1 (second machine)",
+        "n": 30
+      }
+    },
+    "act/indexer_k_raw": {
+      "rel": 7e-06,
+      "nmse": 7.6e-12,
+      "measured": {
+        "rel": 1.73e-06,
+        "nmse": 1.9e-12,
+        "at": "q4tiny-full batch_probe indexer_k_raw-7 (second machine)",
+        "n": 4
+      }
+    },
+    "act/indexer_q": {
+      "rel": 1e-05,
+      "nmse": 1.4e-11,
+      "measured": {
+        "rel": 2.5e-06,
+        "nmse": 3.5e-12,
+        "at": "q4tiny-full batch_probe indexer_q-7 (second machine)",
+        "n": 4
+      }
+    },
+    "act/indexer_score": {
+      "rel": 4.8e-06,
+      "nmse": 2.8e-12,
+      "measured": {
+        "rel": 1.19e-06,
+        "nmse": 6.82e-13,
+        "at": "q4tiny-full batch indexer_score-7 (second machine)",
+        "n": 4
+      }
+    },
+    "act/k_conv_predelta": {
+      "rel": 1.2e-05,
+      "nmse": 8e-12,
+      "measured": {
+        "rel": 2.93e-06,
+        "nmse": 2e-12,
+        "at": "rel q4tiny-full batch_probe k_conv_predelta-6; nmse q4tiny-full batch_probe k_conv_predelta-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/l_last": {
+      "rel": 7.4e-06,
+      "nmse": 8.3e-12,
+      "measured": {
+        "rel": 1.85e-06,
+        "nmse": 2.07e-12,
+        "at": "q4tiny-full batch_probe l_last-6 (second machine)",
+        "n": 14
+      }
+    },
+    "act/linear_attn_out": {
+      "rel": 2.2e-05,
+      "nmse": 6.5e-11,
+      "measured": {
+        "rel": 5.28e-06,
+        "nmse": 1.62e-11,
+        "at": "q4tiny-full batch_probe linear_attn_out-5 (second machine)",
+        "n": 10
+      }
+    },
+    "act/linear_attn_qkv_mixed": {
+      "rel": 6.3e-06,
+      "nmse": 5.9e-12,
+      "measured": {
+        "rel": 1.56e-06,
+        "nmse": 1.47e-12,
+        "at": "q4tiny-full batch_probe linear_attn_qkv_mixed-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/model.input_embed": {
+      "rel": 0.0,
+      "nmse": 0.0,
+      "measured": {
+        "rel": 0.0,
+        "nmse": 0.0,
+        "at": "q4tiny-full batch_probe model.input_embed",
+        "n": 2
+      }
+    },
+    "act/ple_conv_out": {
+      "rel": 7e-07,
+      "nmse": 8e-14,
+      "measured": {
+        "rel": 1.73e-07,
+        "nmse": 1.98e-14,
+        "at": "q4tiny-full batch ple_conv_out-0",
+        "n": 1
+      }
+    },
+    "act/ple_embd": {
+      "rel": 0.0,
+      "nmse": 0.0,
+      "measured": {
+        "rel": 0.0,
+        "nmse": 0.0,
+        "at": "q4tiny-full batch ple_embd",
+        "n": 1
+      }
+    },
+    "act/ple_gate": {
+      "rel": 5.7e-07,
+      "nmse": 9.2e-15,
+      "measured": {
+        "rel": 1.42e-07,
+        "nmse": 2.29e-15,
+        "at": "q4tiny-full batch ple_gate-0",
+        "n": 1
+      }
+    },
+    "act/q_conv_predelta": {
+      "rel": 5.2e-06,
+      "nmse": 6e-12,
+      "measured": {
+        "rel": 1.29e-06,
+        "nmse": 1.48e-12,
+        "at": "rel q4tiny-full batch_probe q_conv_predelta-6; nmse q4tiny-full batch_probe q_conv_predelta-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/result_norm": {
+      "rel": 8.3e-06,
+      "nmse": 8.3e-12,
+      "measured": {
+        "rel": 2.07e-06,
+        "nmse": 2.06e-12,
+        "at": "q4tiny-full batch_probe result_norm (second machine)",
+        "n": 2
+      }
+    },
+    "act/result_output": {
+      "rel": 8.3e-06,
+      "nmse": 9.2e-12,
+      "measured": {
+        "rel": 2.07e-06,
+        "nmse": 2.3e-12,
+        "at": "q4tiny-full batch_probe result_output (second machine)",
+        "n": 2
+      }
+    },
+    "act/shared_expert_gate_sigmoid": {
+      "rel": 1.7e-06,
+      "nmse": 4.8e-13,
+      "measured": {
+        "rel": 4.17e-07,
+        "nmse": 1.19e-13,
+        "at": "rel q4tiny-full batch_probe shared_expert_gate_sigmoid-5; nmse q4tiny-full batch_probe shared_expert_gate_sigmoid-5 (second machine)",
+        "n": 14
+      }
+    },
+    "act/v_conv_predelta": {
+      "rel": 4e-06,
+      "nmse": 3.3e-12,
+      "measured": {
+        "rel": 9.9e-07,
+        "nmse": 8.2e-13,
+        "at": "rel q4tiny-full batch_probe v_conv_predelta-5 (second machine); nmse q4tiny-full batch_probe v_conv_predelta-6 (second machine)",
+        "n": 10
+      }
+    },
+    "act/z": {
+      "rel": 7.3e-06,
+      "nmse": 5.6e-12,
+      "measured": {
+        "rel": 1.82e-06,
+        "nmse": 1.4e-12,
+        "at": "q4tiny-full batch_probe z-6 (second machine)",
+        "n": 10
+      }
+    },
+    "hidden/F32": {
+      "rel": 4e-06,
+      "nmse": 1.9e-12,
+      "measured": {
+        "rel": 9.81e-07,
+        "nmse": 4.72e-13,
+        "at": "rel q4tiny-full mtp mtp_h_in (trunk h_nextn); nmse q4tiny-full mtp mtp_h_in (trunk h_nextn) (second machine)",
+        "n": 6
+      },
+      "note": "The MTP block's hidden rows: the trunk's h_nextn against the rows the oracle fed, and each draft step's output against the next step's input (full, sparse)."
+    },
+    "logits/BF16": {
+      "rel": 0.0075,
+      "nmse": 1.1e-05,
+      "measured": {
+        "rel": 0.00186,
+        "nmse": 2.71e-06,
+        "at": "q4tiny-wide-BF16 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-BF16: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 78 BF16 tensors (the PLE convolution too) -> BF16. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.00786, nmse 3.03e-05."
+    },
+    "logits/F16": {
+      "rel": 2.1e-06,
+      "nmse": 5.8e-13,
+      "measured": {
+        "rel": 5.15e-07,
+        "nmse": 1.44e-13,
+        "at": "q4tiny-wide-F16 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-F16: ggml's vec_dot_type for F16 is F32 at c1ba741d, so no activation is rounded. Also held to the plan's rel <= 1e-4."
+    },
+    "logits/F32": {
+      "rel": 5.5e-05,
+      "nmse": 1.1e-10,
+      "measured": {
+        "rel": 1.37e-05,
+        "nmse": 2.62e-11,
+        "at": "q4tiny-split decode logits (second machine)",
+        "n": 19
+      },
+      "note": "F32 weights, F32 cache: every run of full, sparse, split and wide. Also held to the plan's rel <= 1e-4."
+    },
+    "logits/F32+fa": {
+      "rel": 0.00018,
+      "nmse": 6.3e-09,
+      "measured": {
+        "rel": 4.33e-05,
+        "nmse": 1.57e-09,
+        "at": "q4tiny-full batch_fa logits",
+        "n": 1
+      },
+      "note": "batch_fa (full): llama.cpp casts the F32 K and V to F16 for the flash-attention kernel; the reference keeps them in F32 (it has no F16 cache or flash-attention mode). With K and V rounded to F16 in a scratch copy of the reference: rel 2.0e-6, nmse 2.5e-12; llama.cpp's own batch_fa vs batch: rel 4.38e-5 (oracle README)."
+    },
+    "logits/F32+kv_f16": {
+      "rel": 0.00018,
+      "nmse": 6.3e-09,
+      "measured": {
+        "rel": 4.33e-05,
+        "nmse": 1.57e-09,
+        "at": "q4tiny-full batch_kvf16 logits",
+        "n": 1
+      },
+      "note": "batch_kvf16 (full): F16 K/V cache in llama.cpp, F32 in the reference (it has no F16 cache). With K and V rounded to F16 in a scratch copy of the reference: rel 1.9e-6, nmse 1.6e-12; llama.cpp's own batch_kvf16 vs batch: rel 4.38e-5 (oracle README)."
+    },
+    "logits/IQ4_NL": {
+      "rel": 0.026,
+      "nmse": 6.1e-05,
+      "measured": {
+        "rel": 0.00634,
+        "nmse": 1.52e-05,
+        "at": "q4tiny-wide-IQ4_NL batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-IQ4_NL: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 76 IQ4_NL -> Q8_0, 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0149, nmse 0.000152."
+    },
+    "logits/IQ4_XS": {
+      "rel": 0.037,
+      "nmse": 0.00014,
+      "measured": {
+        "rel": 0.00909,
+        "nmse": 3.49e-05,
+        "at": "q4tiny-wide-IQ4_XS batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-IQ4_XS: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 76 IQ4_XS and 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.016, nmse 0.000244."
+    },
+    "logits/MXFP4_MOE": {
+      "rel": 0.015,
+      "nmse": 2.6e-05,
+      "measured": {
+        "rel": 0.00366,
+        "nmse": 6.46e-06,
+        "at": "q4tiny-wide-MXFP4_MOE batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-MXFP4_MOE: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 15 MXFP4 (experts) and 62 Q8_0 -> Q8_0, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0108, nmse 0.000111."
+    },
+    "logits/Q2_K": {
+      "rel": 0.037,
+      "nmse": 0.00028,
+      "measured": {
+        "rel": 0.00908,
+        "nmse": 6.98e-05,
+        "at": "q4tiny-wide-Q2_K batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q2_K: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 54 Q2_K, 22 Q3_K and 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0201, nmse 0.000328."
+    },
+    "logits/Q3_K_M": {
+      "rel": 0.025,
+      "nmse": 0.00011,
+      "measured": {
+        "rel": 0.00616,
+        "nmse": 2.6e-05,
+        "at": "q4tiny-wide-Q3_K_M batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q3_K_M: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 54 Q3_K, 20 Q4_K, 2 Q5_K and 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0201, nmse 0.000258."
+    },
+    "logits/Q4_0": {
+      "rel": 0.016,
+      "nmse": 2.4e-05,
+      "measured": {
+        "rel": 0.00385,
+        "nmse": 5.89e-06,
+        "at": "q4tiny-wide-Q4_0 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q4_0: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 76 Q4_0 -> Q8_0, 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0158, nmse 0.000142."
+    },
+    "logits/Q4_1": {
+      "rel": 0.019,
+      "nmse": 3.2e-05,
+      "measured": {
+        "rel": 0.0047,
+        "nmse": 7.83e-06,
+        "at": "q4tiny-wide-Q4_1 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q4_1: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 76 Q4_1 -> Q8_1, 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round, with Q8_1's block sum s as ggml stores it), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0121, nmse 0.000121. Without it top-1 at position 0 differs (margin 0.0133)."
+    },
+    "logits/Q4_K_M": {
+      "rel": 0.022,
+      "nmse": 4.4e-05,
+      "measured": {
+        "rel": 0.00529,
+        "nmse": 1.09e-05,
+        "at": "q4tiny-wide-Q4_K_M batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q4_K_M: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 68 Q4_K and 9 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0165, nmse 0.000215."
+    },
+    "logits/Q5_0": {
+      "rel": 0.018,
+      "nmse": 3.5e-05,
+      "measured": {
+        "rel": 0.00445,
+        "nmse": 8.53e-06,
+        "at": "q4tiny-wide-Q5_0 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q5_0: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 76 Q5_0 -> Q8_0, 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0139, nmse 0.000162."
+    },
+    "logits/Q5_1": {
+      "rel": 0.035,
+      "nmse": 0.00015,
+      "measured": {
+        "rel": 0.00855,
+        "nmse": 3.53e-05,
+        "at": "q4tiny-wide-Q5_1 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q5_1: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 76 Q5_1 -> Q8_1, 1 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round, with Q8_1's block sum s as ggml stores it), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0157, nmse 0.000168."
+    },
+    "logits/Q5_K_M": {
+      "rel": 0.053,
+      "nmse": 0.00028,
+      "measured": {
+        "rel": 0.0132,
+        "nmse": 6.83e-05,
+        "at": "q4tiny-wide-Q5_K_M batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q5_K_M: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 68 Q5_K and 9 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.053, nmse 0.00137. Without it top-1 at position 17 differs (margin 0.00515)."
+    },
+    "logits/Q6_K": {
+      "rel": 0.048,
+      "nmse": 0.00033,
+      "measured": {
+        "rel": 0.0118,
+        "nmse": 8.14e-05,
+        "at": "q4tiny-wide-Q6_K batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q6_K: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 77 Q6_K -> Q8_K, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0225, nmse 0.000283."
+    },
+    "logits/Q8_0": {
+      "rel": 0.029,
+      "nmse": 0.00011,
+      "measured": {
+        "rel": 0.00712,
+        "nmse": 2.53e-05,
+        "at": "q4tiny-wide-Q8_0 batch logits",
+        "n": 1
+      },
+      "note": "q4tiny-wide-Q8_0: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 77 Q8_0 -> Q8_0, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0123, nmse 0.000102."
+    },
+    "mtp/F32": {
+      "rel": 6.5e-06,
+      "nmse": 5.8e-12,
+      "measured": {
+        "rel": 1.62e-06,
+        "nmse": 1.45e-12,
+        "at": "q4tiny-full mtp mtp_draft logits (second machine)",
+        "n": 6
+      },
+      "note": "The MTP block: catch-up logits of every prompt token, the 3 teacher-forced draft steps and ref_engine::mtp_draft (full, sparse)."
+    }
+  }
+}

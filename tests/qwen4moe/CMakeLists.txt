@@ -18,3 +18,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(Q4_STANDALONE ON)
 enable_testing()
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/qwen4moe.cmake")
+
+# test_oracle (the reference against the llama.cpp dumps of tests/qwen4moe/oracle/): about 4 s in Release and 25 s in
+# Debug on 2 threads; docs/QWEN4MOE_PLAN.md allows it 60 s
+set_tests_properties(q4_test_oracle PROPERTIES TIMEOUT 60)

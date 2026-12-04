@@ -57,6 +57,10 @@ struct ref_options {
     int      n_threads = 0;    // 0: std::thread::hardware_concurrency()
     uint32_t n_ubatch  = 512;  // tokens per micro-batch of a sequence
     bool     mtp       = false;  // run the MTP block over every forwarded token, so that mtp_draft can be used
+    // round the activations of every weight's dot product as llama.cpp's CPU backend does (its vec_dot_type):
+    // BF16 -> BF16; Q8_0, Q4_0, Q5_0, IQ4_NL, MXFP4, NVFP4 -> Q8_0; Q4_1, Q5_1 -> Q8_1; K-quants, IQ1-IQ4 -> Q8_K;
+    // F32, F16 and F8_E4M3 keep FP32 activations. Off: the plain FP32 reference.
+    bool     act_round = false;
 };
 
 // One named activation, reported as llama.cpp's eval callback (llama_context_params.cb_eval) sees it: the name
@@ -95,6 +99,22 @@ struct ref_output {
     // the last row for ref_logits::last, none for ref_logits::none
     std::vector<std::vector<float>> logits;
 };
+
+// One QSA block selection: a token of seq (rank = its index in the sequence) in QSA layer il sees the complete pools
+// 0 .. n_visible-1 with the scores `score`; `picked` holds the engine's top n_top in ggml_top_k's order (entries
+// >= n_visible are not visible and not kept). See ref_engine::set_qsa_select.
+struct ref_qsa_step {
+    int             il        = 0;
+    int32_t         seq       = -1;
+    int64_t         rank      = 0;
+    int32_t         pos       = 0;  // the token's position (t)
+    int64_t         n_visible = 0;
+    int64_t         n_top     = 0;
+    const float *   score     = nullptr;  // n_visible scores
+    const int32_t * picked    = nullptr;  // n_top pool indices
+};
+// Return true with `pools` filled (each < n_visible) to keep those pools instead of the engine's picks.
+using ref_qsa_fn = std::function<bool(const ref_qsa_step & step, std::vector<int32_t> & pools)>;
 
 // Result of an MTP draft: up to n_max greedy tokens after id_last.
 struct ref_draft {
@@ -162,6 +182,14 @@ public:
     // --- dumps -------------------------------------------------------------------------------------------------
     // While set, every named activation is reported (see ref_tensor). Pass nullptr to stop.
     void set_dump(ref_dump_fn fn);
+
+    // --- forced QSA selection (docs/QWEN4MOE_PLAN.md section 5) -----------------------------------------------
+    // While set, fn sees every QSA block selection after the engine has picked (token order, calling thread). When
+    // it returns true, the token keeps the pools it returned plus its incomplete tail, as if picked; indexer_top_k
+    // still reports the engine's own picks, indexer_sel the cells kept. A pool that is not visible throws q4::error
+    // (the forward is then incomplete). A test uses it to continue with the oracle's selection after a near-tie
+    // at the cut. Pass nullptr to stop.
+    void set_qsa_select(ref_qsa_fn fn);
 
 private:
     struct impl;

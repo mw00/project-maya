@@ -4,7 +4,6 @@
 //
 // Tests for the FP32 CPU reference forward pass (src/qwen4moe/q4_ref.cpp), on the tiny models in bench/qwen4moe
 // (tools/qwen4/make_tiny_gguf.py). Each part skips, with a note, when its files are absent.
-//   oracle     the llama.cpp dumps in tests/qwen4moe/oracle/<variant>/*.q4o (absent so far: see test_oracle below)
 //   batch      a prompt in one call, token by token, in uneven chunks, in micro-batches of 8 and of 3, on 1, 2 and 3
 //              threads: the same logits, bit for bit (every output element is computed in one fixed order)
 //   positions  explicit positions equal the implicit ones; the prompt moved by 101 positions agrees to rounding
@@ -931,35 +930,6 @@ void run_suite(const std::string & name, const q4::model & m, const q4::model * 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// the llama.cpp oracle
-
-// The oracle (tools/qwen4/oracle) writes llama.cpp's dumps of fixed runs (batch, decode, chunked, seq2, mtp, state)
-// of each tiny model to tests/qwen4moe/oracle/<variant>/*.q4o, read with tests/qwen4moe/q4o.h. Neither exists yet,
-// so this part only looks: absent, it skips with a note; present, it fails until the comparison is written against
-// the reader (per run: the max abs and max rel error of the logits and of every named tensor of the batch runs).
-// Until then the parity with llama.cpp is checked outside the test suite, with a llama.cpp dumper.
-void test_oracle() {
-    const std::string dir = "tests/qwen4moe/oracle";
-    if (!exists(dir)) {
-        std::printf("oracle: skipped (no %s/: the llama.cpp dumps have not been generated)\n", dir.c_str());
-        return;
-    }
-    size_t          n = 0;
-    std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        n += it->path().extension() == ".q4o" ? 1 : 0;
-    }
-    if (n == 0) {
-        std::printf("oracle: skipped (%s/ holds no .q4o dump)\n", dir.c_str());
-        return;
-    }
-    std::fprintf(stderr, "FAIL oracle: %zu .q4o dump(s) in %s/, but this test does not read them yet\n", n,
-                 dir.c_str());
-    ++g_fail;
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // the quantized variants of q4tiny-wide
 
 void test_quant(const std::string & dir, const q4::model * wide) {
@@ -1034,7 +1004,6 @@ int main(int argc, char ** argv) {
             return 1;
         }
     } else {
-        test_oracle();
         const std::string dir = "bench/qwen4moe/";
         if (!exists(dir + "q4tiny-full.gguf")) {
             std::printf("test_ref: skipped (no tiny models: run python3 tools/qwen4/make_tiny_gguf.py)\n");
