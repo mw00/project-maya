@@ -23,15 +23,30 @@ encode(text):
   5. BPE: merge the adjacent pair of lowest merge rank, the leftmost of equals, until no pair has a rank.  A result
      that is not a token falls back to the tokens of its single UTF-8 bytes (bytes without one are dropped).
   No normalization (llama.cpp applies NFC to a BPE vocabulary only for the RAON pre-tokenizer, though the
-  converter writes tokenizer.ggml.normalizer.nfc) and no clean-up of spaces on decode (clean_spaces is off).
+  converter writes tokenizer.ggml.normalizer.nfc).  A vocabulary whose tokenizer.ggml.metaspace.prepend_scheme is
+  "first" gets U+2581 before its first raw run, as llama.cpp does ("always" is refused; no Qwen vocabulary has
+  either).
 
 decode / token_bytes: llama_token_to_piece - control, unknown and user-defined tokens are their text (control and
 unknown ones only when special tokens are rendered), normal tokens map back through the byte-level map, unused and
-undefined tokens are empty.  IncrementalDecoder streams that text and holds an incomplete UTF-8 sequence back.
+undefined tokens are empty.  detokenize / decode: llama_detokenize - the pieces joined, the first one's leading
+space dropped for add_space_prefix / prepend scheme "first", and, where tokenizer.ggml.clean_spaces is set (the
+pre-tokenizers' default is off, and Qwen's converted vocabularies say false), llama.cpp's three in-place clean-up
+passes.  IncrementalDecoder streams decode's text (all of it but the clean-up, which needs the whole text) and holds
+an incomplete UTF-8 sequence back.
+
+Load-time facts as llama_vocab::impl::load sets them: token attributes from tokenizer.ggml.token_type, then the
+overrides by token text (end-of-turn, fim and end-of-generation tokens made control, control tokens named "unused"
+made unused, gpt-oss's always-rendered tokens made user-defined, <|end|> and </s> made ordinary where their models
+need it), the end-of-generation set, the special ids.  Where a vocabulary holds several end-of-turn (or fim)
+candidates, llama.cpp takes the first its hash map yields, which no rule reproduces; here the lowest id (Qwen:
+<|endoftext|> and <|im_end|> both end generation either way, so only eot_id can differ).  llama.cpp's renames by
+name for other families (the jina / mmbert / phi-3 / modern-bert strip flags) never apply to these pre-tokenizers.
 
 Sources of a vocabulary: a GGUF file (from_gguf), a Hugging Face tokenizer directory with tokenizer.json at its
-root or in tokenizer-compat/ (from_hf_dir, as the qwen4exp converter reads it), or a Maya pack's tokenizer/
-directory (from_pack_dir; write_pack_dir writes one).  load_tokenizer(path) picks."""
+root or in tokenizer-compat/ (from_hf_dir, as the qwen4exp converter and gguf-py's SpecialVocab read it), or a Maya
+pack's tokenizer/ directory (from_pack_dir; write_pack_dir writes one).  load_tokenizer(path) returns the tokenizer
+of a "qwen4" source and None for any other, so a caller keeps its existing loader for the other families."""
 from __future__ import annotations
 
 import array
@@ -75,11 +90,18 @@ _ID_KEYS = (("bos", "tokenizer.ggml.bos_token_id"), ("eos", "tokenizer.ggml.eos_
             ("fim_rep", "tokenizer.ggml.fim_rep_token_id"), ("fim_sep", "tokenizer.ggml.fim_sep_token_id"),
             ("fim_pre", "tokenizer.ggml.prefix_token_id"), ("fim_suf", "tokenizer.ggml.suffix_token_id"),
             ("fim_mid", "tokenizer.ggml.middle_token_id"))
-# the converter's special token types -> GGUF keys (gguf SpecialVocab.add_to_gguf)
+# gguf-py SpecialVocab: the special token types it looks for, and the GGUF keys add_to_gguf writes for them (the
+# GGUF writer has no handler for cls, so the converter drops it; eot / eom appear when a TemplateProcessing
+# post-processor ends with another token than eos)
+_HF_SPECIAL_TYPES = ("bos", "eos", "unk", "sep", "pad", "cls", "mask")
 _HF_ID_KEYS = {"bos": "tokenizer.ggml.bos_token_id", "eos": "tokenizer.ggml.eos_token_id",
                "unk": "tokenizer.ggml.unknown_token_id", "sep": "tokenizer.ggml.seperator_token_id",
-               "pad": "tokenizer.ggml.padding_token_id", "cls": "tokenizer.ggml.cls_token_id",
-               "mask": "tokenizer.ggml.mask_token_id"}
+               "pad": "tokenizer.ggml.padding_token_id", "mask": "tokenizer.ggml.mask_token_id",
+               "eot": "tokenizer.ggml.eot_token_id", "eom": "tokenizer.ggml.eom_token_id"}
+_HF_ADD_KEYS = {"bos": "tokenizer.ggml.add_bos_token", "eos": "tokenizer.ggml.add_eos_token",
+                "sep": "tokenizer.ggml.add_sep_token"}
+_PREPEND_KEY = "tokenizer.ggml.metaspace.prepend_scheme"
+_CLEAN_KEY = "tokenizer.ggml.clean_spaces"
 
 # llama.cpp's load-time detection of special tokens by their text (llama_vocab::impl::load)
 _EOT_TEXTS = ("<|eot_id|>", "<|im_end|>", "<|end|>", "<end_of_turn>", "<|endoftext|>", "<|end_of_text|>", "<EOT>",
@@ -118,7 +140,7 @@ _BYTE_LEVEL_CHARS = frozenset(_B2U.values())
 del _b
 
 # llama.cpp's whitespace (unicode_set_whitespace): the 25 White_Space code points
-_WS = "\t\n\x0b\x0c\r \x85\xa0  -     　"
+_WS = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
 # the qwen35 split (unicode_regex_split_custom_qwen35), alternative by alternative
 _SPLIT_RE = regex.compile(
     r"'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL])"
@@ -185,7 +207,7 @@ def class_fix() -> tuple[frozenset, dict]:
     if _FIX is None:
         with _FIX_LOCK:
             if _FIX is None:
-                stand_in = {0: "￿", 1: "一", 2: "̀", 3: "٠"}   # none, letter, mark, number
+                stand_in = {0: "\uffff", 1: "\u4e00", 2: "\u0300", 3: "\u0660"}   # none, letter, mark, number
                 other = {0: r"[\p{L}\p{M}\p{N}]", 1: r"[^\p{L}]", 2: r"[^\p{M}]", 3: r"[^\p{N}]"}
                 parts: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
                 if array.array("I").itemsize == 4:   # every code point, surrogates too (the fast way)
@@ -365,8 +387,9 @@ class Qwen4Tokenizer:
 
     What the server reads: encode(text, parse_special, plain), decode, token_bytes, special_tokens {text: id},
     special_ids {GGUF key: id, as the source names them}, token_types (after llama.cpp's load-time overrides),
-    _special_re / _encode_segment (PromptMemo), aliases.  Also: eog_ids (the end-of-generation set), bos_id,
-    eos_id, add_bos, add_eos, chat_template."""
+    _special_re / _encode_segment (PromptMemo; _special_re is None where that loop would not give encode's ids),
+    aliases.  Also: eog_ids (the end-of-generation set), bos_id, eos_id, eot_id, pad_id, ids (every special id
+    llama.cpp resolves, by kind), add_bos, add_eos, clean_spaces, chat_template."""
 
     CACHE_MAX = 1 << 17   # remembered pieces (pre-tokenizer output -> ids)
 
@@ -378,9 +401,10 @@ class Qwen4Tokenizer:
         model = meta.get("tokenizer.ggml.model", "gpt2")
         if model != "gpt2":
             raise ValueError(f"expected a byte-level BPE vocabulary (tokenizer.ggml.model 'gpt2'), got {model!r}")
-        scheme = meta.get("tokenizer.ggml.metaspace.prepend_scheme")
-        if scheme == "always":
-            raise ValueError("tokenizer.ggml.metaspace.prepend_scheme 'always' is not supported")
+        scheme = meta.get(_PREPEND_KEY)
+        if scheme not in (None, "never", "first"):
+            raise ValueError(f"{_PREPEND_KEY} {scheme!r} is not supported (a Qwen vocabulary has none)")
+        self.prepend_scheme = scheme
         self.pre, self.ignore_merges, self.source = pre, pre == "qwen4", source
         self.chat_template = chat_template if chat_template is not None else meta.get("tokenizer.chat_template")
         self.aliases: dict[int, str] = {}
@@ -429,10 +453,11 @@ class Qwen4Tokenizer:
         self.add_bos = bool(meta.get("tokenizer.ggml.add_bos_token", False))
         self.add_eos = bool(meta.get("tokenizer.ggml.add_eos_token", False))
         self.add_space_prefix = bool(meta.get("tokenizer.ggml.add_space_prefix", False))
+        self.clean_spaces = bool(meta.get(_CLEAN_KEY, False))    # off for qwen4 / qwen35 unless the file says on
         self.remove_first_space = scheme == "first"
 
-        # the special tokens llama.cpp recognizes by their text (the first candidate by id where it would take one
-        # in its hash order: a vocabulary holds at most one candidate of each kind in practice)
+        # the special tokens llama.cpp recognizes by their text (where it would take the first candidate its hash
+        # map yields: the lowest id - see the module's docstring)
         def force_control(i):
             attrs[i] |= ATTR_CONTROL
         by_text = self.vocab
@@ -467,7 +492,7 @@ class Qwen4Tokenizer:
             eog.discard(eog_text["</s>"])
             attrs[eog_text["</s>"]] = ATTR_NORMAL
         self.eog_ids = sorted(eog)
-        self._ids = ids
+        self.ids = {k: v for k, v in ids.items() if v is not None}
         self.bos_id, self.eos_id, self.eot_id = ids.get("bos"), ids.get("eos"), ids.get("eot")
         self.pad_id = ids.get("pad")
         self._attrs = attrs
@@ -483,6 +508,8 @@ class Qwen4Tokenizer:
         self.special_tokens = {t: i for t, i in self._specials_all}
         self._special_re = self._scan_re(self._specials_all)
         self._always_re = self._scan_re(self._specials_always)
+        if self.remove_first_space:   # PromptMemo's loop would not put U+2581 before the first run
+            self._special_re = None
 
         self._cache: dict[str, tuple] = {}
         self._pieces: list[bytes | None] = [None] * n

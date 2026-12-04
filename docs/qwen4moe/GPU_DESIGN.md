@@ -7,10 +7,10 @@ work into packages that agents can write in parallel. It is the detail behind st
 - Written 2026-12-04 in a workspace without a GPU. Everything marked *verified* ran here: compiles for every target
   (section 1), the CPU emulation at sub-group widths 16, 32 and 64, and SYCL on the OpenCL CPU device. Nothing has run
   on a GPU yet; that is Step 9.
-- `q4_ref.cpp:NNN` is a line of `src/qwen4moe/q4_ref.cpp` (the FP32 CPU reference, 2376 lines at commit `3af2716`;
-  if the file moves, the function and dump names find the place). Dump names (`"hc_mixed"`, ...) are the names it
-  passes to its dump callback (`ref_engine::set_dump`, `q4_ref.cpp:2372`); parity tests read them. Appendix A
-  indexes every operation.
+- `q4_ref.cpp:NNN` is a line of `src/qwen4moe/q4_ref.cpp` (the FP32 CPU reference, 2376 lines, last changed in
+  commit `25bc698` and the same at `d307bd0`; if the file moves, the function and dump names find the place). Dump
+  names (`"hc_mixed"`, ...) are the names it passes to its dump callback (`ref_engine::set_dump`,
+  `q4_ref.cpp:2372`); parity tests read them. Appendix A indexes every operation.
 - What an operation means is llama.cpp's graph at commit `c1ba741d` (PR 33626); each kernel section names it on a
   **Spec** line. `qwen4exp.cpp:NNN` is `ref/llama.cpp-qwen4/src/models/qwen4exp.cpp`, `dnb.cpp:NNN` its
   `models/delta-net-base.cpp`, `hidx.cpp:NNN` `ref/llama.cpp-qwen4/src/llama-memory-hybrid-idx.cpp`; `graph.cpp`
@@ -31,7 +31,7 @@ work into packages that agents can write in parallel. It is the detail behind st
 | D3 | Weights stay in their GGUF blocks on the device: uploaded byte for byte from the mapped file, decoded in registers by our own decoders, bit-exact with `q4::dequantize_row`. No repacking on the canonical path. | 3.3, 4.1 |
 | D4 | Type order: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, BF16, F16, F32, MXFP4; then Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL, F8_E4M3 (with its scale), NVFP4. Anything else is refused at load, naming the tensor and the type. | 3.4 |
 | D5 | Residual FP32 `[T][hc][n_embd]` as in the reference. KV cache F16 by default, Q8_0 and F32 (parity tests) as options; pooled indexer keys and recurrent states FP32. | 3.5 to 3.7 |
-| D6 | The host does tokens, sampling, the PLE hash, the RoPE cos/sin rows and the cell bookkeeping; the device does the rest. Per step: one host-to-device copy (the step record), one device-to-host copy (the logits rows). | 3.8 |
+| D6 | The host does tokens, sampling, the PLE hash and row gather (through a host row cache: the table is never uploaded), the RoPE cos/sin rows and the cell bookkeeping; the device does the rest. Per step: one host-to-device copy (the step record), one device-to-host copy (the logits rows). | 3.8, 4.10 |
 | D7 | Decode steps are captured as CUDA/HIP graphs; SYCL uses an in-order queue first, the graph extension later. | 6.3 |
 | D8 | Multi-GPU: split by layers first, expert parallel later. Expert tiers: VRAM, RAM (computed by the CPU lane in the canonical arithmetic), SSD (streamed). | 6.1, 6.2 |
 | D9 | MTP drafting runs on the device, with the draft token picked on the device; verification is an `append` with logits for every input. | 6.4 |
@@ -54,7 +54,8 @@ versions and its compiler still runs.
 | `rocm/` | Ubuntu noble's HIP 5.7.1: hipcc, clang 17, lld 17, `libamdhip64-dev`, `rocm-device-libs-17`, unpacked from the .debs | gfx906, gfx90a, gfx942, gfx1030, gfx1100 to gfx1102, gfx1150, gfx1151 | 391 MB |
 | `rocm/gfx12-bitcode/` | the system's clang 18 with the HIP 5.7 headers, the device libraries and ISA-version stubs | gfx1200, gfx1201 (compile-only stand-in; real RDNA4 builds need ROCm 6.3 or newer) | (in rocm) |
 
-Verified: a fresh install took 38.8 s; re-runs took 3.96 s and 4.69 s (every part skipped). `env.sh` exports
+Verified: fresh installs took 38.8 s and, into a new prefix on 2026-12-04, 191.6 s (the download speed decides;
+1021 MB on disk); re-runs took 3.96 to 5.28 s (every part skipped). `env.sh` exports
 `Q4_CUDA13_HOME`, `Q4_CUDA12_HOME`, `Q4_CUDA12_CCBIN`, `Q4_ROCM_HOME`, `Q4_ROCM_CLANG`, `Q4_ROCM_DEVICE_LIBS`,
 `Q4_GFX12_CLANG`, `Q4_GFX12_BITCODE` and `HIP_PATH`. The SYCL compilers come from the SYCL role's
 `tools/qwen4/sycl_toolchain.sh PREFIX` (icpx 2026.2.0, ocloc 24.52, AdaptiveCpp 25.10, all from conda-forge;
@@ -87,20 +88,23 @@ comments: `cuda*`/`hip*` API names (use `Q4G(Name)`), `<<<`, `__shfl*`, `__ballo
 
 ### 1.3 Verified results
 
-Re-run on 2026-12-04 after the last edits of `q4_gpu.h` and of the compile check (toolchains from a fresh install,
-`-j2` on the 4 shared CPUs):
+Re-run twice on 2026-12-04; the numbers are the second run's (toolchains freshly installed into a new prefix, the
+SYCL toolchain of `tools/qwen4/sycl_toolchain.sh`, `-j2` on 4 CPUs shared with other jobs, so times vary by about
+2×). Scripts and logs are scratch files of the workspace, not part of the repository.
 
 | Check | Result |
 | --- | --- |
-| Repository headers (`q4_gpu.h` with each toolchain, `sycl/q4_sycl.h` with icpx; `q4_gpu_emu.h` is built by the emulation runs below) | 8 compile jobs passed in 21 s |
+| `gpu_toolchains.sh` | fresh install into an empty prefix: exit 0, 191.6 s, 1021 MB (cuda13 347, cuda12 111, gcc12 174, rocm 391 MB); self-tests sm_75 + sm_120, sm_70 + sm_90, gfx1100 + gfx906 and the gfx12 stand-in passed; three re-runs 4.1, 4.8 and 5.3 s, every part skipped; `bash -n` and `shellcheck -S warning` clean on both scripts |
+| Repository headers (`q4_gpu.h` with each toolchain, `sycl/q4_sycl.h` with icpx; `q4_gpu_emu.h` is built by the emulation runs below) | 8 compile jobs passed in 42 s (the SYCL ahead-of-time compiles of `q4_gpu.h` take 28 to 32 s of it) |
 | Proof kernels (scratch: 16-lane reductions, canonical dot, ballot, F16, int8 dot, rule-breaking cases) and their SYCL launcher | cuda12 sm_70..90, cuda13 sm_75..120, hip gfx906..gfx1151, gfx12 stand-in, sycl16 and sycl32 (spir64 + bmg_g21 + acm_g10): 10 compile jobs passed in 24 s |
 | Extra CUDA targets | cuda12 sm_60 sm_61 sm_70, cuda13 sm_100 sm_120: passed in 2 s |
 | Lint, negative | a body with `__shared__`, `threadIdx`, `double`, `__syncthreads`, `blockIdx` fails on exactly those five lines, exit 1 |
+| Repository portability lint | `python3 tools/test_port_portability.py --list` prints no finding (none for qwen4moe files) |
 | Wave size seen by the compiler | `.wavefront_size 64` for gfx906 and gfx90a, 32 for gfx1030 to gfx1201; `ds_bpermute` count 24 (wave64) and 22 (wave32) in the same bodies; the int8 dot becomes `v_dot4_i32_i8` (gfx906), `v_dot4c_i32_i8` (gfx90a, gfx1030), `v_dot4_i32_iu8` (gfx11, gfx12) |
-| One body, every width, same bits (5.3) | emulation W=16, 32, 64: block-sum hash `de2c7bcbd0cb46ae`, dot hash `7782928a0b6a8054`, 0 of 64 results differ from the scalar canonical code; dot error against a double evaluation 6.33e-9 of Σ\|w·x\|; 140.7, 157.4, 177.3 ms |
-| The same under SYCL (icpx 2026.2, OpenCL CPU device) | sub-group 16 and 32: probe reports width 16/32 and consecutive lanes; the same two hashes, 0 differ (1.0 ms, 1.5 ms); the AOT binaries (spir64 + bmg_g21 + acm_g10, 7.6 s / 7.8 s to build) run on the CPU device with the same hashes |
-| Emulation under sanitizers | ASan+UBSan (threads mode) W=16: pass, 8.0 s; TSan W=32: pass, 17.4 s, and it reports the planted shared-memory race of rule case 3 (exit 66) |
-| Emulation rule checks, W=16/32/64 | a lane leaving while its warp shuffles: caught; `__syncthreads` after a thread returned: caught; planted race: 127 of 128 results differ (fibers), 114 in threads mode (varies by run) |
+| One body, every width, same bits (5.3) | emulation W=16, 32, 64: block-sum hash `de2c7bcbd0cb46ae`, dot hash `7782928a0b6a8054`, 0 of 64 results differ from the scalar canonical code; dot error against a double evaluation 6.33e-9 of Σ\|w·x\|; 141.8, 156.8, 175.9 ms |
+| The same under SYCL (icpx 2026.2, OpenCL CPU device) | sub-group 16 and 32: probe reports width 16/32 and consecutive lanes; the same two hashes, 0 differ (1.0 ms, 2.8 ms); the AOT binaries (spir64 + bmg_g21 + acm_g10, 7.6 s / 7.5 s to build) run on the CPU device with the same hashes (1.0 ms, 1.2 ms) |
+| Emulation under sanitizers | ASan+UBSan (threads mode) W=16: pass, 10.3 s; TSan W=32: pass, 13.6 s, and it reports the planted shared-memory race of rule case 3 (exit 66, 2 reports) |
+| Emulation rule checks, W=16/32/64 | a lane leaving while its warp shuffles: caught; `__syncthreads` after a thread returned: caught; planted race: 127 of 128 results differ (fibers), 108 in threads mode (varies by run: 114 in the first run) |
 
 ### 1.4 Windows: the same sources
 
@@ -195,7 +199,9 @@ takes the dimensions from `hparams` at run time.
 
 A35: E 2048, hc 4 (D 8192), R 64; 10 QSA layers (every 4th) and 30 GDN; nh 16, nkv 2, hd 256, n_rot 64; ih 32,
 idim 128, top_k 2048, kp 4 (512 pools picked); Hk 16, Hv 32, S 128, dc 4; 256 experts, k 8, nff 512, nsh 512;
-V 248320; one MTP layer; no PLE; 4.85 bits per weight (a Q4_K_M mix).
+V 248320; one MTP layer; PLE on one GDN layer (the converter's model has "PLE n-gram hash embeddings on a single
+layer", `conversion/qwen4exp.py:22-26`) with 3-grams, 4 heads per n-gram (8 heads × 256 = E) and 4 conv taps;
+4.85 bits per weight (a Q4_K_M mix).
 
 ### 2.4 Work per token, decode (T = 1)
 
@@ -210,17 +216,19 @@ Weights in multiply-adds per layer (×2 for FLOPs; × bits/8 for bytes):
 - GDN: `qkvz (cd + vd)·E + beta/alpha 2·Hv·E + out E·vd`; state `Hv·S²` floats read and written (8 bytes each),
   about `6·Hv·S²` FLOPs; conv `cd·dc`.
 - MoE: `router ne·E + k·3·E·nff + shared 3·E·nsh + E`.
+- PLE (one layer): `key E·D + value E·E`; conv `D·taps`; the history `D·(taps − 1)·ngram` floats read and written;
+  on the host `ple_heads` table rows per input and `E·4` bytes into the step record (4.10).
 - Head: one HC mix plus `V·E`.
 
-| Model, context | HC / layer | QSA / layer | GDN / layer | MoE / layer | Per token |
-| --- | --- | --- | --- | --- | --- |
-| q4tiny-full, 512 (F32) | 20.5 KFLOP, 41 KB | 356 KFLOP, 156 KB + 147 KB KV | 41 KFLOP, 67.6 KB + 11.3 KB state | 44.2 KFLOP, 88.3 KB | 1.89 MFLOP, 2.53 MB |
-| q4tiny-wide, 512 (F32) | 1.05 MFLOP, 2.11 MB | 1.18 MFLOP, 1.25 MB + 295 KB | 631 KFLOP, 1.06 MB + 143 KB | 1.18 MFLOP, 2.36 MB | 13.9 MFLOP, 26.1 MB |
-| A35, 4096 | 4.33 MFLOP, 1.31 MB | 114 MFLOP, 21.8 MB + 4.72 MB | 70.6 MFLOP, 20.4 MB + 4.39 MB | 57.7 MFLOP, 17.5 MB | 6.76 GFLOP, 2.07 GB (weights 1.89 GB) |
-| A35, 131072 | 4.33 MFLOP, 1.31 MB | 374 MFLOP, 21.8 MB + 21 MB | 70.6 MFLOP, 20.4 MB + 4.39 MB | 57.7 MFLOP, 17.5 MB | 9.36 GFLOP, 2.23 GB |
+| Model, context | HC / layer | QSA / layer | GDN / layer | MoE / layer | PLE (its one layer) | Per token |
+| --- | --- | --- | --- | --- | --- | --- |
+| q4tiny-full, 512 (F32) | 20.5 KFLOP, 41 KB | 356 KFLOP, 156 KB + 147 KB KV | 41 KFLOP, 67.6 KB + 11.3 KB state | 44.2 KFLOP, 88.3 KB | 46.1 KFLOP, 81.9 KB + 18.4 KB history | 1.94 MFLOP, 2.63 MB |
+| q4tiny-wide, 512 (F32) | 1.05 MFLOP, 2.11 MB | 1.18 MFLOP, 1.25 MB + 295 KB | 631 KFLOP, 1.06 MB + 143 KB | 1.18 MFLOP, 2.36 MB | 403 KFLOP, 786 KB + 24.6 KB | 14.3 MFLOP, 26.9 MB |
+| A35, 4096 | 4.33 MFLOP, 1.31 MB | 114 MFLOP, 21.8 MB + 4.72 MB | 70.6 MFLOP, 20.4 MB + 4.39 MB | 57.7 MFLOP, 17.5 MB | 42.1 MFLOP, 12.7 MB + 590 KB | 6.80 GFLOP, 2.08 GB (weights 1.90 GB) |
+| A35, 131072 | 4.33 MFLOP, 1.31 MB | 374 MFLOP, 21.8 MB + 21 MB | 70.6 MFLOP, 20.4 MB + 4.39 MB | 57.7 MFLOP, 17.5 MB | 42.1 MFLOP, 12.7 MB + 590 KB | 9.40 GFLOP, 2.25 GB |
 
 The A35 head alone is 511 M weights (the output matrix: 248320 × 2048). Active weights per token: about 3.1 G
-(1.89 GB at 4.85 bits), consistent with "A3B".
+(1.90 GB at 4.85 bits), consistent with "A3B".
 
 ### 2.5 Memory (A35)
 
@@ -228,17 +236,19 @@ The A35 head alone is 511 M weights (the output matrix: 248320 × 2048). Active 
   everything else (the token embedding, 0.3 GB, can stay on the host: 3.3).
 - Per input (cuttable): 21.8 KB: per QSA layer F16 K and V `2·nkv·hd·2` = 2 KB plus a pooled key share
   `idim·4/kp` = 128 B. 128K inputs: 2.85 GB per sequence. Q8_0 KV: 1.1 KB per layer per input.
-- Per sequence (uncuttable, fixed): 65.9 MB: per GDN layer the state `Hv·S²·4` = 2 MiB and the conv window
-  `(dc − 1)·cd·4` = 96 KiB; per QSA layer the unfinished pool's raw keys `kp·idim·4` = 2 KiB; `last_h` 32 KiB; the
-  MTP layer's own share. A restore point costs the same 65.9 MB.
+- Per sequence (uncuttable, fixed): 66.2 MB: per GDN layer the state `Hv·S²·4` = 2 MiB and the conv window
+  `(dc − 1)·cd·4` = 96 KiB; the PLE history `D·(taps − 1)·ngram·4` = 288 KiB; per QSA layer the unfinished pool's
+  raw keys `kp·idim·4` = 2 KiB; `last_h` 32 KiB; the MTP layer's own share. A restore point costs the same 66.2 MB.
+- Not on the device: the PLE table (4.10), read through the host row cache (512 MiB by default).
 - So: V100 32 GB holds everything plus about 4 sequences of 64K; B580 12 GB holds the 1.6 GB of non-expert weights,
   caches and about 8 GB of experts (40 %), the rest from RAM (6.2); sun (192 GB unified) holds everything.
 
 ### 2.6 What bounds what
 
-Decode reads every active weight once per token: 1.89 GB. Upper bounds at full bandwidth, one sequence: V100
-(900 GB/s) 2.1 ms (475 tokens/s), B580 (456 GB/s) 4.1 ms, gfx1151 (256 GB/s LPDDR5X) 7.4 ms. GEMV efficiency
-decides decode; attention and GDN add 10 to 20 % at 4K (4.72 + 4.39 MB of KV and state per layer kind and token).
+Decode reads every active weight once per token: 1.90 GB. Upper bounds at full bandwidth, one sequence: V100
+(900 GB/s) 2.1 ms (474 tokens/s), B580 (456 GB/s) 4.2 ms, gfx1151 (256 GB/s LPDDR5X) 7.4 ms. GEMV efficiency
+decides decode; the KV cache, the GDN states and the PLE history add 9 % to the bytes at 4K and 18 % at 128K (per
+token: 4.72 MB of KV per QSA layer at 4K, 21 MB at 128K, 4.39 MB of state per GDN layer, 0.59 MB of PLE history).
 Prefill is compute-bound only on the fast (MMA) paths; the canonical paths are about 25 % of FP32 peak (4.3).
 Small reductions with long chains (the HC down projection: 68 rows of D = 8192) are latency-bound: a few µs each, 80
 per token, about 0.2 ms per token.
@@ -339,8 +349,8 @@ struct q4_wdesc {                    // one 2-D weight view on a device, or an e
 
 Small tensors (norm weights, `ssm_a`, `ssm_dt`, conv taps, HC norms) are uploaded as FP32 vectors (decoded once on the
 host with `q4::dequantize_row`, bit-identical). The token embedding stays on the host when the VRAM plan is short of
-room: its rows are decoded on the host into the step record (`E·4` bytes per input). The PLE table is always read on
-the host (4.10).
+room: its rows are decoded on the host into the step record (`E·4` bytes per input). The PLE table is never uploaded:
+its rows are gathered on the host through the row cache of 4.10.
 
 ### 3.4 Weight types, in order
 
@@ -383,7 +393,7 @@ per-family temporaries named in section 4. The residual is the only activation t
 One fixed block per sequence (the uncuttable part of `q4_backend.h`), FP32: per GDN layer the conv window
 `[cd][dc − 1]` and the state `[Hv][S][S]` (row j is value dim j, column i key dim i, as `q4_ref.cpp:1111`); the PLE
 conv history `[D][ple_hist]`; per QSA layer the raw keys of the unfinished pool `[kp][idim]`; `last_h [D]`; with MTP
-the MTP layer's own share. A restore point is a copy of that block (65.9 MB for A35, 28.2 KB for q4tiny-full) in a
+the MTP layer's own share. A restore point is a copy of that block (66.2 MB for A35, 37.4 KB for q4tiny-full) in a
 slot of a restore-point pool; `rp_take` and `seq_restore` are device-to-device copies on the compute queue, so they
 are ordered with the steps without a host wait.
 
@@ -451,6 +461,7 @@ struct gpu_backend_options {
     uint64_t           vram_reserve = 512ull << 20;  // bytes left free per device
     uint64_t           ram_experts  = 0;      // bytes of RAM for the expert tier (0: what the plan needs)
     int                lane_threads = 0;      // CPU lane threads (0: hardware threads − 1)
+    int64_t            ple_cache_mb = -1;     // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
 };
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt);
 ```
@@ -472,9 +483,9 @@ std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_opt
 | Class | Bar |
 | --- | --- |
 | B | bitwise: every output has the same bits as the CPU canonical code (`q4_canon.h`), at widths 16, 32, 64 and SYCL 16, 32 |
-| P(ε) | per element: `|y − y_ref| ≤ ε·Σ_i |a_i·b_i|` over the products the element sums (a dot or a matmul row), ε = 1e-6 unless stated |
-| U(n) | per element: `|y − y_ref| ≤ n` ulps of `y_ref` (elementwise math, norms) |
-| N(ε) | `‖y − y_ref‖₂ ≤ ε·‖y_ref‖₂` and `max |y − y_ref| ≤ 10ε·max |y_ref|` (composites: attention, GDN, whole layers) |
+| P(ε) | per element: `\|y − y_ref\| ≤ ε·Σ_i \|a_i·b_i\|` over the products the element sums (a dot or a matmul row), ε = 1e-6 unless stated |
+| U(n) | per element: `\|y − y_ref\| ≤ n` ulps of `y_ref` (elementwise math, norms) |
+| N(ε) | `‖y − y_ref‖₂ ≤ ε·‖y_ref‖₂` and `max \|y − y_ref\| ≤ 10ε·max \|y_ref\|` (composites: attention, GDN, whole layers) |
 | S | selections: the same sets, except where the reference's k-th and (k+1)-th scores differ by at most 1e-5 relative; such a step is flagged and the test continues with the reference's selection (forced-selection mode, plan section 5) |
 | F(ε) | fast path against the canonical path: N(ε) |
 
@@ -832,7 +843,7 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
     (linear probing, deletion by backward shift), CLOCK replacement (one reference bit per slot, the hand skips
     pinned slots). Rows of the step being built are pinned until its record is written. One mutex; lookups are
     batched per step.
-  - Size: `gpu_backend_options::ple_cache_mb` (proposed; default min(512 MiB, RAM/16); 0 reads every row through the
+  - Size: `gpu_backend_options::ple_cache_mb` (3.10; default min(512 MiB, RAM/16); 0 reads every row through the
     mapping). With the table's size known at load: a table smaller than the budget is read whole at load, in the
     background, and the cache never misses after that.
   - Prefetch, prefill: all T inputs of a step are known, so the planner hashes them while the device runs the
@@ -1236,7 +1247,7 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
 | Package | Owns (new unless marked) | Tests | Acceptance |
 | --- | --- | --- | --- |
 | G0 Foundation | exist: `gpu/q4_gpu.h`, `gpu/q4_gpu_emu.h`, `sycl/q4_sycl.h`, `tools/qwen4/gpu_toolchains.sh`, `gpu_compile_check.sh`, this document; new: `q4_exact.h`, `q4_canon.h`, `tests/qwen4moe/gpu/q4_test_util.h`, `tools/qwen4/gpu_emu_tests.sh` | `test_exact.cpp`; `gpu/test_layer.cpp` and `sycl/test_layer_sycl.cpp` (the proof kernels: reductions, dot, ballot, F16, int8, rule breaks) | `q4x_*` below 1 ulp on all 2^32 inputs, host = emulation bits; B at 16/32/64 and SYCL 16/32; rule breaks caught |
-| G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `gpu/q4a_common.h`, `gpu/q4g_ctx.cu`, `sycl/q4s_ctx.cpp` | `test_dev_step.cpp` (host); `gpu/test_ctx.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
+| G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `q4_dev_ple.h/.cpp` (PLE row cache), `gpu/q4a_common.h`, `gpu/q4g_ctx.cu`, `sycl/q4s_ctx.cpp` | `test_dev_step.cpp`, `test_dev_ple.cpp` (host); `gpu/test_ctx.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit with the row cache at 0, 1, 3 and all rows and prefetch on and off; the cache against a `std::unordered_map` model; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
 | G2 Weights and decoders | `q4_dev_weights.h/.cpp`, `gpu/q4a_mm.h`, `gpu/q4k_decode.h`, `gpu/q4g_decode.cu`, `sycl/q4s_decode.cpp` | `gpu/test_decode.cpp`, `sycl/test_decode_sycl.cpp` | B against `q4::dequantize_row` for every type of 3.4 on `quant_goldens.bin`, random blocks and the 15 tiny copies; the plan of every tiny model matches the reference's views |
 | G3 GEMV | `gpu/q4k_gemv.h`, `gpu/q4g_gemv.cu`, `sycl/q4s_gemv.cpp` | `gpu/test_gemv.cpp` (+ SYCL) | B against `q4c_gemv_row` (types × sizes × T 1..8 × epilogues); P(1e-6) against the reference's matmul dumps; the dp4a path within its bar |
 | G4 GEMM | `gpu/q4k_gemm.h`, `gpu/q4k_mma_nv.h`, `gpu/q4k_mma_amd.h`, `sycl/q4s_xmx.h`, `gpu/q4g_gemm.cu`, `sycl/q4s_gemm.cpp` | `gpu/test_gemm.cpp` (+ SYCL) | B equal to the GEMV column by column for T up to 600 and odd shapes; fast paths compile on every target; F on hardware (Step 9) |
@@ -1277,9 +1288,11 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
 7. **Ties.** The reference breaks expert ties with `std::sort` and pool ties with `std::partial_sort` plus a swap;
    neither order is defined. The GPU uses total orders (value descending, index ascending). Exact ties at the cut are
    handled by class S and the forced-selection mode (plan section 5).
-8. **Real dimensions are unknown** beyond 40 layers and "35B-A3B": section 2.3 is an assumption; every kernel takes
-   its sizes from `hparams`. A35's restore point is 65.9 MB per sequence and per point, which bounds how many points
-   the serve layer should keep on a 12 GB card.
+8. **Real dimensions are unknown** beyond what the PR's loader fixes (2.3: 40 layers, 10 QSA and 30 GDN by default,
+   one kp): the widths of 2.3 are an assumption; every kernel takes its sizes from `hparams`. Once a published GGUF
+   of the real model is at hand, section 2 is recomputed from its header and the type order of 3.4 is checked
+   against the types its files use. A35's restore point is 66.2 MB per sequence and per point, which bounds how many
+   points the serve layer should keep on a 12 GB card.
 9. **Not reachable from this workspace**: any GPU; ROCm 6/7 compilers (gfx12 is a clang 18 stand-in; real RDNA4
    builds need ROCm 6.3 or newer); the HIP SDK and MSVC for Windows; the test PCs (no route to 192.168.0.x). The
    Windows rows of 1.4 and the `hipHostMalloc` pragma under HIP 7 are untested until CI or Step 9.
@@ -1291,12 +1304,18 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
     falls back to the scalar code there.
 13. **Batching across sequences** is not in `q4_backend.h` (one sequence per `append`); GEMV columns T > 1 come from
     verification and prefill only. A batched append would be a later interface change.
+14. **PLE row cache (4.10)**: its size option (`ple_cache_mb`, 3.10) and its counters (hits, lookups, bytes read) need
+    a place in `q4_backend.h` (`counters()` has only the expert pair; another role's file). The real table's size,
+    and so whether the cache matters, is unknown until a real file is at hand; the design does not depend on it.
+15. **The reference's PLE gather reads the table through the mapping row by row** (`q4_ref.cpp:1714-1730`) and does
+    not prefetch: the CPU backend would benefit from the same row cache, which is why it lives in `q4_core`
+    (`q4_dev_ple.cpp`) and not in a GPU library; whether `q4_ref.cpp` uses it is its owner's call.
 
 ## Appendix A. Reference index
 
 Spec: llama.cpp at `c1ba741d` (file names as in the header: `qwen4exp.cpp`, `dnb.cpp`, `hidx.cpp` in
 `ref/llama.cpp-qwen4/src`; `graph.cpp`, `model.cpp`, `models.h`, `ops.cpp`, `unary-ops.cpp`, `vec.h` in the full
-checkout). Reference: lines of `src/qwen4moe/q4_ref.cpp` at commit `3af2716`.
+checkout). Reference: lines of `src/qwen4moe/q4_ref.cpp` as of commit `25bc698` (unchanged at `d307bd0`).
 
 | Operation | Spec (llama.cpp) | Reference | Dumps | Kernel (section) |
 | --- | --- | --- | --- | --- |
