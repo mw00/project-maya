@@ -22,3 +22,18 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/qwen4moe.cmake")
 # test_oracle (the reference against the llama.cpp dumps of tests/qwen4moe/oracle/): about 4 s in Release and 25 s in
 # Debug on 2 threads; docs/QWEN4MOE_PLAN.md allows it 60 s
 set_tests_properties(q4_test_oracle PROPERTIES TIMEOUT 60)
+
+# The CPU reference against llama.cpp's goldens of the real file (tests/qwen4moe/real_oracle/README.md). It needs the
+# 21 GB file: set MAYA_TEST_Q4_REAL to part 1 of it, otherwise the test is reported as skipped (compare.py exits 77).
+# Its driver q4_real_forced is built here like the other tests; about 8 minutes on 2 threads (3 prompts).
+add_executable(q4_real_forced "${CMAKE_CURRENT_LIST_DIR}/real_oracle/q4_real_forced.cpp")
+target_include_directories(q4_real_forced PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
+target_link_libraries(q4_real_forced PRIVATE q4_core)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME q4_real_oracle
+           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/real_oracle/compare.py"
+                   --driver "$<TARGET_FILE:q4_real_forced>" --work "${CMAKE_BINARY_DIR}/q4real-compare" --skip-code 77
+           WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  set_tests_properties(q4_real_oracle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+endif()

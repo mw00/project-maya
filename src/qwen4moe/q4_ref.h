@@ -121,6 +121,21 @@ struct ref_qsa_step {
 // Return true with `pools` filled (each < n_visible) to keep those pools instead of the engine's picks.
 using ref_qsa_fn = std::function<bool(const ref_qsa_step & step, std::vector<int32_t> & pools)>;
 
+// One MoE expert selection: a token of seq at position pos in layer il (the MTP block is il = n_layer); `probs` holds
+// its n_expert selection probabilities (the router softmax, with the group mask when the file has groups), `picked`
+// the engine's n_used experts in ggml_argsort's order. See ref_engine::set_moe_select.
+struct ref_moe_step {
+    int             il       = 0;
+    int32_t         seq      = -1;
+    int32_t         pos      = 0;
+    int64_t         n_expert = 0;
+    int64_t         n_used   = 0;
+    const float *   probs    = nullptr;  // n_expert values
+    const int32_t * picked   = nullptr;  // n_used expert ids
+};
+// Return true with `experts` filled (n_used distinct ids, each < n_expert) to use those experts instead.
+using ref_moe_fn = std::function<bool(const ref_moe_step & step, std::vector<int32_t> & experts)>;
+
 // Result of an MTP draft: up to n_max greedy tokens after id_last.
 struct ref_draft {
     std::vector<int32_t>            tokens;
@@ -208,6 +223,14 @@ public:
     // (the forward is then incomplete). A test uses it to continue with the oracle's selection after a near-tie
     // at the cut. Pass nullptr to stop.
     void set_qsa_select(ref_qsa_fn fn);
+
+    // --- forced expert selection -------------------------------------------------------------------------------
+    // While set, fn sees every MoE expert selection after the engine has picked (token order, calling thread). When
+    // it returns true, the token uses the experts it returned, in that order, weighted by their router
+    // probabilities and renormalised as for its own picks; ffn_moe_topk reports the experts used. A list that is not
+    // n_used distinct valid ids throws q4::error (the forward is then incomplete). A trace uses it to continue with
+    // the oracle's routing after a near-tie in the router (tests/qwen4moe/real_oracle). Pass nullptr to stop.
+    void set_moe_select(ref_moe_fn fn);
 
 private:
     struct impl;

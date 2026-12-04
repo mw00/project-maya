@@ -107,6 +107,10 @@ const std::set<std::string> k_compact_probe = {
     "ffn_moe_out", "ffn_shexp", "shared_expert_gate_sigmoid", "ffn_out",
     "l_last", "h_nextn", "result_norm", "result_output",
 };
+//   added to both for --dump-pos (free prompts): the router logits and raw weights, the gated PLE value and attention
+const std::set<std::string> k_free_extra = {
+    "ffn_moe_logits", "ffn_moe_weights", "ple_gated_value", "attn_gated",
+};
 
 // tokenizer cases of --tokenize, each run with parse_special false and true
 const char * const k_tok_texts[] = {
@@ -213,7 +217,8 @@ struct settings {
     bool               smoke         = false;
     bool               free          = false;  // not a tiny fixture: no check of the fixed prompt ids
     std::vector<std::string> prompt_ids;      // NAME=FILE of --prompt-ids, in order
-    int                greedy        = 32;    // tokens generated per --prompt-ids prompt
+    int                greedy        = 32;    // tokens generated per --prompt-ids prompt (0: the forced run only)
+    std::vector<int>   dump_pos;              // --dump-pos: forced-run positions whose eval-callback tensors are kept
 };
 
 void usage() {
@@ -227,7 +232,14 @@ void usage() {
         "                         N greedy tokens, then prompt + continuation in one ubatch; writes DIR/NAME.q4o and\n"
         "                         every logits row as raw f32 to DIR/NAME/: forced_PPPP.f32 for position PPPP of\n"
         "                         the one-ubatch run, greedy_PPPP.f32 for the greedy run's row at position PPPP\n"
-        "  --greedy N             tokens generated per prompt (default 32); end tokens do not stop it\n"
+        "  --prompt-ids NAME=FILE@U  the same, but the forced run feeds its tokens in calls of U (n_batch = n_ubatch\n"
+        "                         = U; 1 is token by token) instead of one ubatch\n"
+        "  --greedy N             tokens generated per prompt (default 32); end tokens do not stop it; 0: no greedy\n"
+        "                         run, the forced run on the ids alone\n"
+        "  --dump-pos LIST        comma list of forced-run positions: the forced run is repeated with the eval\n"
+        "                         callback (its logits must not move) and the tensors of --intermediates (compact\n"
+        "                         when not given, plus the router logits) are kept for these positions only, in\n"
+        "                         DIR/NAME.dump.q4o: one record per tensor name, dims [positions, ...]\n"
         "  --free                 skip the check of the fixed prompt ids (--tokenize on another vocabulary)\n"
         "options:\n"
         "  --runs LIST            comma list of batch,decode,chunked,seq2,mtp,state (default: all; mtp is skipped\n"
@@ -329,6 +341,10 @@ settings parse_args(int argc, char ** argv) {
             s.free = true;
         } else if (a == "--greedy") {
             s.greedy = parse_int(value(i), "token count");
+        } else if (a == "--dump-pos") {
+            for (const auto & p : split_list(value(i))) {
+                s.dump_pos.push_back(parse_int(p, "dump position"));
+            }
         } else if (a == "--verbose") {
             g_verbose = true;
         } else if (a == "--help" || a == "-h") {
@@ -356,8 +372,21 @@ settings parse_args(int argc, char ** argv) {
     if (s.threads < 1) {
         fail("--threads must be at least 1");
     }
-    if (!s.prompt_ids.empty() && (s.out.empty() || s.smoke || s.greedy < 1)) {
-        fail("--prompt-ids needs --out, no --smoke, and --greedy of at least 1");
+    if (!s.prompt_ids.empty() && (s.out.empty() || s.smoke || s.greedy < 0)) {
+        fail("--prompt-ids needs --out, no --smoke, and --greedy of at least 0");
+    }
+    if (!s.dump_pos.empty()) {
+        if (s.prompt_ids.empty()) {
+            fail("--dump-pos needs --prompt-ids");
+        }
+        std::sort(s.dump_pos.begin(), s.dump_pos.end());
+        s.dump_pos.erase(std::unique(s.dump_pos.begin(), s.dump_pos.end()), s.dump_pos.end());
+        if (s.dump_pos.front() < 0) {
+            fail("dump position %d is negative", s.dump_pos.front());
+        }
+        if (s.intermediates == "none") {
+            s.intermediates = "compact";
+        }
     }
     for (int p : s.probes) {
         if (p < 0 || p >= (int) k_prompt.size()) {
@@ -413,12 +442,21 @@ struct collector {
     std::vector<q4o::record>  items;    // in evaluation order, names not yet made unique
     std::set<std::string>     skipped;  // graph names left out, with the reason
 
+    // --dump-pos (free prompts): only the tokens `keep` (indices into the ubatch of the current call, which has
+    // call_tokens tokens) are kept, from tensors whose outermost dimension is the token axis (a 1-token call is kept
+    // whole); no tensor is asked for while `active` is false
+    bool             slice       = false;
+    bool             active      = true;
+    int64_t          call_tokens = 0;
+    std::vector<int> keep;
+
     bool wants(const ggml_tensor * t) {
-        if (!is_graph_name(t->name)) {
+        if (!active || !is_graph_name(t->name)) {
             return false;
         }
         const std::string base = base_name(t->name);
-        if (mode == "compact" && !k_compact_rows.count(base) && !k_compact_probe.count(base)) {
+        if (mode == "compact" && !k_compact_rows.count(base) && !k_compact_probe.count(base) &&
+            !(slice && k_free_extra.count(base))) {
             return false;
         }
         if (t->op == GGML_OP_RMS_NORM) {
@@ -436,26 +474,21 @@ struct collector {
             skipped.insert(std::string(t->name) + " (not in host memory)");
             return false;
         }
+        if (slice && call_tokens > 1 && t->ne[ggml_n_dims(t) - 1] != call_tokens) {
+            skipped.insert(std::string(t->name) + " (token axis is not the outermost)");
+            return false;
+        }
         return true;
     }
 
-    void take(const ggml_tensor * t) {
-        q4o::record r;
-        r.name = t->name;
-        const int nd = ggml_n_dims(t);
-        for (int i = nd - 1; i >= 0; --i) {
-            r.dims.push_back((uint64_t) t->ne[i]);
-        }
-        r.type = t->type == GGML_TYPE_I32 ? q4o::dtype::i32 : q4o::dtype::f32;
-        r.data.resize((size_t) ggml_nelements(t) * 4);
-
-        // element by element through the strides: views (ffn_moe_topk, hc_inject, ...) are not contiguous
+    // the elements with lo[d] <= i_d < hi[d], element by element through the strides (views such as ffn_moe_topk
+    // and hc_inject are not contiguous), as 4-byte F32 (F16 widened) or I32 values
+    static void copy_elems(const ggml_tensor * t, const int64_t lo[4], const int64_t hi[4], unsigned char *& dst) {
         const char * base = (const char *) t->data;
-        unsigned char * dst = r.data.data();
-        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
-            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
-                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
-                    for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+        for (int64_t i3 = lo[3]; i3 < hi[3]; ++i3) {
+            for (int64_t i2 = lo[2]; i2 < hi[2]; ++i2) {
+                for (int64_t i1 = lo[1]; i1 < hi[1]; ++i1) {
+                    for (int64_t i0 = lo[0]; i0 < hi[0]; ++i0) {
                         const char * p = base + i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3];
                         if (t->type == GGML_TYPE_F16) {
                             ggml_fp16_t h;
@@ -468,6 +501,43 @@ struct collector {
                         dst += 4;
                     }
                 }
+            }
+        }
+    }
+
+    void take(const ggml_tensor * t) {
+        q4o::record r;
+        r.name = t->name;
+        r.type = t->type == GGML_TYPE_I32 ? q4o::dtype::i32 : q4o::dtype::f32;
+        const int nd = ggml_n_dims(t);
+        const int64_t lo[4] = { 0, 0, 0, 0 };
+        const int64_t hi[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+        if (!slice) {
+            for (int i = nd - 1; i >= 0; --i) {
+                r.dims.push_back((uint64_t) t->ne[i]);
+            }
+            r.data.resize((size_t) ggml_nelements(t) * 4);
+            unsigned char * dst = r.data.data();
+            copy_elems(t, lo, hi, dst);
+        } else {
+            // [kept tokens, inner dims...]: the token axis is dimension nd - 1, or the whole tensor for one token
+            const bool one = call_tokens == 1;
+            const int  td  = one ? nd : nd - 1;
+            r.dims.push_back((uint64_t) keep.size());
+            for (int i = td - 1; i >= 0; --i) {
+                r.dims.push_back((uint64_t) t->ne[i]);
+            }
+            const int64_t row = one ? ggml_nelements(t) : ggml_nelements(t) / t->ne[td];
+            r.data.resize((size_t) row * keep.size() * 4);
+            unsigned char * dst = r.data.data();
+            for (int k : keep) {
+                int64_t l[4] = { lo[0], lo[1], lo[2], lo[3] };
+                int64_t h[4] = { hi[0], hi[1], hi[2], hi[3] };
+                if (!one) {
+                    l[td] = k;
+                    h[td] = k + 1;
+                }
+                copy_elems(t, l, h, dst);
             }
         }
         items.push_back(std::move(r));
@@ -1153,6 +1223,7 @@ std::string json_str(const std::string & s);  // below, with the tokenizer cases
 struct free_prompt {
     std::string              name;
     std::vector<llama_token> ids;
+    int                      ubatch = 0;  // tokens per call of the forced run (NAME=FILE@U); 0: all in one ubatch
 };
 
 free_prompt read_free_prompt(const std::string & arg) {
@@ -1167,7 +1238,17 @@ free_prompt read_free_prompt(const std::string & arg) {
             fail("prompt name '%s': letters, digits, '_' and '-' only", p.name.c_str());
         }
     }
-    const std::string path = arg.substr(eq + 1);
+    std::string path = arg.substr(eq + 1);
+    // a trailing "@U" (digits only) sets the forced run's tokens per call
+    const size_t at = path.rfind('@');
+    if (at != std::string::npos && at > 0 && at + 1 < path.size() &&
+        path.find_first_not_of("0123456789", at + 1) == std::string::npos) {
+        p.ubatch = parse_int(path.substr(at + 1), "tokens per call");
+        if (p.ubatch < 1) {
+            fail("--prompt-ids %s: the tokens per call must be at least 1", arg.c_str());
+        }
+        path.resize(at);
+    }
     std::FILE * fp = std::fopen(path.c_str(), "rb");
     if (fp == nullptr) {
         fail("cannot read '%s'", path.c_str());
@@ -1221,8 +1302,125 @@ double seconds_since(const std::chrono::steady_clock::time_point & t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// eval-callback tensors of a forced run at the --dump-pos positions, gathered over the calls of the run
+struct free_dump {
+    std::vector<int>         pos;    // the positions kept, ascending
+    std::vector<std::string> order;  // tensor names in the order they were first seen
+    std::map<std::string, std::map<int, q4o::record>> rows;  // name -> position -> its row, dims [1, inner...]
+    std::set<std::string>    skipped;
+
+    // the records of one call, whose kept tokens (in order) are the positions call_pos
+    void add_call(collector & col, const std::vector<int> & call_pos) {
+        col.make_names_unique();
+        for (auto & r : col.items) {
+            const size_t row = r.data.size() / call_pos.size();
+            if (!rows.count(r.name)) {
+                order.push_back(r.name);
+            }
+            for (size_t k = 0; k < call_pos.size(); ++k) {
+                q4o::record one;
+                one.name    = r.name;
+                one.type    = r.type;
+                one.dims    = r.dims;
+                one.dims[0] = 1;
+                one.data.assign(r.data.begin() + (ptrdiff_t) (k * row), r.data.begin() + (ptrdiff_t) ((k + 1) * row));
+                rows[r.name][call_pos[k]] = std::move(one);
+            }
+        }
+        col.items.clear();
+        skipped.insert(col.skipped.begin(), col.skipped.end());
+        col.skipped.clear();
+    }
+
+    // one record per name, dims [positions, inner...]; the inner dims are flattened where the calls disagree on
+    // them (a 1-token call drops trailing dims of size 1)
+    void write_to(q4o::file & f) const {
+        for (const auto & name : order) {
+            const auto & by_pos = rows.at(name);
+            if (by_pos.size() != pos.size()) {
+                std::printf("  dump: %s is missing at %zu of %zu positions, not written\n", name.c_str(),
+                            pos.size() - by_pos.size(), pos.size());
+                continue;
+            }
+            const q4o::record & first = by_pos.begin()->second;
+            bool same = true, same_n = true;
+            for (const auto & kv : by_pos) {
+                same   = same && kv.second.dims == first.dims && kv.second.type == first.type;
+                same_n = same_n && kv.second.data.size() == first.data.size() && kv.second.type == first.type;
+            }
+            if (!same_n) {
+                std::printf("  dump: %s has rows of different sizes, not written\n", name.c_str());
+                continue;
+            }
+            q4o::record r;
+            r.name = name;
+            r.type = first.type;
+            r.dims = same ? first.dims : std::vector<uint64_t>{ 1, first.numel() };
+            r.dims[0] = u64(pos.size());
+            for (int p : pos) {
+                const auto & d = by_pos.at(p).data;
+                r.data.insert(r.data.end(), d.begin(), d.end());
+            }
+            f.records.push_back(std::move(r));
+        }
+    }
+};
+
+// The forced run: the T tokens of `all` in calls of `ub` tokens (n_batch = n_ubatch = ub), logits at every position,
+// returned as T rows of n_vocab. With fd, the eval-callback tensors at fd->pos are gathered into it. f, when given,
+// receives the context settings (cfg.*).
+std::vector<float> forced_logits(const settings & s, llama_model * m, const std::vector<llama_token> & all, int ub,
+                                 free_dump * fd, std::vector<int32_t> & sizes, q4o::file * f) {
+    const int nv = n_vocab_of(m);
+    const int T  = (int) all.size();
+    collector col;
+    col.mode  = s.intermediates;
+    col.slice = true;
+    llama_context * ctx = make_ctx(m, s, (uint32_t) ub, 1, LLAMA_CONTEXT_TYPE_DEFAULT, fd ? &col : nullptr, nullptr);
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+    std::vector<float> logits((size_t) T * (size_t) nv);
+    sizes.clear();
+    for (int i0 = 0; i0 < T; i0 += ub) {
+        const int n = std::min(ub, T - i0);
+        std::vector<entry> es;
+        for (int i = i0; i < i0 + n; ++i) {
+            es.push_back({ all[(size_t) i], i, 0, true, nullptr });
+        }
+        std::vector<int> call_pos;
+        if (fd) {
+            col.keep.clear();
+            for (int q : fd->pos) {
+                if (q >= i0 && q < i0 + n) {
+                    col.keep.push_back(q - i0);
+                    call_pos.push_back(q);
+                }
+            }
+            col.active      = !col.keep.empty();
+            col.call_tokens = n;
+        }
+        const auto idx = process(ctx, b, es, 0);
+        for (int i = 0; i < n; ++i) {
+            const float * l = llama_get_logits_ith(ctx, idx[(size_t) i]);
+            if (l == nullptr) {
+                fail("forced: no logits at position %d", i0 + i);
+            }
+            std::copy(l, l + nv, logits.begin() + (ptrdiff_t) ((size_t) (i0 + i) * (size_t) nv));
+        }
+        sizes.push_back(n);
+        if (fd && col.active) {
+            fd->add_call(col, call_pos);
+        }
+    }
+    if (f) {
+        add_cfg(*f, s, ctx, (uint32_t) ub, 1);
+    }
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    return logits;
+}
+
 // P prompt tokens, N = s.greedy generated ones, T = P + N. Contexts have n_batch = n_ubatch = T, so the prompt (greedy
-// run) and all T tokens (forced run) are one ubatch each.
+// run) and all T tokens (forced run) are one ubatch each, unless NAME=FILE@U splits the forced run into calls of U.
 void run_free(const settings & s, llama_model * m, const free_prompt & p) {
     const llama_vocab * vocab = llama_model_get_vocab(m);
     const int nv = n_vocab_of(m);
@@ -1238,16 +1436,20 @@ void run_free(const settings & s, llama_model * m, const free_prompt & p) {
         fail("%s: %d prompt + %d generated tokens do not fit --n-ctx %u", p.name.c_str(), P, N, s.n_ctx);
     }
     const uint32_t cap = (uint32_t) T;
+    const int      ub  = p.ubatch > 0 ? std::min(p.ubatch, T) : T;
     const std::filesystem::path dir = std::filesystem::path(s.out) / p.name;
     std::filesystem::create_directories(dir);
     std::printf("%s: %d prompt tokens, %d greedy tokens\n", p.name.c_str(), P, N);
+    if (ub != T) {
+        std::printf("  forced run in calls of %d tokens\n", ub);
+    }
 
     // 1. greedy, as llama-simple does it: the prompt in one call with logits at its last token, then one token per
     //    call; row k (position P-1+k) chooses continuation token k by argmax (the first index of the maximum)
     std::vector<llama_token> cont;
     std::vector<float> greedy_rows;
     std::vector<int32_t> g_sizes, g_pos;
-    {
+    if (N > 0) {
         const auto t0 = std::chrono::steady_clock::now();
         llama_context * ctx = make_ctx(m, s, cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
         llama_batch_ext * b = llama_batch_ext_init(ctx);
@@ -1289,26 +1491,20 @@ void run_free(const settings & s, llama_model * m, const free_prompt & p) {
         std::printf("\n  greedy text: %s\n", json_str(text).c_str());
     }
 
-    // 2. forced: prompt + continuation in one call, logits at every position
+    // 2. forced: prompt + continuation in one call (or in calls of ub tokens), logits at every position
     std::vector<llama_token> all = p.ids;
     all.insert(all.end(), cont.begin(), cont.end());
     q4o::file f;
+    std::vector<float> logits;
+    std::vector<int32_t> sizes;
     {
         const auto t0 = std::chrono::steady_clock::now();
-        llama_context * ctx = make_ctx(m, s, cap, 1, LLAMA_CONTEXT_TYPE_DEFAULT, nullptr, nullptr);
-        llama_batch_ext * b = llama_batch_ext_init(ctx);
-        std::vector<entry> es;
-        for (int i = 0; i < T; ++i) {
-            es.push_back({ all[(size_t) i], i, 0, true, nullptr });
-        }
-        const auto idx = process(ctx, b, es, 0);
+        q4o::file cfg;
+        logits = forced_logits(s, m, all, ub, nullptr, sizes, &cfg);
         double max_diff = 0.0;
         int top1_same = 0;
         for (int i = 0; i < T; ++i) {
-            const float * l = llama_get_logits_ith(ctx, idx[(size_t) i]);
-            if (l == nullptr) {
-                fail("%s: forced: no logits at position %d", p.name.c_str(), i);
-            }
+            const float * l = logits.data() + (size_t) i * nv;
             for (int v = 0; v < nv; ++v) {
                 if (!std::isfinite(l[v])) {
                     fail("%s: forced: non-finite logit at position %d", p.name.c_str(), i);
@@ -1331,17 +1527,54 @@ void run_free(const settings & s, llama_model * m, const free_prompt & p) {
         f.add_i32("continuation", { u64(N) }, cont);
         f.add_i32("tokens", { u64(T) }, all);
         f.add_i32("positions", { u64(T) }, iota_i32(T));
-        f.add_i32("process_sizes", { 1 }, std::vector<int32_t>{ T });
+        f.add_i32("process_sizes", { u64(sizes.size()) }, sizes);
         f.add_i32("logit_positions", { u64(T) }, iota_i32(T));
         f.add_i32("greedy_process_sizes", { u64(g_sizes.size()) }, g_sizes);
         f.add_i32("greedy_logit_positions", { u64(g_pos.size()) }, g_pos);
         add_scalar(f, "n_vocab", nv);
-        add_cfg(f, s, ctx, cap, 1);
-        llama_batch_ext_free(b);
-        llama_free(ctx);
+        for (auto & r : cfg.records) {
+            f.records.push_back(std::move(r));
+        }
     }
     q4o::write((std::filesystem::path(s.out) / (p.name + ".q4o")).string(), f);
     std::printf("  wrote %s.q4o and %d + %d rows of %d floats in %s\n", p.name.c_str(), T, N, nv, dir.string().c_str());
+
+    // 3. --dump-pos: the forced run again with the eval callback; its logits must be those of step 2 bit for bit
+    if (!s.dump_pos.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        free_dump fd;
+        for (int q : s.dump_pos) {
+            if (q < T) {
+                fd.pos.push_back(q);
+            }
+        }
+        if (fd.pos.empty()) {
+            std::printf("  dump: no --dump-pos position below %d\n", T);
+            return;
+        }
+        std::vector<int32_t> sizes_cb;
+        const std::vector<float> logits_cb = forced_logits(s, m, all, ub, &fd, sizes_cb, nullptr);
+        const double d = max_abs_diff(logits_cb, logits);
+        bool same_bits = logits_cb.size() == logits.size() &&
+                         std::memcmp(logits_cb.data(), logits.data(), logits.size() * sizeof(float)) == 0;
+        std::printf("  dump: %.1f s; eval callback on vs off: logits %s (max |diff| %.3g)\n", seconds_since(t0),
+                    same_bits ? "bit-identical" : "DIFFER", d);
+        if (!same_bits) {
+            fail("%s: the eval callback changed the forced logits (max diff %.3g)", p.name.c_str(), d);
+        }
+        for (const auto & n : fd.skipped) {
+            std::printf("  dump: not recorded: %s\n", n.c_str());
+        }
+        q4o::file df;
+        std::vector<int32_t> pp(fd.pos.begin(), fd.pos.end());
+        df.add_i32("dump_positions", { u64(pp.size()) }, pp);
+        df.add_i32("tokens", { u64(T) }, all);
+        df.add_i32("process_sizes", { u64(sizes.size()) }, sizes);
+        fd.write_to(df);
+        const std::string path = (std::filesystem::path(s.out) / (p.name + ".dump.q4o")).string();
+        q4o::write(path, df);
+        std::printf("  wrote %s (%zu records)\n", path.c_str(), df.records.size());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

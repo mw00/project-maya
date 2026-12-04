@@ -16,12 +16,26 @@
 #   batching  llama.cpp against itself: the chat prompt again, alone and with its continuation, one greedy token
 #             each, so that the same positions exist at 4 ubatch sizes (FULL/batching/; summarized by pack)
 #   eog       q4_oracle --tokenize --free: the end set (llama_vocab_is_eog over every id) and the tokenizer cases
+#   tiled_off the forced runs again with GGML_CPU_TILED_MM=0 (ggml-cpu's tiled matmul off), on the committed tokens
+#             (`tokens` of NAME.q4o here; in `all`, those of this run's FULL/NAME.q4o, which `pack` commits next), no
+#             greedy run: FULL/tiled_off/NAME/forced_PPPP.f32; also the chat tokens in
+#             calls of 16 (chat_u16) and one at a time (chat_u1). With the tiled path off llama.cpp's rows do not
+#             depend on how the tokens are batched (calls of 2 or more tokens), which `pack` checks on chat_u16 bit
+#             for bit. Then the same forced runs with the tiled path on, on this machine (FULL/tiled_off/on/): the
+#             rows depend on the CPU's kernels, and the tiled-on rows of `run` may come from another machine.
+#             --dump-pos LIST also keeps the named activations at those positions (FULL/tiled_off/NAME.dump.q4o and
+#             FULL/tiled_off/on/NAME.dump.q4o, for trace.py)
 #   pack      NAME.q4o here (ids, top-64 ids and logits, logsumexp, max and min of every row), manifest.json here
-#             (files, commands, settings, per-row sha256, the batching summary), FULL/manifest.json (position -> file)
-#   all       prompts, tokenize, run, batching, eog, pack
+#             (files, commands, settings, per-row sha256, the batching summary), FULL/manifest.json (position -> file);
+#             then pack_tiled_off when FULL/tiled_off is there
+#   pack_tiled_off
+#             tiled_off/NAME.q4o here (the same records for the tiled-off rows, cfg.tiled_mm = 0), the "tiled_off"
+#             section of manifest.json (rows, sha256, the batching checks), FULL/tiled_off/manifest.json; the
+#             tiled-on files are left as they are
+#   all       prompts, tokenize, run, batching, eog, tiled_off, pack
 #   verify    FULL against manifest.json: every row file present with the recorded sha256 (no llama.cpp needed)
 #
-# usage: make_real_oracle.py STEP --model PART1.gguf --llama-dir DIR --oracle BIN --full DIR
+# usage: make_real_oracle.py STEP --model PART1.gguf --llama-dir DIR --oracle BIN --full DIR [--dump-pos LIST]
 #   (--model defaults to $MAYA_TEST_Q4_REAL, --llama-dir to $LLAMA_DIR)
 # README.md (this directory) has the full recipe. The full vectors (FULL) are about 1 MB per row and never go into
 # the repository; manifest.json records the commands with $MODEL, $LLAMA_DIR, $ORACLE and $FULL for the local paths.
@@ -307,6 +321,48 @@ def step_batching(a):
     sys.stdout.write(out.decode("utf-8", "replace"))
 
 
+# llama.cpp with ggml-cpu's tiled matmul off: the forced runs of `run` again (same tokens, no greedy run), plus the chat
+# tokens in calls of 16 and of 1
+TILED_OFF = "tiled_off"
+TILED_OFF_EXTRA = (("chat_u16", "chat", 16), ("chat_u1", "chat", 1))
+
+
+def tiled_off_cmd(a, on=False):
+    """the tiled-off runs (FULL/tiled_off), or with on=True the tiled-on runs of the same tokens (FULL/tiled_off/on)"""
+    d = os.path.join(a.full, TILED_OFF)
+    cmd = [a.oracle, "--model", a.model, "--out", os.path.join(d, "on") if on else d, "--greedy", "0", "--threads",
+           str(THREADS), "--n-ctx", str(N_CTX), "--verbose"]
+    for p in PROMPTS:
+        cmd += ["--prompt-ids", "%s=%s" % (p["name"], os.path.join(d, "ids", p["name"] + ".ids"))]
+    for name, src, ub in ([] if on else TILED_OFF_EXTRA):
+        cmd += ["--prompt-ids", "%s=%s@%d" % (name, os.path.join(d, "ids", src + ".ids"), ub)]
+    if getattr(a, "dump_pos", None):
+        cmd += ["--dump-pos", a.dump_pos]
+    return cmd
+
+
+def step_tiled_off(a, src=None):
+    """The committed tokens (NAME.q4o here; in `all`, src=FULL: this run's tokens, which `pack` then commits) with the
+    tiled matmul off, and again with it on, on this machine: the rows depend on the CPU's kernels, so the tiled-on
+    rows of FULL (made by `run`, maybe elsewhere) are not used."""
+    check_model_files(a)
+    d = os.path.join(a.full, TILED_OFF, "ids")
+    os.makedirs(d, exist_ok=True)
+    for p in PROMPTS:
+        q = q4oracle.read(os.path.join(src or HERE, p["name"] + ".q4o"))
+        with open(os.path.join(d, p["name"] + ".ids"), "w") as f:
+            f.write(json.dumps([int(x) for x in q["tokens"].array()]) + "\n")
+    for on in (False, True):
+        out_dir = os.path.join(a.full, TILED_OFF, "on") if on else os.path.join(a.full, TILED_OFF)
+        os.makedirs(out_dir, exist_ok=True)
+        env = dict(os.environ)
+        env["GGML_CPU_TILED_MM"] = "1" if on else "0"
+        out = run_cmd(tiled_off_cmd(a, on), log=os.path.join(out_dir, "oracle.log"), env=env)
+        with open(os.path.join(out_dir, "oracle.out"), "wb") as f:
+            f.write(out)
+        sys.stdout.write(out.decode("utf-8", "replace"))
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # pack
 
@@ -491,6 +547,9 @@ def step_pack(a):
     template, texts = prompt_texts(a.model)
     vocab = Vocab(a.model)
     out_lines = open(os.path.join(a.full, "oracle.out"), encoding="utf-8", errors="replace").read().splitlines()
+    tiled_off_section = None
+    if os.path.isfile(os.path.join(HERE, "manifest.json")):
+        tiled_off_section = json.load(open(os.path.join(HERE, "manifest.json"), encoding="utf-8")).get("tiled_off")
     system_line = next((l[len("system: "):] for l in out_lines if l.startswith("system: ")), None)
     model_line = next((l for l in out_lines if l.startswith("model: ")), None)
     timings = [l.strip() for l in out_lines if re.match(r"\s+(greedy|forced):", l) or l.startswith("model loaded")]
@@ -633,6 +692,8 @@ def step_pack(a):
         manifest["eog"] = {"ids": tj["eog_ids"], "texts": [e["text"] for e in eog["eog_tokens"]]}
         say("eog: %s" % ", ".join("%d %s" % (e["id"], e["text"]) for e in eog["eog_tokens"]))
 
+    if tiled_off_section is not None:
+        manifest["tiled_off"] = tiled_off_section  # kept until pack_tiled_off below writes it again
     with open(os.path.join(HERE, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
         f.write("\n")
@@ -642,44 +703,186 @@ def step_pack(a):
     total = sum(os.path.getsize(os.path.join(HERE, n)) for n in os.listdir(HERE)
                 if os.path.isfile(os.path.join(HERE, n)))
     say("wrote %s (%d bytes in the directory)" % (HERE, total))
+    if os.path.isfile(os.path.join(a.full, TILED_OFF, "oracle.out")):
+        step_pack_tiled_off(a)
+
+
+def step_pack_tiled_off(a):
+    """tiled_off/NAME.q4o here and the "tiled_off" section of manifest.json, from FULL/tiled_off (step tiled_off)."""
+    import numpy as np
+
+    d = os.path.join(a.full, TILED_OFF)
+    if not os.path.isfile(os.path.join(d, "oracle.out")):
+        die("no %s: run the tiled_off step first" % os.path.join(d, "oracle.out"))
+    out_lines = open(os.path.join(d, "oracle.out"), encoding="utf-8", errors="replace").read().splitlines()
+    tiled = next((l.strip() for l in out_lines if "GGML_CPU_TILED_MM" in l), "")
+    if not re.search(r"GGML_CPU_TILED_MM\D*0\b", tiled):
+        die("%s/oracle.out does not show GGML_CPU_TILED_MM=0 (%r)" % (d, tiled))
+    out_dir = os.path.join(HERE, TILED_OFF)
+    os.makedirs(out_dir, exist_ok=True)
+    man_path = os.path.join(HERE, "manifest.json")
+    manifest = json.load(open(man_path, encoding="utf-8"))
+
+    def row(*p):
+        return np.fromfile(os.path.join(a.full, *p), dtype="<f4")
+
+    def summary(rs, margins):
+        return {"rows": len(rs), "identical": sum(r["identical"] for r in rs),
+                "max_abs": max(r["max_abs"] for r in rs), "max_rel": max(r["max_rel"] for r in rs),
+                "rms_rel_max": max(r["rms_rel"] for r in rs),
+                "rms_rel_median": float(np.median([r["rms_rel"] for r in rs])),
+                "kl_max": max(r["kl"] for r in rs), "kl_mean": float(np.mean([r["kl"] for r in rs])),
+                "same_top1": sum(r["same_top1"] for r in rs),
+                "top1_flips": [{"pos": i, "margin": margins[i]} for i, r in enumerate(rs) if not r["same_top1"]],
+                "kl_by_position": [round(r["kl"], 6) for r in rs]}
+
+    section = {
+        "about": "the forced rows again with ggml-cpu's tiled matmul off (GGML_CPU_TILED_MM=0), on the same tokens "
+                 "(prompt + the tiled-on greedy continuation), no greedy run: tiled_off/NAME.q4o (README.md, "
+                 "'Two golden sets')",
+        "GGML_CPU_TILED_MM": "0: off (ggml/src/ggml-cpu/tiled/tiled.cpp:572-581); the activations are still "
+                             "rounded to Q8_K / Q8_0 / BF16, only the summation order of the products changes",
+        "oracle_line": tiled,
+        "system": next((l[len("system: "):] for l in out_lines if l.startswith("system: ")), None),
+        "host": {"machine": platform.machine(), "cpus": os.cpu_count()},
+        "made": datetime.date.today().isoformat(),
+        "settings": "as the tiled-on set (manifest.json 'settings'), except GGML_CPU_TILED_MM and the greedy run",
+        "command": ["GGML_CPU_TILED_MM=0"] + portable_cmd(tiled_off_cmd(argparse.Namespace(
+            **dict(vars(a), dump_pos=None))), a),
+        "command_tiled_on": ["GGML_CPU_TILED_MM=1"] + portable_cmd(tiled_off_cmd(argparse.Namespace(
+            **dict(vars(a), dump_pos=None)), True), a),
+        "against_tiled_on": "llama.cpp with the tiled matmul on, the same tokens, on the same machine "
+                            "(FULL/tiled_off/on): the rows depend on the CPU's kernels, so the committed tiled-on "
+                            "rows are only the same when this machine has the kernels of the one that made them "
+                            "(tiled_on_rows_reproduced counts the rows of FULL/tiled_off/on with their sha256)",
+        "timings": [l.strip() for l in out_lines if re.match(r"\s+forced:", l) or l.startswith("model loaded")],
+        "prompts": [],
+    }
+    full_manifest = {"about": "position -> file of the tiled-off full f32 logits rows (raw little-endian float32, "
+                              "n_vocab values each), relative to FULL; written by make_real_oracle.py "
+                              "pack_tiled_off", "rows": {}}
+    margins_of = {}
+    for p in PROMPTS:
+        name = p["name"]
+        on = q4oracle.read(os.path.join(HERE, name + ".q4o"))
+        meta = q4oracle.read(os.path.join(d, name + ".q4o"))
+        toks = [int(x) for x in meta["tokens"].array()]
+        if toks != [int(x) for x in on["tokens"].array()]:
+            die("tiled_off: the tokens of %s are not those of the tiled-on golden" % name)
+        nv = int(meta["n_vocab"].array())
+        T = len(toks)
+        rows = [row_stats(os.path.join(d, name, "forced_%04d.f32" % i), nv, np) for i in range(T)]
+        rec = {"prompt_tokens": on["prompt_tokens"], "continuation": on["continuation"]}
+        for k in ("tokens", "positions", "process_sizes", "logit_positions", "n_vocab"):
+            rec[k] = meta[k]
+        rec["topk_ids"] = np.stack([r["topk_ids"] for r in rows]).astype(np.int32)
+        rec["topk_logits"] = np.stack([r["topk_logits"] for r in rows]).astype(np.float32)
+        rec["logsumexp"] = np.array([r["logsumexp"] for r in rows], dtype=np.float32)
+        rec["logit_max"] = np.array([r["max"] for r in rows], dtype=np.float32)
+        rec["logit_min"] = np.array([r["min"] for r in rows], dtype=np.float32)
+        rec.update({k: v for k, v in meta.items() if k.startswith("cfg.")})
+        rec["cfg.tiled_mm"] = q4oracle.Record("cfg.tiled_mm", "i32", [], [0])
+        q4oracle.write(os.path.join(out_dir, name + ".q4o"), rec)
+
+        margins = [float(r["topk_logits"][0] - r["topk_logits"][1]) for r in rows]
+        margins_of[name] = margins
+        against_on = [row_diff(row(TILED_OFF, "on", name, "forced_%04d.f32" % i),
+                               row(TILED_OFF, name, "forced_%04d.f32" % i), np) for i in range(T)]
+        on_sha = [r["sha256"] for r in next(q for q in manifest["prompts"] if q["name"] == name)["rows"]]
+        reproduced = sum(sha256_file(os.path.join(d, "on", name, "forced_%04d.f32" % i)) == on_sha[i]
+                         for i in range(T))
+        entry = {
+            "name": name,
+            "n_tokens": T,
+            "process_sizes": [int(x) for x in meta["process_sizes"].array()],
+            "rows": [{"pos": i, "file": "%s/%s/forced_%04d.f32" % (TILED_OFF, name, i), "sha256": r["sha256"],
+                      "logsumexp": r["logsumexp"], "max": r["max"], "min": r["min"],
+                      "top1": int(r["topk_ids"][0]), "margin": margins[i]} for i, r in enumerate(rows)],
+            "against_tiled_on": summary(against_on, margins),
+            "tiled_on_rows_reproduced": reproduced,
+        }
+        section["prompts"].append(entry)
+        for r in entry["rows"]:
+            full_manifest["rows"][r["file"]] = {"prompt": name, "pos": r["pos"], "sha256": r["sha256"]}
+        s = entry["against_tiled_on"]
+        say("tiled_off %s: %d rows; against the tiled-on rows of this machine: rms rel max %.3g median %.3g, KL max "
+            "%.3g mean %.3g, top-1 %d/%d; %d of its tiled-on rows are the committed ones" % (
+                name, T, s["rms_rel_max"], s["rms_rel_median"], s["kl_max"], s["kl_mean"], s["same_top1"], T,
+                reproduced))
+
+    # llama.cpp against itself with the tiled path off: the chat tokens in calls of 16 and of 1
+    T = len(margins_of["chat"])
+    batching = {}
+    for name, src, ub in TILED_OFF_EXTRA:
+        rs = [row_diff(row(TILED_OFF, src, "forced_%04d.f32" % i), row(TILED_OFF, name, "forced_%04d.f32" % i), np)
+              for i in range(T)]
+        # the positions computed in calls of 2 tokens or more (llamafile's sgemm skips a 1-token call)
+        sizes = [int(x) for x in q4oracle.read(os.path.join(d, name + ".q4o"))["process_sizes"].array()]
+        multi = [i for c, n in enumerate(sizes) for i in range(sum(sizes[:c]), sum(sizes[:c]) + n) if n >= 2]
+        batching[name] = dict(summary(rs, margins_of[src]), what="%s tokens in calls of %d against one call of %d"
+                              % (src, ub, T), process_sizes=sizes, positions_in_calls_of_2_or_more=len(multi),
+                              identical_in_calls_of_2_or_more=sum(rs[i]["identical"] for i in multi))
+        say("tiled_off %s: %d of %d rows bit-identical to one call (%d of the %d in calls of 2 or more tokens); rms "
+            "rel max %.3g, KL max %.3g mean %.3g, top-1 %d/%d" % (
+                name, batching[name]["identical"], T, batching[name]["identical_in_calls_of_2_or_more"], len(multi),
+                batching[name]["rms_rel_max"], batching[name]["kl_max"], batching[name]["kl_mean"],
+                batching[name]["same_top1"], T))
+    section["batching"] = batching
+    u16 = batching["chat_u16"]
+    if u16["identical_in_calls_of_2_or_more"] != u16["positions_in_calls_of_2_or_more"]:
+        say("WARNING: chat_u16 is not bit-identical to chat: the tiled-off rows depend on the batching")
+
+    manifest["tiled_off"] = section
+    with open(man_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(full_manifest, f, indent=1)
+        f.write("\n")
+    say("wrote %s and the tiled_off section of %s" % (out_dir, man_path))
 
 
 def step_verify(a):
     man = json.load(open(os.path.join(HERE, "manifest.json"), encoding="utf-8"))
     bad = n = 0
-    for p in man["prompts"]:
-        for r in p["rows"] + p["greedy_rows"]:
-            path = os.path.join(a.full, r["file"])
-            n += 1
-            if not os.path.isfile(path) or sha256_file(path) != r["sha256"]:
-                bad += 1
-                say("mismatch: %s" % r["file"])
+    files = [r for p in man["prompts"] for r in p["rows"] + p["greedy_rows"]]
+    files += [r for p in man.get("tiled_off", {}).get("prompts", []) for r in p["rows"]]
+    for r in files:
+        path = os.path.join(a.full, r["file"])
+        n += 1
+        if not os.path.isfile(path) or sha256_file(path) != r["sha256"]:
+            bad += 1
+            say("mismatch: %s" % r["file"])
     say("%d of %d row files match manifest.json" % (n - bad, n))
     return 1 if bad else 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="llama.cpp goldens of the real Qwen4 MoE file (README.md)")
-    ap.add_argument("step", choices=["prompts", "tokenize", "run", "batching", "eog", "pack", "all", "verify"])
+    ap.add_argument("step", choices=["prompts", "tokenize", "run", "batching", "eog", "tiled_off", "pack",
+                                     "pack_tiled_off", "all", "verify"])
     ap.add_argument("--model", default=os.environ.get("MAYA_TEST_Q4_REAL"),
                     help="part 1 of the split file (default: $MAYA_TEST_Q4_REAL)")
     ap.add_argument("--llama-dir", default=os.environ.get("LLAMA_DIR"),
                     help="llama.cpp checkout at c1ba741d with its CPU build in build-cpu (default: $LLAMA_DIR)")
     ap.add_argument("--oracle", default=os.path.join(REPO, "build", "qwen4-oracle", "q4_oracle"))
     ap.add_argument("--full", required=True, help="directory for the full logits rows (outside the repository)")
-    ap.add_argument("--skip-sha", action="store_true", help="run: do not re-hash the model parts")
+    ap.add_argument("--skip-sha", action="store_true", help="run, tiled_off: do not re-hash the model parts")
+    ap.add_argument("--dump-pos", help="tiled_off: also keep the named activations at these positions (comma list)")
     a = ap.parse_args(argv)
     if not a.model and a.step != "verify":
         die("--model (or MAYA_TEST_Q4_REAL) is needed")
-    if not a.llama_dir and a.step in ("tokenize", "pack", "all"):
+    if not a.llama_dir and a.step in ("tokenize", "pack", "pack_tiled_off", "all"):
         die("--llama-dir (or LLAMA_DIR) is needed")
     a.full = os.path.abspath(a.full)
     if os.path.commonpath([a.full, REPO]) == REPO:
         die("--full must be outside the repository")
     os.makedirs(a.full, exist_ok=True)
     steps = {"prompts": [step_prompts], "tokenize": [step_tokenize], "run": [step_run], "batching": [step_batching],
-             "eog": [step_eog], "pack": [step_pack],
-             "all": [step_prompts, step_tokenize, step_run, step_batching, step_eog, step_pack],
+             "eog": [step_eog], "tiled_off": [step_tiled_off], "pack": [step_pack],
+             "pack_tiled_off": [step_pack_tiled_off],
+             "all": [step_prompts, step_tokenize, step_run, step_batching, step_eog,
+                     lambda a: step_tiled_off(a, a.full), step_pack],
              "verify": [step_verify]}[a.step]
     rc = 0
     for s in steps:

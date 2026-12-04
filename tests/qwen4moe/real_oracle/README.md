@@ -35,8 +35,10 @@ attention, all 10 with QSA), MTP 1.
 | `manifest.json` | how it was made: the model parts and their sha256, the llama.cpp commit, the settings, every command, the chat template's sha256 and how it was rendered, the load-log summary, the timings; per prompt the text, ids, continuation and its text, and per row the sha256 of the full vector, logsumexp, max, min, top-1 and top-1/top-2 margin; `llama_cpp_batching` (below) |
 | `eog.json` | the end set: `llama_vocab_is_eog` over all 248,320 ids, the special ids llama.cpp reports, and every token whose attribute is not "normal" (33 control tokens, 243 unused ids) with its text, attribute and end flag |
 | `tokenize.json` | `q4_oracle --tokenize --free` on the real vocabulary: llama.cpp's ids, pieces and detokenization for the oracle's 102 tokenizer cases (the texts it also runs on the tiny vocabulary), special-token parsing on and off |
+| `tiled_off/NAME.q4o` | the same records for llama.cpp with ggml-cpu's tiled matmul off, on the same tokens, made on a second machine ("Two golden sets"); `manifest.json` `tiled_off` says how |
 | `make_real_oracle.py` | makes all of the above |
-| `compare.py`, `q4_real_forced.cpp` | the engine against these goldens |
+| `compare.py`, `q4_real_forced.cpp` | the engine against these goldens (the CTest `q4_real_oracle`) |
+| `trace.py` | layer-by-layer comparison of named activations at chosen positions ("Tracing a position") |
 
 ## The prompts
 
@@ -140,7 +142,8 @@ closer agreement than this spread. A bar for the engine has to be set against th
 
 ## The engine against these goldens
 
-`compare.py` builds `q4_real_forced.cpp` against `libq4_core.a`, runs `q4_ref` on each golden's `tokens` in one
+`compare.py` runs the driver `q4_real_forced.cpp` (the build's target `q4_real_forced`, `--driver`; or, with
+`--build`, compiled with `c++` against `libq4_core.a`), which runs `q4_ref` on each golden's `tokens` in one
 call (2 threads), and compares at every position and at the 32 continuation positions. Metrics: top-1 (counted
 where llama.cpp's margin is above 1e-3), rel64 (max |d| over the golden's 64 ids / max |l|), rms rel and rel over
 the full row (with `--full`), kl64 (KL of the distributions coarsened to the 64 ids plus one bucket), dlse. With
@@ -169,11 +172,106 @@ rel median 0.080 and KL mean 0.033, against 0.082 and 0.016 for llama.cpp with t
 top-1 difference is at a margin below 0.5, where llama.cpp itself flips between batchings. Not at every position: The largest single
 outliers are chat positions 5, 6 and 12 (prompt positions): rms rel 0.157, 0.105 and 0.254 and full KL 0.195,
 0.283 and 0.392, against 0.065, 0.056 and 0.120 and 0.024, 0.081 and 0.112 for llama.cpp's ubatch 65 against 66
-at the same positions; at position 5 the logsumexp differs by 2.96 (llama.cpp against itself: 0.78). Telling a
-real difference from amplified rounding there needs per-layer dumps (the expert choices first), which the
-real-file mode of the oracle does not write yet. llama.cpp's own tiled-on against tiled-off spread at positions 6
-and 12 is only KL 0.004 and 0.041 (rms rel 0.048 and 0.103), and at position 5 KL 0.022: the engine is 10 to 70
-times further away there, so these positions point to a real difference, which is being traced (plan 8.2).
+at the same positions; at position 5 the logsumexp differs by 2.96 (llama.cpp against itself: 0.78). The trace
+below explains them and every top-1 difference: none is an engine error. They come from the FP32 activations
+(llama.cpp rounds the inputs of every quantized product to Q8_K, Q8_0 or BF16; `ref_options::act_round` does the
+same) and from near-ties in the expert routing, which any rounding flips and 40 layers amplify. With llama.cpp's
+routing forced and the activations rounded, the engine is 4 to 17 times closer to llama.cpp than llama.cpp with
+the tiled matmul on is to itself with it off (full KL, mean and max per prompt, "Tracing a position").
+
+`compare.py` is the CTest `q4_real_oracle` (`tests/qwen4moe/CMakeLists.txt`): set `MAYA_TEST_Q4_REAL` to part 1 of
+the file and it runs the engine (FP32, one call, 2 threads, the build's `q4_real_forced`) against the tiled-on set,
+about 8 minutes; a file of another size than the one the goldens came from (`manifest.json` `model.parts[0]`, for
+example another quant) fails it; without the file CTest reports it skipped (compare.py prints "skipped (set
+MAYA_TEST_Q4_REAL=...)" and exits 77). It passes on the second machine of the next section.
+
+## Two golden sets
+
+ggml-cpu's tiled matmul makes llama.cpp's rows depend on which tokens share a ubatch (previous sections). The
+`tiled_off` step of `make_real_oracle.py` runs the committed tokens again with `GGML_CPU_TILED_MM=0`, forced runs
+only, and writes `tiled_off/NAME.q4o` and `manifest.json` `tiled_off`. With the tiled path off the rows do not
+depend on the batching: the chat tokens in calls of 16 give rows bit-identical to one call at all 64 positions
+computed in calls of 2 or more tokens (the 65th is a 1-token call, which llamafile's sgemm skips), so this set is
+the one to compare an engine with that runs in calls of any size (`compare.py --ubatch N` picks it).
+
+The rows also depend on the CPU's kernels. The tiled-off set was made on a second machine (80 threads, AVX-512
+without VNNI or AMX; `manifest.json` `tiled_off.system`), where llama.cpp's tiled-on rows reproduce none of the
+committed ones (0 of 287) and the multilingual greedy continuation differs from the committed one. So the step
+also runs the tiled-on forced runs there (`FULL/tiled_off/on/`), and `against_tiled_on` compares the two kernels on
+one machine: KL(tiled on || tiled off) max 0.405, 0.029 and 0.122 (mean 0.033, 0.003, 0.007), rms rel max 0.20,
+0.19 and 0.21, top-1 the same at 60/65, 108/108 and 110/114 positions (flips at margins 0.045 to 0.347). This is
+llama.cpp's own spread, the yardstick of the next section.
+
+## Tracing a position
+
+Both programs can keep the named activations of chosen positions of the forced run: the oracle with `--dump-pos
+LIST` (`make_real_oracle.py tiled_off --dump-pos LIST` passes it on; the eval callback leaves the logits
+bit-identical), the engine driver with `--dump-pos LIST --dump FILE`, in the same layout (`dump_positions`,
+`tokens`, `process_sizes`, then one record per tensor name, dims [positions, ...]). `trace.py REF --spread ...
+--engine ...` takes llama.cpp's tiled-off dump as the reference and its other runs (tiled on, one token per call)
+as its spread, and prints per engine and position the first tensor further from the reference than 10 times the
+spread, then per layer the block output and the routing: the experts that left and came into the top 8, with the
+router logits of both, the reference's and the engine's (`--detail L` lists every tensor of layer L). `q4_real_forced --force-routing
+DUMP` makes the engine take llama.cpp's experts from an oracle dump at every (layer, position) it holds
+(`ref_engine::set_moe_select`; with `--dump-pos` 0 to T-1 that is every token), so the routing and the arithmetic
+can be told apart.
+
+Full-softmax KL(tiled off || row), the tiled-off rows of the second machine as the reference (compare.py's
+direction; the other direction gives the 0.405, 0.029 and 0.122 of the previous section for the llama column's
+0.35, 0.029 and 0.13), at the positions where the top-1 differed or the KL stood out (fp32: the CTest's engine; act:
+`--act-round`; F: with llama.cpp's routing forced; llama: tiled on):
+
+| Prompt, position | fp32 | act | fp32 F | act F | llama |
+| --- | --- | --- | --- | --- | --- |
+| chat 5 | 0.014 | 0.022 | 0.0015 | 0.0004 | 0.098 |
+| chat 6 | 0.323 | 0.0075 | 0.011 | 0.0054 | 0.022 |
+| chat 7 | 0.330 | 2.84 | 0.637 | 0.021 | 0.235 |
+| chat 12 | 0.380 | 0.070 | 0.023 | 0.031 | 0.088 |
+| chat 13 | 0.225 | 0.161 | 0.052 | 0.055 | 0.349 |
+| chat 58 | 0.093 | 0.046 | 0.0071 | 0.0062 | 0.240 |
+| code 38 | 0.019 | 0.0040 | 0.0074 | 0.0006 | 0.012 |
+| multilingual 7 | 0.028 | 0.020 | 0.0028 | 0.0020 | 0.024 |
+| all chat, max / mean | 0.38 / 0.035 | 2.84 / 0.063 | 0.64 / 0.015 | 0.055 / 0.0038 | 0.35 / 0.029 |
+| all code, max / mean | 0.034 / 0.0030 | 0.024 / 0.0024 | 0.011 / 0.0011 | 0.0053 / 0.0006 | 0.029 / 0.0026 |
+| all multilingual, max / mean | 0.16 / 0.0092 | 0.074 / 0.0063 | 0.014 / 0.0019 | 0.0073 / 0.0012 | 0.13 / 0.0075 |
+
+- Act F, the engine with llama.cpp's activations rounding and routing: top-1 the same at 64/65, 107/108 and
+  113/114 positions. The three flips are at llama.cpp gaps (its top-1 over the engine's pick, here its top-2) of
+  0.114 (chat 11), 0.226 (code 12) and 0.078 (multilingual 68), which the engine has at -0.004, -0.006 and -0.063:
+  errors of 0.12, 0.23 and 0.14 on that gap, against 0.42, 0.061 and 0.29 for llama.cpp tiled on at the same
+  positions (it flips chat 11 too), with KL 0.0024, 0.0051 and 0.0027 against llama.cpp's 0.018, 0.0034 and 0.018
+  there. Code 12 is the one where the engine is further than llama.cpp, and its error there is an ordinary one: over
+  all positions the engine's error on llama.cpp's top-1/top-2 gap averages 0.14, 0.085 and 0.098 per prompt (max
+  0.87, 0.31 and 0.37), llama.cpp tiled on's 0.34, 0.18 and 0.20 (max 2.8, 0.94 and 1.0). Each flip is a gap below
+  0.23 crossed by an error of the size the engine makes everywhere and llama.cpp makes more often.
+- The routing: this file's routers are flat (where a swap happens, the reference's 8th and 9th router logits are
+  0.001 to 0.1 apart, around -4.3). Even with llama.cpp's routing forced in every earlier layer and token, the
+  engine's own pick differs in 381 of the 2,600 (layer, token) selections of the chat prompt with `--act-round`
+  (639 in FP32); llama.cpp tiled on against tiled off swaps at the same kind of near-ties (at chat position 7 in
+  16 of 40 layers). The first swap at chat 7 with `--act-round` is in layer 2, where the reference has the expert
+  that left 0.005 above the one that came in and the engine has it 0.005 below: an error of 0.010 on logits near
+  -4.5, with the engine's router logits at a relative L2 distance of 0.0021 from the reference's, against 0.0018
+  for llama.cpp's own other runs (which keep the reference's experts there). Past that swap, in layers 3 and 4, the
+  reference gaps of 0.023 and 0.033 are -0.035 and -0.036 in the engine (errors 0.058 and 0.069; router logits at
+  0.0064 and 0.0085, llama.cpp's 0.0019 and 0.0070), and llama.cpp tiled on swaps one expert in each of these two
+  layers as well. `trace.py` prints the engine's router logits of each swap next to the reference's. Such a cascade
+  can move one row far: chat 7 with
+  `--act-round` (llama.cpp margin 4.1 for " to" after "Reasoning effort is set") has KL 2.84 while its block
+  outputs stay within 1.4 times llama.cpp's spread from layer 3 to 38 and the last MoE output is at 2.1 times;
+  with the routing forced, 0.021.
+- The FP32 activations: positions 6 and 12, the outliers above, go from KL 0.32 and 0.38 to 0.0075 and 0.070 with
+  `--act-round` alone. FP32 with the routing forced still differs at chat 7 by 0.64 (0.021 rounded): that position
+  is sensitive to rounding, as llama.cpp's own 0.235 there shows.
+- Every top-1 difference of the FP32 engine against the committed goldens (chat 3, 12, 48, 58; code 38;
+  multilingual 7, 70; margins 0.08 to 0.45) and against the tiled-off set (chat 12, 13, 27, 48, 58, 63;
+  multilingual 48, 63; margins 0.09 to 0.59) is such a near-tie: forced routing removes all of them but chat 63
+  (margin 0.09). It brings three flips of its own, chat 15 and 22 and multilingual 68 (margins 0.20, 0.18 and
+  0.078); at these and chat 63 the KL (0.015, 0.0064, 0.0029 and 0.014) is within llama.cpp's own tiled-on KL at the
+  same positions (0.015, 0.026, 0.018 and 0.015). With `--act-round` as well, the three flips of the first point
+  remain, all at margins below 0.23.
+- The hard margin of 1.0 is a guard against gross errors, not a proof: a routing cascade can flip a confident
+  position, as `--act-round` does at chat 7. A bar that cannot be tripped that way needs llama.cpp's routing in the
+  repository (the `ffn_moe_topk` records of every position, about 0.4 MB) and the engine run with it, rounded.
 
 ## The end set
 
@@ -211,14 +309,31 @@ python3 tests/qwen4moe/real_oracle/make_real_oracle.py all --oracle $ORACLE --fu
 python3 tests/qwen4moe/real_oracle/make_real_oracle.py verify --full $FULL
 
 cmake -S tests/qwen4moe -B build-q4 -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-q4 --target q4_core
-python3 tests/qwen4moe/real_oracle/compare.py --build build-q4 --full $FULL --work /tmp/q4real-compare
+cmake --build build-q4 --target q4_real_forced
+python3 tests/qwen4moe/real_oracle/compare.py --driver build-q4/q4_real_forced --full $FULL --work /tmp/q4real-compare
+ctest --test-dir build-q4 -R q4_real_oracle            # the same as a test (after cmake --build build-q4)
+
+# the tiled-off set, with activations kept at some positions, and a trace of the engine there
+python3 tests/qwen4moe/real_oracle/make_real_oracle.py tiled_off --oracle $ORACLE --full $FULL --dump-pos 5,6,7,12
+python3 tests/qwen4moe/real_oracle/make_real_oracle.py pack_tiled_off --oracle $ORACLE --full $FULL
+python3 tests/qwen4moe/real_oracle/compare.py --driver build-q4/q4_real_forced --full $FULL --golden tiled_off --act-round
+build-q4/q4_real_forced $MAYA_TEST_Q4_REAL tests/qwen4moe/real_oracle/chat.q4o /tmp/rows 8 --act-round     --dump-pos 5,6,7,12 --dump /tmp/chat.act.dump.q4o
+python3 tests/qwen4moe/real_oracle/trace.py $FULL/tiled_off/chat.dump.q4o --spread on=$FULL/tiled_off/on/chat.dump.q4o     --spread u1=$FULL/tiled_off/chat_u1.dump.q4o --engine act=/tmp/chat.act.dump.q4o --detail 39
+
+# llama.cpp's routing at every position (tiled off), then the engine with it
+GGML_CPU_TILED_MM=0 $ORACLE --model $MAYA_TEST_Q4_REAL --out /tmp/allpos --greedy 0 --threads 2 --n-ctx 256     --prompt-ids chat=$FULL/tiled_off/ids/chat.ids --dump-pos $(seq -s, 0 64)
+build-q4/q4_real_forced $MAYA_TEST_Q4_REAL tests/qwen4moe/real_oracle/chat.q4o /tmp/forced/chat 8     --act-round --force-routing /tmp/allpos/chat.dump.q4o
+python3 tests/qwen4moe/real_oracle/compare.py --no-run --work /tmp/forced --prompts chat --golden tiled_off --full $FULL
 ```
 
-`all` runs `prompts`, `tokenize`, `run`, `batching`, `eog` and `pack`; each can be run alone. On the 4-CPU
+`all` runs `prompts`, `tokenize`, `run`, `batching`, `eog`, `tiled_off` and `pack`; each can be run alone
+(`tokenize` needs `llama-tokenize` in `$LLAMA_DIR/build-cpu`, which `build.sh` does not build; `tiled_off` alone takes
+the committed tokens and needs neither; in `all` it takes the tokens of this run's `run`, which `pack` then commits). The `tiled_off` step takes about 4 minutes on 2 threads with dumps at 15
+positions (16 MB per position and prompt). On the 4-CPU
 workspace with 2 threads: `run` about 4.5 minutes after hashing the parts (the load with `check_tensors` reads all
 21 GB in 160 to 175 s; greedy 11 to 44 s and forced 4 to 10 s per prompt), `batching` about 3 minutes, `pack`
 15 s, `compare.py` about 1.5 minutes. llama.cpp gave bit-identical rows for the same ubatch in two processes, so on
 the same kind of CPU a new run should reproduce the `.q4o` files, `eog.json` and `tokenize.json` byte for byte
 (`pack` run twice on the same rows does); `manifest.json` also records the date. Without the model
-(`MAYA_TEST_Q4_REAL` unset and no `--model`) `compare.py` prints "skipped" and exits 0.
+(`MAYA_TEST_Q4_REAL` unset and no `--model`) `compare.py` prints "skipped" and exits 0 (77 with `--skip-code
+77`, as the CTest runs it).

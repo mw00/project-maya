@@ -399,6 +399,8 @@ struct ref_engine::impl {
 
     // forced QSA selection (set_qsa_select)
     ref_qsa_fn qsa_fn;
+    // forced expert selection (set_moe_select)
+    ref_moe_fn moe_fn;
 
     impl(const model & mdl, const ref_options & o);
 
@@ -427,7 +429,7 @@ struct ref_engine::impl {
     void gdn_layer(int il, gdn_state & g, const float * cur, int64_t T, float * out);
     void attn_layer(int il, block_mem & mem, attn_cache & c, int64_t n0, const ubatch & ub, const float * cur,
                     float * out);
-    void ffn_layer(int il, const float * cur, int64_t T, float * out);
+    void ffn_layer(int il, const ubatch & ub, const float * cur, int64_t T, float * out);
 
     void ple_rows(const block_mem & mem, const ubatch & ub, std::vector<int32_t> & idx) const;
     void head(const float * res_rows, int64_t n_out, const vecf & w_norm, const wmat & w_down, const wmat & w_up,
@@ -1611,7 +1613,7 @@ void ref_engine::impl::attn_layer(int il, block_mem & mem, attn_cache & c, int64
 // ---------------------------------------------------------------------------------------------------------------
 // MoE FFN with a gated shared expert (build_layer_ffn, build_moe_ffn, build_ffn)
 
-void ref_engine::impl::ffn_layer(int il, const float * cur, int64_t T, float * out) {
+void ref_engine::impl::ffn_layer(int il, const ubatch & ub, const float * cur, int64_t T, float * out) {
     const layer_w & L    = lw[il];
     const int64_t   ne   = hp.n_expert;
     const int64_t   k0   = hp.n_expert_used[0];  // the graph selects n_expert_used() of layer 0 everywhere
@@ -1680,6 +1682,39 @@ void ref_engine::impl::ffn_layer(int il, const float * cur, int64_t T, float * o
     for (int64_t t = 0; t < T; ++t) {
         for (int64_t j = 0; j < k0; ++j) {
             sel[t * k0 + j] = order[t * ne + j];
+        }
+    }
+    // forced selection: the caller may replace a token's experts (set_moe_select)
+    if (moe_fn) {
+        std::vector<int32_t> ex;
+        std::vector<uint8_t> seen((size_t) ne);
+        for (int64_t t = 0; t < T; ++t) {
+            ref_moe_step s;
+            s.il       = il;
+            s.seq      = cur_seq;
+            s.pos      = ub.pin[(size_t) t][0];
+            s.n_expert = ne;
+            s.n_used   = k0;
+            s.probs    = selp.data() + t * ne;
+            s.picked   = sel.data() + t * k0;
+            ex.clear();
+            if (!moe_fn(s, ex)) {
+                continue;
+            }
+            std::fill(seen.begin(), seen.end(), 0);
+            bool ok = (int64_t) ex.size() == k0;
+            for (int32_t e : ex) {
+                ok = ok && e >= 0 && e < ne && !seen[(size_t) e];
+                if (ok) {
+                    seen[(size_t) e] = 1;
+                }
+            }
+            if (!ok) {
+                throw error("forced expert selection: layer " + std::to_string(il) + " position " +
+                            std::to_string(s.pos) + " needs " + std::to_string(k0) + " distinct experts below " +
+                            std::to_string(ne));
+            }
+            std::copy(ex.begin(), ex.end(), sel.begin() + t * k0);
         }
     }
     dump_i("ffn_moe_topk", il, sel.data(), k0, T);
@@ -1953,7 +1988,7 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
         hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "hc_combine");
         hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, (int) il,
                "hc_mixed", (int) il, cur.data(), inject.data());
-        ffn_layer((int) il, cur.data(), T, blk.data());
+        ffn_layer((int) il, ub, cur.data(), T, blk.data());
         hc_combine(res.data(), blk.data(), inject.data(), T, (int) il, "l_last");
     }
 
@@ -2056,7 +2091,7 @@ void ref_engine::impl::mtp_ubatch(seq_state & st, const ubatch & ub, const float
     hc_combine(res.data(), blk.data(), inject.data(), T, il, "hc_combine");
     hc_mix(res.data(), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di, il, "hc_mixed",
            il, cur.data(), inject.data());
-    ffn_layer(il, cur.data(), T, blk.data());
+    ffn_layer(il, ub, cur.data(), T, blk.data());
     hc_combine(res.data(), blk.data(), inject.data(), T, il, "hc_combine");
 
     if (!ub.out_rows.empty()) {
@@ -2677,6 +2712,10 @@ void ref_engine::set_dump(ref_dump_fn fn) {
 
 void ref_engine::set_qsa_select(ref_qsa_fn fn) {
     p_->qsa_fn = std::move(fn);
+}
+
+void ref_engine::set_moe_select(ref_moe_fn fn) {
+    p_->moe_fn = std::move(fn);
 }
 
 }  // namespace q4

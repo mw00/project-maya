@@ -896,6 +896,76 @@ void part_dumps(const subject & S) {
                 S.toks.size(), names.size(), n_tensors, n_floats);
 }
 
+// ref_engine::set_moe_select: the engine's own picks given back change nothing; another expert at one (layer,
+// position) changes that row from there on and is what ffn_moe_topk reports; a bad list throws
+void part_moe_select(const subject & S) {
+    const q4::model & m  = *S.m;
+    const int64_t     n  = (int64_t) S.toks.size();
+    const int32_t     at = (int32_t) std::min<int64_t>(3, n - 1);
+    {
+        q4::ref_engine e(m, opts());
+        const int32_t  s     = e.seq_new();
+        long long      calls = 0;
+        e.set_moe_select([&](const q4::ref_moe_step & st, veci & ex) {
+            ++calls;
+            ex.assign(st.picked, st.picked + st.n_used);
+            return true;
+        });
+        expect_same(S.name, "own picks forced vs the batch run", S.L, e.forward_tokens(s, S.toks, q4::ref_logits::all));
+        CHECKF(calls == (long long) m.hp().n_layer * n, "%s: %lld selections seen, want %lld", S.name.c_str(), calls,
+               (long long) m.hp().n_layer * n);
+    }
+    veci want;
+    vecf topk_row;
+    q4::ref_engine e(m, opts());
+    const int32_t  s = e.seq_new();
+    e.set_moe_select([&](const q4::ref_moe_step & st, veci & ex) {
+        if (st.il != 0 || st.pos != at) {
+            return false;
+        }
+        ex.assign(st.picked, st.picked + st.n_used);
+        for (int32_t c = 0; c < (int32_t) st.n_expert; ++c) {  // the last pick becomes the first expert not picked
+            if (std::find(ex.begin(), ex.end(), c) == ex.end()) {
+                ex.back() = c;
+                break;
+            }
+        }
+        want = ex;
+        return true;
+    });
+    e.set_dump([&](const q4::ref_tensor & t) {
+        if (std::strcmp(t.name, "ffn_moe_topk-0") == 0 && t.ne[1] == n) {
+            topk_row.assign(t.data + at * t.ne[0], t.data + (at + 1) * t.ne[0]);
+        }
+    });
+    const vecf    L = e.forward_tokens(s, S.toks, q4::ref_logits::all);
+    const int64_t V = S.V;
+    CHECKF(std::equal(L.begin(), L.begin() + at * V, S.L.begin()), "%s: rows before the forced position moved",
+           S.name.c_str());
+    CHECKF(!std::equal(L.begin() + at * V, L.begin() + (at + 1) * V, S.L.begin() + at * V),
+           "%s: the forced expert did not change row %d", S.name.c_str(), at);
+    bool same = topk_row.size() == want.size();
+    for (size_t j = 0; same && j < want.size(); ++j) {
+        same = (int32_t) topk_row[j] == want[j];
+    }
+    CHECKF(same, "%s: ffn_moe_topk-0 does not report the forced experts", S.name.c_str());
+
+    bool threw = false;
+    e.set_dump(nullptr);
+    e.set_moe_select([&](const q4::ref_moe_step & st, veci & ex) {
+        ex.assign(st.n_used, st.picked[0]);  // the same expert n_used times
+        return true;
+    });
+    try {
+        e.forward_tokens(e.seq_new(), veci{ 1, 2 }, q4::ref_logits::last);
+    } catch (const q4::error &) {
+        threw = true;
+    }
+    CHECKF(threw, "%s: a repeated expert was accepted", S.name.c_str());
+    std::printf("  %-8s forced expert selection: own picks bit-identical, one swap at layer 0 position %d moves "
+                "its row\n", S.name.c_str(), at);
+}
+
 void guarded(const subject & S, const char * part, const std::function<void()> & fn) {
     try {
         fn();
@@ -927,6 +997,7 @@ void run_suite(const std::string & name, const q4::model & m, const q4::model * 
     guarded(S, "mtp", [&] { part_mtp(S); });
     guarded(S, "inputs", [&] { part_inputs(S); });
     guarded(S, "dumps", [&] { part_dumps(S); });
+    guarded(S, "moe_select", [&] { part_moe_select(S); });
     std::printf("%s: %.2f s\n", name.c_str(), seconds_since(t0));
 }
 
