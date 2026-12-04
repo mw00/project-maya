@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <string>
 #include "maya/sycl_event_record.hpp"
+#include "maya/sycl_copy_lane.hpp"
 
 namespace maya::gpuport {
 inline sycl::queue* q_of(const void* stream) {
@@ -49,6 +50,36 @@ inline sycl::event stream_wait_event(sycl::queue& q, dpct::event_ptr event) {
 }
 inline sycl::event stream_wait_event(sycl::queue* q, dpct::event_ptr event) {
     return stream_wait_event(*q, event);
+}
+// A stream waits for the copy lane (maya/sycl_copy_lane.hpp): what the stream queues after runs when all the lane
+// queued before has run.  The lane's mark is an event of the lane's own; the stream's wait holds it as long as it is
+// pending, and the lane keeps the event itself for a mark to come.  The stream that waits is the one whose next
+// command needs what the lane copied: while a stream waits, nothing submitted after the wait runs on the card, on any
+// stream (the lane's header says what was measured).
+inline void stream_wait_lane(sycl::queue& q, maya::gpuport::CopyLane& lane) {
+    q.ext_oneapi_submit_barrier({lane.mark()});
+}
+// cudaEventElapsedTime(&ms, start, end) == cudaSuccess, as the tool read it: the end event's end less the start event's
+// start, when both have completed; false, and no wait, otherwise.  The tool's own form reads both through
+// get_profiling_info, which returns when the event has: on an event in flight after its whole span, on a queue without
+// profiling after that, with an exception.  A prompt layer's reader of the prestaging's time runs right behind the call
+// that issues the next layer's prestaging and records those events again, so it stood there for every copy (an 8K
+// prompt on an Arc Pro B60: its layer ended 128 ms after the last staged copy, the card idle) and then failed: the
+// port's streams have no profiling.
+inline bool elapsed_ms(const sycl::event& start, const sycl::event& end, float& ms) {
+    try {
+        const auto complete = [](const sycl::event& e) {
+            return e.get_info<sycl::info::event::command_execution_status>() ==
+                   sycl::info::event_command_status::complete;
+        };
+        if (!complete(start) || !complete(end)) return false;
+        ms = (end.get_profiling_info<sycl::info::event_profiling::command_end>() -
+              start.get_profiling_info<sycl::info::event_profiling::command_start>()) /
+             1000000.0f;
+        return true;
+    } catch (const sycl::exception&) {
+        return false;
+    }
 }
 // What cudaGetErrorString(e) said, for a status of this port: the success by its name, as CUDA's text had it, and an
 // error by where its message is (the runtime prints it). A status that maya prints on the success path says so.

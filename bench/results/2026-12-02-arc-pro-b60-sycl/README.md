@@ -152,6 +152,60 @@ of the last row, one start each:
   16.4 to 16.5 with it off, in one start each: not yet separated. The kernel takes a batch of any size from one token
   up; whether it is the slower one at the small batches a decode step with drafting gives is not yet measured.
 
+## A third step on the prompt's speed (2026-12-04): the expert copies beside the kernels, opt-in
+
+Every SYCL queue of a card on this stack (oneAPI 2026.2, the `xe` driver, an Arc Pro B60) runs its commands one after
+another, and a stream left waiting holds the card's one queue: nothing submitted after the wait runs, on any stream,
+until it is over. So the port's compute stream and copy stream gave none of the overlap the CUDA streams do, and an 8K
+prompt on the x8 card was a third copying: 160 prestaged experts and 43 to 99 staged ones a layer, 5.44 MB each at
+6.9 GB/s. The driver gives a B60 a second queue group, copy-only; the copy lane (`sycl/include/maya/sycl_copy_lane.hpp`,
+`MAYA_SYCL_COPY_LANE=1`) is a command list of it in the SYCL context. The settings of the last row above on both sides,
+one start each (decode; prompts of 2K and 8K tokens, tokens/s):
+
+| step | one B60, PCIe x8 | one B60, PCIe x4 |
+|---|---|---|
+| the attention on the matrix units, the copies on the copy stream | 11.6, 153, 365 | 9.8, 76, 224 |
+| and the expert copies on the card's copy engine | 11.5, 204, **513** | 10.2, 87, **297** |
+
+| | decode | 2K | 8K | the setting |
+|---|---|---|---|---|
+| two B60s, the layers split, the attention kernel and the copy lane on | 15.7 (15.1 to 16.2) | 150 | 345 | and `MAYA_SYCL_COPY_LANE=1` (opt-in) |
+
+- **The lane alone made 6 %.** By the prompt path's own bench on the x8 card (two 8K prompts each): 22.3 to 23.0 s with
+  the copies on the copy stream, 20.9 s with the lane as it first was. Two faults of the port held the rest. The layer's
+  end read the prestaging's time through `get_profiling_info`, which returns when the event has (`cudaEventElapsedTime`,
+  where the read came from, does not wait): right behind the call that issues the next layer's prestaging, it stood
+  there for every copy, 126 ms a layer, and then failed, the port's streams having no profiling. And the copy stream was
+  left waiting for the lane after every few copies, a gate the next layer's attention stood behind (a bench of its own: a
+  short kernel on a second queue began 63.6 ms after the long one ended, when the waiting queue passed the lane's mark;
+  0.0 ms without the wait). The reader reads only events that have completed (`elapsed_ms()`), and the compute stream
+  waits for the lane's mark at the batches that read the prestaged experts.
+- **With both mended:** 16.2 s an 8K prompt on the x8 card by the same bench, the three of the bench's start at 15.61,
+  15.64 and 15.61 s; a warm MoE layer 288 ms against 402 by the engine's trace, with 16 of the 160 prestaged copies
+  still in flight at the plan (none before) and the layer's end 172 ms after its plan against 290.
+- **The answers:** the known-answer patterns with the lane on against the same engine with it off, in one start: 12 of
+  15, none lost from the reference, the same twelve and the same three wrong answers on both sides.
+- **What bounds an 8K prompt now** (the engine's own per-stage profile and trace, 41 MoE layers): the expert kernels,
+  130 ms a layer, of which 0.30 ms a call before the first row (266 calls a layer); the 11 recurrent layers' attention,
+  503 ms from a layer's start to its plan against 117 in the 30 sparse-attention ones; and about 10 ms a layer the
+  compute stream waits for the last prestaged copies. The x4 card is the slower one for its bus: its three 8K prompts
+  take 27.1 s against 15.6 s on the x8 card, for the same bytes.
+- **Open:** the first prompt of a process cost 4.9 to 6.9 s more than a warm one in three starts that day (and 3.5 s in
+  one with the lane off) and 0.1 to 0.9 s in the others: all of it before the copy lane's first mark (the chunk's lead,
+  6.0 to 8.1 s against 1.1 to 2.3) and in the process's first-time work before the chunk (a 31 s request against 17).
+  In the trace of one such start the first MoE layer's prestaging landed 4.5 s after the plan (15 to 45 ms in every
+  other layer), the prompt thread generating code meanwhile; the disk tier's wait was under 50 ms there, and what
+  makes that first prestaging slow in some starts is not found. The lane was measured on two B60s of one PC and is
+  opt-in.
+- **The disk tier:** a prompt reads 2.0 to 2.8 GB of its experts from the host's disk tier, and the prompt thread waits
+  in a staged group for the reader thread to land them. In thirteen of twenty starts that day the wait was under 0.1 s in
+  two prompts, in six 0.4 to 2.5 s and in one 4.7 s (20.8 s instead of 16.1 s on the x8 card), with the lane on or off
+  alike. The engine's chunk line says it under `disk wait` (that field was never fed and read 0 until 2026-12-04).
+- **This PC's x4 link:** while the cards transfer, the kernel logs PCIe correctable errors on the x4 card's path (bad
+  TLPs and data-link timeouts on the root port `00:01.0` and the switch below it), about seven thousand lines an hour
+  and hundreds more a burst that its rate limit suppresses. They are recovered by the link; the x4 row is as measured
+  with them.
+
 ## How it was measured
 
 - One GPU job at a time; three runs a row, interleaved in one session where a setting is compared with another, the

@@ -1922,6 +1922,11 @@ class EngineHostCode(unittest.TestCase):
                 "            }\n"
                 "            return blas_dev[dev] - 1;\n")
 
+    # what the copy lane's rules (fixups.d/src/core/glm_prefill.dp.py: COPY_LANE) read: every strict rule's text is in
+    # the fragments the engine's twin is checked with
+    COPY_LANE = "".join(
+        old for old, new in runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["COPY_LANE"])
+
     def test_a_prompts_experts_go_through_fp16_and_blas_by_default(self):
         # maya's FP16 expert path (MAYA_GLM_PREFILL_BLAS): an expert that many rows of a chunk route to is dequantized
         # to FP16 once and multiplied by BLAS, the rest stay on MMQ. maya's default takes it on a device of compute
@@ -1934,6 +1939,35 @@ class EngineHostCode(unittest.TestCase):
         self.assertEqual(rule(fixed), fixed)
         self.assertNotIn("blas_dev", fixed)
         self.assertNotIn("get_major_version", fixed)
+
+    def test_the_copy_lane_leaves_the_copy_stream_out_of_the_prestaging(self):
+        # Every SYCL queue of a card under the xe driver runs its commands one after another, and a stream left waiting
+        # holds the card's one compute queue (include/maya/sycl_copy_lane.hpp). The port's prestaging by the copy lane
+        # has the lane wait for the buffer and the compute stream wait for the lane's mark at the batches that read it;
+        # the copy stream, made to wait for the lane after every few copies, stood in the next layer's way. The
+        # layer-end reader of the copies' time reads only events that have completed (maya::gpuport::elapsed_ms): the
+        # tool's read of them waits for the event.
+        pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["COPY_LANE"]
+        first, again, fixed = self.with_fragment(
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+            + self.bf16_calls(), "src/core/glm_prefill.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        prestage = "".join(new for old, new in pairs[:2])
+        self.assertIn("clane->wait_for(*S->ev_pfree);", prestage)
+        self.assertIn("*S->ev_pdone[(size_t) j / PrefillState::kPreEv] = clane->mark();", prestage)
+        self.assertIn("*S->ev_pready = clane->mark();", prestage)
+        self.assertNotIn("stream_wait_lane", prestage)
+        self.assertIn(
+            "                maya::gpuport::stream_wait_event(s, S->ev_pready);", fixed)
+        self.assertIn(
+            "glmd::mmq_zero_gaps(S->pbuf, (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes, s);", fixed)
+        self.assertIn(
+            "if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready, landed) &&\n"
+            "                    maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_c1, pc) &&\n"
+            "                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready, pt)) {", fixed)
+        self.assertNotIn("ev_pready->get_profiling_info<", fixed)
+        self.assertIn("S->ms_disk += waited_ms;\n"
+                      "                        S->ct_disk_ms += waited_ms;", fixed)
         for kept, n in (("static const int port_rows = [] {\n", 1), ("return 128;\n", 1), ("return port_rows;\n", 1),
                         ("(MAYA_GLM_PREFILL_BLAS unset; 0 is MMQ only)", 1)):
             self.assertEqual(fixed.count(kept), n, kept)
@@ -2100,7 +2134,7 @@ class EngineHostCode(unittest.TestCase):
 
     def test_the_opt_in_bf16_products_are_the_ports_batch_too(self):
         twin = self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + self.bf16_calls() + \
-            self.MIN_CHUNKS + self.BLAS_DEV
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.BF16_PRODUCTS:
@@ -2111,7 +2145,7 @@ class EngineHostCode(unittest.TestCase):
         # One product in each of the tool's two forms: the port's call is the same for both
         first_product, second_product = self.PRODUCTS
         twin = "#include <dpct/dpct.hpp>\n" + self.raw_batch(*first_product) + self.tool_batch(*second_product) + \
-            self.bf16_calls() + self.WARM_GEMM + self.MIN_CHUNKS + self.BLAS_DEV
+            self.bf16_calls() + self.WARM_GEMM + self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for product in self.PRODUCTS:
@@ -2122,7 +2156,7 @@ class EngineHostCode(unittest.TestCase):
     def test_a_gemm_whose_scratch_is_void_goes_through_the_library_too(self):
         F = "dpct::library_data_t::real_float"
         first, again, fixed = self.with_fragment(
-            self.MIN_CHUNKS + self.BLAS_DEV + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
             + self.bf16_calls(), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         self.assertIn(
@@ -2140,17 +2174,17 @@ class EngineHostCode(unittest.TestCase):
         # cublasSgemmStridedBatched computed nothing for a prompt of more than one token. The port's
         # gemm_batch_interleaved is the batch, and its header comes in under the tool's own.
         twin = "#include <dpct/dpct.hpp>\n" + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + \
-            self.bf16_calls() + self.MIN_CHUNKS + self.BLAS_DEV
+            self.bf16_calls() + self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE
         first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         for p in self.PRODUCTS:
             self.assertIn(self.port_batch(*p), fixed)
         self.assertNotIn("gemm_batch(S->blas", fixed)
-        self.assertIn("#include <dpct/dpct.hpp>\n#include \"maya/sycl_blas.hpp\"\n", fixed)
+        self.assertIn("#include <dpct/dpct.hpp>\n#include \"maya/sycl_queue.hpp\"\n#include \"maya/sycl_blas.hpp\"\n", fixed)
 
     def test_a_rule_that_meets_no_form_of_its_call_stops_the_tool(self):
         twin = "#include <dpct/dpct.hpp>\n" + self.raw_batch(*self.PRODUCTS[0]) + self.bf16_calls() + self.WARM_GEMM + \
-            self.MIN_CHUNKS + self.BLAS_DEV
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE
         first = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")[0]
         self.assertNotEqual(first.returncode, 0)
         self.assertIn("the rule is stale", first.stderr + first.stdout)

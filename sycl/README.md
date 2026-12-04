@@ -31,6 +31,10 @@ the people who run the engine on this port: what runs, how it is built and start
     `require_gpu()` (a clear message and exit 77 instead of the runtime's abort when no GPU is visible), and the
     findings about the `xe` driver and Battlemage cards that Strata's port measured: chunked fills, polled host memory,
     the alias check of a large device arena, and the registry of device allocations.
+  - `sycl_copy_lane.hpp` - the copy lane: a command list of the card's copy-only queue group in the SYCL context, Level
+    Zero's few descriptors for it under names of the port's own and the loader's calls looked up by name. The prompt's
+    expert copies go through it beside the kernels (`MAYA_SYCL_COPY_LANE=1`): every SYCL queue of a card under the `xe`
+    driver runs its commands one after another, and a stream left waiting holds that one queue.
   - `sycl_blas.hpp` - `gemm_batch_interleaved()`: a `cublasSgemmStridedBatched` over matrices that interleave (GLM's
     prompt attention, a batch over the heads) as one GEMM a matrix, since oneMKL's strided batch refuses a stride
     shorter than a matrix's span and computes nothing.
@@ -635,6 +639,22 @@ the tables are plain `const` arrays that device code can index.
   worst head 9.4e-04 and 1.4e-03). On one B60, 512 tokens x 2048 cells: 48 ms against the twin's kernel's 298; an 8K
   prompt's attention 4.1 s against 24.9 s, the prompt 365 against 196 tokens/s on a B60 on PCIe x8 and 224 against 133
   on PCIe x4 ([Intel Arc](../docs/INTEL_ARC.md), "Measured against the targets").
+- The prompt's expert copies (2026-12-04): the copy lane (`include/maya/sycl_copy_lane.hpp`, opt-in:
+  `MAYA_SYCL_COPY_LANE=1`) puts them on a command list of the card's copy-only queue group, beside the kernels. Two
+  faults of the port kept the prestaging in the card's way once the copies were off the copy stream, and rules of
+  `fixups.d/src/core/glm_prefill.dp.py` mend both. The layer's end read the prestaging's time through
+  `get_profiling_info`, which returns when the event has (`cudaEventElapsedTime`, where the read came from, does not
+  wait), and so stood there for every copy: it reads only events that have completed now (`elapsed_ms()` in
+  `sycl_queue.hpp`, `elapsed_ms_test`). And a stream left waiting holds the card's one compute queue: the copy stream
+  waited for the lane after every few copies and the next layer's attention stood behind the wait; the compute stream
+  waits for the lane's mark now, at the batches that read the prestaged experts. `copy_lane_test` holds the lane to the
+  copy stream's bytes. A copy, a wait or a mark of an open lane that the driver refuses ends the process with its
+  reason: an answer read from a slot the lane did not fill would be wrong. The chunk line's `disk wait` is the prompt
+  thread's wait for the disk reader between two marks of the lane, where it is not to be told from the lane's own time
+  (4.7 s of a 20.8 s prompt; that field was never fed and read 0 until 2026-12-04). An 8K prompt on a B60 on PCIe x8: 16.2 s against 20.9 s with the lane as it first was and 22.3
+  to 23.0 s with it off (526 tokens/s against 413 and 372 to 387), by the bench's method 513 against 365 on PCIe x8 and
+  297 against 224 on PCIe x4; a warm MoE layer 288 ms against 402 ([Intel
+  Arc](../docs/INTEL_ARC.md), "Measured against the targets").
 - The compiler and a product's elements (icpx 2026.2): two ways of reading them are miscompiled, silently, just in time
   and ahead of time alike - copied into an array before use (every row of a tile then gets the last row's product), and
   two multiplies in one accumulator fragment (both terms read the second). The kernel keeps one fragment a product and

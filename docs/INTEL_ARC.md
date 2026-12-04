@@ -97,7 +97,8 @@ Two pieces are optional:
 The port reads Maya's settings as the CUDA build does, and a few of its own; each has its row in
 [SETTINGS.md](SETTINGS.md): `MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`,
 `MAYA_SPIN_MAX`, `MAYA_GLM_PIN_PIECE_MB`, `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16` (the dequantizer to FP16 in its fast shape), `MAYA_SYCL_ATTN_XMX` (the prompt's
-attention on the matrix units, off by default),
+attention on the matrix units, off by default), `MAYA_SYCL_COPY_LANE` (the prompt's expert copies beside the kernels on
+the card's copy engine, off by default),
 `MAYA_GLM_KDA_GRAPH` (off on this port),
 `MAYA_GLM_PREFILL_BLAS` (128 on this port), `ONEAPI_DEVICE_SELECTOR` and `STRATA_KPROF`.
 
@@ -154,6 +155,38 @@ None of the three is reached. What bounds each, by measurement:
   bench's two-card setup drafts with MTP, so its decode (14.8 tokens/s with the kernel on, 16.4 with it off, in one
   start each) is not like for like with the one-card rows; the kernel takes a batch of any size, and which kernel is
   the faster at a decode step's small batch is not yet measured.
+- **The prompt's expert copies beside the kernels** (opt-in: `MAYA_SYCL_COPY_LANE=1`). Every SYCL queue of a card on this
+  stack (oneAPI 2026.2, the `xe` driver, an Arc Pro B60) runs its commands one after another: 160 copies on one queue
+  beside 160 products on another, nothing ordering the two, left 0.0 ms of the products' time inside the copies'. A
+  stream left waiting holds that one queue as well: nothing submitted after the wait runs, on any stream, until it is
+  over (a short kernel on a second queue began 63.6 ms late, when the waiting queue passed the event it waited for). So
+  the port's copy stream never gave the overlap the CUDA streams do, and an 8K prompt on the x8 card was a third
+  copying: 160 prestaged experts and 43 to 99 staged ones a layer, 5.44 MB each at 6.9 GB/s. The driver gives a B60 a
+  second queue group, copy-only, and a command list of it runs beside the kernels: the port's copy lane
+  (`sycl/include/maya/sycl_copy_lane.hpp`) is such a list. The lane alone made 6 % (22.3 s against 20.9 s an 8K prompt):
+  the prestaging stayed in the card's way by two faults of the port that it exposed. The layer's end read the
+  prestaging's time through `get_profiling_info`, which returns when the event has (`cudaEventElapsedTime`, where the
+  read came from, does not wait): it stood there for every copy, 126 ms a layer, then failed, the port's streams having
+  no profiling. And the copy stream was left waiting for the lane after every few copies, a gate the next layer's
+  attention stood behind. With the reader reading only events that have completed (`elapsed_ms`) and the compute stream
+  waiting for the lane's mark at the batches that read the prestaged experts (2026-12-04, two prompts each): an 8K prompt
+  on the x8 card 16.2 s against 20.9 s with the lane as it first was and 22.3 to 23.0 s with it off (526 against 413 and
+  372 to 387 tokens/s); a warm MoE layer 288 ms against 402. By the bench's method, the attention kernel on both sides, one
+  start each: 8K prompts 365 tokens/s with the lane off and 513 with it on on the x8 card (2K: 153 and 204), 224 and
+  297 on the x4 card (2K: 76 and 87), two B60s by a layer split 325 and 345 (2K: 119 and 150). The known-answer patterns
+  with the lane on are those with it off: twelve of fifteen, the same twelve and the same three wrong answers; on two
+  B60s by a layer split thirteen of fifteen, none lost from the reference. A prompt waits as well for the host's disk
+  tier, 2.0 to 2.8 GB of one of 8K tokens that the reader thread lands: in thirteen of twenty starts that day the wait
+  was under 0.1 s in two prompts, in six 0.4 to 2.5 s and in one 4.7 s (20.8 s instead of 16.1), with the lane on or off
+  alike. The chunk line says it under `disk wait` (until 2026-12-04 that field was never fed and read 0). The first
+  prompt of a process cost 4.9 to 6.9 s more than a warm one in three starts that day (and 3.5 s in one with the lane
+  off) and 0.1 to 0.9 s in the others: all of it before the copy lane's first mark (the chunk's lead, 6.0 to 8.1 s
+  against 1.1 to 2.3) and in the process's first-time work before the chunk (a 31 s request against 17). In the trace
+  of one such start the first MoE layer's prestaging landed 4.5 s after the plan (15 to 45 ms in every other layer),
+  the prompt thread generating code meanwhile; the disk tier's wait was under 50 ms there, and what makes that first
+  prestaging slow in some starts is not found. What bounds a warm prompt now: the 11 recurrent layers' attention (503 ms from a layer's start to its plan,
+  against 117 in the 30 sparse-attention ones), the expert kernels' fixed cost a call (0.30 ms, 266 calls a layer), and
+  about 10 ms a layer the compute stream waits for the last prestaged copies.
 - **The decode on one B60.** The profile of a token on the x4 card (`MAYA_GLM_PROF`): 103 ms, of which 48 ms the
   stream waits for the processor lane - the experts the card does not hold, computed on fourteen threads - 13 ms the
   fetch of the RAM tier over the bus, and 42 ms the card's own layers. The card holds 48 % of what a token routes

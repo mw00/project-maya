@@ -556,3 +556,33 @@ On the tree of de029ea2. One start each; the rows are in the README's section of
 - Open: the decode read 14.8 tokens/s with the kernel on against 16.4 with it off, in one start each. The kernel
   takes a batch of any size, and the two-card setup drafts; which of the two kernels is the faster at a decode step's
   small batch is to be measured before a least batch size goes to the door.
+
+### 22. The prompt's expert copies beside the kernels, on the card's copy-only queue: kept as opt-in (`MAYA_SYCL_COPY_LANE=1`)
+
+- The rows, the settings of item 20 on both sides, one start each: 8K prompts 365 tokens/s with the lane off and 513
+  with it on on the x8 card (2K: 153 and 204); the x4 card 224 and 297 (2K: 76 and 87); two B60s by the layer split
+  325 and 345 (2K: 119 and 150); decode 11.6 and 11.5, 9.8 and 10.2, 14.8 and 15.7.
+- The change: `sycl/include/maya/sycl_copy_lane.hpp`, a command list of the driver's copy-only queue group in the SYCL
+  context, takes the prompt's expert copies (`FastState::copy_lane()`); two faults of the port are mended with it, as
+  rules of the rule tool: the layer's end read the prestaging's time through `get_profiling_info`, which waits for the
+  event, and so stood there for every copy; and the copy stream was left waiting for the lane, a gate on the card's one
+  compute queue (`sycl/README.md`, 2026-12-04).
+- Why it was not more, by the prompt path's own bench and the engine's trace: with the lane alone an 8K prompt went
+  22.3 to 20.9 s; with the two mended 16.2 s, a warm MoE layer 288 ms against 402.
+- The check: `copy_lane_test` and `elapsed_ms_test` on each B60; the known-answer patterns with the lane on against
+  the same engine with it off, 12 of 15, none lost from the reference, the same three wrong answers; on two B60s by a
+  layer split 13 of 15, none lost.
+- Open: the first prompt of a process cost 4.9 to 6.9 s over a warm one in three starts that day (and 3.5 s in one with
+  the lane off) and 0.1 to 0.9 s in the others: all of it before the copy lane's first mark (the chunk's lead, 6.0 to
+  8.1 s against 1.1 to 2.3) and in the process's first-time work before the chunk (a 31 s request against 17). In the
+  trace of one such start the first MoE layer's prestaging landed 4.5 s after the plan (15 to 45 ms in every other
+  layer), the prompt thread generating code meanwhile; the disk tier's wait was under 50 ms there, and what makes that
+  first prestaging slow in some starts is not found. What
+  bounds the prompt now: the 11 recurrent layers' attention (503 ms from a layer's start to its plan against 117 in the
+  others), the expert kernels' fixed cost a call (0.30 ms, 266 calls a layer), and on the x4 card its bus (27.1 s an
+  8K prompt against 15.6 on the x8). The lane names a driver queue through Level Zero and was measured on two B60s of
+  one PC.
+- The disk tier: a prompt reads 2.0 to 2.8 GB of its experts from the host's disk tier, and the prompt thread waits in
+  a staged group for the reader thread to land them: under 0.1 s in two prompts in thirteen of twenty starts that day,
+  0.4 to 2.5 s in six and 4.7 s in one (20.8 s instead of 16.1 s on the x8 card), with the lane on or off alike. The
+  chunk line's `disk wait` says it; until this entry its field was never fed and read 0.

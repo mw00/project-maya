@@ -482,6 +482,20 @@ if(MAYA_SYCL_PARITY)
     add_test(NAME stream_wait_event_test COMMAND stream_wait_event_test)
     set_tests_properties(stream_wait_event_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+    # the port's own: the copy lane on the card (include/maya/sycl_copy_lane.hpp), which a prompt's expert copies go
+    # through beside the kernels. It needs a GPU and no model, and skips where the card has no copy-only queue.
+    add_executable(copy_lane_test tests/copy_lane.cpp)
+    target_link_libraries(copy_lane_test PRIVATE maya_sycl_kernels)
+    add_test(NAME copy_lane_test COMMAND copy_lane_test)
+    set_tests_properties(copy_lane_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # the port's own: cudaEventElapsedTime without the wait (include/maya/sycl_queue.hpp, elapsed_ms), which a prompt
+    # layer's reader of the prestaging's time stands on. It needs a GPU and no model, and skips where there is none.
+    add_executable(elapsed_ms_test tests/elapsed_ms.cpp)
+    target_link_libraries(elapsed_ms_test PRIVATE maya_sycl_kernels)
+    add_test(NAME elapsed_ms_test COMMAND elapsed_ms_test)
+    set_tests_properties(elapsed_ms_test PROPERTIES LABELS sycl_glm TIMEOUT 300 SKIP_RETURN_CODE 77)
+
     # --- the DeepSeek engine's GPU tests (the label sycl_ds4) ---------------------------------------------
     # maya's own, on twins of their sources, as maya registers them (root CMakeLists.txt): ds4_gguf_test, which maya
     # builds without a ctest of its own (its lanes are run by hand, docs/SETTINGS.md), ds4_route_count, and

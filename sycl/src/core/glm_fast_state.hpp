@@ -570,6 +570,35 @@ struct Glm5Model::FastState {
         cs = &dpct::get_in_order_queue(),
         copy = &dpct::get_in_order_queue(),
         ps = &dpct::get_in_order_queue(); // ps: the prefetch side stream
+    // The prompt's expert copies by the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp): asked for once,
+    // by the prompt's thread, when MAYA_SYCL_COPY_LANE is set (opt-in: the lane drives a driver queue by name through
+    // Level Zero and was measured on two Arc Pro B60s of one PC). Null when it is not asked for and where there is none
+    // (not a Level Zero card, the card has no copy-only queue, the lane's own test failed): the prompt copies on the
+    // copy stream as before.
+    std::unique_ptr<maya::gpuport::CopyLane> lane;
+    bool lane_asked = false;
+    maya::gpuport::CopyLane* copy_lane() {
+        if (!lane_asked) {
+            lane_asked = true;
+            static const bool on = [] {
+                const char* v = std::getenv("MAYA_SYCL_COPY_LANE");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            if (!on) {
+                std::fprintf(stderr,
+                             "glm prefill: the prompt's expert copies stay on the copy stream, one after the kernels "
+                             "(MAYA_SYCL_COPY_LANE=1: the card's copy engine, beside them)\n");
+            } else {
+                std::string why;
+                lane = maya::gpuport::CopyLane::open(*copy, why);
+                std::fprintf(stderr, "glm prefill: the prompt's expert copies %s\n",
+                             lane ? "go through the card's copy engine, beside the kernels (the port's copy lane; "
+                                     "MAYA_SYCL_COPY_LANE=0: the copy stream)"
+                                  : ("stay on the copy stream, one after the kernels: no copy lane (" + why + ")").c_str());
+            }
+        }
+        return lane.get();
+    }
     dpct::event_ptr ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr,
                     ev_pf = nullptr, ev_pf_prev = nullptr;
     int max_pf = 0;   // MAYA_GLM_PREFETCH_N: measured a net LOSS on Mercury (the window between routes is shorter than one fetch)

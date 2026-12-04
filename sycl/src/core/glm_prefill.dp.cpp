@@ -3239,24 +3239,39 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         if (n == 0) return;
         std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
                           [](const Cand& a, const Cand& b) { return a.pred > b.pred; });
-        maya::gpuport::stream_wait_event(F->copy, S->ev_pfree);
-        dpct::sync_barrier(S->ev_pstart, F->copy);
+        maya::gpuport::CopyLane* const clane = F->copy_lane();   // the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp)
+        if (clane) {   // the lane waits for the buffer itself; the copy stream stays out of the prestaging (maya/sycl_copy_lane.hpp)
+            clane->wait_for(*S->ev_pfree);
+        } else {
+            maya::gpuport::stream_wait_event(F->copy, S->ev_pfree);
+            dpct::sync_barrier(S->ev_pstart, F->copy);
+        }
 #pragma unroll
         for (int j = 0; j < n; ++j) {
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            F->copy->memcpy(S->pbuf + (size_t)j * P.stride,
+            if (clane)
+                clane->copy(S->pbuf + (size_t)j * P.stride,
                             RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);
-            if ((j + 1) % PrefillState::kPreEv == 0 || j + 1 == n)
-                dpct::sync_barrier(
-                    S->ev_pdone[(size_t)j / PrefillState::kPreEv], F->copy);
+            else
+                F->copy->memcpy(S->pbuf + (size_t)j * P.stride,
+                                RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);
+            if ((j + 1) % PrefillState::kPreEv == 0 || j + 1 == n) {
+                if (clane)   // the plan's poll asks a mark's state as it asked an event's
+                    *S->ev_pdone[(size_t) j / PrefillState::kPreEv] = clane->mark();
+                else
+                    dpct::sync_barrier(
+                        S->ev_pdone[(size_t)j / PrefillState::kPreEv], F->copy);
+            }
             S->pre_e.push_back(cand[(size_t) j].e);
         }
-        glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2
-        dpct::sync_barrier(S->ev_pready, F->copy);
-        if (S->trace) {
-            dpct::sync_barrier(S->tr[(size_t)il].pre, F->copy);
-            S->tr[(size_t) il].pre_n = n;
+        if (clane) {   // the compute stream waits for this mark where it runs the prestaged batches (sycl_copy_lane.hpp)
+            *S->ev_pready = clane->mark();
+        } else {
+            glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2
+            dpct::sync_barrier(S->ev_pready, F->copy);
+            if (S->trace) dpct::sync_barrier(S->tr[(size_t)il].pre, F->copy);
         }
+        if (S->trace) S->tr[(size_t) il].pre_n = n;
         S->pre_layer = il;
         S->pre_issued += (uint64_t) n;
     };
@@ -5049,7 +5064,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         S->mark("moe_resident", s);
         if (S->pre_layer == il) {
             if (rows_pre > 0) {
-                maya::gpuport::stream_wait_event(s, S->ev_pready);
+                maya::gpuport::stream_wait_event(s, S->ev_pready);   // with the copy lane: its mark, the compute stream's own wait
+                if (F->lane) {   // the product's gaps are zeroed here then, behind that wait
+                    glmd::mmq_zero_gaps(S->pbuf, (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes, s);   // glm-dsa B15.2
+                    if (S->trace) dpct::sync_barrier(S->tr[(size_t) il].pre, s);
+                }
                 run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
                 S->pre_rows += (uint64_t) rows_pre;
             }
@@ -5063,12 +5082,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         int n_staged_pcie = 0;   // (the split's balance: the copy stream's time when the host computes experts too)
         for (const auto& st : staged) n_staged_pcie += st.dev ? 0 : 1;
         const int ev_base = (int) S->sn;
+        maya::gpuport::CopyLane* const clane = F->copy_lane();   // the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp)
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const Group& gr = groups[gi];
             const int b = (int) (gi % PrefillState::NG);
             uint8_t* gdst = S->gbuf + glmd::mmq_group_offset(b, PrefillState::GE, P.stride);   // glm-dsa B15.2
             if (S->stages) S->stage_mark(F->copy);   // the lane's last copy is in: from here it waits for the ring
             maya::gpuport::stream_wait_event(F->copy, S->ev_free[b]);
+            if (clane) clane->wait_for(*S->ev_free[b]);
             Glm5Model* const H = S->help;
             bool h_used = false;
             const size_t h_stride = H != nullptr ? H->pf_->gbuf_bytes / ((size_t) PrefillState::NG * PrefillState::GE) : 0;
@@ -5104,16 +5125,22 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     if (dq.landed.load(std::memory_order_acquire) <= gi2) {
                         const auto td = std::chrono::steady_clock::now();
                         while (dq.landed.load(std::memory_order_acquire) <= gi2) glmfast::cpu_relax();
-                        S->ms_disk += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+                        const double waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+                        S->ms_disk += waited_ms;
+                        S->ct_disk_ms += waited_ms;   // the chunk's line prints it: on the lane's marks the wait looks like the lane's own time
                     }
                     src = S->gpin + (size_t) (gi2 % KL) * S->gstride;
                     ++dk;
                 }
                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                if (st.dev)
+                const bool on_lane = clane != nullptr && glmtier::h2d_plain(F->tier.get(), il, src);   // (a slot of the card's own is in no class)
+                if (on_lane)
+                    clane->copy(gdst + (size_t)j * P.stride, src, Ly.blob);
+                else if (st.dev)
                     F->copy->memcpy(gdst + (size_t)j * P.stride, src, Ly.blob);
                 else glmtier::h2d(F->tier.get(), il, gdst + (size_t) j * P.stride, src, Ly.blob, F->copy);   // glm-dsa B8.4
                 if (st.ram == nullptr) {   // its landing slot is free once this copy ran
+                    if (on_lane) maya::gpuport::stream_wait_lane(*F->copy, *clane);
                     dpct::sync_barrier(S->ev_land[gidx[(size_t)dk - 1] % KL],
                                        F->copy);
                     dq.copied.store(gidx[(size_t) dk - 1] + 1, std::memory_order_release);
@@ -5126,6 +5153,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     else S->ct_ram += Ly.blob;
                 }
             }
+            if (clane) maya::gpuport::stream_wait_lane(*F->copy, *clane);   // the stream's marks and the gap zeroing after the lane's copies
             if (S->stages) S->stage_mark(F->copy);   // the copies are in
             (void) dk0;
             glmd::mmq_zero_gaps(gdst, gr.n, P.stride, Ly.blob, glmd::mmq_group_room(PrefillState::GE, P.stride), F->copy);   // glm-dsa B15.2
@@ -5393,28 +5421,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 const double dl = std::chrono::duration<double, std::milli>(tend - tp).count();
                 S->ev_c1->wait_and_throw();
                 float landed = 0.0f, pc = 0.0f, pt = 0.0f;
-                if (DPCT_CHECK_ERROR(
-                        landed =
-                            (S->ev_pready->get_profiling_info<
-                                 sycl::info::event_profiling::command_end>() -
-                             S->ev_c0->get_profiling_info<
-                                 sycl::info::event_profiling::
-                                     command_start>()) /
-                            1000000.0f) == 0 &&
-                    DPCT_CHECK_ERROR(
-                        pc = (S->ev_c1->get_profiling_info<
-                                  sycl::info::event_profiling::command_end>() -
-                              S->ev_c0->get_profiling_info<
-                                  sycl::info::event_profiling::
-                                      command_start>()) /
-                             1000000.0f) == 0 &&
-                    DPCT_CHECK_ERROR(
-                        pt = (S->ev_pready->get_profiling_info<
-                                  sycl::info::event_profiling::command_end>() -
-                              S->ev_pstart->get_profiling_info<
-                                  sycl::info::event_profiling::
-                                      command_start>()) /
-                             1000000.0f) == 0) {
+                // cudaEventElapsedTime does not wait; the profiling read does, until the event has completed. This reader
+                // runs behind the next layer's prestaging, so it stood there for those copies' whole span, then failed
+                if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready, landed) &&
+                    maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_c1, pc) &&
+                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready, pt)) {
                     const double cm = pt / pre_n;   // (the copies ran back to back from ev_pstart)
                     if (S->stages) S->ct_pre_ms += (double) pt;
                     if (cm > 0.2 && cm < 20.0) S->copy_ms = S->copy_ms > 0.0 ? 0.8 * S->copy_ms + 0.2 * cm : cm;
@@ -5795,6 +5806,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                       S->ct_disk_ms, S->ct_hop_in, lmax, lmin < 1e30 ? lmin : 0.0,
                       S->sev_layer.empty() ? " (no staged groups)" : "");
         std::fprintf(stderr, "%s", line);
+        if (F->copy_lane() != nullptr)   // (the copy engine's copies are not the copy stream's)
+            std::fprintf(stderr, "glm prefill: CUDA%d chunk %d/%d: the copy engine took %u copies (%.2f GB), %u marks\n",
+                         dev_, S->chunk_i, S->chunk_n, F->copy_lane()->copies(),
+                         (double) F->copy_lane()->bytes_copied() / gb, F->copy_lane()->marks());
         S->pr_wall += std::max(0.0, wall);
         S->pr_hop += S->ct_hop_in;
         S->ct_vram = S->ct_ram = S->ct_disk = S->ct_res = S->ct_res_r = S->ct_staged = S->ct_pre = 0;
