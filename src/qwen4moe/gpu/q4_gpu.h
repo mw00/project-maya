@@ -12,8 +12,9 @@
 //   - gets its group-local memory as an argument (16-byte aligned) and carves it with q4_lds_take; no __shared__
 //     arrays in a body. Only the entry point gets the memory: Q4_DYNAMIC_SMEM (CUDA, HIP, emulation) or a
 //     sycl::local_accessor (q4_sycl.h);
-//   - runs in 1-D work-groups of NT threads, NT a compile-time multiple of 64 (every sub-group width divides it), in a
-//     grid of up to three dimensions;
+//   - runs in 1-D work-groups of NT threads, NT a compile-time multiple of 64 from 64 to Q4_NT_MAX = 512 (every
+//     sub-group width divides it), in a grid of up to three dimensions; its entry point declares NT
+//     (Q4_LAUNCH_BOUNDS(NT) here, Q4S_KERNEL(NT) in q4_sycl.h), so the compilers budget registers for NT threads;
 //   - exchanges values between lanes only through q4_shfl*, q4_ballot and the reductions, called by every lane of the
 //     sub-group (sub-group-uniform control flow), and group-local memory only across q4_sync(it);
 //   - sums floats whose order reaches a result only with the canonical reductions (q4_sum16, q4_block_sum16): fixed
@@ -21,8 +22,11 @@
 //     integer sums and ballots may use the whole sub-group (their result does not depend on the order);
 //   - uses no floating-point atomics on values that reach the logits (integer atomics for counters only).
 // Q4_WARP, the sub-group width, is a compile-time constant of the device code: 32 (NVIDIA, RDNA), 64 (gfx9), 16 or 32
-// (Intel), 16, 32 or 64 (emulation). Host code never uses it (in a HIP host pass it is a placeholder): it reads the
-// width from the device (q4g_device_info::warp), and launch shapes never depend on it.
+// (Intel), 16, 32 or 64 (emulation). Host code never uses it: launch shapes and group-local memory sizes never depend
+// on it (Q4_RED_FLOATS(NT) sizes the scratch of the block reductions for every width), and the host reads the width
+// from the device (q4g_device_info::warp). In a HIP host pass Q4_WARP is a placeholder, 16, the narrowest width, so a
+// size computed from it by mistake is too large rather than too small; tools/qwen4/gpu_compile_check.sh rejects
+// Q4_WARP in launch code (q4g_*.cu, q4s_*.cpp, q4a_*.h).
 
 #pragma once
 
@@ -79,10 +83,11 @@
 #        error "q4_gpu.h: unsupported AMD GPU family (gfx9, gfx10, gfx11, gfx12 are supported)"
 #    endif
 #elif defined(Q4_GPU_HIP)
-// HIP host pass: kernel bodies are parsed but not compiled, so any constant works here (see the rules above)
-#    define Q4_WARP 64
+// HIP host pass: kernel bodies are parsed but not compiled for a device. The device passes use 32 or 64; the host
+// placeholder is the narrowest width, so anything sized from it on the host (which the rules forbid) over-allocates.
+#    define Q4_WARP 16
 #elif defined(Q4_GPU_SYCL)
-#    define Q4_WARP Q4_SYCL_SG  // pinned on every kernel with [[sycl::reqd_sub_group_size(Q4_WARP)]]
+#    define Q4_WARP Q4_SYCL_SG  // pinned on every kernel by Q4S_KERNEL(NT) (q4_sycl.h)
 #elif defined(Q4_GPU_EMU)
 #    define Q4_WARP Q4_EMU_WARP
 #endif
@@ -102,14 +107,34 @@ static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the su
 #endif
 
 // loop unrolling hints: Q4_UNROLL before a loop with a constant trip count, Q4_UNROLL_N(4) for a factor. A macro
-// rather than #pragma unroll, which GCC does not know (the emulation compiles with -Wall -Werror too).
+// rather than #pragma unroll, and only in device passes: the host compilers (g++, MSVC) do not know the pragma and
+// warn about it (an error with -Werror or /WX) in Q4_HD functions, and the emulation compiles with -Wall -Werror too.
 #define Q4_PRAGMA(x) _Pragma(#x)
-#if defined(Q4_GPU_EMU)
-#    define Q4_UNROLL
-#    define Q4_UNROLL_N(n)
-#else
+#if defined(Q4_DEVICE_PASS) && !defined(Q4_GPU_EMU)
 #    define Q4_UNROLL      Q4_PRAGMA(unroll)
 #    define Q4_UNROLL_N(n) Q4_PRAGMA(unroll n)
+#else
+#    define Q4_UNROLL
+#    define Q4_UNROLL_N(n)
+#endif
+
+// The largest work-group (rule R4 of the design): 512 threads. With the entry point's Q4_LAUNCH_BOUNDS(NT), every
+// supported GPU runs a group of NT <= 512 at the register count the compiler chose, Xe2's large-GRF mode included.
+#define Q4_NT_MAX 512
+#if defined(Q4_GPU_EMU)
+static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h disagree on the largest work-group");
+#endif
+
+// The group-local floats a body passes as `red` to q4_block_sum16 and q4_block_max: NT / 16, enough for every
+// sub-group width (never NT / Q4_WARP, which is not a host-side constant).
+#define Q4_RED_FLOATS(NT) ((NT) / 16)
+
+// The entry point of a kernel declares its work-group size NT (CUDA, HIP; SYCL entry points use Q4S_KERNEL(NT) of
+// q4_sycl.h), so register allocation targets NT threads and a launch of NT threads cannot fail for lack of registers:
+//   template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_rmsnorm(...) { ... }
+// A launch with more than NT threads fails; the launchers launch exactly NT.
+#if !defined(Q4_GPU_SYCL)
+#    define Q4_LAUNCH_BOUNDS(NT) __launch_bounds__(NT)
 #endif
 
 #if !defined(Q4_GPU_SYCL)
@@ -142,7 +167,7 @@ static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the su
 #define Q4_LDS_MAX 49152  // bytes of group-local memory a launch may ask for (CUDA's limit without an opt-in)
 
 // Carve n objects of type T out of the group-local memory p, keeping 16-byte alignment:
-//   float * xs = q4_lds_take<float>(lds, n); float * red = q4_lds_take<float>(lds, NT / 16);
+//   float * xs = q4_lds_take<float>(lds, n); float * red = q4_lds_take<float>(lds, Q4_RED_FLOATS(NT));
 template <class T>
 Q4_DEV T * q4_lds_take(unsigned char *& p, size_t n) {
     T * r = reinterpret_cast<T *>(p);
@@ -365,11 +390,11 @@ Q4_DEV float q4_max16(const q4_item & it, float v) {
 
 // The canonical work-group sum: q4_sum16 in each group of 16 threads, then each group reduces the NT / 16 group sums
 // the same way (lane l adds red[l], red[l + 16], red[l + 32], ... in that order, then q4_sum16). A fixed tree for a
-// given NT, whatever the sub-group width. `red` is group-local memory of NT / 16 floats; every thread gets the total.
-// Called by all threads of the group.
+// given NT, whatever the sub-group width. `red` is group-local memory of Q4_RED_FLOATS(NT) = NT / 16 floats; every
+// thread gets the total. Called by all threads of the group.
 template <int NT>
 Q4_DEV float q4_block_sum16(const q4_item & it, float v, float * red) {
-    static_assert(NT % 64 == 0 && NT <= 1024, "q4_block_sum16: 64 to 1024 threads, a multiple of 64");
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4_block_sum16: 64 to Q4_NT_MAX threads, a multiple of 64");
     constexpr int NG = NT / 16;
     v = q4_sum16(it, v);
     const int l = it.tid() & 15;
@@ -386,10 +411,12 @@ Q4_DEV float q4_block_sum16(const q4_item & it, float v, float * red) {
     return v;
 }
 
-// work-group max (order-free); `red` is group-local memory of NT / Q4_WARP floats
+// work-group max (order-free). `red` is group-local memory of Q4_RED_FLOATS(NT) = NT / 16 floats, like
+// q4_block_sum16's: this function uses the first NT / Q4_WARP of them, which is NT / 16 on 16-wide sub-groups only.
+// Every thread gets the max; called by all threads of the group.
 template <int NT>
 Q4_DEV float q4_block_max(const q4_item & it, float v, float * red) {
-    static_assert(NT % 64 == 0 && NT <= 1024, "q4_block_max: 64 to 1024 threads, a multiple of 64");
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4_block_max: 64 to Q4_NT_MAX threads, a multiple of 64");
     constexpr int NW = NT / Q4_WARP;
     v = q4_warp_max(it, v);
     if (q4_lane(it) == 0) {
@@ -536,19 +563,21 @@ Q4_DEV float q4_f16_to_f32(uint16_t h) {
 #endif
 }
 
-// FP32 -> FP16, round to nearest even (overflow gives infinity), as the hardware conversion does
+// FP32 -> FP16, round to nearest even (overflow gives infinity), as the hardware conversion does. A NaN gives
+// sign | 0x7e00 on every backend, as q4::fp32_to_fp16 does: the hardware conversions differ there (CUDA's gives
+// 0x7fff, a HIP cast keeps payload bits), so NaNs are canonicalised first and the bits never depend on the backend.
 Q4_DEV uint16_t q4_f32_to_f16(float f) {
+    const uint32_t u = q4_as_u32(f);
+    const uint32_t s = (u >> 16) & 0x8000u;
+    const uint32_t a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) {
+        return (uint16_t) (s | 0x7e00u);
+    }
 #if defined(Q4_GPU_CUDA)
     return __half_as_ushort(__float2half_rn(f));
 #elif defined(Q4_GPU_HIP)
     return __builtin_bit_cast(uint16_t, (_Float16) f);
 #else
-    const uint32_t u = q4_as_u32(f);
-    const uint32_t s = (u >> 16) & 0x8000u;
-    const uint32_t a = u & 0x7fffffffu;
-    if (a > 0x7f800000u) {
-        return (uint16_t) (s | 0x7e00u);  // as q4::fp32_to_fp16
-    }
     if (a >= 0x477ff000u) {  // rounds to >= 65520: infinity
         return (uint16_t) (s | 0x7c00u);
     }
@@ -569,8 +598,8 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__) &&                                                \
     (defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) ||               \
      defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1030__) ||              \
-     defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) ||           \
-     defined(__gfx1036__))
+     defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) ||           \
+     defined(__gfx1035__) || defined(__gfx1036__))
     return __builtin_amdgcn_sdot4(a, b, c, false);  // v_dot4_i32_i8
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);  // v_dot4_i32_iu8, both operands signed
@@ -719,12 +748,27 @@ inline q4g_device_info q4g_query_device(int dev) {
     return d;
 }
 
+// At context creation, once for every kernel the backend launches (rule R4 of the design): the device must run a
+// work-group of nt threads of this kernel with the registers and group-local memory it was compiled with. Without
+// this check such a kernel would fail at its first launch ("too many resources requested for launch").
+//   q4g_check_kernel(&q4g_rmsnorm<256>, 256, "q4g_rmsnorm<256>");
+template <class Kernel>
+inline void q4g_check_kernel(Kernel * kernel, int nt, const char * name) {
+    Q4G(FuncAttributes) a{};
+    Q4G_CHECK(Q4G(FuncGetAttributes)(&a, (const void *) kernel));
+    if (a.maxThreadsPerBlock < nt) {
+        throw std::runtime_error(std::string("q4g_check_kernel: ") + name + " runs at most " +
+                                 std::to_string(a.maxThreadsPerBlock) + " threads per work-group on this device, not " +
+                                 std::to_string(nt));
+    }
+}
+
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
 // RDNA build with -mwavefrontsize64, or a fat binary without this architecture) must stop the backend. Defined in the
 // one .cu file that launches it (q4g_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
-// out[0] = Q4_WARP, out[1] = the device's warpSize.
+// out[0] = Q4_WARP, out[1] = the device's warpSize. Launched with one work-group of 64 threads.
 #    if defined(Q4_GPU_PROBE_IMPL)
-__global__ void q4g_probe_kernel(int * out) {
+__global__ void Q4_LAUNCH_BOUNDS(64) q4g_probe_kernel(int * out) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         out[0] = Q4_WARP;
         out[1] = (int) warpSize;

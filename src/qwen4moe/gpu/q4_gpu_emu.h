@@ -65,7 +65,7 @@ static_assert(Q4_EMU_WARP == 16 || Q4_EMU_WARP == 32 || Q4_EMU_WARP == 64, "Q4_E
 #define __device__
 #define __host__
 #define __forceinline__ inline
-#define __launch_bounds__(...)
+#define __launch_bounds__(...)  // Q4_LAUNCH_BOUNDS(NT): the launch checks the block size instead (64 .. 512 threads)
 #define __shared__ static
 #define __constant__
 
@@ -718,6 +718,26 @@ inline hipError_t hipGetDeviceProperties(hipDeviceProp_t * p, int d) {
     return hipSuccess;
 }
 
+// The subset of hipFuncAttributes the engine reads (q4g_check_kernel of q4_gpu.h): every kernel runs the largest
+// work-group the kernel rules allow, with the strictest target's group-local memory.
+struct hipFuncAttributes {
+    int    maxThreadsPerBlock;
+    int    numRegs;
+    size_t sharedSizeBytes;
+    size_t localSizeBytes;
+    int    maxDynamicSharedSizeBytes;
+};
+
+inline hipError_t hipFuncGetAttributes(hipFuncAttributes * a, const void * kernel) {
+    if (kernel == nullptr) {
+        return q4emu::set_error(hipErrorInvalidValue);
+    }
+    *a                           = hipFuncAttributes{};
+    a->maxThreadsPerBlock        = 512;  // Q4_NT_MAX
+    a->maxDynamicSharedSizeBytes = 48 * 1024;
+    return hipSuccess;
+}
+
 inline hipError_t hipEventCreate(hipEvent_t * e) {
     *e = new q4emu_event_();
     return hipSuccess;
@@ -747,7 +767,8 @@ inline hipError_t hipEventElapsedTime(float * ms, hipEvent_t a, hipEvent_t b) {
 
 namespace q4emu {
 
-constexpr size_t max_dynamic_smem = 48 * 1024;  // the CUDA default without an opt-in; the strictest target
+constexpr size_t   max_dynamic_smem  = 48 * 1024;  // the CUDA default without an opt-in; the strictest target
+constexpr unsigned max_block_threads = 512;        // Q4_NT_MAX of q4_gpu.h (rule R4)
 
 template <class... KArgs, class... Args>
 void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStream_t, Args &&... args) {
@@ -756,10 +777,10 @@ void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStr
         last_message_ref() = why;
         set_error(hipErrorInvalidConfiguration);
     };
-    if (block.y != 1 || block.z != 1 || block.x == 0 || block.x % 64 != 0 || block.x > 1024) {
+    if (block.y != 1 || block.z != 1 || block.x == 0 || block.x % 64 != 0 || block.x > max_block_threads) {
         return bad("block (" + std::to_string(block.x) + "," + std::to_string(block.y) + "," +
                    std::to_string(block.z) +
-                   "): the kernel rules want 1-D blocks of 64 to 1024 threads, a multiple of 64");
+                   "): the kernel rules want 1-D blocks of 64 to 512 threads (Q4_NT_MAX), a multiple of 64");
     }
     if (grid.x == 0 || grid.y == 0 || grid.z == 0 || grid.y > 65535 || grid.z > 65535) {
         return bad("grid out of range");

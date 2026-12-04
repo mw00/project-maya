@@ -32,8 +32,13 @@
 #   Q4_CUDA13_CCCL=13.3.5.0.6       nvidia-cuda-cccl version
 #   PYTHON=python3                  the Python whose pip installs the wheels
 #
-# Idempotent: a part is skipped when its stamp file (PREFIX/<part>/.q4-ok) records the same versions and its compiler
-# still runs. Delete the stamp, or the part's directory, to install it again. Download: about 400 MB; disk: about 1 GB.
+# Idempotent and safe to re-run: a part is skipped when the first line of its stamp (PREFIX/<part>/.q4-ok) names the
+# versions this script pins and its compiler still runs. That check needs neither the network nor apt, so a prefix
+# restored from a cache works without 'apt-get update'. The stamp's second line records the package versions that were
+# actually installed. A part that must be (re)installed is built and self-tested in PREFIX/<part>.new and replaces the
+# old directory only then, so a failed download leaves the previous install in place. Runs that share a prefix take
+# turns (flock on PREFIX/.q4-lock). Delete a stamp, or a part's directory, to install it again.
+# Download: about 400 MB; disk: about 1 GB.
 
 set -euo pipefail
 
@@ -45,6 +50,7 @@ case "${1:-}" in
 esac
 
 PREFIX_ARG=${1:-./.q4-toolchains}
+LOCK_WAIT=${Q4_TC_LOCK_WAIT:-3600}  # seconds to wait for another run on the same prefix
 ONLY=${Q4_TC_ONLY:-cuda13,cuda12,rocm}
 CUDA13_NVCC=${Q4_CUDA13_NVCC:-13.5.37}
 CUDA13_CCCL=${Q4_CUDA13_CCCL:-13.3.5.0.6}
@@ -69,6 +75,16 @@ done
 
 mkdir -p "$PREFIX_ARG"
 P=$(cd "$PREFIX_ARG" && pwd)
+# one run at a time per prefix (two CI jobs sharing a cache directory, say): the lock is released when this shell exits
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$P/.q4-lock"
+    if ! flock -n 9; then
+        say "waiting for another run on $P (up to $LOCK_WAIT s)"
+        flock -w "$LOCK_WAIT" 9 || die "another gpu_toolchains.sh still holds $P/.q4-lock"
+    fi
+else
+    say "no flock on this machine: runs that share $P are not serialised"
+fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/q4tc.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
@@ -110,7 +126,10 @@ deb_unpack() {  # deb_unpack DEST PKG...: download the .debs (no root needed) an
     local d
     for d in "$dl"/*.deb; do
         dpkg-deb -x "$d" "$dest"
+        # what was installed (not what apt offers today): one package=version per line
+        dpkg-deb --show --showformat='${Package}=${Version}\n' "$d" >>"$dest/.q4-debs"
     done
+    sort -u -o "$dest/.q4-debs" "$dest/.q4-debs"
     say "  unpacked $# packages ($(du -sm "$dl" | cut -f1) MB of .debs)"
     rm -rf "$dl"
     # an absolute symlink in a package points into the system: point it into DEST instead
@@ -123,8 +142,49 @@ deb_unpack() {  # deb_unpack DEST PKG...: download the .debs (no root needed) an
     done < <(find "$dest" -type l -lname '/*' 2>/dev/null)
 }
 
-stamp_ok() {  # stamp_ok FILE TEXT: the part is installed with these versions
-    [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]
+deb_versions() {  # deb_versions DIR PKG...: "pkg=version ..." of these packages, as deb_unpack recorded them in DIR
+    local dir=$1 p v out=""
+    shift
+    for p in "$@"; do
+        v=$(awk -F= -v p="$p" '$1 == p { print $2 }' "$dir/.q4-debs" 2>/dev/null)
+        out="$out $p=${v:-?}"
+    done
+    printf '%s' "${out# }"
+}
+
+pip_versions() {  # pip_versions DIR: "name=version ..." of the wheels pip installed into DIR
+    local m out=""
+    for m in "$1"/*.dist-info/METADATA; do
+        [ -f "$m" ] || continue
+        out="$out $(awk '/^Name: / { n = $2 } /^Version: / { v = $2 } END { print n "=" v }' "$m")"
+    done
+    printf '%s' "${out# }"
+}
+
+need_apt() {  # the tools a (re)install from the Ubuntu archive needs; not needed when the stamps are good
+    need_cmd apt-cache "$1"
+    need_cmd apt-get "$1"
+    need_cmd dpkg-deb "$1"
+}
+
+stamp_ok() {  # stamp_ok FILE SPEC: the part was installed for SPEC (the stamp's first line)
+    [ -f "$1" ] && [ "$(head -n 1 "$1")" = "$2" ]
+}
+
+stamp_installed() {  # stamp_installed FILE: the versions the stamp's second line records
+    sed -n '2s/^installed: //p' "$1" 2>/dev/null
+}
+
+write_stamp() {  # write_stamp FILE SPEC INSTALLED
+    printf '%s\ninstalled: %s\n' "$2" "$3" >"$1.tmp"
+    mv "$1.tmp" "$1"
+}
+
+swap_in() {  # swap_in DIR: DIR.new (built and self-tested) replaces DIR
+    rm -rf "$1.old"
+    if [ -e "$1" ]; then mv "$1" "$1.old"; fi
+    mv "$1.new" "$1"
+    rm -rf "$1.old"
 }
 
 write_probe() {  # a small kernel for the self-tests: a warp shuffle, bf16, a math function
@@ -173,23 +233,64 @@ install_cuda13() {
     "$PY" -m pip --version >/dev/null 2>&1 || die "cuda13: '$PY -m pip' does not run (apt-get install python3-pip)"
     need_cmd g++ "nvcc 13 uses the system C++ compiler (gcc 13 on Ubuntu 24.04) as its host compiler"
     say "cuda13: pip nvidia-cuda-nvcc==$CUDA13_NVCC (+ nvvm, crt, runtime) and nvidia-cuda-cccl==$CUDA13_CCCL"
-    rm -rf "$d"
-    pip_target "$d" "nvidia-cuda-nvcc==$CUDA13_NVCC" "nvidia-cuda-cccl==$CUDA13_CCCL"
-    [ -x "$nvcc" ] || die "cuda13: the wheels did not provide nvidia/cu13/bin/nvcc"
+    local n="$d.new"
+    rm -rf "$n"
+    pip_target "$n" "nvidia-cuda-nvcc==$CUDA13_NVCC" "nvidia-cuda-cccl==$CUDA13_CCCL"
+    [ -x "$n/nvidia/cu13/bin/nvcc" ] || die "cuda13: the wheels did not provide nvidia/cu13/bin/nvcc"
     write_probe
-    "$nvcc" -c "$WORK/probe.cu" -o "$WORK/probe13.o" -gencode arch=compute_75,code=sm_75 \
+    "$n/nvidia/cu13/bin/nvcc" -c "$WORK/probe.cu" -o "$WORK/probe13.o" -gencode arch=compute_75,code=sm_75 \
         -gencode arch=compute_120,code=sm_120 -Werror all-warnings -Xcompiler -Wall,-Werror >"$WORK/cc.log" 2>&1 ||
         { cat "$WORK/cc.log" >&2; die "cuda13: self-test failed"; }
-    printf '%s' "$st" >"$d/.q4-ok"
+    write_stamp "$n/.q4-ok" "$st" "$(pip_versions "$n")"
+    swap_in "$d"
     say "cuda13: ok (nvcc $(nvcc_release "$nvcc"); sm_75 + sm_120 self-test passed)"
 }
 
 # --------------------------------------------------------------------------------------------------------------------
 # CUDA 12.0 (PyPI headers + Ubuntu nvcc driver + g++-12)
 
+# g++-12 for nvcc 12.0 (which refuses gcc 13): the system's if it has one, else unpacked into PREFIX/gcc12 (with its
+# own stamp, so that a reinstall of cuda12 reuses it). Sets GCC12: the host compiler, relative to PREFIX when it is
+# in there.
+GCC12=""
+install_gcc12() {
+    if command -v g++-12 >/dev/null 2>&1; then
+        GCC12=$(command -v g++-12)
+        return 0
+    fi
+    local g="$P/gcc12" rel=gcc12/usr/bin/x86_64-linux-gnu-g++-12 st="gcc12 g++-12 from the Ubuntu archive"
+    if stamp_ok "$g/.q4-ok" "$st" && "$P/$rel" --version >/dev/null 2>&1; then
+        GCC12=$rel
+        return 0
+    fi
+    need_apt "g++-12 comes from the Ubuntu archive"
+    say "cuda12: no g++-12 on this machine; unpacking it from the Ubuntu archive into $g"
+    rm -rf "$g.new"
+    local pkgs
+    pkgs=$(deb_closure cpp-12 gcc-12 g++-12 gcc-12-base libgcc-12-dev libstdc++-12-dev)
+    # shellcheck disable=SC2086
+    deb_unpack "$g.new" $pkgs
+    "$g.new/usr/bin/x86_64-linux-gnu-g++-12" --version >/dev/null 2>&1 || die "cuda12: g++-12 did not unpack"
+    write_stamp "$g.new/.q4-ok" "$st" "$(deb_versions "$g.new" g++-12 libstdc++-12-dev)"
+    swap_in "$g"
+    GCC12=$rel
+}
+
 install_cuda12() {
     local d="$P/cuda12"
-    need_cmd apt-cache "the CUDA 12 nvcc driver comes from the Ubuntu archive"
+    # the spec: the PyPI pins plus the Ubuntu toolkit series they pair with (the exact .deb version goes on line 2)
+    local st="cuda12 nvcc-cu12=$CUDA12_NVCC runtime-cu12=$CUDA12_RT cccl-cu12=$CUDA12_CCCL toolkit=12.0.140"
+    local ccbin=""
+    if [ -f "$d/ccbin" ]; then
+        ccbin=$(cat "$d/ccbin")
+        case "$ccbin" in /*) ;; *) ccbin="$P/$ccbin" ;; esac
+    fi
+    if stamp_ok "$d/.q4-ok" "$st" && [ -n "$(nvcc_release "$d/bin/nvcc")" ] && "$ccbin" --version >/dev/null 2>&1; then
+        say "cuda12: already installed (nvcc $(nvcc_release "$d/bin/nvcc"), host compiler $ccbin)"
+        return 0
+    fi
+    need_apt "the CUDA 12 nvcc driver comes from the Ubuntu archive"
+    need_cmd "$PY" "Python 3 with pip installs the CUDA wheels"
     local tk_ver
     tk_ver=$(apt_candidate nvidia-cuda-toolkit)
     case "$tk_ver" in
@@ -197,20 +298,13 @@ install_cuda12() {
         "") die "cuda12: apt has no nvidia-cuda-toolkit (Ubuntu 24.04 with multiverse enabled; 'sudo apt-get update')" ;;
         *) die "cuda12: apt offers nvidia-cuda-toolkit $tk_ver; this script pairs 12.0.140 (Ubuntu 24.04) with PyPI" ;;
     esac
-    local st="cuda12 nvcc-cu12=$CUDA12_NVCC runtime-cu12=$CUDA12_RT cccl-cu12=$CUDA12_CCCL toolkit=$tk_ver"
-    local ccbin=""
-    if [ -f "$d/ccbin" ]; then
-        ccbin=$(cat "$d/ccbin")
-        case "$ccbin" in /*) ;; *) ccbin="$P/$ccbin" ;; esac
-    fi
-    if stamp_ok "$d/.q4-ok" "$st" && [ -n "$(nvcc_release "$d/bin/nvcc")" ] && [ -x "$ccbin" ]; then
-        say "cuda12: already installed (nvcc $(nvcc_release "$d/bin/nvcc"), host compiler $ccbin)"
-        return 0
-    fi
-    need_cmd "$PY" "Python 3 with pip installs the CUDA wheels"
+    install_gcc12
+    local rel=$GCC12
+    case "$rel" in /*) ccbin=$rel ;; *) ccbin="$P/$rel" ;; esac
     say "cuda12: pip nvidia-cuda-nvcc-cu12==$CUDA12_NVCC nvidia-cuda-runtime-cu12==$CUDA12_RT nvidia-cuda-cccl-cu12==$CUDA12_CCCL"
-    rm -rf "$d"
-    mkdir -p "$d/bin/crt" "$d/nvvm/bin" "$d/nvvm/libdevice" "$d/include"
+    local n="$d.new"
+    rm -rf "$n"
+    mkdir -p "$n/bin/crt" "$n/nvvm/bin" "$n/nvvm/libdevice" "$n/include"
     local py="$WORK/cu12py" deb="$WORK/cu12deb"
     pip_target "$py" --no-deps "nvidia-cuda-nvcc-cu12==$CUDA12_NVCC" "nvidia-cuda-runtime-cu12==$CUDA12_RT" \
         "nvidia-cuda-cccl-cu12==$CUDA12_CCCL"
@@ -218,19 +312,19 @@ install_cuda12() {
     deb_unpack "$deb" nvidia-cuda-toolkit libcu++-dev
     # the driver programs from the .deb; ptxas and libdevice from the wheel
     cp "$deb/usr/lib/nvidia-cuda-toolkit/bin/nvcc" "$deb/usr/bin/cudafe++" "$deb/usr/bin/fatbinary" \
-        "$deb/usr/bin/nvlink" "$deb/usr/bin/bin2c" "$d/bin/"
-    cp "$deb/usr/lib/nvidia-cuda-toolkit/bin/crt/"* "$d/bin/crt/"
-    cp "$deb/usr/lib/nvidia-cuda-toolkit/bin/cicc" "$d/nvvm/bin/"
-    cp "$py/nvidia/cuda_nvcc/bin/ptxas" "$d/bin/"
-    cp "$py/nvidia/cuda_nvcc/nvvm/libdevice/libdevice.10.bc" "$d/nvvm/libdevice/"
+        "$deb/usr/bin/nvlink" "$deb/usr/bin/bin2c" "$n/bin/"
+    cp "$deb/usr/lib/nvidia-cuda-toolkit/bin/crt/"* "$n/bin/crt/"
+    cp "$deb/usr/lib/nvidia-cuda-toolkit/bin/cicc" "$n/nvvm/bin/"
+    cp "$py/nvidia/cuda_nvcc/bin/ptxas" "$n/bin/"
+    cp "$py/nvidia/cuda_nvcc/nvvm/libdevice/libdevice.10.bc" "$n/nvvm/libdevice/"
     # headers: runtime, crt, cccl (cub, thrust, cuda/), then libcu++ only where the wheels have nothing (nv/)
     local s
     for s in cuda_runtime cuda_nvcc cuda_cccl; do
-        cp -r "$py/nvidia/$s/include/." "$d/include/"
+        cp -r "$py/nvidia/$s/include/." "$n/include/"
     done
-    [ -e "$d/include/nv" ] || cp -r "$deb/usr/include/nv" "$d/include/"
-    rm -f "$d/include/__init__.py"
-    cat >"$d/bin/nvcc.profile" <<'EOF'
+    [ -e "$n/include/nv" ] || cp -r "$deb/usr/include/nv" "$n/include/"
+    rm -f "$n/include/__init__.py"
+    cat >"$n/bin/nvcc.profile" <<'EOF'
 TOP              = $(_HERE_)/..
 NVVMIR_LIBRARY_DIR = $(TOP)/nvvm/libdevice
 LD_LIBRARY_PATH += $(TOP)/lib:
@@ -240,26 +334,14 @@ LIBRARIES        =+ $(_SPACE_) "-L$(TOP)/lib/stubs" "-L$(TOP)/lib"
 CUDAFE_FLAGS    +=
 PTXAS_FLAGS     +=
 EOF
-    # host compiler: nvcc 12.0 accepts gcc <= 12
-    local rel
-    if command -v g++-12 >/dev/null 2>&1; then
-        ccbin=$(command -v g++-12)
-        rel=$ccbin
-    else
-        say "cuda12: no g++-12 on this machine; unpacking it from the Ubuntu archive into $P/gcc12"
-        rm -rf "$P/gcc12"
-        # shellcheck disable=SC2046
-        deb_unpack "$P/gcc12" $(deb_closure cpp-12 gcc-12 g++-12 gcc-12-base libgcc-12-dev libstdc++-12-dev)
-        rel=gcc12/usr/bin/x86_64-linux-gnu-g++-12
-        ccbin="$P/$rel"
-        [ -x "$ccbin" ] || die "cuda12: g++-12 did not unpack"
-    fi
-    printf '%s' "$rel" >"$d/ccbin"
+    printf '%s' "$rel" >"$n/ccbin"
     write_probe
-    "$d/bin/nvcc" -ccbin "$ccbin" -c "$WORK/probe.cu" -o "$WORK/probe12.o" -gencode arch=compute_70,code=sm_70 \
+    "$n/bin/nvcc" -ccbin "$ccbin" -c "$WORK/probe.cu" -o "$WORK/probe12.o" -gencode arch=compute_70,code=sm_70 \
         -gencode arch=compute_90,code=sm_90 -Werror all-warnings -Xcompiler -Wall,-Werror >"$WORK/cc.log" 2>&1 ||
         { cat "$WORK/cc.log" >&2; die "cuda12: self-test failed"; }
-    printf '%s' "$st" >"$d/.q4-ok"
+    write_stamp "$n/.q4-ok" "$st" \
+        "$(deb_versions "$deb" nvidia-cuda-toolkit libcu++-dev) $(pip_versions "$py") host=$("$ccbin" -dumpfullversion)"
+    swap_in "$d"
     say "cuda12: ok (nvcc $(nvcc_release "$d/bin/nvcc"); sm_70 + sm_90 self-test passed; host compiler $ccbin)"
 }
 
@@ -278,31 +360,10 @@ find_llvm_ge18() {  # the bin directory of a system LLVM >= 18 with clang++, llv
     return 1
 }
 
-install_rocm() {
-    local d="$P/rocm"
-    need_cmd apt-cache "HIP comes from the Ubuntu archive"
-    local hip_ver dl_ver devlibs="rocm-device-libs-17"
-    hip_ver=$(apt_candidate hipcc)
-    dl_ver=$(apt_candidate "$devlibs")
-    [ -n "$hip_ver" ] || die "rocm: apt has no hipcc (Ubuntu 24.04 with universe enabled; 'sudo apt-get update')"
-    [ -n "$dl_ver" ] || die "rocm: apt has no $devlibs (this script follows Ubuntu 24.04's HIP 5.7)"
-    local st="rocm hipcc=$hip_ver $devlibs=$dl_ver"
-    local r="$d/usr"
-    local clang="$r/lib/llvm-17/bin/clang++" bc="$r/lib/llvm-17/lib/clang/17/amdgcn/bitcode"
-    export LD_LIBRARY_PATH="$r/lib/x86_64-linux-gnu:$r/lib/llvm-17/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    if stamp_ok "$d/.q4-ok" "$st" && "$clang" --version >/dev/null 2>&1 && [ -d "$bc" ]; then
-        say "rocm: already installed (hipcc $hip_ver)"
-    else
-        say "rocm: apt hipcc $hip_ver, libamdhip64-dev, $devlibs, clang-17, lld-17 and the dependencies this machine lacks"
-        rm -rf "$d"
-        local pkgs
-        pkgs=$(deb_closure hipcc libamdhip64-dev "$devlibs" clang-17 clang-tools-17 libclang-common-17-dev lld-17)
-        # shellcheck disable=SC2086
-        deb_unpack "$d" $pkgs
-        [ -x "$clang" ] || die "rocm: clang-17 did not unpack"
-        [ -d "$bc" ] || die "rocm: the device libraries did not unpack"
-        write_probe
-        # the way CMake's HIP language calls clang, then the way hipcc does
+rocm_selftest() {  # rocm_selftest ROOT: compile the probe the way CMake's HIP language calls clang, then as hipcc does
+    local r=$1 clang="$1/lib/llvm-17/bin/clang++" bc="$1/lib/llvm-17/lib/clang/17/amdgcn/bitcode"
+    (
+        export LD_LIBRARY_PATH="$r/lib/x86_64-linux-gnu:$r/lib/llvm-17/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         "$clang" -x hip --offload-arch=gfx1100 --offload-arch=gfx906 -c "$WORK/probe.cu" -o "$WORK/probe_hip.o" \
             --rocm-path="$r" --rocm-device-lib-path="$bc" -Wall -Werror >"$WORK/cc.log" 2>&1 ||
             { cat "$WORK/cc.log" >&2; die "rocm: clang-17 self-test failed"; }
@@ -312,7 +373,42 @@ install_rocm() {
                 -c "$WORK/probe.cu" -o "$WORK/probe_hipcc.o" -Wall -Werror >"$WORK/cc.log" 2>&1 ||
                 { cat "$WORK/cc.log" >&2; die "rocm: hipcc self-test failed"; }
         fi
-        printf '%s' "$st" >"$d/.q4-ok"
+    )
+}
+
+install_rocm() {
+    local d="$P/rocm" devlibs="rocm-device-libs-17"
+    # the spec: the HIP release and the LLVM this script lays out (the exact .deb versions go on the stamp's line 2)
+    local st="rocm hip=5.7 $devlibs clang-17 lld-17"
+    local r="$d/usr"
+    local clang="$r/lib/llvm-17/bin/clang++" bc="$r/lib/llvm-17/lib/clang/17/amdgcn/bitcode"
+    if stamp_ok "$d/.q4-ok" "$st" && [ -d "$bc" ] &&
+        LD_LIBRARY_PATH="$r/lib/x86_64-linux-gnu:$r/lib/llvm-17/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$clang" --version >/dev/null 2>&1; then
+        say "rocm: already installed ($(stamp_installed "$d/.q4-ok" | cut -d' ' -f1-2))"
+    else
+        need_apt "HIP comes from the Ubuntu archive"
+        local hip_ver dl_ver
+        hip_ver=$(apt_candidate hipcc)
+        dl_ver=$(apt_candidate "$devlibs")
+        case "$hip_ver" in
+            5.7.*) ;;
+            "") die "rocm: apt has no hipcc (Ubuntu 24.04 with universe enabled; 'sudo apt-get update')" ;;
+            *) die "rocm: apt offers hipcc $hip_ver; this script lays out Ubuntu 24.04's HIP 5.7 with clang 17" ;;
+        esac
+        [ -n "$dl_ver" ] || die "rocm: apt has no $devlibs (this script follows Ubuntu 24.04's HIP 5.7)"
+        say "rocm: apt hipcc $hip_ver, libamdhip64-dev, $devlibs, clang-17, lld-17 and the dependencies this machine lacks"
+        local n="$d.new" pkgs
+        rm -rf "$n"
+        pkgs=$(deb_closure hipcc libamdhip64-dev "$devlibs" clang-17 clang-tools-17 libclang-common-17-dev lld-17)
+        # shellcheck disable=SC2086
+        deb_unpack "$n" $pkgs
+        [ -x "$n/usr/lib/llvm-17/bin/clang++" ] || die "rocm: clang-17 did not unpack"
+        [ -d "$n/usr/lib/llvm-17/lib/clang/17/amdgcn/bitcode" ] || die "rocm: the device libraries did not unpack"
+        write_probe
+        rocm_selftest "$n/usr"
+        write_stamp "$n/.q4-ok" "$st" "$(deb_versions "$n" hipcc "$devlibs" clang-17 lld-17 libamdhip64-dev)"
+        swap_in "$d"
         say "rocm: ok (hipcc $hip_ver, clang 17; gfx1100 + gfx906 self-test passed)"
     fi
 
@@ -324,15 +420,16 @@ install_rocm() {
         return 0
     fi
     if [ ! -f "$g12/oclc_isa_version_1201.bc" ] || [ "$(cat "$g12/.llvm" 2>/dev/null)" != "$llvm" ]; then
-        rm -rf "$g12"
-        mkdir -p "$g12"
-        cp "$bc"/*.bc "$g12/"
+        rm -rf "$g12.new"
+        mkdir -p "$g12.new"
+        cp "$bc"/*.bc "$g12.new/"
         local v
         for v in 1200:12000 1201:12001; do
             "$llvm/llvm-dis" "$bc/oclc_isa_version_1100.bc" -o - | sed "s/i32 11000/i32 ${v#*:}/" |
-                "$llvm/llvm-as" -o "$g12/oclc_isa_version_${v%%:*}.bc"
+                "$llvm/llvm-as" -o "$g12.new/oclc_isa_version_${v%%:*}.bc"
         done
-        printf '%s' "$llvm" >"$g12/.llvm"
+        printf '%s' "$llvm" >"$g12.new/.llvm"
+        swap_in "$g12"
     fi
     write_probe
     if "$llvm/clang++" -x hip --offload-arch=gfx1200 --offload-arch=gfx1201 -c "$WORK/probe.cu" \
@@ -348,8 +445,9 @@ install_rocm() {
 # --------------------------------------------------------------------------------------------------------------------
 
 write_env() {
-    # no absolute paths into the prefix: the file finds its prefix when it is sourced
-    cat >"$P/env.sh" <<'EOF'
+    # no absolute paths into the prefix: the file finds its prefix when it is sourced; written next to it and renamed,
+    # so a reader never sees half a file
+    cat >"$P/env.sh.tmp" <<'EOF'
 # Project Maya - qwen4moe
 # Written by tools/qwen4/gpu_toolchains.sh. Source it (bash) to use the GPU toolchains of this prefix:
 #   source PREFIX/env.sh
@@ -382,6 +480,7 @@ if [ -f "$Q4_TOOLCHAINS/rocm/.q4-ok" ]; then
     fi
 fi
 EOF
+    mv "$P/env.sh.tmp" "$P/env.sh"
 }
 
 failed=""
@@ -394,7 +493,11 @@ run_part() {  # each part in its own subshell with errexit on, so one failing pa
     )
     rc=$?
     set -e
-    [ $rc -eq 0 ] || failed="$failed $1"
+    if [ $rc -ne 0 ]; then
+        failed="$failed $1"
+        # a half-built replacement goes; the previous install, if any, stays as it was
+        rm -rf "$P/$1.new" "$P/gcc12.new" "$P/rocm/gfx12-bitcode.new"
+    fi
 }
 
 say "prefix $P (parts: $ONLY)"
