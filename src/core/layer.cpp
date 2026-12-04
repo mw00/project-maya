@@ -41,7 +41,6 @@ namespace maya::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
-constexpr float RMS_EPS = 1e-6f;
 const std::string EMBEDDING_NAME = "token_embd.weight";
 // qwen4exp.attention.layer_norm_rms_epsilon, used for BOTH norms here
 /// A Q8_K buffer needs `n` a multiple of 256 and `n/256` blocks of 292 bytes.
@@ -245,7 +244,7 @@ st_begin(layer, 10, stream);
 const bool fused_pre = g_fused_gdn && native_gdn_enabled() && native_bf16_projections && g.ssm_d_conv == 4 &&
                        g.ssm_state_size == 128;
 if (fused_pre) {
-    fused_gdn_conv_l2(b.conv_state, b.qkv, conv_kernel, b.h, (int) C, (int) (2 * g.ssm_k_heads), RMS_EPS, stream);
+    fused_gdn_conv_l2(b.conv_state, b.qkv, conv_kernel, b.h, (int) C, (int) (2 * g.ssm_k_heads), g.norm_eps, stream);
 } else
 try {
     if (native_gdn_enabled()) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel, b.conv_out, b.h, C, g.ssm_d_conv, stream);
@@ -261,11 +260,11 @@ st_end(layer, 10, stream);
 st_begin(layer, 11, stream);    int64_t qk = g.ssm_state_size * g.ssm_k_heads;
 if (!fused_pre) try {
     if (native_gdn_enabled()) {
-        native_gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-        native_gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
+        native_gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, g.norm_eps, stream);
+        native_gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, g.norm_eps, stream);
     } else {
-        gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-        gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
+        gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, g.norm_eps, stream);
+        gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, g.norm_eps, stream);
     }
 } catch (const std::exception& error) { err = v.name("gdn_l2_norm") + ": " + error.what(); return false; }
 // The recurrence needs another 1/sqrt(S) beyond Q/K normalization. The legacy
@@ -317,10 +316,10 @@ st_begin(layer, 12, stream);
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
 try {
-    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
+    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, g.norm_eps, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
-    else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
-    else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
+    else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, g.norm_eps, stream);
+    else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, g.norm_eps, stream);
 } catch (const std::exception& error) { err = v.name("gdn_out_norm") + ": " + error.what(); return false; }
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
@@ -472,7 +471,7 @@ if (!moe_route(tables, g, layer, k, b, x, stream, err, db)) return false;    ret
 namespace {using maya::kernels::QsaIndexerBuffers;using maya::kernels::QsaShapes;
 /// The geometry the QSA kernels want, from the one place that defines it.  `ModelGeometry` carries the widths
 /// the LAYOUT needs; `QsaShapes` adds `n_rot`, `idx_block` and `idx_top_k`, which are kernel contracts.
-QsaShapes qsa_shapes(const ModelGeometry& g) {    QsaShapes s = maya::kernels::qsa_real_shapes();    s.n_head = g.n_head;    s.n_head_kv = g.n_head_kv;    s.head_dim = g.head_dim;    s.idx_n_head = g.idx_q_heads;    s.idx_dim = g.idx_key_dim;    return s;}
+QsaShapes qsa_shapes(const ModelGeometry& g) { return g.qsa_shapes(); }
 uint64_t align_up16(uint64_t n) { return (n + 15) & ~15ull; }
 /// One cursor over an arena, so every region is 16-byte aligned without a list of hand-added offsets.
 struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>    T* take(uint64_t count) {        T* r = (T*) (p + used);        used = align_up16(used + count * sizeof(T));        return r;    }    uint8_t* take_bytes(uint64_t n) {        uint8_t* r = p + used;        used = align_up16(used + n);        return r;    }};
@@ -657,7 +656,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     if (share_rope == nullptr) {
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
-        maya::kernels::build_rope_table((int) s.n_rot, maya::kernels::qsa_freq_base(), (int) max_cells,
+        maya::kernels::build_rope_table((int) s.n_rot, g.rope_freq_base, (int) max_cells,
                                           hc.data(), hs.data());
         cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
@@ -841,9 +840,9 @@ static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const 
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace maya::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t n_bid = n_kv / s.idx_block;    const int64_t width = qsa_selection_width(n_kv, s);    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
 const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
     try {
-        if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);
-        else rms_norm_weighted(data, (const float*) norm->data, rows, cols, RMS_EPS, stream);
-        if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, (float) qsa_freq_base(), st.pos_dev, stream);
+        if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, g.norm_eps, stream);
+        else rms_norm_weighted(data, (const float*) norm->data, rows, cols, g.norm_eps, stream);
+        if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, g.rope_freq_base, st.pos_dev, stream);
         else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, st.pos_dev, stream);
         return true;
     } catch (const std::exception& error) {
@@ -905,9 +904,9 @@ if (st.kv_hybrid) {
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
-            (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, (float) qsa_freq_base(), stream);
+            (const float*) w_ikn->data, g.norm_eps, ib, s, st.max_cells, g.rope_freq_base, stream);
     } catch (const std::exception& error) { err = v.name("native_indexer") + ": " + error.what(); return false; }
-} else indexer_key_append(b.idx_raw, st.pos_dev, pos_base, (const float*) w_ikn->data, RMS_EPS, ib, s,
+} else indexer_key_append(b.idx_raw, st.pos_dev, pos_base, (const float*) w_ikn->data, g.norm_eps, ib, s,
                           st.cos_tab, st.sin_tab, stream);    }
 // ---- 6. the query projection, and the HALF-SPLIT into q and gate.
 //
@@ -1063,7 +1062,7 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
     }
     const maya::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     maya::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
-                            (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
+                            (const uint16_t*) wu->data, nullptr, g.norm_eps, gs, bb.gr,
                             bb.mixed, bb.inject, stream);
     return true;
 }
@@ -1130,39 +1129,23 @@ static void dump_half(const BlockBuffers& bb, const ModelGeometry& g, int64_t la
     dump_slot(bb.dump, g, layer, src, off, n, stream);
 }
 bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,                     int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,                     const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,                     const Doorbell* db, const PleRun* ple, int half, int stage_prefix) {
-    // ================================ THE PLE, AT LAYER 1 ONLY ================================
-    //
-    // **THIS IS THE CALL WHOSE ABSENCE FAILED GATE C1.**  Layer 1 carries the six `blk.1.ple_*` tensors and no
-    // other layer does; every part of the module was built and parity-tested and none of it was reachable from
-    // here.  The block's output is `hidden + gated + silu(conv)` on the RESIDUAL STACK ITSELF, so it is a
-    // residual update applied BEFORE layer 1's own `gr_read` - which is what the architecture means by the
-    // gathered rows arriving "before layer 2".
-    //
-    // **THE HASH AND THE GATHER ARE *NOT* HERE, AND THAT IS THE WHOLE REASON `ple_stage_token` EXISTS.**  Both
-    // are HOST operations - the hash is 64-bit multiply/xor that `qwen4exp.cpp` says is host-side because "ggml
-    // has no int64 and no xor", and the table is a host mapping.  This function is CAPTURED, so anything host
-    // side in it runs ONCE, at capture time, and the graph then replays that result for every token: the engine
-    // would gather the capture-time token's rows forever and produce a perfectly finite, perfectly stable,
-    // completely wrong answer.  It is the same bug as the doorbell's cloned literal, and it is silent.
-    //
-    // So the driver calls `ple_stage_token` once per token, BEFORE the graphs, and what is captured here is only
-    // the device half: `ple_block` reading `emb_dev`, and the history shift.
+    // The driver stages the host hash and gather before graph replay. Only the residual update and
+    // history shift belong in the captured PLE layer, before its first GR read.
     const bool fused = g_fused_gr && stage_prefix == 0 && half == 0 &&
                        maya::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
     // layer-1's FFN write has not been applied to R yet - unless a control vector follows it, which needs R
     bool pending_ffn = fused && layer > 0 && !maya::kernels::cvec().covers(layer - 1);
-    if (ple != nullptr && ple->ready() && layer == 1 && (half == 0 || half == 1)) {
+    if (ple != nullptr && ple->ready() && layer == g.ple_layer && (half == 0 || half == 1)) {
         if (pending_ffn) {
             const maya::kernels::GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
             gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
             pending_ffn = false;
         }
-        const int64_t hcd = maya::kernels::NG_HC_DIM;
         maya::kernels::PleOut po;
         // Exports must not alias the block's internal workspace. The previous diagnostic views used a
         // different layout inside that workspace: exporting gated values overwrote normalized values
         // before the latter were copied to history. Allocate only the one export the recurrence needs.
-        po.normalized = (float*) ((uint8_t*) ple->scratch + maya::kernels::ple_block_scratch_bytes());
+        po.normalized = (float*) ((uint8_t*) ple->scratch + maya::kernels::ple_block_scratch_bytes(ple->w));
         // `result` IS THE RESIDUAL, in place: the block computes `hidden[i] + gated[i] + conv[i]` elementwise,
         // so reading and writing `R` at the same index is well-defined.
         po.result = bb.R;
@@ -1181,7 +1164,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
         // from `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`), so a row shift is a STRIDED copy of
         // NG_HIST-1 elements per channel and an append is a strided copy of one - not a flat memmove, which
         // would be the natural reading and would scramble the channels.
-        maya::kernels::ple_history_advance(ple->hist, po.normalized, stream);
+        maya::kernels::ple_history_advance(ple->hist, po.normalized, stream, (int) g.hc_dim());
         if (cudaPeekAtLastError() != cudaSuccess) {
             err = "block_layer_pre: the PLE history shift failed";
             return false;
@@ -1208,13 +1191,14 @@ float* R = bb.R;
 st_begin(layer, 0, stream);
     if (fused) {
         maya::kernels::FusedGrArgs fa;
+        fa.n_embd = g.n_embd; fa.hc_lr = g.hc_lr;
         fa.R = R; fa.R_out = R; fa.apply = pending_ffn; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject2;
         fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = (const uint16_t*) w_down[0]->data;
         fa.w_up = (const uint16_t*) w_up[0]->data; fa.w_inject = (const uint16_t*) w_inject[0]->data;
-        fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
+        fa.eps = g.norm_eps; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
         maya::kernels::fused_gr_read(fa, stream);
     } else {
-    gr_read(R, (const float*) w_norm[0]->data, (const uint16_t*) w_down[0]->data,            (const uint16_t*) w_up[0]->data, (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+    gr_read(R, (const float*) w_norm[0]->data, (const uint16_t*) w_down[0]->data,            (const uint16_t*) w_up[0]->data, (const uint16_t*) w_inject[0]->data, g.norm_eps, gs, bb.gr, bb.mixed,            bb.inject, stream);
     }
     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
@@ -1231,13 +1215,14 @@ st_begin(layer, 0, stream);
 st_begin(layer, 3, stream);
     if (fused) {
         maya::kernels::FusedGrArgs fa;
+        fa.n_embd = g.n_embd; fa.hc_lr = g.hc_lr;
         fa.R = R; fa.R_out = R; fa.apply = true; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject;
         fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = (const uint16_t*) w_down[1]->data;
         fa.w_up = (const uint16_t*) w_up[1]->data; fa.w_inject = (const uint16_t*) w_inject[1]->data;
-        fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
+        fa.eps = g.norm_eps; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
         maya::kernels::fused_gr_read(fa, stream);
     } else {
-    gr_read(R, (const float*) w_norm[1]->data, (const uint16_t*) w_down[1]->data,            (const uint16_t*) w_up[1]->data, (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+    gr_read(R, (const float*) w_norm[1]->data, (const uint16_t*) w_down[1]->data,            (const uint16_t*) w_up[1]->data, (const uint16_t*) w_inject[1]->data, g.norm_eps, gs, bb.gr, bb.mixed,            bb.inject, stream);
     }
     st_end(layer, 3, stream);        }
     if (run4) {
@@ -1260,7 +1245,7 @@ bool ple_issue_token(const PleRun& p, std::string& err) {
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
     if (!p.ready()) { err = "ple_finish_token: the PLE run is not ready"; return false; }
     if (!p.table->collect(p.emb_host, err)) { err = "ple_finish_token: " + err; return false; }
-    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) maya::kernels::NG_N_EMBD * sizeof(float),
+    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) p.table->embedding_width() * sizeof(float),
                         cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
         err = "ple_finish_token: the row upload failed";
         return false;
@@ -1273,9 +1258,9 @@ bool ple_stage_token(const PleRun& p, void* stream, std::string& err) {
     return ple_finish_token(p, stream, err);
 }
 
-uint64_t ple_run_scratch_bytes() {
+uint64_t ple_run_scratch_bytes(const maya::kernels::PleWeights& w) {
     // Internal workspace followed by a disjoint normalized export used for the next history row.
-    return maya::kernels::ple_block_scratch_bytes() + maya::kernels::NG_HC_DIM * sizeof(float);
+    return maya::kernels::ple_block_scratch_bytes(w) + (size_t) w.hc * w.n_embd * sizeof(float);
 }
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,                      const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,                      std::string& err) {    const maya::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};

@@ -512,30 +512,16 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
 /// are the only part of the model that does not fit in VRAM, so the CPU pool and the VRAM-resident experts fill
 /// `parts` and this function owns the two ends.  In P2.S5 everything is a miss, so a caller passes whatever the
 /// pool produced; the doorbell protocol is what lets it be produced DURING this layer rather than before it.
-// ================================ THE PLE (LAYER 1'S PER-LAYER EMBEDDING) ================================
-//
-// **THIS MODULE EXISTED, WAS PARITY-TESTED, AND WAS NEVER CALLED - WHICH IS WHY GATE C1 FAILED.**  Layer 1 is
-// the only layer with `blk.1.ple_*` tensors (six of them) and `block_layer` ran GDN/QSA + GR + MoE without it,
-// so the engine computed a different model.  `ple_parity` verifies all three pieces against things that are
-// not this project's code - the hash against `ref/ngram.py` with the artifact's own constants, the IQ4_NL row
-// read against numpy over the original GGUF, and the block against ggml's own graph - and none of that helps
-// if nothing calls it.
-//
-// THE TABLE IS NOT IN THE PACK.  `per_layer_token_embd.weight` is 51.2e9 elements (28.8 GB) of IQ4_NL in the
-// ORIGINAL second GGUF shard, and it is the only tensor this engine reads from the GGUF rather than from the
-// canonical pack.  It is also why the PLE is cheap: sixteen 90-byte rows per token is 1440 bytes of traffic,
-// against the experts' 664 MB.
+// The host gathers this token's rows from per_layer_token_embd.weight before the captured device stage.
 struct PleRun {
-    /// Null when the PLE is not wired (no table, or a pack without `blk.1.ple_*`).  Then `block_layer_pre`
-    /// SKIPS the module entirely, which is what every measurement before this change did.
+    /// Null if PLE was explicitly disabled.
     maya::kernels::PleTable* table = nullptr;
     maya::kernels::PleWeights w;
     /// The session's PLE state, by pointer so `block_layer_pre` needs no `SessionState`.
     const int32_t* token = nullptr;    ///< the token being decoded
     const int32_t* prev = nullptr;     ///< (2,) predecessors, OLDEST FIRST, `-1` where there is none
     float* hist = nullptr;             ///< NG_HIST x hc_dim NORMALIZED history, row-fastest
-    /// The gathered 2560-wide row vector on the DEVICE, and the host staging it is copied from: `gather`
-    /// writes HOST memory (the table is a host mapping) and the block wants the device.
+    /// One n_embd-wide vector on device and its host staging buffer.
     float* emb_dev = nullptr;
     float* emb_host = nullptr;
     /// Internal workspace plus a disjoint normalized export for the next history row.
@@ -566,7 +552,7 @@ bool ple_issue_token(const PleRun& p, std::string& err);
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err);
 
 /// Internal PLE workspace plus one separate hc_dim normalized row for advancing history.
-uint64_t ple_run_scratch_bytes();
+uint64_t ple_run_scratch_bytes(const maya::kernels::PleWeights& w = {});
 
 /// `ple` is the layer-1 PLE, or null to skip it (which is what every measurement before LEDGER L123 did).
 /// It is applied INSIDE `pre[1]`, before layer 1's own `gr_read`, because the block's output is

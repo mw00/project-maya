@@ -1,6 +1,9 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "maya/core/layout.hpp"
+#include "maya/artifact/gguf_reader.hpp"
 
+#include <climits>
+#include <cmath>
 #include <cstdio>
 
 namespace maya::core {
@@ -133,6 +136,88 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
 }
 
 }  // namespace
+
+ModelGeometry ModelGeometry::from_gguf(const GgufFile& file, bool draft) {
+    const std::string arch_error = check_architecture(file);
+    if (!arch_error.empty()) throw std::runtime_error(arch_error);
+    const std::string prefix = "qwen4exp.";
+    auto invalid = [&](const char* key) { return std::runtime_error("missing or invalid GGUF field " + prefix + key); };
+    auto integer = [&](const char* key, int minimum = 1) -> int64_t {
+        const auto* v = file.get(prefix + key);
+        if (!v || (v->type != MetaType::U32 && v->type != MetaType::I32) ||
+            v->u < uint64_t(minimum) || v->u > INT_MAX) throw invalid(key);
+        return static_cast<int64_t>(v->u);
+    };
+    auto real = [&](const char* key) -> float {
+        const auto* v = file.get(prefix + key);
+        if (!v || v->type != MetaType::F32 || !std::isfinite(v->f) || v->f <= 0) throw invalid(key);
+        return static_cast<float>(v->f);
+    };
+    ModelGeometry g;
+    const auto blocks = integer("block_count");
+    const auto nextn = file.get(prefix + "nextn_predict_layers") ? integer("nextn_predict_layers", 0) : 0;
+    g.n_layers = blocks - nextn;
+    g.n_embd = integer("embedding_length");
+    g.qsa_interval = integer("full_attention_interval");
+    g.n_head = integer("attention.head_count");
+    g.n_head_kv = integer("attention.head_count_kv");
+    g.head_dim = integer("attention.key_length");
+    g.n_rot = integer("rope.dimension_count");
+    g.rope_freq_base = real("rope.freq_base");
+    g.norm_eps = real("attention.layer_norm_rms_epsilon");
+    g.idx_q_heads = integer("attention.indexer.head_count");
+    g.idx_key_dim = integer("attention.indexer.key_length");
+    g.idx_top_k = integer("attention.indexer.top_k");
+    g.ssm_state_size = integer("ssm.state_size");
+    g.ssm_k_heads = integer("ssm.group_count");
+    g.ssm_v_heads = integer("ssm.time_step_rank");
+    g.ssm_d_conv = integer("ssm.conv_kernel");
+    g.ssm_value_dim = integer("ssm.inner_size");
+    g.hc = integer("hyper_connection.count");
+    g.hc_lr = integer("hyper_connection.low_rank");
+    g.n_expert = integer("expert_count");
+    g.experts_per_token = integer("expert_used_count");
+    g.n_ff = integer("expert_feed_forward_length");
+    if (g.n_layers <= 0 || g.n_layers % g.qsa_interval != 0 || g.n_layers < g.qsa_interval)
+        throw invalid("block_count");
+    if (g.n_head % g.n_head_kv) throw invalid("attention.head_count_kv");
+    if (g.head_dim != integer("attention.value_length")) throw invalid("attention.value_length");
+    if (g.experts_per_token > g.n_expert) throw invalid("expert_used_count");
+    if (g.n_ff != integer("expert_shared_feed_forward_length")) throw invalid("expert_shared_feed_forward_length");
+    if (g.ssm_state_size * g.ssm_v_heads != g.ssm_value_dim || g.ssm_v_heads % g.ssm_k_heads)
+        throw invalid("ssm.inner_size");
+    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+    if (g.ssm_conv_channels > INT_MAX || g.hc_dim() > INT_MAX) throw invalid("embedding_length");
+    MetaValue ratios;
+    if (!file.get_full(prefix + "attention.compress_ratios", ratios) || ratios.type != MetaType::ARRAY ||
+        (ratios.elem != MetaType::I32 && ratios.elem != MetaType::U32) ||
+        ratios.items.size() != static_cast<size_t>(blocks)) throw invalid("attention.compress_ratios");
+    g.idx_block = ratios.items[g.qsa_interval - 1].u;
+    if (g.idx_block < 1 || g.idx_block > INT_MAX) throw invalid("attention.compress_ratios");
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (ratios.items[l].u != uint64_t(is_qsa_layer(g, l) ? g.idx_block : 0))
+            throw invalid("attention.compress_ratios");
+    }
+    MetaValue recurrent;
+    if (file.get_full(prefix + "attention.recurrent_layers", recurrent)) {
+        if (recurrent.type != MetaType::ARRAY || recurrent.elem != MetaType::BOOL ||
+            recurrent.items.size() != static_cast<size_t>(blocks)) throw invalid("attention.recurrent_layers");
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            if (bool(recurrent.items[l].u) == is_qsa_layer(g, l)) throw invalid("attention.recurrent_layers");
+    }
+    if (!draft) {
+        const auto* ple = file.get(prefix + "ple.layers");
+        if (!ple || ple->type != MetaType::ARRAY || (ple->elem != MetaType::I32 && ple->elem != MetaType::U32) ||
+            ple->count != 1 || ple->items[0].u >= uint64_t(g.n_layers))
+            throw invalid("ple.layers");
+        g.ple_layer = ple->items[0].u;
+    }
+    const auto* vocab = file.get("tokenizer.ggml.tokens");
+    if (vocab && vocab->type == MetaType::ARRAY && vocab->elem == MetaType::STRING && vocab->count && vocab->count <= INT_MAX)
+        g.n_vocab = vocab->count;
+    else if (!draft) throw std::runtime_error("missing or invalid GGUF tokenizer.ggml.tokens");
+    return g;
+}
 
 std::string LayerView::name(const char* suffix) const {
     return "blk." + std::to_string(layer_) + "." + suffix;

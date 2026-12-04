@@ -39,8 +39,6 @@ void x3_expert_rows(void* blas, cudaStream_t s, uint16_t* w16, int64_t w16_elems
                     const int* row_tok, int nrows, float* out);
 }
 namespace {
-constexpr int64_t H = maya::kernels::cpu::H;
-constexpr int64_t FF = maya::kernels::cpu::FF;
 constexpr int64_t CAP = maya::kernels::cpu::MAXT * 10;
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
@@ -1303,11 +1301,15 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         err = "CUDA" + std::to_string(device) + " experts: need the device, ranked experts and positive slot count";
         return false;
     }
+    const auto& lay = maya::kernels::cpu::expert_layout();
+    if (lay.native && (layers != lay.n_layers || experts != lay.n_expert)) {
+        err = "remote expert cache does not match the native expert layout";
+        return false;
+    }
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
     device_ = device;
     n_expert_ = experts;
-    const auto& lay = maya::kernels::cpu::expert_layout();
     std::vector<std::pair<int32_t, int32_t>> selected;
     selected.reserve((size_t) slots);
     std::vector<uint8_t> picked(claimed.size(), 0);
@@ -1356,18 +1358,19 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close(); return false;
     }
 
-    const size_t scratch = std::max<size_t>(
-        (size_t) maya::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
-        maya::kernels::native_expert_scratch_bytes(CAP, FF));
+    const size_t input_values = (size_t) maya::kernels::cpu::MAXT * lay.n_embd;
+    const size_t result_bytes = (size_t) CAP * lay.n_embd * sizeof(float);
+    const size_t scratch = lay.native ? maya::kernels::native_expert_scratch_bytes(CAP, lay.n_ff)
+        : maya::kernels::moe_hit_grouped_scratch_bytes(CAP, lay.n_embd, lay.n_ff);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
-        check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
-        check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
+        check(cudaHostAlloc((void**) &h_x_, input_values * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
+        check(cudaHostAlloc((void**) &h_out_, result_bytes, cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
         check(cudaHostAlloc(&h_meta_, sizeof(RemoteMeta), cudaHostAllocPortable), "metadata staging", err, device) &&
-        check(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err, device) &&
-        check(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err, device) &&
-        check(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activation", err, device) &&
-        check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
+        check(cudaMalloc((void**) &d_x_, input_values * sizeof(float)), "input", err, device) &&
+        check(cudaMalloc((void**) &d_out_, result_bytes), "result", err, device) &&
+        check(cudaMalloc((void**) &d_q8_, input_values / 32 * 36), "activation", err, device) &&
+        check(cudaMalloc((void**) &d_scales_, input_values / 32 * sizeof(float)), "activation scales", err, device) &&
         check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
         check(cudaMalloc(&d_meta_, sizeof(RemoteMeta)), "group metadata", err, device);
     if (!allocated) { close(); return false; }
@@ -1409,12 +1412,12 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
-    const int64_t n = n_tok * k;
-    if (n <= 0 || n > CAP || n_tok > maya::kernels::cpu::MAXT || k != 10 || layer < 0 ||
+    if (n_tok < 1 || n_tok > maya::kernels::cpu::MAXT || k < 1 || k > CAP / n_tok || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }
+    const int64_t n = n_tok * k;
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
     if (!layers_present_[(size_t) layer]) return true;
@@ -1451,7 +1454,9 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     start_.push_back((int32_t) dst_.size());
     // Private pinned buffers survive until this GPU has consumed them. The CPU
     // pool can write other output rows without a cross-device race.
-    std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
+    const auto& lay = maya::kernels::cpu::expert_layout();
+    const int64_t hidden = lay.n_embd;
+    std::memcpy(h_x_, x, (size_t) n_tok * hidden * sizeof(float));
     auto* meta = (RemoteMeta*) h_meta_;
     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
@@ -1463,12 +1468,11 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     groups_ = (int32_t) group_id_.size();
     const cudaStream_t s = stream_;
     const bool staged =
-        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
+        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * hidden * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
         check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta), cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
     if (!staged) return false;
-    const auto& lay = maya::kernels::cpu::expert_layout();
     if (lay.native) {
-        maya::kernels::quantize_q8_1_rows(zero_copy_ ? z_x_ : d_x_, n_tok, H, d_q8_, s);
+        maya::kernels::quantize_q8_1_rows(zero_copy_ ? z_x_ : d_x_, n_tok, hidden, d_q8_, s);
         const auto& fmt = lay.fmt[(size_t) layer];
         auto L = maya::kernels::native_expert_layout(fmt.gu_type, fmt.u_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
         if (!maya::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
@@ -1478,16 +1482,16 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             return false;
         }
     } else {
-        maya::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+        maya::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * hidden, s);
         maya::kernels::moe_grouped_s2(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
                                         groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ ? z_out_ : d_out_, s);
     }
-    const uint64_t compact_bytes = (uint64_t) dst_.size() * H * sizeof(float);
+    const uint64_t compact_bytes = (uint64_t) dst_.size() * hidden * sizeof(float);
     if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
                "copy results", err, device_)) return false;
     ++launched_layers_;
     returned_bytes_ += compact_bytes;
-    full_row_bytes_ += (uint64_t) n * H * sizeof(float);
+    full_row_bytes_ += (uint64_t) n * hidden * sizeof(float);
     return true;
 }
 
@@ -1498,8 +1502,9 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     const auto w0 = std::chrono::steady_clock::now();
     if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) return false;
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+    const int64_t hidden = maya::kernels::cpu::expert_layout().n_embd;
     for (size_t i = 0; i < original_row_.size(); ++i)
-        std::memcpy(out + (size_t) original_row_[i] * H, h_out_ + i * H, (size_t) H * sizeof(float));
+        std::memcpy(out + (size_t) original_row_[i] * hidden, h_out_ + i * hidden, (size_t) hidden * sizeof(float));
     return true;
 }
 

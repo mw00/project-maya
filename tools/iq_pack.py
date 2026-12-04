@@ -29,6 +29,7 @@ weights. Experts, native attention projections, token embeddings and the disk-ba
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import pathlib
@@ -111,7 +112,7 @@ def needs_bf16(name: str, type_name: str, arch: str = "qwen4exp") -> bool:
     if not name.startswith("blk."):
         return False
     # The existing native PLE key supports Q2_0 only. Other key encodings use the BF16 path.
-    return name.endswith(BF16_PROJECTIONS) or (name == "blk.1.ple_key.weight" and type_name != "Q2_0")
+    return name.endswith(BF16_PROJECTIONS) or (name.endswith(".ple_key.weight") and type_name != "Q2_0")
 
 
 def index_shape(shape) -> tuple[int, int]:
@@ -138,6 +139,55 @@ def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     return quants.quantize(values, Q.BF16).tobytes()
 
 
+def qwen_row_slices(name, shape, metadata):
+    """llama.cpp conversion/qwen4exp.py::_SHARED_INPUT_MERGES: torch.cat([a, b], dim=0)."""
+    parts = name.split(".", 2)
+    if len(parts) != 3 or parts[0] != "blk" or metadata.get("general.architecture") != "qwen4exp":
+        return []
+    prefix, suffix = f"blk.{parts[1]}.", parts[2]
+
+    def dim(key):
+        value = metadata.get("qwen4exp." + key)
+        if value is None or int(value) <= 0:
+            raise ValueError(f"{name}: missing or invalid qwen4exp.{key}")
+        return int(value)
+
+    if suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        stem = suffix.removesuffix("down_inject.weight")
+        cols = dim("embedding_length") * dim("hyper_connection.count")
+        first, second = stem + "down", stem + "inject"
+        row1, row2 = dim("hyper_connection.low_rank"), dim("hyper_connection.count")
+    elif suffix == "ssm_beta_alpha.weight":
+        cols = dim("embedding_length")
+        first, second = "ssm_beta", "ssm_alpha"
+        row1 = row2 = dim("ssm.time_step_rank")
+    elif suffix == "attn_qkv_gate.weight":
+        cols = dim("embedding_length")
+        first, second = "attn_qkv", "attn_gate"
+        row2 = dim("ssm.inner_size")
+        if row2 != dim("ssm.state_size") * dim("ssm.time_step_rank"):
+            raise ValueError(f"{name}: ssm.inner_size does not match the value head dimensions")
+        row1 = row2 + 2 * dim("ssm.state_size") * dim("ssm.group_count")
+    else:
+        return []
+    if tuple(shape) != (cols, row1 + row2) or min(cols, row1, row2) < 1:
+        raise ValueError(f"{name}: shape {shape} does not match expected merged rows {(cols, row1, row2)}")
+    return [(prefix + first + ".weight", 0, row1), (prefix + second + ".weight", row1, row1 + row2)]
+
+
+def qwen_tensor_views(tensor, metadata):
+    slices = qwen_row_slices(tensor.name, tensor.shape, metadata)
+    if not slices:
+        return [tensor]
+    cols = tensor.shape[0]
+    block, size = G.BLOCK_GEOMETRY[tensor.type_name]
+    if cols % block:
+        raise ValueError(f"{tensor.name}: each {tensor.type_name} row must end on a block boundary")
+    stride = cols // block * size
+    return [replace(tensor, name=name, shape=[cols, end - start], offset=tensor.offset + start * stride)
+            for name, start, end in slices]
+
+
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
@@ -156,18 +206,23 @@ class Model:
         self.where = {}
         for p in paths:
             g = G.GGUFFile(p)
+            if p == paths[0]:
+                metadata = g.metadata
             mm = np.memmap(p, dtype=np.uint8, mode="r")
             for t in g.tensors:
                 size = t.expected_bytes()
                 if size is None or g.data_start + t.offset + size > mm.size:
                     raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
-                if t.name in self.where:
-                    raise ValueError(f"{p.name}: duplicate tensor {t.name}")
-                self.where[t.name] = (g, t, mm, p)
+                for view in qwen_tensor_views(t, metadata):
+                    if view.name in self.where:
+                        raise ValueError(f"{p.name}: duplicate tensor {view.name}")
+                    self.where[view.name] = (g, view, mm, p)
 
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
         return tensor_bytes(mm, g, t)
+
+
 ROLES = ("gate", "up", "down")
 N_EXPERT = 512
 ALIGN = 64
@@ -202,25 +257,27 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
     list may only pass if GLM5NEXT_NATIVE_OK names it (the Phase-4 native reader's set); anything
     else is a hard error.  The NextN/MTP block (blk.{block_count}.*, the runner skips MTP) is
     dropped from the pack entirely."""
+    tensors = []
     dropped = 0
+    for g, t, mm, _ in model.where.values():
+        if is_expert(t.name) or t.name in NOT_IN_PACK:
+            continue
+        if block_count is not None and t.name.startswith("blk.") and int(t.name.split(".")[1]) >= block_count:
+            dropped += 1
+            continue
+        tensors.append((g, t, mm))
     if not compat_bf16:
-        for name, (_, t, _, _) in model.where.items():
-            if needs_bf16(name, t.type_name, arch) and t.type_name != "BF16" and not (
-                    t.type_name == "F32" and name.endswith(ROUTERS) and arch == "qwen4exp"):
-                print(f"{name} is {t.type_name}, but the engine requires BF16; use --compat-bf16")
+        for _, t, _ in tensors:
+            if needs_bf16(t.name, t.type_name, arch) and t.type_name != "BF16" and not (
+                    t.type_name == "F32" and t.name.endswith(ROUTERS) and arch == "qwen4exp"):
+                print(f"{t.name} is {t.type_name}, but the engine requires BF16; use --compat-bf16")
                 return 1
     rows, at = [], 0
     served = 0
     converted = []
     with open(out / "dense.bin", "wb") as fo:
-        for name, (g, t, mm, _) in model.where.items():
-            if is_expert(t.name) or t.name in NOT_IN_PACK:
-                continue
-            if block_count is not None and name.startswith("blk."):
-                il = name.split(".")[1]
-                if il.isdigit() and int(il) >= block_count:
-                    dropped += 1
-                    continue
+        for g, t, mm in tensors:
+            name = t.name
             # a trailing ne3 of 1 adds no bytes: some converters write glm5-next's conv weights as
             # [4, 1, 8192, 1] instead of [4, 1, 8192], and index_shape packs both as (4, 8192)
             dims = len(t.shape) - (len(t.shape) == 4 and int(t.shape[3]) == 1)
@@ -302,25 +359,28 @@ def write_index(out, rows, src, served, n_extra):
           % (len(rows), served, n_extra, at / 2**30))
 
 
-def index_from_base(a, src, base, out, g, T, mm) -> int:
+def index_from_base(src, base, out, model, arch) -> int:
     base_src = pathlib.Path(json.loads((base / "manifest.json").read_text(encoding="utf-8"))["source"]["shard1"])
     if not base_src.exists():
         print("cannot find the base pack's shard 1 from its manifest.json")
         return 1
     bg = G.GGUFFile(base_src)
-    BT = {t.name: t for t in bg.tensors}
+    BT = {view.name: view for t in bg.tensors for view in qwen_tensor_views(t, bg.metadata)}
     bmm = np.memmap(base_src, dtype=np.uint8, mode="r")
-    header, rows = read_index(base / "index.txt")
+    _, rows = read_index(base / "index.txt")
     new_rows, extra = [], []
     served = 0
     for name, f in rows.items():
-        t, bt = T.get(name), BT.get(name)
-        if t is None or bt is None:
+        w, bt = model.where.get(name), BT.get(name)
+        if w is None or bt is None:
             print("tensor %s missing from one of the models" % name)
             return 1
+        t = w[1]
+        if t.shape != bt.shape:
+            print(f"{name}: source shape {t.shape} differs from base shape {bt.shape}")
+            return 1
         if t.type_name in FLOAT and bt.type_name in FLOAT:
-            if t.type_name != bt.type_name or t.shape != bt.shape or \
-                    not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
+            if t.type_name != bt.type_name or not np.array_equal(model.bytes(name), tensor_bytes(bmm, bg, bt)):
                 print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
                 return 1
             new_rows.append(list(f))
@@ -330,9 +390,13 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
                 return 1
             nbytes = t.expected_bytes()
             off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
-            extra.append(tensor_bytes(mm, g, t).tobytes())
+            extra.append(model.bytes(name).tobytes())
             # file 3 = extra.bin, raw BF16 (index kind 4)
             new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
+        elif needs_bf16(name, t.type_name, arch) and not (
+                name.endswith(".ple_key.weight") and t.type_name in ("IQ3_XXS", "IQ4_XS")):
+            print(f"{name} is {t.type_name}; pack with --compat-bf16 instead of --base")
+            return 1
         else:
             served += 1
             new_rows.append([name, f[1], "0", "0", "0", "0", "0", f[7], f[8], "8", "0", "32"] + ["0"] * 7)
@@ -373,7 +437,6 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     g = G.GGUFFile(src)
-    mm = np.memmap(src, dtype=np.uint8, mode="r")
     arch = str(g.metadata.get("general.architecture", ""))
     if arch not in ARCHITECTURES:
         print("general.architecture is %r; the packer knows %s" % (arch, " and ".join(ARCHITECTURES)))
@@ -410,10 +473,7 @@ def main() -> int:
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     if a.base:
-        if any(w[3] != src for w in model.where.values() if not w[1].name in NOT_IN_PACK):
-            print("--base needs a model whose tensors are all in shard 1")
-            return 1
-        rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
+        rc = index_from_base(src, base, out, model, arch)
     else:
         rc = index_standalone(src, out, model, a.compat_bf16, arch, trunk)
     if rc:

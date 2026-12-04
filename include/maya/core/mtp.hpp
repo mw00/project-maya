@@ -6,9 +6,9 @@
 // rope position i (vLLM's convention); its output predicts the token at position i+2, and its own residual feeds
 // the next draft step.
 //
-//   e = fc_embedding(rms(embed(tok)) * (1+w))           h = fc_hidden per stream(rms_10240(R) * (1+w))
+//   e = fc_embedding(rms(embed(tok)) * (1+w))           h = fc_hidden per stream(rms_flat(R) * (1+w))
 //   R = h + e  ->  attention hyper-connection  ->  QSA attention (own K/V)  ->  MLP hyper-connection  ->
-//   MoE (512 experts, top-10, shared expert)  ->  R += y * 2 sigmoid(inject / hc)  ->  final mixer  ->  head
+//   MoE (routed + shared expert)  ->  R += y * 2 sigmoid(inject / hc)  ->  final mixer  ->  head
 //
 // Runtime choices, each a trade of exactness for simplicity that only affects DRAFT quality, never the output
 // (the verify window decides every emitted token):
@@ -16,7 +16,7 @@
 //   * the attention is DENSE over every cell the layer has seen - identical to the model's sparse selection
 //     below 2,051 cells - so speculative cells (draft steps, rejected window rows) never touch indexer state and
 //     are simply overwritten when their positions are processed again;
-//   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
+//   * the routed experts live in VRAM.
 #pragma once
 
 #include "maya/core/expert_cache.hpp"
@@ -42,14 +42,14 @@ public:
 
     /// Loads `rt_dir` (from tools/mtp_rt.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
-    bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
+    bool load(const std::string& rt_dir, const ModelGeometry& trunk, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
     uint64_t vram_bytes() const { return vram_; }
-    /// The on-demand vision encoder (serve VLEND / VRECLAIM): with `set_lendable(true)` before `load`, the 512
+    /// The on-demand vision encoder (serve VLEND / VRECLAIM): with `set_lendable(true)` before `load`, the
     /// routed experts live in a LendableArena, so while a picture is read (nothing drafts then) their memory can go
     /// to the encoder too - after the expert cache's - and come back at the same addresses, read again from
     /// experts.bin.  Not lendable (HIP, no virtual memory API): `lendable_bytes()` is 0.
@@ -110,7 +110,7 @@ private:
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
 
-    const ModelGeometry* g_ = nullptr;
+    ModelGeometry geometry_;
     SessionState* ss_ = nullptr;
     const WeightTable* wt_ = nullptr;
     const NativeHead* head_ = nullptr;
@@ -132,6 +132,7 @@ private:
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     uint64_t experts_bytes_ = 0;
+    bool q8_experts_ = false;
     bool want_lend_ = false;
     LendableArena experts_arena_;   ///< `experts_` when lendable (not ok: one cudaMalloc)
     void* state_arena_ = nullptr;
@@ -161,7 +162,7 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
-    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
+    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *out_ids_ = nullptr;
     uint8_t* hit_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;

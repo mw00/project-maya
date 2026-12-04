@@ -52,6 +52,7 @@ struct VerifyHits {
 
 class Verifier {
 public:
+    static const char* unsupported_geometry(const ModelGeometry& geometry);
     Verifier() = default;
     ~Verifier();
     Verifier(const Verifier&) = delete;
@@ -156,7 +157,7 @@ private:
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
-    bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
+    bool ple_stage() const { return lb_ <= g_->ple_layer && g_->ple_layer < le_; }
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     static constexpr int kProfPer = 32;              // stamps per layer

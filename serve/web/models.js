@@ -534,7 +534,7 @@ function qwenFields(m, d, s, ch, gpus) {
   const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 4096, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, {vram: kv.bytes}, ["kv"]),
+      contextRow(m, d, ch, {vram: kv.bytes / 12 * (m.qwen_attention_layers || 12)}, ["kv"]),
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
@@ -561,7 +561,7 @@ function qwenFields(m, d, s, ch, gpus) {
         hint="Auto takes the largest chunk the expert pool can lend."
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.">
+        hint="The attention cache's format: INT8 is the setup default, FP16 is exact, K8 V4 and Q4_0 leave more VRAM for experts at long contexts.">
         <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];

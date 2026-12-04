@@ -2,7 +2,10 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,8 +24,24 @@ from gguf import GGUFWriter, GGMLQuantizationType as Q, quants
 import iq_pack
 
 
-def write_gguf(path, tensors):
+def write_gguf(path, tensors, metadata=None, split=None):
     writer = GGUFWriter(path, "qwen4exp")
+    if split is not None:
+        number, count, tensor_count = split
+        writer.add_uint16("split.no", number)
+        writer.add_uint16("split.count", count)
+        writer.add_uint32("split.tensors.count", tensor_count)
+        if number:
+            del writer.kv_data[0]["general.architecture"]
+    for key, value in (metadata or {}).items():
+        if not key.startswith("tokenizer."):
+            key = "qwen4exp." + key
+        if isinstance(value, list):
+            writer.add_array(key, value)
+        elif isinstance(value, float):
+            writer.add_float32(key, value)
+        else:
+            writer.add_uint32(key, value)
     for name, values, kind in tensors:
         writer.add_tensor(name, quants.quantize(values, kind), raw_dtype=kind)
     writer.write_header_to_file()
@@ -32,6 +51,120 @@ def write_gguf(path, tensors):
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_native_upload_reads_merged_views_on_a_later_shard(self):
+        default = Path(__file__).resolve().parents[1] / "build" / "native_dense_views_test"
+        executable = Path(os.environ.get("MAYA_NATIVE_DENSE_TEST", default.with_suffix(".exe") if os.name == "nt" else default))
+        if not executable.is_file():
+            self.skipTest("build native_dense_views_test to check the native GGUF uploads")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            first = root / "model-00001-of-00002.gguf"
+            second = root / "model-00002-of-00002.gguf"
+            dims = {"embedding_length": 256, "block_count": 5, "nextn_predict_layers": 1,
+                    "hyper_connection.count": 2, "hyper_connection.low_rank": 32,
+                    "ssm.time_step_rank": 4, "ssm.state_size": 16, "ssm.group_count": 2, "ssm.inner_size": 64,
+                    "ssm.conv_kernel": 4, "full_attention_interval": 4, "attention.head_count": 4,
+                    "attention.head_count_kv": 2, "attention.key_length": 64, "attention.value_length": 64,
+                    "rope.dimension_count": 64, "attention.indexer.head_count": 2,
+                    "attention.indexer.key_length": 32, "attention.indexer.top_k": 16, "expert_count": 8,
+                    "expert_used_count": 2, "expert_feed_forward_length": 128, "expert_shared_feed_forward_length": 128,
+                    "rope.freq_base": 10000.0, "attention.layer_norm_rms_epsilon": 1e-5,
+                    "attention.compress_ratios": [0, 0, 0, 4, 4], "ple.layers": [1], "tokenizer.ggml.tokens": ["token"]}
+            values = np.arange(512 * 256, dtype=np.float32).reshape(-1, 256) / 400
+            write_gguf(first, [("blk.0.ssm_norm.weight", values[0, :16], Q.F32)], dims, split=(0, 2, 5))
+            write_gguf(second, [("blk.0.attn_qkv_gate.weight", values[:192], Q.Q8_0),
+                                ("blk.3.attn_q.weight", -values, Q.Q8_0),
+                                ("blk.4.attn_q.weight", values, Q.Q8_0),
+                                ("blk.1.ple_key.weight", values, Q.BF16)], split=(1, 2, 5))
+
+            model = iq_pack.Model(first)
+            self.assertEqual(iq_pack.index_standalone(first, root, model, True, block_count=4), 0)
+            expected = {"blk.0.attn_qkv.weight": values[:128], "blk.0.attn_gate.weight": values[128:192],
+                        "blk.3.attn_q.weight": -values}
+            for name, data in expected.items():
+                (root / (name + ".bin")).write_bytes(quants.quantize(data, Q.Q8_0).tobytes())
+            result = subprocess.run([executable, root, first, second, *expected])
+            if result.returncode == 77:
+                self.skipTest("native served_names passed; no GPU for the upload check")
+            self.assertEqual(result.returncode, 0)
+
+    def test_qwen_merged_projections_split_at_metadata_row_boundaries(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "merged.gguf"
+            dims = {"embedding_length": 64, "hyper_connection.count": 2, "hyper_connection.low_rank": 32,
+                    "ssm.time_step_rank": 4, "ssm.state_size": 16, "ssm.group_count": 2, "ssm.inner_size": 64}
+            sources = [("hc_attn_down_inject", 128, ("hc_attn_down", 32), ("hc_attn_inject", 2)),
+                       ("hc_ffn_down_inject", 128, ("hc_ffn_down", 32), ("hc_ffn_inject", 2)),
+                       ("ssm_beta_alpha", 64, ("ssm_beta", 4), ("ssm_alpha", 4)),
+                       ("attn_qkv_gate", 64, ("attn_qkv", 128), ("attn_gate", 64))]
+            tensors, expected = [], {}
+            for name, cols, (first, rows1), (second, rows2) in sources:
+                values = np.arange((rows1 + rows2) * cols, dtype=np.float32).reshape(-1, cols) / 300
+                tensors.append((f"blk.0.{name}.weight", values, Q.Q8_0))
+                raw = quants.quantize(values, Q.Q8_0)
+                expected[first], expected[second] = raw[:rows1], raw[rows1:]
+            write_gguf(source, tensors, dims)
+            model = iq_pack.Model(source)
+            iq_pack.index_standalone(source, root, model, True)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            dense = (root / "dense.bin").read_bytes()
+            self.assertEqual(len(rows), len(expected))
+            for name, raw in expected.items():
+                full_name = f"blk.0.{name}.weight"
+                row = rows[full_name]
+                self.assertEqual(tuple(map(int, row[7:9])), (raw.shape[1] // 34 * 32, len(raw)))
+                if name.startswith("attn_"):
+                    self.assertEqual(row[4], "0")
+                    self.assertEqual(model.bytes(full_name).tobytes(), raw.tobytes())
+                else:
+                    off, size = map(int, row[3:5])
+                    self.assertEqual(dense[off:off+size], iq_pack.bf16_bytes(raw, "Q8_0"))
+
+    def test_merged_quantized_rows_must_end_on_block_boundaries(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = Path(tmp) / "misaligned.gguf"
+            name = "blk.0.ssm_beta_alpha.weight"
+            write_gguf(path, [(name, np.ones((4, 32), np.float32), Q.Q8_0)],
+                       {"embedding_length": 16, "ssm.time_step_rank": 4})
+            data = path.read_bytes()
+            shape = data.index(name.encode()) + len(name) + 4
+            path.write_bytes(data[:shape] + struct.pack("<QQ", 16, 8) + data[shape + 16:])
+            with self.assertRaisesRegex(ValueError, "block boundary"):
+                iq_pack.Model(path)
+
+    def test_omitted_mtp_weights_do_not_require_trunk_compat_conversion(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            path = root / "draft.gguf"
+            write_gguf(path, [("blk.0.hc_attn_up.weight", np.ones((2, 32), np.float32), Q.BF16),
+                              ("blk.1.hc_ffn_down_inject.weight", np.ones((34, 64), np.float32), Q.Q8_0)],
+                       {"embedding_length": 32, "hyper_connection.count": 2, "hyper_connection.low_rank": 32})
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(path, root, iq_pack.Model(path), block_count=1), 0)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            self.assertEqual(set(rows), {"blk.0.hc_attn_up.weight"})
+
+    def test_base_dense_bytes_match_the_two_merged_views_on_a_later_shard(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            base, out = root / "base", root / "out"
+            base.mkdir()
+            out.mkdir()
+            base_src = root / "separate.gguf"
+            values = np.arange(34 * 64, dtype=np.float32).reshape(34, 64)
+            write_gguf(base_src, [("blk.0.hc_ffn_down.weight", values[:32], Q.BF16),
+                                  ("blk.0.hc_ffn_inject.weight", values[32:], Q.BF16)])
+            first = root / "model-00001-of-00002.gguf"
+            write_gguf(first, [], {"embedding_length": 32, "hyper_connection.count": 2, "hyper_connection.low_rank": 32})
+            write_gguf(root / "model-00002-of-00002.gguf", [("blk.0.hc_ffn_down_inject.weight", values, Q.BF16)])
+            (base / "manifest.json").write_text(json.dumps({"source": {"shard1": str(base_src)}}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(base_src, base, iq_pack.Model(base_src)), 0)
+                self.assertEqual(iq_pack.index_from_base(first, base, out, iq_pack.Model(first), "qwen4exp"), 0)
+            self.assertEqual((base / "dense.bin").read_bytes(), (out / "dense.bin").read_bytes())
+            self.assertEqual(iq_pack.read_index(base / "index.txt")[1], iq_pack.read_index(out / "index.txt")[1])
+
     def test_bf16_halfway_rounds_to_even(self):
         values = np.array([0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000], dtype=np.uint32)
         got = np.frombuffer(iq_pack.bf16_bytes(values.view(np.uint8), "F32"), dtype=np.uint16)

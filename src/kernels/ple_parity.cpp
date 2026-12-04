@@ -185,8 +185,8 @@ bool load_capture(const char* in_path, const char* out_path, PleCapture& c) {
     return ok;
 }
 
-int history_advance_regression() {
-    const size_t channels = (size_t) k::NG_HC_DIM, rows = (size_t) k::NG_HIST, guard = 16;
+int history_advance_regression(int width) {
+    const size_t channels = size_t(width) * k::NG_HC, rows = (size_t) k::NG_HIST, guard = 16;
     const size_t count = channels * rows;
     std::vector<float> expected(count), normalized(channels), actual(count);
     for (size_t c = 0; c < channels; ++c)
@@ -204,7 +204,7 @@ int history_advance_regression() {
     cudaGraphExec_t executable;
     ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "history regression stream");
     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "history regression capture");
-    k::ple_history_advance(history, norm, stream);
+    k::ple_history_advance(history, norm, stream, int(channels));
     ck(cudaStreamEndCapture(stream, &graph), "history regression capture end");
     ck(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "history regression instantiate");
     int bad = 0;
@@ -224,9 +224,9 @@ int history_advance_regression() {
         }
     }
     bool overlap_refused = false, null_refused = false;
-    try { k::ple_history_advance(history, history + 1, stream); }
+    try { k::ple_history_advance(history, history + 1, stream, int(channels)); }
     catch (const std::invalid_argument&) { overlap_refused = true; }
-    try { k::ple_history_advance(history, nullptr, stream); }
+    try { k::ple_history_advance(history, nullptr, stream, int(channels)); }
     catch (const std::invalid_argument&) { null_refused = true; }
     if (!overlap_refused || !null_refused) ++bad;
     auto guard_ok = [&](float* storage, size_t payload) {
@@ -237,7 +237,8 @@ int history_advance_regression() {
                std::all_of(after, after + 64, [](uint8_t b) { return b == 0xa5; });
     };
     if (!guard_ok(history_storage, count) || !guard_ok(norm_storage, channels)) ++bad;
-    std::printf("  PLE history 12 captured steps, row-fastest state and guards: %s\n", bad == 0 ? "pass" : "FAIL");
+    std::printf("  PLE history (%zu channels), 12 captured steps, row-fastest state and guards: %s\n",
+                channels, bad == 0 ? "pass" : "FAIL");
     ck(cudaGraphExecDestroy(executable), "history graph exec destroy");
     ck(cudaGraphDestroy(graph), "history graph destroy");
     ck(cudaStreamDestroy(stream), "history stream destroy");
@@ -245,10 +246,120 @@ int history_advance_regression() {
     return bad;
 }
 
+struct GeometryInputs {
+    std::vector<void*> allocations;
+    template<class T> T* upload(const std::vector<T>& data) {
+        T* p = nullptr;
+        ck(cudaMalloc(&p, sizeof(T) * data.size()), "geometry allocation");
+        allocations.push_back(p);
+        ck(cudaMemcpy(p, data.data(), sizeof(T) * data.size(), cudaMemcpyHostToDevice), "geometry upload");
+        return p;
+    }
+    ~GeometryInputs() { for (void* p : allocations) ck(cudaFree(p), "geometry free"); }
+};
+
+int qwen4_block_regression() {
+    k::PleWeights w;
+    w.n_embd = 2048;
+    w.hc = 4;
+    const int width = w.n_embd, channels = w.hc * width;
+    std::vector<uint16_t> projection(size_t(width) * channels, 0), conv(4 * channels, 0);
+    std::vector<float> embedding(width), hidden(channels), gamma(channels, 1.f);
+    for (int i = 0; i < width; ++i) embedding[i] = i % 2 ? -1.f : 1.f;
+    for (int c = 0; c < channels; ++c) {
+        projection[size_t(c) * width + c % width] = 0x3f80;  // BF16 1
+        conv[4 * c + 3] = 0x3c00;                            // F16 1, current token tap
+        hidden[c] = float(c / width + 1);
+    }
+    GeometryInputs device;
+    w.key_bf16 = w.value_bf16 = device.upload(projection);
+    w.norm_key = w.norm_query = w.norm_conv = device.upload(gamma);
+    w.conv1d_f16 = device.upload(conv);
+    const auto* emb = device.upload(embedding);
+    auto* residual = device.upload(hidden);
+    auto* hist = device.upload(std::vector<float>(k::NG_HIST * channels, 0.f));
+    auto* scratch = device.upload(std::vector<uint8_t>(k::ple_block_scratch_bytes(w)));
+    cudaStream_t stream;
+    ck(cudaStreamCreate(&stream), "geometry stream");
+    k::PleOut out;
+    out.result = residual;
+    out.key = device.upload(std::vector<float>(channels, 0.f));
+    k::ple_set_native_bf16(true);
+    k::ple_set_native_postops(true);
+    k::ple_block(emb, residual, hist, w, out, scratch, stream);
+    ck(cudaStreamSynchronize(stream), "geometry block");
+    k::ple_set_native_bf16(false);
+    k::ple_set_native_postops(false);
+    std::vector<float> actual(channels), key(channels);
+    ck(cudaMemcpy(actual.data(), residual, actual.size() * sizeof(float), cudaMemcpyDeviceToHost), "geometry result");
+    ck(cudaMemcpy(key.data(), out.key, key.size() * sizeof(float), cudaMemcpyDeviceToHost), "geometry key");
+    int bad = 0;
+    for (int c = 0; c < channels; ++c) {
+        const float input = embedding[c % width];
+        const float expected_key = input / std::sqrt(1.f + k::NG_RMS_EPS);
+        // Alternating key and constant query have zero dot in every stream; sigmoid(0) = 1/2.
+        const float gated = input * 0.5f;
+        const float normalized = gated / std::sqrt(0.25f + k::NG_RMS_EPS);
+        const float expected = hidden[c] + gated + normalized / (1.f + std::exp(-normalized));
+        if (!le(std::abs(expected - actual[c]), 2e-6) || !le(std::abs(expected_key - key[c]), 2e-6)) ++bad;
+    }
+    ck(cudaStreamDestroy(stream), "geometry stream destroy");
+    std::printf("  Qwen4 projections, grouped gate, convolution and residual: %d / %d channels differ\n", bad, channels);
+    return bad != 0;
+}
+
+int qwen4_prompt_regression() {
+    k::PleWeights w;
+    w.n_embd = 2048;
+    w.hc = 4;
+    const int d = w.hc * w.n_embd, tokens = 12;
+    cudaStream_t stream;
+    ck(cudaStreamCreate(&stream), "prompt PLE stream");
+    std::vector<float> ones(d, 1.f), values(tokens * w.n_embd), hidden(tokens * d, 0.f);
+    std::vector<float> history(k::NG_HIST * d, 2.f), result(hidden.size());
+    for (int t = 0; t < tokens; ++t)
+        for (int x = 0; x < w.n_embd; ++x) values[t*w.n_embd+x] = (t+x) % 3 == 0 ? -1.f : 1.f;
+    GeometryInputs device;
+    w.norm_key = w.norm_query = w.norm_conv = device.upload(ones);
+    w.conv1d_f16 = device.upload(std::vector<uint16_t>(4*d, 0x3c00));
+    auto* hist = device.upload(history);
+    auto* key = device.upload(hidden);
+    auto* residual = device.upload(hidden);
+    auto* qn = device.upload(hidden);
+    auto* gated = device.upload(hidden);
+    auto* gate = device.upload(std::vector<float>(tokens*w.hc));
+    auto* val = device.upload(values);
+    // Two sub-batches. Their causal convolution must read old history and then the newly appended rows.
+    for (int first : {0, 5}) {
+        const int n = first == 0 ? 5 : tokens - first;
+        k::ple_postops_batch(key + first*d, residual + first*d, val + first*w.n_embd, hist,
+                             w, qn, gated, gate, n, stream);
+    }
+    ck(cudaStreamSynchronize(stream), "prompt PLE sync");
+    ck(cudaMemcpy(result.data(), residual, result.size()*sizeof(float), cudaMemcpyDeviceToHost), "prompt PLE result");
+    ck(cudaMemcpy(history.data(), hist, history.size()*sizeof(float), cudaMemcpyDeviceToHost), "prompt PLE history");
+    auto normalized = [&](int t, int c) {
+        return t < 0 ? 2.f : 0.5f * values[t*w.n_embd + c%w.n_embd] / std::sqrt(0.25f + k::NG_RMS_EPS);
+    };
+    int bad = 0;
+    for (int t = 0; t < tokens; ++t)
+        for (int c = 0; c < d; ++c) {
+            float conv = 0.f;
+            for (int tap = 0; tap < 4; ++tap) conv += normalized(t - 9 + 3*tap, c);
+            const float expected = 0.5f * values[t*w.n_embd + c%w.n_embd] + conv / (1.f + std::exp(-conv));
+            if (!le(std::abs(result[t*d+c] - expected), 2e-6)) ++bad;
+            if (t >= tokens - k::NG_HIST && !le(std::abs(history[c*k::NG_HIST+t-tokens+k::NG_HIST] - normalized(t,c)), 2e-6)) ++bad;
+        }
+    ck(cudaStreamDestroy(stream), "prompt PLE stream destroy");
+    std::printf("  Qwen4 batched PLE on two prompt chunks: %d incorrect output or history values\n", bad);
+    return bad != 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool geometry_test = false;
     bool check_fixtures = false;
     std::string pack = "pack/full";
     // --gguf, else $MAYA_PLE_GGUF, else the development layout (run from the engine root)
@@ -258,12 +369,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") selftest = true;
+        else if (a == "--geometry-test") geometry_test = true;
         else if (a == "--check-fixtures") check_fixtures = true;
         else if (a == "--pack" && i + 1 < argc) pack = argv[++i];
         else if (a == "--gguf" && i + 1 < argc) gguf = argv[++i];
         else if (a == "--in" && i + 1 < argc) in_bin = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_bin = argv[++i];
-        else { std::fprintf(stderr, "usage: ple_parity [--selftest] [--check-fixtures] [--pack D] [--gguf F] [--in F] [--out F]\n");
+        else { std::fprintf(stderr, "usage: ple_parity [--selftest|--geometry-test|--check-fixtures] [--pack D] [--gguf F] [--in F] [--out F]\n");
                return 2; }
     }
     if (selftest && check_fixtures) {
@@ -314,7 +426,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    int bad = history_advance_regression();
+    int bad = history_advance_regression(2048) + history_advance_regression(k::NG_N_EMBD) + qwen4_block_regression();
+    bad += qwen4_prompt_regression();
+    if (geometry_test) return bad != 0;
     const k::PleConsts C = k::ple_artifact_consts();
 
     // ============================ A. THE HASH ============================
@@ -469,7 +583,10 @@ int main(int argc, char** argv) {
     }
     std::printf("  %-46s %llu (expected %llu)\n", "rows", (unsigned long long) table.rows(),
                 (unsigned long long) o::kTableRows);
-    if (table.rows() != o::kTableRows) ++bad;
+    if (table.rows() != o::kTableRows || table.head_dim() != k::PLE_HEAD_DIM || table.type() != 20) {
+        std::fprintf(stderr, "ple_parity: oracle vectors require the Qwen3.8 IQ4_NL table\n");
+        return 2;
+    }
 
     // The size identity is what makes the data offset FALSIFIABLE: the tensor must exactly fill the file from
     // data_start.  Deriving the row count from the file size instead gives 320001538 rows and data_start 12,

@@ -193,6 +193,10 @@ bool native_multi_rows_exact(int type) { return exact_rows(type) != nullptr; }
 bool native_rows1_exact(int type) { return exact_rows1(type) != nullptr; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    if (n_embd <= 0 || n_ff <= 0 || n_embd > std::numeric_limits<int>::max() || n_ff > std::numeric_limits<int>::max()) {
+        err = "native experts: dimensions must be positive and fit in an int";
+        return false;
+    }
     if (gu_type < 0 || gu_type >= GGML_TYPE_COUNT || d_type < 0 || d_type >= GGML_TYPE_COUNT) {
         err = "native experts: type " + std::to_string(gu_type) + "/" + std::to_string(d_type) + " is not a ggml type";
         return false;

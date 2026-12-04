@@ -54,15 +54,23 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) ((b[2 + j] & 0x0F) - 8) * d);
             put(out, j + 16, (float) ((b[2 + j] >> 4) - 8) * d);
         }
-    } else if constexpr (TYPE == 6) {                              // Q5_0
-        const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
+    } else if constexpr (TYPE == 6 || TYPE == 7) {                 // Q5_0 / Q5_1
+        constexpr int header = TYPE == 7 ? 4 : 2;
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * (header + 20);
         const float d = h2f(b);
-        const uint32_t qh = (uint32_t) b[2] | ((uint32_t) b[3] << 8) | ((uint32_t) b[4] << 16) | ((uint32_t) b[5] << 24);
+        const auto* high = b + header;
+        const uint32_t qh = uint32_t(high[0]) | (uint32_t(high[1]) << 8) |
+                            (uint32_t(high[2]) << 16) | (uint32_t(high[3]) << 24);
         for (int j = 0; j < 16; ++j) {
-            const int xh0 = ((qh >> j) << 4) & 0x10;
-            const int xh1 = (qh >> (j + 12)) & 0x10;
-            put(out, j, (float) (((b[6 + j] & 0x0F) | xh0) - 16) * d);
-            put(out, j + 16, (float) (((b[6 + j] >> 4) | xh1) - 16) * d);
+            const int lo = (high[4 + j] & 15) | (((qh >> j) & 1) << 4);
+            const int hi = (high[4 + j] >> 4) | (((qh >> (16 + j)) & 1) << 4);
+            if constexpr (TYPE == 7) {
+                put(out, j, lo * d + h2f(b + 2));
+                put(out, j + 16, hi * d + h2f(b + 2));
+            } else {
+                put(out, j, (lo - 16) * d);
+                put(out, j + 16, (hi - 16) * d);
+            }
         }
     } else if constexpr (TYPE == 8) {                              // Q8_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 34;
@@ -252,6 +260,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
     case 6: block_elems = 32; block_bytes = 22; return true;
+    case 7: block_elems = 32; block_bytes = 24; return true;
     case 8: block_elems = 32; block_bytes = 34; return true;
     case 20: block_elems = 32; block_bytes = 18; return true;
     case 11: block_elems = 256; block_bytes = 110; return true;
@@ -280,6 +289,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     switch (type) {
     case 2: MAYA_DQ(2);
     case 6: MAYA_DQ(6);
+    case 7: MAYA_DQ(7);
     case 8: MAYA_DQ(8);
     case 11: MAYA_DQ(11);
     case 12: MAYA_DQ(12);

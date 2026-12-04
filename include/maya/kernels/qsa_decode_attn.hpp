@@ -6,11 +6,11 @@
 // selection ids (no gather copy), in chunks of CHUNK cells per block, and serves all `n_head / n_head_kv` query
 // heads that share a KV head from one read of the chunk:
 //
-//     grid (ceil(cap / CHUNK), n_head_kv):  s = q.k * scale for 12 heads x CHUNK cells, chunk max m and sum l,
+//     grid (ceil(cap / CHUNK), n_head_kv):  s = q.k * scale for 8 or 12 heads x CHUNK cells, chunk max m and sum l,
 //                                           acc = p . V  ->  partials
 //     grid (n_head):                        merge the chunks with the usual log-sum-exp rescale
 //
-// FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`).  The grid is sized by the capacity;
+// FP16, INT8, Q4_0 or hybrid K8V4 pools. The grid is sized by the capacity;
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
@@ -31,6 +31,11 @@ struct QsaAttnPools {
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
 };
+
+inline bool qsa_decode_attn_supported(const QsaShapes& s) {
+    return s.head_dim == 256 && s.page_size > 0 && s.n_head_kv > 0 && s.n_head_kv <= 65535 &&
+           (s.n_head == 8 * s.n_head_kv || s.n_head == 12 * s.n_head_kv);
+}
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);

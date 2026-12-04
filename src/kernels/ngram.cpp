@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 #include <stdexcept>
 
@@ -49,6 +50,69 @@ PleConsts ple_artifact_consts() {
     return c;
 }
 
+bool ple_load_consts(const std::string& path, int head_dim, uint64_t rows, PleConsts& out, std::string& err,
+                     bool pack_with_table_only) {
+    try {
+        GgufFile f(path);
+        const auto* arch = f.get("general.architecture");
+        const auto* split = f.get("split.no");
+        if (!arch && pack_with_table_only && split && split->u > 0) {
+            std::string first = path;
+            const size_t at = first.rfind("-of-");
+            if (at != std::string::npos && at >= 6 && first[at - 6] == '-') {
+                first.replace(at - 5, 5, "00001");
+                if (first != path && std::filesystem::exists(first))
+                    return ple_load_consts(first, head_dim, rows, out, err);
+            }
+            // The original canonical pack distributes just its IQ4_NL table shard.
+            const auto* t = f.find("per_layer_token_embd.weight");
+            if (head_dim == PLE_HEAD_DIM && rows == PLE_TABLE_ROWS && t && t->type == 20 &&
+                f.tensors().size() == 1 && split->u == 1 && f.get("split.count") && f.get("split.count")->u == 2) {
+                out = ple_artifact_consts();
+                return true;
+            }
+        }
+        if (!arch || arch->s.empty()) throw std::runtime_error("missing general.architecture; need metadata shard");
+        const auto prefix = arch->s + ".";
+        const auto integer = [](MetaType type) {
+            return type <= MetaType::I32 || type == MetaType::U64 || type == MetaType::I64;
+        };
+        auto scalar = [&](const char* key) {
+            const auto* v = f.get(prefix + key);
+            if (!v || !integer(v->type)) throw std::runtime_error("missing or non-integer " + prefix + key);
+            return v->u;
+        };
+        auto array = [&](const char* key, uint64_t* values, size_t count) {
+            const auto* v = f.get(prefix + key);
+            if (!v || v->type != MetaType::ARRAY || !integer(v->elem) || v->items.size() != count || v->count != count)
+                throw std::runtime_error("invalid " + prefix + key + "; expected " + std::to_string(count) + " integers");
+            for (size_t i = 0; i < count; ++i) values[i] = v->items[i].u;
+        };
+        if (scalar("embedding_length_per_layer_input") != (uint64_t) head_dim ||
+            scalar("ple.ngram_size") != NGRAM_SIZE || scalar("ple.heads_per_ngram") != HEADS_PER_NGRAM ||
+            scalar("ple.conv_kernel") != PLE_CONV_KERNEL)
+            throw std::runtime_error("incompatible PLE width, n-gram, head count or convolution kernel");
+        PleConsts c{};
+        uint64_t layer;
+        array("ple.layers", &layer, 1);
+        const uint64_t eos = scalar("ple.eos_token_id");
+        if (layer > INT32_MAX || eos > INT32_MAX) throw std::runtime_error("invalid PLE layer or EOS");
+        c.layer = static_cast<int64_t>(layer);
+        c.eos = static_cast<int32_t>(eos);
+        array("ple.layer_multipliers", c.mult, NGRAM_SIZE);
+        array("ple.head_offsets", c.offset, PLE_N_HEADS);
+        array("ple.head_vocab_sizes", c.vocab, PLE_N_HEADS);
+        for (int h = 0; h < PLE_N_HEADS; ++h)
+            if (c.vocab[h] == 0 || c.offset[h] >= rows || c.vocab[h] > rows - c.offset[h])
+                throw std::runtime_error("PLE head " + std::to_string(h) + " range does not fit the table");
+        out = c;
+        return true;
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
+    }
+}
+
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
     // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,
@@ -72,8 +136,8 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
             // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
             // itself EOS.  Storing first and then cutting would leave position s holding the real token while
             // position s+1 became EOS - one token of history too much.
-            cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
-            ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
+            cut = cut || t < 0 || t == c.eos;
+            ctx[s] = cut ? c.eos : t;
         }
         for (int n = 2; n <= NGRAM_SIZE; ++n) {
             const uint64_t mixed = ngram_mixed(ctx, c.mult, n);
@@ -92,8 +156,8 @@ const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 
 
 int iq4nl_code(int code) { return kIq4Nl[code & 15]; }
 
-void iq4nl_dequant_row(const uint8_t* row, float* out160) {
-    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+void iq4nl_dequant_row(const uint8_t* row, float* out, int width) {
+    for (int b = 0; b < width / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 18;
         uint16_t dbits;
         std::memcpy(&dbits, blk, 2);
@@ -101,8 +165,8 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
         const uint8_t* qs = blk + 2;
         // SPLIT HALVES: qs[j] holds elements j and j+16, not 2j and 2j+1.
         for (int j = 0; j < 16; ++j) {
-            out160[b * 32 + j] = d * (float) kIq4Nl[qs[j] & 0x0F];
-            out160[b * 32 + j + 16] = d * (float) kIq4Nl[qs[j] >> 4];
+            out[b * 32 + j] = d * (float) kIq4Nl[qs[j] & 0x0F];
+            out[b * 32 + j + 16] = d * (float) kIq4Nl[qs[j] >> 4];
         }
     }
 }
@@ -112,6 +176,9 @@ struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
+    int width = 0;
+    uint32_t row_bytes = 0;
+    uint32_t type = 0;
     mutable uint64_t bytes_read = 0;
     // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
@@ -120,7 +187,25 @@ struct PleTable::Impl {
     maya::ngram::PleReader::Ticket ticket;
     bool pending = false;
     uint32_t rows[PLE_N_HEADS] = {};
-    uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES] = {};
+    std::vector<uint8_t> raw;
+
+    void dequant(uint32_t index, const uint8_t* row, float* out) const {
+        if (index >= n_rows) {
+            std::fill_n(out, width, 0.f);
+            return;
+        }
+        if (type == 20) {
+            iq4nl_dequant_row(row, out, width);
+            return;
+        }
+        for (int start = 0; start < width; start += 32, row += 34) {
+            uint16_t scale;
+            std::memcpy(&scale, row, sizeof(scale));
+            const float d = f32_from_f16(scale);
+            const auto* values = reinterpret_cast<const int8_t*>(row + 2);
+            for (int j = 0; j < 32; ++j) out[start + j] = d * values[j];
+        }
+    }
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -144,43 +229,30 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    // [160, 320001536]: ne0 = 160 is the FAST axis, so the ROW index is shape[1] and a row is contiguous.
-    if (t->shape.size() != 2 || t->shape[0] != (uint64_t) PLE_HEAD_DIM) {
+    if (t->shape.size() != 2 || !t->shape[0] || t->shape[0] % 32 || t->shape[0] > INT32_MAX / PLE_N_HEADS ||
+        !t->shape[1] || t->shape[1] > UINT32_MAX) {
         err = "per_layer_token_embd.weight has an unexpected shape";
         close();
         return false;
     }
-    if (std::strcmp(t->type_name(), "IQ4_NL") != 0) {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL";
+    if (t->type != 8 && t->type != 20) {
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + "; expected Q8_0 or IQ4_NL";
         close();
         return false;
     }
+    impl_->width = static_cast<int>(t->shape[0]);
+    impl_->type = t->type;
+    impl_->row_bytes = (impl_->width / 32) * (t->type == 8 ? 34 : 18);
     impl_->n_rows = t->shape[1];
-    impl_->data = impl_->file->tensor_data(*t);
-
-    // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
-    // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0
-    // would decode the header plus 192 bytes of shifted rows - still plausible IQ4_NL, and wrong for every
-    // row.  `GgufFile` parses the header, so `tensor_data` is already correct; this asserts the tensor
-    // exactly fills the file from there, which is what makes the whole arrangement checkable rather than
-    // assumed.  A wrong data offset would leave a different remainder.
-    // A shard may hold other tensors too (Swift 1.5's shard 1 holds layers 0-12 and the table): the table must
-    // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
-    const uint64_t need = impl_->n_rows * (uint64_t) PLE_ROW_BYTES;
-    const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
-    const bool alone = impl_->file->tensors().size() == 1;
-    if (alone ? need != have : t->offset + need > have) {
-        char buf[256];
-        std::snprintf(buf, sizeof buf,
-                      "PLE table size mismatch: %llu rows x %d B = %llu at offset %llu, but the file holds %llu from "
-                      "data_start %llu",
-                      (unsigned long long) impl_->n_rows, PLE_ROW_BYTES, (unsigned long long) need,
-                      (unsigned long long) t->offset, (unsigned long long) have,
-                      (unsigned long long) impl_->file->data_start());
-        err = buf;
+    uint64_t end = impl_->file->file_size() - impl_->file->data_start();
+    for (const auto& other : impl_->file->tensors())
+        if (&other != t && other.offset >= t->offset) end = std::min(end, other.offset);
+    if (t->offset > end || impl_->n_rows > (end - t->offset) / impl_->row_bytes) {
+        err = "per_layer_token_embd.weight exceeds its GGUF data range";
         close();
         return false;
     }
+    impl_->data = impl_->file->tensor_data(*t);
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -189,11 +261,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread)) {
+        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
+                                impl_->row_bytes)) {
             close();
             return false;
         }
-        impl_->n_rows = n_rows;
+        impl_->raw.resize((size_t) PLE_N_HEADS * impl_->row_bytes);
     }
     impl_->mode = io.mode;
     return true;
@@ -207,39 +280,39 @@ void PleTable::close() {
     impl_->file = nullptr;
     impl_->data = nullptr;
     impl_->n_rows = 0;
+    impl_->width = 0;
+    impl_->type = 0;
+    impl_->bytes_read = 0;
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+int PleTable::head_dim() const { return impl_->width; }
+uint32_t PleTable::type() const { return impl_->type; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
-void PleTable::read_row(uint32_t row, float* out160) const {
+void PleTable::read_row(uint32_t row, float* out) const {
+    if (!is_open()) throw std::runtime_error("PleTable::read_row: table is closed");
+    if (row >= impl_->n_rows) { std::fill_n(out, impl_->width, 0.f); return; }
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
-        uint8_t raw[PLE_ROW_BYTES];
+        std::vector<uint8_t> raw(impl_->row_bytes);
         std::string err;
-        const auto t = impl_->reader.issue(&row, 1, raw);
-        if (!impl_->reader.collect(t, err)) {
-            std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-            return;
-        }
-        iq4nl_dequant_row(raw, out160);
-        impl_->bytes_read += PLE_ROW_BYTES;
+        const auto t = impl_->reader.issue(&row, 1, raw.data());
+        if (!impl_->reader.collect(t, err)) throw std::runtime_error(err);
+        impl_->dequant(row, raw.data(), out);
+        impl_->bytes_read += impl_->row_bytes;
         return;
     }
-    if (impl_->data == nullptr || row >= impl_->n_rows) {
-        std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-        return;
-    }
-    iq4nl_dequant_row(impl_->data + (size_t) row * PLE_ROW_BYTES, out160);
-    impl_->bytes_read += PLE_ROW_BYTES;
+    impl_->dequant(row, impl_->data + (size_t) row * impl_->row_bytes, out);
+    impl_->bytes_read += impl_->row_bytes;
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
+    if (!is_open() || impl_->pending) return false;
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
-        impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+        impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw.data());
         impl_->pending = true;
         return true;
     }
@@ -249,8 +322,8 @@ bool PleTable::issue(const uint32_t* rows16) {
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * PLE_ROW_BYTES);
-            ranges[n].NumberOfBytes = PLE_ROW_BYTES;
+            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->row_bytes);
+            ranges[n].NumberOfBytes = impl_->row_bytes;
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
@@ -260,32 +333,38 @@ bool PleTable::issue(const uint32_t* rows16) {
     return true;
 }
 
-bool PleTable::collect(float* out2560, std::string& err) {
+bool PleTable::collect(float* out, std::string& err) {
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
-            iq4nl_dequant_row(impl_->raw + (size_t) h * PLE_ROW_BYTES, out2560 + (size_t) h * PLE_HEAD_DIM);
-        impl_->bytes_read += (uint64_t) PLE_N_HEADS * PLE_ROW_BYTES;
+            impl_->dequant(impl_->rows[h], impl_->raw.data() + (size_t) h * impl_->row_bytes,
+                           out + (size_t) h * impl_->width);
+        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->row_bytes;
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out + (size_t) h * impl_->width);
     return true;
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    if (!is_open()) { err = "PleTable::gather_batch: table is closed"; return false; }
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
+    if (n_tokens > SIZE_MAX / PLE_N_HEADS / impl_->width / sizeof(float)) {
+        err = "PleTable::gather_batch: batch exceeds addressable size"; return false;
+    }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
-        std::vector<uint8_t> raw(n * PLE_ROW_BYTES);
+        std::vector<uint8_t> raw(n * impl_->row_bytes);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) iq4nl_dequant_row(raw.data() + i * PLE_ROW_BYTES, out + i * PLE_HEAD_DIM);
-        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        for (size_t i = 0; i < n; ++i)
+            impl_->dequant(rows[i], raw.data() + i * impl_->row_bytes, out + i * impl_->width);
+        impl_->bytes_read += (uint64_t) n * impl_->row_bytes;
         return true;
     }
-    for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+    for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * impl_->width);
     return true;
 }
 
@@ -305,48 +384,11 @@ std::string PleTable::io_report() const {
     return buf;
 }
 
-void PleTable::gather(const uint32_t* rows16, float* out2560) const {
-    if (impl_->mode == PleIo::Direct) {
-        // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
-        PleTable* self = const_cast<PleTable*>(this);
-        std::string err;
-        if (!self->issue(rows16) || !self->collect(out2560, err)) {
-            std::fprintf(stderr, "PleTable::gather: %s\n", err.empty() ? "a token is already in flight" : err.c_str());
-            std::memset(out2560, 0, (size_t) NG_N_EMBD * sizeof(float));
-        }
-        return;
-    }
-    // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================
-    //
-    // **THIS COST 2.10-2.61 ms PER TOKEN AND HAD NEVER BEEN IN THE PLAN'S BUDGET AT ALL.**  The round-309
-    // `token host phases` line put it second behind the layer loop among avoidable terms, and the arithmetic
-    // says why: the table is 320,001,536 rows of `PLE_ROW_BYTES` = 90 B in a 26.8 GB mapping, so the sixteen
-    // rows a token needs are 1,440 B - **0.5 MB/s**.  That is not bandwidth, it is latency: sixteen reads into
-    // sixteen different 4 KB pages scattered across 26.8 GB, taken ONE AT A TIME, and on this machine the PLE
-    // shard is 26.8 GB against 63 GB of RAM that the 31.6 GB expert arena is also competing for, so they are
-    // not in the OS cache.  Sixteen serial NVMe reads at ~150 us is 2.4 ms, which is the measurement.
-    //
-    // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
-    // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
-    // so the only risk is that it does nothing.
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * PLE_ROW_BYTES);
-            ranges[n].NumberOfBytes = PLE_ROW_BYTES;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
-    // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
-    // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
-    // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+void PleTable::gather(const uint32_t* rows, float* out) const {
+    auto* self = const_cast<PleTable*>(this);
+    std::string err;
+    if (!self->issue(rows)) throw std::runtime_error("PleTable::gather: closed or pending table");
+    if (!self->collect(out, err)) throw std::runtime_error(err);
 }
 
 }  // namespace maya::kernels

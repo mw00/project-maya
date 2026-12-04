@@ -270,9 +270,10 @@ int scalar_activation_contract() {
 }
 
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
-                           const uint16_t* d_inject, float eps) {
+                           const uint16_t* d_inject, float eps, int N, int LR) {
     using namespace maya::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr int HC = 4, T = kFusedGrMaxT;
+    const int D = N * HC;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -298,6 +299,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     std::vector<FusedGrArgs> args(T);
     for (int t = 0; t < T; ++t) {
         auto& a = args[t];
+        a.n_embd = N;
+        a.hc_lr = LR;
         a.R = d_r + (size_t) t * D;
         a.R_out = d_r_out + (size_t) t * D;
         a.apply = true;
@@ -740,7 +743,8 @@ int main(int argc, char** argv) {
                         activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }
-        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps, 2560, 320);
+        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps, 2048, 256);
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);

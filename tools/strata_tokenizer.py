@@ -65,8 +65,7 @@ def _vocab_fingerprint(tokens, ids) -> str:
 # Writing the QWEN3 pattern for `qwen35` looks right, round-trips perfectly, and is wrong: a combining mark
 # is `\p{M}`, so without it the mark gets swallowed into the following punctuation run and a token like `_j`
 # never forms.  It cost 3 strings out of 1875 and only `tokenize_oracle_check` could see it.
-QWEN35_PATTERN = (
-    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+_QWEN_WORDS = (
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
     r"|\p{N}"
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
@@ -74,6 +73,8 @@ QWEN35_PATTERN = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
+QWEN35_PATTERN = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])" + _QWEN_WORDS
+QWEN4_PATTERN = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)" + _QWEN_WORDS
 
 # The `glm4`/`glm5` pre-tokenizer, transcribed from llama-vocab.cpp L406-410 at the vendored pin
 # (LLAMA_VOCAB_PRE_TYPE_CHATGLM4).  Two differences from qwen35, both load-bearing:
@@ -171,12 +172,16 @@ O200K = ("gpt-4o", "inkling", "inkling2")
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+        if pre == "qwen4" and token_types:
+            # The conversion spells unused slots [PADnnn]. Qwen's encoder exposes these as reserved control IDs.
+            tokens = [f"<|reserved_token_{i}|>" if ty == 5 else token
+                      for i, (token, ty) in enumerate(zip(tokens, token_types, strict=True))]
         self.tokens = tokens
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2") + O200K:
-            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, glm4, glm5, deepseek3, minimax, "
+        if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2") + O200K:
+            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, minimax, "
                              "hy_v4, gpt-4o, inkling, inkling2" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
@@ -201,6 +206,7 @@ class Tokenizer:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
         self._re = (_IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
+                    regex.compile(QWEN4_PATTERN) if pre == "qwen4" else
                     regex.compile(BAILINGMOE2_PATTERN) if pre == "bailingmoe2" else
                     regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K else
                     regex.compile(GLM_PATTERN if self.ignore_merges else QWEN35_PATTERN))
@@ -221,13 +227,15 @@ class Tokenizer:
         self.special_tokens: dict[str, int] = {}
         if token_types:
             for i, ty in enumerate(token_types):
-                if ty in (3, 4):
+                if ty in (3, 4) or (pre == "qwen4" and ty == 5):
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+        # Qwen4's tiktoken vocabulary ranks byte strings, not a single declared decomposition of each string.
+        self._mergeable = {t: i for t, i in self.ids.items() if t not in self.special_tokens} if pre == "qwen4" else None
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -296,7 +304,8 @@ class Tokenizer:
         while len(parts) > 1:
             best, best_rank = None, None
             for i in range(len(parts) - 1):
-                r = self.ranks.get((parts[i], parts[i + 1]))
+                r = (self._mergeable.get(parts[i] + parts[i + 1]) if self._mergeable is not None
+                     else self.ranks.get((parts[i], parts[i + 1])))
                 if r is not None and (best_rank is None or r < best_rank):
                     best, best_rank = i, r
             if best is None:
@@ -325,7 +334,9 @@ class Tokenizer:
             # identity and the raw lookup agrees, for everything else it does not (x=Δy²: the
             # mapped piece 'Â²' is one token, the raw piece '²' is not in the vocab at all).
             mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-            if self.ignore_merges and mapped in self.ids:
+            if self._mergeable is not None and mapped in self._mergeable:
+                ids = (self._mergeable[mapped],)
+            elif self.ignore_merges and mapped in self.ids:
                 ids = (self.ids[mapped],)
             else:
                 got = []
@@ -413,6 +424,10 @@ class Tokenizer:
         """
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
+    def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
+        """Qwen4 encoder contract: only protocol segments may recognize any control token."""
+        return self._encode_matching(text, self._special_re if allow_special else None)
+
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
         cache = self.__dict__.setdefault("_bytes_cache", {})
@@ -462,9 +477,10 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "ignore_merges": tk.ignore_merges,
-        "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else
+        "pre_pattern": QWEN4_PATTERN if tk.pre == "qwen4" else MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else
                        GLM_PATTERN if tk.ignore_merges else QWEN35_PATTERN,
-        "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
+        "pre_pattern_source": ("Qwen/Qwen4-35B-A3B tokenization_qwen4.py: Qwen4Tokenizer.pat_str" if tk.pre == "qwen4" else
+                               "GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
                                ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "
                                "glm4/glm5 set ignore_merges)" if tk.ignore_merges else
                                ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),

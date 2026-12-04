@@ -38,7 +38,7 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
         }
         if (!tensor || !maya::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
-            err = "native head: expected a natively supported output.weight with the canonical head dimensions";
+            err = "native head: expected a supported output.weight with the model's hidden width and vocabulary size";
             return false;
         }
         const uint64_t bytes = maya::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
@@ -110,6 +110,10 @@ NativeEmbed::~NativeEmbed() {
 }
 
 bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab, std::string& err) {
+    if (n_embd <= 0 || n_embd > INT_MAX || n_vocab <= 0 || n_vocab > INT_MAX) {
+        err = "native embedding: expected positive int32 dimensions";
+        return false;
+    }
     try {
         maya::GgufFile gguf(path);
         const maya::TensorInfo* t = nullptr;
@@ -122,6 +126,11 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
             return false;
         }
         row_ = maya::kernels::iq_row_bytes((int) t->type, n_embd);
+        const uint64_t payload = gguf.file_size() - gguf.data_start();
+        if (t->offset > payload || row_ > (payload - t->offset) / (uint64_t) n_vocab) {
+            err = "native embedding: truncated token_embd.weight payload";
+            return false;
+        }
         bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
         if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             host_ = nullptr;

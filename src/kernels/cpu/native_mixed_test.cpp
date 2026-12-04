@@ -8,10 +8,12 @@
 #include "maya/kernels/cpu/native_expert.hpp"
 #include "maya/kernels/cpu/expert.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
+#include "maya/kernels/cpu/pool.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,7 +40,54 @@ static bool same_fmt(const cpu::NativeFmt& a, const cpu::NativeFmt& b) {
            a.h_bytes == b.h_bytes && a.u_type == b.u_type && a.u_row == b.u_row;
 }
 
+static void check_native_pool_geometry() {
+    constexpr int hidden = 2048, width = 512, tokens = 2;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, hidden, width, f, err)) {
+        check(false, err);
+        return;
+    }
+
+    std::mt19937 rng(31);
+    std::uniform_real_distribution<float> sample(-0.15f, 0.15f);
+    std::vector<float> weights(hidden * width);
+    // Pad the down rows so a regression to the canonical row count is reported by the output guard.
+    std::vector<uint8_t> blob(f.bytes + (cpu::H - hidden) * f.d_row);
+    for (size_t offset : {size_t(0), f.up_off, f.down_off}) {
+        const bool down = offset == f.down_off;
+        for (auto& w : weights) w = sample(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q6_K, weights.data(), blob.data() + offset, 0,
+                            down ? hidden : width, down ? width : hidden, nullptr);
+    }
+    cpu::ExpertJobMulti job;
+    job.blob = blob.data();
+    job.nt = tokens;
+    std::vector<uint8_t> act(tokens * f.act_bytes), hq(f.h_bytes);
+    std::vector<float> x(hidden), ff(width), ref(tokens * hidden), out(tokens * cpu::H, -99.f);
+    float* intermediate = ff.data();
+    const void* quantized_ff = hq.data();
+    for (int t = 0; t < tokens; ++t) {
+        for (auto& v : x) v = sample(rng);
+        cpu::native_quant_act(f, x.data(), act.data() + t * f.act_bytes);
+        job.nact[t] = act.data() + t * f.act_bytes;
+        job.out[t] = out.data() + t * cpu::H;
+        cpu::native_gu_rows(f, job.blob, &job.nact[t], 1, &intermediate, 0, width);
+        cpu::native_quant_h(f, ff.data(), hq.data());
+        float* expected = ref.data() + t * hidden;
+        cpu::native_down_rows(f, job.blob, &quantized_ff, 1, &expected, 0, hidden);
+    }
+    cpu::ExpertPool pool(2, false);
+    pool.run_split_multi_native(f, &job, 1);
+    for (int t = 0; t < tokens; ++t) {
+        check(std::equal(job.out[t], job.out[t] + hidden, ref.data() + t * hidden), "2048x512 Q6_K pool outputs");
+        check(std::all_of(job.out[t] + hidden, job.out[t] + cpu::H, [](float v) { return v == -99.f; }),
+              "2048x512 Q6_K pool output guard");
+    }
+}
+
 int main() {
+    check_native_pool_geometry();
     const int G = GGML_TYPE_IQ2_S, U = GGML_TYPE_IQ2_XXS, D = GGML_TYPE_Q8_0;
     const int64_t H = 512, FF = 256;
     std::string err;
@@ -107,8 +156,8 @@ int main() {
     const fs::path dir = fs::temp_directory_path() / ("native_mixed_test_" + std::to_string((unsigned) rng()));
     fs::create_directories(dir);
     cpu::NativeFmt l0, l1;
-    check(cpu::native_fmt(G, GGML_TYPE_IQ4_NL, cpu::H, cpu::FF, l0, err) &&
-          cpu::native_fmt_mixed(G, U, GGML_TYPE_IQ4_NL, cpu::H, cpu::FF, l1, err), "pack geometry: " + err);
+    check(cpu::native_fmt(G, GGML_TYPE_IQ4_NL, H, FF, l0, err) &&
+          cpu::native_fmt_mixed(G, U, GGML_TYPE_IQ4_NL, H, FF, l1, err), "pack geometry: " + err);
     const int64_t n_expert = 4;
     const auto write = [&](const std::string& col1) {
         std::ofstream o(dir / "native_experts.txt", std::ios::binary);
@@ -119,15 +168,20 @@ int main() {
           << " 512 1024 2048\n";
     };
     write(std::to_string(G) + ":" + std::to_string(U));
-    check(cpu::expert_layout_load(dir.string(), 2, n_expert, err), "load a gate:up row: " + err);
+    if (!cpu::expert_layout_load(dir.string(), 2, n_expert, err, H, FF)) {
+        std::fprintf(stderr, "native_mixed_test: cannot load test pack: %s\n", err.c_str());
+        return 1;
+    }
     const auto& L = cpu::expert_layout();
+    check(L.n_embd == H && L.n_ff == FF && L.n_expert == n_expert, "model geometry recorded");
     check(L.native && !L.fmt[0].mixed() && same_fmt(L.fmt[0], l0), "plain row parsed as before");
     check(L.fmt[1].mixed() && same_fmt(L.fmt[1], l1) && L.bytes[1] == l1.bytes, "mixed row parsed");
     check(L.gguf_off.size() == 6 && L.gguf_off[4] == 1024 && L.gguf_off[5] == 2048, "mixed row offsets");
+    check(!cpu::expert_layout_load(dir.string(), 2, cpu::NE, err, H, FF), "pack for a different expert count refused");
     for (const std::string bad : {std::to_string(G) + ":", ":" + std::to_string(U), std::to_string(G) + ":x",
                                   std::to_string(G) + "x"}) {
         write(bad);
-        check(!cpu::expert_layout_load(dir.string(), 2, n_expert, err), "malformed type column refused: " + bad);
+        check(!cpu::expert_layout_load(dir.string(), 2, n_expert, err, H, FF), "malformed type column refused: " + bad);
     }
     std::error_code ec;
     fs::remove_all(dir, ec);
