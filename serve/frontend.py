@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
@@ -40,6 +41,23 @@ TemplateError = jinja2.exceptions.TemplateError
 
 
 # ------------------------------------------------------------------------------------------------ template
+class _GenerationBlock(jinja2.ext.Extension):
+    """Hugging Face's `{% generation %}...{% endgeneration %}` - the assistant-token loss mask its
+    apply_chat_template understands.  It marks where an assistant turn starts for training, so rendering it is
+    its body and nothing else; without this, Qwen4's template (and any other HF template that uses it) fails to
+    compile in plain Jinja2."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+
+    def _render(self, caller):
+        return caller()
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 

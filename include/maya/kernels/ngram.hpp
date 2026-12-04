@@ -25,26 +25,37 @@
 #include <cstdint>
 #include <string>
 
+#include "maya/core/qwen_variant.hpp"
+
 namespace maya::kernels {
 
-// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) and, for the
+// Qwen4-35B-A3B variant, against that model's own GGUF metadata ----
+inline constexpr int NG_N_EMBD = (int) qwen_geom::ple_n_embd;   // n_embd
+inline constexpr int PLE_HEAD_DIM = (int) qwen_geom::ple_head_dim;   // embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
-inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
+inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16 (both variants)
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240 / 8192
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90
+// The table: [head_dim, rows] IQ4_NL.  ne0 = head_dim is the FAST axis, so one row is head_dim contiguous
+// elements in blocks of 32 at 18 bytes: 90 B for 160 (5 blocks), 72 B for 128 (4 blocks).  The head-slowest
+// flatten then makes 16 rows exactly n_embd.
+inline constexpr uint64_t PLE_TABLE_ROWS = qwen_geom::ple_table_rows;
+inline constexpr int PLE_ROW_BYTES = qwen_geom::ple_row_bytes;
+// Unsloth's UD quants ship the table as Q8_0 instead of IQ4_NL (the UD-Q8_K_XL Qwen4 shard 2 is one).  A Q8_0
+// row is `head_dim/32` blocks of 34 B (fp16 scale + 32 int8), so it is decoded by the mmap path
+// (`--ple-io mmap`); the unbuffered streaming reader is IQ4_NL-only.
+inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;      // 136 for 128 dims, 170 for 160
+// The published BF16 GGUF keeps the table BF16; a row is PLE_HEAD_DIM 16-bit values (256 B for 128 dims).  Like
+// Q8_0 it is decoded from the mmap path.
+inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;
 
 /// The artifact's own hash constants, transcribed from `docs/gguf-dump-shard1.txt`:
 ///

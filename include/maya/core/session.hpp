@@ -33,7 +33,8 @@ struct SessionState {
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 
-    QsaState* qsa_states = nullptr;      ///< one per QSA layer
+    QsaState* qsa_states = nullptr;      ///< one per QSA layer (a layer split's stage initializes only ITS range)
+    int64_t qsa_lo = 0, qsa_hi = 0;      ///< [lo, hi): the QSA ordinals this session's arena holds (all: 0..n)
     void* qsa_state_arena = nullptr;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
@@ -76,9 +77,12 @@ struct SessionState {
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
 /// requires ZERO token-path allocations - a `cudaMalloc` that happened on the first token of a longer sequence
 /// would satisfy every test here and fail that one.
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k);
+/// `lb`/`le` (a layer split's stage): allocate the QSA states of layers [lb, le) only - a stage's session must
+/// carry just the K/V its own layers read.  -1: to the last layer; the defaults are the whole model.
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t lb = 0, int64_t le = -1);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t lb = 0, int64_t le = -1);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

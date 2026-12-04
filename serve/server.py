@@ -2695,7 +2695,9 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    if (len(gpu_list(cfg)) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling")
+            and cfg.get("layer_split") != "off"):   # "off": the engine puts the extra GPUs to work itself (the qwen4
+                                                    # variant's remote expert tiers), so no split is added
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third

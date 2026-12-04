@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/maya/kernels/qsa_decode_attn.hpp.
 #include "maya/kernels/qsa_decode_attn.hpp"
+#include "maya/core/qwen_variant.hpp"
 #include "maya/kernels/kv_q8.hpp"
 #include "maya/kernels/kv_q4.hpp"
 
@@ -14,7 +15,7 @@ namespace maya::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
+constexpr int G = qwen_geom::qsa_gqa;   // query heads per KV head (12 canonical, 8 on the 35B)
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;

@@ -127,4 +127,125 @@ void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
     }
 }
 
+
+// ------------------------------------------------------------------------------------------------
+// The pool's split-row phases on a CPU without AVX-512.  The Strata blob keeps a row's 2-bit codes and
+// its fp16 scales in separate planes; the arithmetic is row_multi's above, block for block.
+namespace {
+
+template <int NT>
+inline void row_multi_split(const uint8_t* codes, const uint16_t* scales, int nblocks, const ActQ* const* a,
+                            float* res) {
+    __m256 acc[NT];
+    float corr[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); corr[t] = 0.f; }
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int b = 0; b < nblocks; ++b) {
+        const float d = h2f((const uint8_t*) (scales + b));
+        __m256i lo, hi;
+        unpack64(codes + (size_t) b * 16, lo, hi);
+        for (int t = 0; t < NT; ++t) {
+            const int8_t* q = a[t]->q + b * 64;
+            const __m256i s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*) q)), ones);
+            const __m256i s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*) (q + 32))), ones);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b]), _mm256_cvtepi32_ps(s0), acc[t]);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b + 1]), _mm256_cvtepi32_ps(s1), acc[t]);
+            corr[t] += d * (a[t]->hx[2 * b] + a[t]->hx[2 * b + 1]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        const __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+        const __m128 s = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        res[t] = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s))) - corr[t];
+    }
+}
+
+template <int NT>
+void rows_split(const uint8_t* codes, const uint16_t* scales, int nblocks, size_t code_stride,
+                size_t scale_stride_bytes, const ActQ* const* a, float* const* out, int r0, int r1) {
+    float res[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_multi_split<NT>(codes + (size_t) r * code_stride,
+                            (const uint16_t*) ((const uint8_t*) scales + (size_t) r * scale_stride_bytes), nblocks, a,
+                            res);
+        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    }
+}
+
+constexpr size_t QN = (size_t) qwen_geom::n_embd, QFF = (size_t) qwen_geom::n_ff;
+constexpr size_t ROW_GU = QN / 4, ROW_D = QFF / 4;
+constexpr int B_GU = (int) (QN / 64), B_D = (int) (QFF / 64);
+constexpr size_t O_D_CODES = 2 * QFF * ROW_GU;
+constexpr size_t O_GU_SC = O_D_CODES + QN * ROW_D;
+constexpr size_t O_D_SC = O_GU_SC + 2 * QFF * B_GU * 2;
+
+template <int NT>
+void gu_rows(const uint8_t* blob, const ActQ* const* a, float* const* out, int r0, int r1) {
+    rows_split<NT>(blob, (const uint16_t*) (blob + O_GU_SC), B_GU, ROW_GU, (size_t) B_GU * 2, a, out, r0, r1);
+}
+template <int NT>
+void down_rows(const uint8_t* blob, const ActQ* const* a, float* const* out, int r0, int r1) {
+    rows_split<NT>(blob + O_D_CODES, (const uint16_t*) (blob + O_D_SC), B_D, ROW_D, (size_t) B_D * 2, a, out, r0,
+                   r1);
+}
+
+}  // namespace
+
+void s2_gu_rows_avx2(const uint8_t* blob, const ActQ& a, float* ff, int r0, int r1) {
+    const ActQ* ap[1] = {&a};
+    float* op[1] = {ff};
+    gu_rows<1>(blob, ap, op, r0, r1);
+}
+
+void s2_down_rows_avx2(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1) {
+    const ActQ* ap[1] = {&a2};
+    float* op[1] = {out};
+    down_rows<1>(blob, ap, op, r0, r1);
+}
+
+void s2_gu_rows_multi_avx2(const uint8_t* blob, const ActQ* const* a, int nt, float* const* ff, int r0, int r1) {
+    switch (nt) {
+        case 1: gu_rows<1>(blob, a, ff, r0, r1); break;
+        case 2: gu_rows<2>(blob, a, ff, r0, r1); break;
+        case 3: gu_rows<3>(blob, a, ff, r0, r1); break;
+        case 4: gu_rows<4>(blob, a, ff, r0, r1); break;
+        default:
+            for (int t0 = 0; t0 < nt; t0 += 4) {
+                const int k = nt - t0 < 4 ? nt - t0 : 4;
+                s2_gu_rows_multi_avx2(blob, a + t0, k, ff + t0, r0, r1);
+            }
+    }
+}
+
+void s2_down_rows_multi_avx2(const uint8_t* blob, const ActQ* const* a2, int nt, float* const* out, int r0, int r1) {
+    switch (nt) {
+        case 1: down_rows<1>(blob, a2, out, r0, r1); break;
+        case 2: down_rows<2>(blob, a2, out, r0, r1); break;
+        case 3: down_rows<3>(blob, a2, out, r0, r1); break;
+        case 4: down_rows<4>(blob, a2, out, r0, r1); break;
+        default:
+            for (int t0 = 0; t0 < nt; t0 += 4) {
+                const int k = nt - t0 < 4 ? nt - t0 : 4;
+                s2_down_rows_multi_avx2(blob, a2 + t0, k, out + t0, r0, r1);
+            }
+    }
+}
+
+void s2_expert_avx2_q(const uint8_t* blob, const ActQ& a, float* out) {
+    alignas(64) float gu[2 * QFF];
+    const ActQ* ap[1] = {&a};
+    float* gp[1] = {gu};
+    gu_rows<1>(blob, ap, gp, 0, (int) (2 * QFF));
+    alignas(64) float ff[QFF];
+    for (int r = 0; r < (int) QFF; ++r) {
+        const float g = gu[2 * r], u = gu[2 * r + 1];
+        ff[r] = g / (1.0f + expf(-g)) * u;
+    }
+    ActQ a2;
+    act_quant_q8_1_avx2(ff, (int) QFF, a2);
+    const ActQ* a2p[1] = {&a2};
+    float* op[1] = {out};
+    down_rows<1>(blob, a2p, op, 0, (int) QN);
+}
+
 }  // namespace maya::kernels::cpu

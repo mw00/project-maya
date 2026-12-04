@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+
+#include "maya/core/qwen_variant.hpp"
 #include <string>
 #include <vector>
 #include <map>
@@ -489,9 +491,11 @@ private:
 // ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
 // refused with a precise error rather than silently mis-run.
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
-                                  // fewer experts than the canonical 512; the graph reads the true value
+    uint32_t block_count = qwen_geom::guard_block_count, hidden = qwen_geom::guard_hidden, experts = 0,
+             experts_used = 0, head_count = qwen_geom::guard_head_count,
+             head_count_kv = qwen_geom::guard_head_count_kv;   // 0 = presence-only: pruned variants (the Qwen
+                                  // Coder) legitimately ship fewer experts than the canonical 512; the graph
+                                  // reads the true value
 };
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {

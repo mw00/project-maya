@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/maya/kernels/fused_gr.hpp.
 #include "maya/kernels/fused_gr.hpp"
+#include "maya/core/qwen_variant.hpp"
 #include "maya/kernels/bf16_bits.hpp"
 #include "maya/kernels/verify_kernels.hpp"
 
@@ -11,10 +12,10 @@
 namespace maya::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
-constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int N = (int) qwen_geom::n_embd;   // n_embd
+constexpr int HC = (int) qwen_geom::hc;      // streams
+constexpr int D = N * HC;
+constexpr int LR = (int) qwen_geom::hc_lr;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows

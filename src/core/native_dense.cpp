@@ -154,7 +154,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (!maya::kernels::native_mmvq_supported(tensor.type)) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                // The canonical ref may be a FLOAT one: a pack built from a UD quant whose dense matrices
+                // are BF16 holds these as kind BF16/F16/F32 (skipped at load, replaced by this native copy).
+                // What matters here is its declared shape, not its stored form.
+                if (tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
@@ -174,7 +177,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        // Nothing to serve natively is a VALID start: a pack may ship every dense tensor in its canonical
+        // form (the Qwen4-35B UD quants keep dense BF16, which native MMVQ has no dequantizer for).  The
+        // caller's layer code then reads the canonical copies; returning an error here refused that model.
+        if (pending.empty()) return true;
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, maya::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);

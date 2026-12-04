@@ -37,6 +37,7 @@ import subprocess
 import sys
 
 import numpy as np
+import re
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -192,6 +193,52 @@ def tensor_bytes(mm, g, t) -> np.ndarray:
 def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
+def fused_split_spec(name: str, shape, meta: dict):
+    """Qwen4-35B-A3B ships three dense weights FUSED along the output dimension (llama.cpp's create_merged):
+    attn_qkv_gate = [attn_qkv | attn_gate], ssm_beta_alpha = [ssm_beta | ssm_alpha], and
+    hc_*_down_inject = [hc_*_down | hc_*_inject].  The engine looks each part up by name, so the packer writes
+    the parts as their own tensors (the row split is byte-exact: ne0 is the contiguous axis).
+
+    Returns ((name_a, ne1_a), (name_b, ne1_b)) or None; raises ValueError when the shape disagrees with the
+    GGUF metadata (a silently wrong split would decode to a plausible weight)."""
+    m = re.match(r"^(blk\.\d+\.)(.+)$", name)
+    if not m or len(shape) != 2:
+        return None
+    pfx, suffix = m.group(1), m.group(2)
+    ne0, ne1 = int(shape[0]), int(shape[1])
+    p = "qwen4exp."
+
+    def num(key, default):
+        v = meta.get(p + key, default)
+        return int(v) if v is not None else int(default)
+
+    if suffix in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        hc = num("hyper_connection.count", 4)
+        hc_lr = num("hyper_connection.low_rank", 320)
+        if hc <= 0 or hc_lr <= 0 or ne1 != hc_lr + hc:
+            raise ValueError("%s: shape [%d, %d] does not match hyper_connection.low_rank (%d) + count (%d)"
+                             % (name, ne0, ne1, hc_lr, hc))
+        stem = suffix[:-len("_down_inject.weight")]
+        return ((f"{pfx}{stem}_down.weight", hc_lr), (f"{pfx}{stem}_inject.weight", hc))
+    if suffix == "ssm_beta_alpha.weight":
+        state = num("ssm.state_size", 128)
+        inner = meta.get(p + "ssm.inner_size")
+        n_v = int(inner) // state if inner else num("ssm.time_step_rank", 48)
+        if n_v <= 0 or ne1 != 2 * n_v:
+            raise ValueError("%s: shape [%d, %d] does not match 2 x ssm value heads (%d)" % (name, ne0, ne1, n_v))
+        return ((f"{pfx}ssm_beta.weight", n_v), (f"{pfx}ssm_alpha.weight", n_v))
+    if suffix == "attn_qkv_gate.weight":
+        state = num("ssm.state_size", 128)
+        k_heads = num("ssm.group_count", 16)
+        inner = meta.get(p + "ssm.inner_size")
+        val_dim = int(inner) if inner else state * num("ssm.time_step_rank", 48)
+        qkv_dim = 2 * state * k_heads + val_dim
+        if qkv_dim <= 0 or val_dim <= 0 or ne1 != qkv_dim + val_dim:
+            raise ValueError("%s: shape [%d, %d] does not match ssm qkv (%d) + gate (%d)"
+                             % (name, ne0, ne1, qkv_dim, val_dim))
+        return ((f"{pfx}attn_qkv.weight", qkv_dim), (f"{pfx}attn_gate.weight", val_dim))
+    return None
+
 
 def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: str = "qwen4exp",
                      block_count: int | None = None) -> int:
@@ -228,6 +275,51 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                 print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
                 return 1
             ne0, ne1 = index_shape(t.shape)
+            try:
+                split = fused_split_spec(t.name, t.shape, g.metadata)
+            except ValueError as e:
+                print(str(e))
+                return 1
+            if split is not None:
+                if t.type_name in FLOAT:
+                    elem = {"BF16": 2, "F16": 2, "F32": 4}[t.type_name]
+                    kind = {"BF16": "4", "F16": "5", "F32": "2"}[t.type_name]
+                    raw = tensor_bytes(mm, g, t).tobytes()
+                else:
+                    # A fused tensor has no canonical name to serve natively, so dequantize it once and write the
+                    # parts as BF16 (the engine's float form).  Q8_0 (Unsloth's UD) and the K-quants (llama.cpp's
+                    # Q4_K_M and friends) all decode through gguf-py; anything else is refused.
+                    from _paths import add_gguf_py
+                    add_gguf_py()
+                    from gguf import GGMLQuantizationType as Q, quants
+                    qtype = {"Q8_0": Q.Q8_0, "Q2_K": Q.Q2_K, "Q3_K": Q.Q3_K, "Q4_K": Q.Q4_K, "Q5_K": Q.Q5_K,
+                             "Q6_K": Q.Q6_K, "Q4_0": Q.Q4_0, "Q5_0": Q.Q5_0}.get(t.type_name)
+                    if qtype is None:
+                        print("%s is %s: a fused tensor must be a float or a quantized type this packer can decode"
+                              % (t.name, t.type_name))
+                        return 1
+                    vals = quants.dequantize(tensor_bytes(mm, g, t), qtype)
+                    raw = quants.quantize(np.asarray(vals, dtype=np.float32), Q.BF16).tobytes()
+                    elem = 2
+                    kind = "4"
+                if len(raw) != int(shape_elements := (int(t.shape[0]) * int(t.shape[1]) * elem)):
+                    print("%s: %d bytes after conversion, expected %d" % (t.name, len(raw), shape_elements))
+                    return 1
+                off = 0
+                for dst_name, part_ne1 in split:
+                    nbytes = int(part_ne1) * int(ne0) * elem
+                    part = raw[off:off + nbytes]
+                    off += nbytes
+                    rows.append([dst_name, "0", kind, str(at), str(len(part)), "0", str(len(part)),
+                                 str(ne0), str(int(part_ne1)), "0", "0", "1"] + ["0"] * 7)
+                    fo.write(part)
+                    pad = (-len(part)) % ALIGN
+                    fo.write(b"\0" * pad)
+                    at += len(part) + pad
+                if off != len(raw):
+                    print("%s: the split consumed %d of %d source bytes" % (t.name, off, len(raw)))
+                    return 1
+                continue
             convert = compat_bf16 and needs_bf16(t.name, t.type_name, arch) and t.type_name != "BF16"
             if t.type_name in FLOAT or convert:
                 raw = tensor_bytes(mm, g, t).tobytes()

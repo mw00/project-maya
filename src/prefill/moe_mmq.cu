@@ -2,6 +2,7 @@
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
 #include "maya/prefill/moe_mmq.hpp"
+#include "maya/core/qwen_variant.hpp"
 #include "maya/prefill/failure.hpp"
 
 #include "common.cuh"
@@ -42,26 +43,31 @@ __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const ui
     else if (i < na + nb + nc) c_dst[i - na - nb] = c[i - na - nb];
 }
 
-// Strata blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales
-// [2560][10] f16 (the layout of prefill/kernels.cu's blob_dequant_kernel).  A GGUF Q2_0 block is {f16 d; 16 code
-// bytes} with the same 2-bit codes in the same order, so a block is a scale and a 16-byte run of codes.
+// Strata blob, from the compiled geometry: gate/up codes [2*FF][N/4 B, rows g0,u0,g1,u1,...], down codes
+// [N][FF/4 B], gate/up scales [2*FF][N/64] f16, down scales [N][FF/64] f16 (the layout of prefill/kernels.cu's
+// blob_dequant_kernel).  A GGUF Q2_0 block is {f16 d; 16 code bytes} with the same 2-bit codes in the same order,
+// so a block is a scale and a 16-byte run of codes.
 __global__ void maya_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu, uint16_t* __restrict__ dn) {
-    constexpr size_t O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
+    constexpr size_t N = (size_t) qwen_geom::n_embd, FF = (size_t) qwen_geom::n_ff;
+    constexpr size_t ROW_GU = N / 4, ROW_D = FF / 4;         // code bytes per row
+    constexpr int B_GU = (int) (N / 64), B_D = (int) (FF / 64);   // blocks per row
+    constexpr size_t O_D_CODES = 2 * FF * ROW_GU;
+    constexpr size_t O_GU_SC = O_D_CODES + N * ROW_D;
+    constexpr size_t O_D_SC = O_GU_SC + 2 * FF * B_GU * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one GGUF block
-    const int64_t n_gu = 1280LL * 40, n_d = 2560LL * 10;
+    const int64_t n_gu = (int64_t) 2 * FF * B_GU, n_d = (int64_t) N * B_D;
     const uint8_t* codes;
     const uint16_t* scale;
     uint16_t* out;
     if (i < n_gu) {
-        const int64_t row = i / 40, b = i % 40;
-        codes = blob + row * 640 + b * 16;
-        scale = (const uint16_t*) (blob + O_GU_SC) + row * 40 + b;
+        const int64_t row = i / B_GU, b = i % B_GU;
+        codes = blob + row * ROW_GU + b * 16;
+        scale = (const uint16_t*) (blob + O_GU_SC) + row * B_GU + b;
         out = gu + i * 9;
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / 10, b = j % 10;
-        codes = blob + O_D_CODES + row * 160 + b * 16;
-        scale = (const uint16_t*) (blob + O_D_SC) + row * 10 + b;
+        const int64_t j = i - n_gu, row = j / B_D, b = j % B_D;
+        codes = blob + O_D_CODES + row * ROW_D + b * 16;
+        scale = (const uint16_t*) (blob + O_D_SC) + row * B_D + b;
         out = dn + j * 9;
     } else {
         return;
@@ -245,8 +251,10 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
 }
 
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
-    maya_q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
-                                                                                         (uint16_t*) d_dst);
+    const int64_t n_gu = (int64_t) 2 * qwen_geom::n_ff * (qwen_geom::n_embd / 64);
+    const int64_t n_d = (int64_t) qwen_geom::n_embd * (qwen_geom::n_ff / 64);
+    maya_q2_kernel<<<blocks(n_gu + n_d), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
+                                                                           (uint16_t*) d_dst);
     ck(cudaGetLastError(), "gather_strata_q2");
 }
 
