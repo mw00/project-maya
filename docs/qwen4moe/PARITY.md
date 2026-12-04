@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 138, serve/server.py 16, serve/models.py 50.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 138, serve/server.py 16, serve/models.py 51.
 
 Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 
@@ -153,7 +153,7 @@ Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablat
 - INFO / STAT keys: `ablate` (maya, ds4, mm3, ik2), `ablate_default` (maya, ds4, mm3, ik2)
 - GEN keys: `ablate` (maya, ds4, mm3, ik2)
 - docs/SETTINGS.md: 8 rows: `--ablate`, `--ablate, args`, `--ablate-default`, `--ablate-layer`, `--ablate-layer, --ablate`, `--ablate-scale`, `--ablate-scale, --ablate`, `ablate`
-- Branches: 3 in `serve/models.py:ablate_args`, `serve/models.py:ablate_choice`
+- Branches: 4 in `serve/models.py:ablate_args`, `serve/models.py:ablate_choice`
 
 ### amd-hip-setup
 
@@ -2555,9 +2555,10 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/models.py` | `pack_of` | `not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer") [family]` | ik2, ling, qwen4moe | models-family |
 | `serve/models.py` | `trained_context_of` | `family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")) [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `context_range` | `CONTEXT_TESTED.get(engine_kind, CONTEXT_TESTED_DEFAULT) [lookup]` | - | models-family |
-| `serve/models.py` | `ablate_choice` | `fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") [family]` | ds4, ik2, maya, mm3 | ablation |
+| `serve/models.py` | `ablate_choice` | `fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or ( fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS) [family]` | ds4, ik2, maya, mm3, qwen4moe | ablation |
+| `serve/models.py` | `ablate_choice` | `fam == "qwen4moe" [family]` | qwen4moe | ablation |
 | `serve/models.py` | `ablate_choice` | `fam == "minimax" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 0 [family]` | mm3 | ablation |
-| `serve/models.py` | `ablate_args` | `p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") [family]` | ds4, ik2, maya, mm3 | ablation |
+| `serve/models.py` | `ablate_args` | `p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") or ( family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_... [family]` | ds4, ik2, maya, mm3, qwen4moe | ablation |
 | `serve/models.py` | `_choices` | `family(cfg) == "minimax" [family]` | mm3 | models-family |
 | `serve/models.py` | `_choices` | `family(cfg) == "deepseek" [family]` | ds4 | models-family |
 | `serve/models.py` | `_choices` | `family(cfg) == "hy4" [family]` | hy4 | models-family |
@@ -2606,9 +2607,9 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 
 What `src/qwen4moe` has now, found with the same patterns (a `done` row's names are looked up the same way).
 
-- Flags (54): `--backend`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--cpu-threads`, `--ctx`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--manifest`, `--max-context`, `--mmproj`, `--model`, `--n-predict`, `--parallel`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--template`, `--tokens`, `--version`, `--vram-reserve-mib`
-- INFO / STAT keys (27): `arch`, `context`, `cpu_threads`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `watchdog_s`
-- GEN keys (35): `backend`, `cold`, `engine`, `host`, `logit_bias`, `logprobs`, `lookup_trust`, `marks`, `min_p`, `model`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
+- Flags (63): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--manifest`, `--max-context`, `--mmproj`, `--model`, `--n-predict`, `--parallel`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--template`, `--tokens`, `--version`, `--vram-reserve-mib`
+- INFO / STAT keys (30): `ablate`, `ablate_default`, `arch`, `context`, `cpu_threads`, `cvec`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `watchdog_s`
+- GEN keys (37): `ablate`, `backend`, `cold`, `cvec`, `engine`, `host`, `logit_bias`, `logprobs`, `lookup_trust`, `marks`, `min_p`, `model`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
 
 ## 6. Plan section 3A against the rows
 
