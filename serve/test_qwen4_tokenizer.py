@@ -154,7 +154,7 @@ class GoldenTests(unittest.TestCase):
                     if ty in (3, 4)]
         self.assertEqual([], [s for s in specials if s not in texts], "every special token alone")
         for want in ("\r\n", "\t\t", "1234567890", "I'm here", "\U0001f600", "你好，世界！",
-                     "é", "aᲉ", "<|im_end|><|im_end|>"):
+                     "e\u0301", "a\u1c89", "<|im_end|><|im_end|>"):
             self.assertIn(want, texts)
         for name, lv in g["llama_vocab"].items():
             n = len(g["vocabularies"][lv["vocabulary"]]["tokens"])
@@ -458,11 +458,11 @@ class SwitchTests(unittest.TestCase):
         tok = build(self.v, meta={Q._PREPEND_KEY: "first"})
         seg = tok._encode_segment
         self.assertIsNone(tok._special_re)           # PromptMemo's loop would not put U+2581 in
-        self.assertEqual(seg("▁hi"), tok.encode("hi"))
-        self.assertEqual(seg("▁hi") + [558] + seg("x"), tok.encode("hi<|im_end|>x", parse_special=True))
+        self.assertEqual(seg("\u2581hi"), tok.encode("hi"))
+        self.assertEqual(seg("\u2581hi") + [558] + seg("x"), tok.encode("hi<|im_end|>x", parse_special=True))
         self.assertEqual([558] + seg("hi"), tok.encode("<|im_end|>hi", parse_special=True))
-        self.assertEqual(seg("▁<|im_end|>hi"), tok.encode("<|im_end|>hi", parse_special=False))
-        self.assertEqual(seg("▁x"), tok.encode("▁x"))
+        self.assertEqual(seg("\u2581<|im_end|>hi"), tok.encode("<|im_end|>hi", parse_special=False))
+        self.assertEqual(seg("\u2581x"), tok.encode("\u2581x"))
         self.assertEqual([], tok.encode(""))
         ids = [558] + seg(" a b")
         self.assertEqual(b"<|im_end|> a b", tok.detokenize(ids))
@@ -793,11 +793,11 @@ class LoaderTests(unittest.TestCase):
         root = self.hf_dir(self.tmp / "h", cfg={**self.HF_CFG, "clean_up_tokenization_spaces": False})
         self.assertEqual(False, self.hf_keys(root)[0][Q._CLEAN_KEY])
         # a Metaspace pre-tokenizer's prepend scheme
-        meta_first = {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": False}
+        meta_first = {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "first", "split": False}
         root = self.hf_dir(self.tmp / "i", extra_pre=[meta_first])
         tok = Q.Qwen4Tokenizer.from_hf_dir(root)
         self.assertEqual(("qwen4", "first"), (tok.pre, tok.prepend_scheme))
-        self.assertEqual(tok._encode_segment("▁hi"), tok.encode("hi"))
+        self.assertEqual(tok._encode_segment("\u2581hi"), tok.encode("hi"))
         root = self.hf_dir(self.tmp / "j", extra_pre=[{**meta_first, "prepend_scheme": "always"}])
         with self.assertRaises(ValueError):
             Q.Qwen4Tokenizer.from_hf_dir(root)
