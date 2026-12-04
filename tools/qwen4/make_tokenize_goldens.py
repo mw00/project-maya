@@ -21,8 +21,9 @@ Variants (a vocabulary above with GGUF keys added; no Qwen vocabulary sets them,
   edge-first   edge + tokenizer.ggml.metaspace.prepend_scheme = "first" (U+2581 before the first raw fragment)
 
 cases: each text through `llama-tokenize -m VOCAB.gguf -f TEXT --no-escape --ids` with special tokens parsed (its
-default) and with --no-parse-special, per vocabulary; for edge-first, llama_tokenize itself through the probe (the
-probe's ids are checked equal to llama-tokenize's on the four vocabularies first).
+default) and with --no-parse-special, per vocabulary; for a variant, llama_tokenize itself through the probe (whose
+ids are checked equal to llama-tokenize's on the four vocabularies), kept where they differ from its vocabulary's
+(edge-first: variants[name]["cases"] names the cases that hold).
 llama_vocab, per vocabulary and variant, from the probe: llama_vocab_get_attr of every id, the ids
 llama_vocab_is_eog takes, the special ids (llama_vocab_bos ... fim_sep; -1 none), add_bos / add_eos,
 llama_token_to_piece of every id (special=true; "hidden": the ids special=false renders empty), and a digest of
@@ -243,61 +244,240 @@ def texts(specials: list[str], extra_words: list[str], fix_chars: list[str]) -> 
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# llama-tokenize
+# variants: (vocabulary, pre, GGUF keys added)
+
+VARIANTS = {
+    "qwen4-clean": ("qwen4", "qwen4", {"tokenizer.ggml.clean_spaces": True}),
+    "edge-space": ("edge", "qwen4", {"tokenizer.ggml.add_space_prefix": True}),
+    "edge-first": ("edge", "qwen4", {"tokenizer.ggml.metaspace.prepend_scheme": "first"}),
+}
+
+
+def detok_sequences(vocab: dict, n: int, seed: int) -> list[list[int]]:
+    """Random id sequences for llama_detokenize: pieces the clean-up passes act on (spaces, apostrophes,
+    punctuation, contraction letters), any ids, hidden special tokens before a piece that starts with a space,
+    and the BOS / EOS ids at the ends."""
+    tokens, rng = vocab["tokens"], random.Random(seed)
+    ids = {t: i for i, t in enumerate(tokens)}
+    words = (" ", "'", "s", "m", "t", "d", "re", "ve", "ll", "?", "!", ".", ",", "x", " x", " '", "'s", " .", "  ")
+    clean = [ids[byte_level(w)] for w in words if byte_level(w) in ids]
+    special = [i for i, ty in enumerate(vocab["token_type"]) if ty != 1]
+    lead = [i for i, t in enumerate(tokens) if t.startswith("Ġ")]
+    meta = vocab["meta"]
+    ends = [meta.get("tokenizer.ggml.bos_token_id", 11), meta.get("tokenizer.ggml.eos_token_id", 11), 11]
+    out = []
+    for k in range(n):
+        if k % 4 == 0:
+            seq = [rng.choice(clean) for _ in range(rng.randint(1, 10))]
+        elif k % 4 == 1:
+            seq = [rng.randrange(len(tokens)) for _ in range(rng.randint(1, 8))]
+        elif k % 4 == 2:
+            seq = ([rng.choice(special) for _ in range(rng.randint(0, 2))] + [rng.choice(lead)] +
+                   [rng.choice(clean + special) for _ in range(rng.randint(0, 5))])
+        else:
+            seq = [rng.choice(ends)] + [rng.choice(clean + lead) for _ in range(rng.randint(0, 6))] + [rng.choice(ends)]
+        out.append(seq)
+    return out + [[]]
+
+
+def detok_digest(outs) -> str:
+    """The digest the goldens keep of llama_detokenize's four renderings of one sequence."""
+    h = hashlib.sha256()
+    for o in outs:
+        h.update(len(o).to_bytes(4, "little") + o)
+    return h.hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# llama.cpp
 
 class Runner:
+    """llama-tokenize, one run per text and mode."""
+
     def __init__(self, exe: Path, workdir: Path):
         self.exe, self.file, self.calls = exe, workdir / "text.txt", 0
 
-    def run(self, model: Path, text: str, parse_special: bool, ids: bool) -> bytes:
+    def ids(self, model: Path, text: str, parse_special: bool) -> list[int]:
         self.file.write_bytes(text.encode("utf-8", "surrogatepass"))
-        args = [str(self.exe), "-m", str(model), "-f", str(self.file), "--no-escape", "--log-disable"]
-        if ids:
-            args.append("--ids")
+        args = [str(self.exe), "-m", str(model), "-f", str(self.file), "--no-escape", "--log-disable", "--ids"]
         if not parse_special:
             args.append("--no-parse-special")
         p = subprocess.run(args, capture_output=True, timeout=120)
         self.calls += 1
         if p.returncode != 0:
             raise SystemExit(f"llama-tokenize failed ({p.returncode}) on {text!r}: {p.stderr.decode()[-400:]}")
-        return p.stdout
+        return json.loads(p.stdout.decode().strip())
 
-    def ids(self, model, text, parse_special) -> list[int]:
-        out = self.run(model, text, parse_special, True).decode().strip()
-        return json.loads(out)
 
-    def pieces(self, model, text, parse_special, ids) -> list[bytes]:
-        """The non --ids output ("%6d -> '<piece>'" per token), split by the ids already known."""
-        out = self.run(model, text, parse_special, False)
-        pos, got = 0, []
-        for k, tid in enumerate(ids):
-            head = b"%6d -> '" % tid
-            if not out.startswith(head, pos):
-                raise SystemExit(f"unexpected llama-tokenize output for {text!r} at token {k}")
-            start = pos + len(head)
-            if k + 1 < len(ids):
-                end = out.index(b"'\n" + b"%6d -> '" % ids[k + 1], start)
-            else:
-                if not out.endswith(b"'\n"):
-                    raise SystemExit(f"unexpected end of llama-tokenize output for {text!r}")
-                end = len(out) - 2
-            got.append(out[start:end])
-            pos = end + 2
-        return got
+PROBE_SRC = r"""// Project Maya - qwen4moe: llama.cpp's vocabulary API on one GGUF (written by make_tokenize_goldens.py)
+#include "llama.h"
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static void quiet(enum ggml_log_level, const char *, void *) {}
+
+static std::string hex(const std::string & s) {
+    static const char * d = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : s) { o += d[c >> 4]; o += d[c & 15]; }
+    return o;
+}
+
+static std::string unhex(const std::string & h) {
+    std::string o;
+    for (size_t i = 0; i + 1 < h.size(); i += 2) o += (char) std::stoi(h.substr(i, 2), nullptr, 16);
+    return o;
+}
+
+static std::string piece(const llama_vocab * v, llama_token t, bool special) {
+    std::vector<char> buf(8);
+    int n = llama_token_to_piece(v, t, buf.data(), (int) buf.size(), 0, special);
+    if (n < 0) {
+        buf.resize(-n);
+        n = llama_token_to_piece(v, t, buf.data(), (int) buf.size(), 0, special);
+    }
+    return std::string(buf.data(), n);
+}
+
+static std::string detok(const llama_vocab * v, const std::vector<llama_token> & ids, bool rm, bool unparse) {
+    std::vector<char> buf(8);
+    int n = llama_detokenize(v, ids.data(), (int) ids.size(), buf.data(), (int) buf.size(), rm, unparse);
+    if (n < 0) {
+        buf.resize(-n);
+        n = llama_detokenize(v, ids.data(), (int) ids.size(), buf.data(), (int) buf.size(), rm, unparse);
+    }
+    return std::string(buf.data(), n);
+}
+
+static std::string tokens(const llama_vocab * v, const std::string & s, bool add, bool ps) {
+    std::vector<llama_token> out(s.size() + 4);
+    int n = llama_tokenize(v, s.data(), (int) s.size(), out.data(), (int) out.size(), add, ps);
+    if (n < 0) {
+        out.resize(-n);
+        n = llama_tokenize(v, s.data(), (int) s.size(), out.data(), (int) out.size(), add, ps);
+    }
+    std::string o = "[";
+    for (int i = 0; i < n; i++) o += (i ? "," : "") + std::to_string(out[i]);
+    return o + "]";
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s VOCAB.gguf REQUESTS\n", argv[0]);
+        return 2;
+    }
+    llama_log_set(quiet, nullptr);
+    llama_backend_init();
+    llama_model_params mp = llama_model_default_params();
+    mp.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(argv[1], mp);
+    if (!model) {
+        fprintf(stderr, "cannot load %s\n", argv[1]);
+        return 1;
+    }
+    const llama_vocab * v = llama_model_get_vocab(model);
+    const int n = llama_vocab_n_tokens(v);
+    std::string o = "{\"n_tokens\":" + std::to_string(n) + ",\"attr\":[";
+    for (int i = 0; i < n; i++) o += (i ? "," : "") + std::to_string((int) llama_vocab_get_attr(v, i));
+    o += "],\"eog\":[";
+    bool first = true;
+    for (int i = 0; i < n; i++) {
+        if (llama_vocab_is_eog(v, i)) {
+            o += (first ? "" : ",") + std::to_string(i);
+            first = false;
+        }
+    }
+    const std::pair<const char *, llama_token> ids[] = {
+        {"bos", llama_vocab_bos(v)}, {"eos", llama_vocab_eos(v)}, {"eot", llama_vocab_eot(v)},
+        {"sep", llama_vocab_sep(v)}, {"pad", llama_vocab_pad(v)}, {"mask", llama_vocab_mask(v)},
+        {"fim_pre", llama_vocab_fim_pre(v)}, {"fim_suf", llama_vocab_fim_suf(v)}, {"fim_mid", llama_vocab_fim_mid(v)},
+        {"fim_pad", llama_vocab_fim_pad(v)}, {"fim_rep", llama_vocab_fim_rep(v)}, {"fim_sep", llama_vocab_fim_sep(v)},
+    };
+    o += "],\"ids\":{";
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        o += std::string(i ? "," : "") + "\"" + ids[i].first + "\":" + std::to_string(ids[i].second);
+    }
+    const bool add_bos = llama_vocab_get_add_bos(v);
+    o += std::string("},\"add_bos\":") + (add_bos ? "true" : "false");
+    o += std::string(",\"add_eos\":") + (llama_vocab_get_add_eos(v) ? "true" : "false");
+    o += ",\"piece\":[";
+    for (int i = 0; i < n; i++) o += std::string(i ? "," : "") + "\"" + hex(piece(v, i, true)) + "\"";
+    o += "],\"piece_plain\":[";
+    for (int i = 0; i < n; i++) o += std::string(i ? "," : "") + "\"" + hex(piece(v, i, false)) + "\"";
+    // requests: "T <hex>" tokenize (as llama-tokenize: add_special = the vocabulary's add_bos; parse_special on,
+    // then off); "D <id,id,...>" detokenize with (remove_special, unparse_special) = 00, 01, 10, 11
+    std::string tk, dt, line;
+    std::ifstream in(argv[2], std::ios::binary);
+    while (std::getline(in, line)) {
+        if (line.size() < 2) continue;
+        if (line[0] == 'T') {
+            const std::string s = unhex(line.substr(2));
+            tk += std::string(tk.empty() ? "" : ",") + "[" + tokens(v, s, add_bos, true) + "," +
+                  tokens(v, s, add_bos, false) + "]";
+        } else if (line[0] == 'D') {
+            std::vector<llama_token> seq;
+            size_t pos = 2;
+            while (pos < line.size()) {
+                size_t end = line.find(',', pos);
+                if (end == std::string::npos) end = line.size();
+                if (end > pos) seq.push_back(std::stoi(line.substr(pos, end - pos)));
+                pos = end + 1;
+            }
+            dt += std::string(dt.empty() ? "" : ",") + "[";
+            for (int k = 0; k < 4; k++) dt += std::string(k ? "," : "") + "\"" + hex(detok(v, seq, k & 2, k & 1)) + "\"";
+            dt += "]";
+        }
+    }
+    o += "],\"tokenize\":[" + tk + "],\"detokenize\":[" + dt + "]}";
+    fwrite(o.data(), 1, o.size(), stdout);
+    llama_model_free(model);
+    return 0;
+}
+"""
+
+
+def build_probe(llama: Path, workdir: Path) -> Path:
+    """The probe, compiled against llama.cpp's headers and its build-cpu libllama."""
+    cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        raise SystemExit("no C++ compiler (set CXX)")
+    src, exe, lib = workdir / "probe.cpp", workdir / "probe", llama / "build-cpu" / "bin"
+    src.write_text(PROBE_SRC, encoding="utf-8")
+    cmd = [cxx, "-std=c++17", "-O1", "-o", str(exe), str(src), f"-I{llama / 'include'}", f"-I{llama / 'ggml' / 'include'}",
+           f"-L{lib}", "-lllama", f"-Wl,-rpath,{lib}"]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise SystemExit(f"the probe did not build:\n{' '.join(cmd)}\n{p.stderr[-2000:]}")
+    return exe
+
+
+def run_probe(exe: Path, model: Path, workdir: Path, texts: list[str], seqs: list[list[int]]) -> dict:
+    req = workdir / "requests.txt"
+    lines = ["T " + t.encode("utf-8", "surrogatepass").hex() for t in texts]
+    lines += ["D " + ",".join(map(str, q)) for q in seqs]
+    req.write_text("\n".join(lines) + "\n", encoding="ascii")
+    p = subprocess.run([str(exe), str(model), str(req)], capture_output=True, timeout=600)
+    if p.returncode != 0:
+        raise SystemExit(f"the probe failed on {model} ({p.returncode}): {p.stderr.decode()[-400:]}")
+    return json.loads(p.stdout)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--llama-tokenize", type=Path, default=DEFAULT_LLAMA / "build-cpu" / "bin" / "llama-tokenize")
+    ap.add_argument("--llama-cpp", type=Path, default=DEFAULT_LLAMA,
+                    help="llama.cpp checkout at c1ba741d with build-cpu/ (llama-tokenize, libllama)")
     ap.add_argument("--gguf", type=Path, default=DEFAULT_GGUF)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--compare", action="store_true", help="also report how serve/qwen4_tokenizer.py agrees")
     a = ap.parse_args()
-    if not a.llama_tokenize.is_file():
-        raise SystemExit(f"{a.llama_tokenize}: llama-tokenize not found (build llama.cpp c1ba741d, build-cpu)")
+    exe = a.llama_cpp / "build-cpu" / "bin" / "llama-tokenize"
+    if not exe.is_file():
+        raise SystemExit(f"{exe}: llama-tokenize not found (build llama.cpp c1ba741d, build-cpu)")
     commit = ""
     try:
-        commit = subprocess.run(["git", "-C", str(a.llama_tokenize.parents[2]), "rev-parse", "HEAD"],
+        commit = subprocess.run(["git", "-C", str(a.llama_cpp), "rev-parse", "HEAD"],
                                 capture_output=True, text=True, timeout=30).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass
@@ -306,7 +486,7 @@ def main() -> int:
         raise SystemExit(f"{a.gguf}: pre {base['pre']!r}, expected qwen4")
     edge, edge_notes = edge_vocab(base)
     specials = [t for t, ty in zip(base["tokens"], base["token_type"]) if ty in (3, 4)]
-    extra = ["hello", "world", "Hello", "Worlds", "\u4e2d\u6587", "the", "zzz", "qqq"]
+    extra = ["hello", "world", "Hello", "Worlds", "中文", "the", "zzz", "qqq"]
     fix_chars = []
     try:
         sys.path.insert(0, str(ROOT / "serve"))
@@ -317,78 +497,126 @@ def main() -> int:
         pass
     strings = texts(specials, extra, fix_chars)
     sha = hashlib.sha256(a.gguf.read_bytes()).hexdigest()
+    seqs = {"qwen4": detok_sequences(base, 240, SEED + 1), "edge": detok_sequences(edge, 240, SEED + 2)}
     golden = {
         "about": "Project Maya - qwen4moe: tokenizer goldens for serve/qwen4_tokenizer.py, made by "
-                 "tools/qwen4/make_tokenize_goldens.py with llama.cpp's llama-tokenize. Per vocabulary and text: the "
-                 "ids with special tokens parsed and not; per vocabulary: the piece (special=true) of every id seen.",
+                 "tools/qwen4/make_tokenize_goldens.py from llama.cpp: per vocabulary and text the ids with special "
+                 "tokens parsed and not (llama-tokenize); per vocabulary and variant what libllama's vocabulary API "
+                 "says (attributes, end-of-generation ids, special ids, pieces, detokenize digests).",
         "llama_cpp_commit": commit,
         "command": "llama-tokenize -m VOCAB.gguf -f TEXT --no-escape --ids [--no-parse-special]",
         "source_gguf": {"file": os.path.relpath(a.gguf, ROOT), "sha256": sha},
         "vocabularies": {},
+        "variants": {k: {"vocabulary": v, "pre": pre, "meta": meta} for k, (v, pre, meta) in VARIANTS.items()},
         "texts": strings,
         "cases": {},
-        "pieces": {},
+        "detok_sequences": seqs,
+        "llama_vocab": {},
     }
-    runner_dir = Path(tempfile.mkdtemp(prefix="q4tok-"))
-    run = Runner(a.llama_tokenize, runner_dir)
-    variants = {
-        "qwen4": (base, "qwen4", a.gguf, {}),
-        "qwen35": (base, "qwen35", None, {}),
-        "edge": (edge, "qwen4", None, edge_notes),
-        "edge35": (edge, "qwen35", None, edge_notes),
-    }
+    work = Path(tempfile.mkdtemp(prefix="q4tok-"))
     try:
-        for name, (vocab, pre, path, notes) in variants.items():
-            if path is None:
-                path = runner_dir / f"{name}.gguf"
-                write_vocab_gguf(a.gguf, vocab, pre, path)
+        run = Runner(exe, work)
+        probe = build_probe(a.llama_cpp, work)
+        vocabs = {"qwen4": base, "edge": edge}
+        plan = {   # name: (vocabulary, pre, GGUF keys added, notes, ids from llama-tokenize)
+            "qwen4": ("qwen4", "qwen4", {}, {}, True),
+            "qwen35": ("qwen4", "qwen35", {}, {}, True),
+            "edge": ("edge", "qwen4", {}, edge_notes, True),
+            "edge35": ("edge", "qwen35", {}, edge_notes, True),
+        }
+        plan.update({k: (v, pre, meta, {}, False) for k, (v, pre, meta) in VARIANTS.items()})
+        for name, (vname, pre, keys, notes, cli) in plan.items():
+            vocab = vocabs[vname]
+            if name == "qwen4":
+                path = a.gguf
+            else:
+                path = work / f"{name}.gguf"
+                write_vocab_gguf(a.gguf, {**vocab, "meta": {**vocab["meta"], **keys}}, pre, path)
             add_special = bool(vocab["meta"].get("tokenizer.ggml.add_bos_token", False))
-            golden["vocabularies"][name] = {
-                "pre": pre, "add_special": add_special, "tokens": vocab["tokens"], "token_type": vocab["token_type"],
-                "merges": vocab["merges"], "meta": vocab["meta"], "notes": {str(k): v for k, v in notes.items()}}
-            cases = {"special": [], "plain": []}
-            pieces: dict[int, bytes] = {}
-            for text in strings:
-                for mode, ps in (("special", True), ("plain", False)):
-                    ids = run.ids(path, text, ps)
-                    cases[mode].append(ids)
-                    if "\x00" in text or not ids or all(t in pieces for t in ids):
-                        continue
-                    for tid, piece in zip(ids, run.pieces(path, text, ps, ids)):
-                        if pieces.setdefault(tid, piece) != piece:
-                            raise SystemExit(f"{name}: token {tid} printed as {pieces[tid]!r} and {piece!r}")
-            golden["cases"][name] = cases
-            golden["pieces"][name] = {str(k): pieces[k].hex() for k in sorted(pieces)}
-            print(f"{name}: {len(strings)} texts x 2, {len(pieces)} pieces ({run.calls} llama-tokenize runs so far)",
-                  flush=True)
+            if cli:
+                golden["vocabularies"][name] = {
+                    "pre": pre, "add_special": add_special, "tokens": vocab["tokens"],
+                    "token_type": vocab["token_type"], "merges": vocab["merges"], "meta": vocab["meta"],
+                    "notes": {str(k): v for k, v in notes.items()}}
+            if cli:
+                cases = {"special": [], "plain": []}
+                for text in strings:
+                    for mode, ps in (("special", True), ("plain", False)):
+                        cases[mode].append(run.ids(path, text, ps))
+                golden["cases"][name] = cases
+            dseqs = golden["cases"][vname]["special"] + seqs[vname]
+            d = run_probe(probe, path, work, strings, dseqs)
+            if d["n_tokens"] != len(vocab["tokens"]):
+                raise SystemExit(f"{name}: the probe saw {d['n_tokens']} tokens")
+            probed = {"special": [t[0] for t in d["tokenize"]], "plain": [t[1] for t in d["tokenize"]]}
+            if not cli:     # (stored where the added keys change them: else the vocabulary's ids are the cases)
+                same = probed == golden["cases"][vname]
+                golden["variants"][name]["cases"] = vname if same else name
+                if not same:
+                    golden["cases"][name] = probed
+            elif golden["cases"][name] != probed:
+                raise SystemExit(f"{name}: llama_tokenize in the probe and llama-tokenize disagree")
+            piece = [bytes.fromhex(h) for h in d["piece"]]
+            plain = [bytes.fromhex(h) for h in d["piece_plain"]]
+            if any(q not in (p, b"") for p, q in zip(piece, plain)):
+                raise SystemExit(f"{name}: a special=false piece is neither the piece nor empty")
+            digests, differ = [], [0, 0, 0, 0]
+            for q, outs in zip(dseqs, d["detokenize"]):
+                outs = [bytes.fromhex(h) for h in outs]
+                digests.append(detok_digest(outs))
+                for k in range(4):
+                    differ[k] += outs[k] != b"".join((piece if k & 1 else plain)[t] for t in q)
+            golden["llama_vocab"][name] = {
+                "vocabulary": vname, "attr": d["attr"], "eog": d["eog"], "ids": d["ids"], "add_bos": d["add_bos"],
+                "add_eos": d["add_eos"], "piece": d["piece"],
+                "hidden": [i for i, (p, q) in enumerate(zip(piece, plain)) if p != q],
+                "detok": "".join(digests),
+                "detok_not_joined": dict(zip(("00", "01", "10", "11"), differ))}
+            print(f"{name}: {len(strings)} texts x 2, {len(dseqs)} sequences detokenized x 4 "
+                  f"(not the pieces joined: {differ}), {run.calls} llama-tokenize runs so far", flush=True)
     finally:
-        for f in runner_dir.iterdir():
-            f.unlink()
-        runner_dir.rmdir()
+        shutil.rmtree(work, ignore_errors=True)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(golden, ensure_ascii=True, indent=None, separators=(",", ":")) + "\n",
                      encoding="utf-8")
-    print(f"wrote {a.out} ({a.out.stat().st_size} bytes): {len(strings)} texts, {len(variants)} vocabularies")
+    print(f"wrote {a.out} ({a.out.stat().st_size} bytes): {len(strings)} texts, {len(plan)} vocabularies / variants")
     if a.compare:
         compare(golden)
     return 0
 
 
-def compare(golden: dict) -> None:
+def build(golden: dict, name: str):
+    """The serve/qwen4_tokenizer.py tokenizer of a vocabulary or variant of the goldens."""
     sys.path.insert(0, str(ROOT / "serve"))
     import qwen4_tokenizer as QT
-    for name, v in golden["vocabularies"].items():
-        tok = QT.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], v["pre"], v["meta"])
+    if name in golden["vocabularies"]:
+        v = golden["vocabularies"][name]
+        return QT.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], v["pre"], v["meta"])
+    var = golden["variants"][name]
+    v = golden["vocabularies"][var["vocabulary"]]
+    return QT.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], var["pre"], {**v["meta"], **var["meta"]})
+
+
+def compare(golden: dict) -> None:
+    for name, lv in golden["llama_vocab"].items():
+        tok = build(golden, name)
+        add = bool(tok.add_bos)
         bad = 0
         for mode, ps in (("special", True), ("plain", False)):
-            for text, want in zip(golden["texts"], golden["cases"][name][mode]):
-                got = tok.encode(text, parse_special=ps, add_special=v["add_special"])
+            cases = golden["cases"][golden["variants"].get(name, {}).get("cases", name)]
+            for text, want in zip(golden["texts"], cases[mode]):
+                got = tok.encode(text, parse_special=ps, add_special=add)
                 if got != want:
                     bad += 1
                     if bad <= 5:
                         print(f"  {name}/{mode}: {text!r}\n    llama {want}\n    here  {got}")
-        pbad = sum(tok.token_bytes(int(k)) != bytes.fromhex(h) for k, h in golden["pieces"][name].items())
-        print(f"{name}: {bad} id mismatches, {pbad} piece mismatches")
+        pbad = sum(tok.token_bytes(i) != bytes.fromhex(h) for i, h in enumerate(lv["piece"]))
+        abad = sum(x != y for x, y in zip(tok._attrs, lv["attr"]))
+        seqs = golden["cases"][lv["vocabulary"]]["special"] + golden["detok_sequences"][lv["vocabulary"]]
+        dbad = sum(detok_digest([tok.detokenize(q, bool(k & 2), bool(k & 1)) for k in range(4)]) !=
+                   lv["detok"][16 * j:16 * j + 16] for j, q in enumerate(seqs))
+        print(f"{name}: {bad} id mismatches, {pbad} piece mismatches, {abad} attribute mismatches, "
+              f"{dbad} detokenize mismatches, eog {'same' if tok.eog_ids == lv['eog'] else 'DIFFERENT'}")
 
 
 if __name__ == "__main__":

@@ -39,9 +39,11 @@ Load-time facts as llama_vocab::impl::load sets them: token attributes from toke
 overrides by token text (end-of-turn, fim and end-of-generation tokens made control, control tokens named "unused"
 made unused, gpt-oss's always-rendered tokens made user-defined, <|end|> and </s> made ordinary where their models
 need it), the end-of-generation set, the special ids.  Where a vocabulary holds several end-of-turn (or fim)
-candidates, llama.cpp takes the first its hash map yields, which no rule reproduces; here the lowest id (Qwen:
-<|endoftext|> and <|im_end|> both end generation either way, so only eot_id can differ).  llama.cpp's renames by
-name for other families (the jina / mmbert / phi-3 / modern-bert strip flags) never apply to these pre-tokenizers.
+candidates, llama.cpp takes the first its hash map yields (an order that depends on the C++ library); here the
+first in llama.cpp's list of them, so <|im_end|> before <|endoftext|>: the same as llama.cpp built with libstdc++
+on the Qwen vocabularies checked (the tiny Qwen4 one, Qwen4-35B-A3B's, the 151,936-token Qwen2 one).  Both end
+generation either way, so only eot_id could differ.  llama.cpp's renames by name for other families (the jina /
+mmbert / phi-3 / modern-bert strip flags) never apply to these pre-tokenizers.
 
 Sources of a vocabulary: a GGUF file (from_gguf), a Hugging Face tokenizer directory with tokenizer.json at its
 root or in tokenizer-compat/ (from_hf_dir, as the qwen4exp converter and gguf-py's SpecialVocab read it), or a Maya
@@ -457,16 +459,16 @@ class Qwen4Tokenizer:
         self.remove_first_space = scheme == "first"
 
         # the special tokens llama.cpp recognizes by their text (where it would take the first candidate its hash
-        # map yields: the lowest id - see the module's docstring)
+        # map yields: the first in its list - see the module's docstring)
         def force_control(i):
             attrs[i] |= ATTR_CONTROL
         by_text = self.vocab
         for name, texts in (("eot", _EOT_TEXTS), ("eom", _EOM_TEXTS)) + _FIM_TEXTS:
             if ids.get(name) is None:
-                found = sorted(by_text[t] for t in texts if t in by_text)
-                if found:
-                    ids[name] = found[0]
-                    force_control(found[0])
+                found = next((by_text[t] for t in texts if t in by_text), None)
+                if found is not None:
+                    ids[name] = found
+                    force_control(found)
         for i, t in enumerate(self.tokens):          # control tokens named "unused..." are unused too
             if attrs[i] & ATTR_CONTROL and "unused" in t.split("\x00", 1)[0]:
                 attrs[i] |= ATTR_UNUSED
