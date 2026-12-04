@@ -4,6 +4,110 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.94 - 2026-12-04
+
+Hy4-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, with drafting. Inkling 2 Mini on Intel
+decodes faster after long prompts, and GLM-5.3-Flash gives the same answer on every start on splits of three or more
+GPUs. Plus fixes for Inkling 2, DeepSeek-V4.1 and GLM, and community PRs, most new behaviour behind switches you turn on
+yourself. With every new switch off, answers on NVIDIA and AMD cards are the same as in v1.1.93 in all our checks, except
+GLM on splits of three or more GPUs and Inkling 2 requests with a small `max_tokens` (see below).
+
+### Hy4-Flash on Intel Arc (experimental)
+- **Hy4-Flash Maya-XS runs on one discrete Intel Arc card, on Windows and on Linux through WSL2.**
+  `START-MAYA.bat --backend intel --model hy4-flash-maya-xs` (Windows) or
+  `./setup.sh --backend intel --model hy4-flash-maya-xs` (WSL2) sets it up; files you already have are used with
+  `--model-dir`. Text only for now (pictures and the MTP block are not run on Intel GPUs yet).
+- **Drafting with the size's DFly2 drafter**: `--drafting auto` measures it on the first start and keeps it where it
+  pays. Same answers with drafting on and off.
+- **Speed on an Arc B580 (12 GB) with 64 GB of RAM, Maya-XS, 16K context, measured with `--bench`:**
+  - Windows: decode 9.8 tokens/s, prompt reading 196 tokens/s on a 2K-token prompt and 197 on an 8K-token prompt;
+    with drafting, decode 11.6 tokens/s.
+  - WSL2 (55 GB of RAM given to Linux): decode 10.4 tokens/s, prompt reading 140 (2K) and 145 (8K) tokens/s; with
+    drafting, decode 12.7 tokens/s.
+- **The first start measures this PC** (how to route a prompt's experts, whether drafting pays) and remembers it, so
+  it can take up to ten minutes once; later starts skip it.
+- **Under WSL2 the setup copies the model and its drafter from a Windows drive to the Linux disk**, as for
+  GLM-5.3-Flash.
+- **Answers on Intel can differ slightly from the same model on an NVIDIA card**: same weights, sums done in another
+  order. In our checks the difference is inside what NVIDIA cards show between their own settings.
+
+### Inkling 2 Mini on Intel: faster decode after long prompts (#1513)
+- **A new attention kernel on Intel GPUs, on by default: decode after long prompts is faster on an Arc B580, on Windows
+  and on WSL2**; prompt reading is unchanged. Answers can differ slightly from v1.1.93's
+  (the kernel adds its sums in another order); in our checks they stayed correct and on topic. `IK2_XE_ATTN=4` gives
+  v1.1.93's kernel and its answers exactly. NVIDIA and AMD builds are unchanged. Thanks @harisraharjo.
+
+### GLM-5.3-Flash: the same answer on every start on GPU splits
+- **On splits of three or more GPUs, the same request now gets the same answer on every start**, with MTP or DFlash2
+  drafting. Before, the first answers of a start could differ from start to start. These answers can differ from
+  v1.1.93's; `MAYA_GLM_WIN_PROV=0` gives v1.1.93's behaviour. One GPU + RAM and two-GPU splits are unchanged (same
+  answers as v1.1.93). Same speed in our `--bench` checks.
+
+### Fixes
+- **Inkling 2, AMD: a ROCm whose BLAS library refuses a call no longer stops the start (#1514).** The drafter's setup
+  step no longer needs that library call, and if the library still refuses one while the drafter loads, Maya starts
+  without drafting and says so in one line. Same answers either way.
+- **Inkling 2: requests with a small `max_tokens` now keep room for the answer (#1397).** With no thinking budget set and
+  `max_tokens` of 1024 or less, part of the limit is held for the answer, so a short JSON request no longer comes back
+  empty. Answers to such requests can differ from v1.1.93's; larger limits are unchanged.
+- **Inkling 2: the session cache picks up resumed and branched conversations (#1497).** A cached session keeps a few
+  earlier points of the conversation; a request that leaves it before its end goes back to the latest point it shares
+  and reads only the rest. Needs `IK2_SESSION_CACHE_GB`, as before; same answers.
+- **The server no longer blames RAM when an engine stops with an error of its own (#1306)**; it shows the engine's
+  message.
+- **GLM-5.3: after a thinking budget closed the thinking, the model's own second `</think>` in the answer ends the
+  thinking there (#1286, on by default)**, so the text before it goes to the reasoning, not the answer.
+  `MAYA_LATE_CLOSE=0` turns it off.
+- **GLM: tool calls whose arguments carry raw GLM markup for parameters the tool does not declare are refused as errors
+  (#1412)** instead of being passed on. Thanks @jorphex.
+- **GLM: prompts with pictures reuse the conversation before the picture (#1334)**, so a changed last message no longer
+  reads the whole chat again. Thanks @jon-nielsen.
+- **DeepSeek-V4.1: thinking that goes on after an early close goes to the reasoning, not the answer (#1392, on by
+  default).** The first part of each answer (up to 400 characters) is held back a moment for this, so a
+  streaming client sees it arrive in one piece. `MAYA_THINK_RECLOSE_HOLD` sets the size; `0` turns it off.
+- **DeepSeek-V4.1: a CPU worker pool runs one caller's batch at a time (#1421)** and logs one line if two ever meet.
+- **Hy4-Flash `--tp`: three thread-safety fixes, one of them a deadlock at the first dispatch (#1371).** Same answers.
+  Thanks @oscarlius.
+- **Build: a plain `cmake` with no CUDA architecture named builds for this PC's own GPUs (#1241)**; a named
+  architecture or a `CUDAARCHS` environment variable still wins. The setup, Docker and CI name theirs, so they are
+  unchanged. Thanks @ClintMoody.
+
+### Faster
+- **Hy4-Flash decode on two cards with `--tp 2`: +3-4%, same answers (#1310, #1312, #1316)**, from work spread over more
+  of the GPU (`HY4_HC_SPLIT=0` / `HY4_RMS_SPLIT=0` turn the first two off). Measured with `--bench` on two V100s; one
+  GPU with drafting is level. Thanks @merbanan.
+
+### Opt-in switches (off by default; with them off nothing changes)
+- **`MAYA_GLM_ROLE_STOP=1` (#1474)**: a GLM answer also ends on a generated `<|assistant|>` or `<|system|>` token, so
+  the answer is not written a second time. Engine and server; also accepted in the run config's `env`. Thanks
+  @kaichri.
+- **`IK2_CHECKPOINTS=N` (#1396)**: while Inkling 2 reads a long prompt it keeps a point every N tokens or more (the
+  latest 4), so an edited tail goes back to the last point before the edit, also from the session cache.
+- **`IK2_LEND=1` and `--kv-streaming on` on two or more GPUs (#1482)**: Inkling 2's KV lending and KV streaming on
+  multi-GPU splits, plus a fix for multi-chunk KV streaming. One GPU is unchanged. Thanks @Cass67.
+- **`--layer-split N0,N1,...` for Ling (#1369)**: set each GPU's layer count by hand. Thanks @cobra91.
+- **`MAYA_LING_RAM_HEADROOM_GB` (#1326)**: the RAM Ling's engine leaves for the system. Thanks @Ajay9o9.
+- **`HY4_MTP_Q4K=1` now counts the smaller rounded MTP block at its real size (#1498)**, so the VRAM it frees holds
+  routed experts. Thanks @ErikOHiggins.
+- **`DS4_INDEX_TC=1` on NVIDIA logs which indexer kernel each GPU picked (#1365).** Thanks @rohan-patra.
+
+### Other
+- **DeepSeek-V4.1: a progress line as soon as a read starts, saying how much of the prompt was already held (#1351)**,
+  so clients and the dashboard show what is really left to read. Thanks @mgabor3141.
+- **docs/DGX_SPARK.md: the Maya-S v2 pack's MTP block, described as the engine uses it (#1452).** Thanks @atakann.
+- **README speed table: two GLM-5.3-Flash rows from users' `--bench` reports**: 2x A30 (#1517, thanks @privat) and a
+  Quadro P5200 laptop (#1440, thanks @Haukr777).
+- **New settings** (docs/SETTINGS.md): the switches named above.
+
+### What we did not run
+- Hy4-Flash on Intel: tested on one Arc B580 only (Windows and WSL2).
+- #1513: Intel Arc B580 only (Windows and WSL2).
+- GLM steady answers: run on three NVIDIA GPUs; Windows and AMD / Intel splits built but not run.
+- #1514: the reporter's ROCm nightly is not on our PCs; checked by making the BLAS call fail on purpose.
+- #1241 with CUDA 13 (we build with CUDA 12.4).
+- DeepSeek-V4.1 changes (#1392, #1421, #1351, #1365): built and tested by unit and stress tests, not with the model.
+- #1498 with the switch on (our test model has no MTP block).
+
 ## v1.1.93 - 2026-12-03
 
 GLM-5.3-Flash now runs on Intel Arc cards, on Windows and on Linux through WSL2, and a new Token usage page in
