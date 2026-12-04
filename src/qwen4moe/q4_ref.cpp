@@ -394,8 +394,9 @@ struct ref_engine::impl {
     std::vector<std::unique_ptr<seq_state>> seqs;
 
     // dumps
-    ref_dump_fn dump_fn;
-    int32_t     cur_seq = -1;
+    ref_dump_fn  dump_fn;
+    ref_layer_fn layer_fn;  // set_layer_tap
+    int32_t      cur_seq = -1;
 
     // forced QSA selection (set_qsa_select)
     ref_qsa_fn qsa_fn;
@@ -1975,6 +1976,9 @@ void ref_engine::impl::trunk_ubatch(seq_state & st, const ubatch & ub, float * l
     vecf cur((size_t) (T * n_embd)), blk((size_t) (T * n_embd)), inject((size_t) (T * hc));
     for (int64_t il = 0; il < n_layer; ++il) {
         const layer_w & L = lw[il];
+        if (layer_fn) {
+            layer_fn(cur_seq, (int32_t) il, res.data(), T);
+        }
         if (L.ple) {
             ple_layer((int) il, st, ple_emb.data(), res.data(), T);
         }
@@ -2708,6 +2712,10 @@ ref_draft ref_engine::mtp_draft(int32_t seq, int32_t id_last, int n_max, float p
 
 void ref_engine::set_dump(ref_dump_fn fn) {
     p_->dump_fn = std::move(fn);
+}
+
+void ref_engine::set_layer_tap(ref_layer_fn fn) {
+    p_->layer_fn = std::move(fn);
 }
 
 void ref_engine::set_qsa_select(ref_qsa_fn fn) {

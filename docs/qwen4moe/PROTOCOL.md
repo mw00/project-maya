@@ -139,7 +139,7 @@ step:
 
 1. `maya-qwen4moe: <version> ...` - the first line of every start (the contract test checks it).
 2. Lines about the model and the machine (architecture, layers, experts, threads, the `MAYA_Q4_*` knobs).
-3. `drafting: <choice> - <why>` at the start of a line (tools/maya_bench.py:122; day one: `drafting: off - ...`).
+3. `drafting: <choice> - <why>` at the start of a line (tools/maya_bench.py:122; section 8).
 4. `maya-qwen4moe: session is up (serve, context <N>)` - MUST be written before READY ("[maya] almost ready ...",
    server.py:1135-1136).
 
@@ -193,9 +193,9 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `expert_slots` | settings.js:558-560; monitor.js:466 | int | experts the GPUs hold | **day one**: 0 |
 | `ram_slots` | settings.js:559-560; calibrate_glm.py:212; tools/maya_bench.py:556 | int | experts held in RAM | **day one**: = `experts` (settings.js:560 otherwise says "the rest read from the SSD") |
 | `vram_slots`, `vram_gb`, `ram_gb` | calibrate_glm.py:212; context_limits (server.py:3493); serve/web/server.js:107-109 (hy4's `vram_slots`); monitor.js:563 (`ram_gb`: "GB pinned for experts"); maya_bench.py:556 | int / float | the expert tiers | later (GPU) |
-| `spec` | settings.js:561 (text only for `ling`); speculation_modes for `ling` (server.py:3040-3043); test_ling_contract.py:36 | str | the drafting this start chose | **day one**: `off` |
-| `mtp` | speculation_modes (server.py:3050-3051); settings.js:563-567; monitor.js:378; maya_bench.py:556 | 0/1 | MTP drafting on | **day one**: 0 |
-| `lookup` | speculation_modes (server.py:3054-3056) | 0/1 | prompt-lookup drafting on | later |
+| `spec` | settings.js:561 (text only for `ling`); speculation_modes for `ling` (server.py:3040-3043); test_ling_contract.py:36 | str | the drafting this start chose | `off`, `mtp`, `lookup` or `mtp+lookup` (8) |
+| `mtp` | speculation_modes (server.py:3050-3051); settings.js:563-567; monitor.js:378; maya_bench.py:556 | 0/1 | MTP drafting on | 1 when this start drafts with the model's MTP block (8) |
+| `lookup` | speculation_modes (server.py:3054-3056) | 0/1 | prompt-lookup drafting on | 1 when this start drafts with the prompt lookup (8); with either source on, INFO also has `spec_min_p=<p>` |
 | `dspark`, `dflash`, `dfly2` | speculation_modes; settings.js:563-566; monitor.js:378 | 0/1 | other engines' drafters | never |
 | `vision` | server.py:8525-8559 (exactly `ds4`, `ling`, `hy4`, `mm3` pick an in-engine tower; `off` = "its tower did not load"); `/v1/status` (server.py:4271-4273) | str | the in-engine vision tower | **day one**: `none`; later `qwen4moe` (needs a server branch), `off` when `--mmproj` failed |
 | `vision_patch`, `vision_merge`, `vision_min_pixels`, `vision_max_pixels`, `image_token`, `image_start`, `image_end` | serve/mm3_vision.py:37-45, serve/ling_vision.py:31-45, serve/hy4_vision.py:31-40, serve/ds4_vision.py:36-45 | int | the picture geometry the server resizes to | later |
@@ -282,7 +282,7 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | only for the DeepSeek and Ling templates (server.py:5339-5350) | later (ignored) |
 | `cvec` | 0 / 1: the control vector off / on | on | server.py:1728-1733 | later (ignored) |
 | `ablate` | 1: project the refusal direction out | off | server.py:1735-1740 | later (ignored) |
-| `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | ignored day one; later `spec`, `spec_min_p`, `cpu_threads` |
+| `pcie_frac`, `spec_min_p`, `spec_cum` (0..1), `suffix_draft`, `lookup_trust` (0/1), `cpu_threads` (> 0), `read_chunks` (1..16), `miss_skip_w`, `miss_skip_from`, `spec` (1..16; 1 = no drafting), `spec_n_min` (0..15) and GLM's own | one request's engine settings (the calibration's, tools/calibrate.py:88-98) | the engine's | from the tune dict (server.py:1608-1639) | `spec`, `spec_n_min`, `spec_min_p`, `spec_cum`, `suffix_draft`, `lookup_trust` and the engine's own `spec_mtp` (0/1) are read (8); a bad value is refused (4.9); the others ignored |
 | `rid` | the request's id, section 3.4 | - | with `multi=` only (server.py:1962) | later |
 
 A key the engine knows with a value it cannot use refuses the request (ERR + DONE, 4.9); a key it does not know is
@@ -468,7 +468,7 @@ from the SSD. `tok_s` is this request's decode rate so far, `ms_tok` its inverse
 7.5's. A STAT line MUST NOT
 come between a T and its LP.
 
-### 4.7 DP (later, drafting)
+### 4.7 DP (drafting)
 
 `DP kept=<n> offered=<n> ds_kept=<n> ds_offered=<n> lk_kept=<n> lk_offered=<n> rounds=<n>[ pos=1:<k>/<r>,2:<k>/<r>,...]`
 right before DONE (server.py:1527-1548, 1830-1831). The server holds it and merges it into that DONE's figures
@@ -476,6 +476,12 @@ right before DONE (server.py:1527-1548, 1830-1831). The server holds it and merg
 (DSpark's name; for qwen4moe the MTP block's), `lk_*` the prompt lookup's, `rounds` the lookup rounds, `pos` per
 draft position kept / offered. Several conversations: `DP <rid> ...` (server.py:2045-2046;
 serve/fake_dspark_engine.py).
+
+qwen4moe writes it when the request drafts (a source on at the start and left on by the request, `spec` above 1),
+also after a STOP / PAUSE, never after an ERR. `pos=` counts from 1 (the first draft of a round) and is left out when
+nothing was offered; `kept` / `offered` equal the DONE's fields 6-7. With drafting on, a STAT line also carries
+`draft_rounds=<n> draft_ms=<f> verify_ms=<f>`: the rounds with drafts, the time in the draft sources and the time in
+the backend's appends since the last STAT.
 
 ### 4.8 DONE
 
@@ -737,18 +743,41 @@ root and the last turn from the turn token itself.
 
 ## 8. Drafting
 
-- The start chooses: `--drafting auto|off` (Ling also takes `mtp`, maya.py:13214), with `--cal-file` keeping what
-  `auto` measured on this PC (maya.py:13217-13218, 13250-13262) and a stderr line `drafting: <choice> - <why>`
-  (tools/maya_bench.py:122-159; `measured this PC once in <n> s: drafting - <choice>` when it measured).
-- INFO: `spec=<choice>` (`off`, `mtp`, `lookup`, `mtp+lookup`), `mtp=0|1`, `lookup=0|1`; the generic `mtp=` and
-  `lookup=` drive the Monitor's Speculation without a server change (server.py:3031-3057), `spec=` is read for `ling`
-  only.
-- A request with `spec=1` decodes without drafts and MUST write the same tokens as one without drafting
-  (tools/test_mm3_serve.py:64-69); drafting never changes a greedy request's tokens, nor a seeded one's beyond the
-  speculative-sampling rule.
+- The start chooses (`--drafting`, a stderr line `drafting: <choice> - <why>`, tools/maya_bench.py:122-159):
+  - `off`; `mtp`: the MTP block inside the model file (none when the file has no usable one); `lookup`: the prompt
+    lookup; `on` and `mtp+lookup`: both.
+  - `auto` (the default): the `--cal-file` record for this model file, backend and engine version (a line
+    `drafting model=<file>:<bytes> backend=<b> engine=<v> choice=<c> spec_min_p=<p> tok_s=<x> off_tok_s=<y>`; other
+    lines of the file are kept; written to a temporary name and renamed). Without a record, and with requests to
+    measure on (`--draft-ids <file>` or `MAYA_Q4_DRAFT_IDS`: a line of comma-separated ids each, in the model's chat
+    template), every choice decodes them greedily, 48 tokens each; the fastest wins when it is at least 5% faster than
+    `off`, and is written to the cal-file (`measuring this PC once, before the first answer: drafting (...)`,
+    `measuring this PC: <i> of <n> choices done in <s> s - about <r> s more`, `measured this PC once in <n> s:
+    drafting - <choice> (...)`). A choice whose greedy tokens differ from `off`'s turns drafting off (a WARNING).
+    Without requests: the backend's default, `off` on the CPU reference (a GPU backend: the MTP block). The server
+    does not send draft ids yet (8.1).
+  - `--spec-min-p <p>` sets the MTP draft's confidence floor (default 0.5).
+- INFO: `spec=<choice>`, `mtp=0|1`, `lookup=0|1`, and `spec_min_p=` with a source on; the generic `mtp=` and
+  `lookup=` drive the Monitor's Speculation without a server change (server.py:3031-3057).
+- Request keys (3.2): `spec=<1..16>` the inputs one round checks (1: no drafts; default 8); `spec_n_min=<0..15>` drafts
+  offered whatever their confidence; `spec_min_p=<0..1>` the floor of one MTP draft; `spec_cum=<0..1>` the floor of the
+  drafts' joint confidence (0: off); `suffix_draft=0|1|<2..64>` the prompt lookup off / on / on with that shortest
+  suffix (default 2); `lookup_trust=0|1` a lookup proposal offered whole; `spec_mtp=0|1` the MTP block off / on. A
+  request can turn a source off, never on one the start did not choose.
+- A round appends the last written token and its drafts in one step and reads every row; a token is written from the
+  row at its own position, through the same sampler calls as without drafts, so whatever ends a request (an end id,
+  `max_new`, a stop id, the thinking budget, STOP / PAUSE / WRAP) ends it at the same token. Rejected drafts go back
+  through a restore point. A greedy request writes the same tokens with and without drafting on the CPU reference (its
+  batched rows are bit-equal to single steps: tests/qwen4moe/test_draft.cpp); a sampled one keeps the plain draw's
+  distribution, and a seed its tokens (`maya-qwen4moe --sampler-test`).
 - Per request: DONE fields 6-7 and the DP line (4.7), with `ds_*` for the MTP drafts and `lk_*` for the prompt lookup.
-- Day one: no drafting on the CPU path: `--drafting` accepted, `spec=off mtp=0`, `drafting: off - ...`, DONE
-  `0 0`, no DP.
+
+### 8.1 Not done yet
+
+- The server writing `MAYA_Q4_DRAFT_IDS` (requests in the model's template) for `auto`.
+- A drafter that reads the layer tap (`backend::tap_layers` / `tap_read`): the tap is implemented on the CPU backend
+  (its logits stay bit-equal), no drafter reads it yet.
+- `--parallel N` with drafting (3.4).
 
 ## 9. stderr: what the server and the tools read in the log
 
@@ -822,8 +851,8 @@ root and the last turn from the turn token itself.
 ### 10.1 The proposed command line
 
 ```
-maya-qwen4moe --serve --model <model.gguf> --max-context <N> [--kv f16|q8] [--drafting auto|off]
-              [--gpus <list>] [--cpu-threads <N>] [--prefill-chunk <N>] [--reserve-gb <GB>]
+maya-qwen4moe --serve --model <model.gguf> --max-context <N> [--kv f16|q8] [--drafting auto|on|off|mtp|lookup|mtp+lookup]
+              [--spec-min-p <p>] [--draft-ids <file>] [--gpus <list>] [--cpu-threads <N>] [--prefill-chunk <N>] [--reserve-gb <GB>]
               [--profile <file>] [--cal-file <file>] [--parallel <N>] [--layer-split <v>] [--eos <id,...>]
 ```
 
@@ -848,7 +877,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--model <file>` (also `--gguf`, `-m`) | the model, one GGUF file (a split model's first shard, later) |
 | `--max-context <N>` (also `--ctx`) | READY's context; default `min(32768, <arch>.context_length)`; the server rewrites or appends `--max-context` (server.py:1262-1272); a value above `<arch>.context_length` is used as given, with a `WARNING - ` line (READY MUST carry the value asked for) |
 | `--kv f16|q8` (`fp16` = `f16`: Ling's config writes `fp16`, maya.py:13204) | KV format; INFO `kv=` |
-| `--drafting auto|off` (`mtp` accepted, as Ling's) | accepted; `auto` is off on the CPU path |
+| `--drafting auto|on|off|mtp|lookup|mtp+lookup` | section 8; `auto` without a record or draft ids is off on the CPU path |
 | `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
 | `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
 | `--cal-file <file>` | read at start if it is there, written atomically after a measurement; a bad file is a WARNING, never a failure |
@@ -897,12 +926,11 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 
 ### 10.3 Later
 
-`--parallel` with `multi=` (3.4); MTP / prompt-lookup drafting with DP, `spec=`,
-`--drafting auto` measured into `--cal-file` (8); the GPU path: VRAM lines, the context-cost line, STAT tiers
+`--parallel` with `multi=` (3.4); the server's draft ids for `--drafting auto` (8.1); the GPU path: VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
 `reserve_short`, `arena_mib`, END (9.3, 1.6); vision: MMI1 GENI with `INFO vision=qwen4moe` and the geometry keys
 (3.3); kept conversations with pictures (7.3); `think_soft` (6.4);
-`cvec=`, `ablate=`; the tune keys `spec`, `spec_min_p`, `cpu_threads`. Server-side work these need is
+`cvec=`, `ablate=`; the tune key `cpu_threads`. Server-side work these need is
 listed in this step's issues (web/monitor.js and settings.js entries, REPORT_LINES, models.py's trained context and
 CONTEXT_TESTED and a qwen4moe branch in its `apply()` instead of GLM's flags, the server's stop ids and `ignore_eos`
 bans for a Qwen4 vocabulary taking the engine's end set (4.4), the Qwen4 tokenizer's eos, the restore-point rule, a

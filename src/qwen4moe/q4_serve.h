@@ -49,6 +49,7 @@
 #pragma once
 
 #include "q4_backend.h"
+#include "q4_draft.h"
 
 #include <cstdint>
 #include <functional>
@@ -97,6 +98,9 @@ struct serve_options {
     // ends with exit code 4. 0: off. on_hang (tests): called with that line instead, and the session goes on.
     double                                   watchdog_s = 0.0;
     std::function<void(const std::string &)> on_hang;
+    // Drafting (8; q4_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
+    // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
+    draft_params         draft;
 };
 
 // --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------

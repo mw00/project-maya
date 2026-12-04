@@ -216,6 +216,31 @@ class backend {
         (void) pos;
         return memory().state_per_seq;
     }
+
+    // draft(), and each draft's confidence: p_out[i] is the probability the head gave its top token at draft i (as
+    // it measures it for p_min). A backend that does not say leaves p_out empty; the engine then applies p_min
+    // through this call alone and no cumulative cut.
+    virtual int32_t draft_p(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out,
+                            std::vector<float> & p_out) {
+        p_out.clear();
+        return draft(seq, last, n_max, p_min, out);
+    }
+
+    // --- taps (optional): what a trained drafter reads --------------------------------------------------------------
+    // The inputs of trunk layers, each as the mean of its HC streams (n_embd floats an input: llama.cpp's
+    // t_layer_inp). tap_layers() names the layers to keep them for (empty: none) and returns false when the backend
+    // has no tap; from then on every append keeps the rows of its inputs, and tap_read() gives those of seq's last
+    // append: for each tapped layer in the order given, one row per input of that call. No drafter that reads them
+    // ships yet; the calls keep the place for one.
+    virtual bool tap_layers(const std::vector<int32_t> & layers) {
+        (void) layers;
+        return false;
+    }
+    virtual bool tap_read(int32_t seq, std::vector<float> & out) {
+        (void) seq;
+        out.clear();
+        return false;
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------

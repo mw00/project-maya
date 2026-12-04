@@ -10,6 +10,8 @@
 
 #include "q4_backend.h"
 #include "q4_check.h"
+#include "q4_draft.h"
+#include "q4_draft_cal.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_modes.h"
@@ -255,6 +257,10 @@ struct args {
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
+    float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
+    bool                 spec_min_p_given = false;
+    std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
+    bool                 sampler_test = false;
     int                  cpu_threads = 0;  // 0: the physical cores
     int64_t              prefill_chunk = 512;
     int                  parallel      = 1;
@@ -287,7 +293,15 @@ const char * const USAGE =
     "  --model, --gguf, -m F    the model: a Qwen4 MoE GGUF (architecture qwen4exp)\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
     "  --kv f16|q8              KV cache format (fp16 = f16)\n"
-    "  --drafting auto|off|mtp  speculative drafting (the CPU backend drafts nothing)\n"
+    "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
+    "                           drafts checked in one step (greedy tokens unchanged): mtp = the MTP block inside the\n"
+    "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
+    "                           was measured on this PC (--cal-file), measured on --draft-ids' requests when there\n"
+    "                           is no record, else the backend's default (the CPU backend: off)\n"
+    "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.5; GEN spec_min_p= per request)\n"
+    "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
+    "                           MAYA_Q4_DRAFT_IDS)\n"
+    "  --sampler-test           check speculative sampling against the plain draw (no model) and exit\n"
     "  --cpu-threads N          CPU threads (default: the physical cores)\n"
     "  --prefill-chunk N        prompt tokens per step: one PP line each, STOP looked at between (default 512)\n"
     "  --prefill auto|N         the same (GLM's name; auto: 512)\n"
@@ -383,10 +397,24 @@ std::string parse_args(int argc, char ** argv, args & a) {
             }
             a.kv = v == "fp16" ? "f16" : v;
         } else if (f == "--drafting") {
-            if (!value(v) || (v != "auto" && v != "off" && v != "mtp")) {
-                return "--drafting needs auto, off or mtp";
+            if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "mtp" && v != "lookup" &&
+                              v != "mtp+lookup")) {
+                return "--drafting needs auto, on, off, mtp, lookup or mtp+lookup";
             }
             a.drafting = v;
+        } else if (f == "--spec-min-p") {
+            char * end = nullptr;
+            if (!value(v) || (a.spec_min_p = std::strtof(v.c_str(), &end), end != v.c_str() + v.size()) ||
+                !(a.spec_min_p >= 0.0f && a.spec_min_p <= 1.0f)) {
+                return "--spec-min-p needs a number from 0 to 1";
+            }
+            a.spec_min_p_given = true;
+        } else if (f == "--draft-ids") {
+            if (!value(a.draft_ids)) {
+                return "--draft-ids needs a file";
+            }
+        } else if (f == "--sampler-test") {
+            a.sampler_test = true;
         } else if (f == "--cpu-threads") {
             if (!value(v) || !to_int(v, 1, 4096, n)) {
                 return "--cpu-threads needs a number from 1 up";
@@ -550,6 +578,11 @@ int run(int argc, char ** argv) {
              q4::check::k_spec_ref));
     if (!bad.empty()) {
         return fail(bad, 2);
+    }
+    if (a.sampler_test) {
+        const int n_bad = q4::sampler_test(std::cout);
+        std::cout.flush();
+        return n_bad == 0 ? 0 : 1;
     }
     if (!a.serve && !a.info && !a.ids_mode) {
         return fail("nothing to do: give --serve (the stdio protocol), --info, or --ids / --tokens", 2);
@@ -736,6 +769,53 @@ int run(int argc, char ** argv) {
         say(strf("maya-qwen4moe: WARNING - --parallel %d: this build runs one conversation at a time", a.parallel));
     }
 
+    // drafting (q4_draft_cal.h): what this start drafts with, measured once on this PC for auto
+    q4::drafting_choice dc;
+    dc.min_p = a.spec_min_p;
+    if (a.serve) {
+        q4::drafting_request rq;
+        rq.mode         = a.drafting;
+        rq.has_mtp      = m->has_mtp();
+        rq.min_p        = a.spec_min_p;
+        rq.min_p_given  = a.spec_min_p_given;
+        rq.cal_file     = a.cal_file;
+        rq.backend_name = "cpu";
+        rq.engine       = q4::engine_version();
+        rq.n_ctx        = ctx;
+        {
+            std::error_code ec;
+            const uintmax_t fsz = std::filesystem::file_size(std::filesystem::u8path(a.model), ec);
+            std::string     key = std::filesystem::u8path(a.model).filename().u8string();
+            for (char & ch : key) {
+                ch = (ch == ' ' || ch == '=' || ch == '\t') ? '_' : ch;
+            }
+            rq.model_key = key + ":" + std::to_string((unsigned long long) (ec ? 0 : fsz));
+        }
+        std::string ids_path = a.draft_ids;
+        if (ids_path.empty() && std::getenv("MAYA_Q4_DRAFT_IDS")) {
+            ids_path = std::getenv("MAYA_Q4_DRAFT_IDS");
+        }
+        if (a.drafting == "auto" && !ids_path.empty()) {
+            size_t      skipped = 0;
+            std::string err;
+            rq.requests = q4::read_ids_file(ids_path, hp.n_vocab, &skipped, &err);
+            if (!err.empty() || skipped > 0) {
+                say("maya-qwen4moe: WARNING - draft ids " + ids_path + ": " +
+                    (err.empty() ? strf("%zu lines are not ids of the vocabulary (left out)", skipped) : err));
+            }
+        }
+        const q4::backend_factory make = [&](bool mtp) {
+            q4::cpu_backend_options mo;
+            mo.n_threads = threads;
+            mo.n_ctx     = ctx;
+            mo.n_seq_max = 1;
+            mo.mtp       = mtp;
+            return q4::make_cpu_backend(*m, mo);
+        };
+        dc = q4::choose_drafting(rq, make, std::cerr);
+        std::cerr.flush();
+    }
+
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
@@ -743,6 +823,7 @@ int run(int argc, char ** argv) {
         co.n_threads = threads;
         co.n_ctx     = ctx;
         co.n_seq_max = 1;
+        co.mtp       = dc.mtp;  // (the block runs over every input: only when it drafts)
         be           = q4::make_cpu_backend(*m, co);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
@@ -817,16 +898,16 @@ int run(int argc, char ** argv) {
             "vocabulary; Maya's server stops on <|im_end|> and <|endoftext|> only, and reads an answer that ends at "
             "another as cut short)");
     }
-    if (!a.cal_file.empty()) {
-        say("maya-qwen4moe: --cal-file " + a.cal_file + ": nothing to measure on the CPU backend");
-    }
-    say(std::string("drafting: off - the CPU backend drafts nothing (--drafting ") + a.drafting + ")");
+    say(std::string("drafting: ") + dc.name() + " - " + dc.why);
 
     q4::serve_options so;
     so.arch           = hp.arch;
     so.kv             = a.kv;
-    so.spec           = "off";
-    so.mtp            = false;
+    so.spec           = dc.name();
+    so.mtp            = dc.mtp && bi.mtp;
+    so.draft.mtp      = so.mtp;
+    so.draft.lookup   = dc.lookup;
+    so.draft.min_p    = dc.min_p;
     so.n_ctx          = ctx;
     so.prefill_chunk  = a.prefill_chunk;
     so.end_ids        = ends;

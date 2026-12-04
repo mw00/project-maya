@@ -258,6 +258,7 @@ struct gen_req {
     int32_t              logprobs = -1;      // -1: no LP lines
     convo_marks          marks;              // marks= tail= shared= (7.4)
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
+    draft_params         draft;              // the start's drafting with this request's keys over it
 
     void reset() {
         geni    = false;
@@ -278,9 +279,10 @@ struct gen_req {
 };
 
 // Parses a GEN / GENI line into r. Returns "" or the reason it is refused (one sentence for the ERR line).
-std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_max, std::vector<field> & f,
-                      gen_req & r) {
+std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_max, const draft_params & draft,
+                      std::vector<field> & f, gen_req & r) {
     r.reset();
+    r.draft = draft;
     split(line, f);
     r.geni             = f[0].is("GENI");
     const char * what  = r.geni ? "GENI" : "GEN";
@@ -481,8 +483,13 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad("a whole number >= 0 is needed");
             }
             (k == "tail" ? r.marks.tail : r.marks.shared) = v;
+        } else {
+            // the drafting's keys (q4_draft.h); any other key is a later one or another engine's (3.2): ignored
+            std::string e2;
+            if (draft_key(k, val, r.draft, e2) && !e2.empty()) {
+                return e2;
+            }
         }
-        // any other key: a later one or another engine's (3.2): ignored
     }
     for (size_t i = 0; i < r.ids.size(); ++i) {
         if (r.ids[i] < 0 || (uint32_t) r.ids[i] >= n_vocab) {
@@ -651,10 +658,13 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     out.push_back(strf("INFO engine=%s engine_kind=qwen4moe arch=%s context=%lld kv=%s cpu_threads=%d",
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads)));
-    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d logit_bias=1 "
-                         "starts=1",
-                         (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
-                         (unsigned long long) bi.experts_ram, token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0);
+    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d lookup=%d "
+                         "logit_bias=1 starts=1", (unsigned long long) bi.experts_total,
+                         (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
+                         token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
+    if (opt.mtp || opt.draft.lookup) {
+        l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
+    }
     if (opt.logprobs_max > 0) {
         l += strf(" logprobs=%d", opt.logprobs_max);
     }
@@ -1004,7 +1014,6 @@ struct serve_session::impl {
     gen_req              req;
     std::vector<field>   fields;
     std::vector<float>   logits;
-    logprob_out          lp;
     std::vector<uint8_t> end_mask;  // 1: the end set; 2: a request's stop_ids
     std::string          buf;
 
@@ -1120,7 +1129,9 @@ struct serve_session::impl {
     bool                 st_on = false;
     std::vector<std::pair<int32_t, float>> st_keep;
 
-    void starts_mask(const gen_req & r) {
+    std::vector<float>   st_row;
+
+    const float * starts_mask(const gen_req & r, const float * row) {
         const size_t n = st_written.size();
         st_keep.clear();
         for (const std::vector<int32_t> & q : r.starts) {
@@ -1129,18 +1140,19 @@ struct serve_session::impl {
             }
             if (q.size() == n) {
                 st_on = false;
-                return;
+                return row;
             }
-            st_keep.emplace_back(q[n], logits[(size_t) q[n]]);
+            st_keep.emplace_back(q[n], row[(size_t) q[n]]);
         }
         if (st_keep.empty()) {
             st_on = false;
-            return;
+            return row;
         }
-        std::fill(logits.begin(), logits.end(), -std::numeric_limits<float>::infinity());
+        st_row.assign(n_vocab, -std::numeric_limits<float>::infinity());
         for (const auto & k : st_keep) {
-            logits[(size_t) k.first] = k.second;
+            st_row[(size_t) k.first] = k.second;
         }
+        return st_row.data();
     }
 
     // STAT's conversation-state keys (7.5): MiB held now (sequences, restore points, kept conversations), and kv_cap
@@ -1202,14 +1214,6 @@ struct serve_session::impl {
         return true;
     }
 
-    void lp_line(int32_t tok) {
-        buf += strf("LP %d %s", tok, std::isfinite(lp.logprob) ? num(lp.logprob, 6).c_str() : "-9999");
-        for (const auto & a : lp.top) {
-            buf += strf(" %d:%s", a.first, std::isfinite(a.second) ? num(a.second, 6).c_str() : "-9999");
-        }
-        buf += '\n';
-    }
-
     void gen(const std::string & line, int64_t idx) {
         const clk::time_point t0 = clk::now();
         struct watch {  // the watchdog watches this request until its DONE is written (1.6)
@@ -1221,7 +1225,9 @@ struct serve_session::impl {
             ~watch() { p.wd_req.store(0); }
         } watching(*this, idx);
         gen_req &             r  = req;
-        std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, fields, r);
+        std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fields, r);
+        r.draft.mtp    = r.draft.mtp && opt.draft.mtp;  // (a request turns a source off, never on)
+        r.draft.lookup = r.draft.lookup && opt.draft.lookup;
         // len(ids) + max_new + 8 > context, without the sum: max_new may be as large as int64 (n_ctx and the ids are
         // far below that, so the room cannot overflow)
         const int64_t room = n_ctx - 8 - (int64_t) r.ids.size();
@@ -1251,6 +1257,7 @@ struct serve_session::impl {
         std::string            err;
         clk::time_point        t_dec = t0;
         const bool             want_lp = r.logprobs >= 0;
+        std::unique_ptr<spec_decoder> dec;  // the decode loop, with or without drafts (q4_draft.h)
 
         for (int32_t id : r.stop_ids) {
             if (end_mask[(size_t) id] == 0) {
@@ -1300,75 +1307,56 @@ struct serve_session::impl {
                     }
                     smp.accept(r.ids.data(), r.ids.size());
 
-                    // the answer
-                    bool think_open = r.think_end >= 0;
+                    // the answer: rounds of the decode loop, each one append (the pending token and its drafts)
+                    std::vector<int32_t> live = cv.live();  // what the sequence holds; the decoder keeps it true
                     st_written.clear();
                     st_on = !r.starts.empty();
-                    for (;;) {
-                        int32_t tok    = -1;
-                        bool    forced = false;
-                        if (think_open && ((r.think_budget >= 0 && n_gen >= r.think_budget) ||
-                                           ch->wrap_at.load() == idx)) {
-                            tok    = r.think_end;  // the budget is spent, or WRAP: close the reasoning now (6.2)
-                            forced = true;
-                        } else {
-                            if (st_on) {
-                                starts_mask(r);
-                            }
-                            tok = smp.sample(logits.data(), want_lp ? &lp : nullptr);
-                            if (tok < 0) {
-                                throw error("every token is banned (logit_bias): nothing can be written");
-                            }
-                        }
-                        if (forced && want_lp) {
-                            smp.logprobs(logits.data(), tok, lp);
-                        }
-                        smp.accept(tok);
+                    decode_setup ds;
+                    ds.be           = &be;
+                    ds.seq          = seq;
+                    ds.live         = &live;
+                    ds.smp          = &smp;
+                    ds.end_mask     = end_mask.data();
+                    ds.prompt       = r.ids.data();
+                    ds.n_prompt     = r.ids.size();
+                    ds.max_new      = r.max_new;
+                    ds.think_budget = r.think_budget;
+                    ds.think_end    = r.think_end;
+                    ds.think_also   = r.think_also;
+                    ds.want_lp      = want_lp;
+                    ds.draft        = r.draft;
+                    ds.stat_every   = opt.stat_every;
+                    ds.emit         = [&](const std::string & s) { emit(s); };
+                    ds.halted       = [&]() {
+                        stopped_by = halted(idx);
+                        return stopped_by != halt::none || out_broken ? 1 : 0;
+                    };
+                    ds.wrap = [&]() { return ch->wrap_at.load() == idx; };
+                    ds.shape = [&](const float * row) -> const float * {
+                        return st_on ? starts_mask(r, row) : row;
+                    };
+                    ds.wrote = [&](int32_t tok) {
                         if (st_on) {
                             st_written.push_back(tok);
                         }
-                        ++n_gen;
-                        if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
-                            think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
+                    };
+                    ds.stat_extra = [&]() { return kv_stat(); };
+                    // the conversation state follows what the sequence holds; its written-token points need the
+                    // sequence at their own length, so no round holds past one of them but at its end
+                    ds.sync_every = opt.snapshot_written;
+                    ds.held       = [&](const std::vector<int32_t> & now) {
+                        for (size_t i = cv.live().size(); i < now.size(); ++i) {
+                            cv.written(now[i]);
                         }
-                        buf.clear();
-                        buf += strf("T %d\n", tok);
-                        if (want_lp) {
-                            lp_line(tok);
-                        }
-                        if (opt.stat_every > 0 && n_gen % opt.stat_every == 0) {
-                            const double ms = ms_between(t_dec, clk::now());
-                            buf += strf("STAT tok_s=%s ms_tok=%s",
-                                        num(ms > 0.0 ? (double) n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                                        num(ms / (double) n_gen, 3).c_str()) + kv_stat() + "\n";
-                        }
-                        emit(buf);
-                        if (end_mask[(size_t) tok]) {
-                            finish = "stop";
-                            break;
-                        }
-                        if (n_gen >= r.max_new) {
-                            finish = "length";
-                            break;
-                        }
-                        stopped_by = halted(idx);
-                        if (stopped_by != halt::none || out_broken) {
-                            break;
-                        }
-                        seq_input one;
-                        one.n      = 1;
-                        one.tokens = &tok;
-                        append_options ad;
-                        ad.logits     = logits_mode::last;
-                        ad.logits_out = &logits;
-                        be.append(seq, one, ad);
-                        cv.written(tok);
-                        if (logits.size() != n_vocab || !finite_row()) {
-                            const int64_t at = (int64_t) cv.live().size();
-                            cv.drop();
-                            throw error(strf("non-finite logits (NaN or infinity) at position %lld: the "
-                                             "conversation's state was dropped", (long long) at));
-                        }
+                    };
+                    dec.reset(new spec_decoder(ds));
+                    dec->begin(logits.data());
+                    while (!dec->done()) {
+                        dec->round();
+                    }
+                    dec->settle();
+                    if (dec->halt_code() == 0) {
+                        finish = dec->finish_word();
                     }
                     decode_ms = ms_between(t_dec, clk::now());
                 }
@@ -1383,12 +1371,19 @@ struct serve_session::impl {
             } else {
                 decode_ms = ms_between(t_dec, clk::now());
             }
+            if (dec) {
+                dec->abandon();
+            }
             cv.drop();
             finish = "cancel";
         }
         if (err.empty() && stopped_by == halt::pause_keep) {
             cv.keep();  // PAUSE keep: this conversation's state stays for its next turn (7.3)
         }
+        if (dec) {
+            n_gen = dec->generated();
+        }
+        const draft_stats dst = dec ? dec->stats() : draft_stats();
 
         for (int32_t id : r.stop_ids) {
             if (end_mask[(size_t) id] == 2) {
@@ -1403,6 +1398,16 @@ struct serve_session::impl {
         } else if (stopped_by != halt::none && std::string(finish) == "cancel") {
             fin += strf(" (%s)", halt_name(stopped_by));
         }
+        const bool drafted = r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
+        if (drafted) {
+            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends",
+                        (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
+                        (unsigned long long) dst.kept[(int) draft_source::mtp],
+                        (unsigned long long) dst.offered[(int) draft_source::mtp],
+                        (unsigned long long) dst.kept[(int) draft_source::lookup],
+                        (unsigned long long) dst.offered[(int) draft_source::lookup],
+                        (unsigned long long) dst.appends);
+        }
         say(strf("qwen4moe serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) n, (long long) reused, num(prompt_ms, 1).c_str(),
                  num(prompt_ms > 0.0 ? (double) read * 1000.0 / prompt_ms : 0.0, 1).c_str(), (long long) n_gen,
@@ -1412,9 +1417,12 @@ struct serve_session::impl {
         if (!err.empty()) {
             say("maya-qwen4moe: error: " + one_line(err));
             tail = "ERR " + one_line(err) + "\n";
+        } else if (drafted) {
+            tail = dst.dp_line("") + "\n";  // what the drafting did (4.7), right before the DONE
         }
-        tail += strf("DONE %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) n_gen, (long long) n,
-                     num(prompt_ms, 1).c_str(), num(decode_ms, 1).c_str(), finish, (long long) reused,
+        tail += strf("DONE %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) n_gen, (long long) n,
+                     num(prompt_ms, 1).c_str(), num(decode_ms, 1).c_str(), finish,
+                     (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(), (long long) reused,
                      (unsigned long long) (c1.expert_hits - c0.expert_hits),
                      (unsigned long long) (c1.expert_lookups - c0.expert_lookups));
         emit(tail);

@@ -95,6 +95,8 @@ class cpu_backend final : public backend {
             per_input_ += 16;
             attn(hp.n_layer);
         }
+        tap_n_layer_ = (int32_t) hp.n_layer;
+        tap_hc_      = (int64_t) hp.hc_mult;
         kpool_ = std::max<uint32_t>(1, hp.kpool);
         state += hp.ple_state_floats() + hp.hc_dim();  // the PLE history and the last hidden state
         mem_.weights       = m.file().data_bytes();
@@ -135,11 +137,13 @@ class cpu_backend final : public backend {
         need(seq);
         ref_.seq_free(seq);
         live_.erase(std::find(live_.begin(), live_.end(), seq));
+        taps_.erase(seq);
     }
 
     void seq_clear(int32_t seq) override {
         need(seq);
         ref_.seq_clear(seq);
+        taps_.erase(seq);
     }
 
     void seq_copy(int32_t src, int32_t dst) override {
@@ -195,6 +199,9 @@ class cpu_backend final : public backend {
         size_t        si   = 0;
         int64_t       done = 0;
         rows_.clear();
+        if (!tap_.empty()) {  // the taps hold the rows of the last append only
+            taps_[seq].assign(tap_.size(), std::vector<float>());
+        }
         // a call that fails part way keeps none of the points it took (nobody would hold their ids)
         struct snap_guard {
             cpu_backend &   be;
@@ -357,6 +364,79 @@ class cpu_backend final : public backend {
         return (int32_t) out.size();
     }
 
+    int32_t draft_p(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out,
+                    std::vector<float> & p_out) override {
+        out.clear();
+        p_out.clear();
+        need(seq);
+        if (!info_.mtp || n_max <= 0) {
+            return 0;
+        }
+        ref_draft d = ref_.mtp_draft(seq, last, n_max, p_min);
+        out         = std::move(d.tokens);
+        p_out       = std::move(d.p_top);
+        return (int32_t) out.size();
+    }
+
+    // the t_layer_inp tap: the mean of the HC streams of the residual entering each tapped layer, summed stream by
+    // stream from the first and then scaled by 1 / hc, as llama.cpp's hc_stream_mean
+    bool tap_layers(const std::vector<int32_t> & layers) override {
+        for (int32_t il : layers) {
+            if (il < 0 || il >= tap_n_layer_) {
+                throw error(strf("tap_layers: layer %d is not a trunk layer (0..%d)", il, tap_n_layer_ - 1));
+            }
+        }
+        tap_ = layers;
+        taps_.clear();
+        if (tap_.empty()) {
+            ref_.set_layer_tap(nullptr);
+            return true;
+        }
+        ref_.set_layer_tap([this](int32_t seq, int32_t il, const float * res, int64_t T) {
+            auto it = taps_.find(seq);
+            if (it == taps_.end()) {
+                return;
+            }
+            const int64_t n_embd = (int64_t) info_.n_embd, hc = tap_hc_;
+            const float   scale  = 1.0f / (float) hc;
+            for (size_t k = 0; k < tap_.size(); ++k) {
+                if (tap_[k] != il) {
+                    continue;
+                }
+                std::vector<float> & dst = it->second[k];
+                const size_t         old = dst.size();
+                dst.resize(old + (size_t) (T * n_embd));
+                for (int64_t t = 0; t < T; ++t) {
+                    const float * r = res + t * hc * n_embd;
+                    float *       o = dst.data() + old + (size_t) (t * n_embd);
+                    for (int64_t i = 0; i < n_embd; ++i) {
+                        float acc = r[i];
+                        for (int64_t st = 1; st < hc; ++st) {
+                            acc = acc + r[st * n_embd + i];
+                        }
+                        o[i] = acc * scale;
+                    }
+                }
+            }
+        });
+        return true;
+    }
+
+    bool tap_read(int32_t seq, std::vector<float> & out) override {
+        out.clear();
+        need(seq);
+        if (tap_.empty()) {
+            return false;
+        }
+        auto it = taps_.find(seq);
+        if (it != taps_.end()) {
+            for (const std::vector<float> & v : it->second) {
+                out.insert(out.end(), v.begin(), v.end());
+            }
+        }
+        return true;
+    }
+
   private:
     struct rp_data {
         int64_t              pos = 0;
@@ -382,6 +462,10 @@ class cpu_backend final : public backend {
     uint64_t                   per_pool_  = 0;  // bytes a completed k-pool block adds
     uint32_t                   kpool_     = 1;
     uint64_t                   rp_bytes_  = 0;  // what a restore point holds
+    std::vector<int32_t>       tap_;                // the tapped layers, in the order given
+    std::map<int32_t, std::vector<std::vector<float>>> taps_;  // per sequence, per tapped layer: its last append
+    int32_t                    tap_n_layer_ = 0;
+    int64_t                    tap_hc_      = 1;
 };
 
 }  // namespace

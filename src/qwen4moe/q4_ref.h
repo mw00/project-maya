@@ -84,6 +84,9 @@ struct ref_tensor {
     int32_t       seq  = -1;  // the sequence of the micro-batch
 };
 using ref_dump_fn = std::function<void(const ref_tensor &)>;
+// The wide residual entering trunk layer il (before its PLE), T rows of hc streams of n_embd floats, for the
+// sequence seq: what llama.cpp's t_layer_inp is the stream mean of (set_layer_tap).
+using ref_layer_fn = std::function<void(int32_t seq, int32_t il, const float * res, int64_t T)>;
 
 enum class ref_logits { none, last, all };
 
@@ -215,6 +218,10 @@ public:
     // --- dumps -------------------------------------------------------------------------------------------------
     // While set, every named activation is reported (see ref_tensor). Pass nullptr to stop.
     void set_dump(ref_dump_fn fn);
+
+    // While set, fn sees the residual entering every trunk layer (ref_layer_fn). Unlike set_dump it leaves the
+    // compute path as it is: the results stay bit-equal. Pass nullptr to stop.
+    void set_layer_tap(ref_layer_fn fn);
 
     // --- forced QSA selection (docs/QWEN4MOE_PLAN.md section 5) -----------------------------------------------
     // While set, fn sees every QSA block selection after the engine has picked (token order, calling thread). When
