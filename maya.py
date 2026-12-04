@@ -4256,6 +4256,7 @@ def qwen_cards_in_use(hip: bool) -> set:
 
 def qwen_build_step(a, pc: dict) -> dict:
     """maya-qwen for this setup's GPUs and every Qwen config's, compiled when missing, changed or short of a card."""
+    step(4, "the engine")
     src = S.source_hash(QWEN_SOURCES)
     meta = read_json(QSTAMP)
     gpu_ids = [g["index"] for g in pc["gpus"]]
@@ -12596,13 +12597,13 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers",
-                                                   "--experts-from-gguf", "--ple-io"))
+                                                   "--ple-io"))
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "qwen", a.vram_reserve_mib)
         ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")
     inst = {"family": "qwen", "quant": QWEN_UD_DIR if quant == QWEN_UD else QWEN, "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
-    cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cfg = {"exe": str(QEXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": QWEN_UD_MODEL_NAME if quant == QWEN_UD else QWEN_MODEL_NAME,
            "gpu": [g["index"] for g in pc["gpus"]],
@@ -12789,8 +12790,8 @@ def choose_qwen_quant(a, prev: dict) -> str:
 
 def set_up_qwen(a, prev: dict) -> Path | None:
     """CYBER-FROST-3.8-PS's steps 1-8: the PC (NVIDIA from V100, or AMD), the context (recommended by this PC's VRAM),
-    the engine (build/maya), the file (pinned, sha256-checked), the pack and the MTP drafter, the config; then the
-    drafter measured."""
+    the engine (build-qwen/maya-qwen), the file (pinned, sha256-checked), the pack and the MTP drafter, the config;
+    then the drafter measured."""
     inst = prev.get("installer") or {}
     quant = choose_qwen_quant(a, prev)
     if (inst.get("qwen_quant") or "q5_k_m") != quant:   # (the other Qwen files' setup before: its own config's answers)
@@ -12820,8 +12821,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
-    meta = build_step(a, pc, llama)                    # 4
-    qwen_build_step(a, pc)                             # (maya-qwen, src/qwen's engine)
+    meta = qwen_build_step(a, pc)                      # 4
     files = qwen_model_step(a, d, quant, models)       # 5
     if files is None:
         return None

@@ -377,6 +377,7 @@ class UnslothUD(unittest.TestCase):
                                        self.d, d, None, UD, d / UD_SHARDS[2])
         self.assertEqual(p.name, "maya-qwen-ud-iq2_xs.json")
         c = json.loads(p.read_text())
+        self.assertEqual(c["exe"], str(maya.QEXE))
         args = c["args"]
         val = lambda k: args[args.index(k) + 1]   # noqa: E731
         self.assertEqual((val("--native"), val("--ple-gguf")), (str(d / UD_SHARDS[0]), str(d / UD_SHARDS[2])))
@@ -399,6 +400,23 @@ class UnslothUD(unittest.TestCase):
                          ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh", "cyber-frost-3.8-ps"))
         self.assertNotIn("--ple-io", c["args"])
         self.assertEqual(c["args"][c["args"].index("--ple-gguf") + 1], str(self.d / "cf.gguf"))
+
+    def test_config_again_keeps_what_maya_qwen_reads(self):
+        """A setup again keeps the old config's engine options that maya-qwen reads, and runs maya-qwen."""
+        d = self.d / "Qwen3.8-Flash-Next-UD-IQ2_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (self.d / "maya-qwen-ud-iq2_xs.json").write_text(json.dumps({"exe": "/b/maya", "args": [
+            "--pack", str(pack), "--experts-from-gguf", "/m/x.gguf", "--pool-workers", "6", "--mtp-max-t", "1"]}))
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
+            p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / UD_SHARDS[0], 65536, self.d, d, None,
+                                       UD, d / UD_SHARDS[2])
+        c = json.loads(p.read_text())
+        args = c["args"]
+        self.assertEqual((c["exe"], args[args.index("--pool-workers") + 1], args[args.index("--mtp-max-t") + 1]),
+                         (str(maya.QEXE), "6", "1"))
+        self.assertNotIn("--experts-from-gguf", args)
 
     def test_choose_quant(self):
         a = type("A", (), {"qwen_quant": None, "yes": True})()
