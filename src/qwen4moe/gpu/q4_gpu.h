@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -210,10 +211,14 @@ Q4_DEV q4_mask_t q4_ballot(bool p) {
 
 // number of set bits of a ballot
 Q4_DEV int q4_popc(q4_mask_t m) {
-#if defined(Q4_GPU_CUDA)
-    return __popcll(m);
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+    return (int) __popcll((unsigned long long) m);
 #else
-    return __builtin_popcountll(m);
+    unsigned long long x = (unsigned long long) m;  // portable SWAR count (MSVC has no __builtin_popcountll)
+    x = x - ((x >> 1) & 0x5555555555555555ull);
+    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0full;
+    return (int) ((x * 0x0101010101010101ull) >> 56);
 #endif
 }
 
@@ -289,7 +294,7 @@ Q4_DEV float q4_as_f32(uint32_t u) {
     return __builtin_bit_cast(float, u);
 #else
     float f;
-    __builtin_memcpy(&f, &u, 4);
+    memcpy(&f, &u, 4);
     return f;
 #endif
 }
@@ -301,7 +306,7 @@ Q4_DEV uint32_t q4_as_u32(float f) {
     return __builtin_bit_cast(uint32_t, f);
 #else
     uint32_t u;
-    __builtin_memcpy(&u, &f, 4);
+    memcpy(&u, &f, 4);
     return u;
 #endif
 }
@@ -367,7 +372,7 @@ Q4_DEV uint16_t q4_f32_to_f16(float f) {
     }
     if (a < 0x38800000u) {  // subnormal or zero in FP16: scale into the integer range and round
         const float r = q4_as_f32(a) * 16777216.0f;  // * 2^24: one FP16 subnormal step is 2^-24
-        const uint32_t q = (uint32_t) __builtin_rintf(r);
+        const uint32_t q = (uint32_t) rintf(r);
         return (uint16_t) (s | q);
     }
     const uint32_t r = a + 0xfffu + ((a >> 13) & 1u) - (112u << 23);

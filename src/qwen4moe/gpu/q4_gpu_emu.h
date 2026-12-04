@@ -505,6 +505,7 @@ inline uint64_t __ballot(int p) {
 // ----------------------------------------------------------------------------------------------------------------
 // atomics (integer counters; float atomics exist for completeness, the kernel rules keep them off the logits path)
 
+#if defined(__GNUC__) || defined(__clang__)  // the emulator builds with GCC or Clang only (see the header)
 template <class T>
 T atomicAdd(T * p, T v) {
     if constexpr (std::is_integral<T>::value) {
@@ -545,6 +546,10 @@ template <class T>
 T atomicExch(T * p, T v) {
     return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
 }
+
+#else
+#    error "q4_gpu_emu.h builds with GCC or Clang only"
+#endif  // GCC / Clang atomics
 
 // ----------------------------------------------------------------------------------------------------------------
 // the runtime subset (hip* names: q4_gpu.h maps Q4G(x) to hip##x in the emulation)
