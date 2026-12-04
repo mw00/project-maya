@@ -40,11 +40,12 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   bufsize=1, env=env)` (server.py:1178-1179). `<log>` is the config's `"log"` file opened for append, or DEVNULL
   without one (server.py:1169-1170). The command is kept for restarts (server.py:1166, 1438-1470).
 - `args` is `engine_args(cfg)` (server.py:2594-2618): the config's `"args"` list, plus `--layer-split auto` (or the
-  config's `"layer_split"`) when the config names more than one GPU and its family is not `ik2` or `ling`
-  (server.py:2599-2600), with `--parallel N` lowered to `MAYA_PAR_MAX` when that is set (server.py:2601-2617).
-  maya.py starts engines the same way for --bench / --report (maya.py:6503, 8066, 8179, 12207). Until
-  tools/maya_quants.py's `family_of` knows qwen4moe, a `maya-qwen4moe` config is family `glm` there (an exe it does
-  not know: tools/maya_quants.py:368-388), so with two GPUs the engine gets `--layer-split auto` and MUST accept it.
+  config's `"layer_split"`) when the config names more than one GPU and its family (serve/models.py:153-155) is not
+  `ik2` or `ling` (server.py:2599-2600), with `--parallel N` lowered to `MAYA_PAR_MAX` when that is set
+  (server.py:2601-2617). maya.py starts engines the same way for --bench / --report (maya.py:6503, 8066, 8179,
+  12207). Until tools/maya_quants.py's `family_of` knows qwen4moe, a `maya-qwen4moe` config is family `glm` there (an
+  exe it does not know: tools/maya_quants.py:368-388), so with two GPUs the engine gets `--layer-split auto` and MUST
+  accept it.
 - Flags: a flag given twice (or under two of its names) takes the last value; every value is the next argument
   (`--max-context 8192`, not `--max-context=8192`, as every config and test writes them).
 - Setup writes the config's args with `--serve` first (Ling: maya.py:13203), so **the engine sees `--serve` twice**
@@ -192,9 +193,12 @@ GENI <max_new>[ <key>=<value>]... <file> <ids>
 
 Built at server.py:1754-1761 (one conversation) and server.py:1962-1966 (several):
 
-- `<max_new>`: decimal int >= 1, the most tokens to write. The server never sends 0 and never more than
-  `context - 8 - len(ids)` (server.py:4542-4554). 1 is common: a prompt read alone (maya.py:6540 sends `GEN 1`; the
-  bench times prompts that way) writes one T and `DONE 1 ... length` (or `stop` when that token is an end id).
+- `<max_new>`: decimal int >= 1, the most tokens to write. The server never sends 0, and more than
+  `context - 8 - len(ids)` (server.py:4542-4554) in one corner only: the call after a blocked tool call, whose prompt
+  holds the server's own tokens, gets `max(1, min(max_new - n, room))` (server.py:5374-5387), so a prompt that fills
+  the context comes with `max_new` 1 and the engine refuses it (4.9). 1 is common: a prompt read alone (maya.py:6540
+  sends `GEN 1`; the bench times prompts that way) writes one T and `DONE 1 ... length` (or `stop` when that token is
+  an end id).
 - keys: between `<max_new>` and the ids (or the file). The server writes them in the order of server.py:1647-1671,
   the engine MUST NOT depend on that order, and MUST ignore a key it does not know (later keys reach older engines:
   tools/test_mm3_serve.py:64-69 sends `spec=1` to an engine without drafting).
@@ -211,7 +215,7 @@ previous one's DONE (the server's FIFO, server.py:1153-1154), but stray control 
 
 | Key | Value | Meaning | When absent | The server sends it | qwen4moe |
 |---|---|---|---|---|---|
-| `temperature` | float >= 0 | `0`: greedy, whatever else the line says (no other sampler key comes with it: server.py:1647-1652); `> 0`: sampled | the engine's default, which MUST be greedy (server.py:1156-1158) | `0` for greedy, else `repr(float)` (server.py:1653-1655) | day one |
+| `temperature` | float >= 0 | `0`: greedy, whatever sampler keys the line has (the server sends none with it, but the penalties and `logit_bias` do come and apply: they change the logits greedy picks from, server.py:1647-1652); `> 0`: sampled | the engine's default, which MUST be greedy (server.py:1156-1158) | `0` for greedy, else `repr(float)` (server.py:1653-1655) | day one |
 | `top_p` | float in (0, 1) | nucleus | 1.0 (off) | only below 1 (server.py:1656-1658) | day one |
 | `top_k` | int 1..64 | top-k | no limit | `0` and values above 64 go as 64 (server.py:1659-1662) | day one |
 | `min_p` | float in (0, 1] | min-p | 0 (off) | (server.py:1663-1665) | day one |
@@ -341,9 +345,10 @@ So the end set MUST be a subset of the server's stop ids and SHOULD equal `eos_i
 vocabulary that is `<|im_end|>` and `<|endoftext|>`, the server's two stop ids. A GGUF end id whose text is neither
 SHOULD be named in a `WARNING - ` log line at the start. `bos_token_id` and `padding_token_id` are not end ids for
 that reason alone (the tiny test vocabulary's are `<|endoftext|>`, an end id by its name). The engine SHOULD take
-`--eos <id,...>` to replace the set (as the DeepSeek and MiniMax engines' `--eos`, docs/INKLING2.md:162-164) and
-SHOULD say the set in `INFO eos=<id,...>` (a key proposed here; no reader yet). If the server's Qwen4 tokenizer is
-ever given a named `eos`, the two MUST agree (an open question, see the issues of this step).
+`--eos <id,...>` to replace the set (as the DeepSeek and MiniMax engines' `--eos`, server.py:3219-3220, and
+maya-ik2's, docs/INKLING2.md:162-164) and SHOULD say the set in `INFO eos=<id,...>` (a key proposed here; no reader
+yet). If the server's Qwen4 tokenizer is ever given a named `eos`, the two MUST agree (an open question, see the
+issues of this step).
 
 ### 4.5 LP (later)
 
@@ -537,10 +542,10 @@ DeepSeek template (server.py:5326-5332), so qwen4moe ignores it on day one (an u
   3. the previous prompt + a rewritten tail of what was written (the soft close re-renders the reasoning's trailing
      whitespace, so the new prompt leaves the old state a token or two before its end: server.py:4761-4800);
   4. the chat's next turn. For a Qwen3.x template the server puts the ids the engine read and wrote in place of the
-     history's re-tokenized text wherever the text matches byte for byte (`_as_written`, server.py:4812-4855, the
-     last 4 answers that ended at a stop id), so a history that holds the previous prompt and its answer whole goes
-     on from the previous state (pattern 2); a history that drops the reasoning leaves the previous prompt where its
-     last assistant turn starts (`<|im_start|>assistant`), a few tokens before its end.
+     history's re-tokenized text wherever the text matches byte for byte (`_note_written` and `_as_written`,
+     server.py:4810-4856, the last 4 answers that ended at a stop id), so a history that holds the previous prompt
+     and its answer whole goes on from the previous state (pattern 2); a history that drops the reasoning leaves the
+     previous prompt where its last assistant turn starts (`<|im_start|>assistant`), a few tokens before its end.
 
 ### 7.2 qwen4moe: recurrent state
 
@@ -668,9 +673,10 @@ aliases, and so is Ling's `--ctx` for `--max-context`. The setup's config `"args
 
 Where the server reads the model file from these args (Step 7 adds qwen4moe to each): the trained context, the top
 of the dashboard's Context size, comes from `--glm-pack` / `--gguf` for every family but Ling, which also has
-`--model` / `-m` (server.py:8659-8664; serve/models.py:288-309 for the Models page); serve/models.py:169-178
-(`pack_of`) takes `--model` for any family. Until then a config written with `--model` gets the fallback range,
-4,096 to 262,144 tokens (serve/models.py:48-49), whatever the model was trained for.
+`--model` / `-m` (server.py:8659-8664); the Models page reads it from `--glm-pack` / `--pack`, and Ling's from
+`--gguf` / `--model` / `-m` (serve/models.py:290-309); serve/models.py:169-178 (`pack_of`) takes `--model` for any
+family. Until then a config written with `--model` gets the fallback range, 4,096 to 262,144 tokens
+(serve/models.py:48-49), whatever the model was trained for.
 
 | Flag | Day one |
 |---|---|
@@ -701,7 +707,7 @@ of the dashboard's Context size, comes from `--glm-pack` / `--gguf` for every fa
 - D5 Replies: PP (five values, one per chunk, the last `read == total`, all before the first T), T, `STAT tok_s ms_tok`
   right after every 8th T (before the DONE when that T is the last), the 10-field DONE with its invariants, the
   `qwen4moe serve:` log line; `max_new` 1 works.
-- D6 Sampling: greedy by default and with `temperature=0` (whatever else the line says); seeded requests
+- D6 Sampling: greedy by default and with `temperature=0` (whatever sampler keys come with it); seeded requests
   reproducible; `logit_bias` and the penalties applied (llama.cpp's order: bias, penalties, top_k, top_p, min_p,
   temperature, draw).
 - D7 Ends at the end set of 4.4 (the end token's T last, `stop`) or at `max_new` (`length`).
@@ -769,7 +775,7 @@ it as it is. What it checks of the protocol itself is in this list (items 1, 2, 
    request between: the same tokens; `temperature=0` with sampler keys: the reference.
 9. `test_09_unknown_keys` [D4] `zz_later=1 zz_list=1,2;3:4 spec=1 pcie_frac=0.5 read_chunks=2 marks=8,16 tail=24
    shared=4 cvec=1`: no ERR, the reference.
-10. `test_10_penalties` [D6] neutral penalties: the reference; `penalty_present=50 penalty_last_n=4096`: no token of
+10. `test_10_penalties` [D6] neutral penalties: the reference; `penalty_present=100 penalty_last_n=4096`: no token of
     the prompt or of the answer comes again; `penalty_repeat=1.3 penalty_freq=0.5 penalty_last_n=4096` accepted.
 11. `test_11_logit_bias` [D6] `<x>:100` writes x 8 times; `<first>:-100` changes the first token.
 12. `test_12_stop` [D9] STOP after the third token: `cancel` at the next step (5.3).

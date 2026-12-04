@@ -13,10 +13,12 @@
 // runtime picks (ONEAPI_DEVICE_SELECTOR=opencl:cpu or level_zero:gpu for DPC++, ACPP_VISIBILITY_MASK=omp or ocl for
 // AdaptiveCpp).
 //
-// tools/qwen4/sycl_toolchain.sh builds and runs it on the CPU. On a machine with an Intel GPU (see SYCL_TOOLCHAIN.md):
-//   Linux    icpx -fsycl -O2 -fno-fast-math -ffp-contract=off tools/qwen4/sycl_probe.cpp -o sycl_probe
-//   Windows  icx -fsycl /O2 /EHsc /fp:precise /Qfma- -Wno-overriding-option tools\qwen4\sycl_probe.cpp
-//            (in the oneAPI command prompt)
+// tools/qwen4/sycl_toolchain.sh builds and runs it on the CPU. On a machine with an Intel GPU, with the float flags
+// SYCL_TOOLCHAIN.md proposes for the engine:
+//   Linux    icpx -fsycl -O2 -fno-fast-math -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
+//                 tools/qwen4/sycl_probe.cpp -o sycl_probe
+//   Windows  icx -fsycl /O2 /EHsc /fp:precise /Qfma- -Wno-overriding-option -foffload-fp32-prec-div
+//                -foffload-fp32-prec-sqrt tools\qwen4\sycl_probe.cpp      (in the oneAPI command prompt)
 // then run it with ONEAPI_DEVICE_SELECTOR=level_zero:gpu.
 
 #include <sycl/sycl.hpp>

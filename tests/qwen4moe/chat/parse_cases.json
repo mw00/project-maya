@@ -2,6 +2,8 @@
  "about": "Output-parser goldens for Qwen4: the text a model generates after the prompt -> the parsed assistant message. The parser of the specification is common_chat_params_init_qwen3_coder (common/parsers/qwen3-coder.cpp) in its compact-think form, which llama.cpp selects for Qwen4 because the template's thinking-off generation prompt ends with <think></think>. Every expectation is what llama.cpp's own parser returns at the commit of the specification (see README.md in this directory).",
  "spec": "llama.cpp PR #33626, commit c1ba741d",
  "fields": {
+  "template_facts": "(top level) what llama.cpp derives from the template for parsing: generation prompts, thinking tags, the tokens kept whole, message delimiters, effort levels; special_tokens are the eight special tokens llama.cpp's test registers for this format",
+  "tools": "(top level) tool name -> OpenAI tool definition, for options.tools",
   "id": "unique case name",
   "source": "where the case comes from: a line of tests/test-chat.cpp ('made compact': a Qwen3.5 case rewritten in the Qwen4 layout, <think>...</think> with no newlines), common/parsers/qwen3-coder.cpp, or an added edge case",
   "options.enable_thinking": "true (default): the generation prompt ends with <think>, so the output starts inside the reasoning (thinking forced open); false: it ends with <think></think> and the output is the answer",

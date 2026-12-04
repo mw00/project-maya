@@ -247,7 +247,9 @@ selftest() {
     # shellcheck disable=SC1091
     source "$P/sycl_env.sh"
     export TMPDIR="$d/tmp"  # the compilers' temporary files stay in the prefix
-    local flags=(-fsycl -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra)
+    # the float flags SYCL_TOOLCHAIN.md proposes for the engine: IEEE, no contraction, correctly rounded fp32 / and sqrt
+    local flags=(-fsycl -O2 -fno-fast-math -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+    flags+=(-Wall -Wextra)
     cd "$d"
     if [ -n "${Q4_SYCL_HOME:-}" ]; then
         say "self-test: icpx $("$Q4_SYCL_HOME/bin/icpx" --version | head -n 1 | sed 's/.*Compiler //')"

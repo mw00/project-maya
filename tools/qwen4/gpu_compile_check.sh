@@ -9,9 +9,10 @@
 #                                                           newest toolkit, so the overlap is compiled twice)
 #   HIP    gfx906 gfx90a (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201 when
 #          the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
-# at -O3 (as the engine builds them) with warnings as errors: nvcc -Werror all-warnings, ptxas --warning-as-error,
-# host -Wall -Wextra -Werror; clang -Wall -Wextra -Werror. A lint pass first checks the kernel rules of
-# docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API in kernel files: everything goes through q4_gpu.h).
+# with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off) and warnings
+# as errors: nvcc -Werror all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror; clang -Wall -Wextra
+# -Werror. A lint pass first checks the kernel rules of docs/qwen4moe/GPU_DESIGN.md section 5 (no vendor API in
+# kernel files: everything goes through q4_gpu.h).
 #
 #   tools/qwen4/gpu_compile_check.sh [options] [FILE...]       FILE: .cu or .h files (default: all of --src)
 #     --toolchains PREFIX   use the compilers installed by tools/qwen4/gpu_toolchains.sh PREFIX
@@ -229,15 +230,15 @@ cmd_for() {  # cmd_for TOOLCHAIN-ENTRY TU OUT ARCH...: prints the compile comman
     local name kind cc extra archs
     IFS='|' read -r name kind cc extra archs <<<"$entry"
     if [ "$kind" = cuda ]; then
-        printf '%s\n' "$cc" -std=c++17 "-O$OPT" -c "$tu" -o "$out" -Werror all-warnings -Xptxas --warning-as-error \
-            -Xcompiler -Wall,-Wextra,-Werror
+        printf '%s\n' "$cc" -std=c++17 "-O$OPT" --fmad=false -c "$tu" -o "$out" -Werror all-warnings \
+            -Xptxas --warning-as-error -Xcompiler -Wall,-Wextra,-Werror
         [ -n "$extra" ] && printf '%s\n' -ccbin "$extra"
         [ "$RES_USAGE" = 1 ] && printf '%s\n' -Xptxas -v
         local a
         for a in "$@"; do printf '%s\n' -gencode "arch=compute_$a,code=sm_$a"; done
     else
         local rocm=${extra%%;*} dl=${extra#*;}
-        printf '%s\n' "$cc" -x hip -std=c++17 "-O$OPT" -c "$tu" -o "$out" -Wall -Wextra -Werror
+        printf '%s\n' "$cc" -x hip -std=c++17 "-O$OPT" -ffp-contract=off -c "$tu" -o "$out" -Wall -Wextra -Werror
         [ -n "$rocm" ] && printf '%s\n' "--rocm-path=$rocm"
         [ -n "$dl" ] && printf '%s\n' "--rocm-device-lib-path=$dl"
         [ "$RES_USAGE" = 1 ] && printf '%s\n' -Rpass-analysis=kernel-resource-usage

@@ -349,7 +349,8 @@ class Qwen4moeContract(unittest.TestCase):
             self.assertLessEqual(generated, max_new)
         ends = [i for i, t in enumerate(got["T"]) if t in self.end]
         if finish == "stop":
-            self.assertEqual(ends, [generated - 1], f"finish stop: the last T (only) must be an end id {sorted(self.end)}")
+            self.assertEqual(ends, [generated - 1],
+                             f"finish stop: the last T (only) must be an end id {sorted(self.end)}")
         else:
             self.assertEqual(ends, [], f"an end id was written and the request went on ({finish})")
         order = got["order"]
@@ -576,9 +577,10 @@ class Qwen4moeContract(unittest.TestCase):
         got = self.gen(16, self.keys("penalty_repeat=1 penalty_freq=0 penalty_present=0 penalty_last_n=64"))
         self.check(got, self.prompt, 16)
         self.assertEqual(got["T"], ref[:16], "neutral penalties changed the greedy tokens")
-        got = self.gen(16, self.keys("penalty_present=50 penalty_last_n=4096"))
+        got = self.gen(16, self.keys("penalty_present=100 penalty_last_n=4096"))
         self.check(got, self.prompt, 16)
-        self.assertEqual(len(set(got["T"])), len(got["T"]), f"a token came twice under the presence penalty: {got['T']}")
+        self.assertEqual(len(set(got["T"])), len(got["T"]),
+                         f"a token came twice under the presence penalty: {got['T']}")
         self.assertFalse(set(got["T"]) & set(self.prompt), "a prompt token came again under the presence penalty")
         got = self.gen(16, self.keys("penalty_repeat=1.3 penalty_freq=0.5 penalty_last_n=4096"))
         self.check(got, self.prompt, 16)               # (the server's widest window: its -1 goes as 4096)

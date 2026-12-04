@@ -15,6 +15,9 @@
 //   common/sampling.cpp:409-414   last, dist (a softmax and one draw), or greedy for temperature 0
 //   src/llama-sampler.cpp         logit bias 3898, penalties 2892-2953, top_k 322, top_p 1556, min_p 1756,
 //                                 temperature 266, dist 1157, greedy 1054
+// One difference: a penalty_last_n of -1 counts the whole history here, as Maya's server describes the window
+// (serve/server.py:1675-1678; its engine client sends a request's -1 as 4096, 1699-1700), where c1ba741d clamps a
+// negative window to 0, no penalties (src/llama-sampler.cpp:3182), and its server and CLI refuse one.
 //
 // THE CHAIN, in this order (llama.cpp's default chain for these knobs, as c1ba741d builds it):
 //   1. logit_bias    logit[id] += bias; -inf bans the token; an id given twice gets both biases

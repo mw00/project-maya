@@ -3617,7 +3617,7 @@
       },
       {
        "type": "image",
-       "image": "file:///tmp/cat.png"
+       "image": "https://example.com/cat.png"
       }
      ]
     }
@@ -3655,7 +3655,7 @@
      "content": [
       {
        "type": "video",
-       "video": "file:///tmp/clip.mp4"
+       "video": "https://example.com/clip.mp4"
       },
       {
        "type": "text",
@@ -3697,7 +3697,7 @@
      "content": [
       {
        "type": "audio",
-       "audio": "file:///tmp/note.wav"
+       "audio": "https://example.com/note.wav"
       },
       {
        "type": "text",
