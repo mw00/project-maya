@@ -3077,6 +3077,20 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         const uint32_t sg = b[74 + 4 * ib + il];
         return dl * (float) ((g >> (8 * (jj & 3))) & 0xFFu) * ((sg >> jj) & 1u ? -1.0f : 1.0f);
     }
+    if (type == 30 /* kBF16 */) {
+        const uint16_t* bf = (const uint16_t*) blocks;
+        uint32_t bits = (uint32_t) bf[v] << 16;
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    if (type == 42 /* kQ2_0 */) {   // QK2_0=64: d, qs [16] (18 bytes), 4 2-bit values per byte
+        const uint8_t* b = blocks + (v / 64) * 18;
+        const int i = (int) (v % 64);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        const uint8_t q = (b[2 + (i / 4)] >> ((i % 4) * 2)) & 0x03;
+        return d * (float) ((int) q - 1);
+    }
     if (type == kIQ4_NL) {   // d, qs [16]: value j < 16 the low nibble of byte j, value j + 16 its high one
         const uint8_t* b = blocks + (v / 32) * 18;
         const int i = (int) (v % 32), j = i % 16;
@@ -8749,7 +8763,7 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
 }
 
 int block_values(int type) {
-    return type == kNVFP4 || type == kQ2_0 ? 64 : type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
+    return type == 30 ? 1 : type == kNVFP4 || type == kQ2_0 ? 64 : type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
          : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
                   type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S ||
                   type == kIQ1_M
@@ -8757,7 +8771,7 @@ int block_values(int type) {
              : 0;
 }
 size_t block_bytes(int type) {
-    return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18 : type == kQ4_K ? 144
+    return type == 30 ? 2 : type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18 : type == kQ4_K ? 144
          : type == kQ5_K ? 176 : type == kQ6_K ? 210 : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
          : type == kIQ3_XXS ? 98 : type == kIQ3_S ? 110 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
          : type == kIQ1_S ? 50 : type == kIQ1_M ? 56 : type == kQ2_0 ? 18 : type == kMXFP4 ? 17 : 0;
