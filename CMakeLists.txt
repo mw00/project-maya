@@ -810,6 +810,17 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
   target_link_libraries(maya_core PUBLIC maya_plan maya_warnings ${_maya_gpu_runtime_target})
 
+  if(MAYA_BUILD_TESTS)
+    add_executable(weight_copy_size_test tests/core/weight_copy_size_test.cpp)
+    target_link_libraries(weight_copy_size_test PRIVATE maya_core)
+    add_test(NAME weight_copy_size_short COMMAND weight_copy_size_test 0 2)
+    add_test(NAME weight_copy_size_long COMMAND weight_copy_size_test 0 6)
+    add_test(NAME weight_copy_size_equal COMMAND weight_copy_size_test 0 4)
+    add_test(NAME weight_copy_size_no_open_file COMMAND weight_copy_size_test -1 0)
+    set_tests_properties(weight_copy_size_short weight_copy_size_long weight_copy_size_equal weight_copy_size_no_open_file
+                         PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(strata-device src/core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE maya_core)
 
