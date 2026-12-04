@@ -453,8 +453,8 @@ def stop_sets(tok, info, stop_ids) -> tuple[set[int], set[int]]:
 # ------------------------------------------------------------------------------------------------ the thinking budget
 def engine_soft_closes(template, info) -> bool:
     """A Qwen4 engine that closes the thinking itself at a sentence's or line's end past GEN think_soft: one that says
-    so, INFO think_soft=1.  maya-qwen4moe does not yet (PROTOCOL.md 6.4: think_soft is a "later" key it ignores), so
-    the server sends it no stop tables and closes at the sentence's end itself."""
+    so, INFO think_soft=1 (maya-qwen4moe does).  An engine that does not say so gets no stop tables and the server
+    closes at the sentence's end itself."""
     return bool(getattr(template, "qwen4", False)) and (info or {}).get("think_soft") in (1, "1")
 
 

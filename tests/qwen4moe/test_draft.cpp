@@ -390,6 +390,9 @@ std::map<std::string, std::string> dp_fields(const std::string & l) {
 
 void test_fake_mtp() {
     const ids_t p = {10, 20, 30, 40, 50, 60, 11, 21, 31};
+    // the model's greedy text under the requests' bans: the soft close's boundary is one of these tokens
+    const ids_t  g      = q4test::fake_greedy(p, V, 20, {{END_A, -100.0f}, {END_B, -100.0f}});
+    const size_t soft_k = 3;  // (the 4th token written: inside every window of 2 or more)
     struct req {
         std::string keys;
         int64_t     max_new;
@@ -402,8 +405,12 @@ void test_fake_mtp() {
         {"logit_bias=1:-100,2:-100 logprobs=3", 25},                      // LP lines
         {"logit_bias=1:-100,2:-100 penalty_repeat=1.3 penalty_last_n=8", 30},  // penalties read the history
         {"logit_bias=1:-100,2:-100 starts=44,45;44,46,47", 20},           // starts=: masked rows
+        // the soft close inside a drafted window: the boundary token is a kept draft, the forced </think> is not
+        {"logit_bias=1:-100,2:-100 logprobs=3 think_end=3 think_soft=" + std::to_string(soft_k + 1) +
+             " think_stop=" + std::to_string(g[soft_k]), 25},
         {"logit_bias=1:-100,2:-100", 1},                                  // max_new 1: no drafts at all
     };
+    const size_t soft_req = 7;  // (the soft close's request in `reqs`)
     // plain: drafting off at the start
     std::vector<reply> want;
     {
@@ -443,8 +450,16 @@ void test_fake_mtp() {
                     if (wrong == 1) {
                         CHECK(r.kept() == 0);
                     }
+                    if (i == soft_req) {  // (the close rode a verified round: the boundary was drafted, </think> follows it)
+                        CHECKF(r.T.size() > soft_k + 1 && r.T[soft_k] == g[soft_k] && r.T[soft_k + 1] == THINK,
+                               "%s: no soft close at %zu: %s", tag.c_str(), soft_k, str(r.T).c_str());
+                        if (wrong == 0) {
+                            CHECKF(r.kept() > 0, "%s: not one draft kept", tag.c_str());
+                        }
+                    }
                     // (the head bans the end ids: without logit_bias it is wrong where the model would end)
                     if (wrong == 0 && !reqs[i].keys.empty() && reqs[i].keys.find("think_budget") == std::string::npos &&
+                        reqs[i].keys.find("think_soft") == std::string::npos &&
                         reqs[i].keys.find("stop_ids") == std::string::npos &&
                         reqs[i].keys.find("starts") == std::string::npos &&
                         reqs[i].keys.find("penalty") == std::string::npos) {

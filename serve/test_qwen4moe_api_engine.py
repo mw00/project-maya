@@ -402,21 +402,22 @@ class ChatCompletions(_Api):
 
     def test_large_max_tokens_closes_at_a_sentence_end(self):
         """max_tokens 1500 (over THINK_TINY_LIMIT: a soft budget of 64, the hard one THINK_GRACE later).  The engine
-        does not close at the soft budget itself (no INFO think_soft), so it gets no think_soft: the server stops it
-        at the first sentence or line end past 64 reasoning tokens and goes on with a </think> - never the hard
-        budget's cut in mid-sentence."""
+        says INFO think_soft=1, so it gets the stop tables with GEN think_soft and closes the reasoning itself at its
+        first sentence or line end past 64 tokens: one call, never the hard budget's cut in mid-sentence."""
         from serve.server import THINK_GRACE, think_boundary
-        self.assertNotIn("think_soft", W.engine.info)
+        self.assertIn("think_soft", W.engine.info)
         out, recs = self.chat(case_request("basic-user", max_tokens=1500, ignore_eos=True), n=None)
         hard = BUDGET + THINK_GRACE
-        self.assertTrue(recs[0]["keys"].startswith(f" temperature=0 think_budget={hard} think_end={W.think_end} think_end_also={W.call_open} "),
-                        recs[0]["keys"])
-        self.assertNotIn("think_soft", recs[0]["keys"])
-        self.assertGreaterEqual(len(recs), 2, "the server did not close the reasoning (the hard budget did)")
-        reasoning = recs[0]["tokens"][:len(recs[1]["ids"]) - len(recs[0]["ids"]) - 1]
-        self.assertEqual(recs[1]["ids"], recs[0]["ids"] + reasoning + [W.think_end])
-        self.assertNotIn("think_", recs[1]["keys"])                 # (closed: no budget after it)
-        k = len(reasoning)
+        self.assertEqual(len(recs), 1, "the server stopped the engine (the engine closes the reasoning itself)")
+        self.assertTrue(recs[0]["keys"].startswith(
+            f" temperature=0 think_budget={hard} think_end={W.think_end} think_end_also={W.call_open} "
+            f"think_soft={BUDGET} think_stop="), recs[0]["keys"])
+        self.assertIn(" think_weak=", recs[0]["keys"])
+        self.assertIn(" think_dig=", recs[0]["keys"])
+        toks = recs[0]["tokens"]
+        self.assertIn(W.think_end, toks, "the engine did not close the reasoning")
+        k = toks.index(W.think_end)                                  # (where </think> was written: token k + 1)
+        reasoning = toks[:k]
         self.assertTrue(BUDGET <= k < hard, k)
         self.assertTrue(think_boundary(self.text(reasoning)[-16:]), self.text(reasoning)[-40:])
         for j in range(BUDGET, k):                                   # (the first sentence end past the soft budget)

@@ -209,6 +209,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `logit_bias` | server.py:3242-3243, 3264-3266 (requests with `logit_bias` or `ignore_eos` are refused without it) | 1 | GEN's `logit_bias=` is applied | **day one**: 1 |
 | `logprobs` | server.py:3271-3275 (a request asking for logprobs is refused without it) | int | LP lines with up to n alternatives (4.5) | **day one**: `logprobs=20`, the server's most (TOP_LOGPROBS_MAX, server.py:707) |
 | `starts` | server.py:4383 (`_call_openings`, Inkling 2's tool calls only) | 1 | GEN's `starts=` is honoured | **day one**: 1 |
+| `think_soft` | serve/qwen4moe_chat.py:454-458 (`engine_soft_closes`: the server sends the stop tables and makes no close of its own) | 1 | the engine closes the reasoning at a sentence's or line's end past GEN `think_soft` (6.4) | **day one**: 1 |
 | `kv_cap` | no reader yet (7.5) | float (MiB) | what one conversation's state holds at the full context | **day one** |
 | `watchdog_s` | no reader yet (1.6) | float (s) | the engine's own hang watchdog; 0: off | **day one**: 1800 |
 | `path` | no reader yet (ik2 sends it; no page reads either) | str | where the weights are read from: ik2's expert path `resident` / `offload` / `cache` | **day one**: `map` (the model file, mapped and read as it is used) |
@@ -279,7 +280,7 @@ as a double and then made a float: one that is not finite as a float (`nan`, `in
 | `think_end` | the id that closes the reasoning (`</think>`), section 6 | - | as above | an id of the vocabulary; else ERR |
 | `think_end_also` | another id that ends the reasoning (`<tool_call>`), section 6.2 | - | with `think_budget`, Qwen4 only | an id of the vocabulary; else ERR |
 | `stop_ids` | `id,...`: more end ids for this request only (4.4) | - | never: an engine extension for tests and tools | ids of the vocabulary; else ERR |
-| `think_soft`, `think_stop`, `think_weak`, `think_dig` | section 6 | - | only with stop tables, built for the DeepSeek template (server.py:1605-1607, 5324-5332) | later (ignored) |
+| `think_soft`, `think_stop`, `think_weak`, `think_dig` | section 6.4 | - | only with stop tables: the DeepSeek template's and Qwen4's when the engine says INFO `think_soft=1` (server.py:1683-1685, 5446-5455) | **day one**: `think_soft` a whole number `>= 0`; the tables' ids of the vocabulary, sorted and made unique (an empty table: none); a value the engine cannot use refuses the request (4.9) |
 | `think_open`, `think_hard`, `think_after` | Inkling 2's segment close (server.py:1600-1604) | - | never to qwen4moe | never (ignored) |
 | `starts` | `ids;ids;...`: the answer opens with one of these sequences (server.py:754-762 `openings_left`, 1719) | none | only with INFO `starts=1` | **day one**: while the answer still matches one, only the next tokens of those it matches can be written (the others' logits are -inf before the sampler, so LP lines show the masked row); free once one is written whole or none matches; an empty sequence, a non-id or an id outside the vocabulary refuses the request |
 | `marks`, `tail`, `shared` | positions: restore points, section 7.4 (server.py:1705-1719) | none | only for the DeepSeek and Ling templates (server.py:5339-5350) | later (ignored) |
@@ -608,7 +609,7 @@ close, server.py:8749-8756) and `close()` (STOP then QUIT, server.py:2122-2125).
 The config's `"thinking_budget"` (32768 by default, 0 = none; docs/SETTINGS.md:539-549) becomes the request's
 `think_budget=<n> think_end=<id>` when the thinking is on and the template's `</think>` is one token (server.py:
 3205-3208, 5283-5286, 5324-5325). The budget sent is the HARD one: the server lowers it for a tiny `max_new`
-(<= 1024: a quarter kept for the answer) and otherwise adds THINK_GRACE (512) to the soft budget it handles itself
+(<= 1024: a quarter kept for the answer) and otherwise adds THINK_GRACE (512) to the soft budget it sends (6.4)
 (server.py:611-618, 4723-4740). A continuation call of the same answer gets the budget minus what was written, and
 none once `think_end` was written (server.py:4742-4759).
 
@@ -629,20 +630,29 @@ none once `think_end` was written (server.py:4742-4759).
 Checks: serve/test_engine_contract.py:255-267 (`think_budget=4` puts E within the first tokens; WRAP after the
 second token puts E within the next few), serve/test_ling_contract.py:181-190.
 
-### 6.3 The soft close is the server's
+### 6.3 The soft close is the server's (unless the engine closes it, 6.4)
 
 For Qwen the server itself closes the reasoning at a sentence or line end once the soft budget is passed: it STOPs
 the engine, appends E (for the Qwen3.x template it re-renders the reasoning's tail first, so the new prompt leaves
 the old one a few tokens before its end: server.py:4761-4800) and starts a new call with `prompt + reasoning + E`
 and no budget (server.py:5071-5089). The engine sees a STOP and then a prompt that continues (most of) the previous
-one: section 7 makes that cheap.
+one: section 7 makes that cheap. An engine that advertises INFO `think_soft=1` does the close in its own decode
+instead and gets the stop tables with the request (6.4); the server's close is then not used.
 
-### 6.4 think_soft (later, only with a server change)
+### 6.4 think_soft: the engine's own soft close
 
-`think_soft=<n> think_stop=<ids> think_weak=<ids> think_dig=<ids>` (server.py:1605-1607, 661-683): after n reasoning
+`think_soft=<n> think_stop=<ids> think_weak=<ids> think_dig=<ids>` (server.py:1683-1685, 661-683): after n reasoning
 tokens close at the next token that ends a sentence or a line: one in `think_stop`, or one in `think_weak` when the
-token before it is not in `think_dig`; `think_budget` stays the hard limit. Today the server sends it only for the
-DeepSeek template (server.py:5326-5332), so qwen4moe ignores it on day one (an unknown key).
+token before it is not in `think_dig`; `think_budget` stays the hard limit. Qwen4's template sends the keys with the
+stop tables when the engine says INFO `think_soft=1` (server.py:5446-5455); an engine that does not say so gets no
+tables, and the server closes the reasoning itself (6.3).
+
+The close is the WRAP branch of the decode (5.1): the boundary token is written, `think_end` is the next token
+(forced: no sampling, no bias or penalty), the answer goes on in the same request, and nothing more is forced once
+the reasoning is closed. Without `think_end` the tables force nothing. The token before the first written one is
+the prompt's last: a request restarted inside the reasoning (a PAUSE slice, the loop guard, a fair slice: 7.2) has
+that predecessor in its prompt, and the server sends the tables again with `think_soft` lowered by what it kept.
+An id outside the vocabulary, or `think_soft` not a whole number `>= 0`: ERR.
 
 ## 7. The conversation cache
 
@@ -932,7 +942,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 `--parallel` with `multi=` (3.4); the server's draft ids for `--drafting auto` (8.1); the GPU path: VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
 `reserve_short`, `arena_mib`, END (9.3, 1.6); vision: MMI1 GENI with `INFO vision=qwen4moe` and the geometry keys
-(3.3); kept conversations with pictures (7.3); `think_soft` (6.4);
+(3.3); kept conversations with pictures (7.3);
 `cvec=`, `ablate=`; the tune key `cpu_threads`. Server-side work these need is
 listed in this step's issues (web/monitor.js and settings.js entries, REPORT_LINES, models.py's trained context and
 CONTEXT_TESTED and a qwen4moe branch in its `apply()` instead of GLM's flags, the server's stop ids and `ignore_eos`

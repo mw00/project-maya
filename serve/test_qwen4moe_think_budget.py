@@ -129,7 +129,8 @@ class SoftCloseEngine(MockEngine):
     each call: the reasoning is written until think_soft tokens, then closed after the next token in think_stop, or in
     think_weak when the token before it is not in think_dig; think_budget forces think_end as token N + 1.  A prompt
     that ends with </think> (the server closed the thinking) gets the answer only.  `soft=True`: an engine that says
-    so (INFO think_soft=1); `soft=False`: maya-qwen4moe today, which ignores think_soft (PROTOCOL.md 6.4: later)."""
+    so (INFO think_soft=1, as maya-qwen4moe does); `soft=False`: an engine that does not, which the server closes
+    itself."""
 
     def __init__(self, tok, reasoning, answer, soft=True):
         super().__init__(tok, answer)
@@ -422,9 +423,8 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual((msg["content"], finish), ("Done.", "stop"))
 
     def test_an_engine_without_the_soft_close_gets_the_servers(self):
-        """maya-qwen4moe today (no INFO think_soft: the key is "later", PROTOCOL.md 6.4): no stop tables for it, and
-        the server closes the thinking itself at the first sentence end past the soft budget - never the hard budget's
-        cut in mid-sentence."""
+        """An engine that does not say INFO think_soft=1: no stop tables for it, and the server closes the thinking
+        itself at the first sentence end past the soft budget - never the hard budget's cut in mid-sentence."""
         engine = SoftCloseEngine(self.tok, REASONING, "Done.", soft=False)
         msg, finish, ids = ask(self.service(engine), question("high"))
         self.assertEqual(engine.lines[0], f"GEN 8192 think_budget={SOFT + server.THINK_GRACE} think_end={self.end} "
@@ -468,10 +468,23 @@ class ThinkingBudget(unittest.TestCase):
         self.assertTrue(msg["reasoning_content"].endswith("above it."), msg["reasoning_content"][-40:])
         self.assertEqual((msg["content"], finish), ("Done.", "stop"))
 
+    def test_a_small_max_tokens_keeps_the_answers_reserve(self):
+        """max_tokens at THINK_TINY_LIMIT or less lowers the budget to leave the answer its reserve
+        (lowered_think_budget: MAYA_GLM_THINK_RESERVE, 1024); the reasoning then closes at that hard budget, so no
+        think_soft and no tables go with it."""
+        engine = SoftCloseEngine(self.tok, REASONING, "Done.")
+        svc = self.service(engine)
+        msg, finish, _ = ask(svc, question("high", max_tokens=64))
+        reserve = max(64 // 4, min(1024, 64 // 2))
+        self.assertEqual(engine.lines[0], f"GEN 64 think_budget={64 - reserve - 1} think_end={self.end} "
+                                         f"think_end_also={self.call}")
+        self.assertNotIn("think_soft", engine.lines[0])
+        self.assertEqual((msg["content"], finish), ("Done.", "stop"))
+
     def test_only_qwen4_with_the_tables_and_an_engine_that_says_so(self):
         stops, says = {"_think_stops": " think_stop=1 think_weak=2 think_dig=3"}, {"think_soft": 1}
         self.assertTrue(qwen4moe_chat.engine_closes_thinking(qwen4(), stops, says))
-        self.assertFalse(qwen4moe_chat.engine_closes_thinking(qwen4(), stops))         # (maya-qwen4moe today)
+        self.assertFalse(qwen4moe_chat.engine_closes_thinking(qwen4(), stops))         # (an engine that does not say so)
         self.assertFalse(qwen4moe_chat.engine_closes_thinking(qwen4(), stops, {"think_soft": 0}))
         self.assertFalse(qwen4moe_chat.engine_closes_thinking(qwen4(), {"_think_stops": ""}, says))
         self.assertFalse(qwen4moe_chat.engine_closes_thinking(qwen4(), None, says))

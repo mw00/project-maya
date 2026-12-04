@@ -437,7 +437,7 @@ void test_start() {
         }
     }
     for (const char * k : {"engine", "engine_kind", "arch", "context", "kv", "experts", "expert_slots", "ram_slots",
-                           "vision", "spec", "mtp", "cpu_threads", "logit_bias", "logprobs", "eos"}) {
+                           "vision", "spec", "mtp", "cpu_threads", "logit_bias", "logprobs", "eos", "think_soft"}) {
         CHECKF(info.count(k), "INFO lacks %s", k);
     }
     for (const char * k : {"model", "model_label", "max_context", "images", "maya_version", "trained_context", "dspark",
@@ -453,6 +453,7 @@ void test_start() {
     CHECK(info["experts"] == "320" && info["expert_slots"] == "0" && info["ram_slots"] == "320");
     CHECK(info["vision"] == "none" && info["spec"] == "off" && info["mtp"] == "0");
     CHECK(info["cpu_threads"] == "3" && info["logit_bias"] == "1" && info["logprobs"] == "20");
+    CHECK(info["think_soft"] == "1");
     CHECKF(info["eos"] == "1,2", "eos=%s", info["eos"].c_str());
     bool up = false;
     for (const auto & l : e.plog.all()) {
@@ -551,8 +552,7 @@ void test_greedy() {
     check_answer(t0, p.size(), 16, {END_A, END_B}, "temperature=0");
     CHECK(t0.T == head(ref, 16));
     reply unk = e.ask(gen_line(16, p, std::string(NO_END) + " zz_later=1 zz_list=1,2;3:4 spec=1 pcie_frac=0.5 "
-                                                            "read_chunks=2 marks=8,16 tail=24 shared=4 cvec=1 rid=7 "
-                                                            "think_soft=5 think_stop=1,2"));
+                                                            "read_chunks=2 marks=8,16 tail=24 shared=4 cvec=1 rid=7"));
     check_answer(unk, p.size(), 16, {END_A, END_B}, "unknown keys");
     CHECK(unk.T == head(ref, 16));
     CHECK(e.serve_lines() == 5);
@@ -1150,6 +1150,104 @@ void test_think() {
     }
 }
 
+// PROTOCOL.md 6.4: think_soft=N with the stop tables - past the soft budget, the token after the first boundary is
+// think_end (and the answer goes on); think_budget stays the hard limit
+void test_think_soft() {
+    auto ban = no_end();
+    ban[THINK] = -100.0f;  // (the model never closes the reasoning by itself here)
+
+    // a token in think_stop past think_soft: </think> is the next token, and the answer runs on
+    {
+        engine      e;
+        const ids_t p = prompt_of(41, 10);
+        const ids_t g = q4test::fake_greedy(p, V, 14, ban);
+        const size_t k = 5;  // the 6th token is the boundary: think_soft=6 counts it
+        reply       r = e.ask(gen_line(14, p, "logit_bias=1:-100,2:-100,3:-100 think_budget=14 think_end=3 "
+                                             "think_soft=6 think_stop=" + std::to_string(g[k])));
+        check_answer(r, p.size(), 14, {END_A, END_B}, "the soft close");
+        CHECK(r.finish() == "length" && r.T.size() == 14);
+        CHECK(head(r.T, k + 1) == head(g, k + 1));  // (the boundary itself is written)
+        CHECK(r.T[k + 1] == THINK);
+        CHECK(ids_t(r.T.begin() + (ptrdiff_t) k + 2, r.T.end()) ==
+              q4test::fake_greedy(cat(p, head(r.T, k + 2)), V, (int) (14 - k - 2), ban));
+    }
+
+    // think_weak closes only when the token before it is not in think_dig: here it is (no close at k), then
+    // think_stop at a later token does close it
+    {
+        engine        e;
+        const ids_t   p = prompt_of(43, 10);
+        const ids_t   g = q4test::fake_greedy(p, V, 18, ban);
+        const size_t  k = 6;
+        size_t        m = k + 1;  // a later token that occurs once from k + 1 on, so no earlier position matches
+        while (m < g.size() && (g[m] == g[k] ||
+                                std::find(g.begin() + (ptrdiff_t) k + 1, g.begin() + (ptrdiff_t) m, g[m]) !=
+                                    g.begin() + (ptrdiff_t) m)) {
+            ++m;
+        }
+        CHECK(m < g.size());
+        if (m < g.size()) {
+            reply r = e.ask(gen_line(18, p, "logit_bias=1:-100,2:-100,3:-100 think_budget=18 think_end=3 "
+                                             "think_soft=7 think_weak=" + std::to_string(g[k]) +
+                                             " think_dig=" + std::to_string(g[k - 1]) +
+                                             " think_stop=" + std::to_string(g[m])));
+            check_answer(r, p.size(), 18, {END_A, END_B}, "weak after dig");
+            CHECK(head(r.T, m + 1) == head(g, m + 1));  // (no close at g[k]: the token before it ends in a digit)
+            CHECK(r.T[m + 1] == THINK);
+        }
+    }
+
+    // the same weak token closes when the token before it is not in think_dig
+    {
+        engine        e;
+        const ids_t   p = prompt_of(47, 10);
+        const ids_t   g = q4test::fake_greedy(p, V, 12, ban);
+        const size_t  k = 6;
+        reply r = e.ask(gen_line(12, p, "logit_bias=1:-100,2:-100,3:-100 think_budget=12 think_end=3 "
+                                         "think_soft=7 think_weak=" + std::to_string(g[k])));
+        check_answer(r, p.size(), 12, {END_A, END_B}, "a bare weak boundary");
+        CHECK(head(r.T, k + 1) == head(g, k + 1) && r.T[k + 1] == THINK);
+    }
+
+    // the token before the first written one is the prompt's last (a request restarted inside the reasoning has its
+    // predecessor there): a weak boundary that opens the answer closes only when that id is not in think_dig
+    {
+        engine        e;
+        const ids_t   p    = prompt_of(61, 10);
+        const int32_t w    = 5;  // (starts=: the answer's first written token is the bare weak boundary)
+        const std::string keys = "logit_bias=1:-100,2:-100,3:-100 think_budget=6 think_end=3 think_soft=1 "
+                                 "think_weak=" + std::to_string(w) + " starts=" + std::to_string(w);
+        reply open = e.ask(gen_line(6, p, keys + " think_dig=" + std::to_string(p.back())));
+        CHECK(!open.T.empty() && open.T[0] == w);
+        CHECK(open.T.size() > 1 && open.T[1] != THINK);  // (the prompt's last token, before the boundary, is in think_dig)
+        CHECK(open.T == cat(ids_t{w}, q4test::fake_greedy(cat(p, ids_t{w}), V, 5, ban)));
+        reply shut = e.ask(gen_line(6, p, keys));  // (nothing before the boundary in think_dig: it closes)
+        CHECK(!shut.T.empty() && shut.T[0] == w);
+        CHECK(shut.T.size() > 1 && shut.T[1] == THINK);
+    }
+
+    // think_budget stays the hard limit: with both, the budget's close comes first and the tables change nothing
+    {
+        engine      e;
+        const ids_t p    = prompt_of(53, 10);
+        const ids_t g    = q4test::fake_greedy(p, V, 10, ban);
+        const std::string base = "logit_bias=1:-100,2:-100,3:-100 think_budget=2 think_end=3";
+        reply       a = e.ask(gen_line(8, p, base));
+        reply       b = e.ask(gen_line(8, p, std::string(base) + " think_soft=1 think_stop=" + std::to_string(g[5]) +
+                                                    " think_weak=" + std::to_string(g[6])));
+        CHECK(a.T == b.T && b.T.size() > 2 && b.T[2] == THINK);
+    }
+
+    // without think_end (no reasoning is open) the tables force nothing
+    {
+        engine      e;
+        const ids_t p = prompt_of(59, 10);
+        reply       r = e.ask(gen_line(8, p, "logit_bias=1:-100,2:-100,3:-100 think_soft=1 think_stop=" +
+                                           std::to_string(p[0])));
+        CHECK(r.T == q4test::fake_greedy(p, V, 8, ban));
+    }
+}
+
 // The reader ends at QUIT and at the end of input, so the test cannot see the line applied as it sees a STOP (the
 // reader never blocks for more): it gives the reader 200 ms once it has taken the line, then lets the engine go on
 // (slowly: 2 ms a step), and asks for an early cancel rather than for the exact next step.
@@ -1272,6 +1370,12 @@ void test_refusals() {
         {"GEN 4 logit_bias=5:nan 5,5", 2, "logit_bias nan"},
         {"GEN 4 think_end=" + v + " 5,5", 2, "think_end outside the vocabulary"},
         {"GEN 4 think_budget=x think_end=3 5,5", 2, "think_budget=x"},
+        {"GEN 4 think_soft=-1 5,5", 2, "think_soft=-1"},
+        {"GEN 4 think_soft=x 5,5", 2, "think_soft=x"},
+        {"GEN 4 think_stop=1,x 5,5", 2, "think_stop not ids"},
+        {"GEN 4 think_stop=" + v + " 5,5", 2, "think_stop outside the vocabulary"},
+        {"GEN 4 think_weak=-5 5,5", 2, "think_weak=-5"},
+        {"GEN 4 think_dig=1.5 5,5", 2, "think_dig=1.5"},
         {"GEN 4 logprobs=21 5,5", 2, "logprobs=21"},
         {"GEN 4 foo 5,5", 2, "a field that is not key=value"},
         {"GEN 4 =1 5,5", 2, "an empty key"},
@@ -2282,7 +2386,7 @@ int main() {
         {"start", test_start},          {"greedy", test_greedy},       {"end ids", test_end_ids},
         {"sampling", test_sampling},    {"logprobs", test_logprobs},   {"cache", test_cache},
         {"cache limits", test_cache_limits}, {"cache bytes", test_cache_bytes}, {"long prompt", test_long_prompt},
-        {"stop", test_stop},            {"think", test_think},
+        {"stop", test_stop},            {"think", test_think},         {"think soft", test_think_soft},
         {"quit and eof", test_quit_and_eof}, {"refusals", test_refusals}, {"failures", test_failures},
         {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},
         {"cpu backend", test_cpu_backend}, {"watchdog", test_watchdog},

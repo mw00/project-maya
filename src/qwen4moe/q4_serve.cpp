@@ -254,6 +254,10 @@ struct gen_req {
     int64_t              think_budget = -1;  // -1: none
     int32_t              think_end    = -1;  // -1: none
     int32_t              think_also   = -1;  // think_end_also: another id that ends the reasoning (-1: none)
+    int64_t              think_soft   = -1;  // -1: none; the soft close (6.4): a boundary token past it ends it
+    std::vector<int32_t> think_stop;         // the soft close's tables (6.4), ascending: a sentence's or line's end,
+    std::vector<int32_t> think_weak;         // a bare . ! ? (only when the token before is not in think_dig),
+    std::vector<int32_t> think_dig;          // and the tokens that end in a digit or a dot
     std::vector<int32_t> stop_ids;
     int32_t              logprobs = -1;      // -1: no LP lines
     convo_marks          marks;              // marks= tail= shared= (7.4)
@@ -271,12 +275,21 @@ struct gen_req {
         think_budget = -1;
         think_end    = -1;
         think_also   = -1;
+        think_soft   = -1;
+        think_stop.clear();
+        think_weak.clear();
+        think_dig.clear();
         stop_ids.clear();
         logprobs = -1;
         marks    = convo_marks();
         starts.clear();
     }
 };
+
+// One of a sorted id list (the soft close's tables, 6.4).
+bool in_table(const std::vector<int32_t> & ids, int32_t id) {
+    return !ids.empty() && std::binary_search(ids.begin(), ids.end(), id);
+}
 
 // Parses a GEN / GENI line into r. Returns "" or the reason it is refused (one sentence for the ERR line).
 std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_max, const draft_params & draft,
@@ -394,6 +407,28 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad(strf("a token id of the vocabulary (0..%u) is needed", n_vocab - 1).c_str());
             }
             r.think_also = (int32_t) v;
+        } else if (k == "think_soft") {  // the soft close (6.4): a sentence's or line's end past it closes the reasoning
+            if (!wide() || v < 0) {
+                return bad("a whole number >= 0 is needed");
+            }
+            r.think_soft = v;
+        } else if (k == "think_stop" || k == "think_weak" || k == "think_dig") {
+            // the soft close's tables (6.4), ids of the vocabulary (an empty table: none)
+            std::vector<int32_t> & ids = k == "think_stop" ? r.think_stop : k == "think_weak" ? r.think_weak : r.think_dig;
+            ids.clear();
+            if (!val.empty()) {
+                std::string e2;
+                if (!to_ids(val.data(), val.data() + val.size(), ids, e2)) {
+                    return bad(e2.c_str());
+                }
+                for (int32_t id : ids) {
+                    if (id < 0 || (uint32_t) id >= n_vocab) {
+                        return bad(strf("the id %d is outside the vocabulary (0..%u)", id, n_vocab - 1).c_str());
+                    }
+                }
+                std::sort(ids.begin(), ids.end());
+                ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            }
         } else if (k == "logprobs") {
             if (logprobs_max <= 0) {
                 return bad("this engine writes no LP lines (no INFO logprobs)");
@@ -659,9 +694,10 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads)));
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=none spec=%s mtp=%d lookup=%d "
-                         "logit_bias=1 starts=1", (unsigned long long) bi.experts_total,
-                         (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
-                         token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
+                         "logit_bias=1 starts=1 think_soft=1",
+                         (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
+                         (unsigned long long) bi.experts_ram, token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0,
+                         opt.draft.lookup ? 1 : 0);
     if (opt.mtp || opt.draft.lookup) {
         l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
     }
@@ -1313,6 +1349,16 @@ struct serve_session::impl {
                     std::vector<int32_t> live = cv.live();  // what the sequence holds; the decoder keeps it true
                     st_written.clear();
                     st_on = !r.starts.empty();
+                    // the soft close (6.4): past think_soft, a boundary token (one in think_stop, or one in think_weak
+                    // when the token before it is not in think_dig) closes the reasoning with think_end at the next
+                    // step, as WRAP does; the decoder forces that token (no sampler call, no draw) and think_prev is
+                    // the weak table's token before it
+                    bool    think_open    = r.think_end >= 0;
+                    bool    soft_close    = false;
+                    // the weak table's "token before it": the last prompt token, since a request restarted inside the
+                    // reasoning (a PAUSE slice, the loop guard, a fair slice) has that predecessor in the prompt
+                    int32_t think_prev    = live.empty() ? -1 : live.back();
+                    int64_t think_written = 0;
                     decode_setup ds;
                     ds.be           = &be;
                     ds.seq          = seq;
@@ -1333,11 +1379,21 @@ struct serve_session::impl {
                         stopped_by = halted(idx);
                         return stopped_by != halt::none || out_broken ? 1 : 0;
                     };
-                    ds.wrap = [&]() { return ch->wrap_at.load() == idx; };
+                    ds.wrap = [&]() { return soft_close || ch->wrap_at.load() == idx; };
                     ds.shape = [&](const float * row) -> const float * {
                         return st_on ? starts_mask(r, row) : row;
                     };
                     ds.wrote = [&](int32_t tok) {
+                        ++think_written;
+                        if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
+                            think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
+                            soft_close = false;
+                        } else if (think_open && r.think_soft >= 0 && think_written >= r.think_soft &&
+                                   (in_table(r.think_stop, tok) ||
+                                    (in_table(r.think_weak, tok) && !in_table(r.think_dig, think_prev)))) {
+                            soft_close = true;  // (6.4: past the soft budget, a sentence's or line's end closes it)
+                        }
+                        think_prev = tok;
                         if (st_on) {
                             st_written.push_back(tok);
                         }

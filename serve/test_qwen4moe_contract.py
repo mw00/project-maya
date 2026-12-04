@@ -769,6 +769,29 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertIn(e, got["T"][:5], f"think_budget=4 did not force {e}: {got['T']}")
         self.assertEqual(r["finish"], "length", "the forced think_end ended the request")
 
+    def test_16b_think_soft(self):
+        """11.16b [D10] INFO think_soft=1, and GEN think_soft with think_stop: </think> is the token after the first
+        boundary written past the soft budget, and the answer goes on."""
+        e = self.v.think_end
+        self.assertEqual(self.info.get("think_soft"), "1", f"INFO does not say think_soft=1: {self.info}")
+        if e is None:
+            self.skipTest("the vocabulary has no </think>")
+        ref = self.reference()
+        if e in ref[:6]:
+            self.skipTest("the model writes </think> itself among its first tokens")
+        k = 4
+        if k >= len(ref) or ref[k] in self.v.end or ref[k] == e:
+            self.skipTest("the reference answer has no ordinary 5th token")
+        t = ref[k]
+        n = len(ref) + 2
+        got = self.gen(n, self.keys(f"think_budget=100000 think_end={e} think_soft={k + 1} think_stop={t}"))
+        r = self.check(got, self.prompt, n)
+        toks = got["T"]
+        self.assertEqual(toks[:k + 1], ref[:k + 1], "the tokens before the boundary are not the model's own")
+        self.assertEqual(toks[k + 1], e, f"think_soft={k + 1} with think_stop={t} did not close after it: "
+                                          f"{toks[k:k + 4]}")
+        self.assertEqual(r["finish"], "length", "the soft close ended the request")
+
     def test_17_wrap(self):
         """11.17 [D10, D9] WRAP after the second token: think_end at the next step, and the answer runs on (STOPped
         here 3 tokens past it); without think_end WRAP changes nothing."""

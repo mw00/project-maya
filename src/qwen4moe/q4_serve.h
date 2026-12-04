@@ -20,7 +20,8 @@
 // `length` at max_new, `cancel` after STOP / PAUSE / QUIT / the end of input or an error. A refused or failed request
 // writes `ERR <message>` and its DONE in one flush.
 //   Keys: temperature top_p top_k min_p seed penalty_repeat penalty_freq penalty_present penalty_last_n logit_bias
-//   (sampling: q4_sampler.h), think_budget think_end (6.2), logprobs (LP lines, 4.5), and stop_ids=<id,...>, an
+//   (sampling: q4_sampler.h), think_budget think_end think_end_also (6.2), think_soft think_stop think_weak think_dig
+//   (6.4), logprobs (LP lines, 4.5), and stop_ids=<id,...>, an
 //   engine extension that adds end ids for one request (the server sends none), and marks=<p>,... tail=<n>
 //   shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
 //   whose value does not parse refuses the request (4.9), as do a real number that is not finite once it is a float
@@ -31,6 +32,9 @@
 //   The thinking budget: with think_end=E (the prompt ends inside the reasoning), think_budget=N writes E as token
 //   N + 1 when the first N did not hold it, and WRAP writes E as the next token; E is then fed like any token and the
 //   answer goes on. Forced tokens skip the sampler (no bias, no penalty, no draw) but count as tokens.
+//   The soft close (6.4): think_soft=N with the tables closes the reasoning with E as the token after the first
+//   boundary it writes from token N on - one in think_stop, or one in think_weak when the token before it is not in
+//   think_dig; think_budget stays the hard limit. INFO think_soft=1 says so.
 //
 // THE CONVERSATION CACHE (7), in q4_convo.h. One backend sequence holds the last request's prompt and what it wrote
 // (the last written token not read). Restore points (each the uncuttable part, fixed in size) are planned before a

@@ -450,6 +450,16 @@ class Request:
             self.think_budget = int(k["think_budget"])
         self.think_end = token_id("think_end", k["think_end"], n_vocab) if "think_end" in k else None
         self.think_also = token_id("think_end_also", k["think_end_also"], n_vocab) if "think_end_also" in k else None
+        # the soft close (PROTOCOL.md 6.4): a boundary past think_soft closes the reasoning there
+        self.think_soft = None
+        if "think_soft" in k:
+            v = integer("think_soft", k["think_soft"])
+            if v < 0:
+                raise Refused(f"think_soft={k['think_soft']} is below 0")
+            self.think_soft = v
+        self.think_stop, self.think_weak, self.think_dig = (
+            {token_id(name, x, n_vocab) for x in k[name].split(",") if x} if k.get(name) else set()
+            for name in ("think_stop", "think_weak", "think_dig"))
         self.stop_ids = set()
         if k.get("stop_ids"):
             self.stop_ids = {token_id("stop_ids", x, n_vocab) for x in k["stop_ids"].split(",")}
@@ -702,14 +712,17 @@ class Engine:
         if script is None and self.echo:
             script = self.echoed(ids, ids[-1:] == [self.by_text.get("<think>")])
         thinking = req.think_end is not None
+        soft_close = False                             # (a boundary written past think_soft: think_end is next, 6.4)
+        # (the weak table's rule: the token before it; a resumed request's predecessor is the prompt's last)
+        prev = ids[-1] if ids else None
         k = 0                                          # where in the script
         while len(written) < req.max_new:
             if req.flags & ENDING:
                 return "cancel"
             history = ids + written
             logits = self.penalized(self.row(history), req, history)
-            forced = thinking and ("WRAP" in req.flags or (req.think_budget is not None and
-                                                           len(written) >= req.think_budget))
+            forced = thinking and ("WRAP" in req.flags or soft_close or
+                                   (req.think_budget is not None and len(written) >= req.think_budget))
             if forced:
                 tok = req.think_end
                 if script is not None and req.think_end in script[k:]:
@@ -729,6 +742,10 @@ class Engine:
                     return "banned"
             if tok == req.think_end or (req.think_also is not None and tok == req.think_also):
                 thinking = False                       # (think_end_also ends the reasoning too: PROTOCOL.md 6.2)
+            elif thinking and req.think_soft is not None and len(written) + 1 >= req.think_soft and (
+                    tok in req.think_stop or (tok in req.think_weak and prev not in req.think_dig)):
+                soft_close = True                      # (6.4: the boundary is written; think_end comes next)
+            prev = tok
             out = [f"T {tok}"]
             if req.logprobs is not None:
                 out.append(self.lp_line(tok, logits, req.logprobs))
@@ -965,7 +982,7 @@ def main(argv: list[str]) -> int:
     info = {"engine": VERSION, "engine_kind": "qwen4moe", "arch": arch, "context": opt.context, "kv": opt.kv,
             "experts": n_moe * experts, "expert_slots": 0, "ram_slots": n_moe * experts, "vision": "none",
             "spec": "off", "mtp": 0, "lookup": 0, "cpu_threads": opt.cpu_threads or threads, "logit_bias": 1,
-            "logprobs": LOGPROBS_MAX, "eos": ",".join(map(str, shown)) or ""}
+            "logprobs": LOGPROBS_MAX, "think_soft": 1, "eos": ",".join(map(str, shown)) or ""}
     log(f"{NAME}: session is up (serve, context {opt.context})")
     out(["INFO " + " ".join(f"{k}={v}" for k, v in info.items() if v != ""), f"READY {opt.context} stop pause"])
     serve = Serve(engine)
