@@ -175,7 +175,8 @@ The kernel sources build unchanged with the Windows compilers; only the build dr
 ### 1.5 What `cmake/qwen4moe.cmake` needs (another role's file; listed, not edited)
 
 1. The comment on `MAYA_ENABLE_HIP` names `src/qwen4moe/gpu/q4_hip.h`; the header is `q4_gpu.h`.
-2. Kernel flags: CUDA `--fmad=false -Werror all-warnings`; HIP `-ffp-contract=off`; SYCL the block of
+2. Kernel flags: CUDA `--fmad=false -Werror all-warnings`; HIP `-ffp-contract=off`; `-Wdouble-promotion` for HIP,
+   SYCL and the CUDA host compiler, as the gate has it (1.2); SYCL the block of
    `tools/qwen4/SYCL_TOOLCHAIN.md` (host `-fno-fast-math -ffp-contract=off`, link `-foffload-fp32-prec-div
    -foffload-fp32-prec-sqrt`), and `Q4_SYCL_TARGETS` (default `spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10`).
 3. Default architectures: CUDA `70;75;80;86;89;90`, plus `100;120` when the toolkit is 12.8 or newer (and without 70
@@ -887,17 +888,17 @@ Spec: `ggml_lightning_indexer` with every head weight `1/sqrt(idim)` (`qwen4exp.
 `max(q_h·k, 0)·w[h]` + mask (`ops.cpp:12794-12797`); a pool is visible to a token when it ends at or before it,
 `nv = min(pools, (rank + 1)/kp)` (`hidx.cpp:937-954`).
 
-4.8.6 Top-k `q4k_qsa_topk<NT = 512>` (`:1272-1299`): grid `(Ta)` per sub-batch, LDS 16 KB. `n_top = min(kpool_pad(n_pools),
-top_k/kp)` (`kpool_pad`, `:226`). Radix select on the order-preserving 32-bit key of the score (two passes of 11 bits
-and one of 10), ties broken by ascending pool index (a total order; the reference's `std::partial_sort` plus the swap
-of the first two has no defined tie order). Keep the valid pools (index < n_pools, score > −inf), sort them ascending
-(bitonic in LDS), write `pools [T][n_top]`, `n_sel [T]`, and the tail length `(n0 + t + 1) % kp`. Bar: S against
-`indexer_top_k`/`indexer_sel`; on q4tiny-sparse (2 of up to 150 pools picked) every step is checked. Spec:
-`n_top = min(n_pool, top_k/kp)` with `n_pool` the padded count (`qwen4exp.cpp:832`, `:885-887`); `ggml_top_k` is
-`std::partial_sort` by score then a swap of the first two, "order not important" (`ops.cpp:8939-8948`); the kept
-cells are the picked live pools' cells plus the tail (`:892-955`, `ggml_top_k_mask`, `ops.cpp:11871`), the tail
-being the last `(rank + 1) % kp` cells of the token's own unfinished pool (`hidx.cpp:977-996`), so a token keeps
-at most `n_sel = kp·n_top + kp − 1` cells (`qwen4exp.cpp:804`).
+4.8.6 Top-k `q4k_qsa_topk<NT = 512>` (`:1272-1299`): grid `(Ta)` per sub-batch, LDS 16 KB. `n_top =
+min(kpool_pad(n_pools), top_k/kp)` (`kpool_pad`, `:226`). Radix select on the order-preserving 32-bit key of the score
+(two passes of 11 bits and one of 10), ties broken by ascending pool index (a total order; the reference's
+`std::partial_sort` plus the swap of the first two has no defined tie order). Keep the valid pools (index < n_pools,
+score > −inf), sort them ascending (bitonic in LDS), write `pools [T][n_top]`, `n_sel [T]`, and the tail length `(n0 + t
++ 1) % kp`. Bar: S against `indexer_top_k`/`indexer_sel`; on q4tiny-sparse (2 of up to 150 pools picked) every step is
+checked. Spec: `n_top = min(n_pool, top_k/kp)` with `n_pool` the padded count (`qwen4exp.cpp:832`, `:885-887`);
+`ggml_top_k` is `std::partial_sort` by score then a swap of the first two, "order not important" (`ops.cpp:8939-8948`);
+the kept cells are the picked live pools' cells plus the tail (`:892-955`, `ggml_top_k_mask`, `ops.cpp:11871`), the tail
+being the last `(rank + 1) % kp` cells of the token's own unfinished pool (`hidx.cpp:977-996`), so a token keeps at most
+`n_sel = kp·n_top + kp − 1` cells (`qwen4exp.cpp:804`).
 
 4.8.7 Attention `q4k_attn<NT = 256>` (`:1391-1438`), decode and prefill alike, per sub-batch of at most Ta = 32
 tokens: kept cells of token t are the cells of its selected pools in ascending order, then its tail (`:1281-1297`);
@@ -1081,9 +1082,9 @@ for each layer il:
   [PLE layer]  mm key, mm value, norm ×2, ple_gate, norm, ple_conv                          :899
   hc_mix(attn): norm, mm(di/down) [, mm(inj)], hc_up_mix                                     :748
   GDN:   mm qkvz, mm ba, gdn_conv, gdn_prep, gdn_scan (or gdn_wy), gdn_out, mm ssm_out        :985
-  QSA:   mm q, mm k, mm v, attn_prep, mm idx_k, qsa_pool, mm idx_q, norm(+rope), qsa_score,
-         qsa_topk, attn, attn_merge, mm wo                                                   :1165
-  dense: mm q, mm k, mm v, attn_prep, attn (mask), attn_merge, mm wo
+  QSA:   mm q, mm k, mm v, attn_prep, mm idx_k, qsa_pool, mm idx_q, norm(+rope),
+         per 32-token sub-batch: qsa_score, qsa_topk, attn, attn_merge; mm wo                 :1165
+  dense: mm q, mm k, mm v, attn_prep, per 32-token sub-batch: attn (mask), attn_merge; mm wo
   hc_combine                                                                                 :827
   hc_mix(ffn); mm router, mm shexp gate, router, mm shexp up/gate, swiglu, mm shexp down,
          moe_up, moe_down (+ CPU lane, 6.2); hc_combine                                      :1458
@@ -1148,27 +1149,53 @@ entry points:  gpu/q4g_X.cu (CUDA, HIP, emulation)      sycl/q4s_X.cpp (SYCL)
 ```cpp
 // gpu/q4g_gemv.cu: CUDA / HIP / emulation entry point and launcher (no vendor name: Q4G, Q4_LAUNCH)
 template <int NT, uint32_t TYPE, int TC>
-__global__ void q4k_gemv_entry(const q4a_mm a) {
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemv_entry(const q4a_mm a) {  // NT <= Q4_NT_MAX (512)
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_gemv<NT, TYPE, TC>(q4_item(), lds, a);
 }
 void q4g_gemv(q4g_stream_t s, const q4a_mm & a) {        // the switch over TYPE and TC is generated per family
     auto * k = &q4k_gemv_entry<256, T_Q4_K, 1>;
-    Q4_LAUNCH(k, dim3((a.w.n_out + 15) / 16), dim3(256), 0, s, a);
+    Q4_LAUNCH(k, dim3((a.w.n_out + 15) / 16), dim3(256), 0, s, a);  // exactly NT threads; LDS sized from NT only
+}
+void q4g_gemv_check() {                                  // at context creation (R4), every instance it launches
+    q4g_check_kernel(&q4k_gemv_entry<256, T_Q4_K, 1>, 256, "q4k_gemv<256, Q4_K, 1>");
 }
 
 // sycl/q4s_gemv.cpp: the same body under SYCL
 template <int NT, uint32_t TYPE, int TC>
+class q4s_k_gemv;                                        // the kernel's name: the context check looks it up
+template <int NT, uint32_t TYPE, int TC>
 void q4s_gemv(sycl::queue & q, const q4a_mm & a) {
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
-        h.parallel_for(q4s_range((a.w.n_out + 15) / 16, 1, 1, NT),
-                       [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(Q4_WARP)]] {
-                           q4k_gemv<NT, TYPE, TC>(q4_item(ndi), q4s_lds_ptr(lds), a);
-                       });
+        h.parallel_for<q4s_k_gemv<NT, TYPE, TC>>(q4s_range((a.w.n_out + 15) / 16, 1, 1, NT),
+                                                 [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
+                                                     q4k_gemv<NT, TYPE, TC>(q4_item(ndi), q4s_lds_ptr(lds), a);
+                                                 });
     });
 }
+void q4s_gemv_check(sycl::queue & q) {
+    q4s_check_kernel<q4s_k_gemv<256, T_Q4_K, 1>>(q, 256, "q4k_gemv<256, Q4_K, 1>");
+}
 ```
+
+What the entry points declare, and why (the self-test kernels of 1.2 follow this template):
+- `Q4_LAUNCH_BOUNDS(NT)` is `__launch_bounds__(NT)` on CUDA and HIP. Without it nvcc may give a kernel up to 255
+  registers, and a launch of NT threads then fails at run time ("too many resources requested for launch") once the
+  body needs more than the device's registers allow for NT; clang HIP assumes a 1024-wide work-group for every kernel
+  and caps the VGPRs to fit it (64 per lane on gfx906), so 256-thread tiles spill. With it, both compilers budget the
+  registers for NT.
+- `Q4S_KERNEL(NT)` (`sycl/q4_sycl.h`) is `[[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1,
+  1, NT), sycl::device_has()]]`: the sub-group width (`Q4_WARP` under SYCL); the work-group size IGC compiles the
+  kernel for (Xe2's large-GRF mode halves the threads per XVE, so a 1024-item group at sub-group 16 no longer fits,
+  while 512 should: issue 18); and no optional aspect, so any FP64 in the kernel is a compile error (1.2).
+- At context creation the backend calls `q4g_check_kernel` (`Q4G(FuncGetAttributes)`: `maxThreadsPerBlock` ≥ NT) or
+  `q4s_check_kernel` (`is_compatible`, then `kernel_device_specific::work_group_size` ≥ NT) for every instance it
+  will launch, and refuses the device with the kernel's name otherwise, instead of failing at the first launch.
+- Launch code never uses `Q4_WARP` (rule R6; the lint rejects it): it is a device-pass constant, and in a clang HIP
+  host pass it is only a placeholder (16, so a size computed from it by mistake is too large, not too small, while
+  the RDNA device passes use 32 and gfx9 64). Group-local sizes come from NT: `Q4_RED_FLOATS(NT)` = NT/16 floats is
+  the `red` scratch of `q4_block_sum16` and `q4_block_max` at every width.
 
 ### 5.2 Kernel rules
 
@@ -1180,14 +1207,14 @@ them.
 | R1 | A floating-point reduction whose order reaches a result uses the canonical orders of 5.3. Its structure depends only on the reduced length and compile-time constants of the kernel's specification: never on `Q4_WARP`, the device, a run-time tuning or the number of work-groups. |
 | R2 | A body takes `const q4_item & it` and passes it down. No `threadIdx`, `blockIdx`, `nd_item`, `__syncthreads`, `__shfl*` or vendor API in a body (lint). |
 | R3 | Group-local memory is the `lds` argument, carved with `q4_lds_take`, 16-byte aligned, at most `Q4_LDS_MAX` = 48 KiB per launch; no `__shared__` (lint). |
-| R4 | Work-groups are 1-D of NT threads, NT a compile-time multiple of 64 (so 16, 32 and 64 divide it), at most 1024; grids up to 3-D, `gy`, `gz` ≤ 65535. |
+| R4 | Work-groups are 1-D of NT threads, NT a compile-time multiple of 64 (so 16, 32 and 64 divide it), at most `Q4_NT_MAX` = 512; every entry point declares its NT (`Q4_LAUNCH_BOUNDS(NT)`, `Q4S_KERNEL(NT)`: lint), is launched with exactly NT, and is checked at context creation (`q4g_check_kernel`, `q4s_check_kernel`; 5.1); grids up to 3-D, `gy`, `gz` ≤ 65535. |
 | R5 | `q4_shfl*`, `q4_ballot` and the warp reductions are called by every lane of the sub-group (sub-group-uniform control flow); `q4_sync` by every thread of the group. |
-| R6 | Launch shapes never depend on the sub-group width; the host reads `q4_dev_info::warp` only to check the build. |
+| R6 | Launch shapes and group-local sizes never depend on the sub-group width: no `Q4_WARP` in launch code (`q4g_*.cu`, `q4s_*.cpp`, `q4a_*.h`: lint; in a clang HIP host pass it is a placeholder, 16, not the device's 32 or 64), and the `red` scratch of the block reductions is `Q4_RED_FLOATS(NT)` = NT/16 floats, enough at every width. The host reads `q4_dev_info::warp` only to check the build. |
 | R7 | No floating-point atomics on values that reach the logits; integer atomics for counters. |
 | R8 | FMAs are explicit (`q4_fma`); `a*b + c` is two roundings (nvcc `--fmad=false`, clang `-ffp-contract=off`, icpx `-fno-fast-math -ffp-contract=off`). Where the reference has `a*b + c`, the canonical path writes the same expression. |
 | R9 | Math through `q4_*` wrappers; canonical paths use `q4x_*` (5.4) for exp, log1p, sigmoid, silu, softplus. No `__expf`, `native_*`, `rsqrt` or other approximations on canonical paths. |
-| R10 | No `double` (Intel Arc has no FP64; lint), no `long`, no VLAs, no exceptions, RTTI, recursion, function pointers or `printf` in bodies. |
-| R11 | Activations FP32; FP16/BF16 only through `q4_f32_to_f16`, `q4_f16_to_f32`, `q4_f32_to_bf16`, `q4_bf16_to_f32` (round to nearest even, bit-identical with `q4::fp32_to_fp16` and friends). |
+| R10 | No FP64, explicit or implicit (Intel Arc has none; a kernel that uses it is rejected at submit on an A770): no `double` and no floating literal without the `f` suffix (`0.5` is a double) in GPU files (lint), `-Wdouble-promotion` in the HIP and SYCL compiles, `device_has()` on every SYCL kernel (1.2). No `long` (lint), no VLAs, no exceptions, RTTI, recursion, function pointers or `printf` in bodies. |
+| R11 | Activations FP32; FP16/BF16 only through `q4_f32_to_f16`, `q4_f16_to_f32`, `q4_f32_to_bf16`, `q4_bf16_to_f32` (round to nearest even), bit-identical with `q4::fp32_to_fp16` and `q4::fp32_to_bf16` for every input, NaN included: a NaN becomes `sign | 0x7e00` in F16 on every backend (the vendor conversions differ: CUDA's `__float2half_rn` gives 0x7fff, HIP's cast keeps payload bits), and BF16 keeps the top payload bits with the quiet bit set. |
 | R12 | Argument structs are plain (pointers, integers, floats, fixed arrays), passed by value, at most 4 KB. |
 | R13 | Every body compiles for CUDA, HIP wave32 and wave64, SYCL 16 and 32 and the emulation 16, 32, 64; a vendor fast path lives in its vendor file and has a canonical twin it is tested against. |
 
@@ -1196,7 +1223,8 @@ them.
 - `q4_sum16(it, v)`: butterfly over aligned groups of 16 lanes, XOR distances 8, 4, 2, 1; every lane of the group ends
   with `(((a0+a8)+(a4+a12))+((a2+a10)+(a6+a14))) + (((a1+a9)+(a5+a13))+((a3+a11)+(a7+a15)))` (IEEE addition commutes,
   so partner lanes agree bit for bit).
-- `q4_block_sum16<NT>(it, v, red)`: `q4_sum16`, group g writes `red[g]`, lane l of every group sums `red[l]`,
+- `q4_block_sum16<NT>(it, v, red)` (`red`: `Q4_RED_FLOATS(NT)` = NT/16 floats of group-local memory, as for
+  `q4_block_max`): `q4_sum16`, group g writes `red[g]`, lane l of every group sums `red[l]`,
   `red[l + 16]`, ... in ascending order, then `q4_sum16` again. NT is part of the specification of the kernel that
   uses it.
 - Canonical dot of length k (a sum is a dot with ones: `fma(a, 1, acc)` rounds like `acc + a`):
@@ -1256,7 +1284,8 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   dropped it).
 - HIP: the width comes from `__GFX9__` (64) or `__GFX10__`/`__GFX11__`/`__GFX12__` (32), not the deprecated
   `__AMDGCN_WAVEFRONT_SIZE__`; shuffles through `ds_bpermute`, ballots through `__builtin_amdgcn_ballot_w32/_w64`,
-  int8 dots through `sdot4` (gfx906, gfx908, gfx90a, gfx94x/950, gfx103x) and `sudot4` (gfx11, gfx12), the portable
+  int8 dots through `sdot4` (gfx906, gfx908, gfx90a, gfx94x/950, gfx1030 to gfx1036, gfx1033 included) and `sudot4`
+  (gfx11, gfx12), the portable
   code elsewhere (gfx101x, sm_60, SYCL, the emulation), all exact, so every path gives the same sums. RDNA builds
   are wave32; a `-mwavefrontsize64` build is refused by the probe. Newer HIP deprecates some host-allocation names
   (`hipHostMalloc`): `q4_gpu.h` silences the warning around its one call (to confirm on sun's ROCm 7.14).
@@ -1267,20 +1296,22 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 - `src/qwen4moe/sycl/q4_sycl.h` (exists): `q4_item` over `sycl::nd_item<3>` (dimension 2 is x), `q4s_range(gx, gy,
   gz, nt)` (CUDA's `<<<dim3(gx, gy, gz), nt>>>`), `q4s_lds_acc` (a `local_accessor<float4>`, so 16-byte aligned),
   `q4s_lds_size`, `q4s_lds_ptr`, `q4s_probe` (width and lane order). `Q4_SYCL_SG` is 16 by default (every Intel Xe GPU
-  has it; Xe2 has nothing narrower; Xe2's XMX shapes are for 16) or 32; every kernel pins
-  `[[sycl::reqd_sub_group_size(Q4_WARP)]]`.
+  has it; Xe2 has nothing narrower; Xe2's XMX shapes are for 16) or 32; every kernel carries `Q4S_KERNEL(NT)` (5.1:
+  the sub-group width, the work-group size NT and `device_has()`), and `q4s_check_kernel` checks it at context
+  creation.
 - `q4_gpu.h` maps the primitives onto SYCL 2020 group algorithms: `permute_group_by_xor`, `select_from_group`,
   `reduce_over_group` (the ballot as an OR of `1 << lane`, no extension needed), `group_barrier`, `sycl::` math,
   `sycl::atomic_ref`. No `dpct`, no `include/maya/sycl_compat` (lint).
 - Flags (tools/qwen4/SYCL_TOOLCHAIN.md): icpx defaults to `-fp-model=fast` (FTZ for the whole process, contraction,
   approximate sqrt), so builds pass `-fno-fast-math -ffp-contract=off` and link with `-foffload-fp32-prec-div
   -foffload-fp32-prec-sqrt` (without them 27 % of B580 quotients were off: plan section 4).
-- One body or two: `tools/qwen4/SYCL_TOOLCHAIN.md` recommends writing each kernel twice (CUDA/HIP, SYCL); the plan
-  (4.0, revised on 4 Dec) says each body is written once and is included from a `.cpp` for SYCL. This design follows
-  the plan, and the workspace verified it (the same bodies give the same bits under SYCL and the emulation). The
-  note's reasons hold for the fast paths (MMA, XMX, DPAS, ESIMD), which are vendor files here; its other points are
-  about SYCL for every vendor or a migration tool, which this design does not use. The "third dialect" is `q4_item`
-  and a dozen helpers.
+- One body or two: `tools/qwen4/SYCL_TOOLCHAIN.md` was written recommending each kernel twice (CUDA/HIP, SYCL); the
+  plan (4.0, revised on 4 Dec) says each body is written once and is included from a `.cpp` for SYCL, and the note
+  now says so in its status line. This design follows the plan, and the workspace verified it (the same bodies give
+  the same bits under SYCL and the emulation; the self-test kernels of 1.2 do it on every target). The note's
+  reasons hold for the fast paths (MMA, XMX, DPAS, ESIMD), which are vendor files here; its other points are about
+  SYCL for every vendor or a migration tool, which this design does not use. The "third dialect" is `q4_item` and a
+  dozen helpers.
 - AdaptiveCpp ignores `reqd_sub_group_size`: it is not a build compiler for the kernels.
 
 ## 6. Several GPUs, expert tiers, graphs, MTP
@@ -1319,8 +1350,9 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 
 - A decode step (T = 1, the same flags) is captured once and replayed: every kernel reads T, n0, the pool counts and
   the slot from the device copy of the record and launches a grid sized for the capacity, skipping work past the live
-  sizes (attention: `⌈(top_k + kp − 1)/64⌉` chunks per token for QSA, 33 for A35; dense layers loop over chunks inside
-  a fixed grid). Buffers come from arenas fixed at creation, so addresses do not move.
+  sizes (attention: `min(64, ⌈(top_k + kp − 1)/64⌉)` partial slots per token for QSA, 33 for A35, and 64 for dense
+  layers, whose slots loop over their chunks: 4.8.7). Buffers come from arenas fixed at creation, so addresses do not
+  move.
 - With every expert in VRAM a step is one graph. With a RAM tier the step is split into one graph per span between
   MoE layers (the host acts at each MoE layer, 6.2).
 - CUDA graphs via stream capture (CUDA 12.0), HIP graphs (HIP 5.7+). SYCL: eager on an in-order queue first; the
@@ -1356,8 +1388,9 @@ target, warnings as errors, the lint. CI runs the same targets in the vendors' c
   access, shared-memory races included). Dynamic shared memory is filled with `0xff` before each block, so a read of
   an unwritten slot gives NaN.
 - Checked: a lane that returns or reaches a barrier while its warp waits in a shuffle; a barrier after a thread of the
-  block returned; deadlock; block shape (1-D, a multiple of 64, at most 1024); more than 48 KiB of dynamic shared
-  memory. A violation fails the launch (`hipErrorLaunchFailure`) and `q4emu::last_message()` says why.
+  block returned; deadlock; block shape (1-D, a multiple of 64, at most `Q4_NT_MAX` = 512); more than 48 KiB of
+  dynamic shared memory. A violation fails the launch (`hipErrorLaunchFailure`) and `q4emu::last_message()` says why.
+  `hipFuncGetAttributes` reports 512 threads and 48 KiB, so `q4g_check_kernel` behaves as on a GPU.
 - Not modelled: timing, memory spaces (device pointers are host pointers), concurrency between queues, two shuffles
   in complementary branches matched with each other.
 - Why our own and not HIP-CPU (evaluated here): HIP-CPU (last commit `e112c935`, March 2024) has wave64 only (no 16
@@ -1406,12 +1439,13 @@ section 8).
 Each package owns its files; nobody else edits them. Shared headers change only through their owner: `q4_gpu.h`,
 `q4_gpu_emu.h`, `sycl/q4_sycl.h`, `q4_exact.h`, `q4_canon.h` (G0); `q4_dev.h`, `q4_dev_step.h`, `gpu/q4a_common.h`
 (G1); `gpu/q4a_mm.h` (G2). The argument structs shown in section 4 are fixed and only grow at the end; the other
-structs follow 4.14. Every package keeps the compile gate green and names its tests after itself. Order: G0 → G1, G2
+structs follow 4.14. Every package keeps the compile gate green, names its tests after itself, and checks its N bars
+on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 → G3, G5 → G4, G6 to G11 in parallel → G12.
 
 | Package | Owns (new unless marked) | Tests | Acceptance |
 | --- | --- | --- | --- |
-| G0 Foundation | exist: `gpu/q4_gpu.h`, `gpu/q4_gpu_emu.h`, `sycl/q4_sycl.h`, `tools/qwen4/gpu_toolchains.sh`, `gpu_compile_check.sh`, this document; new: `q4_exact.h`, `q4_canon.h`, `tests/qwen4moe/gpu/q4_test_util.h`, `tools/qwen4/gpu_emu_tests.sh` | `test_exact.cpp`; `gpu/test_layer.cpp` and `sycl/test_layer_sycl.cpp` (the proof kernels: reductions, dot, ballot, F16, int8, rule breaks) | `q4x_*` below 1 ulp on all 2^32 inputs, host = emulation bits; B at 16/32/64 and SYCL 16/32; rule breaks caught |
+| G0 Foundation | exist: `gpu/q4_gpu.h`, `gpu/q4_gpu_emu.h`, `sycl/q4_sycl.h`, the self-test kernels `gpu/q4k_selftest.h`, `gpu/q4g_selftest.cu`, `sycl/q4s_selftest.cpp`, `tools/qwen4/gpu_toolchains.sh`, `gpu_compile_check.sh`, this document; new: `q4_exact.h`, `q4_canon.h`, `tests/qwen4moe/gpu/q4_test_util.h`, `tools/qwen4/gpu_emu_tests.sh` | `test_exact.cpp`; `gpu/test_selftest.cpp` and `sycl/test_selftest_sycl.cpp` (the self-test kernels at NT 64 to 512 against a scalar model, the kernel checks, a 1024-thread launch refused); `gpu/test_layer.cpp` and `sycl/test_layer_sycl.cpp` (the proof kernels: reductions, dot, ballot, F16, int8, rule breaks) | `q4x_*` below 1 ulp on all 2^32 inputs, host = emulation bits; B at 16/32/64 and SYCL 16/32 (the self-test's exact outputs identical in all five runs, as in 1.3); rule breaks caught |
 | G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `q4_dev_ple.h/.cpp` (PLE row cache), `gpu/q4a_common.h`, `gpu/q4g_ctx.cu`, `sycl/q4s_ctx.cpp` | `test_dev_step.cpp`, `test_dev_ple.cpp` (host); `gpu/test_ctx.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit with the row cache at 0, 1, 3 and all rows and prefetch on and off; the cache against a `std::unordered_map` model; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
 | G2 Weights and decoders | `q4_dev_weights.h/.cpp`, `gpu/q4a_mm.h`, `gpu/q4k_decode.h`, `gpu/q4g_decode.cu`, `sycl/q4s_decode.cpp` | `gpu/test_decode.cpp`, `sycl/test_decode_sycl.cpp` | B against `q4::dequantize_row` for every type of 3.4 on `quant_goldens.bin`, random blocks and the 15 tiny copies; the plan of every tiny model matches the reference's views |
 | G3 GEMV | `gpu/q4k_gemv.h`, `gpu/q4g_gemv.cu`, `sycl/q4s_gemv.cpp` | `gpu/test_gemv.cpp` (+ SYCL) | B against `q4c_gemv_row` (types × sizes × T 1..8 × epilogues); P(1e-6) against the reference's matmul dumps; the dp4a path within its bar |
@@ -1419,11 +1453,11 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
 | G5 Norms, RoPE, elementwise | `gpu/q4a_norm.h`, `gpu/q4k_norm.h`, `gpu/q4k_elem.h`, `gpu/q4g_norm.cu`, `gpu/q4g_elem.cu`, SYCL twins | `gpu/test_norm.cpp`, `gpu/test_elem.cpp` | B against `q4_canon.h`; U(4) against `hc_norm`, `Qcur_normed`, `Kcur_normed`, the GDN output `norm`, and `q_conv_predelta`/`k_conv_predelta` (from `q_conv`/`k_conv`) |
 | G6 HC | `gpu/q4a_hc.h`, `gpu/q4k_hc.h`, `gpu/q4g_hc.cu`, `sycl/q4s_hc.cpp` | `gpu/test_hc.cpp` | `hc_mixed`, `hc_inject`, `hc_combine`, `l_last` N(1e-6) on all tiny models (merged and separate, 1-D and 2-D norms); B against `q4_canon.h` |
 | G7 MoE | `gpu/q4a_moe.h`, `gpu/q4k_moe.h`, `gpu/q4g_moe.cu`, `sycl/q4s_moe.cpp` | `gpu/test_moe.cpp` | selections S (with planted ties), weights U(8), `ffn_out` N(1e-6); prefill = decode per token (B); lane parity (B) |
-| G8 QSA | `gpu/q4a_attn.h`, `gpu/q4k_qsa.h`, `gpu/q4k_attn.h`, `gpu/q4g_qsa.cu`, `gpu/q4g_attn.cu`, SYCL twins | `gpu/test_qsa.cpp`, `gpu/test_attn.cpp` | every step of q4tiny-sparse: selection S; indexer dumps U(4) / P(1e-6); attention N(2e-6) for 1 to 600 inputs, across step boundaries, after a restore inside a pool; KV F32, F16, Q8_0 |
-| G9 GDN | `gpu/q4a_gdn.h`, `gpu/q4k_gdn.h`, `gpu/q4g_gdn.cu`, `sycl/q4s_gdn.cpp` | `gpu/test_gdn.cpp` | one step = token by token (B); dumps N(1e-5) after 600 inputs; WY against the scan N(2e-6) |
+| G8 QSA | `gpu/q4a_attn.h`, `gpu/q4k_qsa.h`, `gpu/q4k_attn.h`, `gpu/q4g_qsa.cu`, `gpu/q4g_attn.cu`, SYCL twins | `gpu/test_qsa.cpp`, `gpu/test_attn.cpp` | F32 KV against the reference: every step of q4tiny-sparse: selection S; indexer dumps U(4) / P(1e-6); attention N(2e-6) for 1 to 600 inputs, across step boundaries, after a restore inside a pool. F16 and Q8_0 KV: stored K, V and raw and pooled indexer keys B against the rounding CPU twins; selection S and attention against the oracle runs of 4.0 (same cache type, flash attention off, no rotation), bars and the S tie band measured from those runs. Every KV type: attention fold and merge B for 1 to 2048 chunks; a step cut into 32-token sub-batches = the same tokens in one sub-batch (B) |
+| G9 GDN | `gpu/q4a_gdn.h`, `gpu/q4k_gdn.h`, `gpu/q4g_gdn.cu`, `sycl/q4s_gdn.cpp` | `gpu/test_gdn.cpp` | one step = token by token (B); dumps N(1e-5) after 600 inputs; WY against the scan with realistic decays (g ~ U(−5, 0)) over 4096 tokens: the FP32 bar set from that run (start N(2e-6)), the MMA path F(2e-3) after 4096 tokens |
 | G10 PLE | `gpu/q4a_ple.h`, `gpu/q4k_ple.h`, `gpu/q4g_ple.cu`, `sycl/q4s_ple.cpp` | `gpu/test_ple.cpp` | `ple_gate` U(8), `ple_conv_out` N(1e-6) on q4tiny-full and q4tiny-wide; history across steps; EOS cut; embedding rows |
-| G11 Head and MTP | `gpu/q4a_head.h`, `gpu/q4k_head.h` (embed, mtp_in, draft_pick), `gpu/q4g_head.cu`, `sycl/q4s_head.cpp` | `gpu/test_head.cpp` | logits N(1e-5) with F32 KV; draft tokens S against `ref_engine::mtp_draft` |
-| G12 Backend | `q4_dev_backend.cpp`, `q4_dev_forward.cpp`, `q4_dev_lane.cpp`, `gpu/q4g_backend.cu`, `sycl/q4s_backend.cpp` | `gpu/test_backend.cpp`; the serve contract tests on the emulated GPU backend | the `q4_backend.h` contract; end to end against `make_cpu_backend` on the tiny models: logits N(1e-5) with F32 KV, the plan's bars with F16/Q8, argmax equal where the margin is above 1e-3; chunked = one-shot, restore = fresh, copy, draft; all at widths 16, 32, 64; then Step 9 |
+| G11 Head and MTP | `gpu/q4a_head.h`, `gpu/q4k_head.h` (embed, mtp_in, draft_pick), `gpu/q4g_head.cu`, `sycl/q4s_head.cpp` | `gpu/test_head.cpp` | logits N(1e-5) with F32 KV; F16 and Q8_0 KV the targets of 4.0; draft tokens S against `ref_engine::mtp_draft` |
+| G12 Backend | `q4_dev_backend.cpp`, `q4_dev_forward.cpp`, `q4_dev_lane.cpp`, `gpu/q4g_backend.cu`, `sycl/q4s_backend.cpp` | `gpu/test_backend.cpp`; the serve contract tests on the emulated GPU backend | the `q4_backend.h` contract; end to end on the tiny models: against `make_cpu_backend` with F32 KV, logits N(1e-5); with F16 and Q8_0 KV against the oracle runs of 4.0 (same cache type, flash attention off, no rotation; `make_cpu_backend` keeps FP32 KV and is no target there), bars measured from them; argmax equal where the margin is above 1e-3; chunked = one-shot, restore = fresh, copy, draft; all at widths 16, 32, 64; then Step 9 |
 | G13 Vision tower | (plan 4.9) its own design, after 3.1b | | |
 
 ## 9. Issues and open questions
@@ -1442,8 +1476,9 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
    order; under this design they follow 5.3, so that sentence should name `q4_canon.h` (or, if the owner picks the
    reference's order instead, 5.3 changes to eight interleaved chains of multiply-then-add with the `dot` tree and
    tail: still sub-group-independent, at the cost of strided decoding and two instructions per product).
-4. **`tools/qwen4/SYCL_TOOLCHAIN.md` recommends two implementations per kernel**; the plan (4.0) and this design say
-   one (5.6). The note should be aligned with the plan, or the owner decides.
+4. **`tools/qwen4/SYCL_TOOLCHAIN.md` recommended two implementations per kernel**; the plan (4.0) and this design say
+   one (5.6). Resolved on 4 Dec: the note's status line now says the plan's one-body rule supersedes that
+   recommendation, and keeps its reasons for the vendor fast paths.
 5. **`q4_backend.h` has no GPU factory.** Proposed `gpu_backend_options` and `make_gpu_backend` (3.10); declared in
    `q4_dev.h` until its owner adds them.
 6. **The reference's helpers are private**: `dot`, `rms_norm_row`, `softmax_inplace` sit in an anonymous namespace
@@ -1475,6 +1510,20 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
 15. **The reference's PLE gather reads the table through the mapping row by row** (`q4_ref.cpp:1714-1730`) and does
     not prefetch: the CPU backend would benefit from the same row cache, which is why it lives in `q4_core`
     (`q4_dev_ple.cpp`) and not in a GPU library; whether `q4_ref.cpp` uses it is its owner's call.
+16. **Targets for F16 and Q8_0 KV (4.0)** need two things from other roles. The oracle (`tools/qwen4/oracle`) has
+    `--kv-type f16|q8_0` and `--fa`, but keeps llama.cpp's Hadamard rotation for a quantised cache, which the engine
+    does not implement: Q8_0 runs must set `LLAMA_ATTN_ROT_DISABLE=1` (the caller can, since the oracle does not
+    unset it; an option would be clearer), and the per-op dumps G8 needs must exist for those runs. The
+    alternative, or a complement, is a KV-rounding option in `q4_ref` (K, V and the indexer keys rounded through the
+    KV type when written; its owner's change), with which the dumps and N bars of the F32 case cover F16 and Q8_0.
+17. **Indexer heads of the real model**: A35 assumes 4 (2.3, from `qwen4exp.cpp:489`); if a real file has 32 or 64,
+    the indexer is most of the QSA layer's work at 128K (268 of 374 MFLOP, against 34 of 124 with 4 heads) and its
+    score kernel wants an MMA path sooner. The kernels take `ih` from `hparams` either way.
+18. **Not verified without hardware**: that Xe2 runs 512-item work-groups at sub-group 16 in large-GRF mode (5.1),
+    and that cl.exe accepts `_Pragma("unroll")` in nvcc's device pass on Windows (1.4).
+19. **Work-groups of 1024**: the review asked for self-test instances at NT = 1024 as well; with `Q4_NT_MAX` = 512 (R4)
+    no kernel may use 1024, so the self-test covers 64 to 512, and the tests check that a 1024 launch is refused
+    (1.3) and that the context check reports the limit.
 
 ## Appendix A. Reference index
 

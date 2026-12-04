@@ -5,6 +5,15 @@ without a GPU and without root, and proves it with `tools/qwen4/sycl_probe.cpp`.
 Everything below was measured in the qwen4moe workspace (Ubuntu 24.04, 4 shared CPUs of a Xeon with AMX, no GPU,
 outbound traffic through a policy proxy) on 2026-12-03, and checked again from a fresh install on 2026-12-04.
 
+**Status (2026-12-04): the last section's recommendation, each kernel written twice, is superseded.** The plan
+(`docs/QWEN4MOE_PLAN.md` 4.0: "Each kernel body is written once") and `docs/qwen4moe/GPU_DESIGN.md` (5.6) write every
+kernel body once, over `q4_item` and the helpers of `src/qwen4moe/gpu/q4_gpu.h`, and compile it as CUDA, HIP and the
+CPU emulation from a `.cu` file and as SYCL from a `.cpp` file in `src/qwen4moe/sycl/`. The self-test kernels
+(`src/qwen4moe/gpu/q4k_selftest.h`) give the same bits for every exact result under icpx at sub-groups 16 and 32 (on
+`opencl:cpu`) as under the emulation at 16, 32 and 64. The section's reasons still hold for the vendor fast paths
+(mma, WMMA/MFMA, `joint_matrix`/DPAS/ESIMD), which live in vendor files; the rest of this note (the install, the flags,
+the limits) stands.
+
 ## What was tried, in order
 
 | Route | Result |
@@ -63,7 +72,9 @@ fat binary also holds 8 Intel GPU ELF binaries (IntelGT product family 0x4fa = B
   on bmg and SIMD16 on dg2 (the self-test prints the table from the binaries). Pinned, DPC++ builds 16 and 32 for both
   and 8 for dg2 only (a kernel pinned to 8 is left out of the bmg binary). Pin kernels whose algorithm depends on the
   width with `[[sycl::reqd_sub_group_size(16)]]`: both generations have it, Xe2 has nothing narrower, and it is the
-  width llama.cpp's SYCL backend uses on Intel (`GGML_SYCL_WARP_SIZE=16`).
+  width llama.cpp's SYCL backend uses on Intel (`GGML_SYCL_WARP_SIZE=16`). The engine's kernels carry `Q4S_KERNEL(NT)`
+  (`src/qwen4moe/sycl/q4_sycl.h`): the pinned sub-group width (`Q4_SYCL_SG`, 16 by default, or 32), the work-group
+  size and `device_has()` (see GPU code below).
 - **XMX (`joint_matrix`) runs here only because this Xeon has AMX.** fp16 8x16x16 at sub-group 16 (the Xe2 shape)
   and 8x8x16 at sub-group 8 (the Xe-HPG shape) both matched the host exactly on `opencl:cpu`. With the CPU runtime
   limited to AVX2 (`CL_CONFIG_CPU_TARGET_ARCH=core-avx2`, like most CI runners) the device reports no matrix
@@ -142,6 +153,20 @@ GPU code (DPC++ generates it at the link step):
   `-Xs`: as a plain ocloc argument the build fails ("Invalid option"), and `-Xs "-options ..."` also reaches the SPIR-V
   image, which the OpenCL CPU runtime then refuses to build ("Unrecognized build options"; the program aborts). A GPU
   that JIT-compiles the SPIR-V gets neither.
+- **Large-GRF mode and the work-group size.** A kernel in large-GRF mode gets half the hardware threads per XVE (4
+  instead of 8), so on Xe2 a work-group at sub-group 16 holds at most 512 items there, and a 1024-item launch of such a
+  kernel fails at submit. The engine's kernels therefore declare their size: `Q4S_KERNEL(NT)` carries
+  `[[sycl::reqd_work_group_size(1, 1, NT)]]` with NT at most 512 (`Q4_NT_MAX`, rule R4 of the design), so IGC knows
+  the size when it picks the mode, and `q4s_check_kernel` reads `kernel_device_specific::work_group_size` at context
+  creation, failing with the kernel's and the device's names if it is below NT. The 512 limit in large-GRF mode
+  follows from the thread counts; it has not been run on a B580 yet. A launch with another size than the declared
+  one throws at submit (SYCL's rule; checked here on `opencl:cpu`: "doesn't match the required work-group size").
+- **FP64.** Arc has no FP64; a kernel that uses it compiles and is refused at submit. With `sycl::device_has()` (no
+  optional aspect) on the kernel, which `Q4S_KERNEL` adds, icpx reports any FP64 in it at compile time: `uses aspect
+  'fp64' not listed in its 'sycl::device_has' attribute [-Wsycl-aspect-mismatch]`, an error under `-Werror` (checked
+  here with a `x * 0.5 + 1.0` kernel; with only `reqd_sub_group_size` the same kernel compiles without a word).
+  `tools/qwen4/gpu_compile_check.sh` also compiles with `-Wdouble-promotion` and its lint rejects `double` and
+  unsuffixed floating literals in GPU files.
 - **Device allocations over 4 GiB** also need Level Zero's relaxed size limit
   (`UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1`, or allocating through Level Zero itself, as llama.cpp does). Keeping
   every allocation, the expert pool included, in pieces under 4 GiB (and under the device's `max_mem_alloc_size`, to
@@ -177,9 +202,12 @@ GPU code (DPC++ generates it at the link step):
 
 ## CUDA/HIP and SYCL: each kernel written twice, or once?
 
-**Recommendation: one algorithm per kernel, implemented twice:** CUDA/HIP (one `.cu` source through the portability
-header `src/qwen4moe/gpu/q4_gpu.h`, already in the tree) and SYCL, with everything that is not the parallel skeleton
-shared. Not SYCL for all three, and no SYCLomatic-style migration. The reasons:
+*Superseded on 2026-12-04 (see the status line at the top): kernel bodies are written once. Kept as the record of the
+reasoning, and because its points still apply to the vendor fast paths.*
+
+**Recommendation (superseded): one algorithm per kernel, implemented twice:** CUDA/HIP (one `.cu` source through the
+portability header `src/qwen4moe/gpu/q4_gpu.h`, already in the tree) and SYCL, with everything that is not the
+parallel skeleton shared. Not SYCL for all three, and no SYCLomatic-style migration. The reasons:
 
 1. **SYCL for all three cannot meet decision 2 (every vendor on Windows and Linux).** llama.cpp's SYCL backend dropped
    NVIDIA and AMD in February 2026 "because the oneAPI plugin for Nvidia & AMD GPU is unavailable"
@@ -203,7 +231,8 @@ shared. Not SYCL for all three, and no SYCLomatic-style migration. The reasons:
    sub-groups 16 or 32 (8 too on Arc A). A single source would be full of `#if` exactly where speed matters.
 5. **Both halves can be run here, in two different ways.** The SYCL kernels run as the real compiler builds them, on
    the OpenCL CPU device at sub-groups 16, 32 and 64 (XMX kernels only on a CPU with AMX); the CUDA/HIP source runs as
-   plain C++ through `q4_gpu.h`'s CPU emulation (`-DQ4_GPU_EMU`, warps of 32 or 64; `q4_gpu_emu.h` is in progress).
+   plain C++ through `q4_gpu.h`'s CPU emulation (`-DQ4_GPU_EMU`, `src/qwen4moe/gpu/q4_gpu_emu.h`, warps of 16, 32 or
+   64).
    With a parity test against the CPU reference for each, in CI too, every algorithm has run twice before any GPU
    sees it, and writing the SYCL kernel next to its CUDA sibling checks the spec a second time.
 
@@ -212,14 +241,14 @@ shared. Not SYCL for all three, and no SYCLomatic-style migration. The reasons:
 - **One spec per kernel**, which both implementations cite: layout, which thread owns what, tile shape, accumulator
   types and reduction order, with the warp width as a parameter: 32 or 64 under `q4_gpu.h`, 16 on Intel (see Limits).
 - **Shared, compiler-neutral headers for the per-element math**: block decoders, FP16/BF16/FP8 conversion, rounding and
-  the gate functions, which the CPU reference uses too. `q4_gpu.h` holds some of these as `Q4_DEV` functions, which are
-  device-only, in a header that stops every compiler but nvcc, hipcc and the emulation; to share them they would move
-  to a header of their own, marked `__host__ __device__` under nvcc/hipcc and plain `inline` under icpx.
-- **The same primitive names on the SYCL side.** `q4_gpu.h`'s `q4_lane`, `q4_shfl_xor`, `q4_shfl`, `q4_warp_sum`,
-  `q4_warp_max`, `q4_block_sum` and `q4_block_max` map onto `sycl::sub_group` and the group algorithms the probe runs
-  (`permute_group_by_xor`, `select_from_group`, `reduce_over_group`, local memory and `group_barrier`); `q4_ballot`
-  needs DPC++'s `group_ballot` extension (not tried here). A SYCL kernel then reads line by line like its CUDA
-  sibling, and reviewing it is a diff.
+  the gate functions, which the CPU reference uses too. `q4_gpu.h` holds some of these as `Q4_DEV` functions (plain
+  `inline` under icpx and the emulation, `__device__` under nvcc and hipcc; `Q4_HD` marks the ones the host may call
+  too); it now compiles under icpx as well, where it includes `src/qwen4moe/sycl/q4_sycl.h`.
+- **The same primitive names on the SYCL side.** `q4_gpu.h`'s `q4_lane`, `q4_shfl_xor`, `q4_shfl`, `q4_warp_sum_i32`,
+  `q4_warp_max`, `q4_sum16`, `q4_block_sum16` and `q4_block_max` map onto `sycl::sub_group` and the group algorithms
+  the probe runs (`permute_group_by_xor`, `select_from_group`, `reduce_over_group`, local memory and `group_barrier`);
+  `q4_ballot` is a `reduce_over_group` with `bit_or` over each lane's `1 << lane`, so no extension is needed. A SYCL
+  kernel then reads line by line like its CUDA sibling, and reviewing it is a diff.
 - **The same parity test for every backend** (plan step 4.6), at each warp width.
 
 Writing the simple kernels once over a small "work-item" abstraction would work for norms, RoPE, gates, top-k and the
