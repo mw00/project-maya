@@ -37,3 +37,16 @@ if(Python3_Interpreter_FOUND)
            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   set_tests_properties(q4_real_oracle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 endif()
+
+# The quant quality gate's tool (tools/qwen4/golden.py, tools/qwen4/golden.md): its reference and its scores are
+# checked against the logits the oracle already holds in tests/qwen4moe/oracle/q4tiny-full (llama.cpp's own rows),
+# and the engine's --kld / --kld-save path when the tiny GGUF and maya-qwen4moe are there (that part is skipped with
+# a message when bench/qwen4moe/q4tiny-full.gguf is missing). About 2 s.
+if(Python3_Interpreter_FOUND)
+  add_test(NAME q4_golden
+           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_golden.py"
+                   --engine "$<TARGET_FILE:maya-qwen4moe>"
+                   --gguf "${CMAKE_CURRENT_LIST_DIR}/../../bench/qwen4moe/q4tiny-full.gguf"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  set_tests_properties(q4_golden PROPERTIES TIMEOUT 300)
+endif()
