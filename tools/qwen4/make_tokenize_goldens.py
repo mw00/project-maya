@@ -1,6 +1,7 @@
 # Project Maya - qwen4moe
 # Specification: llama.cpp PR #33626 (commit c1ba741d), MIT
-"""Tokenizer goldens for serve/qwen4_tokenizer.py, from llama.cpp's own `llama-tokenize` (c1ba741d).
+"""Tokenizer goldens for serve/qwen4_tokenizer.py, from llama.cpp (c1ba741d): its `llama-tokenize` for the ids, and a
+small probe of its vocabulary API (libllama, compiled here) for everything else.
 
 Vocabularies (each stored whole in the goldens, so the test needs neither llama.cpp nor a GGUF):
   qwen4   the tiny Qwen4 GGUF's vocabulary as it is (bench/qwen4moe/q4tiny-full.gguf: pre "qwen4", 640 tokens,
@@ -14,12 +15,22 @@ Vocabularies (each stored whole in the goldens, so the test needs neither llama.
           bytes fall back or are dropped), tokens a split would reach whole if it took a character Unicode 16
           added for a letter / mark / digit (llama.cpp's tables are Unicode 15.1), add_bos / add_eos on
   edge35  edge relabelled "qwen35"
-Each text runs through `llama-tokenize -f FILE --ids --no-escape` with special tokens parsed (its default) and
-with --no-parse-special; once more without --ids for the pieces (llama_token_to_piece with special=true) of the
-ids it printed.  A variant other than the file itself is written as a vocabulary-only GGUF in a temporary
-directory (llama-tokenize loads only the vocabulary).
+Variants (a vocabulary above with GGUF keys added; no Qwen vocabulary sets them, llama.cpp honours them):
+  qwen4-clean  qwen4 + tokenizer.ggml.clean_spaces = true (detokenize's clean-up passes)
+  edge-space   edge + tokenizer.ggml.add_space_prefix = true (detokenize drops the first piece's leading space)
+  edge-first   edge + tokenizer.ggml.metaspace.prepend_scheme = "first" (U+2581 before the first raw fragment)
 
-  python tools/qwen4/make_tokenize_goldens.py [--llama-tokenize PATH] [--gguf PATH] [--out PATH] [--compare]
+cases: each text through `llama-tokenize -m VOCAB.gguf -f TEXT --no-escape --ids` with special tokens parsed (its
+default) and with --no-parse-special, per vocabulary; for edge-first, llama_tokenize itself through the probe (the
+probe's ids are checked equal to llama-tokenize's on the four vocabularies first).
+llama_vocab, per vocabulary and variant, from the probe: llama_vocab_get_attr of every id, the ids
+llama_vocab_is_eog takes, the special ids (llama_vocab_bos ... fim_sep; -1 none), add_bos / add_eos,
+llama_token_to_piece of every id (special=true; "hidden": the ids special=false renders empty), and a digest of
+llama_detokenize with (remove_special, unparse_special) = 00, 01, 10, 11 on every sequence: the special-parsed ids
+of each text and the random id sequences of detok_sequences (vocabulary qwen4 / edge, as the variant's).  A
+vocabulary or variant other than the file itself is written as a vocabulary-only GGUF in a temporary directory.
+
+  python tools/qwen4/make_tokenize_goldens.py [--llama-cpp DIR] [--gguf PATH] [--out PATH] [--compare]
 """
 from __future__ import annotations
 
@@ -28,6 +39,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
