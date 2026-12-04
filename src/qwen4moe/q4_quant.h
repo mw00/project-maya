@@ -37,8 +37,10 @@ float    e4m3_to_fp32(uint8_t v);   // OCP FP8 E4M3 (no infinities, 0x7f / 0xff 
 uint8_t  fp32_to_e4m3(float f);     // saturating: |f| >= 448 and infinities give +-448 (0x7e); a NaN gives 0x7f
 
 // Dot product of one stored row (n values of `type`) with an FP32 vector: each run of 256 values is dequantised into
-// a stack buffer and multiplied and summed in FP32 (eight lanes), and the runs are summed in double. The reference
-// engine's matmuls are built on this; it is exact up to that summation order, and deterministic.
+// a stack buffer and multiplied and summed in FP32 (eight lanes), and the runs are summed in double. It is exact up to
+// that summation order, and deterministic. The reference engine's matmuls do not use it: they decode each row with
+// dequantize_row and reduce with q4_ref.cpp's own dot() (eight float lanes summed pairwise, then a serial float tail),
+// which is the reduction order the GPU kernels' lane-parity tests follow.
 float dot_row_f32(uint32_t type, const void * row, const float * x, int64_t n);
 
 }  // namespace q4

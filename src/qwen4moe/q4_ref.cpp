@@ -252,7 +252,9 @@ struct reader {
         if (off + k > n) {
             throw error("sequence state: truncated data");
         }
-        std::memcpy(dst, p + off, k);
+        if (k != 0) {  // an empty vector's data() may be null: memcpy(nullptr, ..., 0) is undefined
+            std::memcpy(dst, p + off, k);
+        }
         off += k;
     }
     uint32_t u32() {

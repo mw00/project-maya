@@ -33,17 +33,21 @@ same commit. Short names used below:
 | parser | common/parsers/qwen3-coder.cpp | yes |
 | test-chat | tests/test-chat.cpp (Qwen4 parts in tests/test-chat.qwen4-excerpt.cpp) | excerpt |
 | models.h | src/models/models.h | no |
-| graph.cpp | src/llama-graph.cpp | no |
+| graph.cpp, graph.h | src/llama-graph.cpp, src/llama-graph.h | no |
 | model.cpp | src/llama-model.cpp | no |
 | loader.cpp | src/llama-model-loader.cpp | no |
-| hparams.cpp | src/llama-hparams.cpp | no |
-| kv-cache.cpp | src/llama-kv-cache.cpp | no |
+| hparams.cpp, hparams.h | src/llama-hparams.cpp, src/llama-hparams.h | no |
+| kv-cache.cpp, kv-cells.h | src/llama-kv-cache.cpp, src/llama-kv-cells.h | no |
+| context.cpp | src/llama-context.cpp | no |
+| llama-batch.cpp, llama-batch.h | src/llama-batch.cpp, src/llama-batch.h | no |
 | vocab.cpp | src/llama-vocab.cpp | no |
 | unicode.cpp | src/unicode.cpp | no |
 | arch.cpp | src/llama-arch.cpp | no |
-| ops.cpp, vec.cpp, vec.h | ggml/src/ggml-cpu/ops.cpp, vec.cpp, vec.h | no |
-| unary-ops.cpp, ggml-cpu.c, sgemm.cpp | ggml/src/ggml-cpu/unary-ops.cpp, ggml-cpu.c, llamafile/sgemm.cpp | no |
+| ops.cpp, vec.cpp, vec.h, simd-mappings.h | ggml/src/ggml-cpu/ops.cpp, vec.cpp, vec.h, simd-mappings.h | no |
+| unary-ops.cpp, ggml-cpu.c | ggml/src/ggml-cpu/unary-ops.cpp, ggml-cpu.c | no |
+| sgemm.cpp, tiled.cpp | ggml/src/ggml-cpu/llamafile/sgemm.cpp, ggml/src/ggml-cpu/tiled/tiled.cpp | no |
 | speculative.cpp | common/speculative.cpp | no |
+| server-common.cpp | tools/server/server-common.cpp | no |
 
 Float orders marked "(reference binary)" were read from the disassembly of the CPU build used for the
 oracles (GCC 13.3, Release, `-O3 -march=native`, AVX-512 host), not from the C source: the compiler turns some
@@ -103,8 +107,11 @@ heads share one KV head); in Gated DeltaNet, value head j reads key/query head j
   changes the converter, the `qwen4` pre-tokenizer, the template, the chat parser, adds the 40-layer model type
   (qwen4exp.cpp:168-172) and a dense SwiGLU path for `expert_count` 0 (qwen4exp.cpp:301-306, 1228-1237); see
   `ref/llama.cpp-qwen4/pr-33626-c1ba741d.diff`.
-- Maya's rule (plan step 2.3): a `qwen4exp` file whose `tokenizer.ggml.pre` is `qwen4`, or whose L is not 48,
-  is a qwen4moe file. A file with `expert_count` 0 is refused.
+- Maya's rule (plan step 2.3): a `qwen4exp` file is Qwen4, and goes to this engine, when any of three signals
+  holds: `tokenizer.ggml.pre` is `qwen4`; the embedded chat template renders a thinking-off generation prompt
+  ending in `<think></think>`, or contains the `<|im_start|>tool` turn; L = block_count − nextn_predict_layers
+  is not 48. Otherwise it is Qwen3.8 and stays on that engine. An MTP-only file and a lone PLE table are not
+  models. A dense file (`expert_count` absent or 0, or no `blk.0.ffn_gate_inp.weight`) is refused.
 
 ### 1.2 How keys are read
 
@@ -321,7 +328,7 @@ stream s uses column s of the {E, hc} weight.
 ### 2.2 L2 norm of the Gated DeltaNet q and k
 
 For a head vector x of d = d_k values (models.h:14-18): y_i = fl(fl(x_i·r')·c), where r' is step 3 of 2.1 with
-ε' = fl(ε / d) in place of ε, and c = fl(1 / sqrtf(d)). This equals x/‖x‖ up to rounding.
+ε' = fl(ε / d) in place of ε, and c = fl(1 / sqrtf(d)). This is x/sqrt(‖x‖² + ε) up to rounding.
 
 ### 2.3 Scalar functions
 
@@ -352,7 +359,7 @@ For a row w of n values with scale c and an optional additive mask (ops.cpp:5985
    precision; tail values are added one by one in double precision.
 5. p_i = fl(e_i·F32(1/Z)), 1/Z computed in double and rounded to F32 once.
 
-Used by attention (c = 1/sqrtf(D), mask from 6.7) and by the MoE router (c = 1, no mask).
+Used by attention (c = fl(1/sqrtf(D)), the mask of 6.3 or 6.6) and by the MoE router (c = 1, no mask).
 
 ### 2.5 Dot products and matrix products
 
@@ -393,14 +400,14 @@ weights quantise the activations to Q8_0 or Q8_K. The bit-level claims of this d
 - Elementwise add, multiply, divide and scale round once each. A scale by a constant uses the constant rounded to
   F32 first (1/hc, 1/P, 1/sqrtf(E), ...).
 - sum_rows adds in order in double precision and rounds the total once (vec.h:1687-1697).
-- argsort and top_k are described where they are used (6.6, 7.2).
+- argsort and top_k are described where they are used (6.6; section 7, item 2).
 
 ### 2.7 Short causal convolution
 
 The Gated DeltaNet conv (ssm_conv, ops.cpp:10081-10132) computes, per channel and token, Σ_{k=0}^{K−1}
 s_{t+k}·w_k over a window s of the padded input, accumulated in F32 from zero in tap order. In the reference
 binary the first 4·⌊K/4⌋ taps are rounded products added in order and the last (K mod 4) taps are fused with FMA:
-for K = 4 the result is fl(fl(fl(p_0 + p_1) + p_2) + p_3) with p_k = fl(s_{t+k}·w_k). The PLE conv (4.4) is a
+for K = 4 the result is fl(fl(fl(p_0 + p_1) + p_2) + p_3) with p_k = fl(s_{t+k}·w_k). The PLE conv (4.3) is a
 matrix product with one output row, so it uses vec_dot of length K_p, which follows the same leftover rule.
 
 ## 3. Embedding and hyper-connections
@@ -457,7 +464,7 @@ W_out·y with W_out = `output.weight`, or `token_embd.weight` when the file has 
 Row cropping: when not every token needs logits, the last layer drops the other rows after its token mixer and
 before its first combine (qwen4exp.cpp:535-543; when the MTP needs every row, after h_nextn instead, 570-574,
 graph.h:1194-1202). This changes no value of a kept row, but it changes the column count of the later products,
-which can switch their kernel (2.5, hazard H6).
+which can switch their kernel (2.5; section 12, item 6).
 
 ## 4. PLE: n-gram per-layer embeddings
 
@@ -636,7 +643,7 @@ is g = ⌊h/(H/H_kv)⌋, consecutive query heads sharing one KV head. For every 
 
 n_kv = min(cache size, max(256, roundup(u, 256))), u = one past the highest used cell (kv-cache.cpp:1316-1330).
 The masked cells contribute p_c = 0, but their index still decides the lane and block of every product in step 3
-(hazard H19).
+(section 12, item 19).
 
 ### 6.4 QSA: the indexer cache and pooled keys
 
@@ -754,15 +761,15 @@ The MTP context has its own KV and indexer caches and no recurrent state (qwen4e
 
 ## 9. State
 
-Per sequence, everything a later ubatch needs (model.cpp:3444-3483, hybrid-idx.cpp):
+Per sequence, everything a later ubatch needs (model.cpp:3421, 3444-3466, 3490-3510, hybrid-idx.cpp):
 
 | Store | Per | Contents | Type |
 |---|---|---|---|
 | KV cache | full-attention layer, cell | K and V, D·H_kv each, after norm and RoPE (K) | the cache types; F32 under the oracle settings |
 | Cell metadata | cell | position, sequence set, and the extension (x, y, tok): 2D components and the token or img_tok (kv-cells.h:45-57, kv-cache.cpp:1186-1208) | |
 | Indexer cache | QSA layer, cell | [raw key; pooled key], 2·d_i values, cell for cell with the KV cache (6.4) | the K cache type |
-| Conv state r | linear layer | (K_c−1)·conv_dim (5.2) | F32 (model.cpp:3481) |
-| Delta state s | linear layer | H_v·d_k² (5.4) | F32 (model.cpp:3482) |
+| Conv state r | linear layer | (K_c−1)·conv_dim (5.2) | F32 (model.cpp:3501) |
+| Delta state s | linear layer | H_v·d_k² (5.4) | F32 (model.cpp:3502) |
 | PLE state p | the PLE layer | (K_p−1)·N·S (4.4) | F32 |
 | Pool layout | sequence | ranked cells, pool starts, next start (hybrid-idx.cpp:388-480) | host |
 | Pending h | sequence, MTP only | S values (8.2) | host |
@@ -873,3 +880,151 @@ parsed is the generation prompt followed by the generated text.
 
 The goldens for the rendering and the parser are the Qwen4 cases of test-chat
 (`ref/llama.cpp-qwen4/tests/test-chat.qwen4-excerpt.cpp`).
+
+## 12. Precision hazards for matching llama.cpp to 1e-5
+
+Each item is a place where a correct-looking implementation differs from the oracle by more than rounding noise,
+or where bit equality needs a specific choice.
+
+1. Flash attention. With flash attention (the default "auto" resolves to on for the CPU) K and V are converted to
+   F16 before the kernel (graph.cpp:3241-3247) and the softmax is computed online in another order. Oracles run
+   with `-fa off`.
+2. Cache types. The default F16 KV and indexer caches round K, V and the raw indexer keys, and so also the pooled
+   keys built from them. Oracles run with `-ctk f32 -ctv f32`. Quantised caches add a Hadamard rotation
+   (qwen4exp.cpp:968-977) and are refused.
+3. Selections. The QSA pool choice (6.6) and the MoE expert choice (7) are discrete: a last-bit difference in a
+   score near the boundary changes the result by far more than 1e-5. QSA scores tie at exactly 0 whenever every
+   indexer head's dot is ≤ 0; router probabilities can tie too. Bit-identical scores and the same tie rules are
+   needed: the libstdc++ heap selection of std::partial_sort for QSA, the libstdc++ introsort (insertion sort up
+   to 16 elements) of std::sort for MoE. A test that is not about selection should stay below r + 1 = B + P tokens
+   (6.6) and avoid router ties.
+4. Weight types. BF16 weights round the activations to BF16; quantised weights quantise them to Q8_0 or Q8_K;
+   F16 weights keep F32 activations but have their own vec_dot order (2.5). Bit equality is defined for F32
+   weights only.
+5. Exponentials. SiLU, SwiGLU and softmax use the SIMD exponential of vec.h:1230-1255 for the complete 16-value
+   blocks of each row (it has its own fused multiply-adds and an error up to about 2 ulp) and libm expf for the
+   rest of the row; sigmoid, softplus, the fused HC gate, the GDN decay and the PLE gate use libm expf. The SIMD
+   exponential must be reproduced operation by operation and libm must be glibc's (2.39 on the oracle host).
+6. Kernel choice. tinyBLAS or vec_dot (2.5) depends on the column count n (n ≥ 2) and the row count m
+   (m mod 4 = 0), so the same token gets different bits in a prompt (n ≥ 2) and in one-token decoding (n = 1);
+   the row crop of 3.4 changes n for the last layer and the head; a merged weight changes m (for example
+   `ssm_beta_alpha` has 2·H_v rows, `ssm_beta` H_v). Each product must apply the same rule.
+7. Fused multiply-adds. The reference binary fuses exactly here: tinyBLAS and vec_dot accumulation (including
+   the last n mod 4 elements of vec_dot), the ssm_conv tail (last K mod 4 taps), the fused HC accumulation (3.2),
+   the GDN state update (5.4 step 3), the RoPE rotation (6.2 step 4), the indexer score (6.5) and inside the SIMD
+   exponential. Everything else rounds every operation, including the fused combine (3.3), RMSNorm, the softmax
+   normalisation and all elementwise ops. Built with `-ffp-contract=off` (plan 2.4 and 3.3), the CPU reference
+   needs an explicit fmaf at each of these sites and must have none anywhere else.
+8. Double-precision accumulations: the RMSNorm sum of squares (of F32-rounded squares), the softmax denominator
+   (block sums added in double), sum_rows (PLE score, MoE weight sum). Accumulating them in F32 changes the last
+   bits.
+9. F32 constants, computed in float exactly as written: fl(1/hc), fl(1/P), fl(1/sqrtf(E)), fl(1/sqrtf(D)),
+   fl(1/sqrtf(d_i)), fl(1/sqrtf(d_k)) (L2 norm and delta output), fl(ε/d_k), Θ = powf(θ_b, fl(−2/n_rot)),
+   2^−14 = 6.103515625e-5, 1e-6f. For example fl(1/fl(sqrtf(x))) is not always the correctly rounded 1/√x.
+10. Fixed orders: the chain sums of the unfused head mixer (streams in order), of the pooled key (members in rank
+    order) and of the MoE output (selection order); the lane and block patterns of 2.5; the softmax block trees.
+11. RoPE angles are iterated products (6.2), not powf(θ_b, ·) per pair; positions are converted to F32; sinf and
+    cosf of angles up to the context length in radians depend on glibc's argument reduction.
+12. Pooled-key position: the first member's (p, y, x, p), not the token's (p, p, p, 0) (6.4).
+13. PLE hash: unsigned 64-bit products with wraparound, XOR, then the 64-bit modulus; no signed arithmetic
+    (4.2).
+14. Norm order: RMSNorm is fl(fl(x·r)·γ), not x·fl(r·γ); the L2 norm is fl(fl(x·r')·c).
+15. PLE score: the products are rounded to F32 before the double sum (4.3 step 3).
+16. Ubatch split: the recurrences, convolutions and pooled keys do not depend on how a prompt is split into
+    ubatches, but the kernel choice of every product does (item 6, including the attention value product). Compare
+    runs with the same split.
+17. Threads: the thread count does not change any result (each output is produced by one thread in a fixed
+    order; tinyBLAS tile shapes do not change the order within an output).
+18. Head sharing: attention uses ⌊h/(H/H_kv)⌋, Gated DeltaNet uses j mod H_k (0.3). With H/H_kv = H_v/H_k the
+    wrong rule still runs and silently gives other numbers.
+19. Cell placement: the attention value product (6.3 step 3) and the softmax block sums put each cell's term in a
+    lane, accumulator and block chosen by its cell index. Masked cells add zeros, so padding n_kv to 256 changes
+    nothing as long as n_kv stays a multiple of 64, but a token stored in another cell changes the bits. A fresh
+    single sequence fills cells 0, 1, 2, ... in order.
+20. Masked entries: −inf must give an exponential of exactly 0 (the SIMD exponential flushes below −103.97, libm
+    returns 0) and must not produce NaN; no row is fully masked (6.6).
+21. Converter folds: the stored norm gammas already include the +1 (except `ssm_norm`) and `ssm_a` already holds
+    −exp(A_log) (2.1, 1.4); folding again is wrong.
+
+## 13. Doubts
+
+Points where the source leaves a question open or where this document relies on an assumption.
+
+1. D1, pooled-key fourth component: pooled keys are rotated with p in the e component, tokens with 0
+   (hybrid-idx.cpp:884-890, llama-batch.cpp:211-214). With the default sections [11, 11, 10, 0] the e component
+   is never selected, so this has no effect; for other sections it would.
+2. D2, QSA ties: the result depends on libstdc++'s partial_sort; another standard library could pick other pools
+   at a tie.
+3. D3, MoE ties: the same for std::sort with more than 16 experts.
+4. D4: H_p·d_p = E is not checked at load (tier B, item 4).
+5. D5: per-layer `expert_used_count` and `expert_feed_forward_length` arrays: the selection count and the expert
+   width come from one value for all layers, while the sum uses each layer's count; Maya refuses non-uniform
+   arrays (tier B, item 8).
+6. D6: a merged `attn_qkv` on a full-attention layer loads and then fails in the graph; q/k/v biases load and are
+   ignored (tier B, item 7).
+7. D7: several invalid files load and then abort on an assert (tier B); Maya refuses them at load.
+8. D8: K_p = 1 has no history row but the graph reads one (tier B, item 5).
+9. D9: the PR's dense variant (`expert_count` 0) is not covered here; Maya refuses it.
+10. D10: only one MTP block is supported (qwen4exp.cpp:592).
+11. D11: an F8_E4M3 PLE table with its scale is described from the code only; no such file was tested.
+12. D12: weight scales other than the PLE scale and the Hadamard features are refused, not specified.
+13. D13: RoPE scaling (YaRN and others) is refused, not specified.
+14. D14: when (r + 1) mod P = 0 and more than B/P pools are visible, a token may not attend to itself. This is the
+    upstream behaviour and is specified as such.
+15. D15: the effort "off" is accepted by the template but is not among the efforts the server detects, so the
+    server sends enable_thinking false and no effort; both routes render the same prompt.
+16. D16: the task asks for 1e-5, the plan for a relative error ≤ 1e-4 (plan 3.2). Following this document
+    should give bit equality on the oracle host with F32 weights; across hosts or libms 1e-5 may not hold.
+17. D17: that chunked and one-shot prefill give the same recurrent states was derived from the code
+    (qwen4exp.cpp:1485) and has not been run here.
+18. D18: the float orders of section 2 were read from this build (GCC 13.3, `-O3 -march=native`, AVX-512). Other
+    builds (AVX2, Arm, another compiler) have other orders and other fused multiply-adds.
+19. D19: common/speculative.cpp is not vendored; its line references need a checkout of c1ba741d.
+20. D20: the tiled value-head order (j mod H_k) relies on the converter reordering the value heads from the
+    checkpoint's grouped order (qwen.py:558-582, 685-734). A file converted otherwise would run with wrong heads.
+    A Hadamard-folded `out_proj` keeps the grouped order (qwen.py:729-731); that feature is refused.
+21. D21: PLE aborts for a token that belongs to several sequences (qwen4exp.cpp:1336-1339).
+22. D22: n_sel only sizes the flash-attention path; on the path specified here it has no effect.
+23. D23: llama.cpp accepts a file without trunk tensors when it has an MTP block (model.cpp:4252-4259); Maya
+    refuses it (tier C, item 5).
+24. D24: `attention.recurrent_layers` could mark the MTP block as linear, but the MTP graph always builds
+    attention (qwen4exp.cpp:654); Maya refuses such a file (tier B, item 6).
+
+## Appendix A. Oracle settings
+
+- llama.cpp at c1ba741d, CPU build `build-cpu`: Release, shared libraries, GGML_NATIVE, GGML_LLAMAFILE,
+  GGML_CPU_REPACK and GGML_OPENMP on, BLAS and CUDA off; GCC 13.3, glibc 2.39. The host has AVX-512 (F, BW, CD,
+  DQ, VL, IFMA, VBMI, FP16, BF16), FMA, F16C and AMX tiles; AMX and repacking only touch quantised weights.
+- Programs in the build: llama-eval-callback, llama-simple, llama-speculative-simple, llama-tokenize,
+  llama-gguf, llama-gguf-split, llama-quantize, test-llama-archs.
+- Flags: `-fa off -ctk f32 -ctv f32`, F32 weights (an F16 or BF16 PLE table is also exact: its rows are widened
+  without rounding), at most 2 threads (section 12, item 17: the count does not change results).
+- The fused HC ops and the fused top-k mask resolve to enabled on the CPU (context.cpp:309-316, 646-716); the
+  RMSNorm and multiply fusion is on (ggml-cpu.c:3236-3251). Both give the same bits as the unfused graph.
+- For prompt-versus-decode comparisons, record the ubatch sizes (section 12, items 6 and 16).
+
+## Appendix B. Named tensors for intermediate dumps
+
+llama-eval-callback prints tensors by name; "-il" means the layer index is appended. In qwen4exp.cpp:
+
+- Embedding and HC: model.input_embed (486), hc_init (503), hc_norm (377), hc_gate (395), hc_inject (389, 424),
+  hc_mixed (420), hc_combine (455), ffn_out (557), l_last (562), h_nextn (567, 666), result_norm (582, 673),
+  result_output (586, 677).
+- PLE: ple_embd (1437), ple_gate (1468), ple_gated_value (1475), conv_state_at (1410), ple_conv_out (1511).
+- Gated DeltaNet: linear_attn_qkvz (690), linear_attn_qkv_mixed (696, 706), z (699, 709), beta_alpha (1123),
+  beta (1136), alpha (1137), beta_sigmoid (1140), a_softplus (1144), gate (1147), state_predelta (1165),
+  conv_output_raw (1168), conv_output_silu (1171), q_conv, k_conv, v_conv (1196-1198), q_conv_predelta,
+  k_conv_predelta, v_conv_predelta (1206-1208), final_output (1219), linear_attn_out (1222).
+- Indexer: indexer_k_raw (839), indexer_pool_k_new (864), indexer_k (871), indexer_q (877), indexer_score (883),
+  indexer_top_k (887), indexer_sel (900, 953).
+- Attention: Qcur_full (1035), Qcur_reshaped (1040), Qcur_normed (1043), Kcur (1046, 1069), Vcur (1049, 1070),
+  Kcur_normed (1053), gate_reshaped (1060), Qcur (1068), kq_mask_qsa (1005), kqv_out (1008), attn_pregate (1081),
+  gate_sigmoid (1084), attn_gated (1087), attn_output (1090); inside graph.cpp: kq (3313), kq_soft_max (3341),
+  kqv (3350).
+- MoE (graph.cpp): ffn_moe_logits (2442), ffn_moe_probs (2473), ffn_moe_argsort (2523), ffn_moe_topk (2525),
+  ffn_moe_weights (2537), ffn_moe_weights_sum (2551), ffn_moe_weights_sum_clamped (2562), ffn_moe_weights_norm
+  (2565), ffn_moe_gate_up (2615), ffn_moe_gate (2624, 2639), ffn_moe_up (2626, 2630), ffn_moe_swiglu (2678),
+  ffn_moe_down (2749), ffn_moe_weighted (2789), ffn_moe_out (2823); in qwen4exp.cpp: ffn_moe_out (1251),
+  ffn_shexp (1262), shared_expert_gate (1266), shared_expert_gate_sigmoid (1269), ffn_shexp_gated (1272).
+- Shared expert FFN (graph.cpp): ffn_up (2206), ffn_gate (2218, 2223), ffn_swiglu (2261).
+- MTP: mtp_tok_embd (620), mtp_hnorm (643), mtp_enorm (647), mtp_eh_proj (650).

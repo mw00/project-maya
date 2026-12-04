@@ -31,7 +31,10 @@
 // expands a text position. Embedding rows (pictures) carry their four components explicitly, in that same input
 // order; a file whose rope.section_order is "zyxt" feeds them to the rotary sections as [z, y, x, t], as llama.cpp
 // does. Positions must not decrease within a sequence; a token must come after the last stored position, an
-// embedding row may repeat it (as llama.cpp allows for M-RoPE).
+// embedding row may repeat it (as llama.cpp allows for M-RoPE). Text after a picture needs explicit positions: mtmd
+// advances the next text position by max(nx, ny) after an image chunk, not by one; a token span without positions
+// (and mtp_draft) continue at the last stored t + 1. Rows that share a position are ranked by arrival, which is
+// llama.cpp's (pos, cell index) order for a fresh single-sequence cache (the oracle runs use fresh contexts).
 //
 // Threads: matrix products are split over output rows, attention over heads, the experts over their rows; every
 // output element is computed by one thread in a fixed order, so the results do not depend on the thread count.

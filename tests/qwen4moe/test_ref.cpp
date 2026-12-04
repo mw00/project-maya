@@ -343,7 +343,8 @@ void part_positions(const subject & S) {
     e.forward({ tok_span(e.seq_new(), S.toks.data(), n, q4::ref_logits::all, pos.data()) }, &o);
     expect_same(S.name, "explicit positions 0..n-1", S.L, o.logits[0]);
 
-    // the same prompt from position 101: rotary angles and k-pool blocks move, the result only by rounding
+    // the same prompt from position 101: the rotary angles change (k-pools are grouped by rank, so they do not move);
+    // the result changes only by rounding
     for (int32_t & p : pos) {
         p += 101;
     }

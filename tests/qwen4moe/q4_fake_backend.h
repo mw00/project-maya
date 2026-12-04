@@ -15,6 +15,7 @@
 
 #include "q4_backend.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
