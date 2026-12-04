@@ -1,13 +1,19 @@
 # Project Maya - qwen4moe
 """Tests for serve/qwen4_tokenizer.py.
 
-The ids and pieces come from llama.cpp's own llama-tokenize (commit c1ba741d) on the tiny Qwen4 vocabulary and
-three variants of it (tests/qwen4moe/tokenizer/goldens.json, made by tools/qwen4/make_tokenize_goldens.py): the
-goldens hold each vocabulary whole, so neither llama.cpp nor a GGUF is needed here.  Also: round trips, the
-incremental decoder, plain spans, the regex scan against the exact partition, the BPE against a plain reference,
-the loaders (GGUF, Hugging Face directory with tokenizer-compat/, pack directory) and load_tokenizer's routing."""
+Against llama.cpp (commit c1ba741d) without llama.cpp or a GGUF: tests/qwen4moe/tokenizer/goldens.json (made by
+tools/qwen4/make_tokenize_goldens.py) holds the tiny Qwen4 vocabulary and three variants of it, each whole, and
+three of them with a GGUF switch set that no Qwen vocabulary sets (clean_spaces, add_space_prefix, prepend scheme
+"first").  For each: llama-tokenize's ids of every text, special tokens parsed and not, and what libllama's
+vocabulary API says - the attribute of every id, the end-of-generation set, the special ids, add_bos / add_eos, every
+piece (special tokens rendered and not) and a digest of llama_detokenize (remove_special x unparse_special) on the
+ids of every text and on random id sequences.  Also: round trips, the incremental decoder, plain spans, the regex
+scan against the exact partition, the BPE against a plain reference, the piece cache, the clean-up passes, the
+loaders (GGUF; Hugging Face directory with tokenizer-compat/, read as gguf-py's SpecialVocab reads it; pack
+directory) and load_tokenizer's routing."""
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -33,8 +39,37 @@ def load_goldens() -> dict:
         return json.load(f)
 
 
-def build(v: dict) -> Q.Qwen4Tokenizer:
-    return Q.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], v["pre"], v["meta"])
+def build(v: dict, pre: str | None = None, meta: dict | None = None) -> Q.Qwen4Tokenizer:
+    """The tokenizer of a goldens vocabulary (`pre`, `meta`: another pre-tokenizer, GGUF keys added)."""
+    return Q.Qwen4Tokenizer(v["tokens"], v["token_type"], v["merges"], pre or v["pre"], {**v["meta"], **(meta or {})})
+
+
+def golden_tok(g: dict, name: str) -> Q.Qwen4Tokenizer:
+    """The tokenizer of a vocabulary or a variant (a vocabulary with GGUF keys added) of the goldens."""
+    if name in g["vocabularies"]:
+        return build(g["vocabularies"][name])
+    var = g["variants"][name]
+    return build(g["vocabularies"][var["vocabulary"]], var["pre"], var["meta"])
+
+
+def golden_cases(g: dict, name: str) -> dict:
+    """llama_tokenize's ids for `name` (a variant names the cases that hold for it)."""
+    return g["cases"][g["variants"][name]["cases"] if name in g["variants"] else name]
+
+
+def detok_sequences(g: dict, name: str) -> list:
+    """The id sequences llama_detokenize was run on for `name`: its vocabulary's ids of every text (special tokens
+    parsed), then the random sequences."""
+    vname = g["llama_vocab"][name]["vocabulary"]
+    return g["cases"][vname]["special"] + g["detok_sequences"][vname]
+
+
+def detok_digest(outs) -> str:
+    """The generator's digest of llama_detokenize's four renderings of one sequence."""
+    h = hashlib.sha256()
+    for o in outs:
+        h.update(len(o).to_bytes(4, "little") + o)
+    return h.hexdigest()[:16]
 
 
 def reference_bpe(tok: Q.Qwen4Tokenizer, word: str) -> list[int]:
@@ -57,6 +92,15 @@ def reference_bpe(tok: Q.Qwen4Tokenizer, word: str) -> list[int]:
         else:
             out += [tok.vocab[k] for k in (chr(b) if b < 0x80 else chr(0xDC00 + b) for b in s.encode()) if k in tok.vocab]
     return out
+
+
+# (text, what llama_detokenize made of it with tokenizer.ggml.clean_spaces on), from llama.cpp c1ba741d
+CLEAN_CASES = (
+    (" ' ' ", "'' "), (" ' ' ' ", "'''"), ("a ' b", "a'b"), (" 's", "'s"), ("  's", " 's"),
+    ("x 's 'm 're 've 'll 't 'd", "x's'm're've 'll 't 'd"), (" ? ! . ,", "?!.,"), ("x ' 's", "x''s"),
+    (" ' s", "'s"), ("' '", "' '"), (" '", " '"), ("a 'r", "a 'r"), (" 's ' ", "'s'"), (" , . ' ' 's", ",.'''s"),
+    ("a  ?b", "a ?b"), (". .", ".."), ("a ' ' b", "a'' b"), (" 'RE", " 'RE"), ("x ?? y", "x?? y"),
+    (" ' '' ' ", "''''"))
 
 
 # a minimal GGUF writer (key/values only) for the loader tests
@@ -92,32 +136,57 @@ def gguf_kv(v: dict, pre: str | None = None, template: str | None = None) -> lis
 
 
 class GoldenTests(unittest.TestCase):
-    """Ids and pieces against llama-tokenize."""
+    """Everything against llama.cpp's own answers."""
 
     @classmethod
     def setUpClass(cls):
         cls.g = load_goldens()
-        cls.toks = {name: build(v) for name, v in cls.g["vocabularies"].items()}
+        cls.toks = {name: golden_tok(cls.g, name) for name in cls.g["llama_vocab"]}
 
     def test_goldens_cover_the_corners(self):
         g = self.g
         self.assertGreaterEqual(len(g["texts"]), 300)
         self.assertEqual(set(g["vocabularies"]), {"qwen4", "qwen35", "edge", "edge35"})
+        self.assertEqual(set(g["variants"]), {"qwen4-clean", "edge-space", "edge-first"})
+        self.assertEqual(set(g["llama_vocab"]), set(g["vocabularies"]) | set(g["variants"]))
         texts = set(g["texts"])
         specials = [t for t, ty in zip(g["vocabularies"]["qwen4"]["tokens"], g["vocabularies"]["qwen4"]["token_type"])
                     if ty in (3, 4)]
         self.assertEqual([], [s for s in specials if s not in texts], "every special token alone")
         for want in ("\r\n", "\t\t", "1234567890", "I'm here", "\U0001f600", "你好，世界！",
-                     "é", "aᲉ", "<|im_end|><|im_end|>"):
+                     "é", "aᲉ", "<|im_end|><|im_end|>"):
             self.assertIn(want, texts)
+        for name, lv in g["llama_vocab"].items():
+            n = len(g["vocabularies"][lv["vocabulary"]]["tokens"])
+            self.assertEqual((n, n), (len(lv["attr"]), len(lv["piece"])), name)
+            self.assertEqual(16 * len(detok_sequences(g, name)), len(lv["detok"]), name)
+        # where llama_detokenize is not the pieces joined: nowhere for the Qwen vocabularies, often for the variants
+        joined = {name: [lv["detok_not_joined"][k] for k in ("00", "01", "10", "11")]
+                  for name, lv in g["llama_vocab"].items()}
+        self.assertEqual([0, 0, 0, 0], joined["qwen4"])
+        self.assertTrue(all(joined["qwen4-clean"]), joined)
+        self.assertGreater(joined["edge-space"][0], 0)
+        self.assertGreater(joined["edge-first"][0], joined["edge-space"][0])
 
     def test_encode_matches_llama(self):
+        """Every text through every vocabulary and variant, special tokens parsed and not, with llama-tokenize's
+        add_special (the vocabulary's add_bos)."""
         for name, tok in self.toks.items():
-            add = self.g["vocabularies"][name]["add_special"]
+            add = self.g["llama_vocab"][name]["add_bos"]
+            cases = golden_cases(self.g, name)
             for mode, ps in (("special", True), ("plain", False)):
-                bad = [(t, want, got) for t, want in zip(self.g["texts"], self.g["cases"][name][mode])
+                bad = [(t, want, got) for t, want in zip(self.g["texts"], cases[mode])
                        for got in [tok.encode(t, parse_special=ps, add_special=add)] if got != want]
-                self.assertEqual([], bad[:3], f"{name}/{mode}: {len(bad)} texts differ from llama-tokenize")
+                self.assertEqual([], bad[:3], f"{name}/{mode}: {len(bad)} texts differ from llama.cpp")
+
+    def test_prepend_first_changes_ids(self):
+        """Prepend scheme "first" (U+2581 before the first raw run) changes most ids; add_space_prefix changes none
+        (llama.cpp's BPE tokenizer does not read it)."""
+        g = self.g
+        self.assertEqual(("edge-first", "edge"), (g["variants"]["edge-first"]["cases"],
+                                                  g["variants"]["edge-space"]["cases"]))
+        differ = sum(a != b for a, b in zip(g["cases"]["edge"]["special"], g["cases"]["edge-first"]["special"]))
+        self.assertGreater(differ, 300)
 
     def test_ignore_merges_matters(self):
         """The edge vocabulary holds words only reachable whole: qwen4 and qwen35 differ there, as llama's do."""
@@ -128,24 +197,61 @@ class GoldenTests(unittest.TestCase):
         self.assertEqual(tok4.encode("hello"), [tok4.vocab["hello"]])
         self.assertNotEqual(tok35.encode("hello"), [tok35.vocab["hello"]])
 
-    def test_pieces_match_llama(self):
+    def test_vocab_facts_match_llama(self):
+        """llama_vocab_get_attr of every id, llama_vocab_is_eog, the special ids (llama_vocab_bos ... fim_sep),
+        llama_vocab_get_add_bos / add_eos."""
         for name, tok in self.toks.items():
-            pieces = self.g["pieces"][name]
-            self.assertGreater(len(pieces), 300)
-            bad = [(k, h, tok.token_bytes(int(k)).hex()) for k, h in pieces.items() if tok.token_bytes(int(k)).hex() != h]
-            self.assertEqual([], bad[:5], name)
+            lv = self.g["llama_vocab"][name]
+            self.assertEqual(lv["attr"], tok._attrs, name)
+            self.assertEqual(lv["eog"], tok.eog_ids, name)
+            self.assertEqual((lv["add_bos"], lv["add_eos"]), (tok.add_bos, tok.add_eos), name)
+            for kind, want in lv["ids"].items():
+                got, want = tok.ids.get(kind), (None if want < 0 else want)
+                if kind == "eot" and got != want:
+                    # several end-of-turn texts in one vocabulary (edge: <|im_end|> and <|end|>): llama.cpp takes the
+                    # first its hash map yields, this module the first in llama.cpp's list; both end generation
+                    eots = [tok.vocab[t] for t in Q._EOT_TEXTS if t in tok.vocab]
+                    self.assertTrue(name.startswith("edge") and len(eots) > 1, name)
+                    self.assertEqual(eots[0], got, name)
+                    self.assertIn(want, eots, name)
+                    self.assertTrue({got, want} <= set(tok.eog_ids), name)
+                    continue
+                self.assertEqual(want, got, (name, kind))
 
-    def test_decode_matches_llama(self):
-        """Every golden id sequence decodes to the pieces llama-tokenize printed, joined."""
+    def test_pieces_match_llama(self):
+        """llama_token_to_piece of every id, special tokens rendered and not (hidden: the ids rendered empty)."""
+        for name, tok in self.toks.items():
+            lv = self.g["llama_vocab"][name]
+            hidden = set(lv["hidden"])
+            bad = [i for i, h in enumerate(lv["piece"]) if tok.piece(i, True).hex() != h]
+            self.assertEqual([], bad[:5], name)
+            bad = [i for i, h in enumerate(lv["piece"])
+                   if tok.piece(i, False) != (b"" if i in hidden else bytes.fromhex(h))]
+            self.assertEqual([], bad[:5], name)
+            self.assertEqual(lv["piece"], [tok.token_bytes(i).hex() for i in range(len(tok))], name)
+
+    def test_detokenize_matches_llama(self):
+        """llama_detokenize with remove_special and unparse_special off and on, on the ids of every text and on the
+        random sequences: the same four outputs per sequence (by their digest), and the same count of outputs that
+        are not the pieces joined."""
         n = 0
         for name, tok in self.toks.items():
-            pieces = {int(k): bytes.fromhex(h) for k, h in self.g["pieces"][name].items()}
-            for mode in ("special", "plain"):
-                for ids in self.g["cases"][name][mode]:
-                    if all(t in pieces for t in ids):
-                        self.assertEqual(b"".join(pieces[t] for t in ids), tok.detokenize(ids))
-                        n += 1
-        self.assertGreater(n, 5000)
+            lv = self.g["llama_vocab"][name]
+            seqs = detok_sequences(self.g, name)
+            bad, not_joined = [], [0, 0, 0, 0]
+            for j, ids in enumerate(seqs):
+                outs = [tok.detokenize(ids, remove_special=bool(k & 2), unparse_special=bool(k & 1))
+                        for k in range(4)]
+                if detok_digest(outs) != lv["detok"][16 * j:16 * j + 16]:
+                    bad.append(ids)
+                for k in range(4):
+                    not_joined[k] += outs[k] != b"".join(tok.piece(t, bool(k & 1)) for t in ids)
+                self.assertEqual(outs[1].decode("utf-8", "replace"), tok.decode(ids))
+                self.assertEqual(outs[0].decode("utf-8", "replace"), tok.decode(ids, special=False))
+                n += 1
+            self.assertEqual([], bad[:3], f"{name}: {len(bad)} of {len(seqs)} sequences detokenize otherwise")
+            self.assertEqual([lv["detok_not_joined"][k] for k in ("00", "01", "10", "11")], not_joined, name)
+        self.assertGreater(n, 6000)
 
     def test_round_trip(self):
         for name in ("qwen4", "qwen35"):
@@ -159,7 +265,7 @@ class GoldenTests(unittest.TestCase):
 
     def test_scan_equals_partition(self):
         """The regex scan (what PromptMemo repeats) gives llama.cpp's partition where it is offered."""
-        for name in ("qwen4", "qwen35"):
+        for name in ("qwen4", "qwen35", "qwen4-clean"):
             tok = self.toks[name]
             self.assertIsNotNone(tok._special_re)
             self.assertIsNotNone(tok._always_re)
@@ -167,7 +273,7 @@ class GoldenTests(unittest.TestCase):
                 for ps in (True, False):
                     self.assertEqual(tok._encode_text(text, ps, (), exact=True),
                                      tok._encode_text(text, ps, (), exact=False), text)
-        for name in ("edge", "edge35"):     # <ov / vlap> overlap: no scan, the partition runs
+        for name in ("edge", "edge35", "edge-first"):     # <ov / vlap> overlap: no scan, the partition runs
             self.assertIsNone(self.toks[name]._special_re)
             self.assertIsNone(self.toks[name]._always_re)
 
@@ -199,9 +305,9 @@ class SpecialTokenTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        g = load_goldens()
-        cls.tok = build(g["vocabularies"]["qwen4"])
-        cls.edge = build(g["vocabularies"]["edge"])
+        cls.g = load_goldens()
+        cls.tok = build(cls.g["vocabularies"]["qwen4"])
+        cls.edge = build(cls.g["vocabularies"]["edge"])
 
     def test_server_facts(self):
         tok = self.tok
@@ -209,7 +315,11 @@ class SpecialTokenTests(unittest.TestCase):
         self.assertEqual(tok.special_ids, {"tokenizer.ggml.bos_token_id": 556, "tokenizer.ggml.eos_token_id": 558,
                                            "tokenizer.ggml.padding_token_id": 556})
         self.assertEqual(tok.eog_ids, [556, 558, 575, 576, 577])   # endoftext, im_end, fim_pad, repo_name, file_sep
-        self.assertEqual((tok.bos_id, tok.eos_id, tok.add_bos, tok.add_eos), (556, 558, False, False))
+        self.assertEqual((tok.bos_id, tok.eos_id, tok.eot_id, tok.pad_id, tok.add_bos, tok.add_eos),
+                         (556, 558, 558, 556, False, False))
+        self.assertEqual({"bos": 556, "eos": 558, "eot": 558, "pad": 556, "fim_pre": 572, "fim_suf": 574,
+                          "fim_mid": 573, "fim_pad": 575, "fim_rep": 576, "fim_sep": 577}, tok.ids)
+        self.assertEqual((False, False, None), (tok.clean_spaces, tok.add_space_prefix, tok.prepend_scheme))
         self.assertEqual(tok.token_types[570], Q.TYPE_USER_DEFINED)
         self.assertEqual(len(tok.token_types), len(tok))
         self.assertEqual(tok.aliases, {})
@@ -236,6 +346,20 @@ class SpecialTokenTests(unittest.TestCase):
         ids = e.encode("hi", add_special=True)
         self.assertEqual((ids[0], ids[-1]), (e.bos_id, e.eos_id))
         self.assertEqual(b"hi", e.detokenize(ids, remove_special=True))
+
+    def test_end_of_turn_pick(self):
+        """The first end-of-turn candidate in llama.cpp's list wins (llama.cpp with libstdc++ picks the same on the
+        Qwen vocabularies; on edge it picks <|end|>), and so for fim; ids the file names are kept."""
+        e = self.edge
+        self.assertEqual(e.vocab["<|im_end|>"], e.eot_id)
+        self.assertIn(e.vocab["<|end|>"], e.eog_ids)
+        self.assertEqual(e.vocab["<|fim_prefix|>"], e.ids["fim_pre"])
+        v = self.g["vocabularies"]["edge"]
+        named = build(v, meta={"tokenizer.ggml.eot_token_id": v["tokens"].index("<|end|>")})
+        self.assertEqual(named.vocab["<|end|>"], named.eot_id)
+        self.assertEqual(e.eog_ids, named.eog_ids)
+        out_of_range = build(v, meta={"tokenizer.ggml.eot_token_id": 10 ** 6})
+        self.assertEqual(e.eot_id, out_of_range.eot_id)          # an id outside the vocabulary: detection runs
 
     def test_hidden_and_empty_pieces(self):
         e = self.edge
@@ -300,6 +424,55 @@ class SpecialTokenTests(unittest.TestCase):
         self.assertGreater(n_differ, 0)
 
 
+class SwitchTests(unittest.TestCase):
+    """The GGUF switches no Qwen vocabulary sets but llama.cpp honours (the goldens check them against llama.cpp
+    too): clean_spaces, add_space_prefix, metaspace prepend scheme "first"."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.g = load_goldens()
+        cls.v = cls.g["vocabularies"]["qwen4"]
+
+    def test_clean_spaces(self):
+        for text, want in CLEAN_CASES:
+            self.assertEqual(want.encode(), Q._clean_spaces(text.encode()), text)
+        tok = build(self.v, meta={Q._CLEAN_KEY: True})
+        self.assertTrue(tok.clean_spaces)
+        for text, want in CLEAN_CASES:
+            ids = tok.encode(text)
+            self.assertEqual(want, tok.decode(ids), text)
+            d = tok.incremental_decoder()            # the stream has the pieces' text (the clean-up needs it whole)
+            self.assertEqual(text, d.extend(ids) + d.flush(), text)
+
+    def test_add_space_prefix(self):
+        tok = build(self.v, meta={"tokenizer.ggml.add_space_prefix": True})
+        seg = tok._encode_segment
+        self.assertEqual(seg(" a b"), tok.encode(" a b"))                     # encode does not read it
+        self.assertEqual(b"a b", tok.detokenize(seg(" a b")))
+        self.assertEqual(b"<|im_end|> a b", tok.detokenize([558] + seg(" a b")))   # the first piece only
+        self.assertEqual(b" a b", tok.detokenize([558] + seg(" a b"), unparse_special=False))
+
+    def test_prepend_first(self):
+        """U+2581 before the first fragment where that is raw text not starting with it; detokenize drops the
+        leading space of the first piece rendered (past hidden special tokens)."""
+        tok = build(self.v, meta={Q._PREPEND_KEY: "first"})
+        seg = tok._encode_segment
+        self.assertIsNone(tok._special_re)           # PromptMemo's loop would not put U+2581 in
+        self.assertEqual(seg("▁hi"), tok.encode("hi"))
+        self.assertEqual(seg("▁hi") + [558] + seg("x"), tok.encode("hi<|im_end|>x", parse_special=True))
+        self.assertEqual([558] + seg("hi"), tok.encode("<|im_end|>hi", parse_special=True))
+        self.assertEqual(seg("▁<|im_end|>hi"), tok.encode("<|im_end|>hi", parse_special=False))
+        self.assertEqual(seg("▁x"), tok.encode("▁x"))
+        self.assertEqual([], tok.encode(""))
+        ids = [558] + seg(" a b")
+        self.assertEqual(b"<|im_end|> a b", tok.detokenize(ids))
+        self.assertEqual(b"a b", tok.detokenize(ids, unparse_special=False))
+        d = tok.incremental_decoder(special=False)
+        self.assertEqual("a b", d.extend(ids) + d.flush())
+        with self.assertRaises(ValueError):
+            build(self.v, meta={Q._PREPEND_KEY: "always"})
+
+
 class DecoderTests(unittest.TestCase):
 
     @classmethod
@@ -322,6 +495,24 @@ class DecoderTests(unittest.TestCase):
                 self.assertEqual(want, "".join(chunks), text)
                 if "�" not in want:
                     self.assertFalse(any("�" in c for c in chunks), text)
+
+    def test_incremental_on_every_golden_sequence(self):
+        """Every sequence llama_detokenize was run on, through every vocabulary and variant, one id at a time: the
+        stream is decode()'s text (where clean_spaces is on, the pieces' text: the clean-up needs the whole)."""
+        n = 0
+        for name in self.g["llama_vocab"]:
+            tok = golden_tok(self.g, name)
+            for ids in detok_sequences(self.g, name):
+                for special in (True, False):
+                    d = tok.incremental_decoder(special=special)
+                    got = "".join(d.push(t) for t in ids) + d.flush()
+                    if tok.clean_spaces:
+                        want = b"".join(tok.piece(t, special) for t in ids).decode("utf-8", "replace")
+                    else:
+                        want = tok.decode(ids, special=special)
+                    self.assertEqual(want, got, (name, ids, special))
+                    n += 1
+        self.assertGreater(n, 12000)
 
     def test_holds_partial_characters(self):
         tok = self.tok
@@ -388,8 +579,24 @@ class BpeTests(unittest.TestCase):
             self.assertLess(time.perf_counter() - t0, 10.0)
             self.assertEqual(text, tok.decode(ids))
 
+    def test_piece_cache(self):
+        """The piece cache is bounded and changes no ids."""
+        g = load_goldens()
+        tok, small = build(g["vocabularies"]["qwen4"]), build(g["vocabularies"]["qwen4"])
+        small.CACHE_MAX = 40
+        for _ in range(2):
+            for text in g["texts"]:
+                want = tok._encode_text(text, True, (), exact=True)
+                self.assertEqual(want, small.encode(text, parse_special=True), text)
+                self.assertLessEqual(len(small._cache), 40)
+        self.assertGreater(len(tok._cache), 40)
+        self.assertEqual(tok._cache, {p: tok._encode_piece(p) for p in tok._cache})
+
 
 class LoaderTests(unittest.TestCase):
+
+    HF_CFG = {"add_bos_token": False, "bos_token": None, "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>",
+              "chat_template": "{{ x }}"}
 
     @classmethod
     def setUpClass(cls):
@@ -466,7 +673,11 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual("[EMPTY_1]", tok.tokens[1])
         self.assertEqual((None, None), (tok.bos_id, tok.eos_id))      # the default 11 is out of range here
 
-    def hf_dir(self, root: Path, ignore_merges=True, pairs=True, compat=False):
+    def hf_dir(self, root: Path, ignore_merges=True, pairs=True, compat=False, cfg=HF_CFG, post=None,
+               ids_cfg=None, merges_txt=False, extra_pre=()):
+        """A Hugging Face model directory holding the qwen4 vocabulary: tokenizer.json at the root or in
+        tokenizer-compat/, tokenizer_config.json there (cfg; None: none), the model's config.json (vocab_size: the
+        text model's) and, read beside tokenizer.json, the special ids (ids_cfg)."""
         v = self.v
         tdir = root / "tokenizer-compat" if compat else root
         tdir.mkdir(parents=True, exist_ok=True)
@@ -478,27 +689,38 @@ class LoaderTests(unittest.TestCase):
                 added.append({"id": i, "content": t, "special": ty == 3 and not t.startswith("<|"),
                               "normalized": False, "lstrip": False, "rstrip": False, "single_word": False})
         merges = [m.split(" ", 1) for m in v["merges"]] if pairs else list(v["merges"])
+        if merges_txt:      # the merges in merges.txt instead: a header, a blank and a malformed line among them
+            merges = []
+            lines = ["#version: 0.2"] + v["merges"][:5] + ["", "not a merge", "a b c"] + v["merges"][5:]
+            (tdir / "merges.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         tj = {"version": "1.0", "added_tokens": added, "normalizer": {"type": "NFC"},
               "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
                   {"type": "Split", "pattern": {"Regex": Q._QWEN35_HF_PATTERN}, "behavior": "Isolated",
                    "invert": False},
-                  {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
-              "post_processor": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
-                                 "use_regex": False},
+                  {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
+                  *extra_pre]},
+              "post_processor": post or {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
+                                         "use_regex": False},
               "model": {"type": "BPE", "ignore_merges": ignore_merges, "vocab": vocab, "merges": merges}}
         (tdir / "tokenizer.json").write_text(json.dumps(tj), encoding="utf-8")
-        (tdir / "tokenizer_config.json").write_text(json.dumps(
-            {"add_bos_token": False, "bos_token": None, "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>",
-             "chat_template": "{{ x }}"}), encoding="utf-8")
-        # the model's config.json (vocab_size: the text model's) and, read beside tokenizer.json, its special ids
+        if cfg is not None:
+            (tdir / "tokenizer_config.json").write_text(json.dumps(cfg), encoding="utf-8")
         model_cfg = {"text_config": {"vocab_size": len(v["tokens"])}, "vocab_size": 7}
-        ids_cfg = {"bos_token_id": 556, "eos_token_id": 1}
+        ids_cfg = {"bos_token_id": 556, "eos_token_id": 1} if ids_cfg is None else ids_cfg
         if compat:
             (root / "config.json").write_text(json.dumps(model_cfg), encoding="utf-8")
             (tdir / "config.json").write_text(json.dumps(ids_cfg), encoding="utf-8")
         else:
             (root / "config.json").write_text(json.dumps({**model_cfg, **ids_cfg}), encoding="utf-8")
         return root
+
+    @staticmethod
+    def hf_keys(root: Path) -> tuple[dict, str | None]:
+        """The GGUF keys gguf-py's SpecialVocab would write for the directory (merges apart) and its template."""
+        tdir = Q._hf_tokenizer_dir(root)
+        meta, template = Q._hf_special_vocab(tdir, json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8")))
+        meta.pop("merges")
+        return meta, template
 
     def test_hf_dir(self):
         root = self.hf_dir(self.tmp / "hf")
@@ -510,12 +732,99 @@ class LoaderTests(unittest.TestCase):
         self.assertIsInstance(Q.load_tokenizer(root), Q.Qwen4Tokenizer)
         self.same(Q.Qwen4Tokenizer.from_hf_dir(self.hf_dir(self.tmp / "hf35", ignore_merges=False, pairs=False)),
                   "qwen35")
+        self.same(Q.Qwen4Tokenizer.from_hf_dir(self.hf_dir(self.tmp / "txt", merges_txt=True)))
 
     def test_hf_compat_dir(self):
         root = self.hf_dir(self.tmp / "model", compat=True)
         self.assertFalse((root / "tokenizer.json").exists())
         self.assertEqual("qwen4", Q.tokenizer_pre(root))
         self.same(Q.load_tokenizer(root))
+        # a tokenizer.json at the root is the one the converter reads
+        (root / "tokenizer.json").write_text(json.dumps({"model": {"type": "Unigram"}}), encoding="utf-8")
+        self.assertIsNone(Q.tokenizer_pre(root))
+        self.assertIsNone(Q.load_tokenizer(root))
+
+    def test_hf_special_vocab(self):
+        """What gguf-py's SpecialVocab makes of the directory, as the converter writes it into the GGUF."""
+        bos, eos, pad, add_bos, add_eos, eot, sep, add_sep = (
+            "tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id",
+            "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token", "tokenizer.ggml.eot_token_id",
+            "tokenizer.ggml.seperator_token_id", "tokenizer.ggml.add_sep_token")
+        # tokenizer_config.json first (its tokens looked up among the added tokens), then config.json; the
+        # ByteLevel post-processor leaves add_bos / add_eos off
+        meta, template = self.hf_keys(self.hf_dir(self.tmp / "a"))
+        self.assertEqual({bos: 556, eos: 558, pad: 556, add_bos: False, add_eos: False}, meta)
+        self.assertEqual("{{ x }}", template)
+        # no tokenizer_config.json: config.json's ids alone, no template
+        meta, template = self.hf_keys(self.hf_dir(self.tmp / "b", cfg=None))
+        self.assertEqual(({bos: 556, eos: 1, add_bos: False, add_eos: False}, None), (meta, template))
+        # config.json's text_config where the root has no id
+        meta, _ = self.hf_keys(self.hf_dir(self.tmp / "c", cfg=None,
+                                           ids_cfg={"bos_token_id": 557, "text_config": {
+                                               "vocab_size": len(self.v["tokens"]), "bos_token_id": 556,
+                                               "eos_token_id": 558, "pad_token_id": 556}}))
+        self.assertEqual({bos: 557, eos: 558, pad: 556, add_bos: False, add_eos: False}, meta)
+        # TemplateProcessing: a first token becomes bos (and adds it), the last one eos
+        single = [{"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+                  {"SpecialToken": {"id": "<|im_end|>", "type_id": 0}}]
+        post = {"type": "TemplateProcessing", "single": single, "pair": [], "special_tokens": {}}
+        root = self.hf_dir(self.tmp / "d", cfg={"eos_token": "<|im_end|>"}, post=post)
+        meta, _ = self.hf_keys(root)
+        self.assertEqual({bos: 556, eos: 558, add_bos: True, add_eos: True}, meta)
+        tok = Q.Qwen4Tokenizer.from_hf_dir(root)
+        self.assertEqual([556] + tok.encode("hi") + [558], tok.encode("hi", add_special=True))
+        self.assertEqual(b"hi", tok.detokenize(tok.encode("hi", add_special=True), remove_special=True))
+        # ... and a last token other than the configured eos takes its place: the old eos becomes eot
+        post = {"type": "TemplateProcessing", "single": single[1:], "pair": [], "special_tokens": {}}
+        root = self.hf_dir(self.tmp / "e", cfg={"eos_token": "<|endoftext|>", "add_bos_token": False}, post=post)
+        meta, _ = self.hf_keys(root)
+        self.assertEqual({bos: 556, eos: 558, eot: 556, add_bos: False, add_eos: True}, meta)
+        tok = Q.Qwen4Tokenizer.from_hf_dir(root)
+        self.assertEqual((558, 556), (tok.eos_id, tok.eot_id))
+        # RobertaProcessing adds bos, eos and sep (sep: its own, where the config names none)
+        post = {"type": "RobertaProcessing", "sep": ["<|im_end|>", 558], "cls": ["<|endoftext|>", 556],
+                "trim_offsets": False, "add_prefix_space": False}
+        meta, _ = self.hf_keys(self.hf_dir(self.tmp / "f", cfg={"eos_token": "<|im_end|>"}, post=post))
+        self.assertEqual({bos: 556, eos: 558, sep: 558, add_bos: True, add_eos: True, add_sep: True}, meta)
+        # clean_up_tokenization_spaces is the vocabulary's clean_spaces
+        root = self.hf_dir(self.tmp / "g", cfg={**self.HF_CFG, "clean_up_tokenization_spaces": True})
+        self.assertTrue(Q.Qwen4Tokenizer.from_hf_dir(root).clean_spaces)
+        self.assertEqual("x's.", Q.Qwen4Tokenizer.from_hf_dir(root).decode(build(self.v).encode("x 's .")))
+        root = self.hf_dir(self.tmp / "h", cfg={**self.HF_CFG, "clean_up_tokenization_spaces": False})
+        self.assertEqual(False, self.hf_keys(root)[0][Q._CLEAN_KEY])
+        # a Metaspace pre-tokenizer's prepend scheme
+        meta_first = {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": False}
+        root = self.hf_dir(self.tmp / "i", extra_pre=[meta_first])
+        tok = Q.Qwen4Tokenizer.from_hf_dir(root)
+        self.assertEqual(("qwen4", "first"), (tok.pre, tok.prepend_scheme))
+        self.assertEqual(tok._encode_segment("▁hi"), tok.encode("hi"))
+        root = self.hf_dir(self.tmp / "j", extra_pre=[{**meta_first, "prepend_scheme": "always"}])
+        with self.assertRaises(ValueError):
+            Q.Qwen4Tokenizer.from_hf_dir(root)
+        # a negative id is an error, as in gguf-py
+        with self.assertRaises(ValueError):
+            self.hf_keys(self.hf_dir(self.tmp / "k", ids_cfg={"eos_token_id": -1}))
+
+    def test_hf_chat_template(self):
+        """chat_template.jinja, else chat_template.json, else tokenizer_config.json's own (a list of named ones: the
+        last "default"); nothing without a tokenizer_config.json."""
+        root = self.hf_dir(self.tmp / "t")
+        (root / "chat_template.json").write_text(json.dumps({"chat_template": "{{ json }}"}), encoding="utf-8")
+        (root / "chat_template.jinja").write_text("{{ jinja }}", encoding="utf-8")
+        self.assertEqual("{{ jinja }}", Q.Qwen4Tokenizer.from_hf_dir(root).chat_template)
+        (root / "chat_template.jinja").unlink()
+        self.assertEqual("{{ json }}", Q.Qwen4Tokenizer.from_hf_dir(root).chat_template)
+        (root / "chat_template.json").unlink()
+        self.assertEqual("{{ x }}", Q.Qwen4Tokenizer.from_hf_dir(root).chat_template)
+        named = [{"name": "tool_use", "template": "{{ t }}"}, {"name": "default", "template": "{{ d }}"},
+                 {"name": "default", "template": "{{ d2 }}"}, {"name": "default", "template": None}]
+        root = self.hf_dir(self.tmp / "u", cfg={**self.HF_CFG, "chat_template": named})
+        self.assertEqual("{{ d2 }}", Q.Qwen4Tokenizer.from_hf_dir(root).chat_template)
+        root = self.hf_dir(self.tmp / "v", cfg={**self.HF_CFG, "chat_template": named[:1]})
+        self.assertIsNone(Q.Qwen4Tokenizer.from_hf_dir(root).chat_template)
+        root = self.hf_dir(self.tmp / "w", cfg=None)
+        (root / "chat_template.jinja").write_text("{{ jinja }}", encoding="utf-8")
+        self.assertIsNone(Q.Qwen4Tokenizer.from_hf_dir(root).chat_template)
 
     def test_hf_other_family(self):
         root = self.hf_dir(self.tmp / "other")
@@ -552,8 +861,7 @@ class LoaderTests(unittest.TestCase):
         self.assertIsNone(Q.load_tokenizer(out))
         self.assertIsNone(Q.load_tokenizer(self.tmp / "nothing-here"))
         # the switches go through the pack too
-        sw = build({**self.v, "meta": {**self.v["meta"], Q._CLEAN_KEY: True, "tokenizer.ggml.add_space_prefix": True,
-                                       Q._PREPEND_KEY: "first"}})
+        sw = build(self.v, meta={Q._CLEAN_KEY: True, "tokenizer.ggml.add_space_prefix": True, Q._PREPEND_KEY: "first"})
         back = Q.Qwen4Tokenizer.from_pack_dir(Q.write_pack_dir(sw, self.tmp / "pack2"))
         self.assertEqual((True, True, "first"), (back.clean_spaces, back.add_space_prefix, back.prepend_scheme))
         self.assertEqual(sw.encode(" x. 's", True), back.encode(" x. 's", True))
