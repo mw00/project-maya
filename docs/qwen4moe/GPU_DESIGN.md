@@ -881,7 +881,9 @@ not depend on how many work-groups run. Decode at 4K: 33 chunks of 64 kept entri
   out rows (`:1876-1888`).
 - `q4k_draft_pick<NT = 1024>`, one work-group: top 10 of the logits by (logit descending, id ascending) (per-thread
   top-10 lists merged in LDS), `p_top = 1 / Σ_{j<10} q4x_expf(l_j − l_0)` summed in rank order (`mtp_draft`,
-  `q4_ref.cpp:2341-2352`); `p_top < p_min` sets the stop flag, else the token is the top id. Bars: the token S (equal
+  `q4_ref.cpp:2341-2352`); `p_top < p_min` sets the stop flag, else the token is the top id (Spec: llama.cpp's MTP
+  drafter samples with top-k 10, takes the top candidate and stops when its probability is below `p_min`,
+  `common/speculative.cpp:1999-2001`, `:2337-2345`, at most `n_max` tokens, `:2358`). Bars: the token S (equal
   where the top-1/top-2 logit margin exceeds 1e-4), `p_top` U(16).
 - Spec: the trunk's hc-wide output before the head mix is `h_nextn` (`qwen4exp.cpp:565-568`); the head is the
   hc mix with the head weights and no inject, which is the output norm (`:576-582`), then `output` (`:585`); rows
@@ -1292,29 +1294,31 @@ structs follow 4.14. Every package keeps the compile gate green and names its te
 
 ## Appendix A. Reference index
 
-Lines of `src/qwen4moe/q4_ref.cpp` at commit `3af2716`.
+Spec: llama.cpp at `c1ba741d` (file names as in the header: `qwen4exp.cpp`, `dnb.cpp`, `hidx.cpp` in
+`ref/llama.cpp-qwen4/src`; `graph.cpp`, `model.cpp`, `models.h`, `ops.cpp`, `unary-ops.cpp`, `vec.h` in the full
+checkout). Reference: lines of `src/qwen4moe/q4_ref.cpp` at commit `3af2716`.
 
-| Operation | Reference | Dumps | Kernel (section) |
-| --- | --- | --- | --- |
-| sigmoid, silu, softplus, sgn | `op_*` :37-40 | | `q4x_*` (5.4) |
-| dot product | `dot` :43 | | canonical dot (5.3) |
-| RMSNorm | `rms_norm_row` :59 | `norm` | `q4k_norm` (4.4) |
-| softmax | `softmax_inplace` :72 | | router (4.7), attention (4.8.7) |
-| pool padding | `kpool_pad` :226 | | `q4k_qsa_topk` (4.8.6) |
-| state init | `init_state` :593 | | `seq_clear` (3.9) |
-| matmul | `matmul` :654 | per op | `q4k_gemv`, `q4k_gemm` (4.2, 4.3) |
-| IMRoPE | `rope_cache` :692, `rope_apply` :733 | `Qcur`, `Kcur` | host rows + norm kernels (4.5) |
-| HC mix | `hc_mix` :748 | `hc_norm`, `hc_inject`, `hc_gate`, `hc_mixed` | 4.6 |
-| HC combine | `hc_combine` :827 | `hc_combine`, `l_last` | `q4k_hc_combine` (4.6) |
-| PLE rows | `ple_rows` :847 | `ple_embd` | host (4.10) |
-| PLE layer | `ple_layer` :899 | `ple_gate`, `ple_gated_value`, `conv_state_at`, `ple_conv_out` | 4.10 |
-| GDN | `gdn_layer` :985 | `linear_attn_qkvz`, `beta_sigmoid`, `a_softplus`, `gate`, `conv_output_raw`, `conv_output_silu`, `q_conv`, `k_conv`, `v_conv`, `attn_output`, `new_state`, `final_output`, `linear_attn_out` | 4.9 |
-| QSA indexer | `attn_layer` :1184-1299 | `indexer_k_raw`, `indexer_pool_k_new`, `indexer_k`, `indexer_q`, `indexer_score`, `indexer_top_k`, `indexer_sel` | 4.8.3 to 4.8.6 |
-| attention | `attn_layer` :1312-1451 | `Qcur_full`, `Qcur_normed`, `Kcur_normed`, `Qcur`, `Kcur`, `Vcur`, `kq_soft_max`, `kqv`, `attn_pregate`, `gate_sigmoid`, `attn_gated`, `attn_output` | 4.8.1, 4.8.2, 4.8.7 |
-| MoE | `ffn_layer` :1458 | `ffn_moe_logits`, `ffn_moe_probs`, `ffn_moe_group_topk`, `ffn_moe_topk`, `ffn_moe_weights_sum_clamped`, `ffn_moe_gate`, `ffn_moe_weighted`, `ffn_shexp`, `ffn_out` | 4.7 |
-| output head | `head` :1688 | `result_norm`, `result_output` | 4.11 |
-| trunk step | `trunk_ubatch` :1699 | `ple_embd`, `model.input_embed`, `hc_init`, `h_nextn` | 4.13 |
-| MTP block | `mtp_ubatch` :1795 | `mtp_tok_embd`, `mtp_hnorm`, `mtp_enorm`, `mtp_eh_proj` | 4.11 |
-| cache cut | `truncate_mem` :1898 | | 3.6, 3.9 |
-| draft | `mtp_draft` :2321 | | `q4k_draft_pick` (4.11), 6.4 |
-| positions | `forward` :2215-2217, :2223-2224 | | 4.5 |
+| Operation | Spec (llama.cpp) | Reference | Dumps | Kernel (section) |
+| --- | --- | --- | --- | --- |
+| sigmoid, silu, softplus, sgn | `unary-ops.cpp:7`, `:31`, `:80`; `vec.h:1090` | `op_*` :37-40 | | `q4x_*` (5.4) |
+| dot product | `ggml_mul_mat` (`ggml-cpu.c:1341`) | `dot` :43 | | canonical dot (5.3) |
+| RMSNorm | `graph.cpp:2026-2034`, `ops.cpp:4263-4270`; L2 `models.h:14`; gated `qwen4exp.cpp:714-724` | `rms_norm_row` :59 | `norm` | `q4k_norm` (4.4) |
+| softmax | `ops.cpp:6003-6039` | `softmax_inplace` :72 | | router (4.7), attention (4.8.7) |
+| pool padding | `hidx.cpp:364-367` | `kpool_pad` :226 | | `q4k_qsa_topk` (4.8.6) |
+| state init | zeroed recurrent rows of a new sequence | `init_state` :593 | | `seq_clear` (3.9) |
+| matmul | `build_lora_mm` `graph.cpp:1908` | `matmul` :654 | per op | `q4k_gemv`, `q4k_gemm` (4.2, 4.3) |
+| IMRoPE | `graph.cpp:1859-1880`, `ops.cpp:6318`, `:6351-6420`, `:6423`; uses `qwen4exp.cpp:862`, `:876`, `:1065-1066` | `rope_cache` :692, `rope_apply` :733 | `Qcur`, `Kcur` | host rows + norm kernels (4.5) |
+| HC mix | `qwen4exp.cpp:361-428` | `hc_mix` :748 | `hc_norm`, `hc_inject`, `hc_gate`, `hc_mixed` | 4.6 |
+| HC combine | `qwen4exp.cpp:430-458` | `hc_combine` :827 | `hc_combine`, `l_last` | `q4k_hc_combine` (4.6) |
+| PLE rows | `qwen4exp.cpp:1311-1382`, `:1419-1440` | `ple_rows` :847 | `ple_embd` | host, row cache (4.10) |
+| PLE layer | `qwen4exp.cpp:1442-1514` | `ple_layer` :899 | `ple_gate`, `ple_gated_value`, `conv_state_at`, `ple_conv_out` | 4.10 |
+| GDN | `qwen4exp.cpp:681-724`, `:1095-1225`, `:1386-1417`; `dnb.cpp:8-51`, `:287-319`; `ops.cpp:10122-10128`, `:11440-11481` | `gdn_layer` :985 | `linear_attn_qkvz`, `beta_sigmoid`, `a_softplus`, `gate`, `conv_output_raw`, `conv_output_silu`, `q_conv`, `k_conv`, `v_conv`, `attn_output`, `new_state`, `final_output`, `linear_attn_out` | 4.9 |
+| QSA indexer | `qwen4exp.cpp:821-956`; `ops.cpp:12794-12797`, `:8939-8948`, `:11871`; `hidx.cpp:449`, `:858-897`, `:937-996` | `attn_layer` :1184-1299 | `indexer_k_raw`, `indexer_pool_k_new`, `indexer_k`, `indexer_q`, `indexer_score`, `indexer_top_k`, `indexer_sel` | 4.8.3 to 4.8.6 |
+| attention | `qwen4exp.cpp:959-1093`; `graph.cpp:3197`, `:3339` | `attn_layer` :1312-1451 | `Qcur_full`, `Qcur_normed`, `Kcur_normed`, `Qcur`, `Kcur`, `Vcur`, `kq_soft_max`, `kqv`, `attn_pregate`, `gate_sigmoid`, `attn_gated`, `attn_output` | 4.8.1, 4.8.2, 4.8.7 |
+| MoE | `qwen4exp.cpp:1227-1281`; `graph.cpp:2409-2823`; `model.cpp:1629-1630` | `ffn_layer` :1458 | `ffn_moe_logits`, `ffn_moe_probs`, `ffn_moe_group_topk`, `ffn_moe_topk`, `ffn_moe_weights_sum_clamped`, `ffn_moe_gate`, `ffn_moe_weighted`, `ffn_shexp`, `ffn_out` | 4.7 |
+| output head | `qwen4exp.cpp:565-587` | `head` :1688 | `result_norm`, `result_output` | 4.11 |
+| trunk step | `qwen4exp.cpp:460-588` | `trunk_ubatch` :1699 | `ple_embd`, `model.input_embed`, `hc_init`, `h_nextn` | 4.13 |
+| MTP block | `qwen4exp.cpp:590-679` | `mtp_ubatch` :1795 | `mtp_tok_embd`, `mtp_hnorm`, `mtp_enorm`, `mtp_eh_proj` | 4.11 |
+| cache cut | `hidx.cpp:156-182` (`mem_idx_stale`), `:386-480` | `truncate_mem` :1898 | | 3.6, 3.9 |
+| draft | `common/speculative.cpp:1999-2001` (top-k 10), `:2337-2345` (greedy id, stop below `p_min`), `:2358` (`n_max`) | `mtp_draft` :2321 | | `q4k_draft_pick` (4.11), 6.4 |
+| positions | `hidx.cpp:884-890` (pools); token positions from the batch | `forward` :2215-2217, :2223-2224 | | 4.5 |
