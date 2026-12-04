@@ -81,8 +81,11 @@ jobs:
       - name: Installer and tools tests
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools -p "test_*.py"'
 
-  # The Qwen4 MoE engine (src/qwen4moe) on the CPU: its standalone build and tests (tests/qwen4moe/CMakeLists.txt) on tiny
-  # generated models (tools/qwen4/make_tiny_gguf.py, byte-identical to tests/qwen4moe/tiny_manifest.json) - no GPU needed
+  # The Qwen4 MoE engine (src/qwen4moe) on the CPU: its build and tests on tiny generated models
+  # (tools/qwen4/make_tiny_gguf.py, byte-identical to tests/qwen4moe/tiny_manifest.json), the serve contract on the
+  # built engine and the clean-room guard - no GPU needed. tools/qwen4/ci/build_backend.sh builds
+  # tests/qwen4moe/CMakeLists.txt, or the top-level CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON once it has that option.
+  # The contract and the guard run even after a failure.
   qwen4moe:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -95,9 +98,19 @@ jobs:
         run: |
           python -m pip install --quiet numpy
           python tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
-      - name: Build (CPU)
-        run: |
-          cmake -S tests/qwen4moe -B "$RUNNER_TEMP/build-q4" -DCMAKE_BUILD_TYPE=Release
-          cmake --build "$RUNNER_TEMP/build-q4" -j 4
-      - name: Engine tests
-        run: ctest --test-dir "$RUNNER_TEMP/build-q4" --output-on-failure --timeout 900
+      - name: Build and engine tests (CPU)
+        id: build
+        env:
+          Q4_CI_TEST: "1"
+          Q4_CI_JOBS: "4"
+        run: bash tools/qwen4/ci/build_backend.sh cpu - "$RUNNER_TEMP/build-q4"
+      - name: Serve contract on the built engine
+        if: ${{ !cancelled() && steps.build.outputs.engine != '' }}
+        timeout-minutes: 10
+        env:
+          MAYA_TEST_Q4_ENGINE: ${{ steps.build.outputs.engine }}
+          MAYA_TEST_Q4_GGUF: ${{ github.workspace }}/bench/qwen4moe/q4tiny-full.gguf
+        run: python -m unittest serve.test_qwen4moe_contract -v
+      - name: Clean-room guard
+        if: ${{ !cancelled() }}
+        run: python tools/check_qwen4moe_clean.py
