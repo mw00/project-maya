@@ -5420,8 +5420,36 @@ int main(int argc, char** argv) {
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         if (native_pack || maya::core::native_embed() != nullptr) skip.insert("token_embd.weight");
     }
+    // A layer split's stage loads only the weights of the layers it runs: every tensor of a layer outside
+    // [lb, le) joins the skip set, whose rows then keep their metadata and get no bytes.  (Every stage used
+    // to carry the whole model's dense arena AND its whole native dense - ~2.1 GiB a stage - which a 5060
+    // stage cannot spare from the expert cache; the prompt path's chunk is what pays for it.)
+    auto layer_skip = [](const std::string& pack_dir, const std::set<std::string>& base, int64_t lb, int64_t le) {
+        std::set<std::string> out = base;
+        std::FILE* f = std::fopen((pack_dir + "/index.txt").c_str(), "rb");
+        if (f == nullptr) return out;
+        char line[1024];
+        while (std::fgets(line, sizeof line, f)) {
+            if (line[0] == '#') continue;
+            char name[256] = {0};
+            if (std::sscanf(line, "%255s", name) != 1) continue;
+            const std::string n = name;
+            if (n.rfind("blk.", 0) != 0) continue;
+            char* end = nullptr;
+            const long k = std::strtol(n.c_str() + 4, &end, 10);
+            if (end == n.c_str() + 4 || end == nullptr || *end != '.') continue;
+            if (k < lb || (le >= 0 && k >= le)) out.insert(n);
+        }
+        std::fclose(f);
+        return out;
+    };
+    // stage 0 (the main path) runs layers [0, split_at[0]) of a split; -1 (no split, or a split auto's
+    // placement that comes later) keeps the whole table
+    const int64_t main_le = multi_gpu && !split_at.empty() ? split_at[0] : -1;
+    const std::set<std::string> skip_main = main_le >= 0 ? layer_skip(o.pack, skip, 0, main_le) : skip;
     uint64_t pool_bytes = 0;
-    if (!maya::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (!maya::core::WeightTable::pool_bytes(o.pack, pool_bytes, err,
+                                             skip_main.empty() ? nullptr : &skip_main)) {
         std::fprintf(stderr, "maya generate: %s\n", err.c_str());
         return 1;
     }
@@ -5432,17 +5460,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     maya::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (!wt.load(o.pack, arena, pool_bytes, err, skip_main.empty() ? nullptr : &skip_main)) {
         std::fprintf(stderr, "maya generate: %s\n", err.c_str());
         return 1;
     }
     std::fprintf(stderr, "maya generate: %llu MiB of weights loaded from %s (%zu canonical tensors skipped: "
                          "served natively)\n",
-                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), skip.size());
+                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), skip_main.size());
 
     maya::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key, 0, main_le)) {
             std::fprintf(stderr, "maya generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -5627,11 +5655,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // A layer split's stage 0 sizes its session to the layers it runs, like every stage does: at 500k a full
-    // session is ~6 GiB (all the QSA states) and stage 0 needs only its share - the rest was VRAM the expert
-    // cache (and then the prompt path's borrow) could not use.  (--layer-split auto picks its split points later,
-    // so it keeps the full session.)
-    const int64_t main_le = multi_gpu && !split_at.empty() ? split_at[0] : -1;
+    // A layer split's stage 0 sizes its session to the layers it runs, like every stage does (main_le, above):
+    // at 500k a full session is ~6 GiB (all the QSA states) and stage 0 needs only its share - the rest was VRAM
+    // the expert cache (and then the prompt path's borrow) could not use.  (--layer-split auto picks its split
+    // points later, so it keeps the full session.)
     void* sbuf = nullptr;
     if (cudaMalloc(&sbuf, maya::core::session_bytes(g, o.max_context, K, 0, main_le)) != cudaSuccess) {
         std::fprintf(stderr, "maya generate: session state allocation failed\n");
@@ -5796,14 +5823,22 @@ int main(int argc, char** argv) {
             return 1;
         }
         const maya::core::OnDevice on(st.dev);
+        // this stage's share only: the pack rows (and the native dense) of the layers it does not run
+        const std::set<std::string> skip_s = layer_skip(o.pack, skip, st.lb, st.le);
+        uint64_t pool_s = 0;
+        if (!maya::core::WeightTable::pool_bytes(o.pack, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
+            std::fprintf(stderr, "maya generate: layer split, CUDA%d weights: %s\n", st.dev, err.c_str());
+            return 1;
+        }
         void* arena_s = nullptr;
-        if (cudaMalloc(&arena_s, pool_bytes) != cudaSuccess ||
-            !st.wt.load(o.pack, arena_s, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        if (cudaMalloc(&arena_s, pool_s) != cudaSuccess ||
+            !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
             std::fprintf(stderr, "maya generate: layer split, CUDA%d weights: %s\n", st.dev,
                          err.empty() ? "the weight arena does not fit" : err.c_str());
             return 1;
         }
-        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+        if (!o.native_dense_gguf.empty() &&
+            !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key, st.lb, st.le)) {
             std::fprintf(stderr, "maya generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return 1;
@@ -6295,6 +6330,14 @@ int main(int argc, char** argv) {
             used += b;
             sized_slots.push_back((int64_t) lay.blob_bytes(pr.first));
         }
+        // a borrowing split: the room past the profile is opened as empty, lendable slots (as the stages do)
+        if (split_borrow) {
+            const uint64_t b = ((uint64_t) lay.max_blob + 255) / 256 * 256;
+            while (used + b <= cap) {
+                used += b;
+                sized_slots.push_back((int64_t) lay.max_blob);
+            }
+        }
         o.expert_cache = (int) sized_slots.size();
     }
     if (o.expert_cache > 0) {
@@ -6468,6 +6511,16 @@ int main(int argc, char** argv) {
             if (used + b > room) break;
             used += b;
             sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        }
+        // a borrowing split opens the room past the profile as EMPTY slots: a stage that runs one or two layers
+        // has only its 256/512 pairs to fill, and the lendable tail used to be that same size - the prompt
+        // chunk could never grow past it.  An empty slot holds any layer's blob, so it is a lendable slot.
+        if (split_borrow) {
+            const int64_t b = native_pack ? ((int64_t) lay.max_blob + 255) / 256 * 256 : (int64_t) lay.max_blob;
+            while (used + b <= room) {
+                used += b;
+                sized.push_back((int64_t) lay.max_blob);
+            }
         }
         if (sized.empty() ||
             !(native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
