@@ -606,7 +606,10 @@ class RealEngineCpu(unittest.TestCase):
             # the tiny model keeps no draft (random MTP weights), so row f checks the rejection path only; kept
             # drafts are covered by test_draft.cpp's oracle head
             self.assertGreater(h.results["f-cpu"]["details"]["drafts_offered"], 0)
-            self.assertEqual(st["j-cpu"], "not_available", h.results["j-cpu"]["reason"])
+            # pictures: the engine takes --mmproj now; this run gives none, so the row is not run (and says why)
+            self.assertIn(st["j-cpu"], ("not_run", "not_available"), h.results["j-cpu"]["reason"])
+            if st["j-cpu"] == "not_run":
+                self.assertIn("--mmproj", h.results["j-cpu"]["reason"])
 
 
 if __name__ == "__main__":

@@ -866,6 +866,16 @@ def main(argv: list[str]) -> int:
     except (AttributeError, ValueError):
         pass
 
+    if len(argv) == 1 and argv[0] in ("--version", "--help", "-h"):  # as the engine: stdout only, exit 0, no model
+        sys.stdout.write(f"{NAME} {VERSION}\n" if argv[0] == "--version" else
+                         f"{NAME} (serve/qwen4moe_fake_engine.py: a stand-in that runs no model)\n\n"
+                         f"usage: {NAME} --serve --model <file.gguf> [options]\n\n"
+                         "  --max-context N    the positions one conversation holds\n"
+                         "  --prefill-chunk N  prompt tokens per step\n"
+                         "  --version, --help  print the version or this text and exit\n")
+        sys.stdout.flush()
+        return 0
+
     def log(s: str):
         sys.stderr.write(s + "\n")
         sys.stderr.flush()
