@@ -500,7 +500,9 @@ class Steps(unittest.TestCase):
         self.assertEqual(path.name, "maya-inkling-2-mini.json")
         self.assertEqual(cfg["exe"], str(maya.IK2_EXE))
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "262144", "--drafting", "auto"])
-        self.assertEqual(cfg["env"], {"IK2_KV": "fp8"})
+        # (the drafter's vocabulary list: Maya's own, data/draft-vocab-ik2mini.bin)
+        dv = {"IK2_DRAFT_VOCAB": str(maya.IK2_DRAFT_VOCAB)} if maya.IK2_DRAFT_VOCAB.is_file() else {}
+        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", **dv})
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual((cfg["model_name"], cfg["gpu"], cfg["tokenizer"]), ("inkling-2-mini", [1], str(tok)))
         inst = cfg["installer"]
@@ -514,7 +516,7 @@ class Steps(unittest.TestCase):
             maya.write_config_ik2(args(), pc, {}, gguf, tok, 65536, self.root / "models", d)
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "65536", "--drafting", "auto"])
-        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", "MY_VAR": "1"})
+        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", "MY_VAR": "1", **dv})
         # (the drafter: --draft beside --drafting auto, the default; on / off by hand; off names no drafter)
         mtp = d / "mtp.safetensors"
         for how, want in ((None, ["--draft", str(mtp), "--drafting", "auto"]),

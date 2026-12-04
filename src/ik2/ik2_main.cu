@@ -1986,9 +1986,19 @@ void drafter_set_f_rnn(ik2::draft::Drafter* d, const float* taps, int ld, int ro
     CU(cudaEventRecord(g_drem.ev_cp, g_drem.s));
     g_drem.cp_valid = true;
 }
+// the drafter whose draft vocabulary takes the context's tokens (set_vocab_dyn), or null; note_ctx: tokens of the
+// context (a prompt's, a step's anchor - the model's own pick; the drafts it took were in the vocabulary already)
+ik2::draft::Drafter* g_dr_note = nullptr;
+void note_ctx(const int* tok, int n) {
+    if (!g_dr_note || n <= 0) return;
+    if (g_drem.dev < 0) return ik2::draft::note_tokens(g_dr_note, tok, n);
+    DevScope on(g_drem.dev);
+    ik2::draft::note_tokens(g_dr_note, tok, n);
+}
 void drafter_propose(ik2::draft::Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
                      int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr,
                      float* conf = nullptr) {
+    note_ctx(&anchor, 1);
     if (g_drem.dev < 0)
         return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise, conf);
     if (conf)
@@ -9934,6 +9944,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         }
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
+    if (T > 1) note_ctx(tok, T);   // (a prompt's tokens: the drafter's context rows)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);   // (run_layer_attn's staged chunks)
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
     use_dev(M.L[0].dev);
@@ -10723,6 +10734,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     const int C = c.C;
     lend_check(M, pos0 + T);
     wl_back(M);
+    note_ctx(tok, T);   // (a prompt's tokens: the drafter's context rows)
     use_dev(M.L[0].dev);
     off_keep_sync(c.E);
     Work& W = dev_work(g_cur);
@@ -13861,7 +13873,9 @@ int main(int argc, char** argv) {
                 if (draft_head) {
                 {
                     // (IK2_DRAFT_VOCAB=FILE: int32 token ids, the most frequent first - the drafts among the first
-                    //  IK2_DRAFT_VOCAB_N of them, 16384; the drafter's step then reads that many rows of the head)
+                    //  IK2_DRAFT_VOCAB_N of them, 32768; the drafter's step then reads that many rows of the head.
+                    //  Inkling-2-Mini's list, data/draft-vocab-ik2mini.bin, maya.py sets: on a 3090 with DSpark code
+                    //  223 -> 232 tok/s, prose 135 -> 140 with the context's rows below; the same tokens)
                     if (const char* vf = getenv("IK2_DRAFT_VOCAB"); vf && *vf) {
                         std::vector<int> ids;
                         if (FILE* f = std::fopen(vf, "rb")) {
@@ -13871,7 +13885,7 @@ int main(int argc, char** argv) {
                                 if (v >= 0 && v < c.n_vocab && !seen[v]) seen[v] = 1, ids.push_back(v);
                             std::fclose(f);
                         }
-                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 16384;
+                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 32768;
                         const int n = std::min({(int) ids.size(), want, 65504}) / 32 * 32;
                         if (n >= 1024) ik2::draft::set_vocab(dr, ids.data(), n);
                         std::printf("drafter: a draft vocabulary of %d tokens (%d in %s)\n", n >= 1024 ? n : 0,
@@ -13892,13 +13906,18 @@ int main(int argc, char** argv) {
                                 if (v >= 0 && v < c.n_vocab && !seen[v]) seen[v] = 1, ids.push_back(v);
                             std::fclose(f);
                         }
-                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 16384;
-                        const int n = std::min({(int) ids.size(), want, 65504}) / 32 * 32;
+                        const int want = getenv("IK2_DRAFT_VOCAB_N") ? std::atoi(getenv("IK2_DRAFT_VOCAB_N")) : 32768;
+                        // (IK2_DRAFT_VOCAB_DYN rows more, 4096: the context's tokens outside the list, note_tokens)
+                        const int dyn = std::max(0, getenv("IK2_DRAFT_VOCAB_DYN") ? std::atoi(getenv("IK2_DRAFT_VOCAB_DYN")) : 4096) / 32 * 32;
+                        const int n = std::min({(int) ids.size(), want, 65504 - dyn}) / 32 * 32;
                         if (n >= 1024) ik2::draft::set_vocab(dr, ids.data(), n);
-                        std::printf("drafter: a draft vocabulary of %d tokens (%d in %s)\n", n >= 1024 ? n : 0,
-                                    (int) ids.size(), vf);
+                        if (n >= 1024 && dyn > 0) ik2::draft::set_vocab_dyn(dr, dyn);
+                        std::printf("drafter: a draft vocabulary of %d tokens (%d in %s)%s\n", n >= 1024 ? n : 0,
+                                    (int) ids.size(), vf, n >= 1024 && dyn > 0 ? (" and " + std::to_string(dyn) +
+                                    " rows for the context's other tokens").c_str() : "");
                     }
                     ik2::draft::fold_q8(dr, hq, hd, c.n_rows);
+                    if (ik2::draft::vocab_dyn(dr) > 0) g_dr_note = dr;
                     ik2::draft::set_head_q8(dr, hq, hd);
                 }
                 }

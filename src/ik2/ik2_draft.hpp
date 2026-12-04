@@ -75,6 +75,12 @@ bool gives_conf(const Drafter* d);
 /// Before fold(): the drafts among these n tokens only (n a multiple of 32 taken; the head as FP16 rows) -
 /// a step then reads n rows of the head instead of the vocabulary's.  vocab_size: the tokens in use (0: all).
 void set_vocab(Drafter* d, const int* ids, int n);
+/// set_vocab's list plus `rows` rows for the context's tokens outside it (note_tokens: the prompt's, the model's own
+/// picks - their head rows and fold made as they come, the oldest out first).  A planar Q8_0 head only; before fold_q8
+void set_vocab_dyn(Drafter* d, int rows);
+int vocab_dyn(const Drafter* d);
+/// tokens of the context: those outside the draft vocabulary go into its context rows (set_vocab_dyn)
+void note_tokens(Drafter* d, const int* ids, int n);
 int vocab_size(const Drafter* d);
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).

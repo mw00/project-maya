@@ -891,6 +891,10 @@ IK2_DIR = "maya-ik2"                               # (in the model's folder: tok
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_MIN_CC = IK2F.MIN_CC
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: maya-ik2's IK2_WARM)
+# (drafting: the drafter's drafts among Inkling-2-Mini's 32,768 most used tokens - this list, from source code, docs
+#  and wikitext - and the conversation's own other tokens: a draft step reads those rows of the head, not 200,058.
+#  maya-ik2's IK2_DRAFT_VOCAB; the answers are the model's own either way)
+IK2_DRAFT_VOCAB = ROOT / "data" / "draft-vocab-ik2mini.bin"
 # Inkling-2-Small (594B) on the same engine and the same steps: one more file set of the family (maya_quants
 # IK2_SMALL_QUANT, tools/ik2/download.json's "small"), with its own name, folder, config, fit figures (ik2_fit "small")
 # and, where Maya has one, its own starting profile of the experts it picks most
@@ -12847,6 +12851,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
         env.pop("IK2_WARM")
+    if not small and IK2_DRAFT_VOCAB.is_file():
+        env.setdefault("IK2_DRAFT_VOCAB", str(IK2_DRAFT_VOCAB))
     env.update(parse_env(a.env))
     cfg["env"] = env
     if a.host:
