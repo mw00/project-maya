@@ -9,6 +9,7 @@
 // arguments are read as UTF-8 from the wide command line, so a model path in any script opens.
 
 #include "q4_backend.h"
+#include "q4_cal.h"
 #include "q4_check.h"
 #include "q4_draft.h"
 #include "q4_draft_cal.h"
@@ -267,6 +268,10 @@ struct args {
     int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
     std::string          cal_file;
+    std::string          profile;              // --profile: the expert profile beside the store (a GPU backend's)
+    bool                 ignore_cal  = false;  // --ignore-cal: the store is neither read nor written
+    bool                 recalibrate = false;  // --recalibrate: measure again what the store has
+    bool                 prefill_chunk_given = false;
     bool                 eos_given = false;
     std::vector<int32_t> eos;
     std::vector<std::string> gpu_only;  // accepted, unused on the CPU path: "--gpus 0,1", ...
@@ -324,10 +329,14 @@ const char * const USAGE =
     "  --eos ID,...             the end ids (default: llama.cpp's end-of-generation set for the GGUF's vocabulary:\n"
     "                           its eos / eot / eom, the FIM pad / repo / file-separator tokens, <|im_end|>, ...)\n"
     "  --backend cpu|cuda|hip|sycl  the compute backend (default cpu)\n"
-    "  --cal-file F             where measurements are kept (nothing is measured on the CPU backend)\n"
+    "  --cal-file F             the calibration store: what this PC measured for this model quant, read at the\n"
+    "                           start (cpu threads, prompt chunk) and written after a measurement\n"
+    "  --ignore-cal             do not read or write the store (the flags' defaults are used)\n"
+    "  --recalibrate            measure again what the store has (--drafting auto), instead of reading it\n"
     "  --parallel N             conversations at once, a sequence each (default 1; a GEN then carries rid=<id>)\n"
     "  --prompt-cache N         restore points kept per conversation, 0..64 (default MAYA_Q4_SNAPSHOTS, 8)\n"
-    "  --gpus L, --reserve-gb G, --layer-split V, --profile F   GPU placement (unused on the CPU backend)\n"
+    "  --gpus L, --reserve-gb G, --layer-split V   GPU placement (unused on the CPU backend)\n"
+    "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
@@ -455,12 +464,14 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
                 return "--prefill-chunk needs a number of tokens from 1 up";
             }
-            a.prefill_chunk = n;
+            a.prefill_chunk       = n;
+            a.prefill_chunk_given = true;
         } else if (f == "--prefill") {  // GLM's spelling (maya.py and the Models page write `--prefill auto`)
             if (!value(v) || (v != "auto" && !to_int(v, 1, INT32_MAX, n))) {
                 return "--prefill needs auto or a number of tokens from 1 up";
             }
-            a.prefill_chunk = v == "auto" ? 512 : n;
+            a.prefill_chunk       = v == "auto" ? 512 : n;
+            a.prefill_chunk_given = true;
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) {
                 return "--parallel needs a number from 1 up";
@@ -563,7 +574,15 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.cal_file)) {
                 return "--cal-file needs a file";
             }
-        } else if (f == "--gpus" || f == "--reserve-gb" || f == "--layer-split" || f == "--profile") {
+        } else if (f == "--ignore-cal") {
+            a.ignore_cal = true;
+        } else if (f == "--recalibrate") {
+            a.recalibrate = true;
+        } else if (f == "--profile") {  // the expert profile: a GPU backend's (beside the calibration store, q4_cal.h)
+            if (!value(a.profile)) {
+                return "--profile needs a file";
+            }
+        } else if (f == "--gpus" || f == "--reserve-gb" || f == "--layer-split") {
             if (!value(v)) {
                 return f + " needs a value";
             }
@@ -662,9 +681,41 @@ int run(int argc, char ** argv) {
         return 0;
     }
 
-    const int threads = a.cpu_threads > 0 ? a.cpu_threads : physical_cores();
+    // the calibration store (q4_cal.h): what this PC measured for this model file. A flag given here wins; a record
+    // for another PC, engine build, model file or backend is stale (cal_get reads it as absent) and nothing is said.
+    q4::cal_record measured;
+    bool           have_measured = false;
+    if (bad.empty() && !a.cal_file.empty() && !a.ignore_cal && !a.model.empty()) {
+        std::string warn;
+        have_measured = q4::cal_get(a.cal_file, "run", q4::cal_model_key(a.model), a.backend, q4::engine_version(),
+                                    measured, &warn);
+        if (!warn.empty()) {
+            say("maya-qwen4moe: WARNING - " + warn);
+        }
+    }
+    int64_t cal_threads = 0, cal_chunk = 0;
+    if (have_measured) {
+        if (!measured.integer("cpu_threads", cal_threads) || cal_threads < 1 || cal_threads > 4096) {
+            cal_threads = 0;
+        }
+        if (!measured.integer("prefill_chunk", cal_chunk) || cal_chunk < 1) {
+            cal_chunk = 0;
+        }
+    }
+    const int threads =
+        a.cpu_threads > 0 ? a.cpu_threads : (cal_threads > 0 ? (int) cal_threads : physical_cores());
     say(strf("maya-qwen4moe: %s, %s, %d threads, spec_ref=%s", q4::engine_version(), cpu_features().c_str(), threads,
              q4::check::k_spec_ref));
+    if (a.cpu_threads == 0 && cal_threads > 0) {
+        std::string when = measured.str("when");
+        say(strf("maya-qwen4moe: calibration %s: %lld cpu threads%s (measured on this PC)", a.cal_file.c_str(),
+                 (long long) cal_threads, when.empty() ? "" : (", " + when).c_str()));
+    }
+    if (!a.prefill_chunk_given && cal_chunk > 0) {
+        a.prefill_chunk = cal_chunk;
+        say(strf("maya-qwen4moe: calibration %s: prompt chunks of %lld tokens (measured on this PC)",
+                 a.cal_file.c_str(), (long long) cal_chunk));
+    }
     if (!bad.empty()) {
         return fail(bad, 2);
     }
@@ -842,6 +893,8 @@ int run(int argc, char ** argv) {
         std::cout << "types " << m->type_summary() << "\n";
         std::cout << "mtp " << (m->has_mtp() ? "usable" : "none") << (m->mtp_note().empty() ? "" : ": ")
                   << m->mtp_note() << "\n";
+        std::cout << "cal_host " << q4::cal_host_key() << " (" << q4::cal_host_text() << ")\n";
+        std::cout << "cpu_threads_default " << physical_cores() << "\n";  // (the tool measures against this default)
         std::cout << "end ids " << (a.eos_given ? id_list(ends) + " (--eos)" : ids_and_texts(ends, vf)) << "\n";
         for (const std::string & o : odd) {
             std::cout << "note " << o << "\n";
@@ -903,6 +956,10 @@ int run(int argc, char ** argv) {
         }
         say("maya-qwen4moe: " + s + ": unused, the CPU backend places nothing on a GPU");
     }
+    if (!a.profile.empty()) {
+        say("maya-qwen4moe: --profile " + a.profile + ": the CPU backend keeps no expert profile (the setup names the "
+            "one a GPU backend learns beside the calibration store), ignored");
+    }
     for (const std::string & g : a.glm_only) {
         say("maya-qwen4moe: " + g + ": a GLM engine's flag (the Models page writes it into a config it takes for "
             "GLM's), ignored");
@@ -920,19 +977,12 @@ int run(int argc, char ** argv) {
         rq.has_mtp      = m->has_mtp();
         rq.min_p        = a.spec_min_p;
         rq.min_p_given  = a.spec_min_p_given;
-        rq.cal_file     = a.cal_file;
+        rq.cal_file     = a.ignore_cal ? std::string() : a.cal_file;
         rq.backend_name = "cpu";
         rq.engine       = q4::engine_version();
+        rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;
-        {
-            std::error_code ec;
-            const uintmax_t fsz = std::filesystem::file_size(std::filesystem::u8path(a.model), ec);
-            std::string     key = std::filesystem::u8path(a.model).filename().u8string();
-            for (char & ch : key) {
-                ch = (ch == ' ' || ch == '=' || ch == '\t') ? '_' : ch;
-            }
-            rq.model_key = key + ":" + std::to_string((unsigned long long) (ec ? 0 : fsz));
-        }
+        rq.model_key    = q4::cal_model_key(a.model);
         std::string ids_path = a.draft_ids;
         if (ids_path.empty() && std::getenv("MAYA_Q4_DRAFT_IDS")) {
             ids_path = std::getenv("MAYA_Q4_DRAFT_IDS");

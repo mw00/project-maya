@@ -766,9 +766,20 @@ the turn token itself.
 - The start chooses (`--drafting`, a stderr line `drafting: <choice> - <why>`, tools/maya_bench.py:122-159):
   - `off`; `mtp`: the MTP block inside the model file (none when the file has no usable one); `lookup`: the prompt
     lookup; `on` and `mtp+lookup`: both.
-  - `auto` (the default): the `--cal-file` record for this model file, backend and engine version (a line
-    `drafting model=<file>:<bytes> backend=<b> engine=<v> choice=<c> spec_min_p=<p> tok_s=<x> off_tok_s=<y>`; other
-    lines of the file are kept; written to a temporary name and renamed). Without a record, and with requests to
+  - `auto` (the default): the `--cal-file` record for this model file, backend, engine version and PC (a line
+    `drafting model=<file>:<bytes> backend=<b> engine=<v> host=<key> choice=<c> spec_min_p=<p> tok_s=<x>
+    off_tok_s=<y>`; the store's key is src/qwen4moe/q4_cal.h's: `host` is this PC's CPU and RAM (/proc on Linux, the
+    registry's `ProcessorNameString` and `GlobalMemoryStatusEx` on Windows) and - once a GPU backend passes them -
+    devices and driver, so a new GPU, driver or CPU makes the record stale and it is read as absent; `engine` is the
+    build's version (`git describe --dirty` at configure time, so a rebuild after a commit is another build and its
+    records are not read), `model` the file's name and byte count; other lines of the file are kept; written to a
+    temporary name, flushed to the disk and renamed over). A system that can tell neither (no /proc, no Windows) makes
+    every part "unknown", and its records are checked against their engine version, model and backend only.
+    `--recalibrate` measures again what a record says; `--ignore-cal` reads nothing and writes nothing; `--info`
+    prints the key as `cal_host <key> (<parts>)`, so tools/calibrate_qwen4moe.py and tools/qwen4moe_setup.py compute
+    the same one, and `cpu_threads_default <n>`, the threads a start uses with no flag and no record (the physical
+    cores), which is what tools/calibrate_qwen4moe.py measures its candidates against. Without a record,
+    and with requests to
     measure on (`--draft-ids <file>` or `MAYA_Q4_DRAFT_IDS`: a line of comma-separated ids each, in the model's chat
     template), every choice decodes them greedily, 48 tokens each; the fastest wins when it is at least 5% faster than
     `off`, and is written to the cal-file (`measuring this PC once, before the first answer: drafting (...)`,
@@ -901,7 +912,9 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--drafting auto|on|off|mtp|lookup|mtp+lookup` | section 8; `auto` without a record or draft ids is off on the CPU path |
 | `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
 | `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
-| `--cal-file <file>` | read at start if it is there, written atomically after a measurement; a bad file is a WARNING, never a failure |
+| `--cal-file <file>` | the calibration store (src/qwen4moe/q4_cal.h): read at start if it is there - `run` gives `--cpu-threads` and `--prefill-chunk` where they are not given, `drafting` gives `auto`'s choice - and written atomically after a measurement; a bad file is a WARNING, never a failure; tools/calibrate_qwen4moe.py fills it |
+| `--ignore-cal` | the store is neither read nor written (the flags' defaults are used) |
+| `--recalibrate` | measure again what the store has (`--drafting auto`) instead of reading the record |
 | `--gpus`, `--reserve-gb`, `--layer-split`, `--profile` | accepted and ignored on the CPU path (one stderr line) |
 | `--parallel <N>` | conversations at once: N > 1 runs N of them, a sequence each, and READY carries `multi=<N>` (3.4) |
 | `--eos <id,...>` | replaces the end set (4.4; default: llama.cpp's set for the vocabulary) |

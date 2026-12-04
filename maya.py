@@ -13799,6 +13799,7 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
     cal = Q4S.cal_path(d, key)
     args = Q4S.engine_args(first, ctx, kv, len(gpus), drafting, cal, reserve, files.get("table"), files.get("mtp"),
                            files.get("mmproj"), Q4S.engine_backend(pc.get("backend")))
+    ok(f"calibration: {Q4S.cal_summary(cal, first, QWEN4_EXE, Q4S.engine_backend(pc.get('backend')))}")
     kept = keep_args([str(x) for x in old.get("args") or []], args, Q4S.KEPT_FLAGS)
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
         put = set_vram_reserve(args, "qwen4moe", a.vram_reserve_mib)

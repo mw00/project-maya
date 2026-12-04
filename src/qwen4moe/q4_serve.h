@@ -78,7 +78,9 @@
 
 namespace q4 {
 
-// The engine's version: Q4_VERSION when the build defines it, else a development tag (never all digits, 2).
+// The engine's version: Q4_VERSION, which cmake/qwen4moe.cmake sets from the tree's git description (INFO 2, and the
+// calibration store's key: a rebuild is another build); a build outside that CMake falls back to a development tag
+// (never all digits, 2).
 const char * engine_version();
 
 struct serve_options {

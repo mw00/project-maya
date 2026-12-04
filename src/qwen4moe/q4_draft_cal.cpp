@@ -4,6 +4,7 @@
 
 #include "q4_draft_cal.h"
 
+#include "q4_cal.h"
 #include "q4_sampler.h"
 
 #include <algorithm>
@@ -60,48 +61,6 @@ bool parse_ids(const std::string & l, uint32_t n_vocab, std::vector<int32_t> & o
     return !out.empty();
 }
 
-// a record line's key=value fields (after the word "drafting")
-bool record_of(const std::string & line, std::string & model, std::string & be, std::string & engine,
-               drafting_choice & c) {
-    std::istringstream is(line);
-    std::string        w;
-    if (!(is >> w) || w != "drafting") {
-        return false;
-    }
-    std::string choice;
-    bool        have_p = false;
-    while (is >> w) {
-        const size_t e = w.find('=');
-        if (e == std::string::npos) {
-            continue;
-        }
-        const std::string field = w.substr(0, e), v = w.substr(e + 1);
-        if (field == "model") {
-            model = v;
-        } else if (field == "backend") {
-            be = v;
-        } else if (field == "engine") {
-            engine = v;
-        } else if (field == "choice") {
-            choice = v;
-        } else if (field == "spec_min_p") {
-            char *       end = nullptr;
-            const double p   = std::strtod(v.c_str(), &end);
-            if (end && *end == 0 && p >= 0.0 && p <= 1.0) {
-                c.min_p = (float) p;
-                have_p  = true;
-            }
-        }
-    }
-    if (choice == "off" || choice == "mtp" || choice == "lookup" || choice == "mtp+lookup") {
-        c.mtp    = choice == "mtp" || choice == "mtp+lookup";
-        c.lookup = choice == "lookup" || choice == "mtp+lookup";
-        (void) have_p;
-        return !model.empty() && !be.empty() && !engine.empty();
-    }
-    return false;
-}
-
 }  // namespace
 
 std::vector<std::vector<int32_t>> read_ids_file(const std::string & path, uint32_t n_vocab, size_t * skipped,
@@ -133,79 +92,42 @@ std::vector<std::vector<int32_t>> read_ids_file(const std::string & path, uint32
 }
 
 bool cal_read(const std::string & path, const std::string & model_key, const std::string & backend_name,
-              const std::string & engine, drafting_choice & out, std::string * warn) {
-    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
-    if (!f) {
-        return false;  // (no file yet: nothing measured)
+              const std::string & engine, drafting_choice & out, std::string * warn, const std::string & gpu,
+              const std::string & driver) {
+    cal_record r;
+    if (!cal_get(path, "drafting", model_key, backend_name, engine, r, warn, gpu, driver)) {
+        return false;  // (no record for this PC and build: nothing measured)
     }
-    std::string l;
-    bool        found = false;
-    while (std::getline(f, l)) {
-        std::string     m, b, e;
-        drafting_choice c;
-        if (l.rfind("drafting ", 0) != 0) {
-            continue;
+    const std::string choice = r.str("choice");
+    if (choice != "off" && choice != "mtp" && choice != "lookup" && choice != "mtp+lookup") {
+        if (warn) {
+            *warn = "a drafting record of " + path + " has no usable choice (" + choice + ")";
         }
-        if (!record_of(l, m, b, e, c)) {
-            if (warn) {
-                *warn = "a drafting record of " + path + " is not usable: " + l.substr(0, 80);
-            }
-            continue;
-        }
-        if (m == model_key && b == backend_name && e == engine) {
-            out   = c;
-            found = true;  // (the last one wins)
-        }
+        return false;
     }
-    return found;
+    out       = drafting_choice();
+    out.mtp   = choice == "mtp" || choice == "mtp+lookup";
+    out.lookup = choice == "lookup" || choice == "mtp+lookup";
+    double p = 0.0;
+    if (r.number("spec_min_p", p) && p >= 0.0 && p <= 1.0) {
+        out.min_p = (float) p;
+    }
+    return true;
 }
 
 bool cal_write(const std::string & path, const std::string & model_key, const std::string & backend_name,
                const std::string & engine, const drafting_choice & c, double tok_s, double off_tok_s,
-               std::string * warn) {
-    std::vector<std::string> keep;
-    {
-        std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
-        std::string   l;
-        while (f && std::getline(f, l)) {
-            std::string     m, b, e;
-            drafting_choice o;
-            if (record_of(l, m, b, e, o) && m == model_key && b == backend_name && e == engine) {
-                continue;  // replaced
-            }
-            keep.push_back(l);
-        }
-    }
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(std::filesystem::u8path(tmp), std::ios::binary | std::ios::trunc);
-        for (const std::string & l : keep) {
-            f << l << '\n';
-        }
-        f << "drafting model=" << model_key << " backend=" << backend_name << " engine=" << engine
-          << " choice=" << c.name() << " spec_min_p=" << fmt("%.3f", c.min_p) << " tok_s=" << fmt("%.2f", tok_s)
-          << " off_tok_s=" << fmt("%.2f", off_tok_s) << '\n';
-        f.flush();
-        if (!f) {
-            if (warn) {
-                *warn = "cannot write " + tmp;
-            }
-            std::error_code rc;
-            std::filesystem::remove(std::filesystem::u8path(tmp), rc);
-            return false;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(std::filesystem::u8path(tmp), std::filesystem::u8path(path), ec);  // (replaces path)
-    if (ec) {
-        if (warn) {
-            *warn = "cannot rename " + tmp + " to " + path + ": " + ec.message();
-        }
-        std::error_code rc;
-        std::filesystem::remove(std::filesystem::u8path(tmp), rc);
-        return false;
-    }
-    return true;
+               std::string * warn, const std::string & gpu, const std::string & driver) {
+    cal_record r;
+    r.kind = "drafting";
+    r.set("model", model_key);
+    r.set("backend", backend_name);
+    r.set("engine", engine);
+    r.set("choice", c.name());
+    r.set("spec_min_p", fmt("%.3f", c.min_p));
+    r.set("tok_s", fmt("%.2f", tok_s));
+    r.set("off_tok_s", fmt("%.2f", off_tok_s));
+    return cal_put(path, r, warn, gpu, driver);
 }
 
 double measure_drafting(backend & be, const std::vector<std::vector<int32_t>> & requests, const draft_params & dp,
@@ -302,7 +224,7 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
     std::string warn;
     if (!rq.cal_file.empty() && !rq.remeasure) {
         drafting_choice k;
-        if (cal_read(rq.cal_file, rq.model_key, rq.backend_name, rq.engine, k, &warn)) {
+        if (cal_read(rq.cal_file, rq.model_key, rq.backend_name, rq.engine, k, &warn, rq.host_gpu, rq.host_driver)) {
             if (k.mtp && !rq.has_mtp) {
                 k.mtp = false;
             }
@@ -410,8 +332,8 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         << " (" << all << ")\n";
     log.flush();
     if (!rq.cal_file.empty()) {
-        if (!cal_write(rq.cal_file, rq.model_key, rq.backend_name, rq.engine, c, cs[best].tok_s, cs[0].tok_s,
-                       &warn)) {
+        if (!cal_write(rq.cal_file, rq.model_key, rq.backend_name, rq.engine, c, cs[best].tok_s, cs[0].tok_s, &warn,
+                       rq.host_gpu, rq.host_driver)) {
             log << "maya-qwen4moe: WARNING - " << warn << '\n';
         }
     }

@@ -15,6 +15,7 @@
 
 #include "q4_backend.h"
 #include "q4_draft.h"
+#include "q4_cal.h"
 #include "q4_draft_cal.h"
 #include "q4_fake_backend.h"
 #include "q4_model.h"
@@ -808,8 +809,8 @@ void test_choice() {
     std::filesystem::remove(cal);
     {
         std::ofstream f(cal);
-        f << "# kept as it is\nother kind of line\ndrafting model=a:1 backend=cpu engine=v1 choice=lookup "
-             "spec_min_p=0.300 tok_s=5.00 off_tok_s=4.00\n";
+        f << "# kept as it is\nother kind of line\ndrafting model=a:1 backend=cpu engine=v1 host="
+          << q4::cal_host_key() << " choice=lookup spec_min_p=0.300 tok_s=5.00 off_tok_s=4.00\n";
     }
     q4::drafting_choice c;
     CHECK(q4::cal_read(cal, "a:1", "cpu", "v1", c, nullptr) && !c.mtp && c.lookup && c.min_p > 0.29f &&

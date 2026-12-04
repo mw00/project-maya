@@ -48,6 +48,29 @@ if(MAYA_QWEN4MOE)
   list(REMOVE_ITEM _q4_core_sources "${_q4_src}/q4_main.cpp")
   add_library(q4_core STATIC ${_q4_core_sources})
   target_include_directories(q4_core PUBLIC "${_q4_src}")
+  # The engine's version (q4_serve.h): INFO's `engine=` and the calibration store's key hold it, so a record measured
+  # by another build is not read as this build's. It is the tree's git description (a tag when there is one, else the
+  # commit; `-dirty` with uncommitted changes), which a configure recomputes - a fresh clone, and a `git pull` before a
+  # build, both configure - and a fixed tag where the tree has no .git (a copy on a build machine). Q4_VERSION
+  # overrides it, and it is never a bare number (PROTOCOL 2: a reader may tell a version from a count).
+  set(Q4_VERSION "" CACHE STRING "maya-qwen4moe's version (default: the tree's git describe --dirty)")
+  if(NOT Q4_VERSION)
+    find_package(Git QUIET)
+    if(GIT_EXECUTABLE)
+      execute_process(COMMAND "${GIT_EXECUTABLE}" describe --tags --always --dirty
+                      WORKING_DIRECTORY "${_q4_src}" RESULT_VARIABLE _q4_git_rc
+                      OUTPUT_VARIABLE _q4_git_describe OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(_q4_git_rc EQUAL 0 AND _q4_git_describe)
+        set(Q4_VERSION "0.1.0-dev+${_q4_git_describe}")
+      endif()
+    endif()
+    if(NOT Q4_VERSION)
+      set(Q4_VERSION "0.1.0-dev")
+    endif()
+  endif()
+  string(REPLACE "\"" "" Q4_VERSION "${Q4_VERSION}")  # (it is written as a C string literal)
+  string(REPLACE "\\" "" Q4_VERSION "${Q4_VERSION}")
+  target_compile_definitions(q4_core PUBLIC Q4_VERSION="${Q4_VERSION}")
   target_compile_features(q4_core PUBLIC cxx_std_17)
   # the engine is C++17 whatever standard the including project asks for (a later feature fails here, not on a
   # C++17-only toolchain); the tests below may build as C++20

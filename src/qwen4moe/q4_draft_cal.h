@@ -11,9 +11,12 @@
 // drafting (...)`, `measuring this PC: <i> of <n> choices done in <s> s - about <r> s more`, `measured this PC once
 // in <n> s: drafting - <choice> (...)`, and the caller's `drafting: <choice> - <why>`.
 //
-// THE CAL-FILE is text, a line per record: `drafting model=<key> backend=<name> engine=<version> choice=<c>
-// spec_min_p=<p> tok_s=<x> off_tok_s=<y>`. Lines of other kinds are kept as they are; the file is written under a
-// temporary name and renamed. A file that cannot be read or holds no usable record is a warning, never a failure.
+// THE CAL-FILE is the calibration store (q4_cal.h), one record a line, and a record is keyed by this PC (host=), the
+// engine version, the model file and the backend:
+// `drafting model=<file>:<bytes> backend=<b> engine=<v> host=<key> choice=<c> spec_min_p=<p> tok_s=<x> off_tok_s=<y>`.
+// Lines of other kinds and comments are kept as they are; the file is written under a temporary name and renamed.
+// A record measured on another PC or by another build is stale: it is read as absent. A file that cannot be read or
+// holds no usable record is a warning, never a failure.
 
 #pragma once
 
@@ -52,6 +55,8 @@ struct drafting_request {
     std::string model_key;       // names the model in the cal-file (no spaces)
     std::string backend_name;    // "cpu", "cuda", ...
     std::string engine;          // the engine's version
+    std::string host_gpu;        // the store's host key: this backend's devices and driver ("" on the CPU path; a GPU
+    std::string host_driver;     // backend passes them, so a new GPU or driver invalidates the record)
     bool        remeasure = false;  // measure even when the cal-file has a record
     double      budget_s  = 60.0;   // plain decoding gets budget_s / choices; the requests it ran, every choice runs
     int64_t     max_new   = 48;     // tokens a measured request writes at most
@@ -67,13 +72,15 @@ using backend_factory = std::function<std::unique_ptr<backend>(bool mtp)>;
 // or a failed measurement: the choice then falls back and `why` says so.
 drafting_choice choose_drafting(const drafting_request & rq, const backend_factory & make, std::ostream & log);
 
-// The cal-file's record for a model, backend and engine version, if it has one.
+// The cal-file's record for a model, backend and engine version, if it has one for this PC. `gpu` and `driver` are
+// the backend's (q4_cal.h's host key); empty on the CPU path.
 bool cal_read(const std::string & path, const std::string & model_key, const std::string & backend_name,
-              const std::string & engine, drafting_choice & out, std::string * warn);
+              const std::string & engine, drafting_choice & out, std::string * warn,
+              const std::string & gpu = "", const std::string & driver = "");
 // Adds or replaces that record; false (and `warn`) when the file cannot be written.
 bool cal_write(const std::string & path, const std::string & model_key, const std::string & backend_name,
                const std::string & engine, const drafting_choice & c, double tok_s, double off_tok_s,
-               std::string * warn);
+               std::string * warn, const std::string & gpu = "", const std::string & driver = "");
 
 // The decode rate of one choice over the requests, tokens a second (0: nothing was written); `tokens` gets what
 // each request wrote. Greedy, max_new tokens each, stopped when `budget_s` is spent.

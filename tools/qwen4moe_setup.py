@@ -17,7 +17,10 @@ test_setup_qwen4moe.py):
     file is then not downloaded), the MTP block built into every main file (the default, plan D8) or the Q8_0 MTP
     file, pictures with mmproj-F16 (the default, plan D9), BF16, F32 or none;
   - the quant suggested for a PC (plan D7), the disk space a download needs, the groups maya.py's offer_download
-    downloads (one a folder of the repo), the tokenizer (serve/qwen4_tokenizer.py) and the config's arguments.
+    downloads (one a folder of the repo), the tokenizer (serve/qwen4_tokenizer.py) and the config's arguments;
+  - the calibration store (tools/qwen4moe_cal.py, src/qwen4moe/q4_cal.h): its path in the model folder, what this PC
+    measured for the file (cal_summary, for the setup's output), and the expert profile a backend learned beside it -
+    the numbers themselves stay the engine's, read at every start, so a recalibration needs no setup again.
 
 A model folder mirrors the repo: <folder>/UD-Q4_K_XL/<parts>, <folder>/engram/, <folder>/MTP/, <folder>/mmproj-*.gguf,
 so a folder that `hf download --local-dir` filled is used in place; a quant's parts straight in the folder are found
@@ -33,10 +36,16 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:      # (this module's folder: qwen4moe_cal.py)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import qwen4moe_cal as cal_store  # noqa: E402  (the calibration store, src/qwen4moe/q4_cal.h)
 
 
 # Maya's quant table (tools/maya_quants.py) is handed in by the Maya side: maya_quants registers itself here when it
@@ -68,8 +77,8 @@ LICENSE = "Apache-2.0"
 MANIFEST = ROOT / "tools" / "qwen4" / "download.json"   # (tools/maya_quants.py QWEN4_MANIFEST names the same file)
 TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"   # the model's own template, when a GGUF has none
 PROFILE = ROOT / "data" / "expert-profile-qwen4moe.bin"         # the engine's starting expert profile, once shipped
-DIR = "maya-qwen4moe"                     # in the model folder: tokenizer/, the calibration file
-CAL_NAME = "qwen4moe-calibration.txt"
+DIR = cal_store.DIR_NAME                   # in the model folder: tokenizer/, the calibration store
+CAL_NAME = cal_store.CAL_NAME
 SOURCES = "sources.json"                  # beside tokenizer/: what it was made from
 
 # the engine's flags for the optional files (the setup writes one only where the built engine lists it in --help)
@@ -583,8 +592,8 @@ def engine_args(first: Path, ctx: int, kv: str, gpus: int, drafting: str, cal_fi
                 mmproj: Path | None = None, backend: str = "cpu") -> list:
     """The config's engine arguments (docs/qwen4moe/PROTOCOL.md 10.1): the GGUF read in place, the context, the
     cache, the backend (none: the engine's default, the CPU), the GPUs as the engine counts them (0..N-1 of the
-    config's), the reserve, drafting, the options' files, the calibration file, the starting expert profile once
-    shipped."""
+    config's), the reserve, drafting, the options' files, the calibration store, and the expert profile - the one a
+    backend learned beside the store first, the shipped starting one otherwise."""
     args = ["--serve", "--model", str(first), "--max-context", str(int(ctx)),
             "--kv", "q8" if str(kv).lower() in ("q8", "q8_0") else "f16"]
     if backend and backend != "cpu":
@@ -598,8 +607,9 @@ def engine_args(first: Path, ctx: int, kv: str, gpus: int, drafting: str, cal_fi
         if f is not None:
             args += [flag, str(f)]
     args += ["--cal-file", str(cal_file)]
-    if PROFILE.is_file():
-        args += ["--profile", str(PROFILE)]
+    prof = profile_beside(cal_file) or (PROFILE if PROFILE.is_file() else None)   # (the learned profile first)
+    if prof is not None:
+        args += ["--profile", str(prof)]
     return args
 
 
@@ -620,12 +630,73 @@ def is_config(cfg: dict) -> bool:
     return inst.get("family") == FAMILY or Path(str(cfg.get("exe") or "")).name.startswith(ENGINE)
 
 
+def engine_version(exe) -> str | None:
+    """The built engine's version (`<exe> --version` prints `maya-qwen4moe <version>`); None when it cannot be run (not
+    built yet, another build machine): nothing measured is then used."""
+    if not exe or not Path(exe).is_file():
+        return None
+    try:
+        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = (r.stdout or "").strip().split()
+    return words[1] if r.returncode == 0 and len(words) >= 2 and words[0].startswith(ENGINE) else None
+
+
+def cal_tuning(cal_file, first: Path, engine: str | None, backend: str = "cpu") -> dict:
+    """What this PC measured for this model file, as the engine reads it (src/qwen4moe/q4_cal.h, PROTOCOL.md 8): the
+    store's `run` record for this model file, backend, engine version and PC - {"cpu_threads", "prefill_chunk", "when",
+    "drafting"} with the values that will be used, or {} (no store, no record, another PC or build, a value that is not
+    a number)."""
+    if not cal_file or not engine:
+        return {}
+    rec = cal_store.find(cal_file, cal_store.KIND_RUN, cal_store.model_key(first), backend, engine)
+    if not rec:
+        return {}
+    out = {}
+    for field, lo, hi in (("cpu_threads", 1, 4096), ("prefill_chunk", 1, 1 << 20)):
+        try:
+            v = int(rec.get(field, ""))
+        except (TypeError, ValueError):
+            continue
+        if lo <= v <= hi:
+            out[field] = v
+    if rec.get("when"):
+        out["when"] = rec["when"]
+    draft = cal_store.find(cal_file, cal_store.KIND_DRAFTING, cal_store.model_key(first), backend, engine)
+    if draft and draft.get("choice") in ("off", "mtp", "lookup", "mtp+lookup"):
+        out["drafting"] = draft["choice"]
+    return out
+
+
+def cal_summary(cal_file, first: Path, exe, backend: str = "cpu") -> str:
+    """What this PC measured for this model file, as the config's engine reads it at every start (the store stays the
+    engine's: a recalibration is used without a setup again, and a stale record is never pinned into the config): one
+    line for the setup's output."""
+    version = engine_version(exe)
+    if version is None:
+        return "the engine is not built here: a start reads the store itself"
+    got = cal_tuning(cal_file, first, version, backend)
+    if not got:
+        return ("nothing measured for this PC and build yet: the engine's defaults "
+                "(tools/calibrate_qwen4moe.py measures and keeps them)")
+    parts = ([f"{got['cpu_threads']} cpu threads"] if "cpu_threads" in got else []) + \
+            ([f"prompt chunks of {got['prefill_chunk']}"] if "prefill_chunk" in got else []) + \
+            ([f"drafting {got['drafting']}"] if "drafting" in got else [])
+    return ", ".join(parts) + (f" (measured {got['when']})" if got.get("when") else "")
+
+
+def profile_beside(cal_file) -> Path | None:
+    """The expert profile a backend learned for this store: beside it (src/qwen4moe/q4_cal.h), None when there is
+    none yet."""
+    p = cal_store.profile_path(cal_file)
+    return p if p.is_file() else None
+
+
 def cal_path(model_dir, key=None) -> Path:
     """Where a config's engine keeps what it measured on this PC: <model folder>/maya-qwen4moe/, one file a quant (a
     folder can hold several quants; a GGUF of the user's own: CAL_NAME)."""
-    k = str(key or "").lower()
-    name = CAL_NAME if not k else CAL_NAME.replace(".txt", f"-{k}.txt")
-    return Path(model_dir) / DIR / name
+    return cal_store.store_path(model_dir, key)
 
 
 def cal_file(cfg: dict) -> Path | None:
