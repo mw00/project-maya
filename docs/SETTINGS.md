@@ -1954,6 +1954,50 @@ completion timing can still change CPU/GPU execution placement and model numeric
 Use `DS4_CHECK_SWAPS=1` for byte checks against the model files during validation;
 leave those checks off for timing measurements.
 
+## DeepSeek: the tensor-parallel pair takes part of the CPU lane's experts (`MAYA_DS4_TPS`)
+
+In decode, a tensor-parallel pair's GPUs (`--tp 2`) wait for the CPU lane on every layer that routes to an expert VRAM
+does not hold, and the lane's EXL3 trellis decode is compute-bound on CPUs without AVX-512. `MAYA_DS4_TPS=1` gives part
+of each request's CPU-lane experts to the pair instead:
+
+- The service thread splits a request's CPU-lane experts between the lane and the pair: the costliest first (the experts
+  with the most tokens, which the lane pays for per token and a link does not), for as long as that shortens the longer
+  side.
+- It publishes the pair's share, one host-mapped "pull" per member, before the lane starts on the rest.
+- Each member's take kernel puts the addresses of its own GPU-ready half of those experts into its plan; the halves are
+  read in place from pinned host memory. The window path's kernels then compute them as VRAM experts, over each
+  member's own link and with no staging VRAM, and the MoE all-reduce sums the two halves.
+
+A streamed expert is computed by the same GPU kernels, on the same bytes, as if it were in VRAM, so the sums are those of
+a larger VRAM: `ds4_tps_test` checks them bit for bit against the same experts read from VRAM. Answers differ from a
+start without it only as they do whenever experts move between the CPU lane and VRAM (EXL3 CPU/GPU numerics).
+
+| Setting | Default | Effect |
+|---|---|---|
+| `MAYA_DS4_TPS` | off (`0`) | `1`: the split above. `2`: every CPU-lane expert of a decode request to the pair (tests: on the measured machine no faster than the CPU lane alone - the split is what pays). Needs an EXL3 pack with `DS4_EXL3_PACKED_HOST=1` (the members' GPU-ready parts in each host slot), the CPU lane's experts copied into RAM (`--mmap-experts off`, or `auto` where it copies them all) and pinned (`--prefill-chunk` above 0, and the OS lets them all be locked), GPUs that can use the pinned pages' host addresses, a CUDA build, and no helper GPU, lane parity or RAM store: otherwise the load stops and says which. The DSpark drafter's blocks (on one GPU) are never streamed |
+| `MAYA_DS4_TPS_GPU_MS` | `0.27` | a streamed expert's time on the pair, ms (each member reads its half over its own link: 6.7 MB at ~26 GB/s on PCIe 4.0 x16) |
+| `MAYA_DS4_TPS_CPU_MS` | `0.26` | the CPU lane's time for one expert of one token to start with, ms; then learned from the lane's own calls |
+| `MAYA_DS4_TPS_REPORT_S` | `60` | at most this often while decoding, a `ds4 TPS:` line on stderr: requests, CPU-lane experts, how many streamed, the lane's time a call and a single-token expert |
+
+If a member waits 5 s for a publication it gives up: that window goes without the streamed experts. The service thread
+then streams nothing more for the rest of the run and logs `MAYA_DS4_TPS: a GPU gave up waiting`.
+
+On 2x RTX 4090 D 48 GB (32 GiB BAR1, `MAYA_DS4_PEER_VMM=1`) with an EPYC 7452 (Zen 2, 22 CPU-lane threads), running
+DeepSeek-V4.1-Flash EXL3 2.9 bpw at `--tp 2 --parallel 2` with DSpark:
+- **Single request** (a fresh 32K prompt + 2,048 greedy tokens, three a start, the same start without it and with it
+  alternating over four starts): decode median 94.1 against 65.6 tok/s, total decode time 134.4 against 189.6 s
+  (-29%); the prompt read unchanged (3,012-3,117 tok/s either way).
+- **Two requests at once** (two fresh 32K prompts released together, 2,048 tokens each; the same batches without and
+  with it, alternating starts): 45.1 -> 59.7 tok/s aggregate (+32%; +22%, +33%, +43% by batch), the first tokens
+  unchanged.
+- **16-token verify windows:** 56-65% faster.
+- **Quality:** KL divergence against the same start without it is 0.0142 nats, equal to that start's own pass-to-pass
+  floor (0.0142).
+
+`ds4_tps_bench` measures the premise on one machine:
+- the link's DMA, SM-copy and in-place read rates for a half-expert;
+- the token and window paths with plan entries in pinned host memory.
+
 ## DeepSeek: the starting expert profile
 
 The engine keeps how often each expert was routed in `<pack>/expert-profile.bin`: at a start the most-routed experts

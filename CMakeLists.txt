@@ -1175,6 +1175,15 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
       target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
+    if(NOT MAYA_ENABLE_HIP)
+      # MAYA_DS4_TPS: the take kernel's protocol with the service thread, and a streamed expert's sums - read in place
+      # from pinned host memory through the window path - against the same expert from VRAM, bit for bit (no model);
+      # and what a TP2 member's half-expert costs through the decode kernels read in place over its link
+      add_executable(ds4_tps_test EXCLUDE_FROM_ALL tests/ds4_tps_test.cu)
+      target_link_libraries(ds4_tps_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+      add_executable(ds4_tps_bench EXCLUDE_FROM_ALL tests/ds4_tps_bench.cu)
+      target_link_libraries(ds4_tps_bench PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+    endif()
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)

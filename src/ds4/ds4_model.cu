@@ -36,6 +36,7 @@
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
 #include "ds4_pcie.cuh"
+#include "ds4_tps.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
@@ -5338,6 +5339,7 @@ struct Model::Impl {
             if (helper_n > 0 && !rh_lead && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0 && !rh_lead) helper_th = std::thread([this] { helper_loop(); });
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
+            if (!tps_init(err)) return false;   // (MAYA_DS4_TPS: before the service thread)
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
             service = std::thread([this, core] {
                 if (core >= 0) pin_self(core);
@@ -16497,6 +16499,9 @@ struct Model::Impl {
                     if (T == 1) lane_take(l, ln_cls[(size_t) lc], picks, lt, next, r.ids);
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
+                // (MAYA_DS4_TPS) the pair's share out of the CPU lane's picks, published before the lane starts on the rest
+                const bool tps_l = tps_pulls != nullptr && (size_t) li < tps_layer.size() && tps_layer[(size_t) li] != 0;
+                const double tps_u = tps_l ? tps_take(l, picks, next, T) : 0.0;
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
@@ -16536,6 +16541,7 @@ struct Model::Impl {
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (tps_l) tps_note(lt.c_ms, tps_u);
                     const int D = g.dim;
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
@@ -16582,7 +16588,217 @@ struct Model::Impl {
             *(volatile unsigned*) lane_done = next;
             ++next;
             last = std::chrono::steady_clock::now();
+            if (tps_pulls != nullptr) tps_report();   // (after the answer: at most a line a minute)
         }
+    }
+
+    // ---- MAYA_DS4_TPS (ds4_tps.cuh): a tensor-parallel pair's GPUs take part of the CPU lane's experts in decode.  On
+    // 2x RTX 4090 D with an EPYC 7452 (Zen 2, AVX2; DeepSeek-V4.1-Flash EXL3 2.9 bpw, --tp 2) the CPU lane is
+    // compute-bound: ~0.26 ms an expert on 22 threads, its RAM far from busy; each GPU reads its half of an expert
+    // (6.7 MB) in place over its own PCIe 4.0 link in ~0.26 ms (26 GB/s, both links at once) - so the pair computes an
+    // expert straight from pinned RAM as fast as the lane does, and the two run side by side.  The service thread splits a request's CPU-lane experts
+    // between them (tps_take: the costliest - the most tokens, which the lane pays for and the link does not - first,
+    // while that shortens the longer side) and publishes the pair's share before the lane starts on the rest; each member
+    // reads its share's parts in place through the window path (their down before the wait for the lane's answer), as it
+    // reads a VRAM expert, and the MoE all-reduce sums the halves.  1: that split; 2: every CPU-lane expert to the pair
+    // (tests: no CPU lane in decode); 0 / unset: off.  Needs an EXL3 pack with DS4_EXL3_PACKED_HOST=1 (the members'
+    // GPU-ready parts in each host slot), the CPU lane's experts copied into RAM (--mmap-experts off, or auto where it
+    // copies them all) and pinned (--prefill-chunk > 0), and host pointers the GPUs can use (Linux): the load refuses
+    // otherwise.  MAYA_DS4_TPS_GPU_MS (0.27): a streamed expert's time on the pair; MAYA_DS4_TPS_CPU_MS (0.26):
+    // the lane's time for one expert of one token to start with (then learned from its calls); MAYA_DS4_TPS_REPORT_S (60):
+    // a stats line on stderr at most this often while decoding.
+    int tps_mode = 0;
+    std::vector<char> tps_layer;          // [layer] its decode requests go through the split (its members take pulls)
+    tps::Pull* tps_pulls = nullptr;       // host-mapped [member][kRing]
+    unsigned* tps_bad = nullptr;          // host-mapped: the pulls a member gave up waiting for
+    bool tps_stopped = false;             // (one did: nothing streams from then on - every pull still published)
+    double tps_gpu_ms = 0.27, tps_cpu_ms = 0.26, tps_report_s = 60.0;
+    struct TpsStats {
+        int64_t req = 0, req_cpu = 0, ex = 0, ex_gpu = 0, tok_gpu = 0, calls = 0;
+        double cpu_ms = 0, units = 0;
+    } tps_st, tps_rep;
+    std::chrono::steady_clock::time_point tps_rep_t{};
+    // the CPU lane's time for one expert of n tokens, in single-token experts (exl3_cpu_bench, EPYC 7452 AVX2 tier:
+    // 4.01, 4.41, 6.15, 10.1 ms an expert at 1, 2, 4, 8 tokens on one thread)
+    static double tps_rows_cost(int n) {
+        static const double c[9] = {0.0, 1.0, 1.10, 1.32, 1.53, 1.78, 2.02, 2.27, 2.52};
+        return n <= 8 ? c[std::max(0, n)] : 2.52 + 0.25 * (double) (n - 8);
+    }
+    bool tps_init(std::string& err) {
+        const char* v = ds4_env("DS4_TPS");
+        tps_mode = v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+        if (tps_mode == 0) return true;
+        if (tps_mode < 0 || tps_mode > 2) {
+            err = "MAYA_DS4_TPS: 0 (off), 1 (the split) or 2 (every CPU-lane expert to the pair)";
+            return false;
+        }
+        std::string why;
+#if defined(MAYA_USE_HIP)
+        const bool hip = true;
+#else
+        const bool hip = false;
+#endif
+        // (the CPU lane's experts the load left in the model's files: its plan, not the flag - --mmap-experts auto
+        //  copies them all where the RAM holds them, and then none is read in place; a GGUF's copies may be a part)
+        size_t in_place = 0;
+        if (file_experts)
+            for (const Layer& l : L)
+                for (int e = 0; e < l.n_exp; ++e)
+                    in_place += l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) ? 1 : 0;
+        if (hip) why = "CUDA builds only so far (the in-place reads of pinned host memory are not measured on HIP)";
+        else if (pk.gguf)   // (its experts never get packed host slots: DS4_EXL3_PACKED_HOST is an EXL3 pack's)
+            why = "a GGUF pack - the pair streams an EXL3 pack's experts only (DS4_EXL3_PACKED_HOST's GPU-ready parts)";
+        else if (!host_pinned) why = "the CPU lane's experts are not pinned (--prefill-chunk 0, or the OS refused)";
+        else if (!zc_host_ptr()) why = "a GPU cannot use the pinned pages' host addresses";
+        else if (helper_id >= 0 || rh_lead) why = "a helper GPU";
+        else if (lane_par) why = "MAYA_DS4_LANE_PARITY";
+        else if (store) why = "the RAM store";
+        else if (in_place > 0)
+            why = std::to_string(in_place) + " of the CPU lane's experts are read in place from the model's files (" +
+                  (o.mmap_experts > 0    ? "--mmap-experts on"
+                   : o.mmap_experts == 0 ? "--mmap-experts off: the RAM holds only part of them"
+                                         : "--mmap-experts auto: the RAM does not hold them all") +
+                  "); the pair streams copies in RAM only: --mmap-experts off, or auto where it copies them all";
+        tps_layer.assign(L.size(), 0);
+        int n_on = 0, nm_max = 1;
+        size_t part_b = 0;
+        for (size_t i = 0; why.empty() && i < L.size(); ++i) {
+            const Layer& l = L[i];
+            if ((size_t) l.il != i || l.mtp || l.nm != 2 || !l.packed_host || l.n_cls != 1 || l.n_exp - l.n_vram <= 0)
+                continue;   // (the drafter's blocks run on one member: never a pair's)
+            if (member(l, 1).hblob != l.hblob) continue;
+            tps_layer[i] = 1;
+            ++n_on;
+            nm_max = std::max(nm_max, l.nm);
+            part_b = l.hblob;
+        }
+        if (why.empty() && n_on == 0)
+            why = "no tensor-parallel pair's layer has packed host parts (DS4_EXL3_PACKED_HOST=1, --tp 2, EXL3)";
+        if (!why.empty()) {
+            err = "MAYA_DS4_TPS: " + why;
+            return false;
+        }
+        void* m = nullptr;
+        const size_t bytes = sizeof(tps::Pull) * (size_t) kRing * (size_t) nm_max;
+        if (cudaHostAlloc(&m, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            err = "MAYA_DS4_TPS: host-mapped memory for the pulls";
+            return false;
+        }
+        std::memset(m, 0, bytes);
+        host_allocs.push_back(m);
+        tps_pulls = (tps::Pull*) m;
+        if (!hmap(tps_bad, 32, err)) return false;
+        if (const char* g_ = ds4_env("DS4_TPS_GPU_MS")) tps_gpu_ms = std::max(0.01, std::atof(g_));
+        if (const char* c_ = ds4_env("DS4_TPS_CPU_MS")) tps_cpu_ms = std::max(0.01, std::atof(c_));
+        if (const char* r_ = ds4_env("DS4_TPS_REPORT_S")) tps_report_s = std::max(1.0, std::atof(r_));
+        tps_rep_t = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+                     "ds4: MAYA_DS4_TPS=%d: %d tensor-parallel layers hand %s of their CPU-lane experts to the pair (each "
+                     "member reads its %.2f MB part in place from pinned RAM); a streamed expert %.2f ms, the CPU lane's "
+                     "%.2f ms to start with (learned)\n",
+                     tps_mode, n_on, tps_mode == 2 ? "all" : "a share", part_b / 1e6, tps_gpu_ms, tps_cpu_ms);
+        return true;
+    }
+    // (serve_lane) request seq of layer l, T tokens: some of its CPU-lane picks (expert, t * kPicks + i) to the pair -
+    // out of picks, their parts' addresses into each member's pull, published (every request of the layer, streamed or
+    // not: the members wait for it when their plan has a pick off VRAM).  Returns the CPU lane's share in single-token
+    // experts (tps_rows_cost), for tps_note
+    double tps_take(Layer& l, std::vector<std::pair<int, int>>& picks, unsigned seq, int T) {
+        int ex[tps::kEnt], cnt[tps::kEnt], n = 0;
+        for (const auto& p : picks) {
+            int j = 0;
+            while (j < n && ex[j] != p.first) ++j;
+            if (j == n) {
+                if (n == tps::kEnt) break;
+                ex[n] = p.first;
+                cnt[n++] = 0;
+            }
+            ++cnt[j];
+        }
+        bool gpu[tps::kEnt] = {};
+        int ord[tps::kEnt];
+        for (int j = 0; j < n; ++j) ord[j] = j;
+        std::sort(ord, ord + n, [&](int a, int b) { return cnt[a] != cnt[b] ? cnt[a] > cnt[b] : ex[a] < ex[b]; });
+        double C = 0.0, G = 0.0;
+        for (int j = 0; j < n; ++j) C += tps_rows_cost(cnt[j]);
+        C *= tps_cpu_ms;
+        int ng = 0, tg = 0;
+        for (int q = 0; q < n && !tps_stopped; ++q) {
+            const int j = ord[q];
+            if (l.hh[(size_t) ex[j]][0] == nullptr) continue;   // (no host part: never the case for a CPU-lane expert)
+            const double c = tps_cpu_ms * tps_rows_cost(cnt[j]);
+            if (tps_mode == 2 || std::max(C - c, G + tps_gpu_ms) < std::max(C, G)) {
+                gpu[j] = true;
+                C -= c;
+                G += tps_gpu_ms;
+                ++ng;
+                tg += cnt[j];
+            }
+        }
+        const int ne = std::max(1, std::min(kWin, T)) * kPicks;
+        for (int m = 0; m < l.nm; ++m) {
+            tps::Pull& P = tps_pulls[(size_t) m * kRing + seq % kRing];
+            for (int e = 0; e < ne; ++e) P.src[e] = 0ull;
+        }
+        double units = 0.0;
+        if (ng > 0) {
+            size_t w = 0;
+            for (size_t a = 0; a < picks.size(); ++a) {
+                int j = 0;
+                while (j < n && ex[j] != picks[a].first) ++j;
+                if (j < n && gpu[j] && picks[a].second >= 0 && picks[a].second < ne) {
+                    const uint8_t* b = l.hh[(size_t) picks[a].first][0];
+                    for (int m = 0; m < l.nm; ++m)
+                        tps_pulls[(size_t) m * kRing + seq % kRing].src[picks[a].second] =
+                            (unsigned long long) (b + (size_t) m * l.hblob);
+                } else
+                    picks[w++] = picks[a];
+            }
+            picks.resize(w);
+        }
+        for (int j = 0; j < n; ++j)
+            if (!gpu[j]) units += tps_rows_cost(cnt[j]);
+        std::atomic_thread_fence(std::memory_order_release);
+        for (int m = 0; m < l.nm; ++m) *(volatile unsigned*) &tps_pulls[(size_t) m * kRing + seq % kRing].seq = seq;
+        ++tps_st.req;
+        if (n > 0) ++tps_st.req_cpu;
+        tps_st.ex += n;
+        tps_st.ex_gpu += ng;
+        tps_st.tok_gpu += tg;
+        return units;
+    }
+    // (serve_lane) the CPU lane's call on what the split left it: its time a single-token expert, learned slowly
+    void tps_note(double c_ms, double units) {
+        if (units <= 0.0 || c_ms <= 0.0) return;
+        ++tps_st.calls;
+        tps_st.cpu_ms += c_ms;
+        tps_st.units += units;
+        const double per = c_ms / units;
+        if (per > 0.02 && per < 5.0) tps_cpu_ms += 0.02 * (per - tps_cpu_ms);
+    }
+    void tps_report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - tps_rep_t).count() < tps_report_s) return;
+        tps_rep_t = now;
+        const unsigned bad = *(volatile unsigned*) tps_bad;
+        if (bad != 0 && !tps_stopped) {
+            tps_stopped = true;
+            std::fprintf(stderr, "ds4: MAYA_DS4_TPS: a GPU gave up waiting for %u pull(s) - nothing streams from now on "
+                                 "(the windows that waited went without those experts)\n", bad);
+        }
+        TpsStats d = tps_st;
+        d.req -= tps_rep.req, d.req_cpu -= tps_rep.req_cpu, d.ex -= tps_rep.ex, d.ex_gpu -= tps_rep.ex_gpu;
+        d.tok_gpu -= tps_rep.tok_gpu, d.calls -= tps_rep.calls, d.cpu_ms -= tps_rep.cpu_ms, d.units -= tps_rep.units;
+        tps_rep = tps_st;
+        if (d.req == 0) return;
+        std::fprintf(stderr,
+                     "ds4 TPS: %lld requests (%lld with CPU-lane experts): %lld experts, %lld streamed (%.0f%%, %.2f tokens "
+                     "each); CPU lane %.3f ms a call, %.3f ms a single-token expert (now %.3f)%s\n",
+                     (long long) d.req, (long long) d.req_cpu, (long long) d.ex, (long long) d.ex_gpu,
+                     d.ex > 0 ? 100.0 * (double) d.ex_gpu / (double) d.ex : 0.0,
+                     d.ex_gpu > 0 ? (double) d.tok_gpu / (double) d.ex_gpu : 0.0,
+                     d.calls > 0 ? d.cpu_ms / (double) d.calls : 0.0, d.units > 0 ? d.cpu_ms / d.units : 0.0, tps_cpu_ms,
+                     tps_stopped ? " - STOPPED" : "");
     }
 
     // ---- the decode path's PCIe lane (ds4_pcie.hpp).  A decoded token's routed experts that VRAM does not hold were all
@@ -23562,7 +23778,11 @@ struct Model::Impl {
             //  waits for the helper's sums after this GPU's own experts, not before them; the same sums, WinArgs'
             //  contract)
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
-            if (T == 1 && moe_token_path && !rh_late_tok) {
+            // (MAYA_DS4_TPS: a layer whose CPU-lane picks the pair may take - every request, a token's too, through the
+            //  window path, so the streamed parts' down runs before the wait for the lane's answer)
+            const bool tps_l = tps_pulls != nullptr && sq != 0 && (size_t) L0.il < tps_layer.size() &&
+                               tps_layer[(size_t) L0.il] != 0;
+            if (T == 1 && moe_token_path && !rh_late_tok && !tps_l) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
@@ -23618,6 +23838,9 @@ struct Model::Impl {
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
                                            d.plan_ptr, T, LD.blocks, s);
                 }
+                // (MAYA_DS4_TPS) the pair's share of the CPU lane's picks: this member's parts in pinned RAM into its plan
+                // once the service thread has published them (no wait when every pick is in VRAM)
+                if (tps_l) tps::take(tps_pulls + (size_t) mi * kRing, kRing, sq, d.plan_ptr, T, l.k_exp, tps_bad, s);
                 gf::MoeWin mw;
                 mw.plan_ptr = d.plan_ptr;
                 mw.T = T;
