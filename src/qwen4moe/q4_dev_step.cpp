@@ -12,6 +12,7 @@
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
+#include "q4_rope_math.h"
 #include "q4_threads.h"
 
 #if defined(_WIN32)
@@ -138,14 +139,15 @@ q4_rope_params q4_rope_params_of(const q4::model & m) {
     float af = hp.yarn_attn_factor;
     if (rp.ext_factor != 0.0f) {
         const float factor = 1.0f / rp.freq_scale;
-        af = factor <= 1.0f ? 1.0f : (0.1f * std::log(factor) + 1.0f);
-        af *= 1.0f / (1.0f + 0.1f * std::log(factor));
+        af = factor <= 1.0f ? 1.0f : (0.1f * q4r_log(factor) + 1.0f);
+        af *= 1.0f / (1.0f + 0.1f * q4r_log(factor));
     }
     rp.attn_factor = af * hp.rope_attn_factor;
-    rp.theta_scale = std::pow(freq_base, -2.0f / (float) n_dims);
-    const int  n_ctx_orig = (int) (hp.n_ctx_orig_yarn != 0 ? hp.n_ctx_orig_yarn : hp.n_ctx_train);
-    const auto corr_dim   = [&](float n_rot) {
-        return (float) n_dims * std::log((float) n_ctx_orig / (n_rot * 2 * k_pi)) / (2 * std::log(freq_base));
+    rp.theta_scale = q4r_pow(freq_base, -2.0f / (float) n_dims);
+    const int   n_ctx_orig = (int) (hp.n_ctx_orig_yarn != 0 ? hp.n_ctx_orig_yarn : hp.n_ctx_train);
+    const float ln_base    = q4r_log(freq_base);
+    const auto  corr_dim   = [&](float n_rot) {
+        return (float) n_dims * q4r_log((float) n_ctx_orig / (n_rot * 2 * k_pi)) / (2 * ln_base);
     };
     const float start = std::floor(corr_dim(hp.yarn_beta_fast));
     const float end   = std::ceil(corr_dim(hp.yarn_beta_slow));
@@ -182,10 +184,10 @@ void q4_rope_row(const q4_rope_params & rp, const int32_t p[4], float * row) {
             const float ramp = 1 - std::min(1.0f, std::max(0.0f, y));
             const float mix  = ramp * rp.ext_factor;
             th = theta_interp * (1 - mix) + theta_extrap * mix;
-            mscale *= 1.0f + 0.1f * std::log(1.0f / rp.freq_scale);
+            mscale *= 1.0f + 0.1f * q4r_log(1.0f / rp.freq_scale);
         }
-        row[i0 + 0] = std::cos(th) * mscale;
-        row[i0 + 1] = std::sin(th) * mscale;
+        row[i0 + 0] = q4r_cos(th) * mscale;
+        row[i0 + 1] = q4r_sin(th) * mscale;
 
         th_t *= rp.theta_scale;
         th_w *= rp.theta_scale;

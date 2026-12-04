@@ -8,6 +8,7 @@
 #include "q4_ref.h"
 
 #include "q4_quant.h"
+#include "q4_rope_math.h"
 #include "q4_steer.h"
 #include "q4_threads.h"
 #include "cpu/q4_cpu.h"  // [cpu lane]
@@ -537,15 +538,16 @@ ref_engine::impl::impl(const model & mdl, const ref_options & o)
         float af = hp.yarn_attn_factor;
         if (ext_factor != 0.0f) {
             const float factor = 1.0f / freq_scale;
-            af = factor <= 1.0f ? 1.0f : (0.1f * std::log(factor) + 1.0f);
-            af *= 1.0f / (1.0f + 0.1f * std::log(factor));
+            af = factor <= 1.0f ? 1.0f : (0.1f * q4r_log(factor) + 1.0f);
+            af *= 1.0f / (1.0f + 0.1f * q4r_log(factor));
         }
         attn_factor = af * hp.rope_attn_factor;
-        theta_scale = std::pow(freq_base, -2.0f / (float) n_dims);
+        theta_scale = q4r_pow(freq_base, -2.0f / (float) n_dims);
         // ggml_rope_yarn_corr_dims with truncation (ggml_rope_multi leaves the no-truncate flag clear)
         const int   n_ctx_orig = (int) (hp.n_ctx_orig_yarn != 0 ? hp.n_ctx_orig_yarn : hp.n_ctx_train);
+        const float ln_base    = q4r_log(freq_base);
         auto        corr_dim   = [&](float n_rot) {
-            return (float) n_dims * std::log((float) n_ctx_orig / (n_rot * 2 * k_pi)) / (2 * std::log(freq_base));
+            return (float) n_dims * q4r_log((float) n_ctx_orig / (n_rot * 2 * k_pi)) / (2 * ln_base);
         };
         const float start = std::floor(corr_dim(hp.yarn_beta_fast));
         const float end   = std::ceil(corr_dim(hp.yarn_beta_slow));
@@ -852,10 +854,10 @@ void ref_engine::impl::rope_cache(const int32_t p[4], float * cache) const {
             const float ramp = 1 - std::min(1.0f, std::max(0.0f, y));
             const float mix  = ramp * ext_factor;
             th = theta_interp * (1 - mix) + theta_extrap * mix;
-            mscale *= 1.0f + 0.1f * std::log(1.0f / freq_scale);
+            mscale *= 1.0f + 0.1f * q4r_log(1.0f / freq_scale);
         }
-        cache[i0 + 0] = std::cos(th) * mscale;
-        cache[i0 + 1] = std::sin(th) * mscale;
+        cache[i0 + 0] = q4r_cos(th) * mscale;
+        cache[i0 + 1] = q4r_sin(th) * mscale;
 
         th_t *= theta_scale;
         th_w *= theta_scale;

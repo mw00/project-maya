@@ -12,6 +12,7 @@
 #include "q4_vision.h"
 
 #include "q4_quant.h"
+#include "q4_rope_math.h"
 #include "q4_threads.h"
 
 #include <algorithm>
@@ -600,7 +601,7 @@ void vision_rope_cache(int32_t y, int32_t x, int32_t d_head, float * cache) {
     const int   s           = d_head / 4;
     const int   sections[4] = {s, s, s, s};
     const int   n_dims      = d_head / 2;
-    const float theta_scale = std::pow(10000.0f, -2.0f / (float) n_dims);
+    const float theta_scale = q4r_pow(10000.0f, -2.0f / (float) n_dims);
     const int   sect_dims   = sections[0] + sections[1] + sections[2] + sections[3];
     const int   sec_w       = sections[1] + sections[0];
     const int   sec_e       = sections[2] + sec_w;
@@ -625,8 +626,8 @@ void vision_rope_cache(int32_t y, int32_t x, int32_t d_head, float * cache) {
         } else if (sector >= sec_w + sections[2]) {
             theta = th_e;
         }
-        cache[i0 + 0] = std::cos(theta);
-        cache[i0 + 1] = std::sin(theta);
+        cache[i0 + 0] = q4r_cos(theta);
+        cache[i0 + 1] = q4r_sin(theta);
         th_t *= theta_scale;
         th_w *= theta_scale;
         th_h *= theta_scale;

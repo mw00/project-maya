@@ -2,7 +2,7 @@
   "about": "Project Maya - qwen4moe: the bars of tests/qwen4moe/test_oracle.cpp, the CPU reference (src/qwen4moe/q4_ref.cpp) against the llama.cpp dumps of this directory, teacher-forced (docs/QWEN4MOE_PLAN.md 3.2 and section 5). Specification: llama.cpp PR #33626 (commit c1ba741d), MIT.",
   "format": "q4oracle-bars-1",
   "metrics": "Per comparison: rel = max |ref - oracle| / max |oracle| and nmse = sum (ref - oracle)^2 / sum oracle^2 over its values. A group's bar holds for each of its comparisons: logits/<weight type>[+kv_<cache type>][+fa], mtp/F32, hidden/F32, and act/<name> for every intermediate of batch.q4o and batch_probe.q4o under its llama.cpp name. The long and cut runs (sparse, conv: the 64-token prompt) have act groups of their own, act/[<class>/]<name>+long (cut: the QSA scores of its tail's first call), so that their longer rows do not loosen the batch bars; their logits fall in the groups of their weight class.",
-  "margin": "Each bar is 4x the worst value measured in its group (test_oracle --measure on these dumps; reference built with -O3 -ffp-contract=off, x86-64) over two machines, rounded up to two significant digits; a measured 0 (a lookup) keeps a bar of 0. First machine: GCC 13.3. Second machine: glibc 2.43, GCC 13 and GCC 15.2 giving the same values; there the F32 groups measure up to about 2.3x the first machine's values with the same engine, dumps and models (rounding-level differences of the platform, likely its math library, not of the compiler), the quantized groups the same. \"measured\" holds the worst value over both machines, where it was seen (tagged \"second machine\" when it comes from there) and the number of comparisons in the group.",
+  "margin": "Each bar is 4x the worst value measured in its group (test_oracle --measure on these dumps; reference built with -O3 -ffp-contract=off, x86-64) over two machines, rounded up to two significant digits; a measured 0 (a lookup) keeps a bar of 0. First machine: GCC 13.3. Second machine: glibc 2.43, GCC 13 and GCC 15.2 giving the same values; there the F32 groups measure up to about 2.3x the first machine's values with the same engine, dumps and models (rounding-level differences of the platform, likely its math library, not of the compiler), the quantized groups the same. The values were measured again with the double-precision RoPE tables (src/qwen4moe/q4_rope_math.h), on both machines and the same dumps, and every bar the 4x rule then raised (the correctly rounded cos/sin is about one float ulp from the C library's, see that header). The 20 quantized-model dumps were not compared in that pass - no llama-quantize binary was there to build their models - so their measured values stand from the earlier passes. \"measured\" holds the worst value over both machines, where it was seen (tagged \"second machine\" when it comes from there) and the number of comparisons in the group.",
   "top1_margin": 0.001,
   "top1_rule": "The top-1 token must agree wherever the oracle's top-1/top-2 margin is above top1_margin (the plan's 1e-3, section 5), in every logits comparison.",
   "plan_rel_f32": 0.0001,
@@ -52,52 +52,52 @@
   },
   "bars": {
     "act/Kcur": {
-      "rel": 7.3e-06,
-      "nmse": 7.9e-12,
+      "rel": 8.3e-06,
+      "nmse": 8.2e-12,
       "measured": {
-        "rel": 1.82e-06,
-        "nmse": 1.97e-12,
-        "at": "rel q4tiny-full batch_probe Kcur-7#1 (second machine); nmse q4tiny-full batch_probe Kcur-7#0 (second machine)",
+        "rel": 2.06e-06,
+        "nmse": 2.05e-12,
+        "at": "rel q4tiny-full batch_probe Kcur-7#0 (second machine); nmse q4tiny-full batch_probe Kcur-7#0 (second machine)",
         "n": 8
       }
     },
     "act/Qcur": {
-      "rel": 8.1e-06,
-      "nmse": 8.9e-12,
+      "rel": 8.9e-06,
+      "nmse": 9.3e-12,
       "measured": {
-        "rel": 2.02e-06,
-        "nmse": 2.22e-12,
-        "at": "q4tiny-full batch_probe Qcur-7 (second machine)",
+        "rel": 2.21e-06,
+        "nmse": 2.32e-12,
+        "at": "rel q4tiny-full batch_probe Qcur-7 (second machine); nmse q4tiny-full batch_probe Qcur-7 (second machine)",
         "n": 4
       }
     },
     "act/Vcur": {
       "rel": 7.7e-06,
-      "nmse": 6e-12,
+      "nmse": 6.3e-12,
       "measured": {
-        "rel": 1.92e-06,
-        "nmse": 1.49e-12,
-        "at": "q4tiny-full batch_probe Vcur-7#0 (second machine)",
+        "rel": 1.89e-06,
+        "nmse": 1.56e-12,
+        "at": "rel q4tiny-full batch_probe Vcur-7#0 (second machine); nmse q4tiny-full batch_probe Vcur-7#0 (second machine)",
         "n": 8
       }
     },
     "act/alpha": {
       "rel": 8.2e-06,
-      "nmse": 8.8e-12,
+      "nmse": 8.9e-12,
       "measured": {
         "rel": 2.03e-06,
-        "nmse": 2.19e-12,
-        "at": "q4tiny-full batch_probe alpha-6 (second machine)",
+        "nmse": 2.22e-12,
+        "at": "rel q4tiny-full batch_probe alpha-6 (second machine); nmse q4tiny-full batch_probe alpha-6 (second machine)",
         "n": 10
       }
     },
     "act/attn_output": {
-      "rel": 9.1e-06,
-      "nmse": 9.8e-12,
+      "rel": 1.3e-05,
+      "nmse": 1.3e-11,
       "measured": {
-        "rel": 2.27e-06,
-        "nmse": 2.44e-12,
-        "at": "q4tiny-full batch_probe attn_output-6 (second machine)",
+        "rel": 3.15e-06,
+        "nmse": 3.14e-12,
+        "at": "rel q4tiny-full batch_probe attn_output-6 (second machine); nmse q4tiny-full batch_probe attn_output-6 (second machine)",
         "n": 14
       }
     },
@@ -106,7 +106,7 @@
       "nmse": 3.1e-12,
       "measured": {
         "rel": 8.08e-07,
-        "nmse": 7.7e-13,
+        "nmse": 7.73e-13,
         "at": "rel q4tiny-full batch_probe attn_pregate-7; nmse q4tiny-full batch_probe attn_pregate-7 (second machine)",
         "n": 4
       }
@@ -115,9 +115,9 @@
       "rel": 5.1e-06,
       "nmse": 6.1e-12,
       "measured": {
-        "rel": 1.26e-06,
-        "nmse": 1.51e-12,
-        "at": "q4tiny-full batch_probe beta-6 (second machine)",
+        "rel": 1.17e-06,
+        "nmse": 1.36e-12,
+        "at": "rel q4tiny-full batch_probe beta-6 (second machine); nmse q4tiny-full batch_probe beta-6 (second machine)",
         "n": 10
       }
     },
@@ -135,19 +135,19 @@
       "rel": 0.012,
       "nmse": 9.4e-06,
       "measured": {
-        "rel": 0.00276,
+        "rel": 0.00277,
         "nmse": 2.35e-06,
-        "at": "q4tiny-conv batch_probe Qcur-3",
+        "at": "rel q4tiny-conv batch_probe Qcur-3; nmse q4tiny-conv batch_probe Qcur-3 (second machine)",
         "n": 1
       }
     },
     "act/conv/Vcur": {
       "rel": 0.006,
-      "nmse": 6.1e-06,
+      "nmse": 6.2e-06,
       "measured": {
         "rel": 0.00148,
-        "nmse": 1.51e-06,
-        "at": "q4tiny-conv batch_probe Vcur-3#0",
+        "nmse": 1.54e-06,
+        "at": "rel q4tiny-conv batch_probe Vcur-3#0 (second machine); nmse q4tiny-conv batch_probe Vcur-3#0",
         "n": 2
       }
     },
@@ -163,21 +163,21 @@
     },
     "act/conv/attn_output": {
       "rel": 0.005,
-      "nmse": 7.4e-06,
+      "nmse": 8.8e-06,
       "measured": {
         "rel": 0.00123,
-        "nmse": 1.83e-06,
-        "at": "q4tiny-conv batch_probe attn_output-3",
+        "nmse": 2.19e-06,
+        "at": "rel q4tiny-conv batch_probe attn_output-3; nmse q4tiny-conv batch_probe attn_output-3",
         "n": 4
       }
     },
     "act/conv/attn_pregate": {
-      "rel": 0.0046,
+      "rel": 0.0053,
       "nmse": 3.9e-06,
       "measured": {
-        "rel": 0.00115,
+        "rel": 0.00132,
         "nmse": 9.74e-07,
-        "at": "q4tiny-conv batch_probe attn_pregate-3",
+        "at": "rel q4tiny-conv batch_probe attn_pregate-3; nmse q4tiny-conv batch_probe attn_pregate-3 (second machine)",
         "n": 1
       }
     },
@@ -213,31 +213,31 @@
     },
     "act/conv/ffn_moe_probs": {
       "rel": 0.0023,
-      "nmse": 8e-07,
+      "nmse": 9.7e-07,
       "measured": {
         "rel": 0.000551,
-        "nmse": 1.98e-07,
+        "nmse": 2.42e-07,
         "at": "rel q4tiny-conv batch ffn_moe_probs-2; nmse q4tiny-conv batch ffn_moe_probs-3",
         "n": 4
       }
     },
     "act/conv/ffn_moe_probs+fa": {
       "rel": 0.0024,
-      "nmse": 8e-07,
+      "nmse": 9.7e-07,
       "measured": {
         "rel": 0.000587,
-        "nmse": 1.98e-07,
-        "at": "q4tiny-conv batch_fa ffn_moe_probs-3",
+        "nmse": 2.42e-07,
+        "at": "rel q4tiny-conv batch_fa ffn_moe_probs-3; nmse q4tiny-conv batch_fa ffn_moe_probs-3",
         "n": 4
       }
     },
     "act/conv/ffn_moe_probs+kv_bf16": {
       "rel": 0.0023,
-      "nmse": 1.1e-06,
+      "nmse": 1.2e-06,
       "measured": {
         "rel": 0.000552,
-        "nmse": 2.52e-07,
-        "at": "q4tiny-conv batch_kvbf16 ffn_moe_probs-3",
+        "nmse": 2.86e-07,
+        "at": "rel q4tiny-conv batch_kvbf16 ffn_moe_probs-3; nmse q4tiny-conv batch_kvbf16 ffn_moe_probs-3",
         "n": 4
       }
     },
@@ -262,41 +262,41 @@
       }
     },
     "act/conv/ffn_moe_probs+long": {
-      "rel": 0.0049,
-      "nmse": 1.4e-06,
+      "rel": 0.0054,
+      "nmse": 1.5e-06,
       "measured": {
-        "rel": 0.00122,
-        "nmse": 3.31e-07,
-        "at": "q4tiny-conv long ffn_moe_probs-3",
+        "rel": 0.00134,
+        "nmse": 3.7e-07,
+        "at": "rel q4tiny-conv long ffn_moe_probs-3; nmse q4tiny-conv long ffn_moe_probs-3",
         "n": 4
       }
     },
     "act/conv/ffn_moe_weights_norm": {
       "rel": 0.0028,
-      "nmse": 3.7e-07,
+      "nmse": 5.6e-07,
       "measured": {
         "rel": 0.000677,
-        "nmse": 9.18e-08,
+        "nmse": 1.4e-07,
         "at": "rel q4tiny-conv batch ffn_moe_weights_norm-2; nmse q4tiny-conv batch ffn_moe_weights_norm-3",
         "n": 4
       }
     },
     "act/conv/ffn_moe_weights_norm+fa": {
       "rel": 0.0028,
-      "nmse": 3.6e-07,
+      "nmse": 5.2e-07,
       "measured": {
         "rel": 0.000677,
-        "nmse": 8.91e-08,
-        "at": "q4tiny-conv batch_fa ffn_moe_weights_norm-2",
+        "nmse": 1.28e-07,
+        "at": "rel q4tiny-conv batch_fa ffn_moe_weights_norm-2; nmse q4tiny-conv batch_fa ffn_moe_weights_norm-3",
         "n": 4
       }
     },
     "act/conv/ffn_moe_weights_norm+kv_bf16": {
       "rel": 0.0028,
-      "nmse": 3.8e-07,
+      "nmse": 5.4e-07,
       "measured": {
         "rel": 0.000677,
-        "nmse": 9.3e-08,
+        "nmse": 1.34e-07,
         "at": "rel q4tiny-conv batch_kvbf16 ffn_moe_weights_norm-2; nmse q4tiny-conv batch_kvbf16 ffn_moe_weights_norm-3",
         "n": 4
       }
@@ -323,11 +323,11 @@
     },
     "act/conv/ffn_moe_weights_norm+long": {
       "rel": 0.0035,
-      "nmse": 7e-07,
+      "nmse": 8.6e-07,
       "measured": {
         "rel": 0.000864,
-        "nmse": 1.73e-07,
-        "at": "rel q4tiny-conv long ffn_moe_weights_norm-2; nmse q4tiny-conv long ffn_moe_weights_norm-3",
+        "nmse": 2.13e-07,
+        "at": "rel q4tiny-conv long ffn_moe_weights_norm-2 (second machine); nmse q4tiny-conv long ffn_moe_weights_norm-3",
         "n": 4
       }
     },
@@ -353,31 +353,31 @@
     },
     "act/conv/final_output": {
       "rel": 0.0028,
-      "nmse": 1.5e-06,
+      "nmse": 1.6e-06,
       "measured": {
         "rel": 0.000689,
-        "nmse": 3.63e-07,
-        "at": "q4tiny-conv batch_probe final_output-2",
+        "nmse": 3.8e-07,
+        "at": "rel q4tiny-conv batch_probe final_output-2 (second machine); nmse q4tiny-conv batch_probe final_output-2",
         "n": 3
       }
     },
     "act/conv/h_nextn": {
-      "rel": 0.0025,
-      "nmse": 1.2e-06,
+      "rel": 0.0028,
+      "nmse": 1.4e-06,
       "measured": {
-        "rel": 0.000604,
-        "nmse": 2.78e-07,
-        "at": "q4tiny-conv batch_probe h_nextn",
+        "rel": 0.000682,
+        "nmse": 3.3e-07,
+        "at": "rel q4tiny-conv batch_probe h_nextn; nmse q4tiny-conv batch_probe h_nextn",
         "n": 1
       }
     },
     "act/conv/hc_combine": {
-      "rel": 0.0024,
-      "nmse": 1.1e-06,
+      "rel": 0.0027,
+      "nmse": 1.3e-06,
       "measured": {
-        "rel": 0.000587,
-        "nmse": 2.6e-07,
-        "at": "q4tiny-conv batch_probe hc_combine-3",
+        "rel": 0.000665,
+        "nmse": 3.07e-07,
+        "at": "rel q4tiny-conv batch_probe hc_combine-3; nmse q4tiny-conv batch_probe hc_combine-3",
         "n": 4
       }
     },
@@ -403,41 +403,41 @@
     },
     "act/conv/hc_inject": {
       "rel": 0.013,
-      "nmse": 1.9e-05,
+      "nmse": 2e-05,
       "measured": {
         "rel": 0.00303,
-        "nmse": 4.69e-06,
-        "at": "q4tiny-conv batch_probe hc_inject-3#1",
+        "nmse": 4.81e-06,
+        "at": "rel q4tiny-conv batch_probe hc_inject-3#1; nmse q4tiny-conv batch_probe hc_inject-3#1",
         "n": 8
       }
     },
     "act/conv/hc_mixed": {
-      "rel": 0.0028,
-      "nmse": 1.2e-06,
+      "rel": 0.0033,
+      "nmse": 1.4e-06,
       "measured": {
-        "rel": 0.000691,
-        "nmse": 2.87e-07,
+        "rel": 0.000801,
+        "nmse": 3.34e-07,
         "at": "rel q4tiny-conv batch_probe hc_mixed-3#0; nmse q4tiny-conv batch_probe hc_mixed-3#1",
         "n": 8
       }
     },
     "act/conv/hc_norm": {
-      "rel": 0.0025,
-      "nmse": 1.1e-06,
+      "rel": 0.0032,
+      "nmse": 1.3e-06,
       "measured": {
-        "rel": 0.000624,
-        "nmse": 2.75e-07,
-        "at": "rel q4tiny-conv batch_probe hc_norm-3#1; nmse q4tiny-conv batch_probe hc_norm",
+        "rel": 0.000778,
+        "nmse": 3.25e-07,
+        "at": "rel q4tiny-conv batch_probe hc_norm-3#0; nmse q4tiny-conv batch_probe hc_norm",
         "n": 9
       }
     },
     "act/conv/indexer_k_raw": {
-      "rel": 0.0071,
+      "rel": 0.0073,
       "nmse": 9e-06,
       "measured": {
-        "rel": 0.00177,
+        "rel": 0.00181,
         "nmse": 2.25e-06,
-        "at": "q4tiny-conv batch_probe indexer_k_raw-3",
+        "at": "rel q4tiny-conv batch_probe indexer_k_raw-3; nmse q4tiny-conv batch_probe indexer_k_raw-3 (second machine)",
         "n": 1
       }
     },
@@ -453,21 +453,21 @@
     },
     "act/conv/indexer_score": {
       "rel": 0.0057,
-      "nmse": 5.5e-06,
+      "nmse": 6.3e-06,
       "measured": {
         "rel": 0.00142,
-        "nmse": 1.36e-06,
-        "at": "q4tiny-conv batch indexer_score-3",
+        "nmse": 1.56e-06,
+        "at": "rel q4tiny-conv batch indexer_score-3; nmse q4tiny-conv batch indexer_score-3",
         "n": 1
       }
     },
     "act/conv/indexer_score+fa": {
       "rel": 0.0057,
-      "nmse": 5.5e-06,
+      "nmse": 6.3e-06,
       "measured": {
         "rel": 0.00142,
-        "nmse": 1.36e-06,
-        "at": "q4tiny-conv batch_fa indexer_score-3",
+        "nmse": 1.56e-06,
+        "at": "rel q4tiny-conv batch_fa indexer_score-3; nmse q4tiny-conv batch_fa indexer_score-3",
         "n": 1
       }
     },
@@ -522,22 +522,22 @@
       }
     },
     "act/conv/l_last": {
-      "rel": 0.0025,
-      "nmse": 1.2e-06,
+      "rel": 0.0029,
+      "nmse": 1.4e-06,
       "measured": {
-        "rel": 0.000604,
-        "nmse": 2.78e-07,
-        "at": "q4tiny-conv batch_probe l_last-3",
+        "rel": 0.00071,
+        "nmse": 3.3e-07,
+        "at": "rel q4tiny-conv batch_probe l_last-2; nmse q4tiny-conv batch_probe l_last-3",
         "n": 4
       }
     },
     "act/conv/linear_attn_out": {
-      "rel": 0.0058,
-      "nmse": 6e-06,
+      "rel": 0.0059,
+      "nmse": 8.2e-06,
       "measured": {
-        "rel": 0.00145,
-        "nmse": 1.5e-06,
-        "at": "q4tiny-conv batch_probe linear_attn_out-2",
+        "rel": 0.00147,
+        "nmse": 2.04e-06,
+        "at": "rel q4tiny-conv batch_probe linear_attn_out-2; nmse q4tiny-conv batch_probe linear_attn_out-2",
         "n": 3
       }
     },
@@ -753,32 +753,32 @@
       }
     },
     "act/conv/result_norm": {
-      "rel": 0.0029,
-      "nmse": 1.3e-06,
+      "rel": 0.0037,
+      "nmse": 1.5e-06,
       "measured": {
-        "rel": 0.000723,
-        "nmse": 3.01e-07,
-        "at": "q4tiny-conv batch_probe result_norm",
+        "rel": 0.000905,
+        "nmse": 3.59e-07,
+        "at": "rel q4tiny-conv batch_probe result_norm; nmse q4tiny-conv batch_probe result_norm",
         "n": 1
       }
     },
     "act/conv/result_output": {
-      "rel": 0.0055,
-      "nmse": 6.2e-06,
+      "rel": 0.0067,
+      "nmse": 6.8e-06,
       "measured": {
-        "rel": 0.00136,
-        "nmse": 1.55e-06,
-        "at": "q4tiny-conv batch_probe result_output",
+        "rel": 0.00167,
+        "nmse": 1.69e-06,
+        "at": "rel q4tiny-conv batch_probe result_output; nmse q4tiny-conv batch_probe result_output",
         "n": 1
       }
     },
     "act/conv/shared_expert_gate_sigmoid": {
       "rel": 0.00046,
-      "nmse": 4.5e-08,
+      "nmse": 4.6e-08,
       "measured": {
         "rel": 0.000115,
-        "nmse": 1.12e-08,
-        "at": "rel q4tiny-conv batch_probe shared_expert_gate_sigmoid-2; nmse q4tiny-conv batch_probe shared_expert_gate_sigmoid-3",
+        "nmse": 1.15e-08,
+        "at": "rel q4tiny-conv batch_probe shared_expert_gate_sigmoid-2 (second machine); nmse q4tiny-conv batch_probe shared_expert_gate_sigmoid-3",
         "n": 4
       }
     },
@@ -803,12 +803,12 @@
       }
     },
     "act/conv_output_silu": {
-      "rel": 4.2e-06,
-      "nmse": 4.2e-12,
+      "rel": 4.7e-06,
+      "nmse": 4.4e-12,
       "measured": {
-        "rel": 1.03e-06,
-        "nmse": 1.03e-12,
-        "at": "q4tiny-full batch_probe conv_output_silu-6 (second machine)",
+        "rel": 1.16e-06,
+        "nmse": 1.09e-12,
+        "at": "rel q4tiny-full batch_probe conv_output_silu-6 (second machine); nmse q4tiny-full batch_probe conv_output_silu-6 (second machine)",
         "n": 10
       }
     },
@@ -816,19 +816,19 @@
       "rel": 1.2e-05,
       "nmse": 2.3e-11,
       "measured": {
-        "rel": 2.89e-06,
-        "nmse": 5.56e-12,
-        "at": "q4tiny-full batch_probe ffn_moe_out-7 (second machine)",
+        "rel": 2.68e-06,
+        "nmse": 5.44e-12,
+        "at": "rel q4tiny-full batch_probe ffn_moe_out-7 (second machine); nmse q4tiny-full batch_probe ffn_moe_out-7 (second machine)",
         "n": 14
       }
     },
     "act/ffn_moe_probs": {
-      "rel": 4.4e-06,
-      "nmse": 1.3e-12,
+      "rel": 4.6e-06,
+      "nmse": 1.4e-12,
       "measured": {
-        "rel": 1.1e-06,
-        "nmse": 3.06e-13,
-        "at": "q4tiny-full batch ffn_moe_probs-7 (second machine)",
+        "rel": 1.15e-06,
+        "nmse": 3.5e-13,
+        "at": "rel q4tiny-full batch ffn_moe_probs-7 (second machine); nmse q4tiny-full batch ffn_moe_probs-7 (second machine)",
         "n": 14
       }
     },
@@ -873,22 +873,22 @@
       }
     },
     "act/ffn_moe_probs+long": {
-      "rel": 2e-06,
-      "nmse": 7.4e-13,
+      "rel": 2.5e-06,
+      "nmse": 7.7e-13,
       "measured": {
-        "rel": 4.77e-07,
-        "nmse": 1.84e-13,
-        "at": "q4tiny-sparse long ffn_moe_probs-4",
+        "rel": 6.11e-07,
+        "nmse": 1.92e-13,
+        "at": "rel q4tiny-sparse long ffn_moe_probs-1; nmse q4tiny-sparse long ffn_moe_probs-4",
         "n": 6
       }
     },
     "act/ffn_moe_weights_norm": {
       "rel": 3.4e-06,
-      "nmse": 7.2e-13,
+      "nmse": 8.4e-13,
       "measured": {
-        "rel": 8.48e-07,
-        "nmse": 1.78e-13,
-        "at": "q4tiny-full batch ffn_moe_weights_norm-7 (second machine)",
+        "rel": 7.97e-07,
+        "nmse": 2.09e-13,
+        "at": "rel q4tiny-full batch ffn_moe_weights_norm-6 (second machine); nmse q4tiny-full batch ffn_moe_weights_norm-7 (second machine)",
         "n": 14
       }
     },
@@ -896,9 +896,9 @@
       "rel": 0.00021,
       "nmse": 4.4e-09,
       "measured": {
-        "rel": 5.05e-05,
+        "rel": 5.06e-05,
         "nmse": 1.08e-09,
-        "at": "q4tiny-sparse batch_fa ffn_moe_weights_norm-5",
+        "at": "rel q4tiny-sparse batch_fa ffn_moe_weights_norm-5; nmse q4tiny-sparse batch_fa ffn_moe_weights_norm-5",
         "n": 6
       }
     },
@@ -934,41 +934,41 @@
     },
     "act/ffn_moe_weights_norm+long": {
       "rel": 2.4e-06,
-      "nmse": 5.8e-13,
+      "nmse": 6e-13,
       "measured": {
         "rel": 5.84e-07,
-        "nmse": 1.45e-13,
-        "at": "q4tiny-sparse long ffn_moe_weights_norm-5",
+        "nmse": 1.49e-13,
+        "at": "rel q4tiny-sparse long ffn_moe_weights_norm-5 (second machine); nmse q4tiny-sparse long ffn_moe_weights_norm-4",
         "n": 6
       }
     },
     "act/ffn_out": {
-      "rel": 7.9e-06,
+      "rel": 8.2e-06,
       "nmse": 1.6e-11,
       "measured": {
-        "rel": 1.96e-06,
-        "nmse": 3.85e-12,
-        "at": "rel q4tiny-full batch_probe ffn_out-6 (rel); q4tiny-full batch_probe ffn_out-7 (nmse); nmse q4tiny-full batch_probe ffn_out-7 (second machine)",
+        "rel": 2.05e-06,
+        "nmse": 3.93e-12,
+        "at": "rel q4tiny-full batch_probe ffn_out-7 (second machine); nmse q4tiny-full batch_probe ffn_out-7 (second machine)",
         "n": 14
       }
     },
     "act/ffn_shexp": {
-      "rel": 1.1e-05,
-      "nmse": 1.8e-11,
+      "rel": 1.3e-05,
+      "nmse": 2.2e-11,
       "measured": {
-        "rel": 2.7e-06,
-        "nmse": 4.33e-12,
-        "at": "q4tiny-full batch_probe ffn_shexp-6 (second machine)",
+        "rel": 3.08e-06,
+        "nmse": 5.28e-12,
+        "at": "rel q4tiny-full batch_probe ffn_shexp-6 (second machine); nmse q4tiny-full batch_probe ffn_shexp-6 (second machine)",
         "n": 14
       }
     },
     "act/final_output": {
-      "rel": 2.5e-05,
-      "nmse": 6.8e-11,
+      "rel": 2.7e-05,
+      "nmse": 7.5e-11,
       "measured": {
-        "rel": 6.01e-06,
-        "nmse": 1.7e-11,
-        "at": "q4tiny-full batch_probe final_output-5 (second machine)",
+        "rel": 6.55e-06,
+        "nmse": 1.87e-11,
+        "at": "rel q4tiny-full batch_probe final_output-5 (second machine); nmse q4tiny-full batch_probe final_output-5 (second machine)",
         "n": 10
       }
     },
@@ -977,8 +977,8 @@
       "nmse": 8.6e-15,
       "measured": {
         "rel": 8.84e-08,
-        "nmse": 2.13e-15,
-        "at": "q4tiny-fp8 batch_probe Kcur-3#1",
+        "nmse": 2.1e-15,
+        "at": "rel q4tiny-fp8 batch_probe Kcur-3#1; nmse q4tiny-fp8 batch_probe Kcur-3#1",
         "n": 2
       }
     },
@@ -1017,8 +1017,8 @@
       "nmse": 1.1e-13,
       "measured": {
         "rel": 1.42e-07,
-        "nmse": 2.6e-14,
-        "at": "q4tiny-fp8 batch_probe attn_output-0",
+        "nmse": 2.68e-14,
+        "at": "rel q4tiny-fp8 batch_probe attn_output-0; nmse q4tiny-fp8 batch_probe attn_output-0",
         "n": 4
       }
     },
@@ -1027,8 +1027,8 @@
       "nmse": 5.8e-14,
       "measured": {
         "rel": 2.02e-07,
-        "nmse": 1.44e-14,
-        "at": "q4tiny-fp8 batch_probe attn_pregate-3",
+        "nmse": 1.35e-14,
+        "at": "rel q4tiny-fp8 batch_probe attn_pregate-3; nmse q4tiny-fp8 batch_probe attn_pregate-3",
         "n": 1
       }
     },
@@ -1147,8 +1147,8 @@
       "nmse": 3.1e-13,
       "measured": {
         "rel": 4.13e-07,
-        "nmse": 7.58e-14,
-        "at": "q4tiny-fp8 batch_probe final_output-0",
+        "nmse": 7.59e-14,
+        "at": "rel q4tiny-fp8 batch_probe final_output-0; nmse q4tiny-fp8 batch_probe final_output-0",
         "n": 3
       }
     },
@@ -1234,11 +1234,11 @@
     },
     "act/fp8/indexer_q": {
       "rel": 3.2e-07,
-      "nmse": 8.8e-15,
+      "nmse": 9e-15,
       "measured": {
         "rel": 7.87e-08,
-        "nmse": 2.2e-15,
-        "at": "q4tiny-fp8 batch_probe indexer_q-3",
+        "nmse": 2.23e-15,
+        "at": "rel q4tiny-fp8 batch_probe indexer_q-3; nmse q4tiny-fp8 batch_probe indexer_q-3",
         "n": 1
       }
     },
@@ -1247,8 +1247,8 @@
       "nmse": 7.7e-14,
       "measured": {
         "rel": 2.05e-07,
-        "nmse": 1.91e-14,
-        "at": "q4tiny-fp8 batch indexer_score-3",
+        "nmse": 1.9e-14,
+        "at": "rel q4tiny-fp8 batch indexer_score-3; nmse q4tiny-fp8 batch indexer_score-3",
         "n": 1
       }
     },
@@ -1473,22 +1473,22 @@
       }
     },
     "act/h_nextn": {
-      "rel": 7.4e-06,
-      "nmse": 8.1e-12,
+      "rel": 7.7e-06,
+      "nmse": 8.3e-12,
       "measured": {
-        "rel": 1.83e-06,
-        "nmse": 2.02e-12,
-        "at": "q4tiny-full batch_probe h_nextn (second machine)",
+        "rel": 1.91e-06,
+        "nmse": 2.07e-12,
+        "at": "rel q4tiny-full batch_probe h_nextn (second machine); nmse q4tiny-full batch_probe h_nextn (second machine)",
         "n": 2
       }
     },
     "act/hc_combine": {
-      "rel": 7.4e-06,
-      "nmse": 8.3e-12,
+      "rel": 7.7e-06,
+      "nmse": 8.5e-12,
       "measured": {
-        "rel": 1.83e-06,
-        "nmse": 2.06e-12,
-        "at": "q4tiny-full batch_probe hc_combine-7 (second machine)",
+        "rel": 1.92e-06,
+        "nmse": 2.12e-12,
+        "at": "rel q4tiny-full batch_probe hc_combine-7 (second machine); nmse q4tiny-full batch_probe hc_combine-7 (second machine)",
         "n": 14
       }
     },
@@ -1496,9 +1496,9 @@
       "rel": 8.2e-06,
       "nmse": 1.1e-11,
       "measured": {
-        "rel": 2.03e-06,
-        "nmse": 2.65e-12,
-        "at": "q4tiny-full batch_probe hc_gate-6#1 (second machine)",
+        "rel": 1.77e-06,
+        "nmse": 2.28e-12,
+        "at": "rel q4tiny-full batch_probe hc_gate-6#1 (second machine); nmse q4tiny-full batch_probe hc_gate-6#1 (second machine)",
         "n": 30
       }
     },
@@ -1516,59 +1516,59 @@
       "rel": 1.4e-05,
       "nmse": 3e-11,
       "measured": {
-        "rel": 3.35e-06,
-        "nmse": 7.37e-12,
-        "at": "q4tiny-full batch_probe hc_inject-7#1 (second machine)",
+        "rel": 2.95e-06,
+        "nmse": 5.25e-12,
+        "at": "rel q4tiny-full batch_probe hc_inject-6#0 (second machine); nmse q4tiny-full batch_probe hc_inject-7#1 (second machine)",
         "n": 28
       }
     },
     "act/hc_mixed": {
-      "rel": 7.2e-06,
-      "nmse": 8.4e-12,
+      "rel": 7.6e-06,
+      "nmse": 8.6e-12,
       "measured": {
-        "rel": 1.8e-06,
-        "nmse": 2.08e-12,
-        "at": "q4tiny-full batch_probe hc_mixed-7#1 (second machine)",
+        "rel": 1.88e-06,
+        "nmse": 2.14e-12,
+        "at": "rel q4tiny-full batch_probe hc_mixed-7#1 (second machine); nmse q4tiny-full batch_probe hc_mixed-7#1 (second machine)",
         "n": 28
       }
     },
     "act/hc_norm": {
-      "rel": 7.8e-06,
-      "nmse": 8e-12,
+      "rel": 8.1e-06,
+      "nmse": 8.2e-12,
       "measured": {
-        "rel": 1.95e-06,
-        "nmse": 1.99e-12,
+        "rel": 2.02e-06,
+        "nmse": 2.04e-12,
         "at": "rel q4tiny-full batch_probe hc_norm (second machine); nmse q4tiny-full batch_probe hc_norm-7#1 (second machine)",
         "n": 30
       }
     },
     "act/indexer_k_raw": {
-      "rel": 7e-06,
-      "nmse": 7.6e-12,
+      "rel": 7.7e-06,
+      "nmse": 7.9e-12,
       "measured": {
-        "rel": 1.73e-06,
-        "nmse": 1.9e-12,
-        "at": "q4tiny-full batch_probe indexer_k_raw-7 (second machine)",
+        "rel": 1.91e-06,
+        "nmse": 1.97e-12,
+        "at": "rel q4tiny-full batch_probe indexer_k_raw-7 (second machine); nmse q4tiny-full batch_probe indexer_k_raw-7 (second machine)",
         "n": 4
       }
     },
     "act/indexer_q": {
-      "rel": 1e-05,
-      "nmse": 1.4e-11,
+      "rel": 1.2e-05,
+      "nmse": 1.5e-11,
       "measured": {
-        "rel": 2.5e-06,
-        "nmse": 3.5e-12,
-        "at": "q4tiny-full batch_probe indexer_q-7 (second machine)",
+        "rel": 2.87e-06,
+        "nmse": 3.63e-12,
+        "at": "rel q4tiny-full batch_probe indexer_q-7 (second machine); nmse q4tiny-full batch_probe indexer_q-7 (second machine)",
         "n": 4
       }
     },
     "act/indexer_score": {
       "rel": 4.8e-06,
-      "nmse": 2.8e-12,
+      "nmse": 3.3e-12,
       "measured": {
-        "rel": 1.19e-06,
-        "nmse": 6.82e-13,
-        "at": "q4tiny-full batch indexer_score-7 (second machine)",
+        "rel": 1.14e-06,
+        "nmse": 8.2e-13,
+        "at": "rel q4tiny-full batch indexer_score-7 (second machine); nmse q4tiny-full batch indexer_score-7 (second machine)",
         "n": 4
       }
     },
@@ -1576,9 +1576,9 @@
       "rel": 0.00021,
       "nmse": 7.6e-09,
       "measured": {
-        "rel": 5.06e-05,
+        "rel": 5.08e-05,
         "nmse": 1.88e-09,
-        "at": "q4tiny-sparse batch_fa indexer_score-5",
+        "at": "rel q4tiny-sparse batch_fa indexer_score-5; nmse q4tiny-sparse batch_fa indexer_score-5",
         "n": 2
       }
     },
@@ -1613,52 +1613,52 @@
       }
     },
     "act/indexer_score+long": {
-      "rel": 5.6e-06,
-      "nmse": 4.2e-12,
+      "rel": 6.2e-06,
+      "nmse": 6.5e-12,
       "measured": {
-        "rel": 1.38e-06,
-        "nmse": 1.05e-12,
-        "at": "q4tiny-sparse cut indexer_score-5 (rebuilt pools)",
+        "rel": 1.54e-06,
+        "nmse": 1.61e-12,
+        "at": "rel q4tiny-sparse cut indexer_score-5 (rebuilt pools); nmse q4tiny-sparse cut indexer_score-5 (rebuilt pools)",
         "n": 6
       }
     },
     "act/k_conv_predelta": {
       "rel": 1.2e-05,
-      "nmse": 8e-12,
+      "nmse": 8.7e-12,
       "measured": {
         "rel": 2.93e-06,
-        "nmse": 2e-12,
+        "nmse": 2.17e-12,
         "at": "rel q4tiny-full batch_probe k_conv_predelta-6; nmse q4tiny-full batch_probe k_conv_predelta-6 (second machine)",
         "n": 10
       }
     },
     "act/l_last": {
-      "rel": 7.4e-06,
-      "nmse": 8.3e-12,
+      "rel": 7.8e-06,
+      "nmse": 8.5e-12,
       "measured": {
-        "rel": 1.85e-06,
-        "nmse": 2.07e-12,
-        "at": "q4tiny-full batch_probe l_last-6 (second machine)",
+        "rel": 1.93e-06,
+        "nmse": 2.12e-12,
+        "at": "rel q4tiny-full batch_probe l_last-6 (second machine); nmse q4tiny-full batch_probe l_last-6 (second machine)",
         "n": 14
       }
     },
     "act/linear_attn_out": {
-      "rel": 2.2e-05,
-      "nmse": 6.5e-11,
+      "rel": 2.3e-05,
+      "nmse": 7.2e-11,
       "measured": {
-        "rel": 5.28e-06,
-        "nmse": 1.62e-11,
-        "at": "q4tiny-full batch_probe linear_attn_out-5 (second machine)",
+        "rel": 5.55e-06,
+        "nmse": 1.78e-11,
+        "at": "rel q4tiny-full batch_probe linear_attn_out-5 (second machine); nmse q4tiny-full batch_probe linear_attn_out-5 (second machine)",
         "n": 10
       }
     },
     "act/linear_attn_qkv_mixed": {
-      "rel": 6.3e-06,
-      "nmse": 5.9e-12,
+      "rel": 6.4e-06,
+      "nmse": 6.1e-12,
       "measured": {
-        "rel": 1.56e-06,
-        "nmse": 1.47e-12,
-        "at": "q4tiny-full batch_probe linear_attn_qkv_mixed-6 (second machine)",
+        "rel": 1.59e-06,
+        "nmse": 1.51e-12,
+        "at": "rel q4tiny-full batch_probe linear_attn_qkv_mixed-6 (second machine); nmse q4tiny-full batch_probe linear_attn_qkv_mixed-6 (second machine)",
         "n": 10
       }
     },
@@ -1704,82 +1704,82 @@
     },
     "act/q_conv_predelta": {
       "rel": 5.2e-06,
-      "nmse": 6e-12,
+      "nmse": 6.2e-12,
       "measured": {
         "rel": 1.29e-06,
-        "nmse": 1.48e-12,
+        "nmse": 1.54e-12,
         "at": "rel q4tiny-full batch_probe q_conv_predelta-6; nmse q4tiny-full batch_probe q_conv_predelta-6 (second machine)",
         "n": 10
       }
     },
     "act/result_norm": {
-      "rel": 8.3e-06,
-      "nmse": 8.3e-12,
+      "rel": 8.7e-06,
+      "nmse": 8.6e-12,
       "measured": {
-        "rel": 2.07e-06,
-        "nmse": 2.06e-12,
-        "at": "q4tiny-full batch_probe result_norm (second machine)",
+        "rel": 2.16e-06,
+        "nmse": 2.14e-12,
+        "at": "rel q4tiny-full batch_probe result_norm (second machine); nmse q4tiny-full batch_probe result_norm (second machine)",
         "n": 2
       }
     },
     "act/result_output": {
-      "rel": 8.3e-06,
-      "nmse": 9.2e-12,
+      "rel": 8.8e-06,
+      "nmse": 9.8e-12,
       "measured": {
-        "rel": 2.07e-06,
-        "nmse": 2.3e-12,
-        "at": "q4tiny-full batch_probe result_output (second machine)",
+        "rel": 2.18e-06,
+        "nmse": 2.43e-12,
+        "at": "rel q4tiny-full batch_probe result_output (second machine); nmse q4tiny-full batch_probe result_output (second machine)",
         "n": 2
       }
     },
     "act/shared_expert_gate_sigmoid": {
       "rel": 1.7e-06,
-      "nmse": 4.8e-13,
+      "nmse": 6.3e-13,
       "measured": {
         "rel": 4.17e-07,
-        "nmse": 1.19e-13,
+        "nmse": 1.57e-13,
         "at": "rel q4tiny-full batch_probe shared_expert_gate_sigmoid-5; nmse q4tiny-full batch_probe shared_expert_gate_sigmoid-5 (second machine)",
         "n": 14
       }
     },
     "act/v_conv_predelta": {
       "rel": 4e-06,
-      "nmse": 3.3e-12,
+      "nmse": 3.4e-12,
       "measured": {
         "rel": 9.9e-07,
-        "nmse": 8.2e-13,
+        "nmse": 8.38e-13,
         "at": "rel q4tiny-full batch_probe v_conv_predelta-5 (second machine); nmse q4tiny-full batch_probe v_conv_predelta-6 (second machine)",
         "n": 10
       }
     },
     "act/z": {
-      "rel": 7.3e-06,
-      "nmse": 5.6e-12,
+      "rel": 7.5e-06,
+      "nmse": 5.7e-12,
       "measured": {
-        "rel": 1.82e-06,
-        "nmse": 1.4e-12,
-        "at": "q4tiny-full batch_probe z-6 (second machine)",
+        "rel": 1.87e-06,
+        "nmse": 1.41e-12,
+        "at": "rel q4tiny-full batch_probe z-6 (second machine); nmse q4tiny-full batch_probe z-6 (second machine)",
         "n": 10
       }
     },
     "hidden/F32": {
       "rel": 4e-06,
-      "nmse": 1.9e-12,
+      "nmse": 2.1e-12,
       "measured": {
-        "rel": 9.81e-07,
-        "nmse": 4.72e-13,
-        "at": "rel q4tiny-full mtp mtp_h_in (trunk h_nextn); nmse q4tiny-full mtp mtp_h_in (trunk h_nextn) (second machine)",
+        "rel": 9.64e-07,
+        "nmse": 5.2e-13,
+        "at": "rel q4tiny-full mtp mtp_h_in (trunk h_nextn) (second machine); nmse q4tiny-full mtp mtp_h_in (trunk h_nextn) (second machine)",
         "n": 6
       },
       "note": "The MTP block's hidden rows: the trunk's h_nextn against the rows the oracle fed, and each draft step's output against the next step's input (full, sparse)."
     },
     "hidden/conv": {
       "rel": 0.0032,
-      "nmse": 1.4e-06,
+      "nmse": 1.8e-06,
       "measured": {
         "rel": 0.000785,
-        "nmse": 3.46e-07,
-        "at": "q4tiny-conv mtp mtp_h_in (trunk h_nextn)",
+        "nmse": 4.39e-07,
+        "at": "rel q4tiny-conv mtp mtp_h_in (trunk h_nextn); nmse q4tiny-conv mtp mtp_h_in (trunk h_nextn)",
         "n": 3
       }
     },
@@ -1819,21 +1819,21 @@
       "rel": 5.5e-05,
       "nmse": 1.1e-10,
       "measured": {
-        "rel": 1.37e-05,
-        "nmse": 2.62e-11,
-        "at": "q4tiny-split decode logits (second machine)",
+        "rel": 1.33e-05,
+        "nmse": 2.56e-11,
+        "at": "rel q4tiny-split decode logits (second machine); nmse q4tiny-split decode logits (second machine)",
         "n": 22
       },
       "note": "F32 weights, F32 cache: every run of full, sparse, split and wide. Also held to the plan's rel <= 1e-4."
     },
     "logits/F32+fa": {
       "rel": 0.00018,
-      "nmse": 6.3e-09,
+      "nmse": 8.6e-09,
       "measured": {
         "rel": 4.33e-05,
-        "nmse": 1.57e-09,
-        "at": "q4tiny-full batch_fa logits",
-        "n": 1
+        "nmse": 2.14e-09,
+        "at": "rel q4tiny-full batch_fa logits; nmse q4tiny-sparse batch_fa logits",
+        "n": 2
       },
       "note": "batch_fa (full): llama.cpp casts the F32 K and V to F16 for the flash-attention kernel; the reference keeps them in F32 (it has no F16 cache or flash-attention mode). With K and V rounded to F16 in a scratch copy of the reference: rel 2.0e-6, nmse 2.5e-12; llama.cpp's own batch_fa vs batch: rel 4.38e-5 (oracle README)."
     },
@@ -2011,22 +2011,22 @@
       "note": "q4tiny-wide-Q8_0: ggml rounds the activations of each weight to its vec_dot_type before the dot product: 77 Q8_0 -> Q8_0, the F16 PLE convolution -> none. The reference runs with the same rounding (ref_options.act_round), and the type has this bar of its own, measured with it. Without the rounding: rel 0.0123, nmse 0.000102."
     },
     "logits/conv": {
-      "rel": 0.011,
+      "rel": 0.012,
       "nmse": 2.1e-05,
       "measured": {
-        "rel": 0.00257,
+        "rel": 0.00284,
         "nmse": 5.04e-06,
-        "at": "q4tiny-conv state logits_continue",
+        "at": "rel q4tiny-conv state logits_continue; nmse q4tiny-conv state logits_continue (second machine)",
         "n": 9
       }
     },
     "logits/conv+fa": {
-      "rel": 0.0049,
-      "nmse": 6.4e-06,
+      "rel": 0.006,
+      "nmse": 7.1e-06,
       "measured": {
-        "rel": 0.00122,
-        "nmse": 1.59e-06,
-        "at": "q4tiny-conv batch_fa logits",
+        "rel": 0.0015,
+        "nmse": 1.76e-06,
+        "at": "rel q4tiny-conv batch_fa logits; nmse q4tiny-conv batch_fa logits",
         "n": 1
       }
     },
@@ -2141,12 +2141,12 @@
       }
     },
     "mtp/F32": {
-      "rel": 6.5e-06,
-      "nmse": 5.8e-12,
+      "rel": 6.8e-06,
+      "nmse": 6.4e-12,
       "measured": {
-        "rel": 1.62e-06,
-        "nmse": 1.45e-12,
-        "at": "q4tiny-full mtp mtp_draft logits (second machine)",
+        "rel": 1.7e-06,
+        "nmse": 1.6e-12,
+        "at": "rel q4tiny-full mtp mtp_draft logits (second machine); nmse q4tiny-full mtp mtp_draft logits (second machine)",
         "n": 6
       },
       "note": "The MTP block: catch-up logits of every prompt token, the 3 teacher-forced draft steps and ref_engine::mtp_draft (full, sparse)."
