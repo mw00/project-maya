@@ -736,8 +736,8 @@ ref_out reference(const std::vector<float> & logits, const q4::sampling_params &
                 valid.push_back(id);
             }
         }
-        const size_t from =
-            p.penalty_last_n > 0 && valid.size() > (size_t) p.penalty_last_n ? valid.size() - (size_t) p.penalty_last_n : 0;
+        const size_t last_n = p.penalty_last_n > 0 ? (size_t) p.penalty_last_n : valid.size();
+        const size_t from   = valid.size() > last_n ? valid.size() - last_n : 0;
         std::vector<int> cnt(V, 0);
         for (size_t j = from; j < valid.size(); ++j) {
             ++cnt[(size_t) valid[j]];
@@ -768,7 +768,8 @@ ref_out reference(const std::vector<float> & logits, const q4::sampling_params &
     if (c.empty()) {
         return out;
     }
-    std::sort(c.begin(), c.end(), [](const cnd & a, const cnd & b) { return a.l > b.l || (a.l == b.l && a.id < b.id); });
+    std::sort(c.begin(), c.end(),
+              [](const cnd & a, const cnd & b) { return a.l > b.l || (a.l == b.l && a.id < b.id); });
     if (!(p.temperature > 0.0f)) {
         out.w.emplace_back(c[0].id, 1);
         out.total = 1;
@@ -868,9 +869,10 @@ void test_reference() {
         }
         if (g.next() % 3 == 0) {
             const int nb = 1 + (int) (g.next() % 4);
-            for (int j = 0; j < nb; ++j) {
-                p.logit_bias.emplace_back((int32_t) (g.next() % (uint64_t) V),
-                                          (float) pick_of({ -kInf, -100.0, -1.5, 0.25, 3.0, 100.0 }));
+            for (int j = 0; j < nb; ++j) {  // one draw per statement: the same cases from every compiler
+                const int32_t bid = (int32_t) (g.next() % (uint64_t) V);
+                const float   bv  = (float) pick_of({ -kInf, -100.0, -1.5, 0.25, 3.0, 100.0 });
+                p.logit_bias.emplace_back(bid, bv);
             }
         }
         ids_t hist;
@@ -1019,17 +1021,17 @@ void test_logprobs() {
     // against the log-softmax in double, and the probabilities summing to 1
     for (int variant = 0; variant < 3; ++variant) {
         const int32_t      W = 1000 + 37 * variant;
-        std::vector<float> m((size_t) W);
+        std::vector<float> row((size_t) W);
         q4::rng256         g(400 + (uint64_t) variant);
-        for (auto & x : m) {
+        for (auto & x : row) {
             x = (float) ((g.uniform() * 2.0 - 1.0) * (variant == 0 ? 3.0 : 30.0));
         }
-        m[7]   = -kInf;
-        m[500] = kNaN;
+        row[7]   = -kInf;
+        row[500] = kNaN;
         if (variant == 2) {
-            m[123] = kInf;  // FLT_MAX: the others have no chance at all
+            row[123] = kInf;  // FLT_MAX: the others have no chance at all
         }
-        auto value = [&](int32_t id) { return std::min((double) m[(size_t) id], (double) FLT_MAX); };  // NaN stays
+        auto value = [&](int32_t t) { return std::min((double) row[(size_t) t], (double) FLT_MAX); };  // NaN stays
         double mm = -std::numeric_limits<double>::infinity(), zz = 0.0;
         for (int32_t i = 0; i < W; ++i) {
             if (value(i) > mm) {
@@ -1047,10 +1049,10 @@ void test_logprobs() {
         pw.logprobs            = W;
         sw.reset(pw, 1);
         q4::logprob_out lw;
-        sw.sample(m.data(), &lw);
+        sw.sample(row.data(), &lw);
         // the error against double, relative beyond 1 (a token with no chance beside a +inf one reads -3.4e38)
-        auto   err   = [&](int32_t id, float got) { return std::fabs((double) got - (value(id) - lz)) /
-                                                     std::max(1.0, std::fabs(value(id) - lz)); };
+        auto   err   = [&](int32_t t, float got) { return std::fabs((double) got - (value(t) - lz)) /
+                                                     std::max(1.0, std::fabs(value(t) - lz)); };
         double worst = err(lw.id, lw.logprob), total = 0.0;
         for (const auto & x : lw.top) {
             worst = std::max(worst, err(x.first, x.second));
@@ -1125,15 +1127,15 @@ void test_edges() {
         void (*set)(q4::sampling_params &);
         const char * key;
     } bad[] = {
-        { [](q4::sampling_params & p) { p.temperature = std::numeric_limits<float>::quiet_NaN(); }, "temperature" },
-        { [](q4::sampling_params & p) { p.top_p = std::numeric_limits<float>::quiet_NaN(); }, "top_p" },
-        { [](q4::sampling_params & p) { p.min_p = std::numeric_limits<float>::quiet_NaN(); }, "min_p" },
+        { [](q4::sampling_params & p) { p.temperature = kNaN; }, "temperature" },
+        { [](q4::sampling_params & p) { p.top_p = kNaN; }, "top_p" },
+        { [](q4::sampling_params & p) { p.min_p = kNaN; }, "min_p" },
         { [](q4::sampling_params & p) { p.repeat_penalty = 0.0f; }, "penalty_repeat" },
         { [](q4::sampling_params & p) { p.repeat_penalty = -1.0f; }, "penalty_repeat" },
-        { [](q4::sampling_params & p) { p.repeat_penalty = std::numeric_limits<float>::infinity(); }, "penalty_repeat" },
+        { [](q4::sampling_params & p) { p.repeat_penalty = kInf; }, "penalty_repeat" },
         { [](q4::sampling_params & p) { p.repeat_penalty = 1e-40f; }, "penalty_repeat" },
-        { [](q4::sampling_params & p) { p.frequency_penalty = std::numeric_limits<float>::infinity(); }, "penalty_freq" },
-        { [](q4::sampling_params & p) { p.presence_penalty = std::numeric_limits<float>::quiet_NaN(); }, "penalty_present" },
+        { [](q4::sampling_params & p) { p.frequency_penalty = kInf; }, "penalty_freq" },
+        { [](q4::sampling_params & p) { p.presence_penalty = kNaN; }, "penalty_present" },
         { [](q4::sampling_params & p) { p.penalty_last_n = -2; }, "penalty_last_n" },
     };
     for (const auto & b : bad) {

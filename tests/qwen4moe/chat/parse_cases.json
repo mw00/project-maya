@@ -1,23 +1,90 @@
 {
- "about": "Output-parser cases for Qwen4: the text a model generates after the prompt -> the parsed message. The parser of the specification is common_chat_params_init_qwen3_coder (common/parsers/qwen3-coder.cpp) in its compact-think form for Qwen4. See README.md in this directory.",
- "spec": "llama.cpp PR #33626, commit c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06",
+ "about": "Output-parser goldens for Qwen4: the text a model generates after the prompt -> the parsed assistant message. The parser of the specification is common_chat_params_init_qwen3_coder (common/parsers/qwen3-coder.cpp) in its compact-think form, which llama.cpp selects for Qwen4 because the template's thinking-off generation prompt ends with <think></think>. Every expectation is what llama.cpp's own parser returns at the commit of the specification (see README.md in this directory).",
+ "spec": "llama.cpp PR #33626, commit c1ba741d",
  "fields": {
-  "options.enable_thinking": "true: the generation prompt ends with <think> (the reasoning is open); false: it ends with <think></think>",
-  "options.reasoning_format": "auto: the reasoning goes to reasoning_content; none: it stays in content, <think> included",
-  "options.tools": "names of the tools offered (see the tools table); absent: no tools",
-  "options.tool_choice": "auto | required | none",
-  "options.parallel_tool_calls": "whether more than one call may follow",
-  "options.json_schema": "response_format: the content must be bare JSON",
-  "options.messages": "the conversation, when it matters (default: one user message \"Hey there!\")",
-  "options.continue_final_message": "content | reasoning: the last assistant message is continued",
-  "generation_prompt": "what the template wrote after the conversation; the parser reads generation_prompt + output",
+  "id": "unique case name",
+  "source": "where the case comes from: a line of tests/test-chat.cpp ('made compact': a Qwen3.5 case rewritten in the Qwen4 layout, <think>...</think> with no newlines), common/parsers/qwen3-coder.cpp, or an added edge case",
+  "options.enable_thinking": "true (default): the generation prompt ends with <think>, so the output starts inside the reasoning (thinking forced open); false: it ends with <think></think> and the output is the answer",
+  "options.reasoning_format": "auto (default; any value but none behaves the same): the reasoning goes to reasoning_content; none: nothing is extracted, the <think> of the generation prompt and the reasoning stay in content",
+  "options.tools": "names of the tools offered, from the tools table (OpenAI form); absent: no tools",
+  "options.tool_choice": "auto | required | none (none: the tools are listed in the prompt but the output is parsed as text)",
+  "options.parallel_tool_calls": "whether more than one call may follow (default false)",
+  "options.json_schema": "response_format: the answer must be bare JSON",
+  "options.messages": "the conversation, where it matters (default: one user message \"Hey there!\")",
+  "options.continue_final_message": "content | reasoning: the last assistant message is continued instead of starting a new one",
+  "generation_prompt": "the end of the prompt the template wrote; the parser reads generation_prompt + output",
   "output": "the generated text; special tokens appear as their text",
-  "stream": "how llama.cpp's test feeds the output, when it matters",
-  "partial": "true: the stream is not finished; expect is the message so far",
-  "expect": "reasoning_content, content (exact strings) and tool_calls [{name, arguments}] (arguments as a JSON object, in output order; arguments_text is the raw JSON prefix of an unfinished call)",
-  "expect_error": "the parser rejects the output (llama.cpp raises 'The model produced output that does not match the expected peg-native format')"
+  "stream.chunk_bytes": "the llama.cpp test feeds the output this many bytes at a time",
+  "partial": "true: the output is a prefix of a longer one (the stream is not finished); expect is the message at that point",
+  "expect": "the message llama.cpp's common_chat_parse returns for generation_prompt + output (is_partial=false unless partial; llama-server with stream=false): reasoning_content and content as exact strings (no trimming) and tool_calls in output order as {name, arguments} with arguments a JSON object, or {name, arguments_text} with the JSON text so far for an unfinished call; tool call ids are not part of the parse (the server assigns them)",
+  "expect_streamed": "only where it differs from expect: the final message of a streaming session (llama-server with stream=true: common_chat_session feed() per token, then finish())",
+  "unparsed": "the tail of the output that the parser did not consume; llama.cpp drops it without an error. Absent: everything was consumed",
+  "expect_error": "the parser rejects the output; the text is part of llama.cpp's message 'The model produced output that does not match the expected peg-native format'",
+  "feeding": "text: the case only applies to a parser fed with plain text (a cut inside a tag); with token ids a special token arrives whole, and the same characters as plain text are not a tag",
+  "notes": "remarks on a case"
  },
- "template_facts": {},
+ "template_facts": {
+  "format": "peg-native",
+  "generation_prompt_thinking_on": "<|im_start|>assistant\n<think>",
+  "generation_prompt_thinking_off": "<|im_start|>assistant\n<think></think>",
+  "thinking_start_tag": "<think>",
+  "thinking_end_tags": [
+   "</think>",
+   "<tool_call>"
+  ],
+  "preserved_tokens": [
+   "<tool_call>",
+   "</tool_call>",
+   "<think>",
+   "</think>"
+  ],
+  "message_delimiters": [
+   {
+    "role": "assistant",
+    "delimiter": "<|im_start|>assistant"
+   },
+   {
+    "role": "tool",
+    "delimiter": "<|im_start|>user\n<tool_response>"
+   },
+   {
+    "role": "tool",
+    "delimiter": "<|im_start|>tool_response"
+   },
+   {
+    "role": "tool",
+    "delimiter": "<|im_start|>tool\n"
+   },
+   {
+    "role": "user",
+    "delimiter": "<|im_start|>user"
+   },
+   {
+    "role": "system",
+    "delimiter": "<|im_start|>system"
+   }
+  ],
+  "reasoning_effort_levels": [
+   "low",
+   "high",
+   "xhigh"
+  ],
+  "reasoning_effort_rejected": [
+   "minimal",
+   "medium",
+   "max"
+  ],
+  "special_tokens": [
+   "<|im_start|>",
+   "<|im_end|>",
+   "<think>",
+   "</think>",
+   "<tool_call>",
+   "</tool_call>",
+   "<tool_response>",
+   "</tool_response>"
+  ]
+ },
  "tools": {
   "special_function": {
    "type": "function",
@@ -1121,7 +1188,7 @@
   },
   {
    "id": "coder-json-schema-with-tools",
-   "source": "tests/test-chat.cpp:2610",
+   "source": "tests/test-chat.cpp:2610 (made compact)",
    "description": "response_format wins over tools: the answer is parsed as JSON content.",
    "options": {
     "enable_thinking": true,
@@ -1591,6 +1658,27 @@
    "expect": {
     "reasoning_content": "",
     "content": "<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "coder-omitted-tool-call-opener-after-text",
+   "source": "tests/test-chat.cpp:4053",
+   "description": "Text, then <function=...> without <tool_call>: for Qwen4 all of it is content (only <tool_call> starts a call).",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "Let me call it.\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "Let me call it.\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
     "tool_calls": []
    }
   },
@@ -2549,7 +2637,7 @@
   {
    "id": "edge-two-calls-parallel-off",
    "source": "edge case",
-   "description": "Two calls while parallel_tool_calls is off: the parser takes one call only and the output does not match.",
+   "description": "Two calls while parallel_tool_calls is off: only the first call is parsed, the second is dropped.",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2562,12 +2650,25 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n2\n</parameter>\n</function>\n</tool_call>",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n2\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error."
   },
   {
    "id": "edge-text-after-tool-call",
    "source": "edge case",
-   "description": "Text after the last tool call does not match the format.",
+   "description": "Text after the last tool call is dropped (the white space after </tool_call> belongs to the call).",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2579,12 +2680,25 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>\nDone.",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments": {
+       "arg1": 1
+      }
+     }
+    ]
+   },
+   "unparsed": "Done.",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error."
   },
   {
    "id": "edge-unknown-tool",
    "source": "edge case",
-   "description": "A call of a tool that was not offered does not match.",
+   "description": "A call of a tool that was not offered: the content stops at <tool_call>, no call matches, the message is empty.",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2596,12 +2710,18 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=not_a_tool>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "unparsed": "<tool_call>\n<function=not_a_tool>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error."
   },
   {
    "id": "edge-unknown-parameter",
    "source": "edge case",
-   "description": "A parameter the schema does not have does not match.",
+   "description": "A parameter the schema does not have: the call does not match and is dropped, the message is empty.",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2613,12 +2733,28 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg9>\n2\n</parameter>\n</function>\n</tool_call>",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{\"arg1\":1"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg9>\n2\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
   },
   {
    "id": "edge-missing-required-parameter",
    "source": "edge case",
-   "description": "A call without its required parameter does not match.",
+   "description": "A call without its required parameter: the call does not match and is dropped, the message is empty.",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2630,12 +2766,28 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=special_function>\n</function>\n</tool_call>",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
   },
   {
    "id": "edge-integer-parameter-not-json",
    "source": "edge case",
-   "description": "An integer parameter whose text is not a number does not match.",
+   "description": "An integer parameter whose text is not a number: the call does not match and is dropped, the message is empty.",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2647,7 +2799,23 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\none\n</parameter>\n</function>\n</tool_call>",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{\"arg1\":"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n<parameter=arg1>\none\n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
   },
   {
    "id": "edge-tool-choice-none",
@@ -2673,7 +2841,7 @@
   {
    "id": "edge-tool-choice-required-without-call",
    "source": "edge case",
-   "description": "tool_choice required and no call does not match.",
+   "description": "tool_choice required but no call: the parser does not enforce the call (at the end of the input a missing <tool_call> only means 'need more input'); only the sampling grammar forces a call.",
    "options": {
     "enable_thinking": true,
     "reasoning_format": "auto",
@@ -2685,7 +2853,11 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think>",
    "output": "Plan.</think>Just text.",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "Just text.",
+    "tool_calls": []
+   }
   },
   {
    "id": "edge-reasoning-format-none-tool-call",
@@ -2802,7 +2974,7 @@
   {
    "id": "edge-integer-with-spaces",
    "source": "edge case",
-   "description": "Spaces around a JSON value.",
+   "description": "Spaces around a JSON value: the value must follow the newline directly, so the call does not match and is dropped.",
    "options": {
     "enable_thinking": false,
     "reasoning_format": "auto",
@@ -2814,7 +2986,23 @@
    },
    "generation_prompt": "<|im_start|>assistant\n<think></think>",
    "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n 42 \n</parameter>\n</function>\n</tool_call>",
-   "expect_error": "does not match"
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": []
+   },
+   "expect_streamed": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "special_function",
+      "arguments_text": "{\"arg1\":"
+     }
+    ]
+   },
+   "unparsed": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n 42 \n</parameter>\n</function>\n</tool_call>",
+   "notes": "llama.cpp behaviour, kept as the specification: the tool-call parser has no end anchor, so the parse succeeds where it can go no further and the rest of the output (field unparsed) is dropped without an error. Streaming (feed() per token, then finish()) ends differently: the final parse is empty, so the session keeps the last non-empty partial message, an unfinished call (expect_streamed)."
   },
   {
    "id": "edge-content-trailing-space-before-call",
@@ -2898,6 +3086,148 @@
       }
      }
     ]
+   }
+  },
+  {
+   "id": "edge-json-schema-reasoning-format-none",
+   "source": "edge case",
+   "description": "response_format with reasoning_format none: the think block is consumed but not extracted, so the reasoning is lost (neither in content nor in reasoning_content).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "none",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I need to output the invoice details in JSON</think>{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+   "expect": {
+    "reasoning_content": "",
+    "content": "{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-thinking-off",
+   "source": "edge case",
+   "description": "response_format with thinking off: the answer is the JSON.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "{\"amount\": 1, \"date\": \"2025-01-01\"}",
+   "expect": {
+    "reasoning_content": "",
+    "content": "{\"amount\": 1, \"date\": \"2025-01-01\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-other-json",
+   "source": "edge case",
+   "description": "response_format: the parser takes any JSON value; the schema itself is only enforced by the sampling grammar.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>{\"total\": \"5\"}",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "{\"total\": \"5\"}",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-json-schema-text-after-json",
+   "source": "edge case",
+   "description": "response_format: text after the JSON value.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "json_schema": {
+     "type": "object",
+     "properties": {
+      "amount": {
+       "type": "number"
+      },
+      "date": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.</think>{\"amount\": 1, \"date\": \"x\"} done",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "{\"amount\": 1, \"date\": \"x\"}",
+    "tool_calls": []
+   },
+   "unparsed": " done",
+   "notes": "llama.cpp behaviour, kept as the specification: the parse ends after the JSON value and the rest is dropped without an error."
+  },
+  {
+   "id": "edge-no-tools-model-calls",
+   "source": "edge case",
+   "description": "No tools offered and the model writes a tool call: it is content.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "",
+    "content": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "edge-no-tools-tool-call-in-reasoning",
+   "source": "edge case",
+   "description": "No tools offered: <tool_call> still ends the reasoning (it is one of the thinking end tags); the rest is content.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto"
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "Plan.<tool_call>\n<function=x>\n</function>\n</tool_call>",
+   "expect": {
+    "reasoning_content": "Plan.",
+    "content": "<tool_call>\n<function=x>\n</function>\n</tool_call>",
+    "tool_calls": []
    }
   },
   {
@@ -3036,7 +3366,7 @@
   {
    "id": "partial-inside-first-value",
    "source": "streamed partial state (llama.cpp behaviour)",
-   "description": "Cut inside the first parameter value: the call and its name are known.",
+   "description": "Cut inside the first parameter value: the call, its name and the value so far are known.",
    "options": {
     "enable_thinking": true,
     "reasoning_format": "auto",
@@ -3055,7 +3385,7 @@
     "tool_calls": [
      {
       "name": "special_function_with_opt",
-      "arguments_text": "{\"arg1\":"
+      "arguments_text": "{\"arg1\":1"
      }
     ]
    }
@@ -3083,6 +3413,101 @@
      {
       "name": "special_function_with_opt",
       "arguments_text": "{\"arg1\":1"
+     }
+    ]
+   }
+  },
+  {
+   "id": "partial-inside-close-think-tag",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the </think> tag (text feeding; with a tokenizer the tag is one token).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</thi",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "",
+    "tool_calls": []
+   },
+   "feeding": "text"
+  },
+  {
+   "id": "partial-content-trailing-newline",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut after a newline that may precede <tool_call>.",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.\n",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": []
+   }
+  },
+  {
+   "id": "partial-inside-tool-call-tag",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside the <tool_call> tag (text feeding).",
+   "options": {
+    "enable_thinking": true,
+    "reasoning_format": "auto",
+    "tools": [
+     "special_function_with_opt"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think>",
+   "output": "I'm\nthinking</think>Let me check.<tool_",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "I'm\nthinking",
+    "content": "Let me check.",
+    "tool_calls": []
+   },
+   "feeding": "text"
+  },
+  {
+   "id": "partial-inside-string-value",
+   "source": "streamed partial state (llama.cpp behaviour)",
+   "description": "Cut inside a string parameter value.",
+   "options": {
+    "enable_thinking": false,
+    "reasoning_format": "auto",
+    "tools": [
+     "python"
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": false
+   },
+   "generation_prompt": "<|im_start|>assistant\n<think></think>",
+   "output": "<tool_call>\n<function=python>\n<parameter=code>\nprint(\"hi",
+   "partial": true,
+   "expect": {
+    "reasoning_content": "",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "python",
+      "arguments_text": "{\"code\":\"print(\\\"hi"
      }
     ]
    }

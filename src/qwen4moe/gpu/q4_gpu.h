@@ -107,6 +107,17 @@ static_assert(Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the warp size must be 3
 #    define Q4_DEV __device__ __forceinline__
 #endif
 
+// loop unrolling hints: Q4_UNROLL before a loop with a constant trip count, Q4_UNROLL_N(4) for a factor. A macro
+// rather than #pragma unroll, which GCC does not know (the emulation compiles with -Wall -Werror too).
+#define Q4_PRAGMA(x) _Pragma(#x)
+#if defined(Q4_GPU_EMU)
+#    define Q4_UNROLL
+#    define Q4_UNROLL_N(n)
+#else
+#    define Q4_UNROLL      Q4_PRAGMA(unroll)
+#    define Q4_UNROLL_N(n) Q4_PRAGMA(unroll n)
+#endif
+
 // ----------------------------------------------------------------------------------------------------------------
 // lanes, shuffles, ballots, reductions
 
@@ -209,7 +220,7 @@ Q4_DEV int q4_popc(q4_mask_t m) {
 // Butterfly reductions: every lane ends with the same bits (each step adds the same two partial sums), and the
 // order is fixed by Q4_WARP, so a result is repeatable on one architecture (it differs between wave32 and wave64).
 Q4_DEV float q4_warp_sum(float v) {
-#pragma unroll
+    Q4_UNROLL
     for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
         v += q4_shfl_xor(v, o);
     }
@@ -217,7 +228,7 @@ Q4_DEV float q4_warp_sum(float v) {
 }
 
 Q4_DEV float q4_warp_max(float v) {
-#pragma unroll
+    Q4_UNROLL
     for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
         v = fmaxf(v, q4_shfl_xor(v, o));
     }
@@ -225,7 +236,7 @@ Q4_DEV float q4_warp_max(float v) {
 }
 
 Q4_DEV int q4_warp_sum_i32(int v) {
-#pragma unroll
+    Q4_UNROLL
     for (int o = Q4_WARP / 2; o > 0; o >>= 1) {
         v += q4_shfl_xor(v, o);
     }
@@ -381,6 +392,17 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
     const int8_t * y = (const int8_t *) &b;
     return c + x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + x[3] * y[3];
 #endif
+}
+
+// min / max for any ordered type (std::min is not a device function without --expt-relaxed-constexpr)
+template <class T>
+Q4_DEV T q4_min(T a, T b) {
+    return b < a ? b : a;
+}
+
+template <class T>
+Q4_DEV T q4_max(T a, T b) {
+    return a < b ? b : a;
 }
 
 // the activation functions, written as the CPU reference writes them (q4_ref.cpp: op_sigmoid, op_silu,

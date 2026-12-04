@@ -99,9 +99,9 @@ The server reads stdout line by line until READY (server.py:1198-1217):
 | Field | Meaning | Server |
 |---|---|---|
 | `<context>` | positive int: the positions one conversation holds, prompt + answer. MUST equal the `--max-context` given (serve/test_engine_contract.py:159-167, serve/test_ling_contract.py:128-133) | `max_context = int(f[1])`; the room check `len(ids) + max_new + 8 <= context` (CTX_SLACK, server.py:261, 4542-4554) |
-| `stop` | STOP is honoured mid-request (section 5) | `can_stop` (server.py:1213); without it the server never sends STOP (server.py:1843, 2111) and a cancelled request runs to its end |
-| `pause` | PAUSE is honoured (fair slices) | `can_pause` (server.py:1214); without it a slice is cut instead (server.py:5051-5059) |
-| `multi=<n>` | n conversations at once; requests carry `rid=` and replies are tagged (section 3.4) | `multi` (server.py:1215); the FIFO gets n places (server.py:8596-8598) |
+| `stop` | STOP is honoured mid-request (section 5) | `can_stop` (server.py:1214); without it the server never sends STOP (server.py:1843, 2111) and a cancelled request runs to its end |
+| `pause` | PAUSE is honoured (fair slices) | `can_pause` (server.py:1215); without it a slice is cut instead (server.py:5051-5059) |
+| `multi=<n>` | n conversations at once; requests carry `rid=` and replies are tagged (section 3.4) | `multi` (server.py:1216); the FIFO gets n places (server.py:8596-8598) |
 
 Only these tokens may follow the context (serve/test_engine_contract.py:163-167). EOF before READY, or a context
 <= 0, is "the engine exited before it was ready" (server.py:1218-1223). There is no start-up timeout in the server
@@ -442,6 +442,7 @@ when the STOP comes after that GEN in the same write.)
 | `STOP` (several: `STOP <rid>`; bare = all) | end at the next step: between two decode steps, or between two prompt chunks while the prompt is read (server.py:1851-1852) | the request's `DONE ... cancel ...`; T lines already computed may still come first |
 | `PAUSE`, `PAUSE keep` (several: `PAUSE <rid>[ keep]`) | as STOP, and the state keeps everything written: prompt + the T tokens, the last one not yet read, so the follow-up `prompt + written` reads one token (server.py:2088-2093; tools/test_mm3_serve.py:55-62: `reused == len(follow) - 1` and the same tokens as without the pause). `keep`: first set the prompt's own state aside for the chat's next turn (section 7.3) | `DONE ... cancel ...` |
 | `WRAP` | the server is stopping (server.py:1941-1948, 8736-8756): a request still thinking (it has `think_end` and has not written it) writes `think_end` as its next token, then answers on to an end id or `max_new` (WRAP does not end it); without `think_end`, or with the reasoning closed, nothing changes | none |
+| `QUIT`, the end of stdin | as STOP, then the process ends as 5.2 says (`close()` sends STOP before QUIT anyway, server.py:2122-2125) | the request's `DONE ... cancel ...`, then NOTE lines at most |
 
 STOP and PAUSE are sent by: a client that goes away or a consumer that stops early (server.py:1841-1849, 2055-2060),
 the server's soft close of the thinking (section 6.3), the loop guard and the stop ids it sees in the answer
@@ -472,6 +473,10 @@ close, server.py:8749-8756) and `close()` (STOP then QUIT, server.py:2122-2125).
   under a minute (`--prefill-chunk`).
 - QUIT: MAYA_ENGINE_QUIT_S (50 s); shutdown first gives a running request MAYA_ENGINE_WRAP_S (40 s) after WRAP
   (server.py:8736-8756).
+- "At the next step", as the contract test measures it: after a STOP, PAUSE, WRAP or QUIT is sent, at most 2 T lines
+  come later than 1 s after it (for WRAP: before `think_end`), and the DONE within 10 s (MAYA_TEST_LATE_S,
+  MAYA_TEST_REACT_S). Time, not a token count: a tiny test model writes thousands of tokens a second, so a few
+  dozen are under way by the time a line crosses the pipe, while a big model's step can take a second.
 
 ## 6. The thinking budget
 
@@ -520,29 +525,40 @@ DeepSeek template (server.py:5326-5332), so qwen4moe ignores it on day one (an u
 - Every request carries its whole prompt (3.1); the engine keeps what it read and reuses the longest prefix it can
   restore exactly. `reused` (DONE field 8, PP's `reuse`) says how many prompt tokens were not read.
 - **Exactness**: what a request writes MUST NOT depend on what was reused - a greedy request writes the same tokens
-  after a reuse as from token 0 (tools/test_mm3_serve.py:58-62), a seeded one the same tokens too.
+  after a reuse as from token 0 (tools/test_mm3_serve.py:58-62), a seeded one the same tokens too. The contract test
+  compares token for token (as tools/test_mm3_serve.py does), so a prompt read in chunks and the same tokens read one
+  at a time must give the same greedy choices; an engine whose chunked prompt path rounds differently from its decode
+  can flip a near tie there (an open question of this step).
 - The patterns the server produces:
   1. the same prompt again (a regenerate; serve/test_engine_contract.py:238-242 expects `reused > 0`);
-  2. the prompt + what the previous call wrote (fair slices after PAUSE, the loop guard, the thinking restarts and
+  2. the prompt + all the previous call wrote (fair slices after PAUSE, the loop guard, the thinking restarts and
      the soft close: server.py:5049-5100, 5472-5507; merge_calls and own_prompt_figures count those calls' figures,
      server.py:5806-5840): `reused == len(follow) - 1` after a PAUSE (tools/test_mm3_serve.py:58-61);
-  3. a continuation that rewrites the last few tokens (the soft close's re-rendered tail, server.py:4761-4800);
-  4. the chat's next turn: the history (the earlier answer without its reasoning) and a new message - it leaves the
-     previous prompt somewhere before its end.
+  3. the previous prompt + a rewritten tail of what was written (the soft close re-renders the reasoning's trailing
+     whitespace, so the new prompt leaves the old state a token or two before its end: server.py:4761-4800);
+  4. the chat's next turn. For a Qwen3.x template the server puts the ids the engine read and wrote in place of the
+     history's re-tokenized text wherever the text matches byte for byte (`_as_written`, server.py:4812-4855, the
+     last 4 answers that ended at a stop id), so a history that holds the previous prompt and its answer whole goes
+     on from the previous state (pattern 2); a history that drops the reasoning leaves the previous prompt where its
+     last assistant turn starts (`<|im_start|>assistant`), a few tokens before its end.
 
 ### 7.2 qwen4moe: recurrent state
 
 The Gated DeltaNet layers keep a fixed-size state per layer that cannot be rewound; the attention layers' KV can be
 cut to any length. Reusing position p therefore needs a snapshot of every recurrent state at p. Day one:
 
-- keep the live state after each request (prompt + written tokens, the last written token not read);
+- keep the live state after each request: prompt + written tokens, the last written token not read (also after
+  STOP, PAUSE and an end id; a request stopped while its prompt is read keeps what it read);
 - while reading a prompt, snapshot the recurrent states at `len(prompt) - 1` (before the last prompt token);
 - for a new prompt, reuse the longest of those whose tokens are a prefix of it and shorter than it (one token at
   least is read, for the logits). That gives pattern 1 `len - 1`, pattern 2 `len(follow) - 1`, and pattern 3 the
-  snapshot; a prompt that shares nothing reads from 0 with `reused = 0`.
+  previous prompt's snapshot (`len(prompt) - 1`); a prompt that shares nothing reads from 0 with `reused = 0`.
 
-Later: snapshots every K tokens of a long prompt (maya-ling keeps one every 16K, server.py:1047-1050), restore points
-(7.4) and kept conversations (7.3).
+Later, in this order of payoff: the recurrent states of the last few decode positions (a ring of about 4: pattern 3
+then keeps the whole answer instead of reading it again), a snapshot where the prompt's last `<|im_start|>` is
+(pattern 4 with the reasoning dropped), snapshots every K tokens of a long prompt (maya-ling keeps one every 16K,
+server.py:1047-1050), restore points (7.4) and kept conversations (7.3). Each snapshot costs the recurrent state
+of every Gated DeltaNet layer (fixed in size, whatever the context).
 
 ### 7.3 PAUSE keep and kept conversations
 
@@ -675,22 +691,25 @@ of the dashboard's Context size, comes from `--glm-pack` / `--gguf` for every fa
 
 - D1 Command line as 10.1; `--serve` twice is fine; a flag given twice (or under two of its names) takes the
   last value.
-- D2 stdout start: INFO with `engine engine_kind=qwen4moe arch context kv experts expert_slots=0 ram_slots=<experts>
-  vision=none spec=off mtp=0 cpu_threads logit_bias=1` and SHOULD `eos=`; nothing else but NOTE / INFO before
-  `READY <N> stop pause`; `<N>` = `--max-context`.
+- D2 stdout start: INFO with `engine=<version> engine_kind=qwen4moe arch=<general.architecture> context=<N>
+  kv=f16|q8 experts=<n> expert_slots=0 ram_slots=<n> vision=none spec=off mtp=0 cpu_threads=<n> logit_bias=1` and
+  SHOULD `eos=<ids>`, none of the server's own names (2); nothing else but NOTE / INFO before `READY <N> stop pause`;
+  `<N>` = `--max-context`.
 - D3 stderr start: first line `maya-qwen4moe: ...`; `drafting: off - ...`; `maya-qwen4moe: session is up ...` before
   READY.
 - D4 GEN with every key of 3.2 marked day one; unknown keys ignored; whole-prompt ids on any line length.
 - D5 Replies: PP (five values, one per chunk, the last `read == total`, all before the first T), T, `STAT tok_s ms_tok`
-  every 8 tokens, the 10-field DONE with its invariants, the `qwen4moe serve:` log line.
+  right after every 8th T (before the DONE when that T is the last), the 10-field DONE with its invariants, the
+  `qwen4moe serve:` log line; `max_new` 1 works.
 - D6 Sampling: greedy by default and with `temperature=0` (whatever else the line says); seeded requests
   reproducible; `logit_bias` and the penalties applied (llama.cpp's order: bias, penalties, top_k, top_p, min_p,
   temperature, draw).
 - D7 Ends at the end set of 4.4 (the end token's T last, `stop`) or at `max_new` (`length`).
-- D8 The cache of 7.2: exact; same prompt `reused > 0`; PAUSE follow-up `reused == len(follow) - 1` and the same
-  tokens; a prompt that shares nothing `reused == 0`.
-- D9 STOP (also between prompt chunks and right after the GEN), PAUSE, PAUSE keep, WRAP as 5.1; stray ones ignored
-  with no reply (5.2).
+- D8 The cache of 7.2: exact; same prompt `reused > 0`; the prompt + all that was written (after `length`, STOP or
+  PAUSE) `reused == len(follow) - 1` and the same tokens as one request; the prompt + a rewritten tail at least
+  `len(prompt) - 1`; a prompt that shares nothing `reused == 0`.
+- D9 STOP (also between prompt chunks, and in the same write as its GEN), PAUSE, PAUSE keep, WRAP, QUIT as 5.1, at
+  the next step as 5.3 measures it; stray ones ignored with no reply (5.2).
 - D10 `think_budget` / `think_end` as 6.2.
 - D11 ERR + DONE `cancel` in one flush for: bad ids, a malformed line, `len(ids) + max_new + 8 > context` (nothing
   read, no PP), GENI (text only), non-finite numbers (`non-finite` in the message, state dropped). VLEND, VRECLAIM
@@ -710,40 +729,72 @@ CONTEXT_TESTED, the Qwen4 tokenizer's eos, the restore-point rule, a vision bran
 
 ## 11. Checklist for the contract test
 
-`serve/test_qwen4moe_contract.py` (opt-in: MAYA_TEST_Q4_ENGINE and MAYA_TEST_Q4_GGUF) starts the engine as the server
-does (`--serve --serve --gguf <file> --max-context <N>`) and reads the end ids, `</think>` and the vocabulary from the
-GGUF with its own reader. Each item names the day-one rule it checks.
+`serve/test_qwen4moe_contract.py` (opt-in: MAYA_TEST_Q4_ENGINE and MAYA_TEST_Q4_GGUF; MAYA_TEST_CONTEXT, by default
+the GGUF's context_length up to 4096) starts the engine as the server does, `--serve --serve --model <file>
+--max-context <N>`, in a scratch folder, and reads the architecture, the expert count, the end ids (4.4),
+`</think>` and the vocabulary from the GGUF with its own reader (the key/value section, Python's standard library
+only). Its prompts are ids of that vocabulary in a chat turn's shape (`<|im_start|> ... <|im_end|> <|im_start|> ...
+<think>`); "the reference" is the prompt's greedy answer of 32 tokens with the end ids banned by `logit_bias` -100,
+as the server's `ignore_eos` bans its stop ids (server.py:3266), so answers run to `max_new`. Every answered request
+is checked against 4.1-4.8 (PP, T, STAT, the DONE's invariants) and every refusal against 4.9 (ERR, then the DONE
+`cancel` within 0.5 s, nothing read). Each item names the day-one rules of 10.2 it checks.
 
-1. [D2] READY within MAYA_TEST_READY_S; `READY <N> stop pause`, no other flag (no `multi=` without `--parallel`);
-   before it only NOTE / INFO / VRAM lines.
-2. [D2] INFO: the day-one keys, `key=value` tokens only, `engine_kind=qwen4moe`, `arch` = the GGUF's, `context = N`,
-   `kv` in {f16, q8}, `experts` a positive multiple of the GGUF's expert count, `expert_slots + ram_slots = experts`
-   (CPU), `vision=none`, `logit_bias=1`, none of the eight reserved names; `eos=` (if sent) holds the GGUF's eos.
-3. [D3] The log of this start: first line `maya-qwen4moe: `, a `drafting: ` line, `session is up` before READY.
-4. [D5, D7] Greedy GEN: PP lines (five numbers, the last `read == total == len(ids)`, all before the first T, `reuse`
-   = DONE's `reused`), one T per token, a 10-field DONE meeting 4.8's invariants, a `stop` only on an end id, STAT
-   with `tok_s` and `ms_tok` when 8 tokens or more, the `qwen4moe serve:` log line.
-5. [D8] The same prompt again: the same tokens, `0 < reused <= len(ids)`.
-6. [D8] The prompt + the first tokens written: `reused > 0`, and the tokens go on exactly as the first answer.
-7. [D8] A prompt that shares nothing: `reused == 0`; the first prompt again: the same tokens.
-8. [D6] Seeded sampling twice (another request between): the same tokens; `temperature=0` with sampler keys: greedy.
-9. [D4] Unknown keys (`zz_later=1 spec=1 pcie_frac=0.5 marks=1,2 cvec=1`): no ERR, the greedy tokens.
-10. [D6] Penalties accepted; neutral penalties (1, 0, 0) give the greedy tokens.
-11. [D6] `logit_bias=<x>:100` writes x every time (`length`); `logit_bias=<first>:-100` changes the first token.
-12. [D9] STOP after the third token: `cancel`, fewer than 32 tokens.
-13. [D9] GEN and STOP in one write (a longer prompt): `cancel`, at most 2 tokens.
-14. [D9] Stray STOP / PAUSE / PAUSE keep / WRAP while idle: no reply, the next GEN as without them.
-15. [D8, D9] PAUSE after 6 tokens: `cancel`, the tokens are the reference's start; the follow-up `prompt + written`
-    reuses `len - 1` and goes on with the reference's tokens; the same with `PAUSE keep`.
-16. [D10] `think_budget=4`: `think_end` among the first 5 tokens (skipped without `</think>` in the vocabulary).
-17. [D10, D9] `think_budget=100000` and WRAP after the second token: `think_end` among tokens 3-8, `length`.
-18. [D11] Bad ids (`-1`, the vocabulary size, `x`) and a GEN without ids: ERR right before a `cancel` DONE, no T.
-19. [D11] `len(ids) + max_new + 8 > context` (a prompt of N + 1 ids, and a short prompt with `max_new = N`): ERR +
-    DONE `cancel`, no PP, quickly.
-20. [D11] GENI with `vision=none`: ERR + DONE `cancel`.
-21. [D11] VLEND and VRECLAIM: ERR, never VLENT / VRECLAIMED; an unknown command: ERR; the engine answers on.
-22. [D12] QUIT: exit code 0 within MAYA_ENGINE_QUIT_S + 10 s, only NOTE lines after it; a second start: the end of
-    stdin during a request ends it with exit code 0.
+serve/test_engine_contract.py, which plan 5.1 names too, is GLM's: it starts the engine with `--glm-pack` and
+`--prefill auto` and expects GLM's INFO keys (`expert_cache_mib`, `vram_slots`, `vram_gb`, `ram_gb`, `pcie_share`,
+`vision_lend`), the GPU's `VRAM before the expert pool` line, the `maya generate: ... serve` banner, `glm stat:
+decode` and GLM's `</think>` id (serve/test_engine_contract.py:46-55, 73, 193-236), so a qwen4moe engine cannot pass
+it as it is. What it checks of the protocol itself is in this list (items 1, 2, 4, 5, 12, 16, 17, 21, 22).
+
+1. `test_01_ready` [D1, D2] READY within MAYA_TEST_READY_S: `READY <N> stop pause`, no other flag; before it only
+   NOTE / INFO / VRAM lines.
+2. `test_02_info` [D2] the day-one keys; `key=value` tokens only; none of the server's nine names (2);
+   `engine_kind=qwen4moe`; `engine` not all digits; `arch` = the GGUF's; `context = N`; `kv` in {f16, q8};
+   `experts` a positive multiple of the GGUF's expert count; `expert_slots + ram_slots <= experts` (equal with
+   `expert_slots=0`); `cpu_threads > 0`; `logit_bias=1`; `vision` text-only (`none`); `spec` and `mtp` valid; `eos=`
+   (if sent) ids of the vocabulary that hold the GGUF's `eos_token_id` unless `--eos` was given.
+3. `test_03_start_log` [D3] this start's log: the first line `maya-qwen4moe: `, a `drafting: ` line (`off` with
+   `spec=off`), `session is up`, a line `^maya-qwen4moe:|^qwen4moe ` matches; maya.py's and the server's
+   REPORT_LINES keep a line once they know that prefix.
+4. `test_04_greedy_gen` [D4, D5, D7] a GEN without keys is greedy: PP (five values, all before the first T, the last
+   `read == total == len(ids)`, `reuse` = DONE's `reused`), T, STAT (`tok_s`, `ms_tok`) when 8 tokens or more, the
+   10-field DONE, `stop` only at an end id (the last T); the `qwen4moe serve: prompt ...` log line; `GEN 1`: one T,
+   the same first token.
+5. `test_05_same_prompt_again` [D6, D8] the reference twice: 32 tokens, `length`, the same tokens, `reused > 0`.
+6. `test_06_prompt_and_written` [D8] 8 tokens, then the prompt + those 8: `reused == len(follow) - 1`, and the next
+   8 are the reference's 9th to 16th.
+7. `test_07_rewritten_tail_and_unrelated` [D8] the prompt + a rewritten tail: `len(prompt) - 1 <= reused <=
+   len(follow) - 1`; a prompt that shares nothing: `reused == 0`; the rewritten one again: the same tokens; the
+   prompt again: the reference.
+8. `test_08_sampling` [D6] seeded (`temperature=0.8 top_k=40 top_p=0.95 min_p=0.05 seed=7`) twice with another
+   request between: the same tokens; `temperature=0` with sampler keys: the reference.
+9. `test_09_unknown_keys` [D4] `zz_later=1 zz_list=1,2;3:4 spec=1 pcie_frac=0.5 read_chunks=2 marks=8,16 tail=24
+   shared=4 cvec=1`: no ERR, the reference.
+10. `test_10_penalties` [D6] neutral penalties: the reference; `penalty_present=50 penalty_last_n=4096`: no token of
+    the prompt or of the answer comes again; `penalty_repeat=1.3 penalty_freq=0.5 penalty_last_n=4096` accepted.
+11. `test_11_logit_bias` [D6] `<x>:100` writes x 8 times; `<first>:-100` changes the first token.
+12. `test_12_stop` [D9] STOP after the third token: `cancel` at the next step (5.3).
+13. `test_13_stop_in_the_same_write` [D9] GEN (a prompt longer than one 512-token chunk) and STOP in one write:
+    `cancel`, at most 2 tokens.
+14. `test_14_strays_ignored` [D9] STOP, PAUSE, PAUSE keep, WRAP and an empty line while idle: no reply within 0.5 s;
+    the next GEN runs to `length` with the reference's tokens.
+15. `test_15_pause_and_follow_up` [D8, D9] PAUSE after 6 tokens: `cancel` at the next step; the prompt + what it
+    wrote: `reused == len(follow) - 1`, and the two answers together are the tokens of one request; the same with
+    PAUSE keep.
+16. `test_16_think_budget` [D10] `think_budget=4`: `think_end` among the first 5 tokens, the request runs to `length`
+    (skipped without `</think>` in the vocabulary).
+17. `test_17_wrap` [D10, D9] `think_budget=100000` and WRAP after the second token: `think_end` at the next step,
+    the tokens before it the reference's, and the answer runs on (the test STOPs it 3 tokens past `think_end`); WRAP
+    without `think_end`: the reference.
+18. `test_18_bad_requests` [D11] the ids `-1` and the vocabulary size, an id `x`, no ids, `max_new` `x`,
+    `temperature=abc`: each refused (4.9); then the engine answers as before.
+19. `test_19_room` [D11] a prompt of N + 1 ids (refused within 5 s) and `max_new = N`: refused; `len(ids) + max_new +
+    8 == N`: accepted.
+20. `test_20_geni_text_only` [D11] GENI with an SVE1 file: refused.
+21. `test_21_commands` [D11] VLEND, VRECLAIM, `ZZTOP 1` between requests: one ERR line each (never VLENT /
+    VRECLAIMED); then the engine answers as before.
+22. `test_90_quit_mid_request`, `test_99_end_of_input` [D12] QUIT after the second token: DONE `cancel` at the next
+    step, then only NOTE lines, exit code 0 within MAYA_ENGINE_QUIT_S + 10 s; a second start (MAYA_TEST_Q4_EOF=0
+    leaves it out) whose stdin is closed after the first token: DONE `cancel`, exit code 0.
 
 Later items, for when those features land: `multi=` (tags, `STOP <rid>`, busy ERR, interleaving as
 serve/fake_multi_engine.py), LP lines paired with their T (serve/test_logprobs.py), DP before DONE

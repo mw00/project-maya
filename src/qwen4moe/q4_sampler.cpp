@@ -280,10 +280,12 @@ void sampler::reset(const sampling_params & p, uint64_t seed) {
         }
     }
 
+    // the draw's scale: a temperature of +inf gives 0 (uniform), a tiny one a huge but finite scale (the maxima
+    // alone); greedy has none (and no division by 0)
     p_      = p;
+    greedy_ = !(p.temperature > 0.0f);
     s1_     = kLog2e;
-    sT_     = kLog2e / (double) p.temperature;  // +inf -> 0 (uniform); a tiny one -> huge (the maxima alone)
-    greedy_ = !(p.temperature > 0.0f) || !std::isfinite(sT_);
+    sT_     = greedy_ ? 0.0 : kLog2e / (double) p.temperature;
     pen_on_ = p.penalty_last_n != 0 &&
               (p.repeat_penalty != 1.0f || p.frequency_penalty != 0.0f || p.presence_penalty != 0.0f);
     adjust_ = pen_on_ || !p.logit_bias.empty();

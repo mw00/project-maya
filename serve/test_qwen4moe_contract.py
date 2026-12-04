@@ -41,6 +41,12 @@ GGUF = os.environ.get("MAYA_TEST_Q4_GGUF", "")
 READY_S = float(os.environ.get("MAYA_TEST_READY_S", "300"))
 QUIT_S = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
 LINE_S = 180.0              # the longest silence a request may have here (the server's watchdog allows 90 s of it)
+# STOP / PAUSE / WRAP / QUIT act "at the next step" (PROTOCOL.md 5.1): a token or two already under way may still come.
+# Counted in time, not tokens, so a tiny model's thousands of tokens a second and a big one's few both fit: at most
+# LATE_N T lines may come later than LATE_S after the line was sent, and the DONE within REACT_S
+LATE_S = float(os.environ.get("MAYA_TEST_LATE_S", "1.0"))
+LATE_N = 2
+REACT_S = float(os.environ.get("MAYA_TEST_REACT_S", "10"))
 ERR_DONE_S = 0.5            # the server's wait for the DONE after an ERR (PROTOCOL.md 4.9)
 CTX_SLACK = 8               # the server's room check: len(ids) + max_new + 8 <= context (PROTOCOL.md 1.4)
 REF_N = 32                  # the reference answer's length (greedy, end ids banned)
@@ -290,11 +296,11 @@ class Qwen4moeContract(unittest.TestCase):
             then=None, lines=None) -> dict:
         """One request -> {"T": ids, "PP"/"STAT"/"NOTE"/"other": lines, "ERR": [(time, line)], "order": the line
         types in order, "DONE": its fields, "done_t", "sent_t"}.  raw: the request line as given; then: lines sent
-        in the same write after it; on_token(n) after the n-th T."""
+        in the same write after it; on_token(n, tokens) after the n-th T."""
         ids = self.prompt if ids is None else ids
         line = raw if raw is not None else \
             f"GEN {max_new}{(' ' + keys) if keys else ''} {','.join(map(str, ids))}"
-        got = {"T": [], "PP": [], "STAT": [], "NOTE": [], "ERR": [], "other": [], "order": [],
+        got = {"T": [], "T_t": [], "PP": [], "STAT": [], "NOTE": [], "ERR": [], "other": [], "order": [],
                "sent_t": time.monotonic()}
         self.send("\n".join([line, *(then or [])]))
         while True:
@@ -305,8 +311,9 @@ class Qwen4moeContract(unittest.TestCase):
                 f = line.split()
                 self.assertEqual(len(f), 2, f"a T line with other than one id (one conversation): {line!r}")
                 got["T"].append(int(f[1]))
+                got["T_t"].append(t)
                 if on_token:
-                    on_token(len(got["T"]))
+                    on_token(len(got["T"]), got["T"])
             elif head in ("PP", "STAT", "NOTE"):
                 got[head].append(line)
             elif head == "ERR":
@@ -381,6 +388,26 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertEqual(int(d[0]), 0, f"{what}: {d}")
         if n_ids is not None:
             self.assertIn(int(d[1]), (n_ids, 0), f"{what}: DONE's prompt_tokens {d[1]}")
+
+    def after(self, n: int, line: str, sent: dict, more=None):
+        """on_token for gen(): send `line` after the n-th T (once), keeping when in sent["t"]; more(k, tokens) on
+        every T."""
+        def on_token(k, toks):
+            if k == n and "t" not in sent:
+                sent["t"] = time.monotonic()
+                self.send(line)
+            if more:
+                more(k, toks)
+        return on_token
+
+    def prompt_end(self, got: dict, sent: dict, what: str):
+        """The request ended soon after the control line: at most LATE_N tokens later than LATE_S, DONE within
+        REACT_S (PROTOCOL.md 5.1, 5.3)."""
+        self.assertIn("t", sent, f"{what}: the line was never sent (the request ended first)")
+        late = sum(1 for t in got["T_t"] if t - sent["t"] > LATE_S)
+        self.assertLessEqual(late, LATE_N, f"{what}: {late} tokens came later than {LATE_S} s after it")
+        self.assertLess(got["done_t"] - sent["t"], REACT_S, f"{what}: the DONE came {got['done_t'] - sent['t']:.1f} s "
+                                                             "after it")
 
     def reference(self) -> list[int]:
         """The prompt's greedy answer with the end ids banned (REF_N tokens): what the checks compare with."""
@@ -572,18 +599,13 @@ class Qwen4moeContract(unittest.TestCase):
         return min(4096, self.context - CTX_SLACK - len(ids))
 
     def test_12_stop(self):
-        """11.12 [D9] STOP after the third token: cancel, soon."""
-        sent = []
-
-        def stop(n):
-            if n == 3 and not sent:
-                sent.append(1)
-                self.send("STOP")
+        """11.12 [D9] STOP after the third token: cancel, at the next step."""
+        sent: dict = {}
         n = self.max_room(self.prompt)
-        got = self.gen(n, self.keys(), on_token=stop)
+        got = self.gen(n, self.keys(), on_token=self.after(3, "STOP", sent))
         r = self.check(got, self.prompt, n)
         self.assertEqual(r["finish"], "cancel")
-        self.assertLess(r["generated"], 32)
+        self.prompt_end(got, sent, "STOP")
 
     def test_13_stop_in_the_same_write(self):
         """11.13 [D9] GEN and STOP in one write (the prompt longer than one chunk): the STOP is that request's."""
@@ -605,28 +627,25 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertEqual(got["T"], ref[:16])
 
     def test_15_pause_and_follow_up(self):
-        """11.15 [D8, D9] PAUSE (and PAUSE keep) after 6 tokens: cancel; prompt + written goes on from len - 1 with
-        the tokens one answer writes."""
-        ref = self.reference()
+        """11.15 [D8, D9] PAUSE (and PAUSE keep) after 6 tokens: cancel at the next step; prompt + written goes on
+        from len - 1 with the tokens one uninterrupted answer writes."""
+        n = self.max_room(self.prompt)
         for word in ("PAUSE", "PAUSE keep"):
-            sent = []
-
-            def pause(n):
-                if n == 6 and not sent:
-                    sent.append(1)
-                    self.send(word)
-            got = self.gen(REF_N, self.keys(), on_token=pause)
-            r = self.check(got, self.prompt, REF_N)
+            sent: dict = {}
+            got = self.gen(n, self.keys(), on_token=self.after(6, word, sent))
+            r = self.check(got, self.prompt, n)
             self.assertEqual(r["finish"], "cancel", word)
+            self.prompt_end(got, sent, word)
             part = got["T"]
-            self.assertLess(len(part), REF_N - 4, f"{word}: the request ran on for {len(part)} tokens")
-            self.assertEqual(part, ref[:len(part)], f"{word}: the tokens before it are not the answer's")
             follow = self.prompt + part
-            rest = self.gen(REF_N - len(part), self.keys(), ids=follow)
-            r = self.check(rest, follow, REF_N - len(part))
+            rest = self.gen(8, self.keys(), ids=follow)
+            r = self.check(rest, follow, 8)
             self.assertEqual(r["reused"], len(follow) - 1, f"{word}: the follow-up reused {r['reused']} of "
                                                            f"{len(follow) - 1}")
-            self.assertEqual(part + rest["T"], ref, f"{word}: the follow-up wrote other tokens")
+            whole = self.gen(len(part) + 8, self.keys())
+            self.check(whole, self.prompt, len(part) + 8)
+            self.assertEqual(part + rest["T"], whole["T"], f"{word}: the paused answer and its follow-up wrote other "
+                                                           "tokens than one answer")
 
     def test_16_think_budget(self):
         """11.16 [D10] think_budget=4: think_end among the first 5 tokens, and the answer goes on."""
@@ -639,26 +658,36 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertEqual(r["finish"], "length", "the forced think_end ended the request")
 
     def test_17_wrap(self):
-        """11.17 [D10, D9] WRAP after the second token: think_end among tokens 3-8, the answer runs on; without
-        think_end WRAP changes nothing."""
+        """11.17 [D10, D9] WRAP after the second token: think_end at the next step, and the answer runs on (STOPped
+        here 3 tokens past it); without think_end WRAP changes nothing."""
         ref = self.reference()
         e = self.v.think_end
         if e is None:
             self.skipTest("the vocabulary has no </think>")
         if e in ref[:2]:
             self.skipTest("the model writes </think> itself in its first two tokens")
-        sent = []
+        n = self.max_room(self.prompt)
+        sent: dict = {}
+        stop: dict = {}
 
-        def wrap(n):
-            if n == 2 and not sent:
-                sent.append(1)
-                self.send("WRAP")
-        got = self.gen(24, self.keys(f"think_budget=100000 think_end={e}"), on_token=wrap)
-        r = self.check(got, self.prompt, 24)
-        self.assertIn(e, got["T"][2:8], f"WRAP did not close the thinking: {got['T']}")
-        self.assertEqual(r["finish"], "length", "WRAP ended the request")
-        sent.clear()
-        got = self.gen(16, self.keys(), on_token=wrap)
+        def stop_past_e(k, toks):
+            if e in toks and k >= toks.index(e) + 4 and "t" not in stop:
+                stop["t"] = time.monotonic()
+                self.send("STOP")
+        got = self.gen(n, self.keys(f"think_budget=100000 think_end={e}"),
+                       on_token=self.after(2, "WRAP", sent, stop_past_e))
+        r = self.check(got, self.prompt, n)
+        toks = got["T"]
+        self.assertIn(e, toks, f"WRAP did not close the thinking: {toks[:16]}")
+        k = toks.index(e)
+        m = min(k, len(ref))
+        self.assertEqual(toks[:m], ref[:m], "the tokens before think_end are not the model's own")
+        late = sum(1 for t in got["T_t"][:k] if t - sent["t"] > LATE_S)
+        self.assertLessEqual(late, LATE_N, f"think_end came {late} tokens later than {LATE_S} s after WRAP")
+        self.assertIn("t", stop, f"the answer did not run on after think_end ({r['finish']} at {len(toks)} tokens, "
+                                 f"think_end at {k + 1})")
+        self.assertEqual(r["finish"], "cancel")
+        got = self.gen(16, self.keys(), on_token=self.after(2, "WRAP", {}))
         self.check(got, self.prompt, 16)
         self.assertEqual(got["T"], ref[:16], "WRAP without think_end changed the tokens")
 
@@ -686,13 +715,7 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertLess(got["done_t"] - got["sent_t"], 5.0, "the refusal took long: was the prompt read?")
         self.refused(self.gen(self.context, allow_err=True), len(self.prompt), "max_new = context")
         n = self.context - CTX_SLACK - len(self.prompt)
-        sent = []
-
-        def stop(k):
-            if k == 1 and not sent:
-                sent.append(1)
-                self.send("STOP")
-        got = self.gen(n, self.keys(), on_token=stop)
+        got = self.gen(n, self.keys(), on_token=self.after(1, "STOP", {}))
         self.check(got, self.prompt, n)                 # (exactly at the limit: no ERR)
 
     def test_20_geni_text_only(self):
@@ -722,16 +745,12 @@ class Qwen4moeContract(unittest.TestCase):
     # ---------------------------------------------------------------- the end (D12)
     def test_90_quit_mid_request(self):
         """11.22 [D12] QUIT during a request: its DONE ... cancel, then only NOTE lines, exit code 0 in time."""
-        sent = []
-
-        def quit_(n):
-            if n == 2 and not sent:
-                sent.append(1)
-                self.send("QUIT")
+        sent: dict = {}
         n = self.max_room(self.prompt)
-        got = self.gen(n, self.keys(), on_token=quit_)
+        got = self.gen(n, self.keys(), on_token=self.after(2, "QUIT", sent))
         r = self.check(got, self.prompt, n)
         self.assertEqual(r["finish"], "cancel")
+        self.prompt_end(got, sent, "QUIT")
         after = []
         end = time.monotonic() + QUIT_S + 10
         while time.monotonic() < end:

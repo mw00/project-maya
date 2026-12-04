@@ -194,10 +194,10 @@ if [ "$LINT" = 1 ]; then
         case "$b" in q4_gpu.h | q4_gpu_emu.h) continue ;; esac
         # strip // comments, then look for vendor names and constructs
         hits=$(sed 's@//.*$@@' "$f" | grep -nE \
-            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)' ||
+            '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\bextern[[:space:]]+__shared__' ||
             true)
         if [ -n "$hits" ]; then
-            printf '[gpu_compile_check] lint: %s uses a vendor API (use q4_gpu.h: Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP):\n%s\n' \
+            printf '[gpu_compile_check] lint: %s uses a vendor API (use q4_gpu.h: Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_WARP, Q4_UNROLL, Q4_DYNAMIC_SMEM):\n%s\n' \
                 "$f" "$hits" | sed '2,$s/^/    /'
             lint_fail=1
         fi
