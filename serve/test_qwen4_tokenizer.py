@@ -90,7 +90,8 @@ def reference_bpe(tok: Q.Qwen4Tokenizer, word: str) -> list[int]:
         if s in tok.vocab:
             out.append(tok.vocab[s])
         else:
-            out += [tok.vocab[k] for k in (chr(b) if b < 0x80 else chr(0xDC00 + b) for b in s.encode()) if k in tok.vocab]
+            byte_tokens = (chr(b) if b < 0x80 else chr(0xDC00 + b) for b in s.encode())
+            out += [tok.vocab[k] for k in byte_tokens if k in tok.vocab]
     return out
 
 
