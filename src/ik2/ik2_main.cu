@@ -8107,12 +8107,20 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + (size_t) c.H * c.d_rel;
             q_ld = N;
-            for (int t = 0; t < T; ++t) {
-                const SlotVisit& S = g_slots[sl[t]][vis];
-                k::conv_block(W.qkv + (size_t) t * N + HD, N, S.h_k, Ly.sc_k, nullptr, 0, 0, 1, KD, nullptr, 0,
-                              W.kconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
-                k::conv_block(W.qkv + (size_t) t * N + HD + KD, N, S.h_v, Ly.sc_v, nullptr, 0, 0, 1, KD, nullptr, 0,
-                              W.vconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
+            static const bool par_batch = !(getenv("IK2_PAR_BATCH") && !std::atoi(getenv("IK2_PAR_BATCH")));
+            if (par_batch && T > 1) {
+                k::ParHist hk{}, hv{};
+                for (int t = 0; t < T; ++t) hk.p[t] = g_slots[sl[t]][vis].h_k, hv.p[t] = g_slots[sl[t]][vis].h_v;
+                k::conv_block2_par(W.qkv + HD, hk, Ly.sc_k, nullptr, W.kconv, W.qkv + HD + KD, hv, Ly.sc_v, nullptr,
+                                   W.vconv, N, 0, 0, T, KD, KD, g_s);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const SlotVisit& S = g_slots[sl[t]][vis];
+                    k::conv_block(W.qkv + (size_t) t * N + HD, N, S.h_k, Ly.sc_k, nullptr, 0, 0, 1, KD, nullptr, 0,
+                                  W.kconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
+                    k::conv_block(W.qkv + (size_t) t * N + HD + KD, N, S.h_v, Ly.sc_v, nullptr, 0, 0, 1, KD, nullptr, 0,
+                                  W.vconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
+                }
             }
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
@@ -8126,12 +8134,20 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
             exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
             exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
-            for (int t = 0; t < T; ++t) {
-                const SlotVisit& S = g_slots[sl[t]][vis];
-                k::conv_block(W.kk + (size_t) t * KD, KD, S.h_k, Ly.sc_k, kd + (size_t) t * DL, DL, c.KV, 1, KD, nullptr,
-                              0, W.kconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
-                k::conv_block(W.vv + (size_t) t * KD, KD, S.h_v, Ly.sc_v, vd + (size_t) t * DL, DL, c.KV, 1, KD, nullptr,
-                              0, W.vconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
+            static const bool par_batch = !(getenv("IK2_PAR_BATCH") && !std::atoi(getenv("IK2_PAR_BATCH")));
+            if (par_batch && T > 1) {
+                k::ParHist hk{}, hv{};
+                for (int t = 0; t < T; ++t) hk.p[t] = g_slots[sl[t]][vis].h_k, hv.p[t] = g_slots[sl[t]][vis].h_v;
+                k::conv_block2_par(W.kk, hk, Ly.sc_k, kd, W.kconv, W.vv, hv, Ly.sc_v, vd, W.vconv, KD, DL, c.KV, T, KD,
+                                   KD, g_s);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    const SlotVisit& S = g_slots[sl[t]][vis];
+                    k::conv_block(W.kk + (size_t) t * KD, KD, S.h_k, Ly.sc_k, kd + (size_t) t * DL, DL, c.KV, 1, KD,
+                                  nullptr, 0, W.kconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
+                    k::conv_block(W.vv + (size_t) t * KD, KD, S.h_v, Ly.sc_v, vd + (size_t) t * DL, DL, c.KV, 1, KD,
+                                  nullptr, 0, W.vconv + (size_t) t * KD, KD, nullptr, nullptr, g_s);
+                }
             }
         }
         // each row: its K and V into its slot's cache at its position, its attention (the one-token path's kernels)
@@ -8141,47 +8157,93 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         const bool mma = g_attn_mma == 1 || (g_attn_mma == 2 && !Ly.sliding);
         const int P = Ly.sliding ? std::min(128, std::max(1, (c.window + 63) / 64)) : 128;
-        for (int t = 0; t < T; ++t) {
-            const SlotVisit& S = g_slots[sl[t]][vis];
-            float *qt = q_p + (size_t) t * q_ld, *rt = r_p + (size_t) t * q_ld, *ot = W.o + (size_t) t * HD;
-            const float* gt = gate_p + (size_t) t * q_ld;
-            const int* pt = W.pos + t;
-            uint16_t* q16t = mma ? W.x16 + (size_t) t * HD : nullptr;
-            float* sk = W.sink + (size_t) t * c.H;
+        static const bool par_batch = !(getenv("IK2_PAR_BATCH") && !std::atoi(getenv("IK2_PAR_BATCH")));
+        bool attn_done = false;
+        if (par_batch && T > 1 && mma && k::arch_class() != 70 &&
+            (size_t) T * k::attn_decode_mma_scratch(c.H, ns) <= W.lg_cap) {
             if (g_kv_fp8) {
-                k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc8, W.vconv + (size_t) t * KD, S.vc8, rt,
-                                     Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding,
-                                     c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s, Ly.sink16,
-                                     W.xq + (size_t) t * C, C, sk);
-                if (mma)
-                    k::attn_decode_mma_fp8(q16t, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, 0, ns, qk_scale / k_scale,
-                                           1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
-                                           W.x16 + (size_t) t * HD, g_s);
-                else
-                    k::attn_decode_fp8_at(qt, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, P, qk_scale / k_scale,
-                                          1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
+                k::ParKv8 kv{};
+                for (int t = 0; t < T; ++t) kv.k[t] = g_slots[sl[t]][vis].kc8, kv.v[t] = g_slots[sl[t]][vis].vc8;
+                k::prep_qkv_r_fp8_par(q_p, q_ld, Ly.q_clip, W.kconv, kv, W.vconv, r_p, q_ld, Ly.r_clip, T, c.H, c.KV,
+                                      c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
+                                      c.n_floor, Ly.kv_cap, k_scale, v_scale, W.x16, g_s, Ly.sink16, W.xq, C, W.sink);
+                attn_done = k::attn_decode_mma_par_fp8(W.x16, HD, r_p, q_ld, W.sink, kv, ring, c.H, c.KV, W.pos, T, ns,
+                                                       qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent,
+                                                       window, W.lg, W.o, gate_p, q_ld, W.x16, g_s);
             } else {
-                k::prep_qkv_r_f16_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc, W.vconv + (size_t) t * KD, S.vc, rt,
-                                     Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding,
-                                     c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16, W.xq + (size_t) t * C, C, sk);
-                if (mma)
-                    k::attn_decode_mma_f16(q16t, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale, Ly.rel_proj,
-                                           c.d_rel, extent, window, W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
-                else
-                    k::attn_decode_f16_at(qt, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, P, qk_scale, Ly.rel_proj, c.d_rel,
-                                          extent, window, W.lg, ot, g_s);
+                k::ParKv16 kv{};
+                for (int t = 0; t < T; ++t) kv.k[t] = g_slots[sl[t]][vis].kc, kv.v[t] = g_slots[sl[t]][vis].vc;
+                k::prep_qkv_r_f16_par(q_p, q_ld, Ly.q_clip, W.kconv, kv, W.vconv, r_p, q_ld, Ly.r_clip, T, c.H, c.KV,
+                                      c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
+                                      c.n_floor, Ly.kv_cap, W.x16, g_s, Ly.sink16, W.xq, C, W.sink);
+                attn_done = k::attn_decode_mma_par_f16(W.x16, HD, r_p, q_ld, W.sink, kv, ring, c.H, c.KV, W.pos, T, ns,
+                                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o,
+                                                       gate_p, q_ld, W.x16, g_s);
             }
-            if (!mma) k::gate_mul_f16(ot, gt, (size_t) HD, W.x16 + (size_t) t * HD, true, g_s);
+        }
+        if (!attn_done) {
+            for (int t = 0; t < T; ++t) {
+                const SlotVisit& S = g_slots[sl[t]][vis];
+                float *qt = q_p + (size_t) t * q_ld, *rt = r_p + (size_t) t * q_ld, *ot = W.o + (size_t) t * HD;
+                const float* gt = gate_p + (size_t) t * q_ld;
+                const int* pt = W.pos + t;
+                uint16_t* q16t = mma ? W.x16 + (size_t) t * HD : nullptr;
+                float* sk = W.sink + (size_t) t * c.H;
+                if (g_kv_fp8) {
+                    k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc8, W.vconv + (size_t) t * KD,
+                                         S.vc8, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps,
+                                         pt, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s,
+                                         Ly.sink16, W.xq + (size_t) t * C, C, sk);
+                    if (mma)
+                        k::attn_decode_mma_fp8(q16t, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, 0, ns,
+                                               qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window,
+                                               W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
+                    else
+                        k::attn_decode_fp8_at(qt, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, P, qk_scale / k_scale,
+                                              1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
+                } else {
+                    k::prep_qkv_r_f16_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc, W.vconv + (size_t) t * KD, S.vc,
+                                         rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt,
+                                         !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16,
+                                         W.xq + (size_t) t * C, C, sk);
+                    if (mma)
+                        k::attn_decode_mma_f16(q16t, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale,
+                                               Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
+                                               W.x16 + (size_t) t * HD, g_s);
+                    else
+                        k::attn_decode_f16_at(qt, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, P, qk_scale, Ly.rel_proj,
+                                              c.d_rel, extent, window, W.lg, ot, g_s);
+                }
+                if (!mma) k::gate_mul_f16(ot, gt, (size_t) HD, W.x16 + (size_t) t * HD, true, g_s);
+            }
         }
         // the output projection, each row's conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
         exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
-        for (int t = 0; t < T; ++t) {
-            const bool ab = abl::row(sl[t]);   // (--ablate: this row's conversation asks)
-            k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_attn, Ly.sc_attn, nullptr, 0, 0, 1, C,
-                          first || ab ? nullptr : W.h + (size_t) t * C, C, W.r + (size_t) t * C, C, nullptr, nullptr, g_s);
-            if (ab) abl_write(W.r + (size_t) t * C, first ? nullptr : W.h + (size_t) t * C, 1, C);
+        if (par_batch && T > 1) {
+            k::ParHist ha{};
+            uint8_t rmask = 0;
+            bool any_ab = false;
+            for (int t = 0; t < T; ++t) {
+                ha.p[t] = g_slots[sl[t]][vis].h_attn;
+                const bool ab = abl::row(sl[t]);
+                if (!first && !ab) rmask |= (uint8_t) (1u << t);
+                any_ab |= ab;
+            }
+            k::conv_block_par(W.tmp, C, ha, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, rmask, W.r, C,
+                              g_s);
+            if (any_ab)
+                for (int t = 0; t < T; ++t)
+                    if (abl::row(sl[t])) abl_write(W.r + (size_t) t * C, first ? nullptr : W.h + (size_t) t * C, 1, C);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const bool ab = abl::row(sl[t]);   // (--ablate: this row's conversation asks)
+                k::conv_block(W.tmp + (size_t) t * C, C, g_slots[sl[t]][vis].h_attn, Ly.sc_attn, nullptr, 0, 0, 1, C,
+                              first || ab ? nullptr : W.h + (size_t) t * C, C, W.r + (size_t) t * C, C, nullptr, nullptr,
+                              g_s);
+                if (ab) abl_write(W.r + (size_t) t * C, first ? nullptr : W.h + (size_t) t * C, 1, C);
+            }
         }
         if (first) ++nb;
         // the MoE: its input and the router for all rows, then each row's experts as the one-token path's

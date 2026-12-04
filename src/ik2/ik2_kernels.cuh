@@ -746,4 +746,42 @@ bool experts_block_exact();
 /// added.  A row's bits do not depend on T.  Zero scale: y + res as the fused conv adds it (the capture runs).
 void project_res(float* y, const float* r, float scale, const float* res, int T, int C, cudaStream_t s);
 
+/// Multi-slot (--parallel) batched launches: each row t in 0 .. T-1 uses its own slot's history / KV cache,
+/// bit-for-bit identical to the per-slot 1-token kernels.
+struct ParHist {
+    float* p[8];
+};
+struct ParKv8 {
+    uint8_t* k[8];
+    uint8_t* v[8];
+};
+struct ParKv16 {
+    uint16_t* k[8];
+    uint16_t* v[8];
+};
+void conv_block_par(const float* x, int x_ld, ParHist hist, const float* w, const float* dyn, int d_ld, int heads,
+                    int T, int C, const float* res, int res_ld, uint8_t res_mask, float* y, int y_ld, cudaStream_t s);
+void conv_block2_par(const float* xa, ParHist hist_a, const float* wa, const float* dyn_a, float* ya, const float* xb,
+                     ParHist hist_b, const float* wb, const float* dyn_b, float* yb, int x_ld, int d_ld, int heads,
+                     int T, int C, int y_ld, cudaStream_t s);
+void prep_qkv_r_fp8_par(float* q, int q_ld, const float* q_clip, const float* k_in, ParKv8 kv, const float* v_in,
+                        float* r, int r_ld, const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip,
+                        float rel_clip, float eps, const int* pos, bool log_scale, float alpha, float n_floor,
+                        int kv_cap, float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
+                        const uint16_t* sink_w = nullptr, const float* sink_x = nullptr, int sink_k = 0,
+                        float* sink_y = nullptr);
+void prep_qkv_r_f16_par(float* q, int q_ld, const float* q_clip, const float* k_in, ParKv16 kv, const float* v_in,
+                        float* r, int r_ld, const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip,
+                        float rel_clip, float eps, const int* pos, bool log_scale, float alpha, float n_floor,
+                        int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w = nullptr,
+                        const float* sink_x = nullptr, int sink_k = 0, float* sink_y = nullptr);
+bool attn_decode_mma_par_f16(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKv16 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
+                             const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
+bool attn_decode_mma_par_fp8(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKv8 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
+
 }  // namespace ik2::k

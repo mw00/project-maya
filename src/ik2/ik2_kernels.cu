@@ -450,6 +450,53 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
     }
 }
 
+template <class KV, class ParKvT>
+__global__ void prep_qkv_r_par_kernel(float* q, const float* q_clip, const float* k_in, ParKvT kv, const float* v_in,
+                                      float* r, const float* r_clip, int T, int H, int KVh, int D, int d_rel,
+                                      float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale,
+                                      float alpha, float n_floor, int kv_cap, float k_scale, float v_scale,
+                                      uint16_t* q16, const uint16_t* sink_w, const float* sink_x, int sink_k,
+                                      float* sink_y, int q_ld, int r_ld) {
+    const int gid = blockIdx.x;
+    const int per_tok = 2 * H + 2 * KVh;
+    if (gid >= T * per_tok) {
+        const int i = gid - T * per_tok, t = i / H, h = i % H, lane = threadIdx.x;
+        if (!sink_w || t >= T) return;
+        const uint16_t* w = sink_w + (size_t) h * sink_k;
+        const float* sx = sink_x + (size_t) t * sink_k;
+        float a = 0.0f;
+        for (int j = lane; j < sink_k; j += 32) a += h2f(w[j]) * sx[j];
+        a = wsum(a);
+        if (lane == 0) sink_y[(size_t) t * H + h] = a;
+        return;
+    }
+    const int t = gid / per_tok, rem = gid % per_tok;
+    const int p_t = pos[t];
+    const float tau = log_scale ? (1.0f + alpha * logf(fmaxf(1.0f, ((float) p_t + 1.0f) / n_floor))) : 1.0f;
+    if (rem < H) {
+        const int h = rem;
+        float* qp = q + (size_t) t * q_ld + (size_t) h * D;
+        l2clip_warp(qp, q_clip ? q_clip + (size_t) h * D : nullptr, qp, q16 ? q16 + ((size_t) t * H + h) * D : nullptr, D,
+                    qk_clip, tau);
+    } else if (rem < H + KVh) {
+        const int kvh = rem - H;
+        const int slot = kv_cap > 0 ? p_t % kv_cap : p_t;
+        const float* kp = k_in + ((size_t) t * KVh + kvh) * D;
+        KV* kdst = kv.k[t] + ((size_t) slot * KVh + kvh) * D;
+        store_k_warp(kp, kdst, D, qk_clip, k_scale);
+    } else if (rem < H + 2 * KVh) {
+        const int kvh = rem - H - KVh;
+        const int slot = kv_cap > 0 ? p_t % kv_cap : p_t;
+        const float* vp = v_in + ((size_t) t * KVh + kvh) * D;
+        KV* vdst = kv.v[t] + ((size_t) slot * KVh + kvh) * D;
+        store_v_warp(vp, vdst, D, eps, v_scale);
+    } else {
+        const int h = rem - H - 2 * KVh;
+        float* rp = r + (size_t) t * r_ld + (size_t) h * d_rel;
+        l2clip_warp(rp, r_clip ? r_clip + (size_t) h * d_rel : nullptr, rp, nullptr, d_rel, rel_clip, tau);
+    }
+}
+
 __global__ void l2clip_kernel(const float* x, const float* scale, int G, int D, float th, const int* pos, float alpha,
                               float n_floor, float* y) {
     MAYA_SHARED(float, sh, 128);
@@ -1627,13 +1674,20 @@ __device__ __forceinline__ void e4m3x4_h4_s8(uint32_t w, uint32_t& lo, uint32_t&
 // dozen), the 2^8 back in the logit scale and in the combine's v_inv.  Every product of the emulated or real MMA is
 // exact in FP32 and a power of two moves through the sums and the rescales unrounded, so the output is S8 = false's
 // to the bit (ik2_kernels_test checks it); only the FP8 decode's own work changes.
+template <class KVT>
+struct ParKvPtrs {
+    const KVT* k[8];
+    const KVT* v[8];
+};
+
 template <class KVT, bool S8 = false>
 __global__ void __launch_bounds__(kWaNW * 32, 4)
 attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
                        int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
                        const float* __restrict__ r_0, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
                        int window, int n_split, float* __restrict__ o_part_0, float2* __restrict__ ml_part_0,
-                       int blk0, int tok_q = 0, int tok_r = 0, size_t tok_part = 0, int share_T = 0) {
+                       int blk0, int tok_q = 0, int tok_r = 0, size_t tok_part = 0, int share_T = 0,
+                       ParKvPtrs<KVT> kv_par = {}) {
     constexpr bool F8 = sizeof(KVT) == 1;
     // (share_T: the window's tokens, where attn_decode_mma_win_kernel is launched beside this one - it takes the
     //  windows whose tokens' warps have the same steps, this one the others)
@@ -1641,6 +1695,10 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
     // (a window's tokens, a grid z each - the token's own q, r, position and partials tok_q, tok_r and tok_part
     //  apart: every token's launch as one, each block the one-token launch's)
     const int tz = blockIdx.z;
+    if (kv_par.k[0]) {
+        kc = kv_par.k[tz];
+        vc = kv_par.v[tz];
+    }
     const uint16_t* __restrict__ q16 = q16_0 + (size_t) tz * tok_q;
     const float* __restrict__ r = r_0 + (size_t) tz * tok_r;
     float* __restrict__ o_part = o_part_0 + (size_t) tz * tok_part;
@@ -6998,6 +7056,28 @@ __global__ void conv_block2_kernel(ConvJob j0, ConvJob j1, int x_ld, int d_ld, i
     const ConvJob j = blockIdx.y ? j1 : j0;
     conv_block_ch(j.x, x_ld, j.hist, j.w, j.dyn, d_ld, heads, T, C, nullptr, 0, j.y, y_ld, j.rec_old, j.rec_x);
 }
+__global__ void conv_block_par_kernel(const float* __restrict__ x, int x_ld, ParHist hist, const float* __restrict__ w,
+                                      const float* __restrict__ dyn, int d_ld, int heads, int C,
+                                      const float* __restrict__ res, int res_ld, uint8_t res_mask, float* y, int y_ld) {
+    const int t = blockIdx.y;
+    const float* rt = (res && ((res_mask >> t) & 1)) ? res + (size_t) t * res_ld : nullptr;
+    conv_block_ch(x + (size_t) t * x_ld, x_ld, hist.p[t], w, dyn ? dyn + (size_t) t * d_ld : nullptr, d_ld, heads, 1, C,
+                  rt, res_ld, y + (size_t) t * y_ld, y_ld, nullptr, nullptr);
+}
+__global__ void conv_block2_par_kernel(const float* __restrict__ xa, ParHist hist_a, const float* __restrict__ wa,
+                                       const float* __restrict__ dyn_a, float* ya, const float* __restrict__ xb,
+                                       ParHist hist_b, const float* __restrict__ wb, const float* __restrict__ dyn_b,
+                                       float* yb, int x_ld, int d_ld, int heads, int T, int C, int y_ld) {
+    const bool is_b = (int) blockIdx.y >= T;
+    const int t = is_b ? (int) blockIdx.y - T : (int) blockIdx.y;
+    const float* xp = (is_b ? xb : xa) + (size_t) t * x_ld;
+    float* hp = is_b ? hist_b.p[t] : hist_a.p[t];
+    const float* wp = is_b ? wb : wa;
+    const float* dp = is_b ? (dyn_b ? dyn_b + (size_t) t * d_ld : nullptr)
+                           : (dyn_a ? dyn_a + (size_t) t * d_ld : nullptr);
+    float* yp = (is_b ? yb : ya) + (size_t) t * y_ld;
+    conv_block_ch(xp, x_ld, hp, wp, dp, d_ld, heads, 1, C, nullptr, 0, yp, y_ld, nullptr, nullptr);
+}
 // every short conv's history as after the first n of a window's tokens, all the layers' convs in one launch
 __global__ void rollback_block_kernel(const ConvRec* __restrict__ recs, int n) {
     const ConvRec rc = recs[blockIdx.y];
@@ -9986,6 +10066,28 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y);
     check("prep_qkv_r_fp8_at");
 }
+void prep_qkv_r_fp8_par(float* q, int q_ld, const float* q_clip, const float* k_in, ParKv8 kv, const float* v_in,
+                        float* r, int r_ld, const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip,
+                        float rel_clip, float eps, const int* pos, bool log_scale, float alpha, float n_floor,
+                        int kv_cap, float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
+                        const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y) {
+    const unsigned blocks = (unsigned) (T * (2 * H + 2 * KV + (sink_w ? H : 0)));
+    prep_qkv_r_par_kernel<uint8_t, ParKv8><<<blocks, 32, 0, s>>>(
+        q, q_clip, k_in, kv, v_in, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, log_scale, alpha,
+        n_floor, kv_cap, k_scale, v_scale, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
+    check("prep_qkv_r_fp8_par");
+}
+void prep_qkv_r_f16_par(float* q, int q_ld, const float* q_clip, const float* k_in, ParKv16 kv, const float* v_in,
+                        float* r, int r_ld, const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip,
+                        float rel_clip, float eps, const int* pos, bool log_scale, float alpha, float n_floor,
+                        int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w, const float* sink_x,
+                        int sink_k, float* sink_y) {
+    const unsigned blocks = (unsigned) (T * (2 * H + 2 * KV + (sink_w ? H : 0)));
+    prep_qkv_r_par_kernel<uint16_t, ParKv16><<<blocks, 32, 0, s>>>(
+        q, q_clip, k_in, kv, v_in, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, log_scale, alpha,
+        n_floor, kv_cap, 1.0f, 1.0f, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
+    check("prep_qkv_r_f16_par");
+}
 
 void attn_decode_f16_at(const float* q, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
@@ -10176,6 +10278,48 @@ bool attn_decode_mma_toks_fp8(const uint16_t* q16, int q_ld, const float* r, int
     return attn_decode_mma_toks_impl(q16, q_ld, r, r_ld, sink, kc, vc, kv_cap, H, Hkv, pos, T, n_split, qk_scale,
                                      v_inv_scale, proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
 }
+template <class KV, class ParKvT>
+static bool attn_decode_mma_par_impl(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                                     ParKvT kv, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split,
+                                     float qk_scale, float v_inv, const float* proj, int d_rel, int extent, int window,
+                                     float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                                     cudaStream_t s) {
+    if (arch_class() == 70 || T < 1) return false;
+#if defined(MAYA_USE_HIP)
+    if (sizeof(KV) == 1 && attn_decode_rdna_on(H, Hkv)) return false;
+#endif
+    if (H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) return false;
+    const size_t part = attn_decode_mma_scratch(H, n_split);
+    float* o_part = scratch;
+    float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * H * kFaD);
+    const bool rel4 = d_rel % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0 && r_ld % 4 == 0;
+    ParKvPtrs<KV> kvp{};
+    for (int t = 0; t < T; ++t) kvp.k[t] = kv.k[t], kvp.v[t] = kv.v[t];
+    attn_decode_mma_kernel<KV><<<dim3((unsigned) Hkv, (unsigned) n_split, (unsigned) T), kWaNW * 32, 0, s>>>(
+        q16, nullptr, nullptr, kv_cap, H, Hkv, pos, 0, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part,
+        ml_part, 0, q_ld, r_ld, part, 0, kvp);
+    check("attn_decode_mma_par");
+    attn_decode_mma_combine_kernel<<<dim3((unsigned) H, 1, (unsigned) T), kFaD,
+                                     (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
+        o_part, ml_part, n_split, H, sink, v_inv, pos, 0, window, gate, out, out16, part, gate_ld);
+    check("attn_decode_mma_par (combine)");
+    return true;
+}
+bool attn_decode_mma_par_f16(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKv16 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
+                             const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s) {
+    return attn_decode_mma_par_impl<uint16_t>(q16, q_ld, r, r_ld, sink, kv, kv_cap, H, Hkv, pos, T, n_split, qk_scale,
+                                              1.0f, proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
+}
+bool attn_decode_mma_par_fp8(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink, ParKv8 kv,
+                             int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
+                             float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                             float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s) {
+    return attn_decode_mma_par_impl<uint8_t>(q16, q_ld, r, r_ld, sink, kv, kv_cap, H, Hkv, pos, T, n_split, qk_scale,
+                                             v_inv_scale, proj, d_rel, extent, window, scratch, out, gate, gate_ld,
+                                             out16, s);
+}
 void attn_decode_mma_keys(int qpos, int n_split, int b0, int b1, int& lo, int& hi) {
     // (the kernels' split of a layer without a window: wa_active / wa_used_v70 on the host)
     const int nw = n_split * kWaNW, S = arch_class() == 70 ? 32 : 16;
@@ -10351,6 +10495,21 @@ void conv_block2(const float* xa, float* hist_a, const float* wa, const float* d
     MAYA_LAUNCH(dim3((unsigned) ((C + 127) / 128), 2), 128, s, conv_block2_kernel)(j0, j1, x_ld, d_ld, heads > 0 ? heads : 1,
                                                                              T, C, y_ld);
     check("conv_block2");
+}
+void conv_block_par(const float* x, int x_ld, ParHist hist, const float* w, const float* dyn, int d_ld, int heads,
+                    int T, int C, const float* res, int res_ld, uint8_t res_mask, float* y, int y_ld, cudaStream_t s) {
+    if (T <= 0) return;
+    conv_block_par_kernel<<<dim3((unsigned) ((C + 127) / 128), (unsigned) T), 128, 0, s>>>(
+        x, x_ld, hist, w, dyn, d_ld, heads > 0 ? heads : 1, C, res, res_ld, res_mask, y, y_ld);
+    check("conv_block_par");
+}
+void conv_block2_par(const float* xa, ParHist hist_a, const float* wa, const float* dyn_a, float* ya, const float* xb,
+                     ParHist hist_b, const float* wb, const float* dyn_b, float* yb, int x_ld, int d_ld, int heads,
+                     int T, int C, int y_ld, cudaStream_t s) {
+    if (T <= 0) return;
+    conv_block2_par_kernel<<<dim3((unsigned) ((C + 127) / 128), (unsigned) (2 * T)), 128, 0, s>>>(
+        xa, hist_a, wa, dyn_a, ya, xb, hist_b, wb, dyn_b, yb, x_ld, d_ld, heads > 0 ? heads : 1, T, C, y_ld);
+    check("conv_block2_par");
 }
 void rms_f16_jobs(const float* const* x, const float* const* w, uint16_t* const* y16, float* const* y32, int n,
                   int rows, int D, float eps, cudaStream_t s) {
