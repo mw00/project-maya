@@ -8166,7 +8166,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         if (Ly.ty[0] == kEXL3) {   // (an EXL3 pack: win_experts - each expert the window picked read once for all its
                                    //  tokens, every token's rows the one-token kernels' to the bit; the picks' down rows
                                    //  at their slots t K + k, where the combine reads them: group_route's inv is the slot)
-            if (g_off) die("EXL3 experts: drafting windows on the offload path are not supported yet (--drafting off)");
+            // (the offload path: off_fetch_plan_win above put the staging slots of the groups the tier does not hold
+            //  in g_blk.blob, which the groups kernel reads - the window kernels take the groups' blobs alone, the
+            //  plan only for a combine this engine does not ask for)
             static const bool per_tok = getenv("IK2_EXL3_WIN") && atoi(getenv("IK2_EXL3_WIN")) == 0;
             if (per_tok) {   // (IK2_EXL3_WIN=0, a check: each token through moe_gate_up / moe_down)
                 exl3_plan_kernel<<<(unsigned) ((S + 127) / 128), 128, 0, g_s>>>(rtop, S, Ly.tab_blob, W.x3plan);
